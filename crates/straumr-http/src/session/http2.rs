@@ -2,7 +2,7 @@
 use super::*;
 use straumr_http_core::h2::{
     ErrorCode,
-    conn::{self, Event, ResetOrigin},
+    conn::{self, Event, ResetCause},
     hpack::HeaderField,
 };
 
@@ -97,7 +97,7 @@ impl Engine for H2Engine {
         r: &Request,
         host: straumr_http_core::Authority<'_>,
     ) -> Result<(StreamId, Option<StreamId>)> {
-        let path = request_path(r);
+        let path = request_path(&r.url);
         let empty = r.body.is_empty();
         let length = r
             .body
@@ -143,10 +143,11 @@ impl Engine for H2Engine {
             )
             .map_err(|e| {
                 let kind = match e {
-                    conn::SendError::Busy
-                    | conn::SendError::GoingAway
-                    | conn::SendError::Closed => crate::ErrorKind::NotSent,
-                    _ => crate::ErrorKind::Invalid,
+                    conn::SendError::Busy => ErrorKind::PoolFull(PoolLimit::Streams),
+                    conn::SendError::GoingAway | conn::SendError::Closed => {
+                        ErrorKind::ConnectionClosed
+                    }
+                    _ => ErrorKind::Invalid,
                 };
                 Error::with_source(kind, e)
             })?;
@@ -160,7 +161,11 @@ impl Engine for H2Engine {
             .map_err(|_| Error::new(ErrorKind::Upload))
     }
 
-    fn poll(&mut self, _: bool) -> Result<Step<'_, StreamId>> {
+    fn poll<'a>(
+        &'a mut self,
+        _: bool,
+        seen: &mut dyn FnMut(StreamId),
+    ) -> Result<Step<'a, StreamId>> {
         let Some(event) = self
             .conn
             .poll()
@@ -168,6 +173,13 @@ impl Engine for H2Engine {
         else {
             return Ok(Step::NeedInput);
         };
+        // A section that was refused is a response too.
+        if let Event::Response { stream, .. }
+        | Event::Informational { stream, .. }
+        | Event::Rejected { stream, .. } = &event
+        {
+            seen(*stream);
+        }
         Ok(match event {
             Event::Response {
                 stream,
@@ -185,7 +197,10 @@ impl Engine for H2Engine {
                     // The core took it, so the connection is in order. A map
                     // has limits of its own, on the length of a name and the
                     // number of them.
-                    Err(e) => ExchangeEvent::Failed(header_error(e)),
+                    Err(e) => ExchangeEvent::Failed {
+                        error: header_error(e),
+                        refused: false,
+                    },
                 },
             ),
             Event::Informational { stream, status, .. } => {
@@ -210,19 +225,30 @@ impl Engine for H2Engine {
                 };
                 Step::Exchange(
                     stream,
-                    ExchangeEvent::Failed(Error::with_source(kind, reason)),
+                    ExchangeEvent::Failed {
+                        error: Error::with_source(kind, reason),
+                        refused: false,
+                    },
                 )
             }
             Event::Reset {
                 stream,
-                code,
-                origin,
+                cause,
+                unprocessed,
             } => {
-                let error = match origin {
-                    ResetOrigin::Refused => Error::new(ErrorKind::Refused),
-                    ResetOrigin::Remote | ResetOrigin::Local => Error::new(ErrorKind::Reset(code)),
+                let kind = match cause {
+                    ResetCause::Peer(code) => ErrorKind::Reset(code),
+                    ResetCause::GoAway { code, .. } => ErrorKind::GoAway(code),
+                    // This side resets a stream only for a fault of the peer.
+                    _ => ErrorKind::Protocol,
                 };
-                Step::Exchange(stream, ExchangeEvent::Failed(error))
+                Step::Exchange(
+                    stream,
+                    ExchangeEvent::Failed {
+                        error: Error::with_source(kind, cause),
+                        refused: unprocessed,
+                    },
+                )
             }
             Event::GoAway { .. } => {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpGoAway);
@@ -347,7 +373,7 @@ mod tests {
         answer[9 + 4] = 1;
         let answered = due + interval;
         assert_eq!(engine.feed(&answer, false, answered).unwrap(), answer.len());
-        while !matches!(engine.poll(false).unwrap(), Step::NeedInput) {}
+        while !matches!(engine.poll(false, &mut |_| {}).unwrap(), Step::NeedInput) {}
         let next = answered + interval;
         assert_eq!(engine.tick_at(answered).unwrap(), next.into());
         let quiet = engine.output().len();
@@ -486,11 +512,11 @@ mod tests {
                 let n = engine.feed(rest, false, now).unwrap();
                 rest = &rest[n..];
                 loop {
-                    match engine.poll(false).unwrap() {
+                    match engine.poll(false, &mut |_| {}).unwrap() {
                         Step::NeedInput => break,
                         // The core's own reset, of an exchange that is over.
                         Step::Exchange(key, _) if seen.iter().any(|(k, _)| *k == key.value()) => {}
-                        Step::Exchange(key, ExchangeEvent::Failed(error)) => {
+                        Step::Exchange(key, ExchangeEvent::Failed { error, .. }) => {
                             assert_eq!(error.kind(), ErrorKind::Protocol, "{error:?}");
                             seen.push((key.value(), None));
                         }

@@ -164,6 +164,10 @@ A server can finish its response before the upload. Check
 `Response::upload_complete()` to see whether the transport accepted the body.
 An early success with missing upload bytes preserves the response status and
 reports `Upload` at body end. Only the server can confirm persistence.
+A server can also answer and close while the request is still being written.
+After a failed write the client therefore still reads what the transport has
+ready, and an answer found there counts. Some systems discard it when the server
+resets the connection.
 Both clients treat a 204 as empty even when the peer sends a single valid
 Content-Length, including a nonzero value. Transfer-Encoding on 204 and
 conflicting framing fields are rejected by the protocol engines.
@@ -182,10 +186,13 @@ Proxy-Authorization. Supplying one of these headers fails admission with
 `ErrorKind::Invalid`. Its error source is a `ReservedHeader` describing the
 field's role.
 
-Redirects default to manual. Follow mode refuses HTTPS downgrades, strips
-credentials and custom headers across origins, and returns the original
-response when following would require replaying a stream or sending a body
-to another origin. A 308 without Location remains a response.
+Redirects default to manual. Follow mode strips credentials and custom headers
+across origins. A redirect with a `Location` that it does not follow is returned
+as the response, with the reason in `Response::redirect_refused`: following would replay a stream
+or send a body to another origin, leave HTTPS, or go past the number of redirects
+allowed, the `Location` is no usable URL, or the client's own policy refuses the
+request it asks for. One without `Location` is an ordinary response, without a
+reason, as is every redirect in manual mode.
 `retry_after` takes the caller's clock.
 
 Set `Request::never_index_target` when the URL is itself a credential, such as
@@ -197,24 +204,33 @@ redirects. It does not hide the URL from anyone.
 The `Debug` output of a request or a response has the names of its headers and no
 values, since any of them can hold a token or a signed URL.
 
-Classify failures with `Error::kind()`. For a failed request, `origin()`
+Classify failures with `Error::kind()`, which says what happened, also behind a
+redirect. For a failed request, `origin()`
 identifies the failing hop without credentials, path or query. On HTTP/2,
 `stream()` identifies the stream once assigned, including on body errors.
-`NotSent` indicates failed admission before encoding. `Refused` reports
-an HTTP/2 refusal before any response. `Error::dispatch()` records the
-transport progress independently. `Dispatch::NotSent` rules out request
-writes. `MaybeSent` covers partial writes and uncertainty, including queued
-HTTP/2 headers that can still be written. `Sent` means the transport
-accepted the whole request, including framing. A peer may still refuse
-that stream. Check `redirected()` before considering any retry. Progress
-on one hop cannot establish retry safety for the chain.
+`is_timeout()` is true for each of the client's own time limits.
 
-When a later hop fails before dispatch or is refused before processing,
-`RedirectAfterDispatch` reports `MaybeSent` for the chain and carries the
-failing hop's error and progress as its source. This includes
-proxy login during CONNECT and credential preparation before the first
-forwarded byte. A forward proxy's 407 follows dispatch and reports the
-authentication error directly. Treat ambiguous failures as potentially processed.
+No kind says whether to retry. `Error::unprocessed()` is true if it is certain
+that nobody acted on the HTTP request: nothing of it was sent, or an HTTP/2
+server promised, by `REFUSED_STREAM` or a `GOAWAY`, that it did nothing with it.
+It is never true after a response, an interim one and a redirect included. False
+also means that it is not known, so treat the request as potentially processed.
+It says nothing about what came before the request, such as a login at a proxy,
+nor whether a second attempt would do better, nor whether the body can be had
+again.
+
+`Error::dispatch()` is the transport progress. `NotSent` rules out writes of the
+HTTP request, though a TLS handshake, a `CONNECT` or a proxy login may have gone
+out. `MaybeSent` covers partial writes and uncertainty, including queued HTTP/2
+headers that can still be written. `Sent` means the transport accepted the whole
+request, including framing. After a redirect it is the furthest that any request
+of the call came. `connection_reused()` tells whether an earlier request had
+begun on the connection.
+
+`dispatch()` is `None` for an error that is about no request, such as one from the
+parsers in `resume` or from `Error::new`. An `io::Error` from elsewhere that `?`
+turns into this type, for example from the file a response is copied to, has the
+kind `Io` and no progress either.
 
 Automatic decoding applies to complete responses with a single supported
 coding. HEAD, partial responses, range requests and unknown or stacked

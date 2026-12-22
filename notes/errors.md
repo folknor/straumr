@@ -49,8 +49,7 @@ Also: a custom verifier that returns `Unknown(80)` passes the test that excludes
 
 **ERR-7 - Errors that hold an error do not name it as their source.**
 `tls::Error::{Config, Entropy, StapledCrlInvalid}`, `ConfigError::StapledCrl`,
-`x509::Error` and `rsa::Error`. In straumr-http-core `ConnError` and
-`SendError::Field` have the same gap. Both.
+`x509::Error` and `rsa::Error`. Both.
 
 **ERR-8 - Loading roots hides what went wrong.** `NativeRoots::into_result` turns
 every error of an explicit source into `NotFound`, a permission failure included.
@@ -87,13 +86,6 @@ limit. The README's asynchronous example needs an explicit conversion to `Reply`
 
 ### straumr-http and straumr-http-core
 
-**ERR-14 - A standalone error claims that nothing was sent.** `Error::new` in
-`error.rs` starts with `Dispatch::NotSent`, and `From<io::Error>` builds on it. In the
-README's first example a failing stdout gives `NotSent` for a request that was sent
-and answered. The parsers in `resume.rs` do the same for a bad acknowledgement of an
-upload. A caller that retries on `NotSent` repeats a POST. Move: no answer until the
-client has set one (see the decision ERR-30). Both.
-
 **ERR-15 - A cut-off answer is `Truncated` over HTTP and `Transport` over HTTPS.**
 `pump` in `session.rs` makes every read error `Transport`, the TLS stream's missing
 `close_notify` included. A caller that resumes on `Truncated` works in tests and not
@@ -117,10 +109,7 @@ its own before dialing. Both.
 
 **ERR-20 - Small ones.** `Response` as a reader gives every error the kind `Other`.
 The `Tcp` connector gives `Connect` without a source for an https URL, a wrong
-setting. The `Unix` connector sets no stage. The code of a GOAWAY is thrown away. The
-rustdoc of `Event::Rejected` and `Rejection::HeadersTooLarge` describes the server's
-side only, and the advice on `ConnError` blames the peer for a local close. Most
-variants of `ErrorKind` have no documentation.
+setting. The `Unix` connector sets no stage.
 
 ### straumr-proxy
 
@@ -151,12 +140,6 @@ Both.
 Smaller points of the two reports that had no entry, and eight found while the
 design was made (ERR-59 to ERR-66), and what the landings came across.
 
-**ERR-42 - `ErrorKind::Redirect` merges three events and loses the response.** Too
-many redirects, a redirect from HTTPS to HTTP and an unusable `Location`
-(`RedirectPolicy::next` in straumr-http's `client/policy.rs`) are one error without a
-source. A refused cross-origin redirect does better: it returns the response with a
-`RedirectRefusal`.
-
 **ERR-43 - A client certificate refused over TLS 1.3 is a transport error.** The
 server's alert comes after this side's handshake is done, so straumr-http gives
 `Transport` on the first read, and `OriginTls` for the same refusal over TLS 1.2.
@@ -186,9 +169,6 @@ index or the field, and nobody outside can read them.
 `AuthenticationRejected` both when the proxy has just refused and when
 `logins.rs::admit` refuses without sending anything. Whoever counts attempts before a
 lockout cannot count.
-
-**ERR-51 - `Dispatch::NotSent` can be read as "nothing went out".** Through a proxy a
-CONNECT, a TLS handshake or a login may have been sent. The rustdoc does not say so.
 
 **ERR-52 - The head of a forward proxy's 407 cannot be had.** straumr-proxy turns it
 into an error. bifrost needs the response for its ledger and wraps `ForwardProxy` to
@@ -255,9 +235,6 @@ Changes to the model itself. They break public types, which is free only before 
 first release. Each carries the readers' proposal. **Not to be worked before the
 user has ruled on them.**
 
-**ERR-30 - `dispatch()` answers only when it knows.** `Option<Dispatch>`, `None` for an
-error that belongs to no request. Closes ERR-14. Both.
-
 **ERR-31 - A refused certificate says why, and which one.** 18 of the 24 reasons the
 verifier knows become `BadCertificate`, and HTTP keeps only the alert. Proposal: one
 variant with a public, non-exhaustive reason and an optional position in the chain,
@@ -271,19 +248,8 @@ the HTTP, proxy and WebSocket errors that works through any connector. One reade
 would also store the payload itself as the source. Both.
 
 **ERR-33 - HTTP kinds that merge different events.** `Limit` names no setting, and
-head limits read `Protocol`; `NotSent` is a kind for a full pool and for a connection
-that closed; `Upload` covers a failing body and an early answer; `Reset` does not say
-which end reset. Proposal: name the limit, and split the others. Both.
-
-**ERR-34 - A redirect and the real kind.** After a redirect, a later failure becomes
-`RedirectAfterDispatch` with the real error as its source. One reader wants the real
-kind back, with the warning in `dispatch()` and `redirected()`. The other wants the
-present protection kept.
-
-**ERR-35 - Help with retrying.** One reader wants a verdict (not sent, refused
-unprocessed, unknown), `is_timeout()` and whether the connection was reused. The other
-wants a predicate for "this request was not processed" and leaves the policy to the
-caller.
+head limits read `Protocol`; `Upload` covers a failing body and an early answer.
+Proposal: name the limit, and split the others. Both.
 
 **ERR-36 - A timeout says which budget and which step.** The proxy's `Timeout` covers
 lookup, dial, login, CONNECT and TLS; the server's body timeout covers the total and

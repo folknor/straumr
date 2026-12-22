@@ -37,8 +37,8 @@ enum C {
     },
     Reset {
         stream: u32,
-        code: ErrorCode,
-        origin: ResetOrigin,
+        cause: ResetCause,
+        unprocessed: bool,
     },
     Rejected {
         stream: u32,
@@ -109,12 +109,12 @@ fn drain_client(c: &mut ClientConn) -> Vec<C> {
                 },
                 Event::Reset {
                     stream,
-                    code,
-                    origin,
+                    cause,
+                    unprocessed,
                 } => C::Reset {
                     stream: stream.value(),
-                    code,
-                    origin,
+                    cause,
+                    unprocessed,
                 },
                 Event::Rejected { stream, reason } => C::Rejected {
                     stream: stream.value(),
@@ -629,18 +629,120 @@ fn test_goaway_refuses_unprocessed_streams() {
             C::GoAway(ErrorCode::NO_ERROR),
             C::Reset {
                 stream: 3,
-                code: ErrorCode::REFUSED_STREAM,
-                origin: ResetOrigin::Refused
+                cause: ResetCause::GoAway {
+                    code: ErrorCode::NO_ERROR,
+                    last_stream: sid(1)
+                },
+                unprocessed: true
             },
             C::Reset {
                 stream: 5,
-                code: ErrorCode::REFUSED_STREAM,
-                origin: ResetOrigin::Refused
+                cause: ResetCause::GoAway {
+                    code: ErrorCode::NO_ERROR,
+                    last_stream: sid(1)
+                },
+                unprocessed: true
             }
         ]
     );
     assert_eq!(c.open_streams(), 1);
     assert_eq!(c.send_request(&get("/d"), true), Err(SendError::GoingAway));
+}
+
+fn goaway(last: u32, code: ErrorCode) -> Vec<u8> {
+    let mut wire = vec![];
+    let frame = Frame::GoAway {
+        last_stream: StreamId::masked(last),
+        code,
+        debug: b"",
+    };
+    frame::encode(&frame, 16_384, &mut wire).unwrap();
+    wire
+}
+
+/// Four streams, of which 3 had an interim head and 7 a final one. Being left
+/// out says that nothing was done with the request, and a head says otherwise.
+#[test]
+fn a_later_goaway_leaves_out_more_streams_under_its_own_code() {
+    let mut c = client_with_stream("GET");
+    for _ in 0..3 {
+        c.send_request(&get("/"), true).unwrap();
+    }
+    let mut enc = Encoder::new(4096);
+    headers(&mut c, &mut enc, 3, &[(b":status", b"103")], false);
+    headers(&mut c, &mut enc, 7, &[(b":status", b"200")], false);
+    c.feed(&goaway(7, ErrorCode::NO_ERROR));
+    assert_eq!(drain_client(&mut c), [C::GoAway(ErrorCode::NO_ERROR)]);
+    c.feed(&goaway(1, ErrorCode::ENHANCE_YOUR_CALM));
+    let left_out = [(3, false), (5, true), (7, false)];
+    assert_eq!(
+        drain_client(&mut c),
+        left_out.map(|(stream, unprocessed)| C::Reset {
+            stream,
+            cause: ResetCause::GoAway {
+                code: ErrorCode::ENHANCE_YOUR_CALM,
+                last_stream: sid(1),
+            },
+            unprocessed,
+        })
+    );
+    assert_eq!(c.open_streams(), 1);
+
+    // What was left out may be on its way elsewhere by now.
+    c.feed(&goaway(3, ErrorCode::NO_ERROR));
+    let raised = ConnErrorKind::Protocol(Violation::GoAwayRaised);
+    assert_eq!(drain_client(&mut c), [C::Error(raised)]);
+}
+
+#[test]
+fn only_a_refusal_without_any_head_says_that_nothing_was_done() {
+    for (head, code, unprocessed) in [
+        (None, ErrorCode::REFUSED_STREAM, true),
+        (None, ErrorCode::CANCEL, false),
+        (Some(&b"103"[..]), ErrorCode::REFUSED_STREAM, false),
+        (Some(b"200"), ErrorCode::REFUSED_STREAM, false),
+    ] {
+        let mut c = client_with_stream("GET");
+        if let Some(status) = head {
+            let fields = [(&b":status"[..], status)];
+            headers(&mut c, &mut Encoder::new(4096), 1, &fields, false);
+        }
+        let mut wire = vec![];
+        let stream = sid(1);
+        frame::encode(&Frame::RstStream { stream, code }, 16_384, &mut wire).unwrap();
+        c.feed(&wire);
+        let reset = C::Reset {
+            stream: 1,
+            cause: ResetCause::Peer(code),
+            unprocessed,
+        };
+        assert_eq!(drain_client(&mut c), [reset], "{head:?} {code}");
+    }
+}
+
+/// A message is about this layer, and what it stands on is the source.
+#[test]
+fn an_error_that_holds_an_error_names_it_as_its_source() {
+    use core::error::Error;
+    let peer = crate::PeerError::InvalidTarget;
+    let frame = FrameError::ZeroIncrement;
+    for (error, cause) in [
+        (
+            &ConnError::new(ConnErrorKind::Frame(frame)) as &dyn Error,
+            &frame as &dyn Error,
+        ),
+        (&SendError::Field(Malformed::Te), &Malformed::Te),
+        (&Rejection::Malformed(Malformed::Te), &Malformed::Te),
+        (&Malformed::Http(peer), &peer),
+    ] {
+        assert_eq!(error.source().unwrap().to_string(), cause.to_string());
+        assert!(!error.to_string().contains(&cause.to_string()));
+    }
+    assert!(
+        ConnError::new(ConnErrorKind::FlowControl)
+            .source()
+            .is_none()
+    );
 }
 
 #[test]
@@ -765,8 +867,8 @@ fn rejected(reason: Malformed) -> Vec<C> {
         },
         C::Reset {
             stream: 1,
-            code: ErrorCode::PROTOCOL_ERROR,
-            origin: ResetOrigin::Local,
+            cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+            unprocessed: false,
         },
     ]
 }
@@ -834,8 +936,8 @@ fn test_response_body_rules() {
     };
     let reset = |code| C::Reset {
         stream: 1,
-        code,
-        origin: ResetOrigin::Local,
+        cause: ResetCause::Local(code),
+        unprocessed: false,
     };
     // DATA before the response head.
     let mut c = client_with_stream("GET");
@@ -1380,8 +1482,8 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
         ce.last(),
         Some(&C::Reset {
             stream: 1,
-            code: ErrorCode::NO_ERROR,
-            origin: ResetOrigin::Remote
+            cause: ResetCause::Peer(ErrorCode::NO_ERROR),
+            unprocessed: false
         }),
         "{ce:?}"
     );

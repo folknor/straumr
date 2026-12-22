@@ -35,8 +35,8 @@ impl sealed::Sealed for Server {
     fn can_send(state: &ServerStream) -> bool {
         state.sent_final
     }
-    fn peer_reset(_: &ServerStream, _: ErrorCode) -> ResetOrigin {
-        ResetOrigin::Remote
+    fn untouched(_: &ServerStream) -> bool {
+        false
     }
     fn headers(conn: &mut ServerConn, stream: StreamId, end: bool) -> Result<Step, Fail> {
         conn.request_block(stream, end)

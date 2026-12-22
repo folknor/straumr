@@ -153,7 +153,7 @@ mod tests {
         let dialing = slots.claim().unwrap();
         let slot = slots.claim().unwrap();
         assert!(slots.claim().is_none(), "nothing is on its way back");
-        let (entry, reservation, _line) = Entry::open(1, None, None).unwrap();
+        let (entry, reservation, _line) = Entry::open(1, None, None);
         slot.serve(entry.capacity());
         assert!(slots.claim().is_none(), "the connection is in use");
         drop(reservation);
@@ -187,7 +187,7 @@ mod tests {
         let slots = Slots::new(2);
         let leaving = [(); 2].map(|()| {
             let slot = slots.claim().unwrap();
-            let (entry, _, _line) = Entry::open(1, None, None).unwrap();
+            let (entry, _, _line) = Entry::open(1, None, None);
             slot.serve(entry.capacity());
             slot
         });

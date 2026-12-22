@@ -29,7 +29,8 @@ pub(super) struct H1Engine {
     conn: h1::ClientConn,
     out: Output,
     forward: Option<Box<dyn ForwardProxy>>,
-    forward_head: usize,
+    /// Bytes of the request head that wait in `out`.
+    head_left: usize,
     read_ahead: usize,
     /// A head was reported as the end, and the core still owes `ResponseEnd`.
     bare: bool,
@@ -43,7 +44,7 @@ impl H1Engine {
             conn,
             forward,
             out: Output::default(),
-            forward_head: 0,
+            head_left: 0,
             read_ahead: cfg.limits.h1_read_ahead,
             bare: false,
         }
@@ -83,25 +84,29 @@ impl Engine for H1Engine {
     }
 
     fn before_write(&mut self) -> Result<()> {
-        if self.forward_head > 0
+        if self.head_left > 0
             && let Some(proxy) = &mut self.forward
         {
-            proxy.before_write()?;
+            proxy.before_write().map_err(Error::connected)?;
         }
 
         Ok(())
     }
 
     fn consume(&mut self, n: usize, _: Instant) {
-        self.forward_head = self.forward_head.saturating_sub(n);
+        self.head_left = self.head_left.saturating_sub(n);
         self.out.consume(n);
     }
 
     fn reset(&mut self, (): ()) {
-        self.out.clear();
+        self.stop_upload();
+    }
+    fn head_waits(&self) -> bool {
+        self.head_left > 0
     }
     fn stop_upload(&mut self) {
         self.out.clear();
+        self.head_left = 0;
     }
 
     fn begin(
@@ -112,7 +117,7 @@ impl Engine for H1Engine {
         if self.forward.is_some() && r.url.scheme() != "http" {
             return Err(Error::new(ErrorKind::Invalid));
         }
-        let path = request_path(r);
+        let path = request_path(&r.url);
         let empty = r.body.is_empty();
         let target = if self.forward.is_some() {
             r.url.as_str()
@@ -128,7 +133,10 @@ impl Engine for H1Engine {
         let mut head = h1::Request::new(r.method.clone(), target).header("host", host.as_str());
         if let Some(proxy) = &self.forward {
             head = head.close();
-            if let Some(value) = proxy.try_authorization(&r.method, target)? {
+            let value = proxy
+                .try_authorization(&r.method, target)
+                .map_err(Error::connected)?;
+            if let Some(value) = value {
                 head = head.header("proxy-authorization", value.as_bytes());
             }
         }
@@ -150,9 +158,7 @@ impl Engine for H1Engine {
             .send_request(&head, &mut self.out.bytes)
             .map_err(|e| Error::with_source(crate::ErrorKind::Invalid, e))?;
 
-        if self.forward.is_some() {
-            self.forward_head = self.output().len();
-        }
+        self.head_left = self.output().len();
         Ok(((), token))
     }
 
@@ -171,18 +177,32 @@ impl Engine for H1Engine {
         Ok(bytes.len())
     }
 
-    fn poll(&mut self, idle: bool) -> Result<Step<'_, ()>> {
+    fn poll<'a>(&'a mut self, idle: bool, seen: &mut dyn FnMut(())) -> Result<Step<'a, ()>> {
         if idle {
             return Ok(Step::NeedInput);
         }
-        let event = match self.conn.poll().map_err(|e| {
+        let event = self.conn.poll().map_err(|e| {
+            // Which rule was broken does not tell whether a head was understood
+            // before that. Whatever came, the peer has spoken.
+            if e != h1::PeerError::UnexpectedEof {
+                seen(());
+            }
             let kind = match e {
                 h1::PeerError::UnexpectedEof => ErrorKind::Truncated,
                 h1::PeerError::TooManyInterim => ErrorKind::Limit,
                 _ => ErrorKind::Protocol,
             };
             Error::with_source(kind, e)
-        })? {
+        })?;
+        if matches!(
+            event,
+            h1::ClientEvent::Continue
+                | h1::ClientEvent::Informational(_)
+                | h1::ClientEvent::Response(_)
+        ) {
+            seen(());
+        }
+        let event = match event {
             h1::ClientEvent::NeedInput => return Ok(Step::NeedInput),
             h1::ClientEvent::Continue => ExchangeEvent::Interim(h1::status::CONTINUE),
             h1::ClientEvent::Informational(r) => ExchangeEvent::Interim(r.status()),
@@ -193,7 +213,9 @@ impl Engine for H1Engine {
                         .filter(|(k, _)| k.eq_ignore_ascii_case("proxy-authenticate"))
                         .map(|(_, v)| v)
                         .collect();
-                    proxy.response(r.status(), &challenges)?;
+                    proxy
+                        .response(r.status(), &challenges)
+                        .map_err(Error::connected)?;
                 }
 
                 self.bare = matches!(

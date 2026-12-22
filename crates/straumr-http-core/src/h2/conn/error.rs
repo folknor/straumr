@@ -7,14 +7,16 @@ use crate::h2::error::{ErrorCode, FrameError};
 use crate::h2::frame::{FrameType, StreamId};
 use crate::h2::hpack::HpackError;
 
-/// The connection ended. A `GOAWAY` carrying [`code`](Self::code) has been
-/// written to the output; flush it and close the socket.
+/// The connection ended, through a fault of the peer or because this side
+/// closed it ([`ConnErrorKind::Closed`]). A `GOAWAY` carrying
+/// [`code`](Self::code) has been written to the output; flush it and close the
+/// socket.
 ///
 /// [`is_abuse`](Self::is_abuse) says whether a budget was crossed (rapid
 /// reset, a `CONTINUATION` flood, a control frame flood, a peer that sends
 /// but does not read): what a connection gate should count against the
-/// address. Every other refusal is a protocol violation, which no correct
-/// peer commits either; a gate may count those too.
+/// address. Every other refusal but `Closed` is a protocol violation, which no
+/// correct peer commits either; a gate may count those too.
 ///
 /// # Examples
 ///
@@ -81,8 +83,10 @@ impl fmt::Display for ConnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             ConnErrorKind::Preface => f.write_str("the client did not send the HTTP/2 preface"),
-            ConnErrorKind::Frame(e) => fmt::Display::fmt(e, f),
-            ConnErrorKind::Hpack(e) => fmt::Display::fmt(e, f),
+            ConnErrorKind::Frame(_) => f.write_str("the peer sent a frame that is not allowed"),
+            ConnErrorKind::Hpack(_) => {
+                f.write_str("the peer sent a field block that cannot be decoded")
+            }
             ConnErrorKind::Protocol(v) => fmt::Display::fmt(v, f),
             ConnErrorKind::FlowControl => f.write_str("the peer broke flow control"),
             ConnErrorKind::StreamClosed { stream } => {
@@ -102,7 +106,15 @@ impl fmt::Display for ConnError {
     }
 }
 
-impl core::error::Error for ConnError {}
+impl core::error::Error for ConnError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match &self.kind {
+            ConnErrorKind::Frame(e) => Some(e),
+            ConnErrorKind::Hpack(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// Why the connection ended. `#[non_exhaustive]`.
 #[non_exhaustive]
@@ -175,6 +187,9 @@ pub enum Violation {
     UnsolicitedSettingsAck,
     /// A server sent `PRIORITY_UPDATE` (RFC 9218 section 7.1).
     PriorityUpdate,
+    /// A `GOAWAY` named a later stream than the one before it (RFC 9113
+    /// section 6.8).
+    GoAwayRaised,
 }
 
 impl fmt::Display for Violation {
@@ -196,37 +211,51 @@ impl fmt::Display for Violation {
             Self::PushPromise => f.write_str("a client sent PUSH_PROMISE"),
             Self::UnsolicitedSettingsAck => f.write_str("SETTINGS acknowledged without being sent"),
             Self::PriorityUpdate => f.write_str("a server sent PRIORITY_UPDATE"),
+            Self::GoAwayRaised => f.write_str("a GOAWAY took back what an earlier one said"),
         }
     }
 }
 
-/// A request the connection answered on its own, without the application:
-/// the stream was reset, or answered with a status, before any
-/// [`Event::Request`](super::Event::Request).
+/// A field section the connection refused, without the application: see
+/// [`Event::Rejected`](super::Event::Rejected).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
-    /// The request was malformed (RFC 9113 section 8.1.1): reset with
+    /// The message was malformed (RFC 9113 section 8.1.1): reset with
     /// `PROTOCOL_ERROR`.
     Malformed(Malformed),
-    /// The field section was over `SETTINGS_MAX_HEADER_LIST_SIZE`: answered
-    /// `431`.
+    /// The section was over this side's `SETTINGS_MAX_HEADER_LIST_SIZE`. A
+    /// server answers `431`. A client resets the stream with `PROTOCOL_ERROR`.
     HeadersTooLarge,
-    /// Over `SETTINGS_MAX_CONCURRENT_STREAMS`: reset with `REFUSED_STREAM`.
+    /// Server: over `SETTINGS_MAX_CONCURRENT_STREAMS`, reset with
+    /// `REFUSED_STREAM`.
     TooManyStreams,
-    /// Over the client stream's informational response cap: reset with `CANCEL`.
+    /// Client: over the stream's cap on informational responses, reset with
+    /// `CANCEL`.
     TooManyInterim,
 }
 
 impl core::fmt::Display for Rejection {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "HTTP/2 field section rejected: {self:?}")
+        f.write_str(match self {
+            Self::Malformed(_) => "the peer sent a malformed message",
+            Self::HeadersTooLarge => "a field section is over the size this side allows",
+            Self::TooManyStreams => "the peer opened more streams than this side allows",
+            Self::TooManyInterim => "the peer sent more interim responses than this side allows",
+        })
     }
 }
 
-impl core::error::Error for Rejection {}
+impl core::error::Error for Rejection {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Malformed(rule) => Some(rule),
+            _ => None,
+        }
+    }
+}
 
-/// What made a request or its trailers malformed. `#[non_exhaustive]`.
+/// What made a message malformed. `#[non_exhaustive]`.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Malformed {
@@ -278,4 +307,37 @@ pub enum Malformed {
     /// A `:protocol` (RFC 8441) on a request other than `CONNECT`, or one
     /// that is not a token.
     Protocol,
+}
+
+impl core::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::FieldName => "a field name is not a lowercase token",
+            Self::FieldValue => "a field value has a byte or whitespace that is not allowed",
+            Self::ConnectionSpecific => "a field belongs to one HTTP/1.1 connection",
+            Self::Te => "a te field other than trailers in a request",
+            Self::UnknownPseudo => "a pseudo-field is not known",
+            Self::PseudoOrder => "a pseudo-field is repeated or follows a regular field",
+            Self::MissingPseudo => "the pseudo-fields do not fit the method",
+            Self::Scheme => "the scheme is not http or https",
+            Self::Path => "the path is not a valid target",
+            Self::Authority => "the authority is malformed or named twice differently",
+            Self::PseudoInTrailers => "a pseudo-field in trailers",
+            Self::ForbiddenTrailer => "a field that trailers cannot carry",
+            Self::TrailersWithoutEnd => "a second field section that does not end the stream",
+            Self::ContentLength => "the content-length is invalid or does not match the body",
+            Self::Http(_) => "the head is not a valid HTTP request",
+            Self::Status => "the status is missing or not allowed there",
+            Self::Protocol => "the protocol of an extended CONNECT is not allowed there",
+        })
+    }
+}
+
+impl core::error::Error for Malformed {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Http(e) => Some(e),
+            _ => None,
+        }
+    }
 }

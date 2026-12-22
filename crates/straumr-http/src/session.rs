@@ -26,13 +26,14 @@ mod slots;
 pub(crate) use home::Home;
 
 use pipe::{Capacity, Expiry, IdleSince, Job, Line, Next};
-pub(crate) use pipe::{Entry, Head, Pipe, Progress, Reservation};
+pub(crate) use pipe::{Entry, Head, Progress, Reservation};
 pub(crate) use slots::{Slot, Slots};
 
 mod pipe {
     //! Admission to a connection, and a single-producer, single-reader
     //! response pipe.
     use super::*;
+    use crate::error::Evidence;
     use async_channel::Sender;
     use futures_util::task::AtomicWaker;
     use std::{
@@ -89,7 +90,7 @@ mod pipe {
         /// Settled here and not when the pump gets to answer it, so that a
         /// caller giving up in between cannot cost the connection.
         fn refuse(&mut self, job: &Job) {
-            job.place().pipe.dispatch.finish(Dispatch::NotSent);
+            job.place().pipe.progress.finish(Dispatch::NotSent);
             self.settle(job.place(), Stage::Free);
         }
         /// The pump has nothing left to wait for and only has to run to its
@@ -150,7 +151,7 @@ mod pipe {
             let refusal = if first.end.passed(now) {
                 Some(ErrorKind::TotalTimeout)
             } else if !shared.state.admits() {
-                Some(ErrorKind::NotSent)
+                Some(ErrorKind::ConnectionClosed)
             } else {
                 None
             };
@@ -319,7 +320,7 @@ mod pipe {
                 let mut shared = cap.lock();
                 match shared.settle(&self.0, Stage::Free) {
                     Stage::Waiting => {
-                        pipe.dispatch.finish(Dispatch::NotSent);
+                        pipe.progress.finish(Dispatch::NotSent);
                         let mut jobs = shared.queue.iter();
                         let at = jobs.position(|job| Arc::ptr_eq(job.place(), &self.0));
                         withdrawn = at.and_then(|at| shared.queue.remove(at));
@@ -353,7 +354,7 @@ mod pipe {
             limit: usize,
             single: Option<Retirement>,
             abandoned: Option<Retirement>,
-        ) -> Result<(Self, Reservation, Line)> {
+        ) -> (Self, Reservation, Line) {
             let cap = Arc::new(Capacity::default());
             cap.set_max(limit);
             cap.lock().abandoned = abandoned;
@@ -361,11 +362,12 @@ mod pipe {
             let line = Line {
                 cap: entry.capacity(),
             };
-            let reservation = entry.reserve().ok_or(Error::new(ErrorKind::NotSent))?;
+            // The request it was opened for, whatever the limit.
+            let reservation = entry.place(&mut entry.cap.lock());
             if let Some(reason) = single {
                 entry.cap.lock().state = ConnState::SingleUse(reason);
             }
-            Ok((entry, reservation, line))
+            (entry, reservation, line)
         }
         pub(super) fn capacity(&self) -> Arc<Capacity> {
             Arc::clone(&self.cap)
@@ -393,15 +395,17 @@ mod pipe {
             if shared.state != ConnState::Open || shared.used >= shared.max {
                 return None;
             }
+            Some(self.place(&mut shared))
+        }
+        fn place(&self, shared: &mut Shared) -> Reservation {
             shared.used += 1;
             shared.leases += 1;
             shared.made = shared.made.wrapping_add(1);
-            drop(shared);
-            Some(Reservation(Hold(Arc::new(Place {
+            Reservation(Hold(Arc::new(Place {
                 cap: self.capacity(),
                 pipe: Arc::default(),
                 stage: Mutex::new(Stage::Waiting),
-            }))))
+            })))
         }
     }
     impl Drop for Entry {
@@ -428,7 +432,7 @@ mod pipe {
             // Nobody may be left without an answer then.
             let requests: Vec<Request> = left
                 .into_iter()
-                .map(|job| job.reject(Error::new(ErrorKind::NotSent)))
+                .map(|job| job.reject(Error::new(ErrorKind::ConnectionClosed)))
                 .collect();
             drop(requests);
         }
@@ -442,7 +446,6 @@ mod pipe {
 
     pub(crate) struct Reservation(Hold);
     pub(crate) struct Head {
-        pub progress: Arc<Progress>,
         pub status: straumr_http_core::Status,
         pub headers: HeaderMap,
         pub request_headers: HeaderMap,
@@ -454,7 +457,11 @@ mod pipe {
             Arc::clone(&self.0.0)
         }
         /// What tells the caller how far the request came if it fails.
-        pub fn pipe(&self) -> Arc<Pipe> {
+        pub fn progress(&self) -> Arc<Progress> {
+            Arc::clone(&self.0.0.pipe.progress)
+        }
+        #[cfg(test)]
+        pub(super) fn pipe(&self) -> Arc<Pipe> {
             Arc::clone(&self.0.0.pipe)
         }
         pub async fn start(
@@ -479,7 +486,7 @@ mod pipe {
                 end,
             };
             if hold.0.cap.push(job).is_some() {
-                return Err(Error::new(ErrorKind::NotSent));
+                return Err(Error::new(ErrorKind::ConnectionClosed));
             }
             let head = rx
                 .recv()
@@ -514,7 +521,7 @@ mod pipe {
             &self.delivery.reply.pipe
         }
         pub(super) fn reject(self, error: Error) -> Request {
-            self.pipe().dispatch.finish(Dispatch::NotSent);
+            self.pipe().progress.finish(Dispatch::NotSent);
             let reply = self.delivery.release();
             drop(reply.tx.try_send(Err(error)));
             self.req
@@ -556,28 +563,108 @@ mod pipe {
         bytes: VecDeque<u8>,
         done: Option<Result<()>>,
     }
+    /// What is known of one exchange. The pump writes it down before it tells
+    /// the caller of a failure, or lets code of others run that can fail. So the
+    /// caller finds it here also if it gave up first, and no error has to be
+    /// believed about what it says of a request.
     #[derive(Default)]
     pub(crate) struct Progress {
         pub(crate) upload_complete: AtomicBool,
-        // Set as soon as it is certain. That nothing was sent is recorded
-        // wherever a request is refused or withdrawn from the queue.
-        outcome: std::sync::OnceLock<Dispatch>,
+        /// One lock: facts from two moments could together say something that
+        /// never was so.
+        record: Mutex<Record>,
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Record {
+        /// Set as soon as it is certain. That nothing was sent is recorded
+        /// wherever a request is refused or withdrawn from the queue.
+        dispatch: Option<Dispatch>,
+        begun: Option<Begun>,
+        /// A response head came, an interim one included.
+        answered: bool,
+        /// The peer gave its word that it did nothing with the request.
+        refused: bool,
+    }
+    #[derive(Clone, Copy)]
+    struct Begun {
+        stream: Option<StreamId>,
+        reused: bool,
+    }
+    impl Record {
+        /// Without a certain answer some of it may have been sent.
+        fn dispatch(&self) -> Dispatch {
+            self.dispatch.unwrap_or(Dispatch::MaybeSent)
+        }
     }
     impl Progress {
-        pub(crate) fn finish(&self, dispatch: Dispatch) {
-            self.outcome.get_or_init(|| dispatch);
+        fn lock(&self) -> std::sync::MutexGuard<'_, Record> {
+            // Nothing under the lock can panic halfway.
+            self.record.lock().unwrap_or_else(PoisonError::into_inner)
         }
-        pub(crate) fn failure(&self) -> Dispatch {
-            self.outcome.get().copied().unwrap_or(Dispatch::MaybeSent)
+        /// The first answer stays.
+        pub(crate) fn finish(&self, dispatch: Dispatch) {
+            self.lock().dispatch.get_or_insert(dispatch);
+        }
+        /// The transport took the last byte of the request.
+        pub(super) fn complete(&self) {
+            self.finish(Dispatch::Sent);
+            self.upload_complete.store(true, SeqCst);
+        }
+        /// Whoever waits for the head can give up before it comes, and still
+        /// learns the stream.
+        pub(super) fn begun(&self, stream: Option<StreamId>, reused: bool) {
+            self.lock().begun = Some(Begun { stream, reused });
+        }
+        pub(super) fn answered(&self) {
+            self.lock().answered = true;
+        }
+        #[cfg(test)]
+        pub(super) fn is_answered(&self) -> bool {
+            self.lock().answered
+        }
+        pub(super) fn refused(&self) {
+            self.lock().refused = true;
+        }
+        pub(crate) fn dispatch(&self) -> Dispatch {
+            self.lock().dispatch()
+        }
+        /// What an error of the call says that failed at the exchange `last`,
+        /// or before it had a connection, behind the redirects that `earlier`
+        /// ones gave.
+        pub(crate) fn evidence(
+            last: Option<&Self>,
+            earlier: &[Arc<Self>],
+        ) -> (Option<StreamId>, Evidence) {
+            let record = last.map_or_else(
+                || Record {
+                    dispatch: Some(Dispatch::NotSent),
+                    ..Record::default()
+                },
+                |progress| *progress.lock(),
+            );
+            let own = record.dispatch();
+            let redirected = !earlier.is_empty();
+            // An exchange that was answered was not without effect, whatever
+            // was seen of its last bytes.
+            let furthest = earlier
+                .iter()
+                .map(|progress| progress.dispatch().max(Dispatch::MaybeSent))
+                .fold(own, Dispatch::max);
+            let evidence = Evidence {
+                dispatch: furthest,
+                unprocessed: !redirected
+                    && !record.answered
+                    && (record.refused || own == Dispatch::NotSent),
+                reused: record.begun.map(|begun| begun.reused),
+                redirected,
+            };
+            (record.begun.and_then(|begun| begun.stream), evidence)
         }
     }
 
     #[derive(Default)]
-    pub(crate) struct Pipe {
-        pub(crate) dispatch: Arc<Progress>,
-        // Publish the stream to the caller as soon as it is assigned. The
-        // caller's total deadline can win before the response head arrives.
-        pub(crate) stream: std::sync::OnceLock<StreamId>,
+    pub(super) struct Pipe {
+        pub(crate) progress: Arc<Progress>,
         // Updated under data's lock. The pump only reads this as a snapshot.
         pub(super) buffered: AtomicUsize,
         pub(super) released: AtomicUsize,
@@ -713,6 +800,8 @@ struct Exchange<Upload> {
     idle_end: Deadline,
     answered: bool,
     stopped: bool,
+    /// The upload was going on when the connection stopped taking bytes.
+    cut: bool,
 }
 impl<Upload: Copy> Exchange<Upload> {
     fn new(
@@ -727,7 +816,7 @@ impl<Upload: Copy> Exchange<Upload> {
         // end of this request can mark it complete alongside Dispatch::Sent.
         // The shared queue can empty between chunks or after a refusal.
         job.pipe()
-            .dispatch
+            .progress
             .upload_complete
             .store(upload.is_none(), SeqCst);
         let left = job.req.body.length;
@@ -755,6 +844,7 @@ impl<Upload: Copy> Exchange<Upload> {
             idle_end: Deadline::after(now, cfg.idle_timeout),
             answered: false,
             stopped: false,
+            cut: false,
         }
     }
 
@@ -836,9 +926,7 @@ impl<Upload: Copy> Exchange<Upload> {
 
     fn written(&mut self, n: usize, idle_end: Deadline) {
         if self.span.advance(n) {
-            let progress = &self.job.pipe().dispatch;
-            progress.finish(Dispatch::Sent);
-            progress.upload_complete.store(true, SeqCst);
+            self.job.pipe().progress.complete();
         }
         // Other streams may have bytes before that last one. Only this upload
         // moves it back, so their traffic cannot hide a stall for long.
@@ -853,6 +941,7 @@ impl<Upload: Copy> Exchange<Upload> {
         protocol: Protocol,
         status: straumr_http_core::Status,
         headers: HeaderMap,
+        head_waits: bool,
     ) -> Result<Head> {
         // At most one head per exchange, so its channel always has room.
         if status.is_informational() || self.answered {
@@ -860,13 +949,14 @@ impl<Upload: Copy> Exchange<Upload> {
         }
         self.answered = true;
         self.success = status.class() == straumr_http_core::StatusClass::Success;
-        if self.uploading() && (self.waiting.is_some() || !self.success) {
+        // A request that is answered before its head is out stays unsent, body
+        // and all.
+        if head_waits || self.uploading() && (self.waiting.is_some() || !self.success) {
             self.upload = None;
             self.stopped = true;
             self.waiting = None;
         }
         Ok(Head {
-            progress: Arc::clone(&self.job.pipe().dispatch),
             status,
             headers,
             protocol,
@@ -915,7 +1005,11 @@ enum ExchangeEvent<'a> {
         end: bool,
     },
     End,
-    Failed(Error),
+    Failed {
+        error: Error,
+        /// The peer gave its word that it did nothing with the request.
+        refused: bool,
+    },
 }
 
 enum Step<'a, K> {
@@ -952,10 +1046,21 @@ trait Engine: Send + 'static {
     fn can_begin(&self) -> bool {
         true
     }
+    /// Some of the head of the one request on the wire has not gone out, and can
+    /// still be taken back.
+    fn head_waits(&self) -> bool {
+        false
+    }
     fn stop_upload(&mut self) {}
     fn release(&mut self, _key: Self::Key, _n: usize) {}
     fn feed(&mut self, bytes: &[u8], idle: bool, now: Instant) -> Result<usize>;
-    fn poll(&mut self, idle: bool) -> Result<Step<'_, Self::Key>>;
+    /// `seen` hears of every response head, before anything is done with it that
+    /// can fail or take its time.
+    fn poll<'a>(
+        &'a mut self,
+        idle: bool,
+        seen: &mut dyn FnMut(Self::Key),
+    ) -> Result<Step<'a, Self::Key>>;
     // `excess`: the last read holds bytes `feed` has not taken yet.
     fn response_end(&mut self, _excess: bool) -> Result<Option<Retirement>> {
         Ok(None)
@@ -975,8 +1080,8 @@ trait Engine: Send + 'static {
     fn consume(&mut self, n: usize, now: Instant);
 }
 
-fn request_path(request: &Request) -> &str {
-    &request.url[url::Position::BeforePath..url::Position::AfterQuery]
+pub(crate) fn request_path(url: &Url) -> &str {
+    &url[url::Position::BeforePath..url::Position::AfterQuery]
 }
 
 fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
@@ -995,9 +1100,31 @@ struct Session<E: Engine> {
     cap: Arc<Capacity>,
     idle_since: Option<IdleSince>,
     turn: Option<E::Key>,
+    /// A request has begun here before.
+    served: bool,
+    /// Requests whose exchange is over while their last bytes still wait in the
+    /// output queue.
+    departed: Vec<(WriteSpan, Arc<Progress>)>,
+    /// Why the connection takes no more bytes. An answer can have arrived
+    /// before that: a server may refuse an upload and close. So what lies ready
+    /// is still read, and nothing is written any more.
+    dead: Option<Error>,
 }
 
 impl<E: Engine> Session<E> {
+    fn new(wire: E, cfg: Arc<Settings>, cap: Arc<Capacity>) -> Self {
+        Self {
+            wire: Box::new(wire),
+            active: BTreeMap::new(),
+            cfg,
+            cap,
+            idle_since: None,
+            turn: None,
+            served: false,
+            departed: Vec::new(),
+            dead: None,
+        }
+    }
     fn update_capacity(&self) {
         self.cap.set_max(self.wire.limit());
     }
@@ -1029,9 +1156,8 @@ impl<E: Engine> Session<E> {
                 return;
             }
         };
-        if let Some(stream) = E::stream(key) {
-            job.pipe().stream.get_or_init(|| stream);
-        }
+        let reused = std::mem::replace(&mut self.served, true);
+        job.pipe().progress.begun(E::stream(key), reused);
         let span = WriteSpan {
             ahead,
             end: upload.is_none().then(|| self.wire.output().len()),
@@ -1063,9 +1189,12 @@ impl<E: Engine> Session<E> {
         if let Some(x) = self.active.remove(&key) {
             let result = if result.is_ok()
                 && x.success
-                && !x.job.pipe().dispatch.upload_complete.load(SeqCst)
+                && !x.job.pipe().progress.upload_complete.load(SeqCst)
             {
-                Err(Error::new(ErrorKind::Upload))
+                Err(match &self.dead {
+                    Some(dead) if x.cut => Error::with_source(ErrorKind::Upload, dead.clone()),
+                    _ => Error::new(ErrorKind::Upload),
+                })
             } else {
                 result
             };
@@ -1079,7 +1208,13 @@ impl<E: Engine> Session<E> {
             // A local HTTP/2 reset appends to the queue. Its HEADERS can
             // still go out, even when no byte of this stream has gone yet.
             if !x.span.started && self.wire.output().is_empty() {
-                x.job.pipe().dispatch.finish(Dispatch::NotSent);
+                x.job.pipe().progress.finish(Dispatch::NotSent);
+            }
+            // The next exchange shares the queue, so these bytes still go out.
+            let shared = self.wire.exclusive().is_none();
+            if shared && x.span.end.is_some() && !self.wire.output().is_empty() {
+                let progress = Arc::clone(&x.job.pipe().progress);
+                self.departed.push((x.span, progress));
             }
             x.job.delivery.finish(head, x.answered, result);
         }
@@ -1101,7 +1236,13 @@ impl<E: Engine> Session<E> {
 
     fn drain(&mut self, now: Instant, excess: bool) -> Result<()> {
         loop {
-            let (key, event) = match self.wire.poll(self.active.is_empty())? {
+            let active = &self.active;
+            let mut seen = |key: E::Key| {
+                if let Some(x) = active.get(&key) {
+                    x.job.pipe().progress.answered();
+                }
+            };
+            let (key, event) = match self.wire.poll(active.is_empty(), &mut seen)? {
                 Step::NeedInput => break,
                 Step::Retire(reason) => {
                     self.cap.drain(reason);
@@ -1129,7 +1270,8 @@ impl<E: Engine> Session<E> {
                     headers,
                     end,
                 } => {
-                    let head = x.head(E::PROTOCOL, status, headers)?;
+                    let waits = self.wire.head_waits();
+                    let head = x.head(E::PROTOCOL, status, headers, waits)?;
                     if x.stopped {
                         self.wire.stop_upload();
                     }
@@ -1149,7 +1291,10 @@ impl<E: Engine> Session<E> {
                     None
                 }
                 ExchangeEvent::End => None,
-                ExchangeEvent::Failed(error) => {
+                ExchangeEvent::Failed { error, refused } => {
+                    if refused {
+                        x.job.pipe().progress.refused();
+                    }
                     self.end(key, None, Err(error));
                     continue;
                 }
@@ -1226,7 +1371,11 @@ impl<E: Engine> Session<E> {
     /// What begins here begins `now`.
     fn judge(&mut self, asked: Instant, now: Instant) -> Result<Verdict> {
         let queued = self.wire.output().len();
-        let mut next = self.wire.tick(asked, now)?;
+        // No ping can go out on a dead connection, and none be answered.
+        let mut next = match self.dead {
+            Some(_) => Deadline::NEVER,
+            None => self.wire.tick(asked, now)?,
+        };
         let mut failed = Vec::new();
         for (&key, x) in &self.active {
             let (end, kind) = x.patience();
@@ -1285,6 +1434,74 @@ impl<E: Engine> Session<E> {
         changed
     }
 
+    /// The transport took `n` bytes of the output queue.
+    fn written(&mut self, n: usize, now: Instant) {
+        let idle_end = Deadline::after(now, self.cfg.idle_timeout);
+        for x in self.active.values_mut() {
+            x.written(n, idle_end);
+        }
+        self.departed.retain_mut(|(span, progress)| {
+            let complete = span.advance(n);
+            if complete {
+                progress.complete();
+            }
+            !complete
+        });
+        self.wire.consume(n, now);
+        self.io_progress(now);
+    }
+
+    /// The hook of a forward proxy, before the head goes out.
+    fn before_write(&mut self) -> Result<()> {
+        self.wire.before_write().map_err(|e| {
+            let started = self
+                .wire
+                .exclusive()
+                .and_then(|(key, _)| self.active.get(&key))
+                .is_some_and(|x| x.span.started);
+            if started {
+                Error::with_source(ErrorKind::Transport, e)
+            } else {
+                e
+            }
+        })
+    }
+
+    /// The request that has the wire to itself is answered, out of time or given
+    /// up, and no more of it may go out. Several requests share the output queue of
+    /// HTTP/2, where what is in it cannot be taken back.
+    fn withdrawn(&self, now: Instant) -> bool {
+        self.wire.exclusive().is_some_and(|(key, _)| {
+            self.active
+                .get(&key)
+                .is_none_or(|x| x.job.end.passed(now) || x.job.pipe().cancel.load(SeqCst))
+        })
+    }
+
+    fn die(&mut self, error: io::Error) {
+        for x in self.active.values_mut() {
+            x.cut = x.uploading() && !x.stopped && x.waiting.is_none();
+        }
+        self.cap.drain(Retirement::Failure);
+        self.dead = Some(Error::with_source(ErrorKind::Transport, error));
+    }
+
+    /// The peer sends no more: an idle close, the end of a body that goes on
+    /// until then, or something is missing.
+    fn ended(&mut self, now: Instant) -> Result<()> {
+        let fed = self.received(&[], now);
+        if fed.is_ok() {
+            self.cap.drain(Retirement::PeerClosed);
+        }
+        match (fed, self.dead.take()) {
+            (Err(e), Some(_)) if e.kind() != ErrorKind::Truncated => Err(e),
+            (_, Some(_)) | (Ok(()), None) if self.active.is_empty() => Ok(()),
+            (_, Some(dead)) => Err(dead),
+            (Ok(()), None) => Err(Error::new(ErrorKind::Truncated)),
+            (Err(e), None) => Err(e),
+        }
+    }
+
     fn readable(&self) -> bool {
         self.wire.exclusive().is_none_or(|(key, limit)| {
             self.active
@@ -1340,16 +1557,9 @@ fn launch<E: Engine>(
     clock: Arc<dyn Clock>,
     single: Option<Retirement>,
 ) -> Result<(Entry, Reservation)> {
-    let (entry, reservation, line) = Entry::open(wire.limit(), single, E::RESET)?;
+    let (entry, reservation, line) = Entry::open(wire.limit(), single, E::RESET);
     slot.serve(entry.capacity());
-    let session = Session {
-        wire: Box::new(wire),
-        active: BTreeMap::new(),
-        cfg,
-        cap: entry.capacity(),
-        idle_since: None,
-        turn: None,
-    };
+    let session = Session::new(wire, cfg, entry.capacity());
     let work = Pump {
         line,
         session,
@@ -1399,92 +1609,75 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 .readable()
                 .then(|| Pin::new(&mut *io).poll_read(cx, &mut buf));
             let now = clock.now();
-            if let Some(read) = read {
-                match read {
-                    Poll::Ready(Ok(n)) => {
-                        s.received(&buf[..n], now)?;
-                        if n == 0 {
-                            s.cap.drain(Retirement::PeerClosed);
-                            // An idle close or the end of a close-delimited body.
-                            return Poll::Ready(if s.active.is_empty() {
-                                Ok(())
-                            } else {
-                                Err(Error::new(ErrorKind::Truncated))
-                            });
-                        }
-                        progress = true;
-                    }
-                    Poll::Ready(Err(e)) => {
-                        return Poll::Ready(Err(Error::with_source(
-                            crate::ErrorKind::Transport,
-                            e,
-                        )));
-                    }
-                    Poll::Pending => {}
+            match read {
+                Some(Poll::Ready(Ok(0))) => return Poll::Ready(s.ended(now)),
+                Some(Poll::Ready(Ok(n))) => {
+                    s.received(&buf[..n], now)?;
+                    progress = true;
                 }
+                Some(Poll::Ready(Err(e))) => {
+                    let broken = s.dead.take();
+                    return Poll::Ready(Err(
+                        broken.unwrap_or_else(|| Error::with_source(ErrorKind::Transport, e))
+                    ));
+                }
+                Some(Poll::Pending) => {
+                    if let Some(dead) = s.dead.take() {
+                        return Poll::Ready(Err(dead));
+                    }
+                }
+                // The caller has to read first, which wakes the pump.
+                None => {}
             }
             // An upload that was refused dropped its reader, which is one of
             // the caller's too.
             progress |= s.take(clock.now());
-            progress |= s.uploads(cx, &|| clock.now());
-            if !s.wire.output().is_empty() {
-                s.wire.before_write().map_err(|e| {
-                    if s.wire
-                        .exclusive()
-                        .and_then(|(key, _)| s.active.get(&key))
-                        .is_some_and(|x| x.span.started)
-                    {
-                        Error::with_source(ErrorKind::Transport, e)
-                    } else {
-                        e
+            if s.dead.is_none() {
+                progress |= s.uploads(cx, &|| clock.now());
+                if !s.wire.output().is_empty() {
+                    s.before_write()?;
+                    // The caller's reader and the hook can take their time.
+                    if s.withdrawn(clock.now()) {
+                        continue;
                     }
-                })?;
-                match Pin::new(&mut *io).poll_write(cx, s.wire.output()) {
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero).into()));
-                    }
-                    Poll::Ready(Err(e)) => {
-                        // A layered transport can accept plaintext and then
-                        // fail flushing the record within this same call.
-                        let offered = s.wire.output().len();
-                        for x in s.active.values() {
-                            if x.span.ahead < offered {
-                                x.job.pipe().dispatch.finish(Dispatch::MaybeSent);
+                    match Pin::new(&mut *io).poll_write(cx, s.wire.output()) {
+                        Poll::Ready(Ok(0)) => {
+                            s.die(io::ErrorKind::WriteZero.into());
+                            continue;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            // A layered transport can accept plaintext and then
+                            // fail flushing the record within this same call.
+                            let offered = s.wire.output().len();
+                            for x in s.active.values() {
+                                if x.span.ahead < offered {
+                                    x.job.pipe().progress.finish(Dispatch::MaybeSent);
+                                }
                             }
+                            s.die(e);
+                            continue;
                         }
-                        return Poll::Ready(Err(Error::with_source(
-                            crate::ErrorKind::Transport,
-                            e,
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        let now = clock.now();
-                        let idle_end = Deadline::after(now, s.cfg.idle_timeout);
-                        for x in s.active.values_mut() {
-                            x.written(n, idle_end);
+                        Poll::Ready(Ok(n)) => {
+                            s.written(n, clock.now());
+                            flush = true;
+                            progress = true;
                         }
-                        s.wire.consume(n, now);
-                        flush = true;
-                        progress = true;
-                        s.io_progress(now);
+                        Poll::Pending => {}
                     }
-                    Poll::Pending => {}
                 }
-            }
-            if flush && s.wire.output().is_empty() {
-                match Pin::new(&mut *io).poll_flush(cx) {
-                    Poll::Ready(Ok(())) => {
-                        flush = false;
-                        // The answer to it can be ready to read.
-                        progress = true;
+                if flush && s.wire.output().is_empty() {
+                    match Pin::new(&mut *io).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => {
+                            flush = false;
+                            // The answer to it can be ready to read.
+                            progress = true;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            s.die(e);
+                            continue;
+                        }
+                        Poll::Pending => {}
                     }
-                    Poll::Ready(Err(e)) => {
-                        return Poll::Ready(Err(Error::with_source(
-                            crate::ErrorKind::Transport,
-                            e,
-                        )));
-                    }
-                    Poll::Pending => {}
                 }
             }
             // Not before everything that was ready is done, but once in every
@@ -1512,7 +1705,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     });
     for x in std::mem::take(&mut s.active).into_values() {
         if !x.span.started {
-            x.job.pipe().dispatch.finish(Dispatch::NotSent);
+            x.job.pipe().progress.finish(Dispatch::NotSent);
         }
         x.job.delivery.finish(None, x.answered, result.clone());
     }
@@ -1521,14 +1714,15 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        pipe::{Place, Stage},
+        pipe::{Pipe, Place, Stage},
         *,
     };
+    use crate::error::Evidence;
 
     #[test]
     fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         for reason in [Retirement::ForwardProxy, Retirement::ReuseDisabled] {
-            let (entry, reservation, _line) = Entry::open(3, Some(reason), None).unwrap();
+            let (entry, reservation, _line) = Entry::open(3, Some(reason), None);
             let cap = entry.capacity();
             assert!(entry.reserve().is_none());
             // Looking at an empty queue does not use up the one request.
@@ -1541,7 +1735,7 @@ mod tests {
             assert_eq!(cap.close(Retirement::Failure).0, Some(reason));
             assert_eq!(cap.close(Retirement::Failure).0, None);
         }
-        let (entry, reservation, _line) = Entry::open(2, None, None).unwrap();
+        let (entry, reservation, _line) = Entry::open(2, None, None);
         let cap = entry.capacity();
         assert!(entry.reserve().is_some());
         cap.drain(Retirement::GoAway);
@@ -1574,16 +1768,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.limits.h2_streams = 1;
         let cfg = Settings::new(cfg).unwrap();
-        let wire = Box::new(engine(&cfg, now));
-        let (entry, first, line) = Entry::open(wire.limit(), None, E::RESET).unwrap();
-        let session = Session {
-            wire,
-            cfg: Arc::new(cfg),
-            cap: entry.capacity(),
-            active: BTreeMap::new(),
-            turn: None,
-            idle_since: None,
-        };
+        let wire = engine(&cfg, now);
+        let (entry, first, line) = Entry::open(wire.limit(), None, E::RESET);
+        let session = Session::new(wire, Arc::new(cfg), entry.capacity());
         let slot = Slots::new(1).claim().unwrap();
         slot.serve(entry.capacity());
         let work = Pump {
@@ -1810,8 +1997,8 @@ mod tests {
             Body::stream(futures_lite::io::Cursor::new(b"a"), Some(1)),
         ] {
             let mut call = w.sent(reservation, body);
-            assert!(call.pipe.dispatch.upload_complete.load(SeqCst));
-            assert_eq!(call.pipe.dispatch.failure(), Dispatch::Sent);
+            assert!(call.pipe.progress.upload_complete.load(SeqCst));
+            assert_eq!(call.pipe.progress.dispatch(), Dispatch::Sent);
             assert!(!w.released_first(&mut call, |w| {
                 w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
             }));
@@ -1822,7 +2009,7 @@ mod tests {
         // Without a length only the reader's end is the end.
         let body = Body::stream(futures_lite::io::Cursor::new(b"a"), None);
         let call = w.sent(reservation, body);
-        assert!(!call.pipe.dispatch.upload_complete.load(SeqCst));
+        assert!(!call.pipe.progress.upload_complete.load(SeqCst));
     }
 
     /// The reader is done before the transport is. Until then the upload can
@@ -1858,8 +2045,8 @@ mod tests {
         }));
         assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
         assert!(w.work.session.wire.output().is_empty());
-        assert!(!call.pipe.dispatch.upload_complete.load(SeqCst));
-        assert_eq!(call.pipe.dispatch.failure(), Dispatch::MaybeSent);
+        assert!(!call.pipe.progress.upload_complete.load(SeqCst));
+        assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
     }
 
     #[test]
@@ -1883,7 +2070,7 @@ mod tests {
         assert!(s.uploads(&mut cx, &|| w.now));
         assert_eq!(s.wire.output(), b"\0\0\x04\0\x01\0\0\0\x01defg");
         // One byte short of the end is not the end.
-        let progress = Arc::clone(&call.pipe.dispatch);
+        let progress = Arc::clone(&call.pipe.progress);
         let x = s.active.values_mut().next().unwrap();
         x.head_end = Deadline::NEVER;
         x.span.ahead = 0;
@@ -1896,7 +2083,7 @@ mod tests {
         assert!(x.span.end.is_some());
         x.written(1, Deadline::NEVER);
         assert!(progress.upload_complete.load(SeqCst));
-        assert_eq!(progress.failure(), Dispatch::Sent);
+        assert_eq!(progress.dispatch(), Dispatch::Sent);
     }
 
     #[test]
@@ -1919,8 +2106,8 @@ mod tests {
         assert!(x.stopped && x.tail > 0);
         x.written(n, Deadline::NEVER);
         assert!(!x.uploading());
-        assert!(!call.pipe.dispatch.upload_complete.load(SeqCst));
-        assert_eq!(call.pipe.dispatch.failure(), Dispatch::MaybeSent);
+        assert!(!call.pipe.progress.upload_complete.load(SeqCst));
+        assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
     }
 
     #[test]
@@ -1934,7 +2121,7 @@ mod tests {
         };
         assert_eq!(call.place.stage(), Stage::Free);
         assert!(poll(&mut call.sending).is_pending(), "told too early");
-        assert_eq!(call.pipe.dispatch.failure(), Dispatch::NotSent);
+        assert_eq!(call.pipe.progress.dispatch(), Dispatch::NotSent);
         assert!(w.entry.idle());
         drop(job.reject(error));
         assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
@@ -2001,7 +2188,7 @@ mod tests {
             }));
             let (head, reader) = answer.unwrap_or_else(|| call.answer().unwrap());
             assert_eq!(head.status.as_u16(), 200);
-            assert_eq!(call.pipe.dispatch.failure(), Dispatch::Sent);
+            assert_eq!(call.pipe.progress.dispatch(), Dispatch::Sent);
             let (body, end) = read(reader);
             assert_eq!(body.len(), n);
             assert_eq!(Error::from(end.unwrap_err()).kind(), ErrorKind::Protocol);
@@ -2026,8 +2213,8 @@ mod tests {
         let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(work)));
         assert!(lost.is_err());
         for mut call in waiting {
-            assert_eq!(call.refusal(), ErrorKind::NotSent);
-            assert_eq!(call.pipe.dispatch.failure(), Dispatch::NotSent);
+            assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
+            assert_eq!(call.pipe.progress.dispatch(), Dispatch::NotSent);
         }
         assert_eq!(entry.capacity().close(Retirement::GoAway).0, None);
         assert_eq!(entry.counts(), (0, 0));
@@ -2046,8 +2233,8 @@ mod tests {
         let Poll::Ready(Err(error)) = poll(&mut late) else {
             panic!("an answer")
         };
-        assert_eq!(error.kind(), ErrorKind::NotSent);
-        assert_eq!(pipe.dispatch.failure(), Dispatch::NotSent);
+        assert_eq!(error.kind(), ErrorKind::ConnectionClosed);
+        assert_eq!(pipe.progress.dispatch(), Dispatch::NotSent);
     }
 
     /// Otherwise a reader that panics as it drops would free the place while
@@ -2080,7 +2267,7 @@ mod tests {
             } else {
                 drop(w.queue(reservation, Deadline::NEVER, Body::empty()));
             }
-            assert_eq!(pipe.dispatch.failure(), Dispatch::NotSent);
+            assert_eq!(pipe.progress.dispatch(), Dispatch::NotSent);
             assert!(w.entry.idle());
             assert!(!w.work.session.take(w.now), "the queue is empty");
             reservation = w.entry.reserve().unwrap();
@@ -2105,7 +2292,7 @@ mod tests {
             let pipe = Arc::clone(&call.pipe);
             drop((reader, call));
             assert!(w.entry.leaving());
-            assert_eq!(pipe.dispatch.failure(), Dispatch::Sent);
+            assert_eq!(pipe.progress.dispatch(), Dispatch::Sent);
             assert_eq!(w.work.session.tick(w.now).unwrap(), None);
             let reason = w.entry.capacity().close(Retirement::PoolDropped).0;
             assert_eq!(reason, Some(Retirement::Http1Reset));
@@ -2165,8 +2352,8 @@ mod tests {
             drop(work.session.tick(now));
         }));
         assert!(lost.is_err());
-        assert_eq!(call.refusal(), ErrorKind::NotSent);
-        assert_eq!(call.pipe.dispatch.failure(), Dispatch::NotSent);
+        assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
+        assert_eq!(call.pipe.progress.dispatch(), Dispatch::NotSent);
         assert!(entry.leaving());
     }
 
@@ -2188,7 +2375,7 @@ mod tests {
         assert!(!s.take(w.now), "there is no room for it yet");
         s.cap.drain(Retirement::GoAway);
         assert!(s.take(w.now));
-        assert_eq!(call.refusal(), ErrorKind::NotSent);
+        assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
         assert_eq!(s.active.len(), 1);
     }
 
@@ -2199,7 +2386,7 @@ mod tests {
         w.work.session.wire.use_up();
         let mut call = w.queue(first, Deadline::NEVER, Body::empty());
         assert!(w.released_first(&mut call, |w| assert!(w.work.session.take(w.now))));
-        assert_eq!(call.refusal(), ErrorKind::NotSent);
+        assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
         assert!(w.entry.leaving());
         let reason = w.entry.capacity().close(Retirement::PoolDropped).0;
         assert_eq!(reason, Some(Retirement::StreamsExhausted));
@@ -2241,7 +2428,7 @@ mod tests {
         fn feed(&mut self, bytes: &[u8], _: bool, _: Instant) -> Result<usize> {
             Ok(bytes.len())
         }
-        fn poll(&mut self, _: bool) -> Result<Step<'_, ()>> {
+        fn poll<'a>(&'a mut self, _: bool, _: &mut dyn FnMut(())) -> Result<Step<'a, ()>> {
             Ok(Step::NeedInput)
         }
         fn output(&self) -> &[u8] {
@@ -2256,16 +2443,9 @@ mod tests {
         let timeout = cfg.idle_pool.unwrap().timeout.get();
         let start = Instant::now();
         let step = Duration::from_secs(1);
-        let wire = Box::new(http1::H1Engine::new(&cfg, None));
-        let (entry, first, _line) = Entry::open(wire.limit(), None, None).unwrap();
-        let mut s = Session {
-            wire,
-            cfg,
-            cap: entry.capacity(),
-            active: BTreeMap::new(),
-            turn: None,
-            idle_since: None,
-        };
+        let wire = http1::H1Engine::new(&cfg, None);
+        let (entry, first, _line) = Entry::open(wire.limit(), None, None);
+        let mut s = Session::new(wire, cfg, entry.capacity());
         // Nothing to expire while the first caller holds the connection. Its
         // reservation is dropped unused, and only then does the time run.
         let until = |at: Instant| Some(Deadline::at(at));
@@ -2335,6 +2515,20 @@ mod tests {
         flushes: bool,
         /// Becomes input with the next flush.
         behind_flush: Option<Vec<u8>>,
+        /// The next write or flush fails for good, and these are input by then.
+        breaks: Option<Vec<Vec<u8>>>,
+        broke: bool,
+    }
+    impl Scripted {
+        fn broken(&mut self) -> io::Result<()> {
+            assert!(!self.broke, "written to after a failure");
+            let Some(parts) = self.breaks.take() else {
+                return Ok(());
+            };
+            self.input.extend(parts);
+            self.broke = true;
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
     }
     impl Clock for Script {
         fn now(&self) -> Instant {
@@ -2384,6 +2578,7 @@ mod tests {
             if !s.writes {
                 return Poll::Pending;
             }
+            s.broken()?;
             s.output.extend_from_slice(bytes);
             Poll::Ready(Ok(bytes.len()))
         }
@@ -2392,6 +2587,7 @@ mod tests {
             if !s.flushes {
                 return Poll::Pending;
             }
+            s.broken()?;
             let behind = s.behind_flush.take();
             s.input.extend(behind);
             Poll::Ready(Ok(()))
@@ -2404,14 +2600,21 @@ mod tests {
         entry: Entry,
         pump: Pin<Box<dyn Future<Output = ()> + Send>>,
         script: Script,
+        done: bool,
+        /// Whether anything has woken the pump since its last turn began.
+        woken: Arc<Woken>,
     }
     impl Pumped {
         /// One poll. Returns whether the pump asked for another by itself.
         fn turn(&mut self) -> bool {
-            let woken = Arc::new(Woken::default());
-            let waker = Arc::clone(&woken).into();
-            let done = self.pump.as_mut().poll(&mut Context::from_waker(&waker));
-            done.is_pending() && woken.0.load(SeqCst)
+            if self.done {
+                return false;
+            }
+            self.woken = Arc::default();
+            let waker = Arc::clone(&self.woken).into();
+            let pump = self.pump.as_mut();
+            self.done = pump.poll(&mut Context::from_waker(&waker)).is_ready();
+            !self.done && self.woken.0.load(SeqCst)
         }
         fn run(&mut self) {
             while self.turn() {}
@@ -2449,6 +2652,8 @@ mod tests {
             writes: true,
             flushes: true,
             behind_flush: None,
+            breaks: None,
+            broke: false,
         })));
         work.io = Box::new(script.clone());
         let pump = Box::pin(pump(work, Arc::new(script.clone())));
@@ -2456,6 +2661,8 @@ mod tests {
             entry,
             pump,
             script,
+            done: false,
+            woken: Arc::default(),
         };
         (pumped, call)
     }
@@ -2604,7 +2811,7 @@ mod tests {
         p.run();
         assert!(!p.output().windows(4).any(|w| w == b"defg"));
         assert!(call.answer().is_err());
-        assert_eq!(call.pipe.dispatch.failure(), Dispatch::MaybeSent);
+        assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
     }
 
     #[test]
@@ -2646,7 +2853,7 @@ mod tests {
         p.run();
         assert!(!p.output().windows(4).any(|w| w == b"defg"));
         assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
-        assert_eq!(call.pipe.dispatch.failure(), Dispatch::MaybeSent);
+        assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
     }
 
     /// The total runs out while the caller's own reader is asked.
@@ -2672,8 +2879,9 @@ mod tests {
         let (mut p, mut call) = pumped(h1, Duration::from_secs(5), body);
         assert!(script.set(p.script.clone()).is_ok());
         p.run();
-        assert!(!p.output().contains(&b'~'));
+        assert_eq!(p.output(), b"", "nor is the head before it");
         assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
+        assert_eq!(call.pipe.progress.dispatch(), Dispatch::NotSent);
     }
 
     /// The time for the answer runs from when the ping is made, and again from
@@ -2735,8 +2943,8 @@ mod tests {
             if ready {
                 assert_eq!(call.place.stage(), Stage::Admitted);
             } else {
-                assert_eq!(call.refusal(), ErrorKind::NotSent);
-                assert_eq!(call.pipe.dispatch.failure(), Dispatch::NotSent);
+                assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
+                assert_eq!(call.pipe.progress.dispatch(), Dispatch::NotSent);
             }
         }
     }
@@ -2793,23 +3001,261 @@ mod tests {
         assert_eq!(take(&mut reader, n).unwrap(), vec![b'x'; n]);
     }
 
+    fn evidence(call: &Call) -> Evidence {
+        Progress::evidence(Some(&call.pipe.progress), &[]).1
+    }
+
+    /// A server that refuses an upload may answer and close. The write that
+    /// finds out comes after the read that found nothing yet.
+    #[test]
+    fn an_answer_that_came_before_the_connection_broke_is_read() {
+        let refusal: &[&[u8]] = &[
+            b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nn",
+            b"o",
+        ];
+        let ending: &[&[u8]] = &[b"HTTP/1.1 413 Content Too Large\r\n\r\nno", b""];
+        let torn: &[&[u8]] = &[refusal[0], b""];
+        for (parts, whole) in [
+            (refusal, true),
+            (ending, true),
+            (&refusal[..1], false),
+            (torn, false),
+        ] {
+            let body = Body::bytes(vec![b'x'; BODY_BLOCK * 4]);
+            let (mut p, mut call) = pumped(h1, Duration::MAX, body);
+            p.script.0.lock().unwrap().breaks =
+                Some(parts.iter().map(|part| part.to_vec()).collect());
+            p.run();
+            let (head, mut reader) = call.answer().unwrap();
+            assert_eq!(head.status.as_u16(), 413);
+            if whole {
+                assert_eq!(take(&mut reader, 2).unwrap(), b"no");
+                assert_eq!(read(reader).1.unwrap(), 0);
+            } else {
+                assert_eq!(take(&mut reader, 1).unwrap(), b"n");
+                let error = take(&mut reader, 1).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Transport);
+                let cause = std::error::Error::source(&error).unwrap();
+                let cause = cause.downcast_ref::<io::Error>().unwrap();
+                assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+            }
+            assert!(p.output().is_empty(), "nothing is written after a failure");
+            assert_eq!(evidence(&call).dispatch, Dispatch::MaybeSent);
+            assert!(p.entry.reserve().is_none());
+        }
+    }
+
+    /// With more of an answer than there is room for, the rest waits for the
+    /// caller, and each read of it wakes the pump.
+    #[test]
+    fn an_answer_on_a_broken_connection_waits_for_its_reader() {
+        let n = crate::limits::H1_READ_AHEAD * 2;
+        let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n").into_bytes();
+        answer.resize(answer.len() + n, b'a');
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        {
+            let mut script = p.script.0.lock().unwrap();
+            // The request is out, and only the flush fails.
+            script.flushes = false;
+        }
+        p.run();
+        {
+            let mut script = p.script.0.lock().unwrap();
+            script.flushes = true;
+            script.breaks = Some(vec![answer]);
+        }
+        p.run();
+        let (_, mut reader) = call.answer().unwrap();
+        assert!(!p.script.0.lock().unwrap().input.is_empty());
+        for _ in 0..n / 1024 {
+            assert_eq!(take(&mut reader, 1024).unwrap(), [b'a'; 1024]);
+            assert!(p.done || p.woken.0.load(SeqCst));
+            p.run();
+        }
+        let (rest, end) = read(reader);
+        assert_eq!((rest.len(), end.unwrap()), (n % 1024, n % 1024));
+        assert_eq!(evidence(&call).dispatch, Dispatch::Sent);
+    }
+
+    /// Every stream gets what arrived for it.
+    #[test]
+    fn each_stream_of_a_broken_connection_ends_for_itself() {
+        let (mut p, mut first) = pumped(h2, Duration::MAX, Body::bytes(b"abcdefg"));
+        p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
+        p.run();
+        p.entry.capacity().set_max(3);
+        let others = [(); 2].map(|()| p.entry.reserve().unwrap());
+        let [mut second, mut late] =
+            others.map(|place| queued(place, Deadline::NEVER, Body::empty()));
+        // `:status: 200` for the first and no more, `:status: 204` for the
+        // second, whose own HEADERS were in the write that failed.
+        p.script.0.lock().unwrap().breaks = Some(vec![
+            [&H2_HEAD[..], &[0, 0, 0, 0, 1, 0, 0, 0, 1]].concat(),
+            vec![0, 0, 1, 1, 5, 0, 0, 0, 3, 0x89],
+        ]);
+        p.run();
+        let (_, reader) = first.answer().unwrap();
+        let error = Error::from(read(reader).1.unwrap_err());
+        assert_eq!(error.kind(), ErrorKind::Upload);
+        let cause = std::error::Error::source(&error).unwrap();
+        let cause = cause.downcast_ref::<Error>().unwrap();
+        assert_eq!(cause.kind(), ErrorKind::Transport);
+        assert_eq!(second.answer().unwrap().0.status.as_u16(), 204);
+        assert_eq!(late.refusal(), ErrorKind::ConnectionClosed);
+        assert!(evidence(&late).unprocessed);
+        assert!(!evidence(&second).unprocessed);
+        assert_eq!(evidence(&second).reused, Some(true));
+        assert_eq!(evidence(&first).reused, Some(false));
+    }
+
+    /// The caller has the answer and goes on, to the target of a redirect for
+    /// one. The request was sent all the same.
+    #[test]
+    fn a_request_is_sent_with_its_last_byte_also_when_its_exchange_is_over() {
+        let (mut w, first) = wired(h2);
+        w.received(&SETTINGS).unwrap();
+        let mut call = w.queue(first, Deadline::NEVER, Body::bytes(b"abc"));
+        let s = &mut w.work.session;
+        assert!(s.take(w.now));
+        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
+            w.now
+        });
+        let n = s.wire.output().len();
+        s.written(n - 1, w.now);
+        // `:status: 303`, and the end of the stream.
+        w.received(b"\0\0\x05\x01\x05\0\0\0\x01\x08\x03303")
+            .unwrap();
+        drop(call.answer().unwrap());
+        assert_eq!(evidence(&call).dispatch, Dispatch::MaybeSent);
+        w.work.session.written(1, w.now);
+        assert_eq!(evidence(&call).dispatch, Dispatch::Sent);
+        assert!(w.work.session.departed.is_empty());
+        let earlier = [Arc::clone(&call.pipe.progress)];
+        let (stream, behind) = Progress::evidence(None, &earlier);
+        assert_eq!((stream, behind.dispatch), (None, Dispatch::Sent));
+        assert!(behind.redirected && !behind.unprocessed);
+    }
+
+    /// Whoever gave up on the answer still learns that the peer refused, or
+    /// that there was a response, even if nothing of the request had gone out.
+    #[test]
+    fn what_is_known_of_a_request_does_not_wait_for_its_end() {
+        // RST_STREAM with REFUSED_STREAM, and an interim head before it.
+        let refusal = [0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7];
+        let hints = b"\0\0\x05\x01\x04\0\0\0\x01\x08\x03103";
+        for hinted in [false, true] {
+            let (mut w, first) = wired(h2);
+            w.received(&SETTINGS).unwrap();
+            let call = w.sent(first, Body::empty());
+            assert!(!evidence(&call).unprocessed);
+            if hinted {
+                w.received(hints).unwrap();
+            }
+            w.received(&refusal).unwrap();
+            assert_eq!(evidence(&call).unprocessed, !hinted);
+            assert_eq!(evidence(&call).dispatch, Dispatch::Sent);
+        }
+
+        /// Looks at what the caller could see while it runs.
+        struct Hook(Arc<std::sync::OnceLock<Arc<Pipe>>>);
+        impl ForwardProxy for Hook {
+            fn authorization(&self, _: &http::Method, _: &str) -> Option<HeaderValue> {
+                None
+            }
+            fn before_write(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> Result<()> {
+                let progress = &self.0.get().unwrap().progress;
+                assert!(progress.is_answered(), "known before the hook runs");
+                Err(Error::with_connect_source(
+                    ErrorKind::Proxy,
+                    ConnectStage::Resolve,
+                    io::Error::other("elsewhere"),
+                ))
+            }
+        }
+        // Answers to a request that has not gone out: a final one, an interim one
+        // over the limit of their number or of their bytes, and a switch that
+        // nobody asked for.
+        for (status, interim) in [(200, 9), (103, 0), (103, 9), (101, 9)] {
+            let pipe = Arc::default();
+            let hook = Box::new(Hook(Arc::clone(&pipe)));
+            let (mut w, first) = wired(|_, _| {
+                let mut cfg = Config::default();
+                cfg.limits.interim = interim;
+                cfg.limits.h1_response_head_bytes = 16;
+                http1::H1Engine::new(&Settings::new(cfg).unwrap(), Some(hook))
+            });
+            let mut call = w.queue(first, Deadline::NEVER, Body::empty());
+            assert!(pipe.set(Arc::clone(&call.pipe)).is_ok());
+            assert!(w.work.session.take(w.now));
+            let error = w
+                .received(format!("HTTP/1.1 {status} X\r\n\r\n").as_bytes())
+                .unwrap_err();
+            assert_eq!(error.connect_stage(), None);
+            call.pipe.progress.finish(Dispatch::NotSent);
+            assert!(!evidence(&call).unprocessed);
+            drop(w);
+            assert!(call.answer().is_err());
+        }
+    }
+
+    /// What it asked for is settled, so the peer must not get it any more.
+    #[test]
+    fn a_request_that_was_answered_early_does_not_go_out() {
+        for body in [&b""[..], b"abc"] {
+            for (status, rest) in [(408, ""), (408, "n"), (200, "y")] {
+                let (mut p, mut call) = pumped(h1, Duration::MAX, Body::bytes(body));
+                p.script.0.lock().unwrap().writes = false;
+                p.run();
+                p.script.0.lock().unwrap().writes = true;
+                let n = rest.len();
+                p.push(format!("HTTP/1.1 {status} X\r\nContent-Length: {n}\r\n\r\n").as_bytes());
+                p.run();
+                let (head, mut reader) = call.answer().unwrap();
+                assert_eq!(head.status.as_u16(), status);
+                assert!(p.output().is_empty(), "{status} {rest}");
+                assert_eq!(p.done, rest.is_empty(), "the rest is waited for");
+                if !rest.is_empty() {
+                    p.push(rest.as_bytes());
+                    p.run();
+                    assert_eq!(take(&mut reader, n).unwrap(), rest.as_bytes());
+                }
+                assert!(p.done && p.output().is_empty());
+                assert!(!evidence(&call).unprocessed);
+                assert!(p.entry.reserve().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_limit_lowered_after_the_reservation_is_a_full_pool() {
+        let (mut w, first) = wired(h2);
+        w.received(&SETTINGS).unwrap();
+        let _busy = w.sent(first, Body::empty());
+        w.entry.capacity().set_max(2);
+        let second = w.entry.reserve().unwrap();
+        // SETTINGS_MAX_CONCURRENT_STREAMS = 1.
+        w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1])
+            .unwrap();
+        let mut call = w.queue(second, Deadline::NEVER, Body::empty());
+        assert!(w.work.session.take(w.now));
+        assert_eq!(call.refusal(), ErrorKind::PoolFull(PoolLimit::Streams));
+        assert!(evidence(&call).unprocessed);
+        assert_eq!(evidence(&call).reused, None);
+    }
+
     #[test]
     fn multiplexed_uploads_track_each_request_past_the_preface() {
         let now = Instant::now();
         let mut cfg = Config::default();
         cfg.limits.h2_streams = 40;
         let cfg = Settings::new(cfg).unwrap();
-        let wire = Box::new(http2::H2Engine::new(&cfg, now));
+        let wire = http2::H2Engine::new(&cfg, now);
         let prefix = wire.output().len();
-        let (entry, first, _line) = Entry::open(wire.limit(), None, None).unwrap();
-        let mut pump = Session {
-            wire,
-            cfg: Arc::new(cfg),
-            cap: entry.capacity(),
-            active: BTreeMap::new(),
-            turn: None,
-            idle_since: None,
-        };
+        let (entry, first, _line) = Entry::open(wire.limit(), None, None);
+        let mut pump = Session::new(wire, Arc::new(cfg), entry.capacity());
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let mut readers = Vec::new();
         let reservations = std::iter::once(first).chain((1..40).map(|_| entry.reserve().unwrap()));
@@ -2837,7 +3283,7 @@ mod tests {
             // Writing even the preface moves every queued upload closer
             // to the socket, so it resets each one's idle timer.
             assert_eq!(x.idle_end, Deadline::NEVER);
-            assert!(!x.job.pipe().dispatch.upload_complete.load(SeqCst));
+            assert!(!x.job.pipe().progress.upload_complete.load(SeqCst));
             x.written(1, Deadline::NEVER);
         }
         assert_eq!(pump.active.values().filter(|x| x.span.started).count(), 1);
@@ -2848,7 +3294,7 @@ mod tests {
         assert_eq!(
             pump.active
                 .values()
-                .filter(|x| x.job.pipe().dispatch.failure() == Dispatch::Sent)
+                .filter(|x| x.job.pipe().progress.dispatch() == Dispatch::Sent)
                 .count(),
             1
         );
@@ -2857,7 +3303,7 @@ mod tests {
                 pump.wire.output().len() - prefix - 1 - first_end,
                 Deadline::NEVER,
             );
-            assert_eq!(x.job.pipe().dispatch.failure(), Dispatch::Sent);
+            assert_eq!(x.job.pipe().progress.dispatch(), Dispatch::Sent);
         }
     }
 }

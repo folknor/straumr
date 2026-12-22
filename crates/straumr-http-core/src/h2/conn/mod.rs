@@ -363,16 +363,41 @@ const fn clamp(n: u32, lo: u32, hi: u32) -> u32 {
     }
 }
 
-/// What caused a stream reset.
+/// Why a stream was reset. What it says about the request is apart from that:
+/// see `unprocessed` in [`Event::Reset`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResetOrigin {
-    /// This connection detected a stream error.
-    Local,
-    /// The peer ended the stream. Processing may already have started.
-    Remote,
-    /// The peer refused this request before any response, including interim heads.
-    Refused,
+pub enum ResetCause {
+    /// This connection found the peer at fault and sent this code.
+    Local(ErrorCode),
+    /// The peer sent `RST_STREAM` with this code.
+    Peer(ErrorCode),
+    /// Client: the peer sent `GOAWAY`, and the stream is above the last one
+    /// that it names. This is the `GOAWAY` that left the stream out, which need
+    /// not be the first.
+    GoAway {
+        /// The code of the `GOAWAY`.
+        code: ErrorCode,
+        /// The highest stream the peer may have acted on.
+        last_stream: StreamId,
+    },
 }
+
+impl core::fmt::Display for ResetCause {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Local(code) => write!(f, "the stream was reset for the peer's fault ({code})"),
+            Self::Peer(code) => write!(f, "the peer reset the stream ({code})"),
+            Self::GoAway { code, last_stream } => write!(
+                f,
+                "the peer goes away after stream {} ({code})",
+                last_stream.value()
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ResetCause {}
 
 /// What [`Connection::poll`] reports. `Debug` shows the length of the data and
 /// of every field's value, and not what is in them.
@@ -445,13 +470,20 @@ pub enum Event<'a> {
     Reset {
         /// The stream.
         stream: StreamId,
-        /// The code sent or received.
-        code: ErrorCode,
-        /// The source and processing status of this reset.
-        origin: ResetOrigin,
+        /// Who ended it, and with which code.
+        cause: ResetCause,
+        /// Client: the peer promises that it did nothing with the request, by
+        /// `REFUSED_STREAM` or a `GOAWAY` that leaves the stream out (RFC 9113
+        /// section 8.7), and it sent no response head, not even an interim one,
+        /// that would contradict it. It rests on the peer's word. Always false
+        /// on a server.
+        unprocessed: bool,
     },
-    /// A request the connection answered on its own (reset, or `431`),
-    /// before any [`Event::Request`]. For logging and connection gates.
+    /// A field section that broke a rule or a limit. On a server it is that of
+    /// a request, which the connection answered on its own (reset, or `431`)
+    /// before any [`Event::Request`]. On a client it is a response head or
+    /// trailers, and the request may well have been processed; its
+    /// [`Event::Reset`] follows, except after [`Rejection::TooManyInterim`].
     Rejected {
         /// The stream.
         stream: StreamId,
@@ -464,9 +496,10 @@ pub enum Event<'a> {
         /// The stream.
         stream: StreamId,
     },
-    /// The peer sent `GOAWAY`: it opens no more streams. On a client, every
-    /// stream above the one it names gets [`Event::Reset`] with `REFUSED_STREAM`.
-    /// Only [`ResetOrigin::Refused`] establishes that it was unprocessed.
+    /// The peer sent its first `GOAWAY`: no more streams can be opened. On a
+    /// client, every stream above the one it names gets [`Event::Reset`]. A
+    /// later `GOAWAY` can leave out more streams. It has no event of its own,
+    /// and its code is in the reset of each of them.
     GoAway {
         /// The code it sent.
         code: ErrorCode,
@@ -536,13 +569,13 @@ impl core::fmt::Debug for Event<'_> {
                 .finish(),
             Self::Reset {
                 stream,
-                code,
-                origin,
+                cause,
+                unprocessed,
             } => f
                 .debug_struct("Reset")
                 .field("stream", stream)
-                .field("code", code)
-                .field("origin", origin)
+                .field("cause", cause)
+                .field("unprocessed", unprocessed)
                 .finish(),
             Self::Rejected { stream, reason } => f
                 .debug_struct("Rejected")
@@ -622,7 +655,14 @@ impl core::fmt::Display for SendError {
     }
 }
 
-impl core::error::Error for SendError {}
+impl core::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Field(rule) => Some(rule),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Stream<S> {
@@ -683,7 +723,9 @@ mod sealed {
         type StreamState: core::fmt::Debug + Send + Sync;
         fn can_receive(state: &Self::StreamState) -> bool;
         fn can_send(state: &Self::StreamState) -> bool;
-        fn peer_reset(state: &Self::StreamState, code: ErrorCode) -> ResetOrigin;
+        /// Whether nothing on the stream contradicts a peer that says it did
+        /// nothing with the request. Never for a server, which has the request.
+        fn untouched(state: &Self::StreamState) -> bool;
         fn headers(conn: &mut Connection<Self>, stream: StreamId, end: bool) -> Result<Step, Fail>
         where
             Self: Role;
@@ -795,7 +837,8 @@ pub struct Connection<R: Role> {
     control: u64,
     work: u64,
     credit: u32,
-    peer_goaway: bool,
+    /// The last stream of the peer's latest `GOAWAY`.
+    peer_goaway: Option<StreamId>,
     probe: Option<[u8; 8]>,
     /// Probes sent so far, each one's payload.
     probes: u64,
@@ -839,8 +882,8 @@ enum Queued {
     Priority(StreamId, PriorityParams),
     Reset {
         stream: StreamId,
-        code: ErrorCode,
-        origin: ResetOrigin,
+        cause: ResetCause,
+        unprocessed: bool,
     },
     Rejected {
         stream: StreamId,
@@ -856,12 +899,12 @@ impl Queued {
             Self::Priority(stream, priority) => Event::Priority { stream, priority },
             Self::Reset {
                 stream,
-                code,
-                origin,
+                cause,
+                unprocessed,
             } => Event::Reset {
                 stream,
-                code,
-                origin,
+                cause,
+                unprocessed,
             },
             Self::Rejected { stream, reason } => Event::Rejected { stream, reason },
             Self::Writable(stream) => Event::Writable { stream },
@@ -928,7 +971,7 @@ impl<R: Role> Connection<R> {
             control: 0,
             work: 0,
             credit: config.control_floor.max(config.control_ratio).max(1000),
-            peer_goaway: false,
+            peer_goaway: None,
             probe: None,
             probes: 0,
             events: VecDeque::new(),
@@ -1062,7 +1105,7 @@ impl<R: Role> Connection<R> {
         match self.state {
             State::Closed => true,
             State::Draining { ping_acked, .. } => ping_acked && self.streams.is_empty(),
-            _ => self.peer_goaway && self.streams.is_empty(),
+            _ => self.peer_goaway.is_some() && self.streams.is_empty(),
         }
     }
 
@@ -1177,8 +1220,15 @@ impl<R: Role> Connection<R> {
     fn fail(&mut self, kind: ConnErrorKind) -> ConnError {
         let error = ConnError::new(kind);
         if self.state != State::Closed {
+            // Streams that came after the final GOAWAY of a shutdown were left
+            // out by it. The peer may have sent them again elsewhere, so no
+            // later one takes them back (RFC 9113 section 6.8).
+            let last = match self.state {
+                State::Draining { last, .. } => last.min(self.last_peer_stream),
+                _ => self.last_peer_stream,
+            };
             self.write_frame(&Frame::GoAway {
-                last_stream: StreamId::masked(self.last_peer_stream),
+                last_stream: StreamId::masked(last),
                 code: error.code(),
                 debug: b"",
             });
@@ -1319,8 +1369,8 @@ impl<R: Role> Connection<R> {
             if announce {
                 self.events.push_back(Queued::Reset {
                     stream,
-                    code,
-                    origin: ResetOrigin::Local,
+                    cause: ResetCause::Local(code),
+                    unprocessed: false,
                 });
             }
         }
@@ -1559,8 +1609,8 @@ impl<R: Role> Connection<R> {
                         }
                         self.events.push_back(Queued::Reset {
                             stream,
-                            code,
-                            origin: R::peer_reset(&s.role, code),
+                            cause: ResetCause::Peer(code),
+                            unprocessed: code == ErrorCode::REFUSED_STREAM && R::untouched(&s.role),
                         });
                     }
                     None => self.charge_control()?,
@@ -1655,25 +1705,28 @@ impl<R: Role> Connection<R> {
             Frame::GoAway {
                 code, last_stream, ..
             } => {
-                if !self.peer_goaway {
-                    self.peer_goaway = true;
-                    self.events.push_back(Queued::GoAway(code));
-                } else {
-                    self.charge_control()?;
+                match self.peer_goaway.replace(last_stream) {
+                    None => self.events.push_back(Queued::GoAway(code)),
+                    // The requests above the earlier one may have been sent
+                    // again already.
+                    Some(earlier) if last_stream.value() > earlier.value() => {
+                        return Err(ConnErrorKind::Protocol(Violation::GoAwayRaised));
+                    }
+                    Some(_) => self.charge_control()?,
                 }
                 if R::CLIENT {
-                    let unprocessed: Vec<u32> = self
+                    let left_out: Vec<u32> = self
                         .streams
                         .range(last_stream.value().saturating_add(1)..)
                         .map(|(id, _)| *id)
                         .collect();
-                    for id in unprocessed {
+                    for id in left_out {
                         if let Some(s) = self.streams.remove(&id) {
                             self.release_connection(s.held);
                             self.events.push_back(Queued::Reset {
                                 stream: StreamId::masked(id),
-                                code: ErrorCode::REFUSED_STREAM,
-                                origin: R::peer_reset(&s.role, ErrorCode::REFUSED_STREAM),
+                                cause: ResetCause::GoAway { code, last_stream },
+                                unprocessed: R::untouched(&s.role),
                             });
                         }
                     }

@@ -28,12 +28,8 @@ impl sealed::Sealed for Client {
         // A client stream opens when its request head is queued.
         true
     }
-    fn peer_reset(state: &ClientStream, code: ErrorCode) -> ResetOrigin {
-        if code == ErrorCode::REFUSED_STREAM && !state.received_final && state.interim == 0 {
-            ResetOrigin::Refused
-        } else {
-            ResetOrigin::Remote
-        }
+    fn untouched(state: &ClientStream) -> bool {
+        !state.received_final && state.interim == 0
     }
     fn headers(conn: &mut ClientConn, stream: StreamId, end: bool) -> Result<Step, Fail> {
         conn.response_block(stream, end)
@@ -185,7 +181,7 @@ impl Connection<Client> {
         match self.state {
             State::Closed => Err(SendError::Closed),
             State::Draining { .. } => Err(SendError::GoingAway),
-            _ if self.peer_goaway => Err(SendError::GoingAway),
+            _ if self.peer_goaway.is_some() => Err(SendError::GoingAway),
             _ => StreamId::new(self.next_stream).ok_or(SendError::GoingAway),
         }
     }

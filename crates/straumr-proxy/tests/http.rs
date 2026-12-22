@@ -601,23 +601,13 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
             .origin();
         assert_eq!(error.origin(), Some(&origin));
         assert_eq!(error.stream(), None);
-        let challenge = if scheme == "https" {
-            assert_eq!(error.kind(), ErrorKind::RedirectAfterDispatch);
-            let cause = error
-                .source()
-                .unwrap()
-                .downcast_ref::<straumr_http::Error>()
-                .unwrap();
-            assert_eq!(cause.connect_stage(), Some(ConnectStage::Connector));
-            cause
-        } else {
-            assert_eq!(error.connect_stage(), None);
-            &error
-        };
-        assert_eq!(challenge.kind(), ErrorKind::ProxyAuthenticationRequired);
-        assert_eq!(challenge.origin(), Some(&origin));
+        let stage = (scheme == "https").then_some(ConnectStage::Connector);
+        assert_eq!(error.connect_stage(), stage);
+        assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
+        assert_eq!(error.dispatch(), Some(straumr_http::Dispatch::Sent));
+        assert!(error.redirected() && !error.unprocessed());
         assert!(matches!(
-            challenge
+            error
                 .source()
                 .unwrap()
                 .downcast_ref::<straumr_proxy::Error>(),

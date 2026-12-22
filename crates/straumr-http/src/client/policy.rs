@@ -24,6 +24,14 @@ pub(super) struct Admitted {
     decode: decode::Plan,
 }
 
+/// The URL parser lets targets pass that HTTP does not have, such as one with a
+/// broken percent escape. Found out while the request is written, a connection
+/// would have been made for it, or a redirect given up.
+fn well_formed(url: &Url) -> bool {
+    !matches!(url.scheme(), "http" | "https")
+        || straumr_http_core::OriginForm::parse(session::request_path(url)).is_some()
+}
+
 pub(super) struct RequestPolicy;
 
 impl RequestPolicy {
@@ -55,6 +63,9 @@ impl RequestPolicy {
 
     pub fn admit(mut request: Request, cfg: &Config, left_origin: bool) -> Result<Admitted> {
         request.url.set_fragment(None);
+        if !well_formed(&request.url) {
+            return Err(Error::new(ErrorKind::Invalid));
+        }
         if !request.url.username().is_empty()
             || request.url.password().is_some()
             || request.method == Method::CONNECT
@@ -157,7 +168,7 @@ pub(super) enum RedirectStep {
     Final,
     Refused(RedirectRefusal),
     Follow {
-        request: Request,
+        next: Admitted,
         origin: url::Origin,
         cross_origin: bool,
     },
@@ -172,54 +183,59 @@ impl RedirectPolicy {
         }
     }
 
+    /// What cannot be followed is found here, while the caller can still be given
+    /// the response as it is.
     pub fn next(
         &mut self,
         sent: &Sent,
         from: &url::Origin,
         head: &mut session::Head,
-    ) -> Result<RedirectStep> {
+        cfg: &Config,
+    ) -> RedirectStep {
         let cap = match self.mode {
-            Redirect::Manual => return Ok(RedirectStep::Final),
+            Redirect::Manual => return RedirectStep::Final,
             Redirect::SameOrigin(n) | Redirect::Follow(n) => n.get(),
         };
         let status = head.status.as_u16();
         if !head.status.is_redirect() {
-            return Ok(RedirectStep::Final);
+            return RedirectStep::Final;
         }
         let mut locations = head.headers.get_all(LOCATION).iter();
         let Some(location) = locations.next() else {
-            return Ok(RedirectStep::Final);
+            return RedirectStep::Final;
         };
-        if locations.next().is_some() {
-            return Err(Error::new(ErrorKind::Redirect));
-        }
-        let url = sent
-            .url
-            .join(
-                location
-                    .to_str()
-                    .map_err(|_| Error::new(ErrorKind::Redirect))?,
-            )
-            .map_err(|_| Error::new(ErrorKind::Redirect))?;
+        let url = locations
+            .next()
+            .is_none()
+            .then(|| location.to_str().ok())
+            .flatten()
+            .and_then(|text| sent.url.join(text).ok())
+            .filter(well_formed);
+        let Some(url) = url else {
+            return RedirectStep::Refused(RedirectRefusal::InvalidLocation);
+        };
         let origin = url.origin();
         let cross_origin = origin != *from;
         let rewrite = status == 303 && sent.method != Method::HEAD
             || matches!(status, 301 | 302) && sent.method == Method::POST;
         if cross_origin && matches!(self.mode, Redirect::SameOrigin(_)) {
-            return Ok(RedirectStep::Refused(RedirectRefusal::CrossOrigin));
+            return RedirectStep::Refused(RedirectRefusal::CrossOrigin);
         }
         if cross_origin && !rewrite && !sent.retry.as_ref().is_some_and(Body::is_empty) {
-            return Ok(RedirectStep::Refused(RedirectRefusal::CrossOriginBody));
+            return RedirectStep::Refused(RedirectRefusal::CrossOriginBody);
         }
         let body = if rewrite {
             Body::empty()
         } else if let Some(body) = sent.retry.as_ref().and_then(Body::replay) {
             body
         } else {
-            return Ok(RedirectStep::Refused(RedirectRefusal::UnreplayableBody));
+            return RedirectStep::Refused(RedirectRefusal::UnreplayableBody);
         };
-        if self.followed >= cap || sent.url.scheme() == "https" && url.scheme() != "https" {
-            return Err(Error::new(ErrorKind::Redirect));
+        if self.followed >= cap {
+            return RedirectStep::Refused(RedirectRefusal::TooManyRedirects);
+        }
+        if sent.url.scheme() == "https" && url.scheme() != "https" {
+            return RedirectStep::Refused(RedirectRefusal::Downgrade);
         }
         let mut headers = std::mem::take(&mut head.request_headers);
         if cross_origin {
@@ -245,8 +261,6 @@ impl RedirectPolicy {
             }
         }
         sent.decode.redirect(&mut headers);
-        self.followed += 1;
-        self.left_origin |= cross_origin;
         let request = Request {
             url,
             method: if rewrite {
@@ -266,11 +280,17 @@ impl RedirectPolicy {
             // the field it came in.
             never_index_target: sent.never_index_target || location.is_sensitive(),
         };
-        Ok(RedirectStep::Follow {
-            request,
+        let left_origin = self.left_origin || cross_origin;
+        let Ok(next) = RequestPolicy::admit(request, cfg, left_origin) else {
+            return RedirectStep::Refused(RedirectRefusal::Inadmissible);
+        };
+        self.followed += 1;
+        self.left_origin = left_origin;
+        RedirectStep::Follow {
+            next,
             origin,
             cross_origin,
-        })
+        }
     }
 }
 
@@ -297,6 +317,7 @@ mod tests {
             Request::get("https://user@example.test").unwrap(),
             Request::get("https://:pass@example.test").unwrap(),
             Request::new(Method::CONNECT, URL).unwrap(),
+            Request::get("https://example.test/%zz").unwrap(),
         ] {
             assert_eq!(reject(request, &cfg).kind(), ErrorKind::Invalid);
         }
@@ -451,7 +472,6 @@ mod tests {
         let admitted = RequestPolicy::admit(request, &Config::default(), policy.left_origin)?;
         let sent = admitted.sent();
         let mut head = session::Head {
-            progress: Arc::default(),
             status: Status::new(status).ok_or_else(|| Error::new(ErrorKind::Invalid))?,
             headers: HeaderMap::new(),
             request_headers: admitted.request.headers,
@@ -463,7 +483,28 @@ mod tests {
                 HeaderValue::from_str(value).map_err(|_| Error::new(ErrorKind::Invalid))?,
             );
         }
-        policy.next(&sent, &sent.url.origin(), &mut head)
+        Ok(policy.next(&sent, &sent.url.origin(), &mut head, &Config::default()))
+    }
+
+    /// The next hop as the client makes it: admitted once, and with what its own
+    /// admission added.
+    fn follow_on(
+        policy: &mut RedirectPolicy,
+        admitted: Admitted,
+        location: &str,
+        cfg: &Config,
+    ) -> Admitted {
+        let sent = admitted.sent();
+        let mut head = session::Head {
+            status: straumr_http_core::status::FOUND,
+            headers: HeaderMap::from_iter([(LOCATION, HeaderValue::from_str(location).unwrap())]),
+            request_headers: admitted.request.headers,
+            protocol: Protocol::Http1,
+        };
+        match policy.next(&sent, &sent.url.origin(), &mut head, cfg) {
+            RedirectStep::Follow { next, .. } => next,
+            _ => panic!("{location} is not followed"),
+        }
     }
 
     fn follow() -> RedirectPolicy {
@@ -494,18 +535,11 @@ mod tests {
             };
             let mut redirects =
                 RedirectPolicy::new(Redirect::Follow(NonZeroUsize::new(2).unwrap()));
-            let RedirectStep::Follow { request, .. } =
-                step(&mut redirects, req, 302, &["/same-origin"]).unwrap()
-            else {
-                panic!()
-            };
-            assert!(request.headers.contains_key(RANGE));
-            let RedirectStep::Follow { request, .. } =
-                step(&mut redirects, request, 302, &["https://other.test/"]).unwrap()
-            else {
-                panic!()
-            };
-            let next = RequestPolicy::admit(request, &Config::default(), true).unwrap();
+            let cfg = Config::default();
+            let admitted = RequestPolicy::admit(req, &cfg, false).unwrap();
+            let next = follow_on(&mut redirects, admitted, "/same-origin", &cfg);
+            assert!(next.request.headers.contains_key(RANGE));
+            let next = follow_on(&mut redirects, next, "https://other.test/", &cfg);
             assert!(!next.request.headers.contains_key(RANGE));
             assert_eq!(
                 next.request.headers[ACCEPT_ENCODING],
@@ -542,11 +576,11 @@ mod tests {
             for k in &fields {
                 req.headers.insert(k, HeaderValue::from_static("x"));
             }
-            let RedirectStep::Follow { request, .. } =
-                step(&mut follow(), req, code, &["b"]).unwrap()
+            let RedirectStep::Follow { next, .. } = step(&mut follow(), req, code, &["b"]).unwrap()
             else {
                 panic!()
             };
+            let request = next.request;
             assert_eq!(request.url.as_str(), "https://example.test/b");
             assert_eq!(request.method, if rewrite { Method::GET } else { method });
             assert_eq!(request.expect_continue, !rewrite);
@@ -576,21 +610,14 @@ mod tests {
             ..Config::default()
         };
         let mut policy = RedirectPolicy::new(Redirect::Follow(NonZeroUsize::new(2).unwrap()));
+        let mut admitted = RequestPolicy::admit(req, &cfg, false).unwrap();
+        assert!(admitted.request.headers.contains_key(USER_AGENT));
         for location in ["https://other.test", "/next"] {
-            let admitted = RequestPolicy::admit(req, &cfg, policy.left_origin).unwrap();
-            assert_eq!(
-                admitted.request.headers.contains_key(USER_AGENT),
-                !policy.left_origin
-            );
-            let RedirectStep::Follow { request, .. } =
-                step(&mut policy, admitted.request, 302, &[location]).unwrap()
-            else {
-                panic!()
-            };
-            assert_eq!(request.headers.len(), 2);
-            assert_eq!(request.headers[ACCEPT_LANGUAGE], "en");
-            assert!(request.headers.contains_key(ACCEPT_ENCODING));
-            req = request;
+            admitted = follow_on(&mut policy, admitted, location, &cfg);
+            let headers = &admitted.request.headers;
+            assert_eq!(headers.len(), 2);
+            assert_eq!(headers[ACCEPT_LANGUAGE], "en");
+            assert!(headers.contains_key(ACCEPT_ENCODING));
         }
         assert!(policy.left_origin);
     }
@@ -609,34 +636,32 @@ mod tests {
             (post(Body::bytes(b"x")), 307, "/b"),
         ] {
             let next = step(&mut follow(), marked(request), status, &[location]);
-            let Ok(RedirectStep::Follow { request, .. }) = next else {
+            let Ok(RedirectStep::Follow { next, .. }) = next else {
                 panic!()
             };
-            assert!(request.never_index_target);
+            assert!(next.request.never_index_target);
         }
 
         // A marked Location starts it, and the hops after that keep it.
         let mut policy = RedirectPolicy::new(Redirect::Follow(NonZeroUsize::new(4).unwrap()));
-        let mut request = get();
+        let cfg = Config::default();
+        let mut admitted = RequestPolicy::admit(get(), &cfg, false).unwrap();
         for (sensitive, expected) in [(false, false), (true, true), (true, true), (false, true)] {
-            let admitted =
-                RequestPolicy::admit(request, &Config::default(), policy.left_origin).unwrap();
             let sent = admitted.sent();
             let mut location = HeaderValue::from_static("https://other.test/?signature=c");
             location.set_sensitive(sensitive);
             let mut head = session::Head {
-                progress: Arc::default(),
                 status: straumr_http_core::status::FOUND,
                 headers: HeaderMap::from_iter([(LOCATION, location)]),
                 request_headers: admitted.request.headers,
                 protocol: Protocol::Http2,
             };
-            let next = policy.next(&sent, &sent.url.origin(), &mut head);
-            let Ok(RedirectStep::Follow { request: next, .. }) = next else {
+            let next = policy.next(&sent, &sent.url.origin(), &mut head, &cfg);
+            let RedirectStep::Follow { next, .. } = next else {
                 panic!()
             };
-            assert_eq!(next.never_index_target, expected);
-            request = next;
+            assert_eq!(next.request.never_index_target, expected);
+            admitted = next;
         }
     }
 
@@ -686,22 +711,39 @@ mod tests {
             step(&mut policy, get(), 308, &[]),
             Ok(RedirectStep::Final)
         ));
-        for locations in [&duplicate[..], &["http://localhost"], &["https://["]] {
-            assert_eq!(
-                step(&mut policy, get(), 302, locations)
-                    .err()
-                    .unwrap()
-                    .kind(),
-                ErrorKind::Redirect
+        use RedirectRefusal::{Downgrade, Inadmissible, InvalidLocation, TooManyRedirects};
+        let long = format!("https://example.test/{}", "a".repeat(1 << 16));
+        for (locations, reason) in [
+            (&duplicate[..], InvalidLocation),
+            (&["https://["], InvalidLocation),
+            // The URL parser takes these. HTTP does not.
+            (&["/%zz"], InvalidLocation),
+            (&["/a?%zz"], InvalidLocation),
+            (&["http://localhost"], Downgrade),
+            (&["https://user@example.test/"], Inadmissible),
+            (&[&long], Inadmissible),
+        ] {
+            let step = step(&mut policy, get(), 302, locations);
+            assert!(
+                matches!(step, Ok(RedirectStep::Refused(got)) if got == reason),
+                "{reason:?}"
             );
+            assert_eq!(policy.followed, 0);
         }
+        // What is no URL comes before where it leads.
+        let mut same = RedirectPolicy::new(Redirect::SameOrigin(NonZeroUsize::MIN));
+        assert!(matches!(
+            step(&mut same, get(), 302, &["https://other.test/%zz"]),
+            Ok(RedirectStep::Refused(InvalidLocation))
+        ));
+        assert!(!same.left_origin);
         assert!(matches!(
             step(&mut policy, get(), 302, &["/b"]),
             Ok(RedirectStep::Follow { .. })
         ));
-        assert_eq!(
-            step(&mut policy, get(), 302, &["/c"]).err().unwrap().kind(),
-            ErrorKind::Redirect
-        );
+        assert!(matches!(
+            step(&mut policy, get(), 302, &["/c"]),
+            Ok(RedirectStep::Refused(TooManyRedirects))
+        ));
     }
 }

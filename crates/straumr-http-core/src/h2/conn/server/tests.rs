@@ -122,8 +122,8 @@ enum Ev {
     },
     Reset {
         stream: u32,
-        code: ErrorCode,
-        origin: ResetOrigin,
+        cause: ResetCause,
+        unprocessed: bool,
     },
     Rejected {
         stream: u32,
@@ -190,12 +190,12 @@ fn own(e: Event<'_>) -> Ev {
         },
         Event::Reset {
             stream,
-            code,
-            origin,
+            cause,
+            unprocessed,
         } => Ev::Reset {
             stream: stream.value(),
-            code,
-            origin,
+            cause,
+            unprocessed,
         },
         Event::Rejected { stream, reason } => Ev::Rejected {
             stream: stream.value(),
@@ -580,8 +580,8 @@ fn test_content_length_must_match_the_body() {
             },
             Ev::Reset {
                 stream: 1,
-                code: ErrorCode::PROTOCOL_ERROR,
-                origin: ResetOrigin::Local
+                cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+                unprocessed: false
             }
         ]
     );
@@ -595,8 +595,8 @@ fn test_content_length_must_match_the_body() {
     let evs = run(&mut conn, &c.take());
     assert!(evs.contains(&Ev::Reset {
         stream: 3,
-        code: ErrorCode::PROTOCOL_ERROR,
-        origin: ResetOrigin::Local
+        cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+        unprocessed: false
     }));
 }
 
@@ -621,8 +621,8 @@ fn test_trailers() {
     let evs = run(&mut conn, &c.take());
     assert!(evs.contains(&Ev::Reset {
         stream: 3,
-        code: ErrorCode::PROTOCOL_ERROR,
-        origin: ResetOrigin::Local
+        cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+        unprocessed: false
     }));
 }
 
@@ -945,8 +945,8 @@ fn test_peer_initial_window_change_applies_to_open_streams() {
     assert!(
         evs.contains(&Ev::Reset {
             stream: 1,
-            code: ErrorCode::FLOW_CONTROL_ERROR,
-            origin: ResetOrigin::Local
+            cause: ResetCause::Local(ErrorCode::FLOW_CONTROL_ERROR),
+            unprocessed: false
         }),
         "{evs:?}"
     );
@@ -1119,6 +1119,16 @@ fn test_graceful_shutdown() {
         Ok(ResponsePlan::Ended)
     );
     assert!(conn.is_done());
+    // The client may have sent stream 5 elsewhere, and nobody takes it back.
+    conn.close(ErrorCode::INTERNAL_ERROR);
+    let last = reader.read(&mut conn).pop();
+    assert_eq!(
+        last,
+        Some(Out::GoAway {
+            last: 3,
+            code: ErrorCode::INTERNAL_ERROR
+        })
+    );
 }
 
 #[test]

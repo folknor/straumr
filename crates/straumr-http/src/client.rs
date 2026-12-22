@@ -32,6 +32,7 @@ pub enum Redirect {
     Follow(NonZeroUsize),
 }
 /// Why automatic redirect handling returned the redirect response.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectRefusal {
     /// The destination has a different origin and the policy is same-origin only.
@@ -40,6 +41,17 @@ pub enum RedirectRefusal {
     CrossOriginBody,
     /// Following requires replaying a body that can only be sent once.
     UnreplayableBody,
+    /// As many redirects were followed as [`Redirect`] allows.
+    TooManyRedirects,
+    /// The response came over HTTPS and points to a URL without it.
+    Downgrade,
+    /// There is more than one `Location`, or it is no URL that a request can be
+    /// sent to.
+    InvalidLocation,
+    /// This client sends no request like the one asked for: its URL has
+    /// credentials or a scheme that [`Config::scheme_policy`] refuses, or it is
+    /// over a limit.
+    Inadmissible,
 }
 
 /// Allowed URL schemes for requests and redirect destinations.
@@ -257,28 +269,25 @@ impl Default for Config {
         }
     }
 }
-// Keep the current hop visible to the total deadline, even while the
-// request itself is owned by the connection task.
+/// Where a call has got to. The total deadline sees it too, even while the
+/// request itself is owned by the connection task.
+#[derive(Clone)]
 struct Hop {
     origin: Arc<url::Origin>,
-    pipe: Option<Arc<session::Pipe>>,
-    redirects: RedirectPolicy,
+    /// `None` until the request has a place on a connection.
+    progress: Option<Arc<session::Progress>>,
+    /// The requests that were answered with a redirect. The last bytes of one
+    /// can still be on their way out when the next is made.
+    earlier: Vec<Arc<session::Progress>>,
 }
 
 impl Hop {
-    fn stream(&self) -> Option<h2::frame::StreamId> {
-        self.pipe.as_ref()?.stream.get().copied()
-    }
-
+    /// Everything that `error` says of a request is replaced by what is known of
+    /// this one.
     fn failure(&self, error: Error) -> Error {
-        let dispatch = self
-            .pipe
-            .as_ref()
-            .map_or(Dispatch::NotSent, |p| p.dispatch.failure());
-        error
-            .at(&self.origin, self.stream())
-            .progress(dispatch, self.redirects.followed > 0)
-            .after_redirect()
+        let (stream, evidence) =
+            session::Progress::evidence(self.progress.as_deref(), &self.earlier);
+        error.of(&self.origin, stream, evidence)
     }
 }
 
@@ -411,18 +420,18 @@ impl Client {
         // judged there, on the same time.
         let home = Home::current(self.driver);
         let clock = self.cfg.clock.clone().unwrap_or_else(|| home.clock());
+        let mut hop = Hop {
+            origin: Arc::new(req.url.origin()),
+            progress: None,
+            earlier: Vec::new(),
+        };
         let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
             None => Cutoff::after(clock, timeout),
             // Connections are pooled on the client's clock, and are given the
             // end of the request without one.
             Some(outer) if Arc::ptr_eq(outer.clock(), &clock) => outer.within(timeout),
-            Some(_) => return Err(Error::new(ErrorKind::Invalid)),
-        };
-        let mut hop = Hop {
-            origin: Arc::new(req.url.origin()),
-            pipe: None,
-            redirects: RedirectPolicy::new(req.redirects.unwrap_or(self.cfg.redirects)),
+            Some(_) => return Err(hop.failure(Error::new(ErrorKind::Invalid))),
         };
         total
             .race(
@@ -434,14 +443,15 @@ impl Client {
     }
     async fn follow(
         &self,
-        mut req: Request,
+        req: Request,
         total: &Cutoff,
         home: &Home,
         hop: &mut Hop,
     ) -> Result<Response> {
         let cfg = &self.cfg;
+        let mut redirects = RedirectPolicy::new(req.redirects.unwrap_or(cfg.redirects));
+        let mut admitted = RequestPolicy::admit(req, cfg, false)?;
         loop {
-            let mut admitted = RequestPolicy::admit(req, cfg, hop.redirects.left_origin)?;
             let request = &mut admitted.request;
             // A declared zero is already a complete body on the wire. Prove
             // EOF before acquiring a connection, even with Expect enabled.
@@ -464,27 +474,27 @@ impl Client {
             let reserve = self
                 .acquire(&admitted.host, total, home, admitted.route, &hop.origin)
                 .await?;
-            hop.pipe = Some(reserve.pipe());
+            hop.progress = Some(reserve.progress());
             // The pool gave out a connection on the same time as `total`.
             let (mut head, reader) = reserve
                 .start(admitted.request, admitted.host, total.end())
                 .await?;
             let expected = sent.expected(&head)?;
-            let redirect_refused = match hop.redirects.next(&sent, &hop.origin, &mut head)? {
+            let redirect_refused = match redirects.next(&sent, &hop.origin, &mut head, cfg) {
                 RedirectStep::Final => None,
                 RedirectStep::Refused(reason) => Some(reason),
                 RedirectStep::Follow {
-                    request,
+                    next,
                     origin,
                     cross_origin,
                 } => {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpRedirect {
                         cross_origin
                     });
-                    req = request;
-                    hop.origin = Arc::new(origin);
-                    hop.pipe = None;
                     drop(reader);
+                    admitted = next;
+                    hop.origin = Arc::new(origin);
+                    hop.earlier.extend(hop.progress.take());
                     continue;
                 }
             };
@@ -495,15 +505,12 @@ impl Client {
                 reader
             };
             return Ok(Response {
-                origin: Arc::clone(&hop.origin),
-                stream: hop.stream(),
-                redirected: hop.redirects.followed > 0,
+                hop: hop.clone(),
                 status: head.status.into(),
                 url: sent.url,
                 protocol: head.protocol,
                 headers: head.headers,
                 redirect_refused,
-                progress: head.progress,
                 body: ResponseBody::Reading(Reading {
                     reader,
                     total: total.alarm(),
@@ -557,16 +564,13 @@ impl Reading {
 /// Read the body with the methods here or as a reader. A failure that a read
 /// reports is final: every later read gives the same one, and never a clean end.
 pub struct Response {
-    origin: Arc<url::Origin>,
-    stream: Option<h2::frame::StreamId>,
-    redirected: bool,
+    hop: Hop,
     pub status: StatusCode,
     pub url: Url,
     pub protocol: Protocol,
     pub headers: HeaderMap,
     /// The reason automatic redirect handling stopped at this response, if refused.
     pub redirect_refused: Option<RedirectRefusal>,
-    progress: Arc<session::Progress>,
     body: ResponseBody,
 }
 /// Shows the names of the headers and no values.
@@ -581,18 +585,14 @@ impl std::fmt::Debug for Response {
     }
 }
 impl Response {
-    fn failure(&self, error: Error) -> Error {
-        error
-            .at(&self.origin, self.stream)
-            .progress(self.progress.failure(), self.redirected)
-    }
-
     /// Whether the transport has accepted the request body. A successful
     /// response can arrive earlier. This does not prove remote persistence.
     pub fn upload_complete(&self) -> bool {
-        self.progress
-            .upload_complete
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.hop.progress.as_ref().is_some_and(|progress| {
+            progress
+                .upload_complete
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
     }
     /// Read the next portion into a caller-owned buffer, resizing it as needed.
     pub async fn chunk_into(&mut self, data: &mut Vec<u8>) -> Result<usize> {
@@ -627,11 +627,11 @@ impl Response {
     }
     pub async fn text(mut self) -> Result<String> {
         String::from_utf8(self.buffer().await?)
-            .map_err(|_| self.failure(Error::new(ErrorKind::Decode)))
+            .map_err(|_| self.hop.failure(Error::new(ErrorKind::Decode)))
     }
     pub async fn json<T: serde::de::DeserializeOwned>(mut self) -> Result<T> {
         serde_json::from_slice(&self.buffer().await?)
-            .map_err(|_| self.failure(Error::new(ErrorKind::Json)))
+            .map_err(|_| self.hop.failure(Error::new(ErrorKind::Json)))
     }
 }
 impl AsyncRead for Response {
@@ -653,7 +653,7 @@ impl AsyncRead for Response {
                     s.body = ResponseBody::Ended;
                 }
                 read.map_err(|error| {
-                    let error = s.failure(error);
+                    let error = s.hop.failure(error);
                     s.body = ResponseBody::Failed(error.clone());
                     error
                 })
@@ -765,15 +765,16 @@ mod body_tests {
         let cutoff = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
         let limit = crate::BufferedBytes(1);
         let mut response = Response {
-            origin: Arc::new(url.origin()),
-            stream: None,
-            redirected: false,
+            hop: Hop {
+                origin: Arc::new(url.origin()),
+                progress: Some(Arc::clone(&progress)),
+                earlier: Vec::new(),
+            },
             status: StatusCode::OK,
             url,
             protocol: Protocol::Http1,
             headers: HeaderMap::new(),
             redirect_refused: None,
-            progress: Arc::clone(&progress),
             body: ResponseBody::Reading(Reading {
                 reader: Box::new(futures_lite::io::Cursor::new(b"ab")),
                 total: cutoff.alarm(),
@@ -782,11 +783,11 @@ mod body_tests {
         };
         let first = block_on(response.chunk()).unwrap_err();
         assert_eq!(first.kind(), ErrorKind::Limit);
-        assert_eq!(first.dispatch(), Dispatch::MaybeSent);
+        assert_eq!(first.dispatch(), Some(Dispatch::MaybeSent));
         progress.finish(Dispatch::Sent);
         let again = block_on(response.chunk()).unwrap_err();
         assert_eq!(again.kind(), ErrorKind::Limit);
-        assert_eq!(again.dispatch(), Dispatch::MaybeSent);
+        assert_eq!(again.dispatch(), Some(Dispatch::MaybeSent));
     }
 }
 

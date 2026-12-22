@@ -33,6 +33,14 @@ fn head(s: &mut TcpStream) -> String {
     }
     String::from_utf8(buf).unwrap().to_ascii_lowercase()
 }
+/// Say no more, and read until the client hangs up. Closing with the client's
+/// frames unread or still on their way makes the system reset the connection,
+/// and a reset on Windows discards what the client had not read yet: the answer
+/// under test.
+fn until_closed(s: &mut TcpStream) {
+    drop(s.shutdown(std::net::Shutdown::Write));
+    drop(io::copy(s, &mut io::sink()));
+}
 fn server(f: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", l.local_addr().unwrap());
@@ -502,7 +510,7 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
     };
     let late = |total| {
         let error = ask(T, total).unwrap_err();
-        assert_eq!(error.dispatch(), Dispatch::NotSent);
+        assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
         error.kind()
     };
     for dials in [0, 1] {
@@ -942,11 +950,7 @@ fn h2_peer(f: impl FnOnce(&mut TcpStream) + Send + 'static) -> (String, thread::
 fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     let (url, t) = h2_peer(move |s| {
         drop(s.write_all(&data));
-        // Drain until the client hangs up. Closing with the client's frames
-        // still unread makes Windows reset the connection, and a reset there
-        // discards what the client had not read yet: the frame under test.
-        drop(s.shutdown(std::net::Shutdown::Write));
-        drop(std::io::copy(s, &mut std::io::sink()));
+        until_closed(s);
     });
     let result = BlockingClient::new(Config {
         protocol: Protocol::Http2,
@@ -956,7 +960,7 @@ fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     .and_then(BlockingResponse::bytes);
     t.join().unwrap();
     if let Err(e) = &result {
-        assert_eq!(e.dispatch(), Dispatch::Sent);
+        assert_eq!(e.dispatch(), Some(Dispatch::Sent));
         assert!(!e.redirected());
         assert_eq!(e.origin(), Some(&Url::parse(&url).unwrap().origin()));
         assert_eq!(e.stream(), h2::frame::StreamId::new(1));
@@ -969,11 +973,11 @@ fn driver_h2_framing_floods_and_refusal() {
         h2_result(frame(3, 0, 1, &7u32.to_be_bytes()))
             .unwrap_err()
             .kind(),
-        ErrorKind::Refused
+        ErrorKind::Reset(h2::ErrorCode::REFUSED_STREAM)
     );
     assert_eq!(
         h2_result(frame(7, 0, 0, &[0; 8])).unwrap_err().kind(),
-        ErrorKind::Refused
+        ErrorKind::GoAway(h2::ErrorCode::NO_ERROR)
     );
     assert_eq!(
         h2_result(frame(3, 0, 1, &8u32.to_be_bytes()))
@@ -986,14 +990,28 @@ fn driver_h2_framing_floods_and_refusal() {
         h2_result(hints.repeat(20)).unwrap_err().kind(),
         ErrorKind::Limit
     );
-    for head in [hints, frame(1, 4, 1, b"\x88")] {
-        for refusal in [frame(3, 0, 1, &7u32.to_be_bytes()), frame(7, 0, 0, &[0; 8])] {
-            assert_eq!(
-                h2_result([head.as_slice(), &refusal].concat())
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::Reset(h2::ErrorCode::REFUSED_STREAM)
-            );
+    // Without a head both say that nothing was done with the request.
+    for (head, unprocessed) in [
+        (Vec::new(), true),
+        (hints, false),
+        (frame(1, 4, 1, b"\x88"), false),
+    ] {
+        for (refusal, kind) in [
+            (
+                frame(3, 0, 1, &7u32.to_be_bytes()),
+                ErrorKind::Reset(h2::ErrorCode::REFUSED_STREAM),
+            ),
+            (
+                frame(7, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 11]),
+                ErrorKind::GoAway(h2::ErrorCode::ENHANCE_YOUR_CALM),
+            ),
+        ] {
+            let error = h2_result([head.as_slice(), &refusal].concat()).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.unprocessed(), unprocessed);
+            assert_eq!(error.connection_reused(), Some(false));
+            let source = std::error::Error::source(&error).unwrap();
+            assert!(source.is::<h2::conn::ResetCause>());
         }
     }
     let mut oversized = vec![0x88];
@@ -1023,8 +1041,7 @@ fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
                 frame(1, 4, 3, b"\x48\x03103").repeat(20)
             };
             s.write_all(&reply).unwrap();
-            drop(s.shutdown(std::net::Shutdown::Write));
-            drop(io::copy(s, &mut io::sink()));
+            until_closed(s);
         });
         let client = BlockingClient::new(Config {
             protocol: Protocol::Http2,
@@ -1035,18 +1052,15 @@ fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
         assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
         assert_eq!(error.stream(), h2::frame::StreamId::new(3));
         if refused {
-            assert_eq!(error.kind(), ErrorKind::RedirectAfterDispatch);
-            let cause = std::error::Error::source(&error)
-                .and_then(|e| e.downcast_ref::<Error>())
-                .unwrap();
-            assert_eq!(cause.kind(), ErrorKind::Refused);
-            assert_eq!(cause.dispatch(), Dispatch::Sent);
-            assert!(error.redirected());
-            assert_eq!(error.dispatch(), Dispatch::MaybeSent);
-            assert_eq!(cause.stream(), error.stream());
+            let refused = ErrorKind::Reset(h2::ErrorCode::REFUSED_STREAM);
+            assert_eq!(error.kind(), refused);
+            assert_eq!(error.connection_reused(), Some(true));
         } else {
             assert_eq!(error.kind(), ErrorKind::Limit);
         }
+        // Refused or not, the first request was answered.
+        assert!(error.redirected() && !error.unprocessed());
+        assert_eq!(error.dispatch(), Some(Dispatch::Sent));
         drop(client);
         peer.join().unwrap();
     }
@@ -1071,7 +1085,7 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
         assert_eq!(result.is_ok(), answered);
         let error = result.and_then(BlockingResponse::bytes).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TotalTimeout);
-        assert_eq!(error.dispatch(), Dispatch::Sent);
+        assert_eq!(error.dispatch(), Some(Dispatch::Sent));
         assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
         assert_eq!(error.stream(), h2::frame::StreamId::new(1));
         assert!(!format!("{error:?}").contains("secret"));
@@ -1588,32 +1602,264 @@ fn driver_duplicate_locations_are_refused_only_for_followed_statuses() {
         });
         let result = client.send(Request::get(&url).unwrap());
         peer.join().unwrap();
-        if refused {
-            assert_eq!(result.err().map(|e| e.kind()), Some(ErrorKind::Redirect));
-        } else {
-            assert_eq!(result.unwrap().status, status);
-        }
+        let response = result.unwrap();
+        assert_eq!(response.status, status);
+        assert_eq!(
+            response.redirect_refused,
+            refused.then_some(RedirectRefusal::InvalidLocation)
+        );
     }
 }
 
+/// The caller gets the response, with its body, and nothing is sent on.
 #[test]
-fn driver_redirect_errors_are_not_first_hop_refusals() {
+fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
+    let one = Redirect::Follow(std::num::NonZeroUsize::MIN);
+    for location in [
+        "http://other.invalid/",
+        "http://u:p@localhost/",
+        "ftp://localhost/",
+        "/%zz",
+    ] {
+        let (url, t) = server(move |mut s| {
+            assert!(head(&mut s).starts_with("post "));
+            write!(
+                s,
+                "HTTP/1.1 303 See Other\r\nLocation: {location}\r\nContent-Length: 4\r\n\r\nstay"
+            )
+            .unwrap();
+        });
+        let c = BlockingClient::new(Config {
+            redirects: one,
+            scheme_policy: straumr_http::SchemePolicy::HttpsOrLoopback,
+            ..setup()
+        });
+        let response = c.send(Request::new(Method::POST, &url).unwrap()).unwrap();
+        assert_eq!(response.status, 303);
+        let reason = if location == "/%zz" {
+            RedirectRefusal::InvalidLocation
+        } else {
+            RedirectRefusal::Inadmissible
+        };
+        assert_eq!(response.redirect_refused, Some(reason), "{location}");
+        assert_eq!(response.text().unwrap(), "stay");
+        t.join().unwrap();
+    }
+    // Somebody appends what a download gives. No redirect gets that far.
     let (url, t) = server(|mut s| {
-        assert!(head(&mut s).starts_with("post "));
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 4\r\n\r\npage")
+            .unwrap();
+    });
+    let pinned = resume::download(&url, 3, "\"one\"").unwrap();
+    let error = BlockingClient::new(setup()).send(pinned).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Resume);
+    assert_eq!(error.dispatch(), Some(Dispatch::Sent));
+    assert!(!error.unprocessed());
+    t.join().unwrap();
+}
+
+/// The POST was acted on. That the lookup after it sent nothing must not make
+/// anybody send it again.
+#[test]
+fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
+    let (url, t) = server(|mut s| {
+        head(&mut s);
         s.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
     });
+    struct Missing;
+    impl Resolver for Missing {
+        fn resolve(&self, host: &str, port: u16) -> Resolve {
+            let address = host.parse::<std::net::IpAddr>();
+            Box::pin(async move {
+                let ip = address.map_err(|_| io::ErrorKind::NotFound)?;
+                Ok(vec![(ip, port).into()])
+            })
+        }
+    }
     let c = BlockingClient::new(Config {
-        redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
-        scheme_policy: straumr_http::SchemePolicy::HttpsOrLoopback,
+        redirects: Redirect::Follow(std::num::NonZeroUsize::MIN),
+        resolver: Some(Arc::new(Missing)),
         ..setup()
     });
-    assert_eq!(
-        c.send(Request::new(Method::POST, &url).unwrap())
-            .err()
-            .map(|e| e.kind()),
-        Some(ErrorKind::RedirectAfterDispatch)
-    );
+    let error = c
+        .send(Request::new(Method::POST, &url).unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Connect);
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
+    assert_eq!(error.dispatch(), Some(Dispatch::Sent));
+    assert!(error.redirected() && !error.unprocessed());
+    assert_eq!(error.connection_reused(), None);
     t.join().unwrap();
+
+    // The same failure of a first request.
+    let error = c
+        .send(Request::get("http://other.invalid/").unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
+    assert!(error.unprocessed() && !error.redirected());
+}
+
+/// The error of a request that was refused is no evidence about another one
+/// that it ends up in.
+#[test]
+fn driver_an_error_of_another_request_brings_no_evidence() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        Connector,
+        Write,
+        Response,
+    }
+    struct Foreign(Error, At);
+    impl ForwardProxy for Foreign {
+        fn authorization(&self, _: &http::Method, _: &str) -> Option<http::HeaderValue> {
+            None
+        }
+        fn before_write(&mut self) -> Result<()> {
+            if self.1 == At::Write {
+                Err(self.0.clone())
+            } else {
+                Ok(())
+            }
+        }
+        fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> Result<()> {
+            Err(self.0.clone())
+        }
+    }
+    impl Connector for Foreign {
+        fn connect(&self, target: Target) -> Connect {
+            let (error, at) = (self.0.clone(), self.1);
+            Box::pin(async move {
+                if at == At::Connector {
+                    return Err(error);
+                }
+                let mut transport = Tcp.connect(target).await?;
+                transport.forward = Some(Box::new(Foreign(error, at)));
+                Ok(transport)
+            })
+        }
+    }
+    let refused = h2_result(frame(3, 0, 1, &7u32.to_be_bytes())).unwrap_err();
+    assert!(refused.unprocessed());
+    for (at, dispatch, unprocessed) in [
+        (At::Connector, Dispatch::NotSent, true),
+        (At::Write, Dispatch::NotSent, true),
+        (At::Response, Dispatch::Sent, false),
+    ] {
+        let (url, t) = if at == At::Connector {
+            ("http://a.invalid/".into(), None)
+        } else {
+            let (url, t) = server(move |mut s| {
+                if at == At::Response {
+                    head(&mut s);
+                    s.write_all(b"HTTP/1.1 204 Empty\r\n\r\n").unwrap();
+                }
+                drop(io::copy(&mut s, &mut io::sink()));
+            });
+            (url, Some(t))
+        };
+        let c = BlockingClient::new(Config {
+            connector: Arc::new(Foreign(refused.clone(), at)),
+            ..setup()
+        });
+        let error = c
+            .send(Request::new(Method::POST, &url).unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), refused.kind());
+        assert_eq!(error.stream(), None);
+        assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
+        assert_eq!(error.dispatch(), Some(dispatch));
+        assert_eq!(error.unprocessed(), unprocessed);
+        if let Some(t) = t {
+            t.join().unwrap();
+        }
+    }
+    // As the reader of a body, once some of the request is out.
+    let (url, t) = server(|mut s| drop(io::copy(&mut s, &mut io::sink())));
+    let failing = futures_lite::stream::iter([
+        Ok(Bytes::from_static(b"some")),
+        Err(io::Error::other(refused)),
+    ]);
+    let request = Request::new(Method::POST, &url)
+        .unwrap()
+        .body(Body::chunks(failing, None));
+    let error = BlockingClient::new(setup()).send(request).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Upload);
+    assert_eq!(error.dispatch(), Some(Dispatch::MaybeSent));
+    assert!(!error.unprocessed());
+    t.join().unwrap();
+}
+
+/// The dial that a redirect led to is shared, and what came before it is not.
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
+    #[derive(Default)]
+    struct Gate {
+        dials: AtomicUsize,
+        dialing: tokio::sync::Notify,
+        open: tokio::sync::Notify,
+    }
+    struct Shared(Arc<Gate>);
+    impl Connector for Shared {
+        fn connect(&self, target: Target) -> Connect {
+            let gate = Arc::clone(&self.0);
+            Box::pin(async move {
+                if target.origin.url().host_str() != Some("other.invalid") {
+                    return Tcp.connect(target).await;
+                }
+                gate.dials.fetch_add(1, Ordering::SeqCst);
+                gate.dialing.notify_one();
+                gate.open.notified().await;
+                Err(Error::new(ErrorKind::Connect))
+            })
+        }
+    }
+    let (url, peer) = h2_peer(|s| {
+        // 303 with a Location.
+        let mut block = b"\x08\x03303\x6e\x15".to_vec();
+        block.extend_from_slice(b"http://other.invalid/");
+        s.write_all(&frame(1, 5, 1, &block)).unwrap();
+        until_closed(s);
+    });
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let gate = Arc::new(Gate::default());
+            let c = Client::tokio(Config {
+                protocol: Protocol::Http2,
+                connector: Arc::new(Shared(Arc::clone(&gate))),
+                redirects: Redirect::Follow(std::num::NonZeroUsize::MIN),
+                ..setup()
+            });
+            let post = c.send(Request::new(Method::POST, &url).unwrap());
+            let mut post = std::pin::pin!(post);
+            tokio::select! {
+                _ = &mut post => panic!("no dial for the redirect"),
+                () = gate.dialing.notified() => {}
+            }
+            let waiter = c.send(Request::get("http://other.invalid/").unwrap());
+            let mut waiter = std::pin::pin!(waiter);
+            assert!(futures_lite::future::poll_once(&mut waiter).await.is_none());
+            gate.open.notify_one();
+            let (post, waiter) = tokio::join!(post, waiter);
+            let (post, waiter) = (post.err().unwrap(), waiter.err().unwrap());
+            assert_eq!(gate.dials.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                (post.kind(), waiter.kind()),
+                (ErrorKind::Connect, ErrorKind::Connect)
+            );
+            assert_eq!(post.dispatch(), Some(Dispatch::Sent));
+            assert!(post.redirected() && !post.unprocessed());
+            assert_eq!(waiter.dispatch(), Some(Dispatch::NotSent));
+            assert!(waiter.unprocessed() && !waiter.redirected());
+        });
+    peer.join().unwrap();
 }
 
 #[test]
@@ -1664,25 +1910,19 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
             .send(Request::new(Method::GET, &url).unwrap())
             .err()
             .unwrap();
-        assert_eq!(error.kind(), ErrorKind::RedirectAfterDispatch);
-        let cause = std::error::Error::source(&error)
-            .and_then(|e| e.downcast_ref::<Error>())
-            .unwrap();
-        assert_eq!(cause.kind(), kind);
-        assert_eq!(cause.dispatch(), Dispatch::NotSent);
-        assert!(error.redirected());
-        assert_eq!(error.dispatch(), Dispatch::MaybeSent);
+        assert_eq!(error.kind(), kind);
+        assert!(error.redirected() && !error.unprocessed());
+        assert_eq!(error.dispatch(), Some(Dispatch::Sent));
         assert_eq!(
-            cause.connect_stage(),
+            error.connect_stage(),
             staged.then_some(ConnectStage::Connector)
         );
         assert_eq!(
-            cause.origin(),
+            error.origin(),
             Some(&Url::parse("http://other.invalid").unwrap().origin())
         );
-        assert_eq!(error.origin(), cause.origin());
         if staged {
-            assert!(std::error::Error::source(cause).unwrap().is::<io::Error>());
+            assert!(std::error::Error::source(&error).unwrap().is::<io::Error>());
         }
         peer.join().unwrap();
     }
@@ -1784,36 +2024,23 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             ..setup()
         });
         let error = client.send(Request::get(&url).unwrap()).err().unwrap();
-        if matches!(fail, Fail::DuringWrite) {
-            assert_eq!(error.kind(), ErrorKind::Transport);
-            assert_eq!(error.dispatch(), Dispatch::MaybeSent);
-            assert!(error.redirected());
-            peer.join().unwrap();
-            continue;
-        }
-        let cause = std::error::Error::source(&error)
-            .and_then(|e| e.downcast_ref::<Error>())
-            .unwrap();
-        assert_eq!(cause.connect_stage(), None);
-        assert!(error.redirected());
-        assert_eq!(error.dispatch(), Dispatch::MaybeSent);
-        if !matches!(fail, Fail::AfterOneByte) {
-            assert_eq!(cause.dispatch(), Dispatch::NotSent);
-        }
-        assert_eq!(
-            cause.kind(),
-            match fail {
-                Fail::Authorization => ErrorKind::RandomUnavailable,
-                _ => ErrorKind::ProxyAuthenticationRejected,
-            }
-        );
         assert_eq!(
             error.kind(),
             match fail {
-                Fail::AfterOneByte => ErrorKind::Transport,
-                _ => ErrorKind::RedirectAfterDispatch,
+                Fail::Authorization => ErrorKind::RandomUnavailable,
+                Fail::FirstWrite => ErrorKind::ProxyAuthenticationRejected,
+                Fail::AfterOneByte | Fail::DuringWrite => ErrorKind::Transport,
             }
         );
+        if matches!(fail, Fail::AfterOneByte) {
+            let cause = std::error::Error::source(&error)
+                .and_then(|e| e.downcast_ref::<Error>())
+                .unwrap();
+            assert_eq!(cause.kind(), ErrorKind::ProxyAuthenticationRejected);
+        }
+        assert_eq!(error.connect_stage(), None);
+        assert!(error.redirected() && !error.unprocessed());
+        assert_eq!(error.dispatch(), Some(Dispatch::Sent));
         peer.join().unwrap();
     }
 }
@@ -2038,9 +2265,11 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
             Protocol::Http1 => server(|mut s| {
                 head(&mut s);
                 s.write_all(b"HTTP/1.1 204 Empty\r\n\r\n").unwrap();
+                until_closed(&mut s);
             }),
             Protocol::Http2 => h2_peer(|s| {
                 drop(s.write_all(&[frame(1, 5, 1, &[0x89]), frame(3, 0, 1, &[0; 4])].concat()));
+                until_closed(s);
             }),
         };
         let mut request = Request::new(Method::PUT, &url)
@@ -2049,6 +2278,8 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
         request.expect_continue = true;
         let response = BlockingClient::new(Config {
             protocol,
+            // However slow the peer is, the upload does not start without it.
+            continue_timeout: Duration::MAX,
             ..setup()
         })
         .send(request)
@@ -2312,7 +2543,7 @@ fn resolver_failure_keeps_its_cause_and_origin() {
         .unwrap();
     assert_eq!(error.kind(), ErrorKind::Connect);
     assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
-    assert_eq!(error.dispatch(), Dispatch::NotSent);
+    assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
     assert_eq!(
         error.origin(),
         Some(&Url::parse("http://example.invalid").unwrap().origin())
@@ -2486,7 +2717,7 @@ fn driver_checks_combined_field_limits_before_dialing() {
         .err()
         .unwrap();
     assert_eq!(error.kind(), ErrorKind::Limit);
-    assert_eq!(error.dispatch(), Dispatch::NotSent);
+    assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
     assert_eq!(never.0.load(Ordering::SeqCst), 0);
 }
 

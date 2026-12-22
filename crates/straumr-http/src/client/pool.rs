@@ -91,6 +91,18 @@ impl Origin {
     }
 }
 
+/// The origin of a checkout that is under way. Its dial or its hold on the gate
+/// keeps it from being evicted, so it is there.
+fn known<'a>(origins: &'a mut Origins, key: &Arc<url::Origin>) -> &'a mut Origin {
+    origins
+        .entry(Arc::clone(key))
+        .or_insert_with(|| Origin::new(0))
+}
+
+fn full(limit: PoolLimit) -> Error {
+    Error::new(ErrorKind::PoolFull(limit))
+}
+
 pub(super) enum Checkout<'a> {
     Reused(Reservation),
     Dial(DialTicket<'a>),
@@ -142,7 +154,7 @@ impl DialTicket<'_> {
         let (entry, reservation) =
             session::spawn(slot, transport, Arc::clone(cfg), home, Arc::clone(clock))?;
         let mut origins = pool.lock()?;
-        let origin = origins.get_mut(key).ok_or(Error::new(ErrorKind::NotSent))?;
+        let origin = known(&mut origins, key);
         origin.negotiated_h1 = protocol == Protocol::Http1;
         origin.connections.push(Connection {
             partition,
@@ -171,7 +183,7 @@ impl DialTicket<'_> {
         _displaced = {
             let mut origins = pool.lock()?;
             let number = pool.number(&mut origins);
-            let origin = origins.get_mut(key).ok_or(Error::new(ErrorKind::NotSent))?;
+            let origin = known(&mut origins, key);
             origin.failure.replace(DialFailure {
                 number,
                 partition,
@@ -226,7 +238,7 @@ impl Pool {
                 .filter(|(_, p)| p.evictable())
                 .min_by_key(|(_, p)| p.last_checkout)
                 .map(|(k, _)| Arc::clone(k))
-                .ok_or(Error::new(ErrorKind::OriginLimit))?;
+                .ok_or_else(|| full(PoolLimit::Origins))?;
             // Its connections make room at once. The rest of it holds a
             // connector's error, which outlives every lock and the gate.
             *evicted = origins.remove(&victim).map(Box::new);
@@ -312,7 +324,7 @@ impl Pool {
         guard: Option<MutexGuardArc<()>>,
         mut origins: MutexGuard<'_, Origins>,
     ) -> Result<Checkout<'a>> {
-        let origin = origins.get_mut(key).ok_or(Error::new(ErrorKind::NotSent))?;
+        let origin = known(&mut origins, key);
         origin.prune(self.max_idle);
         if let Some(reservation) = origin
             .connections
@@ -334,7 +346,7 @@ impl Pool {
         if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
             && !origin.evict()
         {
-            return Err(Error::new(ErrorKind::NotSent));
+            return Err(full(PoolLimit::ConnectionsPerHost));
         }
         let pending = Arc::clone(&origin.pending);
         // Every slot that is on its way back is good for one waiting caller.
@@ -344,7 +356,7 @@ impl Pool {
                 break slot;
             }
             if !origins.values_mut().any(Origin::evict) {
-                return Err(Error::new(ErrorKind::NotSent));
+                return Err(full(PoolLimit::Connections));
             }
         };
         let ticket = DialTicket {
@@ -393,14 +405,17 @@ mod tests {
         let home = home();
         let end = deadline();
         let dial = pool.checkout(&a, Shared, &home, &end).await.unwrap();
-        for k in [&a, &b] {
+        for (k, limit) in [
+            (&a, PoolLimit::ConnectionsPerHost),
+            (&b, PoolLimit::Connections),
+        ] {
             assert_eq!(
                 pool.checkout(k, Shared, &home, &end)
                     .await
                     .err()
                     .unwrap()
                     .kind(),
-                ErrorKind::NotSent
+                ErrorKind::PoolFull(limit)
             );
         }
         drop(dial);
@@ -426,7 +441,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .kind(),
-            ErrorKind::OriginLimit
+            ErrorKind::PoolFull(PoolLimit::Origins)
         );
         drop((first, second));
         drop(pool.checkout(&a, Shared, &home, &end).await.unwrap());
@@ -501,7 +516,11 @@ mod tests {
             if idle_pool.is_some() {
                 assert!(matches!(waiter.await, Ok(Checkout::Reused(_))));
             } else {
-                assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::NotSent);
+                let limit = PoolLimit::ConnectionsPerHost;
+                assert_eq!(
+                    waiter.await.err().unwrap().kind(),
+                    ErrorKind::PoolFull(limit)
+                );
             }
             drop(reservation);
         }
@@ -577,7 +596,10 @@ mod tests {
                 }
                 let second = poll_once(pool.checkout(c, Shared, &home, &end)).await;
                 let refused = second.expect("a wait nothing can end").err();
-                assert_eq!(refused.unwrap().kind(), ErrorKind::NotSent);
+                assert_eq!(
+                    refused.unwrap().kind(),
+                    ErrorKind::PoolFull(PoolLimit::Connections)
+                );
             }
             assert!(matches!(first.await, Ok(Checkout::Dial(..))));
         }
@@ -714,11 +736,13 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 err.kind(),
-                if origins == 1 {
-                    ErrorKind::OriginLimit
+                ErrorKind::PoolFull(if origins == 1 {
+                    PoolLimit::Origins
+                } else if same_host {
+                    PoolLimit::ConnectionsPerHost
                 } else {
-                    ErrorKind::NotSent
-                }
+                    PoolLimit::Connections
+                })
             );
             drop(reservation);
             let Checkout::Reused(reused) = pool.checkout(&a, path(), &home, &end).await.unwrap()

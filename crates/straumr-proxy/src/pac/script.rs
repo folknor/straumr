@@ -1048,34 +1048,25 @@ fn judge(error: &straumr_http::Error, hung_up: bool) -> FetchFailure {
     use std::error::Error as _;
     use straumr_http::ErrorKind;
     let failed = FetchFailure::Failed;
-    let hop = error
-        .source()
-        .and_then(|source| source.downcast_ref::<straumr_http::Error>())
-        .unwrap_or(error);
-    let own = hop
+    let own = error
         .source()
         .and_then(|source| source.downcast_ref::<Error>());
     let silent = match own {
         Some(Error::Timeout) => true,
         // The system gave up on an address that did not answer.
         Some(Error::OriginDial(e)) => e.kind() == std::io::ErrorKind::TimedOut,
-        _ => hop.kind() == ErrorKind::TotalTimeout,
+        _ => error.kind() == ErrorKind::TotalTimeout,
     };
     if silent {
         return failed(crate::PacFetchFailure::Deadline);
     }
     // A server that answered said where to go on.
-    if error.redirected()
-        || matches!(
-            error.kind(),
-            ErrorKind::Redirect | ErrorKind::RedirectAfterDispatch
-        )
-    {
+    if error.redirected() {
         return failed(crate::PacFetchFailure::Redirect);
     }
     let ended = matches!(
         error.kind(),
-        ErrorKind::Truncated | ErrorKind::Transport | ErrorKind::NotSent
+        ErrorKind::Truncated | ErrorKind::Transport | ErrorKind::ConnectionClosed
     );
     if ended && hung_up || own.is_some_and(Error::unreachable) {
         return FetchFailure::Unreachable;
@@ -1137,6 +1128,10 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, Fetch
     let response = client
         .send_within(request, budget)
         .map_err(|error| judge(&error, line.hung_up()))?;
+    // It says where to go on, and the client does not go there.
+    if response.redirect_refused.is_some() {
+        return Err(Failed(crate::PacFetchFailure::Redirect));
+    }
     if response.status != straumr_http::StatusCode::OK {
         return Err(FetchFailure::Status(response.status));
     }
@@ -1653,6 +1648,7 @@ mod tests {
                 REDIRECT,
             ),
             ("to-itself", to("/to-itself"), REDIRECT, REDIRECT),
+            ("to-nowhere", to("/%zz"), REDIRECT, REDIRECT),
         ];
         const STATUSES: [&str; 14] = [
             "404", "410", "421", "204", "206", "302", "400", "401", "403", "407", "408", "429",
@@ -1751,7 +1747,7 @@ mod tests {
                 drop(block_on(heard.read(&mut [0])));
             }
             for kind in [
-                ErrorKind::NotSent,
+                ErrorKind::ConnectionClosed,
                 ErrorKind::Truncated,
                 ErrorKind::Transport,
             ] {
@@ -1781,13 +1777,7 @@ mod tests {
             // By the system, in a lookup with more time than that has patience.
             (dial(Error::OriginDial(TimedOut.into())), "Fetch(Deadline)"),
             (dial(Error::LocalSocket(OutOfMemory.into())), FAILED),
-            (
-                Http::with_source(
-                    ErrorKind::RedirectAfterDispatch,
-                    Http::new(ErrorKind::TotalTimeout),
-                ),
-                "Fetch(Deadline)",
-            ),
+            (Http::new(ErrorKind::TotalTimeout), "Fetch(Deadline)"),
         ] {
             assert_eq!(verdict(&judge(&error, false).into()), expected, "{error:?}");
         }
@@ -1887,12 +1877,24 @@ mod tests {
     /// ends in an error there, as for a script that is named.
     #[test]
     fn silence_is_not_absence() {
-        let server = answering(vec![("/script".into(), plain("200 OK", "", PAC))]);
+        let server = answering(vec![
+            ("/script".into(), plain("200 OK", "", PAC)),
+            (
+                "/to-silent".into(),
+                plain("302 Found", "Location: /silent\r\n", ""),
+            ),
+        ]);
         let at = |path| format!("http://{}/{path}", server.address());
         let (budget, runtime) = within(Duration::from_millis(300));
         let candidates = ["silent", "script"].map(|path| Ok(Candidate::Guess(at(path))));
         let loaded = search(candidates, &budget, &runtime);
         assert_eq!(verdict(&loaded), "Fetch(Deadline)");
+        // Also at the end of a redirect.
+        {
+            let (budget, runtime) = within(Duration::from_millis(300));
+            let loaded = search([Ok(Candidate::Guess(at("to-silent")))], &budget, &runtime);
+            assert_eq!(verdict(&loaded), "Fetch(Deadline)");
+        }
         // Nor is it a verdict on an address that no time was left for.
         let next = || [Ok(Candidate::Guess(at("script")))];
         assert_eq!(
