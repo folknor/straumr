@@ -786,6 +786,72 @@ fn tokio_blocking_verifiers_on_both_ends_do_not_wait_for_each_other() {
     }
 }
 
+/// The panic of a verifier goes on in the task that runs the handshake, whether or not the
+/// verifier says that it blocks.
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
+    use std::sync::Arc;
+    use straumr_tls::tls::{CertificateVerifier, ClientAuth, PeerCertificates, VerifierError};
+    struct Panics {
+        blocks: bool,
+    }
+    impl CertificateVerifier for Panics {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+            std::panic::panic_any(thread::current().id())
+        }
+        fn blocks(&self) -> bool {
+            self.blocks
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (key, cert, _, roots) = support::identity("p384");
+    let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
+    for (version, blocks, at_client) in [
+        (TLSv1_2, true, true),
+        (TLSv1_2, true, false),
+        (TLSv1_3, true, true),
+        (TLSv1_3, true, false),
+        (TLSv1_3, false, true),
+    ] {
+        let mut server = ServerConfig::builder(ServerPolicy::public(), own.clone())
+            .client_auth(ClientAuth::new(roots.clone(), true));
+        let mut client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
+            .roots(roots.clone())
+            .server_name("localhost")
+            .identity(own.clone());
+        if at_client {
+            client = client.certificate_verifier(Arc::new(Panics { blocks }));
+        } else {
+            server = server.certificate_verifier(Arc::new(Panics { blocks }));
+        }
+        let server = Connection::server(&server.build().unwrap());
+        let client = Connection::client(&client.build().unwrap()).unwrap();
+        runtime.block_on(async {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let (asked, conn, io) = if at_client {
+                (client, server, (a, b))
+            } else {
+                (server, client, (a, b))
+            };
+            // The other end is there until the first one has ended.
+            let peer = tokio::spawn(TlsStream::new_async(io.1, conn));
+            let asked = tokio::spawn(TlsStream::new_async(io.0, asked));
+            let ended = tokio::time::timeout(Duration::from_secs(12), asked)
+                .await
+                .expect("the handshake waits for ever");
+            let panic = ended.expect_err("it went on").into_panic();
+            let asked_on = panic.downcast_ref::<thread::ThreadId>().unwrap();
+            assert_eq!(*asked_on != thread::current().id(), blocks);
+            let peer = tokio::time::timeout(Duration::from_secs(12), peer).await;
+            drop(peer.unwrap().unwrap());
+        });
+    }
+}
+
 /// A verifier that blocks runs off the executor: on a single-threaded
 /// runtime it waits for a task that can only run if the executor is free.
 #[cfg(feature = "tokio")]

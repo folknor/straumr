@@ -502,12 +502,16 @@ pub trait CertificateVerifier: Send + Sync {
     /// [`CertificateReason`](super::CertificateReason) converts into a refusal,
     /// and `?` passes on what
     /// [`verify_server_with`](PeerCertificates::verify_server_with) found.
+    ///
+    /// A panic is no answer. It goes on in whoever runs the handshake, also if this
+    /// [blocks](Self::blocks) and ran on another thread. The panic hook is not called again
+    /// for that. If the handshake was given up before, the panic ends on that thread.
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), super::VerifierError>;
 
     /// Whether `verify` can wait on disk or network. A connection using such
     /// a verifier reports it through
     /// [`Connection::verifier_blocks`](super::Connection::verifier_blocks),
-    /// and `TlsStream::new_async` then feeds handshake bytes on another
+    /// and `TlsStream::new_async` and `new_futures` then feed handshake bytes on another
     /// thread. The default is `false`.
     fn blocks(&self) -> bool {
         false

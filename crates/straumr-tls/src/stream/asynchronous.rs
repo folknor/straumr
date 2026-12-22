@@ -541,7 +541,8 @@ mod tokio_io {
         /// [blocks](crate::tls::Connection::verifier_blocks), as
         /// `SystemTrust` does on Windows, received handshake bytes are fed on
         /// a thread of their own so the executor keeps running. Cancelling
-        /// the future then ends the wait, not the check.
+        /// the future then ends the wait, not the check. If the verifier panics
+        /// there, the panic goes on in this future, as if it had run in place.
         pub async fn new_async(io: S, conn: Connection) -> io::Result<Self> {
             Self::handshake::<Tokio>(io, conn).await
         }
