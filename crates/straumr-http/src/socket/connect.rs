@@ -110,9 +110,12 @@ pub enum Wait {
     /// The resolver, which a worker thread is about to ask. Whether there was
     /// still time for that is for the caller to say.
     Resolver,
-    /// The peer. The first address has been tried, for which the dial had
-    /// found that there was still time.
-    Peer,
+    /// The peer, for which the dial had found that there was still time.
+    Peer {
+        /// Whether every address was tried. As long as some were not, silence
+        /// is not that of the peer: one of the others might have answered.
+        all_tried: bool,
+    },
 }
 
 /// Hears what a lookup or a dial is waiting on as that changes, so that a

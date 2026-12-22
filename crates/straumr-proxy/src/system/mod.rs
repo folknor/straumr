@@ -2,12 +2,14 @@
 //! are apart, so every format is tested on every host.
 use crate::{Bypass, ManualProxies, Proxy, ProxySlot, Result, Route, Scheme, Target};
 use crate::{proxy::Vocabulary, target::RouteSlot};
-use std::time::Duration;
+use straumr_http::Cutoff;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod cfnetwork;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod native_pac;
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 mod posix;
 // The Windows test build needs it only for the WPAD tests.
@@ -108,27 +110,27 @@ impl SystemSettings {
     /// Windows gives the Internet Options of the user and macOS the output of
     /// `scutil --proxy`. Other Unix systems give those of the running desktop
     /// where `XDG_CURRENT_DESKTOP` names one, then NetworkManager. This may
-    /// run helper programs, which share the given timeout.
-    pub fn read(timeout: Duration) -> Result<Option<Self>> {
+    /// run helper programs, which all end at the given cutoff. The query on
+    /// Windows cannot be cut short.
+    pub fn read(end: &Cutoff) -> Result<Option<Self>> {
         #[cfg(windows)]
         {
-            // WinHTTP exposes a synchronous current-user query without a timeout.
-            let _ = timeout;
+            let _ = end;
             winhttp::read()
         }
         #[cfg(target_os = "macos")]
         {
-            macos::read(timeout)
+            macos::read(end)
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let vars =
                 posix::DesktopEnvironment::from_vars(&std::env::vars_os().collect::<Vec<_>>());
-            posix::read(timeout, &vars)
+            posix::read(end, &vars)
         }
         #[cfg(not(any(windows, unix)))]
         {
-            let _ = timeout;
+            let _ = end;
             Ok(None)
         }
     }

@@ -45,7 +45,8 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
         return None;
     }
     let text = |key: &str| dump.values.get(key).map_or("", String::as_str);
-    let on = |key: &str| text(key) == "1";
+    // As System Configuration reads its flags.
+    let on = |key: &str| text(key).parse::<i64>().is_ok_and(|n| n != 0);
     let mut s = SystemSettings::new(Origin::MacOs);
     for (name, key) in [
         ("HTTP", RouteSlot::Http),
@@ -60,7 +61,12 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
         );
     }
     s.auto_detect = on("ProxyAutoDiscoveryEnable");
-    if on("ProxyAutoConfigEnable") {
+    // While discovery is on configd publishes the script it found as if it
+    // were configured, and it turns discovery off when one is configured. So
+    // this location is discovery's, whose evaluation reads it afresh. Taken
+    // for a configured one it would fail every connection of a network
+    // without a script under `PacFailure::Error`, and outlive the network.
+    if on("ProxyAutoConfigEnable") && !s.auto_detect {
         let url = text("ProxyAutoConfigURLString").trim();
         s.pac = Some(if url.is_empty() {
             PacSource::Unreadable
@@ -79,8 +85,8 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn read(timeout: std::time::Duration) -> crate::Result<Option<SystemSettings>> {
-    let dump = super::process::run("/usr/sbin/scutil", &["--proxy"], timeout)?.ok_or(
+pub(super) fn read(end: &straumr_http::Cutoff) -> crate::Result<Option<SystemSettings>> {
+    let dump = super::process::run("/usr/sbin/scutil", &["--proxy"], end)?.ok_or(
         crate::Error::SettingsProgram {
             program: "scutil",
             cause: crate::SettingsProgramFailure::Unavailable,
@@ -165,6 +171,15 @@ mod tests {
         let lost = settings("<dictionary> {\n  ProxyAutoConfigEnable : 1\n}\n").unwrap();
         assert_eq!(lost.pac, Some(PacSource::Unreadable));
         assert!(lost.configured());
+        // What discovery found is not a script that somebody named.
+        let found = settings(
+            "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  \
+             ProxyAutoConfigURLString : http://wpad/wpad.dat\n  \
+             ProxyAutoDiscoveryEnable : 1\n}\n",
+        )
+        .unwrap();
+        assert!(found.auto_detect);
+        assert_eq!(found.pac, None);
         // Unbalanced output is read without a panic.
         let _ = settings("}\n}\na : <array> {\n x : y");
     }

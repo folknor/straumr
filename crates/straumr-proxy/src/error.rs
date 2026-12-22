@@ -387,9 +387,30 @@ pub enum NativePacFailure {
     WinHttpWait,
     WinHttpCallbackLost,
     NoSystemSettings,
+    /// CFNetwork did not start, or gave neither an answer nor an error.
     NoCfNetworkAnswer,
+    /// CFNetwork reported this error. Some of its codes do not say whether the
+    /// script could not be loaded or failed when it ran.
+    CfNetwork {
+        domain: NativeErrorDomain,
+        code: isize,
+    },
+    /// The wait for CFNetwork's answer ran out of time.
+    CfNetworkWait,
     ScriptLocation,
     CfNetworkPanicked,
+}
+
+/// Whose error code CFNetwork reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NativeErrorDomain {
+    /// `NSURLErrorDomain`.
+    Url,
+    /// `kCFErrorDomainCFNetwork`.
+    CfNetwork,
+    /// Any other. The code means nothing without its name.
+    Other,
 }
 impl fmt::Display for NativePacFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -400,6 +421,11 @@ impl fmt::Display for NativePacFailure {
             Self::WinHttpCallbackLost => f.write_str("WinHTTP evaluation callback disconnected"),
             Self::NoSystemSettings => f.write_str("no system proxy settings"),
             Self::NoCfNetworkAnswer => f.write_str("no answer from CFNetwork"),
+            Self::CfNetwork { domain, code } => write!(
+                f,
+                "CFNetwork could not run the script ({domain:?} error {code})"
+            ),
+            Self::CfNetworkWait => f.write_str("CFNetwork evaluation timed out"),
             Self::ScriptLocation => f.write_str("script location"),
             Self::CfNetworkPanicked => f.write_str("CFNetwork evaluation thread panicked"),
         }

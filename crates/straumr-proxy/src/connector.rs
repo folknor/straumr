@@ -136,6 +136,9 @@ impl ProgressMark {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Local,
+    /// Addresses of the peer, of which some were never tried. The next route
+    /// can be tried, but one of the others might have answered.
+    PartialDial,
     Network,
 }
 
@@ -154,6 +157,8 @@ impl Attempt {
     const NETWORK: u8 = 1;
     /// Something began after the time was up. It stays that way.
     const LATE: u8 = 2;
+    /// The network, in a dial that has not tried every address.
+    const PARTIAL: u8 = 3;
 
     fn new(end: Cutoff) -> Self {
         Self {
@@ -192,6 +197,7 @@ impl Attempt {
     }
     fn local(&self) {
         self.change(Self::NETWORK, Self::LOCAL);
+        self.change(Self::PARTIAL, Self::LOCAL);
     }
     /// A wait that already is on the network goes on, whatever the time.
     fn network(&self) {
@@ -204,10 +210,16 @@ impl Attempt {
             self.change(Self::LOCAL, next);
         }
     }
-    /// The first address of a dial was tried. The dial had found that it was
-    /// not too late, and a second look could only contradict it.
-    fn peer(&self) {
-        self.change(Self::LOCAL, Self::NETWORK);
+    /// The first address of a dial was tried, or the last. The dial had found
+    /// that it was not too late, and a second look could only contradict it.
+    fn peer(&self, all_tried: bool) {
+        let next = if all_tried {
+            Self::NETWORK
+        } else {
+            Self::PARTIAL
+        };
+        self.change(Self::LOCAL, next);
+        self.change(Self::PARTIAL, next);
     }
     /// A lookup's worker thread and the attempt never write at the same time:
     /// the attempt waits for the worker.
@@ -222,7 +234,7 @@ impl Attempt {
         Waits::new(move |wait| match wait {
             Wait::Local => this.local(),
             Wait::Resolver => this.network(),
-            Wait::Peer => this.peer(),
+            Wait::Peer { all_tried } => this.peer(all_tried),
         })
     }
     /// An error with what it interrupted. The result of an operation that
@@ -231,6 +243,7 @@ impl Attempt {
         match self.waiting.load(Relaxed) {
             Self::LOCAL => (error, Phase::Local),
             Self::NETWORK => (error, Phase::Network),
+            Self::PARTIAL => (error, Phase::PartialDial),
             _ => (Error::Timeout, Phase::Local),
         }
     }
@@ -279,9 +292,9 @@ impl Error {
     fn marks_down(&self, reach: Reach, budget: Budget, phase: Phase) -> bool {
         self.unreachable()
             && !matches!(self, Error::ProxyNoRoute(_))
-            && !self.local_timeout(phase)
             && matches!(reach, Reach::Dialing | Reach::TlsAnswered)
-            && (budget != Budget::Shared || !matches!(self, Error::Timeout))
+            && (!matches!(self, Error::Timeout)
+                || phase == Phase::Network && budget != Budget::Shared)
     }
 
     fn fallback(self, reach: Reach, refusal: Option<Error>, phase: Phase) -> Failure {
@@ -1257,7 +1270,7 @@ mod tests {
         // a refusal and on a timeout.
         let begin = |a: &Attempt| a.network();
         // The dial judged the time itself.
-        let peer = |a: &Attempt| a.peer();
+        let peer = |a: &Attempt| a.peer(true);
         let answered = |a: &Attempt| a.local();
         let next = |a: &Attempt| drop(a.start());
         let message = |a: &Attempt| drop(a.start_message());
@@ -1293,6 +1306,108 @@ mod tests {
             assert_eq!(phase == Phase::Network, network);
             assert!(attempt.start().is_err() && attempt.go_on().is_err());
         }
+    }
+
+    /// Time that ran out before every address was tried lets the next route be
+    /// tried and says nothing about the proxy. A local failure outweighs it.
+    #[test]
+    fn a_partial_dial_is_no_evidence_against_the_proxy() {
+        let clock = Arc::new(straumr_http::SystemClock);
+        let attempt = Arc::new(Attempt::new(Cutoff::after(clock, Duration::from_secs(60))));
+        let waits = |wait: Option<bool>| match wait {
+            Some(all_tried) => attempt.peer(all_tried),
+            None => attempt.local(),
+        };
+        let phase = || attempt.judge(Error::Timeout).1;
+        for (heard, expected, retry, down) in [
+            (&[][..], Phase::Local, false, false),
+            (&[Some(false)], Phase::PartialDial, true, false),
+            (&[Some(true)], Phase::Network, true, true),
+            (&[Some(false), Some(true)], Phase::Network, true, true),
+            (&[Some(false), None], Phase::Local, false, false),
+        ] {
+            attempt.start().unwrap();
+            heard.iter().copied().for_each(waits);
+            assert_eq!(phase(), expected, "{heard:?}");
+            for budget in [Budget::Full, Budget::Shared] {
+                assert_eq!(
+                    Error::Timeout.marks_down(Reach::Dialing, budget, expected),
+                    down && budget == Budget::Full
+                );
+            }
+            // An error that names its own cause needs no phase.
+            assert!(Error::Closed.marks_down(Reach::Dialing, Budget::Full, expected));
+            let routed = Error::Timeout.fallback(Reach::Dialing, None, expected);
+            assert_eq!(matches!(routed, Failure::Retry(_)), retry);
+        }
+    }
+
+    /// The proxy listens on the second address of its name only. Its share of
+    /// the time ends behind each reading of the clock in turn, until the
+    /// direct route is used and the second address was never tried.
+    #[test]
+    fn a_proxy_with_an_untried_address_stays_up() {
+        use std::{net::TcpListener, sync::Mutex, time::Instant};
+        struct Jump {
+            start: Instant,
+            reads: Mutex<usize>,
+            at: usize,
+        }
+        impl Clock for Jump {
+            fn now(&self) -> Instant {
+                let mut reads = self.reads.lock().unwrap();
+                *reads += 1;
+                let passed = if *reads > self.at { 6 } else { 0 };
+                self.start + Duration::from_secs(passed)
+            }
+            fn sleep_until(&self, end: Instant) -> straumr_http::Sleep {
+                if self.now() >= end {
+                    Box::pin(std::future::ready(()))
+                } else {
+                    Box::pin(std::future::pending())
+                }
+            }
+        }
+        // Before the proxy's port is chosen, which has to stay closed here.
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        // `localhost` is 127.0.0.1 and then ::1, without a lookup.
+        let second = loop {
+            let second = TcpListener::bind("[::1]:0").expect("an IPv6 loopback address");
+            let port = second.local_addr().unwrap().port();
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                break second;
+            }
+        };
+        let (tx, seen) = std::sync::mpsc::channel();
+        // Closed without a reply, so that no attempt waits for one.
+        let second = crate::testing::Server::on(second, move |peer| {
+            if let Ok(from) = peer.peer_addr() {
+                let _sent = tx.send(from);
+            }
+        });
+        let target = Target::new("x", "127.0.0.1", origin.local_addr().unwrap().port()).unwrap();
+        let proxy = Proxy::parse(&format!("http://localhost:{}", second.address().port())).unwrap();
+        let untried = (1..60).any(|at| {
+            let routes = vec![Route::Proxy(proxy.clone()), Route::Direct];
+            let mut c =
+                ProxyConnector::new(Resolver::routes(routes)).with_timeout(Duration::from_secs(10));
+            c.clock = Some(Arc::new(Jump {
+                start: crate::tuning::monotonic_now(),
+                reads: Mutex::default(),
+                at,
+            }));
+            let opened = future::block_on(c.connect(&target));
+            // Connections are served in order: any earlier one is the proxy's.
+            let own = TcpStream::connect(second.address()).unwrap();
+            let own = own.local_addr().unwrap();
+            let tried = std::iter::from_fn(|| seen.recv().ok())
+                .take_while(|from| *from != own)
+                .count();
+            let untried = opened.is_ok() && tried == 0;
+            assert!(!untried || !c.shared.down.holds(&proxy), "{at}");
+            untried
+        });
+        assert!(untried, "the time never ended between the two addresses");
     }
 
     #[test]

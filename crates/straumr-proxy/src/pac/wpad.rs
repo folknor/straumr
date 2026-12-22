@@ -58,9 +58,9 @@ fn fqdn() -> Option<String> {
     Some(format!("{name}.{domain}"))
 }
 
-pub(super) fn discover(budget: &straumr_http::Cutoff) -> Vec<String> {
+pub(super) fn discover(end: &straumr_http::Cutoff) -> Vec<String> {
     let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
-    let dhcp = run("nmcli", &args, budget.left()).ok().flatten();
+    let dhcp = run("nmcli", &args, end).ok().flatten();
     candidates(
         fqdn().as_deref(),
         dhcp.as_ref().map_or("", |out| out.as_str()),

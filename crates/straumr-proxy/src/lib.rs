@@ -19,6 +19,8 @@ mod resolver;
 pub(crate) use straumr_http::socket;
 mod system;
 mod target;
+#[cfg(test)]
+mod testing;
 mod tuning;
 mod util;
 mod work;
@@ -31,9 +33,9 @@ pub use crate::bypass::{Bypass, Dialect};
 pub use crate::connector::{BlockingTunnel, ProxyConnector, Tunnel};
 pub use crate::drive::{Progress, drive};
 pub use crate::error::{
-    Error, HttpViolation, InvalidInput, Invariant, Misuse, NativePacFailure, NtlmViolation,
-    PacDiscovery, PacFailureCause, PacFetchFailure, ProxyTlsFault, ProxyViolation, Result,
-    ScriptFailure, SettingsProgramFailure, SocksViolation, UnsupportedFeature,
+    Error, HttpViolation, InvalidInput, Invariant, Misuse, NativeErrorDomain, NativePacFailure,
+    NtlmViolation, PacDiscovery, PacFailureCause, PacFetchFailure, ProxyTlsFault, ProxyViolation,
+    Result, ScriptFailure, SettingsProgramFailure, SocksViolation, UnsupportedFeature,
 };
 pub use crate::handshake::{Handshake, Limits, Step};
 #[cfg(feature = "http-connector")]
@@ -46,6 +48,8 @@ pub use crate::resolver::{PacFailure, ProxyConfig, ProxyVariable, Resolver, Reso
 pub use crate::system::{Origin, PacSource, SystemSettings};
 pub use crate::target::{Target, TargetScheme};
 pub use crate::tls::{TlsPolicy, TlsStream};
+/// What a time limit or a clock given to this crate is made of.
+pub use straumr_http::{Clock, Cutoff, Sleep, SystemClock};
 pub use straumr_tls;
 pub use url::Url;
 

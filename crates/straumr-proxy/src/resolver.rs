@@ -14,6 +14,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use straumr_http::Cutoff;
 
 /// Environment variable used to select a proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,7 +62,8 @@ impl fmt::Debug for ProxyConfig {
 }
 
 /// What happens when a PAC script named by the system cannot be reached.
-/// A script that runs and fails is an error either way.
+/// A script that runs and fails is an error either way, and so is a failure
+/// that does not say whether one ran, such as the end of the time for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PacFailure {
     /// Use the manual proxies, or go direct, as browsers do. The usual cause
@@ -69,7 +71,6 @@ pub enum PacFailure {
     #[default]
     NextSource,
     /// Fail. Choose this where going around the proxy must not happen.
-    /// CFNetwork and WinHTTP do not report every reason for a failure.
     Error,
 }
 
@@ -96,7 +97,7 @@ enum Kind {
     Pac(Source),
     System(Box<System>),
 }
-type SettingsReader = dyn Fn(Duration) -> Result<Option<SystemSettings>> + Send + Sync;
+type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
 type SettingsRead = Flight<std::result::Result<Option<SystemSettings>, Arc<Error>>>;
 
 struct System {
@@ -317,8 +318,8 @@ impl Resolver {
             Arc::clone(&read)
         };
         let reader = Arc::clone(&system.reader);
-        let read = entry.join(runner, time, move |budget| {
-            let result = reader(budget.left()).map_err(Arc::new);
+        let read = entry.join(runner, time, move |end| {
+            let result = reader(end).map_err(Arc::new);
             straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySettingsRefreshed {
                 succeeded: result.is_ok()
             });
@@ -467,11 +468,13 @@ impl ResolverBuilder {
         self
     }
     /// Read system settings using an application-supplied reader.
-    /// The argument is the time available for the whole read, `Duration::MAX`
-    /// if there is no limit. The reader must honor it. Concurrent callers share the result of the in-flight read.
+    /// The argument is when the whole read has to end, on the clock of this
+    /// resolver. The reader must honor it: pass it on as it is, since starting
+    /// what is left of it again gives back time that was spent. Concurrent
+    /// callers share the result of the in-flight read.
     pub fn settings_reader(
         mut self,
-        reader: impl Fn(Duration) -> Result<Option<SystemSettings>> + Send + Sync + 'static,
+        reader: impl Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync + 'static,
     ) -> Self {
         self.reader = Some(Arc::new(reader));
         self
@@ -541,7 +544,7 @@ impl ResolverBuilder {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
                         let desktop = crate::system::DesktopEnvironment::from_vars(&vars);
-                        Arc::new(move |timeout| crate::system::read_posix(timeout, &desktop))
+                        Arc::new(move |end: &Cutoff| crate::system::read_posix(end, &desktop))
                     }
                     #[cfg(not(all(unix, not(target_os = "macos"))))]
                     Arc::new(SystemSettings::read)
@@ -789,10 +792,12 @@ mod tests {
         let (ready, wait) = std::sync::mpsc::sync_channel(0);
         let (release, proceed) = std::sync::mpsc::sync_channel(0);
         let proceed = Mutex::new(proceed);
+        let own: Arc<dyn straumr_http::Clock> = Arc::<Clock>::clone(&clock);
         let resolver = Resolver::builder()
             .environment([("", ""); 0])
-            .clock(Arc::<Clock>::clone(&clock))
-            .settings_reader(move |remaining| {
+            .clock(Arc::clone(&own))
+            .settings_reader(move |end| {
+                assert!(Arc::ptr_eq(end.clock(), &own));
                 let result = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     ready.send(()).unwrap();
                     proceed.lock().unwrap().recv().unwrap();
@@ -800,7 +805,7 @@ mod tests {
                 } else {
                     Ok(None)
                 };
-                assert_eq!(remaining, crate::tuning::PAC_TIMEOUT);
+                assert_eq!(end.left(), crate::tuning::PAC_TIMEOUT);
                 result
             })
             .build();

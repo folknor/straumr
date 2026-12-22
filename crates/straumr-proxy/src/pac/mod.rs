@@ -17,7 +17,7 @@ pub use script::PacScript;
 /// What came of asking a script.
 #[derive(Debug)]
 #[cfg_attr(
-    not(any(windows, target_os = "macos", feature = "pac")),
+    not(any(test, windows, target_os = "macos", feature = "pac")),
     expect(
         dead_code,
         reason = "No PAC backend constructs these outcomes on this target"

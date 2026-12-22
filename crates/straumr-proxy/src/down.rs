@@ -26,6 +26,11 @@ impl DownList {
         crate::util::lock(&self.since).remove(&proxy.address());
     }
 
+    #[cfg(test)]
+    pub fn holds(&self, proxy: &Proxy) -> bool {
+        crate::util::lock(&self.since).contains_key(&proxy.address())
+    }
+
     pub fn mark(&self, proxy: &Proxy) {
         let key = proxy.address();
         let now = self.clock.now();

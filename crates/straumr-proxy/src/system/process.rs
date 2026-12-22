@@ -7,10 +7,9 @@ use std::{
     io::{self, Read},
     process::{Command, Stdio},
     thread,
-    time::Duration,
 };
 
-use straumr_http::{Cutoff, Driver};
+use straumr_http::Cutoff;
 use straumr_tls::Zeroizing;
 
 // A reader whose pipe is still held by a descendant keeps its permit.
@@ -18,15 +17,14 @@ static READERS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning
 
 /// Standard output in the C locale. None when the program is missing or says
 /// it failed, which is how they report that there is nothing to read. An
-/// error when it does not end in time or prints something unreadable.
+/// error when it does not end by `end` or prints something unreadable.
 pub(crate) fn run(
     program: &'static str,
     args: &[&str],
-    timeout: Duration,
+    end: &Cutoff,
 ) -> Result<Option<Zeroizing<String>>> {
     let fail = |cause| Error::SettingsProgram { program, cause };
-    let budget = Cutoff::after(Driver::Blocking.clock(), timeout);
-    if timeout.is_zero() {
+    if end.expired() {
         return Err(fail(Failure::Deadline));
     }
     let slot = READERS
@@ -68,7 +66,7 @@ pub(crate) fn run(
         }
         drop(tx.try_send((out, len)));
     });
-    let out = answer(&budget, &rx).map_err(|why| match why {
+    let out = answer(end, &rx).map_err(|why| match why {
         NoAnswer::Gone => Failure::ReadOutput,
         NoAnswer::Expired => Failure::Deadline,
     });
@@ -77,8 +75,8 @@ pub(crate) fn run(
             match child.try_wait() {
                 Ok(Some(status)) => break Ok((out, status)),
                 // It can close its output and stay.
-                Ok(None) if !budget.expired() => {
-                    thread::sleep(HELPER_POLL.min(budget.left()));
+                Ok(None) if !end.expired() => {
+                    thread::sleep(HELPER_POLL.min(end.left()));
                 }
                 Ok(None) => break Err(Failure::Deadline),
                 Err(_) => break Err(Failure::Wait),
@@ -104,6 +102,49 @@ pub(crate) fn run(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+    use straumr_http::{Clock, SystemClock};
+
+    /// Not the system's time: it goes on by a second with each reading. A new
+    /// deadline on the system's clock would let the helper sleep on.
+    #[test]
+    fn the_cutoff_of_the_caller_ends_a_helper() {
+        struct Ticking(Mutex<Instant>);
+        impl Clock for Ticking {
+            fn now(&self) -> Instant {
+                let mut now = self.0.lock().unwrap();
+                *now += Duration::from_secs(1);
+                *now
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+                Box::pin(std::future::ready(()))
+            }
+        }
+        let start = crate::tuning::monotonic_now();
+        for script in ["sleep 20", "exec >&-; sleep 20"] {
+            let clock = Arc::new(Ticking(Mutex::new(start)));
+            let end = Cutoff::after(clock, Duration::from_secs(600));
+            assert!(matches!(
+                super::run("sh", &["-c", script], &end),
+                Err(Error::SettingsProgram {
+                    cause: Failure::Deadline,
+                    ..
+                })
+            ));
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    fn run(
+        program: &'static str,
+        args: &[&str],
+        time: Duration,
+    ) -> Result<Option<Zeroizing<String>>> {
+        super::run(program, args, &Cutoff::after(Arc::new(SystemClock), time))
+    }
     #[test]
     fn programs_are_bounded() {
         let long = Duration::from_secs(10);

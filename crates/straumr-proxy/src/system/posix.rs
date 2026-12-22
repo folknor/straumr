@@ -220,13 +220,12 @@ impl DesktopEnvironment {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn read(
-    timeout: std::time::Duration,
+    end: &straumr_http::Cutoff,
     env: &DesktopEnvironment,
 ) -> Result<Option<SystemSettings>> {
     use super::process::run;
-    let budget = straumr_http::Cutoff::after(straumr_http::Driver::Blocking.clock(), timeout);
     let gnome = |schema: &str, origin| {
-        let output = run("gsettings", &["list-recursively", schema], budget.left())?;
+        let output = run("gsettings", &["list-recursively", schema], end)?;
         Ok(output.and_then(|out| gsettings(&parse_gsettings(&out), schema, origin)))
     };
     let kioslaverc = || {
@@ -241,14 +240,14 @@ pub(crate) fn read(
     };
     let network = || {
         let active = ["-g", "UUID", "connection", "show", "--active"];
-        let Some(uuids) = run("nmcli", &active, budget.left())? else {
+        let Some(uuids) = run("nmcli", &active, end)? else {
             return Ok(None);
         };
         // A VPN often carries the proxy, so every connection is asked.
         for uuid in uuids.lines().map(str::trim).filter(|u| !u.is_empty()) {
             let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
             let args = ["-g", fields, "connection", "show", uuid];
-            let found = run("nmcli", &args, budget.left())?;
+            let found = run("nmcli", &args, end)?;
             if let Some(settings) = found.and_then(|out| network_manager(&out)) {
                 return Ok(Some(settings));
             }

@@ -818,5 +818,7 @@ fn tls_traffic_without_data_comes_to_an_end() {
 #[test]
 #[ignore = "reads the host desktop proxy settings"]
 fn this_machine_can_be_read() {
-    straumr_proxy::SystemSettings::read(Duration::from_secs(5)).unwrap();
+    let clock = Arc::new(straumr_proxy::SystemClock);
+    let end = straumr_proxy::Cutoff::after(clock, Duration::from_secs(5));
+    straumr_proxy::SystemSettings::read(&end).unwrap();
 }

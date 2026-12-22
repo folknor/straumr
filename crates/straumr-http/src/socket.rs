@@ -169,9 +169,9 @@ fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// Past `cutoff` no further address is tried. It does not end the tries under
 /// way: the caller waits for it.
 ///
-/// `waits` hears `Peer` at the first address, and `Local` for good at the
-/// first local failure: from then on a deadline cuts short a dial that this
-/// side had already spoiled.
+/// `waits` hears `Peer` at the first address and at the last one, and `Local`
+/// for good at the first local failure: from then on a deadline cuts short a
+/// dial that this side had already spoiled.
 pub async fn dial(
     list: Vec<SocketAddr>,
     reactor: Driver,
@@ -248,10 +248,13 @@ async fn race<T>(
                 // the caller's own code least of all.
                 let mut attempt = connect(addr);
                 let dialled = attempt.poll(cx);
-                if std::mem::replace(&mut started, true) {
+                let first = !std::mem::replace(&mut started, true);
+                if !first {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpAlternateAddress);
-                } else {
-                    waits.on(Wait::Peer);
+                }
+                let all_tried = waiting.len() == 0;
+                if (first || all_tried) && !matches!(failed, Some(DialError::Local(_))) {
+                    waits.on(Wait::Peer { all_tried });
                 }
                 match dialled {
                     Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
@@ -357,6 +360,8 @@ mod tests {
             let last = *heard.lock().unwrap().last().unwrap();
             (result, last)
         };
+        const ALL: Wait = Wait::Peer { all_tried: true };
+        const SOME: Wait = Wait::Peer { all_tried: false };
         for steps in [&[Local, Refuse][..], &[Refuse, Local], &[NoRoute, Local]] {
             assert!(matches!(
                 run(steps),
@@ -366,15 +371,23 @@ mod tests {
         for steps in [&[NoRoute, Refuse][..], &[Refuse, NoRoute]] {
             assert!(matches!(
                 run(steps),
-                (Some(Err(DialError::Unreachable(_))), Wait::Peer)
+                (Some(Err(DialError::Unreachable(_))), ALL)
             ));
         }
         assert!(matches!(
             run(&[NoRoute, NoRoute]),
-            (Some(Err(DialError::NoRoute(_))), Wait::Peer)
+            (Some(Err(DialError::NoRoute(_))), ALL)
         ));
-        assert!(matches!(run(&[Local, Stall]), (None, Wait::Local)));
-        assert!(matches!(run(&[Refuse, Stall]), (None, Wait::Peer)));
+        for steps in [&[Local, Stall][..], &[Refuse, Local, Stall]] {
+            assert!(matches!(run(steps), (None, Wait::Local)));
+        }
+        for steps in [&[Stall][..], &[Refuse, Stall]] {
+            assert!(matches!(run(steps), (None, ALL)));
+        }
+        // The next address waits for its turn.
+        for steps in [&[Stall, Win][..], &[Refuse, Stall, Win]] {
+            assert!(matches!(run(steps), (None, SOME)));
+        }
         assert!(matches!(run(&[Local, Win]), (Some(Ok(())), _)));
     }
 
@@ -436,8 +449,11 @@ mod tests {
                 DialError::NoRoute(_) => "no route",
             };
             assert_eq!((got, *started.lock().unwrap()), (expected, tried));
-            // Without a try there was no wait for a peer.
-            assert_eq!(heard.lock().unwrap().contains(&Wait::Peer), tried > 0);
+            // Without a try there was no wait for a peer, and none for all of
+            // it while an address was left.
+            let heard = heard.lock().unwrap();
+            let peer = |all_tried| heard.contains(&Wait::Peer { all_tried });
+            assert_eq!((peer(false), peer(true)), (tried > 0, tried == 2));
         }
     }
 
@@ -478,7 +494,9 @@ mod tests {
                 *started.lock().unwrap() += 1;
                 Box::pin(pending())
             };
-            let waits = Waits::default();
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&heard);
+            let waits = Waits::new(move |w| log.lock().unwrap().push(w));
             let mut dial = Box::pin(race(list, delay, &cutoff, &waits, connect));
             // More polls than there are steps to take.
             block_on(async {
@@ -489,6 +507,11 @@ mod tests {
             assert_eq!(clock.0.lock().unwrap().1, expected);
             let all = if delay == Duration::MAX { 1 } else { addresses };
             assert_eq!(*started.lock().unwrap(), all);
+            let all_tried = all == addresses;
+            assert_eq!(
+                heard.lock().unwrap().last(),
+                Some(&Wait::Peer { all_tried })
+            );
         }
     }
 

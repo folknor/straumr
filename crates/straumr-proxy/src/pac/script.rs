@@ -246,11 +246,16 @@ fn load(text: &str) -> JsResult<Context> {
     let vm_limits = context.runtime_limits_mut();
     vm_limits.set_loop_iteration_limit(limits::LOOP_ITERATIONS);
     vm_limits.set_recursion_limit(limits::RECURSION);
-    for (name, args, function) in FUNCTIONS {
+    for &(name, args, function) in FUNCTIONS {
         context.register_global_builtin_callable(
-            JsString::from(*name),
-            *args,
-            NativeFunction::from_fn_ptr(*function),
+            JsString::from(name),
+            args,
+            // Every host function passes here. The budget is let go before the
+            // function runs, which can use it and call another one.
+            NativeFunction::from_copy_closure(move |this, args, context| {
+                spend(|_| Some(()))?;
+                function(this, args, context)
+            }),
         )?;
     }
     context.eval(Code::from_bytes(PRELUDE))?;
@@ -409,7 +414,9 @@ struct WorkBudget {
     steps: u64,
     /// Names sent to the resolver. Repeats are answered from `NAMES`.
     lookups: u32,
-    /// After this no host function does any more work.
+    /// Every host function checks this on entry, and throws once it has
+    /// passed. Besides that only a glob checks it while it matches, and a DNS
+    /// lookup before and after. The others end their work first.
     deadline: Cutoff,
 }
 thread_local! {
@@ -1095,31 +1102,28 @@ mod tests {
                 Box::pin(std::future::pending())
             }
         }
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = server.local_addr().unwrap();
-        thread::spawn(move || {
-            for peer in server.incoming() {
-                let mut peer = BufReader::new(peer.unwrap());
-                let body = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
-                // Empty if the client gave up before it asked.
-                let head: Vec<_> = (&mut peer)
-                    .lines()
-                    .map_while(std::result::Result::ok)
-                    .take_while(|line| !line.is_empty())
-                    .collect();
-                if !head
-                    .first()
-                    .is_some_and(|l| l.starts_with("GET /proxy.pac "))
-                {
-                    continue;
-                }
-                let _sent = write!(
-                    peer.get_mut(),
-                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
-                    body.len()
-                );
+        let server = crate::testing::Server::new(|peer| {
+            let mut peer = BufReader::new(peer);
+            let body = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+            // Empty if the client gave up before it asked.
+            let head: Vec<_> = (&mut peer)
+                .lines()
+                .map_while(std::result::Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            if !head
+                .first()
+                .is_some_and(|l| l.starts_with("GET /proxy.pac "))
+            {
+                return;
             }
+            let _sent = write!(
+                peer.get_mut(),
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
         });
+        let address = server.address();
         let load = |path: &str, at| {
             let clock = Arc::new(Held {
                 start: crate::tuning::monotonic_now(),
@@ -1224,12 +1228,46 @@ mod tests {
             BUDGET.with_borrow(|b| b.as_ref().unwrap().steps),
             limits::GLOB_STEPS - 1
         );
-        // Past the deadline no host function works.
+        // Past the deadline nothing is spent.
         arm(Cutoff::after(
             Arc::new(straumr_http::SystemClock),
             Duration::ZERO,
         ));
         assert!(spend(|_| Some(())).is_err());
+    }
+    /// Also those that ask nobody, such as for a cached name, and before an
+    /// argument is made into text, which can run more of the script.
+    #[test]
+    fn no_host_function_begins_past_the_deadline() {
+        let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+        let time = |time| Cutoff::after(Arc::clone(&clock), time);
+        let long = Duration::from_secs(60);
+        RUNTIME.set(Runtime {
+            clock: Arc::clone(&clock),
+            tuning: crate::PacTuning::default(),
+        });
+        NAMES.with_borrow_mut(|names| {
+            let list = vec![IpAddr::from([192, 0, 2, 1])];
+            names.insert("cached.x".into(), (clock.now(), list))
+        });
+        arm(time(long));
+        let mut context = load(
+            "var seen = 0; var arg = { toString: function () { seen++; return 'cached.x'; } };
+             function FindProxyForURL(u, h) { return ''; }",
+        )
+        .unwrap();
+        for (name, _, _) in FUNCTIONS {
+            let call = format!("seen = 0; {name}(arg, '192.0.2.0', '255.255.255.0'); seen");
+            arm(time(long));
+            assert!(context.eval(Code::from_bytes(&call)).is_ok(), "{name}");
+            arm(time(Duration::ZERO));
+            assert!(context.eval(Code::from_bytes(&call)).is_err(), "{name}");
+            let seen = context.eval(Code::from_bytes("seen")).unwrap();
+            assert_eq!(seen.as_number(), Some(0.0), "{name}");
+        }
+        // Nor for the top level of a script.
+        let text = "getClientVersion(); function FindProxyForURL(u, h) { return ''; }";
+        assert!(load(text).is_err());
     }
     #[test]
     fn a_pathological_glob_throws_promptly() {

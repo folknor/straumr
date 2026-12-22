@@ -87,10 +87,11 @@ proxy variables at startup.
 Desktop helpers run in the application's environment, including its `PATH`
 and desktop session variables. `ResolverBuilder::environment` supplies routing
 and desktop-selection variables. Use `settings_reader` to replace the system
-read or `system(false)` to use environment routing alone. On Windows, system
-settings belong to the current Windows account. A service without Internet
-Options configured can get a direct route. NetworkManager supplies automatic
-proxy configuration. Its browser-only setting does not affect this client.
+read, which gets the `Cutoff` it has to end at, or `system(false)` to use
+environment routing alone. On Windows, system settings belong to the current
+Windows account. A service without Internet Options configured can get a direct
+route. NetworkManager supplies automatic proxy configuration. Its browser-only
+setting does not affect this client.
 
 `NO_PROXY` takes names, which cover their subdomains, addresses, CIDR ranges,
 each with an optional port, `*`, and globs. Address rules match addresses as
@@ -114,8 +115,16 @@ A script sees the origin of a secure URL only, and never a query. When the
 system's script cannot be reached the manual proxies and then a direct route
 are used, as in browsers. `PacFailure::Error` forbids that. A script that
 fails, answers with nothing usable, or comes from a server that fails TLS is
-always an error. A reachable PAC server that redirects to an unreachable
-destination also returns an error.
+always an error. So is one that the settings name and that gives no answer in
+time, and on macOS every failure of CFNetwork that does not say there was no way to a script:
+`NativePacFailure::CfNetwork` has its code. A reachable PAC server that
+redirects to an unreachable destination also returns an error with the `pac`
+engine. CFNetwork and WinHTTP do not tell that apart from a server that is
+itself unreachable.
+
+On macOS discovery asks the script that System Configuration found, by DHCP or
+as `http://wpad/wpad.dat`, and never a script that is configured. A script
+sees the `http` or `https` URL of a WebSocket there.
 
 The portable WPAD backend reads DHCP options through NetworkManager. For DNS
 discovery it uses `/proc/sys/kernel/hostname` or `/etc/hostname`, plus the first
@@ -170,8 +179,9 @@ session (`Error::ProxyTlsSetup`, before the proxy is dialled, as when the
 roots fail to load), a TLS handshake that fails here before the proxy sends
 anything, and a deadline that runs out while this side is still working, such
 as waiting for a login slot or verifying a certificate. An address that there
-was no time left to try counts for nothing. A direct route is used
-only where the list of routes has one.
+was no time left to try counts for nothing: a dial that the time cut short
+only marks a proxy as down once all its addresses were tried. A direct route is used only where the list
+of routes has one.
 
 The handshake itself is `Handshake`, which does no IO. `drive` runs it on a
 stream of your own. A caller driving it directly must send the current
