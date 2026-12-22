@@ -9,12 +9,12 @@ repository.workspace = true
 
 [features]
 default = []
-tokio = ["dep:tokio", "dep:straumr-time"]
+tokio = ["dep:tokio", "straumr-time/tokio"]
 
 [dependencies]
 getrandom.workspace = true
 straumr-diagnostics.workspace = true
-straumr-time = { workspace = true, optional = true }
+straumr-time.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt", "time", "process", "io-util", "fs"] }
 
 [target.'cfg(unix)'.dependencies]

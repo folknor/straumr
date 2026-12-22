@@ -8,6 +8,8 @@ use std::io::{self, Read, Write};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use straumr_time::Deadline;
+
 use crate::error::{Failure, Result};
 use crate::session::Session;
 
@@ -22,14 +24,25 @@ impl From<crate::Error> for StepError {
     }
 }
 
+/// Every deadline here is on the driver's own clock, that of `now`.
+///
+/// A wait is judged by a reading from before the server was asked, again after
+/// every wake. What is then there counts, however late that is noticed: a
+/// confirmed change reported as a timeout would tell the caller less.
 pub(crate) trait Transport {
+    /// The time of the session. Nothing else says when a deadline has passed.
+    fn now(&self) -> Instant;
+
+    /// Let go of the timer behind the last wait, which is over.
+    fn disarm(&mut self);
+
     /// Move some bytes between the session and the server, waiting until that
     /// is possible. `deadline` is checked before anything else.
     fn poll_step(
         &mut self,
         cx: &mut Context<'_>,
         session: &mut Session,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Poll<std::result::Result<(), StepError>>;
 
     /// Send and receive what is possible without waiting, and have `cx` woken
@@ -39,14 +52,13 @@ pub(crate) trait Transport {
 
     /// Ready once `deadline` has passed. Otherwise `cx` is woken then, if the
     /// driver can.
-    fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<()>;
+    fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<()>;
 
-    /// Bytes the server's side had accepted at the end of the last
-    /// `poll_step`. Any change is progress.
+    /// Bytes the server's side has accepted. Any change is progress.
     fn bytes_written(&self) -> u64;
 
     /// Collect what the process said before it ended, until `deadline`.
-    fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<Failure>;
+    fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure>;
 
     /// Send the rest of the output, close it, and let the other side finish.
     /// Returns once that is done or `deadline` passes.
@@ -54,7 +66,7 @@ pub(crate) trait Transport {
         &mut self,
         cx: &mut Context<'_>,
         session: &mut Session,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Poll<()>;
 
     /// End the connection at once, without waiting.

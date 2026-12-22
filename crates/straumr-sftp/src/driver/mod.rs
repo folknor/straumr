@@ -2,18 +2,37 @@ pub(crate) mod blocking;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 
-use std::process::Command;
-use std::time::Instant;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
-use crate::ssh::{SshCommand, Startup};
-use crate::{Result, SessionOptions, SessionTimeout};
+use straumr_time::{Alarm, Clock, Cutoff, Deadline};
 
-fn launch<R>(
-    options: SessionOptions,
-    build: impl FnOnce(SessionTimeout) -> Result<SshCommand>,
-    start: impl FnOnce(Command, SessionOptions, Instant, Startup) -> R,
-) -> Result<R> {
-    let deadline = options.startup_deadline((options.clock)())?;
-    let launch = build(options.connect_timeout)?.launch();
-    Ok(start(launch.command, options, deadline, launch.startup))
+/// A clock, and the one wait on it that is going on.
+struct Timer(Alarm);
+
+impl Timer {
+    fn new(clock: Arc<dyn Clock>) -> Self {
+        Self(Cutoff::after(clock, Duration::MAX).alarm())
+    }
+
+    fn now(&self) -> Instant {
+        self.0.cutoff().clock().now()
+    }
+
+    /// Ready once `deadline` has passed. Otherwise `cx` is woken then, or
+    /// earlier for a distant one.
+    fn poll(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<()> {
+        self.0.set(deadline);
+        // The timer only wakes. It can be behind a clock that was moved. The
+        // clock is asked again behind it, since making a timer can take a while.
+        if self.0.cutoff().expired() || self.0.poll(cx).is_ready() || self.0.cutoff().expired() {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+
+    fn disarm(&mut self) {
+        self.0.set(Deadline::NEVER);
+    }
 }

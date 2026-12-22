@@ -1150,13 +1150,6 @@ mod tests {
             .unwrap()
             .into_command();
         assert!(command.get_args().any(|arg| arg == "ConnectTimeout=2"));
-        let start = std::time::Instant::now();
-        let end = crate::types::deadline(
-            start,
-            SessionTimeout::new(timeout).unwrap(),
-            Setting::ConnectTimeout,
-        );
-        assert_eq!(end.unwrap() - start, timeout);
         assert!(SessionTimeout::new(Duration::ZERO).is_err());
         assert!(SessionTimeout::new(crate::types::MAX_TIMEOUT + timeout).is_err());
     }

@@ -245,16 +245,8 @@ pub enum Setting {
     OptionName(usize),
     /// The value of an extra option, by its position, counting from 0.
     OptionValue(usize),
-    /// A timeout, before it is known which one it will be.
+    /// A session timeout.
     Timeout,
-    /// The timeout for connecting.
-    ConnectTimeout,
-    /// The timeout for waiting without progress.
-    IdleTimeout,
-    /// The timeout for closing.
-    ShutdownTimeout,
-    /// The timeout for collecting status and stderr.
-    LastWordsTimeout,
 }
 
 impl fmt::Display for Setting {
@@ -273,10 +265,6 @@ impl fmt::Display for Setting {
             Self::OptionName(index) => return write!(f, "the name of extra option #{index}"),
             Self::OptionValue(index) => return write!(f, "the value of extra option #{index}"),
             Self::Timeout => "the timeout",
-            Self::ConnectTimeout => "the connect timeout",
-            Self::IdleTimeout => "the idle timeout",
-            Self::ShutdownTimeout => "the shutdown timeout",
-            Self::LastWordsTimeout => "the last words timeout",
         })
     }
 }
@@ -304,8 +292,6 @@ pub enum SettingFault {
     },
     /// The number is zero or beyond its limit.
     OutOfRange,
-    /// The deadline is beyond what the clock can represent.
-    BeyondClock,
     /// The path is not UTF-8.
     NotUtf8,
     /// The path holds a control character or `${`, which `ssh` would expand.
@@ -337,7 +323,6 @@ impl fmt::Display for SettingFault {
             Self::LineBreakOrNul => "holds a line break or a NUL",
             Self::TooLong { max } => return write!(f, "has more than {max} bytes"),
             Self::OutOfRange => "is out of range",
-            Self::BeyondClock => "ends beyond what the clock can represent",
             Self::NotUtf8 => "has a path that is not UTF-8",
             Self::UnquotablePath => "has a path with a control character or \"${\"",
             Self::CutByPrompt => "has a path with a character across byte 100",

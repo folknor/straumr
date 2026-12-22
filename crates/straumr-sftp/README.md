@@ -75,16 +75,23 @@ a whole URL can end up in any setting by mistake. `SshConfig::validate` checks t
 ## Time limits
 
 `SessionTimeout::new` checks each duration before connecting. It must be
-positive and at most one day. Each connection checks that all deadlines fit
-its starting clock value.
+positive and at most one day.
 `connect_timeout` covers everything until the session is usable, though
 checking the files in the settings and starting the process cannot be
 interrupted.
 `idle_timeout` is the longest wait without a complete reply or accepted
-output. `set_deadline` adds a fixed point in time. They hold even if `ssh`
-hangs, and reaching one ends the session and kills `ssh`. A blocking
-reader or writer of your own cannot be interrupted, and the idle timeout does
-not run while it works.
+output. It does not run between operations, but dropping an operation's future
+does not give back what it waited. `set_deadline` adds a limit on everything
+from now on. They hold even if `ssh` hangs. An operation that reaches one while it
+has something to send or to wait for ends the session and kills `ssh`. A blocking reader or writer of your own cannot be interrupted, and
+the idle timeout does not run while it works. A reply that is there when the
+session looks counts, even if the time runs out while it looks.
+
+All of these run on `SessionOptions::clock`, which wakes the session as well. By
+default that is the system's clock, or the time of the Tokio runtime in which the
+connection was begun. Two things keep to real time: `ssh` applies
+`connect_timeout` to the network connection itself, and the blocking driver looks
+every few milliseconds whether a process that should end has done so.
 
 ## Transfers
 

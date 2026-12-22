@@ -44,16 +44,20 @@ rule itself. The HTTP/1.1 side answers with a `BodyPlan`. Move: return what foll
 interim head, nothing, a body or a tunnel, so that a driver starts no producer in vain.
 From reading, not run.
 
-## HTTP
+## Server
 
-## STR-520 - Two HTTP tests wait for a timeout on macOS where they mean a refusal
+## STR-560 - Keepalive probes of an accepted connection have no pause on Windows
 
-`a_dead_address_gives_way` in `straumr-http/src/socket.rs` and `driver_policy` in
-`tests/driver.rs` hold a socket that is bound and does not listen, for an address
-that refuses. macOS drops what comes for such a socket, so the connection times
-out: the first took 8 seconds in a macOS run, where Linux takes none. Both pass,
-since they take any failure to connect, but what they show there is silence.
-Move: `ClosedPort` of `straumr-test-support`, which refuses on every system.
+`TcpOptions::apply` in `straumr-server/src/lib.rs` gives socket2 a keepalive time and no
+interval. On Windows socket2 0.6 passes the missing one on as zero
+(`SIO_KEEPALIVE_VALS`), so a peer that is quiet and far away can lose its connection
+before its answer to the first probe arrives. The Tokio listener asks for keepalive by
+default. A report on the same call with both values zero is valkey-glide issue 7783. Move:
+as `prepare` in straumr-http's `socket/connect.rs` does it, `with_interval` of one second
+under `cfg(windows)`, and a test that reads the values back from an accepted socket, as
+`straumr-http/tests/keepalive.rs` does. socket2's unreleased pull request 717 sets
+milliseconds where Windows takes seconds, which such a test also catches. From reading,
+not run.
 
 ## TLS
 
@@ -119,21 +123,3 @@ is safe but useless. Move: read the text and run it with
 `CFNetworkExecuteProxyAutoConfigurationScript`. The output of `scutil --proxy` is
 split into lines here, which a script does not survive, so the settings would
 have to come from `CFNetworkCopySystemProxySettings`. From reading, not run.
-
-## SFTP
-
-## STR-410 - The session clock of straumr-sftp cannot wake anybody
-
-`SessionOptions::clock` in `straumr-sftp/src/types.rs` is a `fn() -> Instant`. The
-drivers read deadlines on it and wait on another clock: Tokio's timer in
-`driver/tokio.rs`, the system's (`Condvar::wait_timeout`, `thread::sleep`) in
-`driver/blocking.rs`. With the default clock and Tokio time that runs, that is
-right. A clock moved by hand past the deadline of an upload whose source is
-silent wakes nobody, and under Tokio's paused time the default clock goes on by
-itself. `Client::set_deadline` takes an instant whose clock is not named. The
-other crates take an `Arc<dyn Clock>` and carry a `Cutoff`. Move: the same here,
-with an `Alarm` in the Tokio driver, and in the blocking one a sleep of the clock
-whose waker notifies the condition variable under its mutex. In the same change,
-`Client::bounded_deadline` ends a phase at once when its end does not fit the
-clock, and `startup_deadline` refuses the session, where `straumr_time` saturates
-at the last instant. From reading, not run.

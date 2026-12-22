@@ -154,7 +154,7 @@ fn the_deadline_holds_against_a_busy_server() {
         })
     });
     let started = Instant::now();
-    sftp.set_deadline(Some(started + Duration::from_millis(300)));
+    sftp.set_deadline(Duration::from_millis(300));
     let error = sftp
         .download(common::remote("/endless"), io::sink())
         .unwrap_err();
@@ -973,7 +973,7 @@ fn attributes_without_content_count_against_a_listing() {
 #[test]
 fn nothing_is_sent_once_the_deadline_has_passed() {
     let mut sftp = answering(quick(), &[], |r| panic!("request {}", r.kind));
-    sftp.set_deadline(Some(Instant::now()));
+    sftp.set_deadline(Duration::ZERO);
     assert!(matches!(
         sftp.upload(common::remote("/a"), &b"x"[..]),
         Err(Error::TimedOut(_))

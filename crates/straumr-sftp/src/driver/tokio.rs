@@ -1,12 +1,15 @@
 //! The Tokio driver, behind the `tokio` feature.
 //!
 //! The runtime must have its time driver enabled, and for processes its I/O
-//! driver.
+//! driver. Unless [`SessionOptions::clock`] says otherwise, the limits of a
+//! session run on the time of the runtime in which connecting began, paused or
+//! not. That runtime has to be running for a limit to end a wait.
 //!
-//! A future can be dropped at any point. The session stays usable: the next
-//! operation first waits for what the dropped one had sent, closes its files
-//! and removes its temporary file. A request that changes something may have
-//! been carried out all the same.
+//! A future can be dropped at any point. The session stays usable unless it was
+//! ending already. The next one that has something to ask of the server first
+//! waits for what the dropped one had sent, closes its files and removes its
+//! temporary file. A request that changes something may have been carried out
+//! all the same.
 
 use std::io;
 use std::path::Path;
@@ -14,13 +17,14 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::Child;
-use ::tokio::time::{Sleep, sleep_until};
 use straumr_time::Deadline;
+pub use straumr_time::TokioClock;
 
+use super::Timer;
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
@@ -48,14 +52,11 @@ impl Drop for Process {
 }
 
 struct Pipes {
-    clock: fn() -> Instant,
+    timer: Timer,
     /// Both are dropped when the session ends, which closes them.
     read: Option<Pin<Box<dyn AsyncRead + Send>>>,
     write: Option<Pin<Box<dyn AsyncWrite + Send>>>,
     process: Option<Process>,
-    /// The deadline `sleep` was set for, unless it has fired since.
-    armed: Option<Instant>,
-    sleep: Option<Pin<Box<Sleep>>>,
     buf: Vec<u8>,
     written: u64,
     /// What `written` was when `poll_step` last returned.
@@ -104,13 +105,21 @@ impl Pipes {
 }
 
 impl Transport for Pipes {
+    fn now(&self) -> Instant {
+        self.timer.now()
+    }
+
+    fn disarm(&mut self) {
+        self.timer.disarm();
+    }
+
     fn poll_step(
         &mut self,
         cx: &mut Context<'_>,
         session: &mut Session,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Poll<std::result::Result<(), StepError>> {
-        if (self.clock)() >= deadline {
+        if deadline.passed(self.now()) {
             return Poll::Ready(Err(StepError::Deadline));
         }
         #[expect(
@@ -176,42 +185,15 @@ impl Transport for Pipes {
         Ok(())
     }
 
-    fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<()> {
-        // Tokio's clock is read first: time that passes between the two then
-        // makes the timer early, which is noticed, and never late.
-        let timer_now = ::tokio::time::Instant::now();
-        let now = (self.clock)();
-        if now >= deadline {
-            return Poll::Ready(());
-        }
-        // A step at a time. A timer for a very distant instant overflows.
-        let step = Deadline::at(deadline)
-            .wake(now)
-            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
-        let sleep = self
-            .sleep
-            .get_or_insert_with(|| Box::pin(sleep_until(timer_now)));
-        if self.armed != Some(deadline) {
-            sleep.as_mut().reset(timer_now + step);
-            self.armed = Some(deadline);
-        }
-        ready!(sleep.as_mut().poll(cx));
-        self.armed = None;
-        if (self.clock)() >= deadline {
-            return Poll::Ready(());
-        }
-        // Only a step, or the session's clock is behind Tokio's. The next poll
-        // sets the timer again, so that one which is always ready cannot keep
-        // the caller from its other work.
-        cx.waker().wake_by_ref();
-        Poll::Pending
+    fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<()> {
+        self.timer.poll(cx, deadline)
     }
 
     fn bytes_written(&self) -> u64 {
-        self.reported
+        self.written
     }
 
-    fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<Failure> {
+    fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
         let late = self.poll_deadline(cx, deadline).is_ready();
         let Some(process) = &mut self.process else {
             return Poll::Ready(Failure {
@@ -220,6 +202,9 @@ impl Transport for Pipes {
             });
         };
         let exit = std::pin::pin!(process.child.wait()).poll(cx);
+        // A waker is somebody else's code. It is cloned and dropped outside
+        // the lock.
+        let waker = cx.waker().clone();
         let mut state = process
             .stderr
             .lock()
@@ -234,7 +219,9 @@ impl Transport for Pipes {
             failure.cleanup = self.stop();
             return Poll::Ready(failure);
         }
-        state.waker = Some(cx.waker().clone());
+        let old = state.waker.replace(waker);
+        drop(state);
+        drop(old);
         Poll::Pending
     }
 
@@ -242,7 +229,7 @@ impl Transport for Pipes {
         &mut self,
         cx: &mut Context<'_>,
         session: &mut Session,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Poll<()> {
         if self.poll_deadline(cx, deadline).is_ready() {
             return Poll::Ready(());
@@ -265,6 +252,7 @@ impl Transport for Pipes {
 
 impl Pipes {
     fn stop(&mut self) -> Option<PipeFailure> {
+        self.timer.disarm();
         self.read = None;
         self.write = None;
         let mut process = self.process.take()?;
@@ -287,6 +275,18 @@ impl Drop for Pipes {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The clock of a new session and the end of its connect timeout, from before
+/// anything else is done.
+fn begin(options: &SessionOptions) -> (Timer, Deadline) {
+    let clock = options
+        .clock
+        .clone()
+        .unwrap_or_else(|| Arc::new(TokioClock::current()));
+    let timer = Timer::new(clock);
+    let deadline = Deadline::after(timer.now(), options.connect_timeout.get());
+    (timer, deadline)
 }
 
 struct Async<T>(T);
@@ -344,13 +344,15 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        super::launch(
+        let (timer, deadline) = begin(&options);
+        let launch = config.command(options.connect_timeout)?.launch();
+        Self::from_process(
+            launch.command,
             options,
-            |timeout| config.command(timeout),
-            |command, options, deadline, startup| async move {
-                Self::from_process(command, options, deadline, Some(&startup)).await
-            },
-        )?
+            timer,
+            deadline,
+            Some(&launch.startup),
+        )
         .await
     }
 
@@ -359,27 +361,30 @@ impl Sftp {
         config: &ValidatedSshConfig,
         options: SessionOptions,
     ) -> Result<Self> {
-        super::launch(
+        let (timer, deadline) = begin(&options);
+        let launch = config.command(options.connect_timeout).launch();
+        Self::from_process(
+            launch.command,
             options,
-            |timeout| Ok(config.command(timeout)),
-            |command, options, deadline, startup| async move {
-                Self::from_process(command, options, deadline, Some(&startup)).await
-            },
-        )?
+            timer,
+            deadline,
+            Some(&launch.startup),
+        )
         .await
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let deadline = options.startup_deadline((options.clock)())?;
-        Self::from_process(command, options, deadline, None).await
+        let (timer, deadline) = begin(&options);
+        Self::from_process(command, options, timer, deadline, None).await
     }
 
     async fn from_process(
         mut command: Command,
         options: SessionOptions,
-        deadline: Instant,
+        timer: Timer,
+        deadline: Deadline,
         startup: Option<&Startup>,
     ) -> Result<Self> {
         let spawn_error = crate::process::prepare_process(&mut command);
@@ -413,11 +418,13 @@ impl Sftp {
                 let read = ::tokio::io::AsyncReadExt::read(&mut stderr, &mut buf).await;
                 #[cfg(windows)]
                 let read = stderr.read_async(&mut buf).await;
-                if reader_tail
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .record_read(&buf, read)
-                {
+                let mut tail = reader_tail.lock().unwrap_or_else(PoisonError::into_inner);
+                if tail.record_read(&buf, read) {
+                    let waker = tail.waker.take();
+                    drop(tail);
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
                     return;
                 }
             }
@@ -433,6 +440,7 @@ impl Sftp {
                 runtime: ::tokio::runtime::Handle::current(),
             }),
             options,
+            timer,
             deadline,
             startup,
         )
@@ -446,12 +454,13 @@ impl Sftp {
         write: impl AsyncWrite + Send + 'static,
         options: SessionOptions,
     ) -> Result<Self> {
-        let deadline = options.startup_deadline((options.clock)())?;
+        let (timer, deadline) = begin(&options);
         Self::start(
             Box::pin(read),
             Box::pin(write),
             None,
             options,
+            timer,
             deadline,
             None,
         )
@@ -463,16 +472,15 @@ impl Sftp {
         write: Pin<Box<dyn AsyncWrite + Send>>,
         process: Option<Process>,
         options: SessionOptions,
-        deadline: Instant,
+        timer: Timer,
+        deadline: Deadline,
         startup: Option<&Startup>,
     ) -> Result<Self> {
         let pipes = Pipes {
-            clock: options.clock,
+            timer,
             read: Some(read),
             write: Some(write),
             process,
-            armed: None,
-            sleep: None,
             buf: vec![0; crate::limits::IO_BUFFER],
             written: 0,
             reported: 0,
@@ -517,8 +525,11 @@ impl Sftp {
     ) -> Result<u64> {
         let local = local.as_ref();
         let result = async {
-            let file = open_tokio_upload(local, checkpoint.offset)
-                .await
+            let mut opening = std::pin::pin!(open_tokio_upload(local, checkpoint.offset));
+            let file = self
+                .client
+                .before_settling(|cx| opening.as_mut().poll(cx))
+                .await?
                 .map_err(Error::Local)?;
             self.upload_with(path, file, options, checkpoint).await
         }

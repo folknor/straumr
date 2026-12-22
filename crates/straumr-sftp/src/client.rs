@@ -7,7 +7,7 @@
 //! [`Client::settle`], which closes, removes and waits until the server has
 //! answered everything, so no old request can overlap a new one.
 
-use crate::types::{DEFAULT_CHUNK, checked_deadline};
+use crate::types::DEFAULT_CHUNK;
 
 #[path = "atomic.rs"]
 mod atomic;
@@ -18,6 +18,8 @@ use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use straumr_time::Deadline;
 
 use crate::error::{Capability, Change, Error, Failure, Limit, Op, Result, Timeout, sanitize_line};
 use crate::model::{Attrs, Handle, Limits, Mode, OpenOptions, StatVfs};
@@ -51,16 +53,37 @@ pub(crate) struct Client<T> {
     closing: Option<Handle>,
     atomic: Option<Atomic>,
     interrupted: Option<InterruptedUpload>,
-    deadline: Option<Instant>,
-    /// What is left of the idle timeout since the last progress.
+    /// On the driver's clock, as every time here.
+    deadline: Deadline,
+    /// What is left of the idle timeout since the last progress. Only
+    /// [`Client::account`] changes it once the session has started.
     idle_left: Duration,
+    /// Replies completed and bytes written when progress was last looked for.
+    counted: (u64, u64),
+}
+
+/// A wait of the driver. However it ends, dropped futures included, no timer
+/// outlives it, and with `since` the time spent counts as idle.
+struct Wait<'a, T: Transport> {
+    client: &'a mut Client<T>,
+    since: Option<Instant>,
+}
+
+impl<T: Transport> Drop for Wait<'_, T> {
+    fn drop(&mut self) {
+        self.client.transport.disarm();
+        if let Some(since) = self.since {
+            let spent = self.client.transport.now().saturating_duration_since(since);
+            self.client.account(spent);
+        }
+    }
 }
 
 impl<T: Transport> Client<T> {
     pub(crate) async fn start(
         transport: T,
         options: SessionOptions,
-        deadline: Instant,
+        deadline: Deadline,
         startup: Option<&crate::ssh::Startup>,
     ) -> Result<Self> {
         let mut client = Self {
@@ -81,15 +104,16 @@ impl<T: Transport> Client<T> {
             closing: None,
             atomic: None,
             interrupted: None,
-            deadline: Some(deadline),
+            deadline,
             idle_left: options.connect_timeout.get(),
+            counted: (0, 0),
             options,
         };
         let result = client.handshake().await;
         let log = startup.and_then(crate::ssh::Startup::finish);
         match result {
             Ok(()) => {
-                client.deadline = None;
+                client.deadline = Deadline::NEVER;
                 client.idle_left = client.options.idle_timeout.get();
                 Ok(client)
             }
@@ -129,8 +153,8 @@ impl<T: Transport> Client<T> {
         self.limits
     }
 
-    pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
-        self.deadline = deadline;
+    pub(crate) fn set_deadline(&mut self, timeout: Duration) {
+        self.deadline = Deadline::after(self.transport.now(), timeout);
     }
 
     pub(crate) fn is_usable(&self) -> bool {
@@ -147,15 +171,25 @@ impl<T: Transport> Client<T> {
     // Moving bytes.
 
     /// Return the phase deadline and whether the hard deadline expires first.
-    fn bounded_deadline(&self, start: Instant, timeout: Duration) -> (Instant, bool) {
-        // Configuration rejects overflow at startup. If the clock advances
-        // beyond that range during a session, expire the phase immediately
-        // so that I/O and cleanup still have a finite bound.
-        let phase = checked_deadline(start, timeout).unwrap_or(start);
-        match self.deadline {
-            Some(hard) if hard < phase => (hard, true),
-            _ => (phase, false),
+    /// If both end at once it is the phase that ends.
+    fn bounded_deadline(&self, start: Instant, timeout: Duration) -> (Deadline, bool) {
+        let phase = Deadline::after(start, timeout);
+        if self.deadline < phase {
+            (self.deadline, true)
+        } else {
+            (phase, false)
         }
+    }
+
+    /// Take `spent` from the idle time that is left, or give all of it back if
+    /// there was progress since this was last asked, in whatever wait that was.
+    fn account(&mut self, spent: Duration) {
+        let now = (self.session.completed(), self.transport.bytes_written());
+        self.idle_left = if std::mem::replace(&mut self.counted, now) == now {
+            self.idle_left.saturating_sub(spent)
+        } else {
+            self.options.idle_timeout.get()
+        };
     }
 
     /// One round of I/O. Any failure ends the session.
@@ -163,24 +197,25 @@ impl<T: Transport> Client<T> {
         if !self.is_usable() {
             return Err(Error::Disconnected);
         }
-        let started = (self.options.clock)();
+        // What arrived while a local reader or writer was waited for.
+        self.account(Duration::ZERO);
+        let started = self.transport.now();
         let (deadline, hard_expires_first) = self.bounded_deadline(started, self.idle_left);
-        let before = (self.session.completed(), self.transport.bytes_written());
         let result = {
-            let (transport, session) = (&mut self.transport, &mut self.session);
-            poll_fn(|cx| transport.poll_step(cx, session, deadline)).await
+            let wait = Wait {
+                client: self,
+                since: Some(started),
+            };
+            poll_fn(|cx| {
+                let client = &mut *wait.client;
+                client
+                    .transport
+                    .poll_step(cx, &mut client.session, deadline)
+            })
+            .await
         };
         let error = match result {
-            Ok(()) => {
-                let now = (self.session.completed(), self.transport.bytes_written());
-                self.idle_left = if now == before {
-                    self.idle_left
-                        .saturating_sub((self.options.clock)().saturating_duration_since(started))
-                } else {
-                    self.options.idle_timeout.get()
-                };
-                return Ok(());
-            }
+            Ok(()) => return Ok(()),
             Err(StepError::Deadline) if hard_expires_first => Error::TimedOut(Timeout::Deadline),
             Err(StepError::Deadline) => Error::TimedOut(Timeout::Idle),
             Err(StepError::Transport(error)) => error,
@@ -208,10 +243,8 @@ impl<T: Transport> Client<T> {
                 self.0.abort();
             }
         }
-        let (until, _) = self.bounded_deadline(
-            (self.options.clock)(),
-            self.options.last_words_timeout.get(),
-        );
+        let (until, _) =
+            self.bounded_deadline(self.transport.now(), self.options.last_words_timeout.get());
         let transport = Abort(&mut self.transport);
         poll_fn(|cx| transport.0.poll_failure(cx, until)).await
     }
@@ -257,27 +290,65 @@ impl<T: Transport> Client<T> {
     async fn local<R>(
         &mut self,
         operation: &'static str,
-        mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
+        poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
     ) -> Result<R> {
-        let (transport, session) = (&mut self.transport, &mut self.session);
-        let deadline = self.deadline;
-        let result = poll_fn(|cx| {
-            if deadline.is_some_and(|hard| transport.poll_deadline(cx, hard).is_ready()) {
-                return Poll::Ready(Err(Error::TimedOut(Timeout::Deadline)));
-            }
-            if let Err(error) = transport.pump(cx, session) {
-                return Poll::Ready(Err(error));
-            }
-            poll(cx).map(Ok)
+        self.guarded(true, poll).await?.map_err(|error| {
+            Error::Local(std::io::Error::new(
+                error.kind(),
+                format!("{operation}: {error}"),
+            ))
         })
-        .await;
+    }
+
+    /// Wait for something local that comes before [`Client::settle`]. Nothing
+    /// is sent or received meanwhile: what a dropped operation left behind is
+    /// for `settle` to judge.
+    pub(crate) async fn before_settling<R>(
+        &mut self,
+        poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
+    ) -> Result<std::io::Result<R>> {
+        if !self.is_usable() {
+            return Err(Error::Disconnected);
+        }
+        self.guarded(false, poll).await
+    }
+
+    /// Poll something local until it is ready or the hard deadline has passed.
+    /// As with a reply, what is ready counts even if the time ran out while it
+    /// was asked.
+    async fn guarded<R>(
+        &mut self,
+        pump: bool,
+        mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
+    ) -> Result<std::io::Result<R>> {
+        let hard = self.deadline;
+        let limited = hard != Deadline::NEVER;
+        let result = {
+            let wait = Wait {
+                client: self,
+                since: None,
+            };
+            poll_fn(|cx| {
+                let client = &mut *wait.client;
+                if limited && hard.passed(client.transport.now()) {
+                    return Poll::Ready(Err(Error::TimedOut(Timeout::Deadline)));
+                }
+                if pump && let Err(error) = client.transport.pump(cx, &mut client.session) {
+                    return Poll::Ready(Err(error));
+                }
+                if let Poll::Ready(local) = poll(cx) {
+                    return Poll::Ready(Ok(local));
+                }
+                // Last, so that what is ready at once needs no timer.
+                if limited && client.transport.poll_deadline(cx, hard).is_ready() {
+                    return Poll::Ready(Err(Error::TimedOut(Timeout::Deadline)));
+                }
+                Poll::Pending
+            })
+            .await
+        };
         match result {
-            Ok(local) => local.map_err(|error| {
-                Error::Local(std::io::Error::new(
-                    error.kind(),
-                    format!("{operation}: {error}"),
-                ))
-            }),
+            Ok(local) => Ok(local),
             Err(error) => Err(self.fail(error).await),
         }
     }
@@ -803,7 +874,7 @@ impl<T: Transport> Client<T> {
             return result;
         }
         let (until, _) =
-            self.bounded_deadline((self.options.clock)(), self.options.shutdown_timeout.get());
+            self.bounded_deadline(self.transport.now(), self.options.shutdown_timeout.get());
         let (transport, session) = (&mut self.transport, &mut self.session);
         poll_fn(|cx| transport.poll_close(cx, session, until)).await;
         self.die();

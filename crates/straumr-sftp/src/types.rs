@@ -1,14 +1,17 @@
 //! Options and results of the operations.
 
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
+
+use straumr_time::Clock;
 
 use crate::RemotePath;
 use crate::error::{Error, Result, Setting, SettingFault};
 use crate::model::{Attrs, Handle, Mode, RemoteName};
 
-/// A session timeout, positive and at most one day. Construction does not
-/// sample the clock. Drivers check deadline arithmetic at connection time.
+/// A session timeout, positive and at most one day. One that ends past what the
+/// clock can represent ends at its last instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionTimeout(Duration);
 
@@ -26,10 +29,19 @@ impl SessionTimeout {
 }
 
 /// Limits that hold for a whole session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionOptions {
-    /// Monotonic time used for connection and I/O deadlines.
-    pub clock: fn() -> Instant,
+    /// The clock that every limit of the session is measured and waited for on.
+    /// Without one it is the driver's own: the system's, or that of the Tokio
+    /// runtime in which connecting begins.
+    ///
+    /// A blocking session needs a clock whose sleeps end while its thread waits.
+    /// That of a Tokio runtime does so only if another thread runs the runtime.
+    ///
+    /// Two things keep to real time. `ssh` applies its own timeout to the
+    /// network connection, set from `connect_timeout`. And a reader or writer
+    /// that blocks the thread is not interrupted.
+    pub clock: Option<Arc<dyn Clock>>,
     /// Time allowed from the call until the session can be used. It covers
     /// the network connection, the key exchange and the login. Starting the
     /// process counts too but cannot be interrupted. Must be positive and at
@@ -37,7 +49,9 @@ pub struct SessionOptions {
     pub connect_timeout: SessionTimeout,
     /// How long to wait without progress. Progress is a complete reply, or
     /// output accepted by the transport; a server that sends a reply one byte
-    /// at a time makes none. Time spent in a local source or sink is free.
+    /// at a time makes none. Time spent in a local source or sink is free, and
+    /// so is time between operations. An operation whose future is dropped has
+    /// used up what it waited.
     pub idle_timeout: SessionTimeout,
     /// Time allowed to flush output and wait for the peer during close.
     pub shutdown_timeout: SessionTimeout,
@@ -53,34 +67,24 @@ pub struct SessionOptions {
     pub max_entries: usize,
 }
 
-impl SessionOptions {
-    pub(crate) fn startup_deadline(&self, started: Instant) -> Result<Instant> {
-        deadline(started, self.idle_timeout, Setting::IdleTimeout)?;
-        deadline(started, self.shutdown_timeout, Setting::ShutdownTimeout)?;
-        deadline(started, self.last_words_timeout, Setting::LastWordsTimeout)?;
-        deadline(started, self.connect_timeout, Setting::ConnectTimeout)
+impl std::fmt::Debug for SessionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionOptions")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .field("last_words_timeout", &self.last_words_timeout)
+            .field("chunk_size", &self.chunk_size)
+            .field("window", &self.window)
+            .field("max_entries", &self.max_entries)
+            .finish_non_exhaustive()
     }
 }
-
-impl PartialEq for SessionOptions {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::fn_addr_eq(self.clock, other.clock)
-            && self.connect_timeout == other.connect_timeout
-            && self.idle_timeout == other.idle_timeout
-            && self.shutdown_timeout == other.shutdown_timeout
-            && self.last_words_timeout == other.last_words_timeout
-            && self.chunk_size == other.chunk_size
-            && self.window == other.window
-            && self.max_entries == other.max_entries
-    }
-}
-
-impl Eq for SessionOptions {}
 
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
-            clock: Instant::now,
+            clock: None,
             connect_timeout: SessionTimeout(Duration::from_secs(30)),
             idle_timeout: SessionTimeout(Duration::from_secs(60)),
             shutdown_timeout: SessionTimeout(Duration::from_secs(60)),
@@ -255,19 +259,6 @@ pub(crate) fn validate_timeout(timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn deadline(
-    start: Instant,
-    timeout: SessionTimeout,
-    setting: Setting,
-) -> Result<Instant> {
-    checked_deadline(start, timeout.get())
-        .ok_or_else(|| Error::config(setting, SettingFault::BeyondClock))
-}
-
-pub(crate) fn checked_deadline(start: Instant, timeout: Duration) -> Option<Instant> {
-    start.checked_add(timeout)
-}
-
 pub(crate) const DEFAULT_CHUNK: u32 = 32 * 1024;
 const DEFAULT_WINDOW: usize = 64;
 const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
@@ -277,7 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timeout_limits_are_checked_independently_of_connection_start() {
+    fn a_timeout_is_positive_and_at_most_a_day() {
         let tick = Duration::from_nanos(1);
         let day = Duration::from_secs(86_400);
         for valid in [tick, day] {
@@ -288,74 +279,6 @@ mod tests {
                 SessionTimeout::new(invalid),
                 Err(Error::InvalidConfig(error)) if error.setting() == Setting::Timeout
                     && error.fault() == SettingFault::OutOfRange
-            ));
-        }
-        let options = SessionOptions {
-            connect_timeout: SessionTimeout::new(day).unwrap(),
-            ..SessionOptions::default()
-        };
-        let start = Instant::now();
-        for now in [start, start + tick] {
-            assert_eq!(options.startup_deadline(now).unwrap(), now + day);
-        }
-    }
-
-    #[test]
-    fn every_deadline_must_fit_at_connection_start() {
-        // Find a clock value within one second of the platform limit.
-        let now = Instant::now();
-        let mut last = now;
-        for bit in (0..64).rev() {
-            if let Some(later) = last.checked_add(Duration::from_secs(1 << bit)) {
-                last = later;
-            }
-        }
-        let start = last - Duration::from_secs(2);
-        let short = SessionTimeout::new(Duration::from_secs(1)).unwrap();
-        let long = SessionTimeout::new(Duration::from_secs(3)).unwrap();
-        let options = SessionOptions {
-            idle_timeout: short,
-            shutdown_timeout: short,
-            last_words_timeout: short,
-            connect_timeout: short,
-            ..SessionOptions::default()
-        };
-        assert!(options.startup_deadline(start).is_ok());
-        for (setting, late) in [
-            (
-                Setting::IdleTimeout,
-                SessionOptions {
-                    idle_timeout: long,
-                    ..options
-                },
-            ),
-            (
-                Setting::ShutdownTimeout,
-                SessionOptions {
-                    shutdown_timeout: long,
-                    ..options
-                },
-            ),
-            (
-                Setting::LastWordsTimeout,
-                SessionOptions {
-                    last_words_timeout: long,
-                    ..options
-                },
-            ),
-            (
-                Setting::ConnectTimeout,
-                SessionOptions {
-                    connect_timeout: long,
-                    ..options
-                },
-            ),
-        ] {
-            assert!(late.startup_deadline(now).is_ok());
-            assert!(matches!(
-                late.startup_deadline(start),
-                Err(Error::InvalidConfig(error)) if error.setting() == setting
-                    && error.fault() == SettingFault::BeyondClock
             ));
         }
     }

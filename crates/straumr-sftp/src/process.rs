@@ -16,7 +16,9 @@ pub(crate) struct ProcessFailure {
     read_error: Option<PipeFailure>,
     /// Whether the stream has ended.
     ended: bool,
-    /// Whom to wake when it ends.
+    /// Whom to wake when it ends. Its owner does that, after it has let go of
+    /// the lock around this: a waker can poll the waiting task at once, and
+    /// that asks here again.
     #[cfg(feature = "tokio")]
     pub(crate) waker: Option<std::task::Waker>,
 }
@@ -33,12 +35,6 @@ impl ProcessFailure {
         });
         self.push(&buf[..count]);
         self.ended = count == 0;
-        #[cfg(feature = "tokio")]
-        if self.ended
-            && let Some(waker) = self.waker.take()
-        {
-            waker.wake();
-        }
         self.ended
     }
 

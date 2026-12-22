@@ -14,10 +14,13 @@ use std::path::Path;
 use std::pin::pin;
 use std::process::{Child, Command};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use straumr_time::Deadline;
+
+use super::Timer;
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
@@ -54,12 +57,26 @@ struct State {
     writer_gone: bool,
     /// Drop everything.
     stop: bool,
+    /// Something changed for the caller since it last looked, or its clock
+    /// woke it. Only the caller clears this.
+    news: bool,
 }
 
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+}
+
+/// How the clock of a session wakes the caller.
+impl Wake for Shared {
+    fn wake(self: Arc<Self>) {
+        self.tell(|_| {});
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.tell(|_| {});
+    }
 }
 
 impl Shared {
@@ -73,16 +90,29 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Wait for a change until `deadline`.
+    /// Wait for a change, or until `end` in real time.
     fn wait_until<'a>(
         &self,
         guard: MutexGuard<'a, State>,
-        left: Duration,
+        end: Option<Instant>,
     ) -> MutexGuard<'a, State> {
+        let Some(end) = end else {
+            return self.wait(guard);
+        };
         self.changed
-            .wait_timeout(guard, left)
+            .wait_timeout(guard, end.saturating_duration_since(Instant::now()))
             .unwrap_or_else(PoisonError::into_inner)
             .0
+    }
+
+    /// Change something that the caller waits for. What the caller itself does
+    /// for the threads is not news.
+    fn tell(&self, change: impl FnOnce(&mut State)) {
+        let mut state = self.lock();
+        change(&mut state);
+        state.news = true;
+        drop(state);
+        self.changed.notify_all();
     }
 
     fn hand_over(&self, state: &mut State, session: &mut Session) {
@@ -114,12 +144,14 @@ impl Shared {
             while state.received.len() >= RECEIVE_BUFFER && !state.stop {
                 state = self.wait(state);
             }
-            state.received.extend_from_slice(&buf[..count]);
             let end = count == 0 || state.stop;
-            state.read_ended = end;
-            state.failure = state.failure.or(failure);
             drop(state);
-            self.changed.notify_all();
+            // Nobody else adds to it, so there is still room.
+            self.tell(|state| {
+                state.received.extend_from_slice(&buf[..count]);
+                state.read_ended = end;
+                state.failure = state.failure.or(failure);
+            });
             if end {
                 return;
             }
@@ -158,8 +190,7 @@ impl Shared {
                 match retry(|| to.write(part)) {
                     Ok(count) if count > 0 && count <= part.len() => {
                         rest = &rest[count..];
-                        self.lock().written += count as u64;
-                        self.changed.notify_all();
+                        self.tell(|state| state.written += count as u64);
                     }
                     Err(error) => {
                         self.lock()
@@ -183,8 +214,7 @@ impl Shared {
         }
         // This closes the pipe, which tells the server to finish.
         drop(to);
-        self.lock().writer_gone = true;
-        self.changed.notify_all();
+        self.tell(|state| state.writer_gone = true);
     }
 }
 
@@ -207,7 +237,9 @@ impl Process {
 }
 
 struct Pipes {
-    clock: fn() -> Instant,
+    /// The clock the session was given, and what it wakes. Without one, time is
+    /// the system's, which the condition variable waits on by itself.
+    timer: Option<(Timer, Waker)>,
     shared: Arc<Shared>,
     process: Option<Process>,
     interrupt: Option<Interrupt>,
@@ -225,11 +257,12 @@ impl Pipes {
         write: impl Write + Send + 'static,
         process: Option<Process>,
         interrupt: Option<Interrupt>,
+        timer: Option<Timer>,
     ) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         // Built first: dropping it on an error below stops what was started.
         let pipes = Self {
-            clock: Instant::now,
+            timer: timer.map(|timer| (timer, Waker::from(Arc::clone(&shared)))),
             shared: Arc::clone(&shared),
             process,
             interrupt,
@@ -243,16 +276,51 @@ impl Pipes {
         Ok(pipes)
     }
 
+    /// Wait until a thread or the clock has something new, or `cap` of real
+    /// time is over. Whether `deadline` has passed is for the caller to ask.
+    ///
+    /// The caller clears `news` and looks at the state under one lock, so
+    /// whatever changes after that look ends this wait.
+    fn wait(&mut self, deadline: Deadline, cap: Option<Duration>) {
+        let cap = cap.map(|cap| Instant::now() + cap);
+        let end = match &mut self.timer {
+            // The condition variable waits on the same clock.
+            None => {
+                let end = deadline.wake(Instant::now());
+                match (end, cap) {
+                    (Some(end), Some(cap)) => Some(end.min(cap)),
+                    (end, cap) => end.or(cap),
+                }
+            }
+            // Not under the lock: it can wake us before it returns, and the
+            // clock can hold a lock of its own while it wakes.
+            Some((timer, waker)) => {
+                if timer
+                    .poll(&mut Context::from_waker(waker), deadline)
+                    .is_ready()
+                {
+                    return;
+                }
+                cap
+            }
+        };
+        let mut state = self.shared.lock();
+        while !state.news && end.is_none_or(|end| Instant::now() < end) {
+            state = self.shared.wait_until(state, end);
+        }
+    }
+
     fn step(
         &mut self,
         session: &mut Session,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> std::result::Result<(), StepError> {
-        if (self.clock)() >= deadline {
-            return Err(StepError::Deadline);
-        }
-        let mut state = self.shared.lock();
         loop {
+            if deadline.passed(self.now()) {
+                return Err(StepError::Deadline);
+            }
+            let mut state = self.shared.lock();
+            state.news = false;
             self.shared.hand_over(&mut state, session);
             // Progress made since the last call counts, wherever the caller
             // was when it happened.
@@ -268,41 +336,54 @@ impl Pipes {
             if state.read_ended {
                 return Err(Error::Closed(Failure::default()).into());
             }
+            drop(state);
             if wrote {
                 return Ok(());
             }
-            if (self.clock)() >= deadline {
-                return Err(StepError::Deadline);
-            }
-            state = self
-                .shared
-                .wait_until(state, deadline.saturating_duration_since((self.clock)()));
+            self.wait(deadline, None);
         }
     }
 
-    fn close(&mut self, session: &mut Session, deadline: Instant) {
-        let mut state = self.shared.lock();
+    fn close(&mut self, session: &mut Session, deadline: Deadline) {
         loop {
+            if deadline.passed(self.now()) {
+                return;
+            }
+            let mut state = self.shared.lock();
+            state.news = false;
             self.shared.hand_over(&mut state, session);
             state.finish |= session.output().is_empty();
+            let gone = state.writer_gone;
+            drop(state);
             self.shared.changed.notify_all();
-            if state.writer_gone || (self.clock)() >= deadline {
+            if gone {
                 break;
             }
-            state = self
-                .shared
-                .wait_until(state, deadline.saturating_duration_since((self.clock)()));
+            self.wait(deadline, None);
         }
-        drop(state);
-        if let Some(process) = &mut self.process {
-            poll_until(self.clock, deadline, || {
-                !matches!(process.child.try_wait(), Ok(None))
-            });
+        self.wait_for_process(deadline, |process| {
+            !matches!(process.child.try_wait(), Ok(None))
+        });
+    }
+
+    /// Ask until `done` or `deadline`, once at least. The standard library
+    /// cannot wait for a process with a time limit, so this asks again after a
+    /// pause, in real time like the process. Only the deadline is on the
+    /// session's clock.
+    fn wait_for_process(&mut self, deadline: Deadline, mut done: impl FnMut(&mut Process) -> bool) {
+        let mut backoff = crate::process::Backoff::default();
+        loop {
+            self.shared.lock().news = false;
+            if self.process.as_mut().is_none_or(&mut done) || deadline.passed(self.now()) {
+                return;
+            }
+            self.wait(deadline, Some(backoff.next()));
         }
     }
 
     fn stop(&mut self) -> Option<PipeFailure> {
         let mut failure = None;
+        self.disarm();
         self.shared.lock().stop = true;
         // Before anything that may wait: the stderr worker ends at once.
         #[cfg(unix)]
@@ -339,11 +420,23 @@ impl Drop for Pipes {
 }
 
 impl Transport for Pipes {
+    fn now(&self) -> Instant {
+        self.timer
+            .as_ref()
+            .map_or_else(Instant::now, |(timer, _)| timer.now())
+    }
+
+    fn disarm(&mut self) {
+        if let Some((timer, _)) = &mut self.timer {
+            timer.disarm();
+        }
+    }
+
     fn poll_step(
         &mut self,
         _: &mut Context<'_>,
         session: &mut Session,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Poll<std::result::Result<(), StepError>> {
         Poll::Ready(self.step(session, deadline))
     }
@@ -362,8 +455,8 @@ impl Transport for Pipes {
         Ok(())
     }
 
-    fn poll_deadline(&mut self, _: &mut Context<'_>, deadline: Instant) -> Poll<()> {
-        if (self.clock)() >= deadline {
+    fn poll_deadline(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<()> {
+        if deadline.passed(self.now()) {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -371,18 +464,16 @@ impl Transport for Pipes {
     }
 
     fn bytes_written(&self) -> u64 {
-        self.written
+        self.shared.lock().written
     }
 
-    fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Instant) -> Poll<Failure> {
+    fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
         let mut last = Failure::default();
-        if let Some(process) = &mut self.process {
-            poll_until(self.clock, deadline, || {
-                let (failure, complete) = process.failure();
-                last = failure;
-                complete
-            });
-        }
+        self.wait_for_process(deadline, |process| {
+            let (failure, complete) = process.failure();
+            last = failure;
+            complete
+        });
         last.cleanup = self.stop();
         last.io = self.shared.lock().failure.or(last.io);
         Poll::Ready(last)
@@ -392,7 +483,7 @@ impl Transport for Pipes {
         &mut self,
         _: &mut Context<'_>,
         session: &mut Session,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Poll<()> {
         self.close(session, deadline);
         Poll::Ready(())
@@ -473,16 +564,12 @@ fn watch_stderr(
     }
 }
 
-/// The standard library cannot wait for a process with a time limit.
-fn poll_until(clock: fn() -> Instant, deadline: Instant, mut done: impl FnMut() -> bool) {
-    let mut backoff = crate::process::Backoff::default();
-    while !done() {
-        let left = deadline.saturating_duration_since(clock());
-        if left.is_zero() {
-            return;
-        }
-        thread::sleep(backoff.next().min(left));
-    }
+/// The clock of a new session, if it was given one, and the end of its connect
+/// timeout, from before anything else is done.
+fn begin(options: &SessionOptions) -> (Option<Timer>, Deadline) {
+    let timer = options.clock.clone().map(Timer::new);
+    let now = timer.as_ref().map_or_else(Instant::now, Timer::now);
+    (timer, Deadline::after(now, options.connect_timeout.get()))
 }
 
 fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()> {
@@ -549,37 +636,42 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        super::launch(
+        let (timer, deadline) = begin(&options);
+        let launch = config.command(options.connect_timeout)?.launch();
+        Self::from_process(
+            launch.command,
             options,
-            |timeout| config.command(timeout),
-            |command, options, deadline, startup| {
-                Self::from_process(command, options, deadline, Some(&startup))
-            },
-        )?
+            timer,
+            deadline,
+            Some(&launch.startup),
+        )
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
     pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
-        super::launch(
+        let (timer, deadline) = begin(&options);
+        let launch = config.command(options.connect_timeout).launch();
+        Self::from_process(
+            launch.command,
             options,
-            |timeout| Ok(config.command(timeout)),
-            |command, options, deadline, startup| {
-                Self::from_process(command, options, deadline, Some(&startup))
-            },
-        )?
+            timer,
+            deadline,
+            Some(&launch.startup),
+        )
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let deadline = options.startup_deadline((options.clock)())?;
-        Self::from_process(command, options, deadline, None)
+        let (timer, deadline) = begin(&options);
+        Self::from_process(command, options, timer, deadline, None)
     }
 
     fn from_process(
         mut command: Command,
         options: SessionOptions,
-        deadline: Instant,
+        timer: Option<Timer>,
+        deadline: Deadline,
         startup: Option<&Startup>,
     ) -> Result<Self> {
         let spawn_error = crate::process::prepare_process(&mut command);
@@ -597,7 +689,7 @@ impl Sftp {
         };
         // From here `pipes` owns the child: an error below stops it.
         #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut pipes = Pipes::new(stdout, stdin, Some(process), None)?;
+        let mut pipes = Pipes::new(stdout, stdin, Some(process), None, timer)?;
         #[cfg(unix)]
         {
             use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -635,7 +727,7 @@ impl Sftp {
                     if state.stop {
                         return;
                     }
-                    drop(shared.wait_until(state, backoff.next()));
+                    drop(shared.wait_until(state, Some(Instant::now() + backoff.next())));
                     continue;
                 }
                 backoff = crate::process::Backoff::default();
@@ -664,9 +756,9 @@ impl Sftp {
         interrupt: Option<Interrupt>,
         options: SessionOptions,
     ) -> Result<Self> {
-        let deadline = options.startup_deadline((options.clock)())?;
+        let (timer, deadline) = begin(&options);
         Self::start(
-            Pipes::new(read, write, None, interrupt)?,
+            Pipes::new(read, write, None, interrupt, timer)?,
             options,
             deadline,
             None,
@@ -674,12 +766,11 @@ impl Sftp {
     }
 
     fn start(
-        mut pipes: Pipes,
+        pipes: Pipes,
         options: SessionOptions,
-        deadline: Instant,
+        deadline: Deadline,
         startup: Option<&Startup>,
     ) -> Result<Self> {
-        pipes.clock = options.clock;
         run(Client::start(pipes, options, deadline, startup)).map(|client| Self { client })
     }
 
@@ -717,7 +808,11 @@ impl Sftp {
     ) -> Result<u64> {
         let local = local.as_ref();
         let result = (|| {
-            let file = open_blocking_upload(local, checkpoint.offset).map_err(Error::Local)?;
+            let offset = checkpoint.offset;
+            let opening = self
+                .client
+                .before_settling(|_| Poll::Ready(open_blocking_upload(local, offset)));
+            let file = run(opening)?.map_err(Error::Local)?;
             self.upload_with(path, file, options, checkpoint)
         })();
         result.map_err(|error: Error| error.with_local_path(local))

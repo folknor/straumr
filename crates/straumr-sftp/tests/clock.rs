@@ -1,0 +1,301 @@
+//! Sessions on a clock of their own: it alone ends their waits.
+
+mod common;
+
+use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use common::{HandClock, attrs, on, quick, read_request, remote, scripted, version};
+#[cfg(unix)]
+use common::{STAYS, process};
+use straumr_sftp::{
+    Clock, Error, SessionOptions, SessionTimeout, Sftp, Sleep, Timeout, UploadCheckpoint,
+    UploadOptions,
+};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// Says its version and answers nothing.
+fn mute(options: SessionOptions) -> Sftp {
+    scripted(options, |read, write| {
+        write.write_all(&version(&[]))?;
+        read.read_to_end(&mut Vec::new()).map(drop)
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_moved_clock_ends_every_blocking_wait_for_a_reply() {
+    let started = Instant::now();
+
+    let clock = HandClock::new();
+    clock.run_out(5 * SECOND, || true);
+    let error = scripted(on(&clock), |read, _| {
+        read.read_to_end(&mut Vec::new()).map(drop)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::TimedOut(Timeout::Connect)),
+        "{error}"
+    );
+
+    for (deadline, expected) in [
+        (Duration::MAX, Timeout::Idle),
+        (4 * SECOND, Timeout::Deadline),
+    ] {
+        let clock = HandClock::new();
+        let mut sftp = mute(on(&clock));
+        sftp.set_deadline(deadline);
+        clock.run_out(deadline.min(5 * SECOND), || true);
+        let error = sftp.stat(remote("/a")).unwrap_err();
+        assert!(
+            matches!(error, Error::TimedOut(which) if which == expected),
+            "{error}"
+        );
+        assert_eq!(clock.sleeps(), 0);
+    }
+    assert!(started.elapsed() < 4 * SECOND, "real time ended a wait");
+}
+
+#[test]
+fn a_clock_that_stands_still_ends_nothing() {
+    let clock = HandClock::new();
+    let options = SessionOptions {
+        idle_timeout: SessionTimeout::new(Duration::from_nanos(1)).unwrap(),
+        ..on(&clock)
+    };
+    let mut sftp = scripted(options, |read, write| {
+        write.write_all(&version(&[]))?;
+        let request = read_request(read)?;
+        std::thread::sleep(Duration::from_millis(50));
+        write.write_all(&attrs(request.id, 1, 1))
+    })
+    .unwrap();
+    sftp.set_deadline(Duration::from_nanos(1));
+    assert_eq!(sftp.stat(remote("/a")).unwrap().size, Some(1));
+    assert_eq!(clock.sleeps(), 0, "the wait is over");
+}
+
+/// Every deadline is then the last instant of the clock.
+#[test]
+fn a_session_can_begin_at_the_end_of_the_clock() {
+    let nearly = Duration::MAX - Duration::from_nanos(1);
+    let last = straumr_time::Deadline::after(Instant::now(), nearly)
+        .instant()
+        .unwrap();
+    let clock = HandClock::at(last - SECOND);
+    let mut sftp = scripted(on(&clock), |read, write| {
+        write.write_all(&version(&[]))?;
+        let request = read_request(read)?;
+        write.write_all(&attrs(request.id, 1, 1))?;
+        read.read_to_end(&mut Vec::new()).map(drop)
+    })
+    .unwrap();
+    sftp.stat(remote("/a")).unwrap();
+    clock.run_out(SECOND, || true);
+    assert!(matches!(
+        sftp.stat(remote("/a")),
+        Err(Error::TimedOut(Timeout::Idle))
+    ));
+}
+
+/// Says its version, and answers the first request once the time is up. The
+/// clock wakes nobody then: only the reply does.
+struct TooLate {
+    clock: Arc<HandClock>,
+    written: mpsc::Receiver<u64>,
+    first: bool,
+}
+
+impl Read for TooLate {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let before = self.written.recv().map_err(io::Error::other)?;
+        let part = if std::mem::take(&mut self.first) {
+            // By the flush the driver has counted the write, which is then no
+            // news any more when the next one is waited for.
+            self.written.recv().map_err(io::Error::other)?;
+            version(&[])
+        } else {
+            // The caller has noticed the write and waits again, for the reply.
+            self.clock.sleep_after(before);
+            self.clock.slip(SECOND);
+            attrs(0, 1, 1)
+        };
+        buf[..part.len()].copy_from_slice(&part);
+        Ok(part.len())
+    }
+}
+
+/// Takes a message once the caller waits, and passes on in which sleep. Then
+/// says that it was flushed.
+struct WhileWaiting(Arc<HandClock>, mpsc::Sender<u64>);
+
+impl Write for WhileWaiting {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let sleep = self.0.sleep_after(0);
+        self.1.send(sleep).map_err(io::Error::other)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // Nobody listens any more after the last one.
+        let _flushed = self.1.send(0);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_blocking_wait_is_judged_again_before_what_woke_it_counts() {
+    let clock = HandClock::new();
+    let (writes, written) = mpsc::channel();
+    let read = TooLate {
+        clock: Arc::clone(&clock),
+        written,
+        first: true,
+    };
+    let write = WhileWaiting(Arc::clone(&clock), writes);
+    let mut sftp = Sftp::from_io(read, write, None, on(&clock)).unwrap();
+    sftp.set_deadline(SECOND);
+    let error = sftp.stat(remote("/a")).unwrap_err();
+    assert!(
+        matches!(error, Error::TimedOut(Timeout::Deadline)),
+        "{error}"
+    );
+}
+
+#[test]
+fn no_local_file_is_opened_once_the_deadline_has_passed() {
+    let mut sftp = mute(quick());
+    sftp.set_deadline(Duration::ZERO);
+    let mut upload = || {
+        sftp.upload_file(
+            "/there/is/no/such/file",
+            remote("/a"),
+            &UploadOptions::default(),
+            &mut UploadCheckpoint::default(),
+        )
+    };
+    assert!(matches!(upload(), Err(Error::TimedOut(Timeout::Deadline))));
+    assert!(matches!(upload(), Err(Error::Disconnected)));
+}
+
+/// What a clock may do while a sleep is made or polled.
+#[derive(Clone, Copy, Debug)]
+enum Trick {
+    /// Every sleep is over at once.
+    Leaps,
+    /// The time passes while the sleep is made, and nothing wakes.
+    PassesUnseen,
+    /// Asking a sleep takes a second, and it wakes before it says that it is
+    /// not over. There is no other wake.
+    WakesInside,
+}
+
+struct Tricky(Arc<Mutex<Instant>>, Trick);
+
+impl Clock for Tricky {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep_until(&self, at: Instant) -> Sleep {
+        match self.1 {
+            Trick::Leaps => {
+                *self.0.lock().unwrap() = at;
+                Box::pin(std::future::ready(()))
+            }
+            Trick::PassesUnseen => {
+                *self.0.lock().unwrap() = at;
+                Box::pin(std::future::pending())
+            }
+            Trick::WakesInside => {
+                let now = Arc::clone(&self.0);
+                Box::pin(std::future::poll_fn(move |cx| {
+                    *now.lock().unwrap() += SECOND;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }))
+            }
+        }
+    }
+}
+
+#[test]
+fn clocks_with_sleeps_of_every_kind_end_a_blocking_wait() {
+    for trick in [Trick::Leaps, Trick::PassesUnseen, Trick::WakesInside] {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let options = SessionOptions {
+            clock: Some(Arc::new(Tricky(now, trick))),
+            ..quick()
+        };
+        let error = scripted(options, |read, _| {
+            read.read_to_end(&mut Vec::new()).map(drop)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::TimedOut(Timeout::Connect)),
+            "{trick:?}: {error}"
+        );
+    }
+}
+
+/// Takes the first message, and then blocks until it is let go.
+struct Stuck(mpsc::Receiver<()>);
+
+impl Write for Stuck {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // An error too: the test is over then.
+        let _released = self.0.recv();
+        Ok(())
+    }
+}
+
+#[test]
+fn a_moved_clock_ends_the_wait_for_a_writer_that_is_stuck() {
+    let clock = HandClock::new();
+    let (client_read, mut server_write) = io::pipe().unwrap();
+    server_write.write_all(&version(&[])).unwrap();
+    let (release, stuck) = mpsc::channel();
+    let interrupt = Box::new(move || drop(release));
+    let sftp = Sftp::from_io(client_read, Stuck(stuck), Some(interrupt), on(&clock)).unwrap();
+    let (started, begun) = (Instant::now(), clock.time());
+    clock.run_out(60 * SECOND, || true);
+    sftp.close().unwrap();
+    assert_eq!(clock.time() - begun, 60 * SECOND);
+    assert!(started.elapsed() < 30 * SECOND);
+    assert_eq!(clock.sleeps(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_moved_clock_ends_the_wait_for_a_process() {
+    let dir = common::Scratch::new();
+    let marker = dir.path("marker");
+    let started = Instant::now();
+    // It ignores the end of its input. The time runs out only after that.
+    let clock = HandClock::new();
+    let sftp = Sftp::from_command(process(STAYS, &marker), on(&clock)).unwrap();
+    let begun = clock.time();
+    let input_ended = marker.clone();
+    clock.run_out(60 * SECOND, move || input_ended.exists());
+    sftp.close().unwrap();
+    assert!(marker.exists());
+    assert_eq!(clock.time() - begun, 60 * SECOND);
+
+    // It closes its output and stays, so its last words do not end.
+    let clock = HandClock::new();
+    let command = process("exec sleep 30 >&-", &marker);
+    let mut sftp = Sftp::from_command(command, on(&clock)).unwrap();
+    let begun = clock.time();
+    clock.run_out(2 * SECOND, || true);
+    let error = sftp.stat(remote("/a")).unwrap_err();
+    assert!(matches!(error, Error::Closed(_)), "{error}");
+    assert_eq!(clock.time() - begun, 2 * SECOND);
+    assert!(started.elapsed() < 20 * SECOND);
+    assert_eq!(clock.sleeps(), 0);
+}

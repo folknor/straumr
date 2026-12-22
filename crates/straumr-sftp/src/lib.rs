@@ -31,6 +31,7 @@ pub use proto::{Extension, ExtensionRecord, Extensions};
 pub use ssh::{
     Auth, HostKeyPolicy, Secret, SshCommand, SshConfig, SshConfigFile, ValidatedSshConfig,
 };
+pub use straumr_time::{Clock, Sleep};
 pub use types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, SessionOptions, SessionTimeout, UploadCheckpoint, UploadOptions,
