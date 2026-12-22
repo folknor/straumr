@@ -28,9 +28,7 @@ fn hybrid_only_groups_exclude_tls12_before_building_engines() {
         .build()
         .unwrap();
     for cfg in [&client_cfg, &server_cfg] {
-        let plan = cfg.plan().unwrap();
-        assert_eq!(plan.admitted, Versions::Tls13);
-        assert_eq!(plan.usable, Versions::Tls13);
+        assert_eq!(cfg.versions().unwrap(), Versions::Tls13);
     }
     let mut client = Connection::client(&client_cfg).unwrap();
     let mut server = Connection::server(&server_cfg).unwrap();
@@ -50,6 +48,66 @@ fn hybrid_only_groups_exclude_tls12_before_building_engines() {
     drive_pair(&mut client, &mut server);
     assert_eq!(client.negotiated_group(), Some(NamedGroup::X25519MlKem768));
     assert_eq!(client.negotiated_version(), Some(TLSv1_3));
+}
+
+/// A list of suites for one version turns the other off, for both roles: a client
+/// does not offer what it could only fail with, and a server says with the
+/// downgrade sentinel what it could have done.
+#[test]
+fn suites_decide_the_versions_of_both_roles() {
+    use crate::tls::codec::{ClientHello, ExtensionType, extension as ext};
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    const OLD: &[SupportedCipherSuite] = &[SupportedCipherSuite::EcdheEcdsaAes128GcmSha256];
+    const NEW: &[SupportedCipherSuite] = &[SupportedCipherSuite::Aes128GcmSha256];
+    let limited = |config: Config, suites| {
+        let config = config.to_builder().cipher_suites(suites).build();
+        config.unwrap()
+    };
+    let (both_client, both_server) = (auto_client_cfg(), auto_server_cfg());
+    let old_client = limited(both_client.clone(), OLD);
+    let old_server = limited(both_server.clone(), OLD);
+    let new_client = limited(both_client.clone(), NEW);
+    // The last eight bytes of the random, behind the headers and the version.
+    let sentinel = |flight: &[u8]| &flight[35..43] == b"DOWNGRD\x01";
+    const BOTH: &[u8] = &[4, 3, 4, 3, 3];
+    for (client, offer, server, version, marked) in [
+        // The server could do more, which this client knows of itself.
+        (&old_client, None, &both_server, TLSv1_2, true),
+        (&both_client, Some(BOTH), &old_server, TLSv1_2, false),
+        (&both_client, Some(BOTH), &both_server, TLSv1_3, false),
+        (
+            &new_client,
+            Some(&[2, 3, 4][..]),
+            &both_server,
+            TLSv1_3,
+            false,
+        ),
+    ] {
+        let mut client = Connection::client(client).unwrap();
+        let mut server = Connection::server(server).unwrap();
+        let first = client.pop().unwrap();
+        let hello = ClientHello::decode(&first[9..]).unwrap();
+        let versions = ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS);
+        assert_eq!(versions, offer);
+        server.feed(&first).unwrap();
+        let flight = server.pop().unwrap();
+        assert_eq!(sentinel(&flight), marked);
+        client.feed(&flight).unwrap();
+        drive_pair(&mut client, &mut server);
+        assert_eq!(client.handshake_info().unwrap().version, version);
+    }
+    let mut client = Connection::client(&new_client).unwrap();
+    let mut server = Connection::server(&old_server).unwrap();
+    server.feed(&client.pop().unwrap()).unwrap_err();
+    assert_eq!(
+        both_client
+            .to_builder()
+            .cipher_suites(OLD)
+            .key_exchange_groups(&[NamedGroup::X25519MlKem768])
+            .build()
+            .err(),
+        Some(ConfigError::NoUsableGroups)
+    );
 }
 
 /// A version-spanning (auto) server negotiates TLS 1.3 with a 1.3 client.

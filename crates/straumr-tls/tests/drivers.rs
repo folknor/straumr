@@ -611,7 +611,7 @@ fn public_versions() {
 #[test]
 #[ignore = "release CPU measurement"]
 fn cpu_handshakes() {
-    use straumr_tls::tls::NamedGroup::X25519;
+    use straumr_tls::tls::NamedGroup::{Secp256r1, X25519};
     for (v, suite) in [(TLSv1_2, 0xc02b), (TLSv1_3, 0x1301)] {
         let suite = straumr_tls::tls::SupportedCipherSuite::from_codepoint(suite).unwrap();
         let (key, cert, _, roots) = support::identity("p256");
@@ -620,15 +620,20 @@ fn cpu_handshakes() {
                 .os_rng()
                 .versions(v, v)
                 .cipher_suites(&[suite])
-                .key_exchange_groups(&[X25519])
-                .key_shares(&[X25519])
         };
         let server = cfg()
+            .key_exchange_groups(&[X25519])
             .try_identity(vec![cert.to_der().to_vec()], key)
             .unwrap()
             .build()
             .unwrap();
-        let client = cfg().roots(roots).server_name("localhost").build().unwrap();
+        // P-256 is there for the certificate, which TLS 1.2 checks against it.
+        let client = cfg()
+            .key_exchange_groups(&[X25519, Secp256r1])
+            .roots(roots)
+            .server_name("localhost")
+            .build()
+            .unwrap();
         let run = || {
             let mut c = Connection::client(&client).unwrap();
             let mut s = Connection::server(&server).unwrap();

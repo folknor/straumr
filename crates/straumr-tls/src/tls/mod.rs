@@ -32,7 +32,7 @@ pub use config::{
     ConfigError, EntropySource, Identity, PeerCertificates, RecordSizeLimit, SigningKey,
     SystemClock,
 };
-pub use connection::{Connection, SignatureRequest, Step};
+pub use connection::{Connection, HandshakeInfo, SignatureRequest, Step};
 pub use crypto::SupportedCipherSuite;
 pub use error::{Alert, AlertDescription, AlertLevel, Error};
 pub use groups::NamedGroup;

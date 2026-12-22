@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::ConfigBuilder;
 
 /// `Config::cipher_suites` used to be inert on the server, which then
 /// took the first suite of ITS built-in order the client offered - so a
@@ -106,196 +107,209 @@ fn negotiated_parameters_of_a_fresh_handshake() {
         // The client shares X25519MLKEM768 and the server prefers it.
         assert_eq!(c.negotiated_group(), Some(NamedGroup::X25519MlKem768));
         assert!(!c.hello_retry_request_used());
+        assert_eq!(
+            c.handshake_info(),
+            Some(crate::tls::HandshakeInfo {
+                version: ProtocolVersion::TLSv1_3,
+                cipher_suite: c.negotiated_cipher_suite().unwrap(),
+                group: NamedGroup::X25519MlKem768,
+                retried: false,
+                peer_signature_scheme: c.peer_signature_scheme(),
+            })
+        );
         assert!(!c.record_size_limit_negotiated());
         assert_eq!((c.sent_key_updates(), c.peer_key_updates()), (0, 0));
     }
     assert!(client.peer_ocsp_response(0).is_none());
+    // Only the server signed.
+    assert_eq!(
+        client.handshake_info().unwrap().peer_signature_scheme,
+        Some(SignatureScheme::ECDSA_SECP256R1_SHA256)
+    );
+    assert_eq!(server.handshake_info().unwrap().peer_signature_scheme, None);
 }
 
-/// `ConfigBuilder::key_exchange_groups` on the client narrows both the
-/// `supported_groups` offer and the shares to the listed groups, in
-/// order; an empty list fails closed.
+/// Nothing is reported while the handshake can still fail, though the group is
+/// settled by then.
+#[test]
+fn handshake_info_waits_for_the_end() {
+    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
+    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
+    assert_eq!(client.handshake_info(), None);
+    server.feed(&client.pop().unwrap()).unwrap();
+    assert!(server.negotiated_group().is_some());
+    assert_eq!(server.handshake_info(), None);
+    client.feed(&server.pop().unwrap()).unwrap();
+    assert!(client.handshake_info().is_some());
+    server.feed(&client.pop().unwrap()).unwrap();
+    assert!(server.handshake_info().is_some());
+}
+
+/// The groups in `supported_groups` and in `key_share` of a ClientHello record.
+fn offered(record: &[u8]) -> (Vec<NamedGroup>, Option<Vec<NamedGroup>>) {
+    use crate::tls::codec::{ClientHello, ExtensionType, extension as ext};
+    let public = |g| NamedGroup::from_wire(g).unwrap();
+    let hello = ClientHello::decode(&record[9..]).unwrap();
+    let groups = ext::find(&hello.extensions, ExtensionType::SUPPORTED_GROUPS).unwrap();
+    let shares = ext::find(&hello.extensions, ExtensionType::KEY_SHARE).map(|body| {
+        let shares = ext::parse_client_key_shares(body).unwrap();
+        shares.into_iter().map(|(g, _)| public(g)).collect()
+    });
+    let groups = ext::parse_supported_groups(groups).unwrap();
+    (groups.into_iter().map(public).collect(), shares)
+}
+
+/// What a client puts on the wire by default, in each range of versions. The
+/// hello for both has one list, which serves both.
+#[test]
+fn default_hellos_have_exactly_these_groups_and_shares() {
+    use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
+    let first = |config: &Config| offered(&Connection::client(config).unwrap().pop().unwrap());
+    let all = alloc::vec![X25519MlKem768, Secp384r1, X25519, Secp256r1];
+    let shares = Some(alloc::vec![X25519MlKem768, Secp384r1]);
+    assert_eq!(first(&tls13_client_cfg()), (all.clone(), shares.clone()));
+    assert_eq!(first(&auto_client_cfg()), (all, shares));
+    assert_eq!(
+        first(&tls12_client_cfg()),
+        (alloc::vec![Secp384r1, X25519, Secp256r1], None)
+    );
+}
+
+/// Which group each pair of versions gets by default, and one without a common
+/// group in TLS 1.2, where nothing can be asked again.
+#[test]
+fn default_peers_agree_on_the_best_group() {
+    use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
+    for (client, server, group) in [
+        (auto_client_cfg(), auto_server_cfg(), X25519MlKem768),
+        (auto_client_cfg(), tls12_server_cfg(), Secp384r1),
+        (tls12_client_cfg(), auto_server_cfg(), Secp384r1),
+    ] {
+        let mut client = Connection::client(&client).unwrap();
+        let mut server = Connection::server(&server).unwrap();
+        drive_pair(&mut client, &mut server);
+        for side in [&client, &server] {
+            let info = side.handshake_info().unwrap();
+            assert_eq!((info.group, info.retried), (group, false));
+        }
+    }
+    let offering = |groups: &[NamedGroup]| {
+        let config = tls12_client_cfg().to_builder().key_exchange_groups(groups);
+        Connection::client(&config.build().unwrap()).unwrap()
+    };
+    // The server's order counts, not the client's.
+    let mut client = offering(&[Secp256r1, X25519, Secp384r1]);
+    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    drive_pair(&mut client, &mut server);
+    assert_eq!(client.negotiated_group(), Some(Secp384r1));
+    let mut client = offering(&[Secp256r1]);
+    let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+    assert_eq!(
+        drive_until_error(&mut client, &mut server),
+        Error::HandshakeFailure
+    );
+}
+
+/// `ConfigBuilder::key_exchange_groups` on the client is the offer, in its
+/// order, and decides the shares with it. An empty list fails closed.
 #[test]
 fn key_exchange_groups_restricts_the_client_offer() {
-    use crate::tls::NamedGroup;
-    use crate::tls::codec::extension as ext;
-    use crate::tls::codec::{ClientHello, ExtensionType};
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .server_name("tls.example")
-        .verify_certificates(false)
-        .key_exchange_groups(&[NamedGroup::Secp384r1, NamedGroup::X25519])
-        .build()
-        .unwrap();
-    let mut client = Connection::client(&client_cfg).unwrap();
-    drop(client.drive());
-    let ch1 = client.pop().unwrap();
-    let hello = ClientHello::decode(&ch1[9..]).expect("ClientHello");
-    let shares = ext::parse_client_key_shares(
-        ext::find(&hello.extensions, ExtensionType::KEY_SHARE).expect("key_share"),
-    )
-    .expect("key shares");
-    let share_groups: Vec<_> = shares.iter().map(|(g, _)| *g).collect();
-    assert_eq!(
-        share_groups,
-        [
-            NamedGroup::Secp384r1.to_wire(),
-            NamedGroup::X25519.to_wire()
-        ]
-    );
-    let supported = ext::parse_supported_groups(
-        ext::find(&hello.extensions, ExtensionType::SUPPORTED_GROUPS).expect("supported_groups"),
-    )
-    .expect("supported groups");
-    assert_eq!(
-        supported,
-        [
-            NamedGroup::Secp384r1.to_wire(),
-            NamedGroup::X25519.to_wire()
-        ]
-    );
-    // The server selects in its own order (X25519 over the client's
-    // first share), and both agree.
-    let mut server = Connection::server(&tls13_server_cfg()).unwrap();
-    server.feed(&ch1).unwrap();
-    drive_pair(&mut client, &mut server);
-    assert_eq!(client.negotiated_group(), Some(NamedGroup::X25519));
-    assert_eq!(server.negotiated_group(), Some(NamedGroup::X25519));
-
-    let empty = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .server_name("tls.example")
-        .key_exchange_groups(&[])
-        .build();
-    assert_eq!(empty.err(), Some(ConfigError::NoUsableGroups));
-}
-
-/// `ConfigBuilder::key_exchange_groups` on the server selects in the
-/// server's order among the client's shares, and asks for a listed group
-/// the client only advertised through a HelloRetryRequest.
-#[test]
-fn server_key_exchange_groups_selects_and_retries() {
-    use crate::tls::NamedGroup;
-    // The default client shares X25519MLKEM768, X25519 and P-256; a
-    // server preferring P-256 takes it although the client listed it
-    // last among its shares.
-    let mut server_cfg = tls13_server_cfg();
-    server_cfg.edit(|c| {
-        c.key_exchange_groups = Some(alloc::vec![NamedGroup::Secp256r1, NamedGroup::X25519]);
-    });
-    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
-    drive_pair(&mut client, &mut server);
-    assert_eq!(client.negotiated_group(), Some(NamedGroup::Secp256r1));
-    assert_eq!(server.negotiated_group(), Some(NamedGroup::Secp256r1));
-    assert!(!server.hello_retry_request_used());
-
-    // A client sharing only X25519 against a P-256-only server: HRR.
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .server_name("tls.example")
-        .verify_certificates(false)
-        .key_shares(&[NamedGroup::X25519])
-        .build()
-        .unwrap();
-    let mut server_cfg = tls13_server_cfg();
-    server_cfg.edit(|c| c.key_exchange_groups = Some(alloc::vec![NamedGroup::Secp256r1]));
-    let mut client = Connection::client(&client_cfg).unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
-    drive_pair(&mut client, &mut server);
-    assert!(client.hello_retry_request_used());
-    assert!(server.hello_retry_request_used());
-    assert_eq!(client.negotiated_group(), Some(NamedGroup::Secp256r1));
-    assert_eq!(server.negotiated_group(), Some(NamedGroup::Secp256r1));
-
-    // A client that neither shares nor advertises the server's group
-    // cannot be served.
-    let client_cfg = Config::builder()
-        .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-        .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-        .server_name("tls.example")
-        .verify_certificates(false)
-        .key_exchange_groups(&[NamedGroup::X25519])
-        .build()
-        .unwrap();
-    let mut client = Connection::client(&client_cfg).unwrap();
-    let mut server = Connection::server(&server_cfg).unwrap();
-    drop(client.drive());
-    let ch = client.pop().unwrap();
-    assert!(server.feed(&ch).is_err() || server.drive().is_err());
-}
-
-/// The default ClientHello advertises every implemented group but
-/// carries shares only for the usual three (`DEFAULT_SHARE_GROUPS`): a
-/// share for each RFC 10024 NIST-curve hybrid, for secp384r1 and for
-/// secp521r1 would add some 3 kB and a 1.7 ms P-384 scalar
-/// multiplication to every handshake. A server that wants one of the
-/// share-less groups gets it through a HelloRetryRequest.
-#[test]
-fn default_offer_advertises_all_groups_but_shares_three() {
-    use crate::tls::NamedGroup;
-    use crate::tls::codec::extension as ext;
-    use crate::tls::codec::{ClientHello, ExtensionType};
-    let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    drop(client.drive());
-    let ch1 = client.pop().unwrap();
-    let hello = ClientHello::decode(&ch1[9..]).expect("ClientHello");
-    let supported = ext::parse_supported_groups(
-        ext::find(&hello.extensions, ExtensionType::SUPPORTED_GROUPS).unwrap(),
-    )
-    .unwrap();
-    let all: Vec<_> = NamedGroup::ALL.iter().map(|g| g.to_wire()).collect();
-    assert_eq!(supported, all);
-    let shares = ext::parse_client_key_shares(
-        ext::find(&hello.extensions, ExtensionType::KEY_SHARE).unwrap(),
-    )
-    .unwrap();
-    let share_groups: Vec<_> = shares.iter().map(|(g, _)| *g).collect();
-    assert_eq!(share_groups, all[..3]);
-
-    // Each share-less group is reachable through one HRR, on both the
-    // server's preference knobs.
-    {
-        let g = NamedGroup::Secp384r1;
-        let mut server_cfg = tls13_server_cfg();
-        server_cfg.edit(|c| c.key_exchange_groups = Some(alloc::vec![g]));
-        let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
-        drive_pair(&mut client, &mut server);
-        assert!(client.hello_retry_request_used());
-        assert_eq!(client.negotiated_group(), Some(g));
-        assert_eq!(server.negotiated_group(), Some(g));
-
-        let mut server_cfg = tls13_server_cfg();
-        server_cfg.edit(|c| c.preferred_key_exchange_group = Some(g));
-        let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-        let mut server = Connection::server(&server_cfg).unwrap();
-        drive_pair(&mut client, &mut server);
-        assert!(client.hello_retry_request_used());
-        assert_eq!(client.negotiated_group(), Some(g));
-        assert_eq!(server.negotiated_group(), Some(g));
+    use NamedGroup::{Secp256r1, Secp384r1, X25519};
+    let offering = |groups: &[NamedGroup]| tls13_client_builder().key_exchange_groups(groups);
+    for (groups, shares) in [
+        (&[X25519, Secp384r1][..], &[Secp384r1][..]),
+        (&[X25519, Secp256r1], &[X25519]),
+        (&[Secp256r1], &[Secp256r1]),
+    ] {
+        let mut client = Connection::client(&offering(groups).build().unwrap()).unwrap();
+        let hello = client.pop().unwrap();
+        assert_eq!(offered(&hello), (groups.to_vec(), Some(shares.to_vec())));
     }
+    assert_eq!(
+        offering(&[]).build().err(),
+        Some(ConfigError::NoUsableGroups)
+    );
+}
 
-    // Listed explicitly, a group gets a share and no HRR is needed.
-    {
-        let g = NamedGroup::Secp384r1;
-        let client_cfg = Config::builder()
-            .rng(alloc::sync::Arc::new(crate::rng::OsRng))
-            .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+/// `ConfigBuilder::key_shares` picks among the groups of the offer, and keeps
+/// their order. A changed offer keeps the choice only if it still fits.
+#[test]
+fn key_shares_are_chosen_from_the_offer() {
+    use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
+    let sharing = |shares: &[NamedGroup]| tls13_client_builder().key_shares(shares);
+    for (chosen, expected) in [
+        (&[X25519, X25519MlKem768][..], &[X25519MlKem768, X25519][..]),
+        (&[Secp256r1], &[Secp256r1]),
+        (&[], &[]),
+    ] {
+        let mut client = Connection::client(&sharing(chosen).build().unwrap()).unwrap();
+        let (_, shares) = offered(&client.pop().unwrap());
+        assert_eq!(shares.unwrap(), expected);
+    }
+    let narrowed = |builder: ConfigBuilder| builder.key_exchange_groups(&[Secp384r1, X25519]);
+    let refused = Some(ConfigError::KeyShareNotOffered);
+    assert_eq!(narrowed(sharing(&[Secp256r1])).build().err(), refused);
+    // Whether TLS 1.3 is on makes no difference to that.
+    let tls12 = ProtocolVersion::TLSv1_2;
+    let old = |builder: ConfigBuilder| narrowed(builder).versions(tls12, tls12).build();
+    assert_eq!(old(sharing(&[Secp256r1])).err(), refused);
+    old(sharing(&[X25519])).unwrap();
+    // The defaults were never written into the configuration.
+    let config = tls13_client_cfg();
+    drop(Connection::client(&config).unwrap());
+    let config = narrowed(config.to_builder()).build().unwrap();
+    let mut client = Connection::client(&config).unwrap();
+    let (_, shares) = offered(&client.pop().unwrap());
+    assert_eq!(shares.unwrap(), [Secp384r1]);
+}
+
+/// One configuration serves both roles, each with its own defaults, whichever is
+/// used first.
+#[test]
+fn a_shared_configuration_has_the_defaults_of_each_role() {
+    use NamedGroup::Secp256r1;
+    for client_first in [false, true] {
+        let both = auto_server_cfg()
+            .to_builder()
             .server_name("tls.example")
             .verify_certificates(false)
-            .key_exchange_groups(&[g])
             .build()
             .unwrap();
-        let mut client = Connection::client(&client_cfg).unwrap();
-        let mut server = Connection::server(&tls13_server_cfg()).unwrap();
+        if client_first {
+            drop(Connection::client(&both).unwrap());
+        }
+        let p256 = tls13_client_builder().key_exchange_groups(&[Secp256r1]);
+        let mut client = Connection::client(&p256.build().unwrap()).unwrap();
+        let mut server = Connection::server(&both).unwrap();
+        assert_eq!(
+            server.feed(&client.pop().unwrap()),
+            Err(Error::HandshakeFailure)
+        );
+        let (groups, _) = offered(&Connection::client(&both).unwrap().pop().unwrap());
+        assert!(groups.contains(&Secp256r1));
+    }
+}
+
+/// `ConfigBuilder::key_exchange_groups` on the server is its order of
+/// preference, which a retry follows too.
+#[test]
+fn server_key_exchange_groups_selects_and_retries() {
+    use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
+    for (accepted, group, retried) in [
+        // Against the default client, which shares the hybrid and P-384.
+        (&[Secp384r1, X25519MlKem768][..], Secp384r1, false),
+        (&[X25519, X25519MlKem768], X25519, true),
+        // Not by default, but it can be had.
+        (&[Secp256r1], Secp256r1, true),
+    ] {
+        let server_cfg = tls13_server_builder().key_exchange_groups(accepted);
+        let mut client = Connection::client(&tls13_client_cfg()).unwrap();
+        let mut server = Connection::server(&server_cfg.build().unwrap()).unwrap();
         drive_pair(&mut client, &mut server);
-        assert!(!client.hello_retry_request_used());
-        assert_eq!(client.negotiated_group(), Some(g));
-        assert_eq!(server.negotiated_group(), Some(g));
+        for side in [&client, &server] {
+            let info = side.handshake_info().unwrap();
+            assert_eq!((info.group, info.retried), (group, retried));
+        }
     }
 }
 
@@ -497,7 +511,7 @@ fn all_four_engines_share_configured_inputs_until_edited() {
     let common = translate::common(&cfg);
     for inputs in [
         &cfg.engines.client12.get().unwrap().common,
-        &cfg.engines.client13.get().unwrap().common,
+        &cfg.engines.client13.get().unwrap().as_ref().unwrap().common,
         &cfg.engines.server12.get().unwrap().as_ref().unwrap().common,
         &cfg.engines.server13.get().unwrap().as_ref().unwrap().common,
     ] {

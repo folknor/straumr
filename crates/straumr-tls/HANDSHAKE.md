@@ -33,9 +33,10 @@ only has no room (`WouldBlock`) has not failed: the next call sends the rest.
 Pass an ordered slice of `tls::SupportedCipherSuite` to
 `ConfigBuilder::cipher_suites`. Decode numeric configuration with
 `SupportedCipherSuite::from_codepoint`. An empty restriction fails at
-construction. A hybrid-only group list excludes TLS 1.2 from the client
-offer and server selection. External signing still requires setting the
-minimum version to TLS 1.3 explicitly.
+construction. A version for which the suites or the groups leave nothing is off
+for both roles: a client does not offer it. A hybrid-only group list excludes
+TLS 1.2 this way. External signing still requires setting the minimum version to
+TLS 1.3 explicitly.
 
 Without a configured list, each version's suites are ranked for the CPU:
 AES-128-GCM, AES-256-GCM, then ChaCha20-Poly1305 where AES-GCM runs on
@@ -51,6 +52,34 @@ and `Connection::peer_signature_scheme` use
 
 Check `peer_certificates()` for the credentials presented, once the handshake has
 completed.
+
+## Key exchange
+
+| | Client | Server |
+| --- | --- | --- |
+| TLS 1.3 | X25519MLKEM768, P-384, X25519, P-256 | X25519MLKEM768, P-384, X25519 |
+| TLS 1.2 | P-384, X25519, P-256 | P-384, X25519 |
+
+These are the defaults, best first. `ConfigBuilder::key_exchange_groups` takes
+others, and the order of its list is the preference.
+
+* A server uses its first group that the client supports. In TLS 1.3 it asks for a
+  key share if the client sent none for that group, even if it has one for a worse
+  group. So a client that supports P-384 and shares only X25519 pays a round trip.
+* A client can only prefer. Its first hello has key shares for X25519MLKEM768 and
+  P-384, and none for X25519 and P-256, since a server may take any share it gets. A
+  server that wants one of these asks for it and gets it. `ConfigBuilder::key_shares`
+  changes what is shared.
+* So the defaults do not rule out a key exchange over a curve of 256 bits alone: a
+  server without the hybrid and P-384 gets one. Check the group where that
+  matters, or leave X25519 and P-256 out of the list.
+* In TLS 1.2 the client's list limits the curves of certificates as well. That is
+  why P-256 is in it. A server without P-256 in its own list can still have a P-256
+  certificate.
+
+`Connection::handshake_info` says after the handshake which group was used and
+whether there was a retry. The ureq connector reports the same to
+`TlsConnector::on_handshake`.
 
 ## Every handshake authenticates
 
@@ -110,6 +139,8 @@ examples and the code responsible for each rule.
 | Requirement | Implementation | Regression examples |
 | --- | --- | --- |
 | [TLS 1.3 negotiation](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.1), retry, PSK identity order and transcript | `conn/client.rs`, `conn/server.rs`, `codec/extension.rs` | `retry_keeps_unknown_extensions_and_psk_order`, `empty_retry_cookie_is_not_a_valid_change`, `rejects_hrr_nonempty_session_id_echo` |
+| [The group and its key share](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.8): what each role prefers, what a client shares and when a server asks | `groups.rs`, `conn/client.rs`, `conn/server.rs`, `connection/translate.rs` | `default_hellos_have_exactly_these_groups_and_shares`, `the_best_common_group_wins_shared_or_not`, `default_server_refuses_clients_without_a_common_group`, `cookie_only_hrr_keeps_ch1_key_shares`, `a_retry_never_repeats_an_x25519_key`, `rejects_server_hello_key_share_for_a_group_without_a_client_share` |
+| Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `connection/select.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
 | [Where a server's extensions may appear](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2), and that they answer the last ClientHello | `codec/extension.rs`, `conn/client.rs`, `conn/peer.rs` | `every_extension_of_a_server_certificate_is_judged`, `requests_and_tickets_refuse_only_misplaced_extensions`, `client_rejects_unsolicited_extensions` |
 | TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, `conn/record13.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes` |
 | [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/records.rs`, `conn/record12.rs`, `conn/record13.rs`, `connection/` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |

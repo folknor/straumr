@@ -97,16 +97,14 @@ Do:
 - Order the TLS 1.3 groups X25519MLKEM768, P-384, X25519, P-256. For TLS 1.2:
   P-384, X25519, P-256.
 - Send first key shares for X25519MLKEM768 and P-384 only.
-- Stop deriving the default shares from the position in the group list
-  (`DEFAULT_SHARE_GROUPS` does today).
+- Stop deriving the default shares from the position in the group list.
 - Server: find the best group both sides support, using the whole order. Ask for
-  a retry only when that group was not shared. Today the server picks among the
-  shares it was sent, and the single preferred-group setting can force a retry
+  a retry only when that group was not shared. The server used to pick among the
+  shares it was sent, and the single preferred-group setting could force a retry
   to a *worse* group.
 - Leave P-256 out of the default server's groups.
 - Expose the negotiated group, and whether a retry happened, through
-  `straumr-server`, `straumr-http` and the ureq connector. The engine knows the
-  group already; the drivers drop it.
+  `straumr-server`, `straumr-http` and the ureq connector.
 
 Watch out:
 
@@ -120,9 +118,65 @@ Done when:
   nothing in common.
 - The proposed ClientHello has been run against the surveyed peers, with and
   without P-256 listed, recording group, retry, cipher suite and signature.
-  GitHub's path through a retry is the one nobody has tested.
 - P-384 cost per connection is measured on Sandy Bridge. The client will now
   compute a P-384 share for every connection, even when the hybrid wins.
+
+**State: done, but for two things.** `straumr-http` does not expose the group yet,
+since another item owned it; the edits are known. The cost on Sandy Bridge needs that
+machine: see "Measurements to run alongside".
+
+The defaults of both roles, and what a client shares, are in
+`straumr-tls/src/tls/groups.rs`. The engines get lists that are resolved there, so W4
+only has to replace where those come from. `NamedGroup::ALL` is what is implemented
+and sets no default, so a group that W7 adds changes no offer.
+
+Settled with the sparring partner:
+
+- The order of the list is the preference. The preferred-group setting is gone.
+- Without `key_shares`, the shares are those of the hybrid and P-384 that the offer has,
+  or its first group if it has neither. Narrowing or reordering the list never makes a
+  client volunteer X25519 or P-256 beside a better group. A share outside the offer fails
+  at `build`, and an empty list is sent as one.
+- A server takes the first of its groups that the client supports. A client that
+  supports P-384 and shares only X25519 is asked again.
+- The versions follow the range, the suites and the groups, the same for both roles.
+  Before, a client whose suites were all for TLS 1.2 still offered 1.3 and failed with
+  servers that had both.
+- The hybrid has an X25519 key of its own, so a retry for X25519 never sends the
+  hybrid's again.
+- A second ClientHello may change its key shares, but not move their extension.
+- ureq has no way from a response to its connection, so its connector calls
+  `on_handshake` for every handshake it completes.
+
+**Against the surveyed peers**, 2026-12-22, one handshake each per offer, without
+certificate checks and without requiring Extended Master Secret, which every TLS 1.2
+peer had. Two of the 115 addresses refuse TCP, as before. This also is the run
+that W3 asks for: no peer objected to the new ClientHello.
+
+| | Default offer | Without P-256 |
+|---|---|---|
+| Completed | 113 | 111 |
+| X25519MLKEM768, no retry | 73 | 73 |
+| P-384, no retry | 30 | 30 |
+| X25519 after a retry | 6 | 6 |
+| P-256 after a retry | 1 | 0 |
+| TLS 1.2, X25519 | 3 | 2 |
+
+- GitHub's path through a retry works: `github.com`, `api.github.com`,
+  `codeload.github.com`, `ghcr.io` and `models.github.ai`. The sixth is
+  `imap.mail.me.com`, which has P-384 by the survey and asks for X25519 all the same.
+- `smtp.domeneshop.no` has P-384 too, got a share for it, and asked for P-256. Without
+  P-256 in the list it takes P-384 at once. That is the cost of listing P-256 which
+  "Why P-256 stays in PUBLIC" speaks of: one peer of 113.
+- `directory.peppol.eu` is the only one that needs P-256 in the list. It has TLS 1.2 and
+  a P-256 certificate, and answered `handshake_failure` without it.
+  `datafeed.dukascopy.com` is the other one missing there: its TCP connection timed out in
+  the second run.
+- Handshake signatures: RSA-PSS with SHA-256 67, ECDSA with SHA-256 40, ECDSA with SHA-384
+  6. No PKCS#1.
+
+To repeat: `SURVEY_HOSTS=/path brokkr test survey_of_key_exchange -p straumr-tls --sweep all --timeout 280`,
+with `SURVEY_GROUPS=X25519MLKEM768,secp384r1,x25519` for the other column.
 
 ### W2. A rule for who may issue certificates
 
@@ -249,8 +303,8 @@ Done when:
 - `HANDSHAKE.md` and the READMEs match. Tickets in other projects that mention
   tickets or `take_session` are corrected.
 
-**State: done, but for the surveyed peers, which are tried again with W1**, once the
-ClientHello has its final groups. Everything under "Delete" is gone from the code,
+**State: done.** The surveyed peers were tried again with the ClientHello of W1.
+Everything under "Delete" is gone from the code,
 the tests and the documents.
 
 Settled with the sparring partner:
@@ -400,13 +454,24 @@ This does not wait for W3 to W7.
 
 ## Measurements to run alongside
 
-- For peers with only TLS 1.2: which cipher suites do they accept? We support AEAD
-  suites only. A server with nothing but CBC will not connect, and we do not know
-  whether Peppol, Orchid or mail.ru are such servers.
+- What the P-384 share costs on Sandy Bridge. On a Ryzen 9 9950X3D2 a first ClientHello
+  takes 18 us with the hybrid's share alone, 30 us with X25519 and P-256 beside it, which
+  is what we shared before, and 240 us with P-384 beside it. A whole handshake, both sides
+  together, takes 0.41 ms with the hybrid, 1.03 ms with P-384 and 0.39 ms with X25519 after
+  a retry. There is no precomputed table for the
+  P-384 base point; the finding is in `notes/structural.md`. On the Xeon:
+  `brokkr bench --rounds 3 --versus shares tls-key-exchange --shares hybrid,hybrid-p384,hybrid-x25519-p256`,
+  and for whole handshakes
+  `brokkr bench --rounds 3 --versus server tls-key-exchange --work handshake --server hybrid,p384,x25519`.
+- Of the peers with only TLS 1.2, Peppol and mail.ru accept our AEAD suites:
+  `directory.peppol.eu` took ECDHE-ECDSA with AES-256-GCM, `imap.mail.ru` and
+  `smtp.mail.ru` ECDHE-RSA with AES-128-GCM. Orchid and Loggly are open: the first is a
+  private name, the second refuses the connection.
 - 20 to 30 small or self-hosted IMAP and SMTP servers: versions, groups, suites,
   certificate keys, Extended Master Secret.
 - How often PUBLIC ends up on X25519 or P-256. That is the evidence for removing
-  them one day.
+  them one day. Of the surveyed peers 10 of 113 did, see W1. Programs can now count it
+  themselves with `Connection::handshake_info`.
 
 ## Testing against OpenSSL
 

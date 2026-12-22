@@ -74,6 +74,29 @@ params.root = { from = "data.tls_identity.{identity}.root", default_only = true,
 params.leaf = { from = "data.tls_identity.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
 params.key = { from = "data.tls_identity.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }
 
+[bench.tls-key-exchange]
+script_file = "../benches/crypto/tls-key-exchange.lua"
+description = "TLS 1.3 ClientHellos or whole handshakes, by the groups the client sends key shares for"
+version = 1
+date = 2026-12-22
+changelog = [
+  { version = 1, date = 2026-12-22, note = "Added: a fixed count of first ClientHellos or full handshakes against a server that takes one group" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
+params.mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.work = { choices = ["client-hello", "handshake"], default = "client-hello", help = "client-hello: only what a client does before it connects; handshake: both sides, to the end" }
+params.shares = { choices = ["hybrid", "hybrid-p384", "hybrid-x25519-p256", "p384", "x25519"], default = "hybrid-p384", help = "the groups the first ClientHello has key shares for; the offer is the same for all" }
+params.server = { choices = ["hybrid", "p384", "x25519"], default = "hybrid", help = "the one group the server accepts; without a share for it there is a retry" }
+params.count = { integer = "u64", min = 1, default = "50000", help = "ClientHellos or handshakes in the window" }
+params.identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity" }
+params.root = { from = "data.tls_identity.{identity}.root", default_only = true, help = "the CA certificate (bound from identity)" }
+params.leaf = { from = "data.tls_identity.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
+params.key = { from = "data.tls_identity.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }
+
 [bench.digest]
 script_file = "../benches/crypto/digest.lua"
 description = "One streaming hash over a fixed byte count through straumr_tls::hash"

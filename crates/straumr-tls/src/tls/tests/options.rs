@@ -1688,7 +1688,7 @@ impl Stapling {
         .unwrap();
         // `build` would refuse the unreadable ones, and so would the engine
         // pick, which asks `plan` again: the verdict of the good one is kept.
-        server.plan().unwrap();
+        server.versions().unwrap();
         server.stapled_crl = crl;
         server
     }
@@ -1855,12 +1855,12 @@ fn a_crl_is_stapled_on_request_only() {
     let s = Stapling::new(b"request-crl-ca");
     let crl = s.crl(9, None);
     let server = s.server(Some(crl.clone()));
-    let retrying = server
-        .to_builder()
-        .key_exchange_groups(&[Secp384r1])
-        .build()
-        .unwrap();
-    for (server, retried) in [(&server, false), (&retrying, true)] {
+    let taking = |group| {
+        let builder = server.to_builder().key_exchange_groups(&[group]);
+        builder.build().unwrap()
+    };
+    let (direct, retrying) = (taking(X25519), taking(Secp384r1));
+    for (server, retried) in [(&direct, false), (&retrying, true)] {
         for ask in [true, false] {
             let seen = std::sync::Arc::new(Seen::default());
             let client = s

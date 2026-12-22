@@ -362,8 +362,8 @@ pub struct Config {
     /// [`ConfigError::NoUsableCipherSuites`]
     /// instead of silently falling back to the full set (which would let a
     /// typo'd suite ID re-enable everything). A list matching only some of
-    /// the enabled versions is fine - versions with no matching suite simply
-    /// cannot be negotiated. TLS 1.3 and 1.2 are both covered (mix 0x13xx
+    /// the enabled versions is fine - versions with no matching suite are
+    /// neither offered nor served. TLS 1.3 and 1.2 are both covered (mix 0x13xx
     /// and classic codepoints in one list).
     ///
     /// On a server it is the accept-set, in *server* preference
@@ -374,7 +374,7 @@ pub struct Config {
     /// (`handshake_failure`). The default is the engine's full set in the
     /// CPU-ranked order above. The server fails closed like the client: a list
     /// naming no suite of any configured version is refused the same way.
-    /// A version-spanning TLS server whose list names suites of only one of
+    /// An endpoint whose list names suites of only one of
     /// TLS 1.2 / TLS 1.3 negotiates that version only - like OpenSSL, which
     /// disables TLS 1.3 when no 1.3 cipher suite is configured - rather than
     /// failing every handshake of the other.
@@ -391,15 +391,11 @@ pub struct Config {
     /// `honor_cipher_order` stream option (default `false`) maps directly to
     /// this field. Either way only suites both sides accept can be chosen.
     pub(crate) prefer_server_cipher_order: bool,
-    /// TLS 1.3 initial key shares. By default, X25519MLKEM768, X25519 and
-    /// P-256 are sent. A server may request P-384 with HelloRetryRequest.
+    /// See [`ConfigBuilder::key_shares`]. `None` leaves it to
+    /// `super::groups::first_shares`.
     pub(crate) key_shares: Option<Vec<NamedGroup>>,
-    /// The (EC)DHE / hybrid key-exchange groups this endpoint uses, in
-    /// preference order. `None` (the default) is the groups of
-    /// [`NamedGroup::ALL`], in that order.
-    ///
-    /// TLS 1.3 clients advertise these groups in order. Servers select a shared
-    /// group or request a retry. TLS 1.2 uses X25519, P-256 and P-384.
+    /// See [`ConfigBuilder::key_exchange_groups`]. `None` is the default of the
+    /// role, which only a connection has.
     pub(crate) key_exchange_groups: Option<Vec<NamedGroup>>,
     /// `record_size_limit` extension (RFC 8449). `None` = library default.
     pub(crate) record_size_limit: Option<RecordSizeLimit>,
@@ -407,23 +403,6 @@ pub struct Config {
     /// to false permits handshakes with legacy peers. Connections
     /// without EMS cannot export keying material.
     pub(crate) require_extended_master_secret: bool,
-
-    // ---- TLS 1.3 key exchange (RFC 8446 §4.1.4) ----
-    /// Server preference for the (EC)DHE group used in key exchange.
-    /// When `Some(g)` and the client's `ClientHello` advertised `g` in
-    /// `supported_groups` but did NOT include a `key_share` entry for
-    /// it, the server emits a HelloRetryRequest (RFC 8446 §4.1.4)
-    /// asking the client to retry with a share for `g`. When `None`
-    /// (the default), the server takes the first group it accepts from
-    /// the client's `key_share` and never emits HRR.
-    ///
-    /// Typical use is to bias clients toward a PQ-hybrid group
-    /// (e.g. [`NamedGroup::X25519MlKem768`]) without giving up the
-    /// freedom to negotiate non-PQ groups when the client truly cannot
-    /// offer one.
-    ///
-    /// Inert on the client side and outside TLS 1.3.
-    pub(crate) preferred_key_exchange_group: Option<NamedGroup>,
 
     // ---- Observability ----
     /// Optional sink receiving every traffic / master secret as it is
@@ -477,11 +456,11 @@ pub struct Config {
 #[derive(Default)]
 pub(crate) struct Engines {
     pub(crate) common: std::sync::OnceLock<Arc<super::opts::EngineCommon>>,
-    pub(crate) plan: std::sync::OnceLock<Result<VersionPlan, ConfigError>>,
+    pub(crate) versions: std::sync::OnceLock<Result<Versions, ConfigError>>,
     pub(crate) server13: std::sync::OnceLock<Result<Arc<super::conn::ServerConfig>, super::Error>>,
     pub(crate) server12:
         std::sync::OnceLock<Result<Arc<super::conn::ServerConfig12>, super::Error>>,
-    pub(crate) client13: std::sync::OnceLock<super::conn::ClientConfig>,
+    pub(crate) client13: std::sync::OnceLock<Result<super::conn::ClientConfig, super::Error>>,
     pub(crate) client12: std::sync::OnceLock<super::conn::ClientConfig12>,
 }
 
@@ -771,7 +750,6 @@ impl Default for Config {
             key_exchange_groups: None,
             record_size_limit: None,
             require_extended_master_secret: true,
-            preferred_key_exchange_group: None,
             key_log: None,
             #[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
             rng: Some(Arc::new(crate::rng::OsRng)),
@@ -876,18 +854,29 @@ impl Config {
 
     /// The verdict of [`validate`](Self::validate), worked out once per
     /// configuration and shared by its clones.
-    pub(crate) fn plan(&self) -> Result<VersionPlan, ConfigError> {
-        self.engines.plan.get_or_init(|| self.validate()).clone()
+    pub(crate) fn versions(&self) -> Result<Versions, ConfigError> {
+        self.engines
+            .versions
+            .get_or_init(|| self.validate())
+            .clone()
     }
 
-    pub(crate) fn spans_tls12_and_tls13(&self) -> bool {
-        self.version_plan()
-            .is_ok_and(|plan| plan.admitted == Versions::Both)
+    /// The groups a client offers.
+    pub(crate) fn client_groups(&self) -> Vec<NamedGroup> {
+        super::groups::resolve(self.key_exchange_groups.as_deref(), &NamedGroup::CLIENT)
     }
 
-    /// Which versions this configuration speaks: the one rule behind
-    /// [`validate`](Self::validate) and both roles' engine picks.
-    pub(crate) fn version_plan(&self) -> Result<VersionPlan, ConfigError> {
+    /// The groups a server accepts.
+    pub(crate) fn server_groups(&self) -> Vec<NamedGroup> {
+        super::groups::resolve(self.key_exchange_groups.as_deref(), &NamedGroup::SERVER)
+    }
+
+    /// The versions that the range, the cipher suites and the groups leave, the
+    /// same for both roles. A client that offered another could only fail with it,
+    /// and with a server that would have taken a version that works. This is
+    /// settled before anything is heard from a peer and never again, so no peer
+    /// can lower it.
+    fn effective_versions(&self) -> Result<Versions, ConfigError> {
         let supported = |v| matches!(v, ProtocolVersion::TLSv1_2 | ProtocolVersion::TLSv1_3);
         if !supported(self.min_version) || !supported(self.max_version) {
             return Err(ConfigError::UnsupportedVersion);
@@ -897,7 +886,6 @@ impl Config {
         }
         let tls12 = self.min_version == ProtocolVersion::TLSv1_2;
         let tls13 = self.max_version == ProtocolVersion::TLSv1_3;
-        // A hybrid-only client must not advertise a TLS 1.2 fallback.
         if self.key_exchange_groups.as_ref().is_some_and(Vec::is_empty) {
             return Err(ConfigError::NoUsableGroups);
         }
@@ -907,35 +895,22 @@ impl Config {
         if !usable12 && !usable13 {
             return Err(ConfigError::NoUsableCipherSuites);
         }
-        let groups12 = self.key_exchange_groups.as_deref().is_none_or(|groups| {
-            groups
-                .iter()
-                .any(|g| super::codec::NamedGroup::TLS12.contains(&g.to_wire()))
-        });
-        let usable = Versions::from_flags(usable12 && groups12, usable13)
-            .ok_or(ConfigError::NoUsableGroups)?;
-        Ok(VersionPlan {
-            admitted: Versions::from_flags(tls12 && groups12, tls13)
-                .ok_or(ConfigError::NoUsableGroups)?,
-            usable,
-        })
+        // The defaults of both roles have some for TLS 1.2.
+        let groups12 = self
+            .key_exchange_groups
+            .as_deref()
+            .is_none_or(|groups| groups.iter().any(|g| g.in_tls12()));
+        Versions::from_flags(usable12 && groups12, usable13).ok_or(ConfigError::NoUsableGroups)
     }
 
     /// Checks every rule that holds for this configuration whatever role it
     /// is later used in. [`ConfigBuilder::build`] runs it, and records the
-    /// verdict for the connection constructors through [`plan`](Self::plan).
-    pub(crate) fn validate(&self) -> Result<VersionPlan, ConfigError> {
-        let plan = self.version_plan()?;
-        if self
-            .key_exchange_groups
-            .iter()
-            .flatten()
-            .chain(self.key_shares.iter().flatten())
-            .chain(self.preferred_key_exchange_group.iter())
-            .any(|g| !NamedGroup::ALL.contains(g))
-        {
-            return Err(ConfigError::UnsupportedGroup);
-        }
+    /// verdict for the connection constructors through
+    /// [`versions`](Self::versions).
+    pub(crate) fn validate(&self) -> Result<Versions, ConfigError> {
+        let versions = self.effective_versions()?;
+        // Whatever the versions, so that the answer does not change with them.
+        super::groups::first_shares(&self.client_groups(), self.key_shares.as_deref())?;
         if let Some(id) = &self.identity {
             // An entry without bytes is no certificate either. What is in the
             // others, the checked ways to install an identity look at.
@@ -946,7 +921,7 @@ impl Config {
             {
                 return Err(ConfigError::IdentityChainEmpty);
             }
-            plan.check_signing(id, self.min_version)?;
+            versions.check_signing(id, self.min_version)?;
         }
         if self.rng.is_none() {
             return Err(ConfigError::MissingEntropySource);
@@ -971,13 +946,13 @@ impl Config {
         // Nor does a platform verifier look at a stapled CRL.
         if self.server_auth.runs_own_verifier()
             && self.request_stapled_crl
-            && plan.admitted != Versions::Tls12
+            && versions != Versions::Tls12
         {
             return Err(ConfigError::PlatformVerifierConflict);
         }
         // The clients that ask would refuse the server over a CRL they cannot
         // read, so it fails here. Size first: it bounds what is parsed.
-        if plan.usable != Versions::Tls12 {
+        if versions != Versions::Tls12 {
             let crl = self.stapled_crl.as_deref();
             if !super::codec::extension::staples_fit(self.stapled_ocsp_response.as_deref(), crl) {
                 return Err(ConfigError::StaplesTooLarge);
@@ -986,11 +961,11 @@ impl Config {
                 CrlStore::from_staple(crl).map_err(ConfigError::StapledCrl)?;
             }
         }
-        Ok(plan)
+        Ok(versions)
     }
 }
 
-/// A set of protocol versions, never empty.
+/// The versions a [`Config`] speaks, from [`Config::versions`]. Never none.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Versions {
     Tls12,
@@ -1007,25 +982,10 @@ impl Versions {
             (false, false) => None,
         }
     }
-}
 
-/// The versions a [`Config`] speaks, from [`Config::version_plan`].
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) struct VersionPlan {
-    /// What the version range and group restriction admit. A client offers all of it:
-    /// it speaks first, and a restriction lacking one version's suites only
-    /// means that version is never negotiated.
-    pub(crate) admitted: Versions,
-    /// Of those, the versions the cipher-suite restriction leaves a suite
-    /// for. A server, which picks the version, serves only these (OpenSSL
-    /// likewise disables TLS 1.3 when no 1.3 suite is configured).
-    pub(crate) usable: Versions,
-}
-
-impl VersionPlan {
     fn check_signing(self, id: &Identity, minimum: ProtocolVersion) -> Result<(), ConfigError> {
-        // Clients offer the admitted range even with a suite restriction.
-        // No 1.2 engine may be built with a key that requires suspension.
+        // No 1.2 engine may be built with a key that requires suspension. Only
+        // the range says so, not what the suites happen to leave of it.
         if minimum != ProtocolVersion::TLSv1_3
             && !id.key.supports_signing_version(ProtocolVersion::TLSv1_2)
         {
@@ -1037,8 +997,8 @@ impl VersionPlan {
                 .map_or(&[], super::CertChain::as_slice),
         );
         let supports = |v| !id.key.schemes(v, Some(leaf)).is_empty();
-        if (self.usable != Versions::Tls13 && !supports(ProtocolVersion::TLSv1_2))
-            || (self.usable != Versions::Tls12 && !supports(ProtocolVersion::TLSv1_3))
+        if (self != Versions::Tls13 && !supports(ProtocolVersion::TLSv1_2))
+            || (self != Versions::Tls12 && !supports(ProtocolVersion::TLSv1_3))
         {
             return Err(ConfigError::NoSigningScheme);
         }
@@ -1061,9 +1021,9 @@ pub enum ConfigError {
     UnsupportedVersion,
     /// [`Config::min_version`] is above [`Config::max_version`].
     InvertedVersions,
-    /// A key-exchange group, key share or preferred group is not one of
-    /// [`NamedGroup::ALL`].
-    UnsupportedGroup,
+    /// [`ConfigBuilder::key_shares`] names a group that a client with this
+    /// configuration does not offer.
+    KeyShareNotOffered,
     /// [`Config::key_exchange_groups`] leaves no usable group for the enabled versions.
     NoUsableGroups,
     /// The configured protocol range includes TLS 1.2, which cannot
@@ -1128,7 +1088,7 @@ impl core::fmt::Display for ConfigError {
                 "TLS versions other than 1.2 and 1.3 are not supported"
             }
             ConfigError::InvertedVersions => "min_version is above max_version",
-            ConfigError::UnsupportedGroup => "unsupported key-exchange group",
+            ConfigError::KeyShareNotOffered => "a key share is for a group that is not offered",
             ConfigError::NoUsableGroups => "no usable key-exchange group",
             ConfigError::ExternalSigningRequiresTls13 => {
                 "external signing requires a minimum version of TLS 1.3"
@@ -1377,6 +1337,9 @@ impl ConfigBuilder {
     /// suites the engine also supports are offered, in this order; an empty
     /// intersection fails closed at [`build`](Self::build) with
     /// [`ConfigError::NoUsableCipherSuites`].
+    ///
+    /// A version that the list has no suite for is off, as if the version range
+    /// left it out: a client does not offer it and a server does not serve it.
     /// See [`Config::cipher_suites`].
     pub fn cipher_suites(mut self, suites: &[SupportedCipherSuite]) -> Self {
         self.inner.cipher_suites = Some(suites.to_vec());
@@ -1390,15 +1353,39 @@ impl ConfigBuilder {
         self.inner.prefer_server_cipher_order = server_order;
         self
     }
-    /// Client: send `key_share` entries only for these groups in the first
-    /// ClientHello, leaving the rest of the offer to a HelloRetryRequest.
-    /// See [`Config::key_shares`].
+    /// TLS 1.3 client: the groups to send key shares for in the first
+    /// ClientHello. A server that wants another group of the offer asks for it
+    /// with a HelloRetryRequest, which costs a round trip.
+    ///
+    /// By default X25519MLKEM768 and P-384 are shared, as far as
+    /// [`key_exchange_groups`](Self::key_exchange_groups) has them, or its first
+    /// group if it has neither. A server may take any share it gets, so sharing
+    /// X25519 or P-256 lets it choose them where it could do better.
+    ///
+    /// Every group has to be in the offer, or [`build`](Self::build) fails with
+    /// [`ConfigError::KeyShareNotOffered`]. The order of the offer counts, not that
+    /// of `groups`. With no groups the list is sent empty, so that every server
+    /// has to ask.
     pub fn key_shares(mut self, groups: &[NamedGroup]) -> Self {
         self.inner.key_shares = Some(groups.to_vec());
         self
     }
-    /// Restrict the key-exchange groups (client offer / server accept-set),
-    /// in preference order. See [`Config::key_exchange_groups`].
+    /// The key-exchange groups to use, best first, in place of the defaults:
+    ///
+    /// | | Client | Server |
+    /// |---|---|---|
+    /// | TLS 1.3 | X25519MLKEM768, P-384, X25519, P-256 | X25519MLKEM768, P-384, X25519 |
+    /// | TLS 1.2 | P-384, X25519, P-256 | P-384, X25519 |
+    ///
+    /// A client offers all of them, and the server decides. A server takes its
+    /// first one that the client supports, and in TLS 1.3 asks for a key share if
+    /// the client sent none for it. A client that supports none is refused.
+    ///
+    /// TLS 1.2 uses those that it has, and is not offered or served if there are
+    /// none. There the list of the *client* also limits the curves of certificates:
+    /// one without P-256 cannot reach a server that has only a P-256 certificate.
+    ///
+    /// An empty list fails with [`ConfigError::NoUsableGroups`].
     pub fn key_exchange_groups(mut self, groups: &[NamedGroup]) -> Self {
         self.inner.key_exchange_groups = Some(groups.to_vec());
         self
@@ -1528,22 +1515,6 @@ impl ConfigBuilder {
         self
     }
 
-    /// Server: prefer this (EC)DHE group when the client advertises it
-    /// in `supported_groups` but did not pre-share a key for it. The
-    /// server emits a HelloRetryRequest (RFC 8446 §4.1.4) asking the
-    /// client to retry with a share for `group`. When the preferred
-    /// group is not in the client's `supported_groups`, the server
-    /// falls back silently to its normal first-match selection.
-    ///
-    /// Example: prefer the PQ-hybrid `X25519MLKEM768` but accept
-    /// classic groups when the client is unable to offer it.
-    ///
-    /// Inert on the client side and outside TLS 1.3.
-    pub fn preferred_key_exchange_group(mut self, group: NamedGroup) -> Self {
-        self.inner.preferred_key_exchange_group = Some(group);
-        self
-    }
-
     /// Registers a [`KeyLog`] sink that receives every traffic / master
     /// secret as the engine derives it. The format is NSS
     /// `SSLKEYLOGFILE`. Use [`super::WriterKeyLog`] for a ready-made
@@ -1593,7 +1564,7 @@ impl ConfigBuilder {
             };
         }
         config.engines = Arc::default();
-        config.plan()?;
+        config.versions()?;
         Ok(config)
     }
 }

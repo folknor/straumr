@@ -16,8 +16,10 @@ fn key_shares_limits_the_first_hello_and_hrr_recovers() {
         .key_shares(&[NamedGroup::X25519])
         .build()
         .unwrap();
-    let mut server_cfg = tls13_server_cfg();
-    server_cfg.edit(|c| c.preferred_key_exchange_group = Some(NamedGroup::Secp256r1));
+    let server_cfg = tls13_server_builder()
+        .key_exchange_groups(&[NamedGroup::Secp256r1, NamedGroup::X25519])
+        .build()
+        .unwrap();
     let mut client = Connection::client(&client_cfg).unwrap();
     let mut server = Connection::server(&server_cfg).unwrap();
 
@@ -42,5 +44,8 @@ fn key_shares_limits_the_first_hello_and_hrr_recovers() {
 
     server.feed(&ch1).unwrap();
     drive_pair(&mut client, &mut server);
-    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    for side in [&client, &server] {
+        let info = side.handshake_info().unwrap();
+        assert_eq!((info.group, info.retried), (NamedGroup::Secp256r1, true));
+    }
 }

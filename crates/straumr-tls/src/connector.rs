@@ -3,7 +3,10 @@ use crate::tls::config::{NameCheck, PlatformVerifier, ServerAuth};
 use crate::{
     TlsStream,
     stream::{invalid, transport_error},
-    tls::{CertificateVerifier, Config, Connection, IssuerPolicy, RootCertStore},
+    tls::{
+        CertificateVerifier, Config, Connection, HandshakeInfo, IssuerPolicy, ReferenceName,
+        RootCertStore,
+    },
 };
 use alloc::{boxed::Box, sync::Arc, vec};
 use std::{
@@ -27,9 +30,25 @@ pub struct TlsConnector {
     trust: Trust,
     allow_legacy_ems: bool,
     issuers: IssuerPolicy,
+    observer: Option<Arc<Observer>>,
     /// The configuration every connection starts from, built on first use and
     /// shared by clones. Each connection only adds its server name.
     base: Arc<OnceLock<Config>>,
+}
+
+type Observer = dyn Fn(&Secured<'_>) + Send + Sync;
+
+/// A connection that [`TlsConnector`] has just secured, for
+/// [`TlsConnector::on_handshake`].
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Secured<'a> {
+    /// The name or address in the URL. The server has authenticated as that unless
+    /// the connector was told to skip the check.
+    pub server_name: &'a ReferenceName,
+    /// The port in the URL, or 443. A resolver or a proxy may have led elsewhere.
+    pub port: u16,
+    pub handshake: HandshakeInfo,
 }
 
 #[derive(Clone, Default)]
@@ -77,6 +96,17 @@ impl TlsConnector {
     pub fn issuer_policy(mut self, policy: IssuerPolicy) -> Self {
         self.issuers = policy;
         self.base = Arc::default();
+        self
+    }
+    /// Calls `observer` after every handshake that this connector and its later
+    /// clones complete, for example to see which key-exchange group a server
+    /// chose. It runs on the thread of the request, which waits for it.
+    ///
+    /// ureq does not tell which connection a response came over. A request over a
+    /// pooled connection makes no call, and one with redirects can make several. If
+    /// this connector secures the connection to a proxy, it reports the proxy.
+    pub fn on_handshake(mut self, observer: impl Fn(&Secured<'_>) + Send + Sync + 'static) -> Self {
+        self.observer = Some(Arc::new(observer));
         self
     }
     pub fn with_roots(roots: RootCertStore) -> Self {
@@ -130,9 +160,8 @@ impl TlsConnector {
                 auth: self.trust.auth.exempt_name(),
                 roots,
             },
-            allow_legacy_ems: self.allow_legacy_ems,
-            issuers: self.issuers,
             base: Arc::default(),
+            ..self
         }
     }
 
@@ -201,7 +230,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
                 crate::tls::ConfigError::InvalidServerName,
             )
         })?;
-        let cfg = self.base()?.with_server_name(name);
+        let cfg = self.base()?.with_server_name(name.clone());
         // Errors stay as ureq and callers recognise them (a timeout, a
         // certificate error to downcast); wrapping them to add the host
         // would hide both, so the host is the caller's to add.
@@ -226,6 +255,15 @@ impl<T: Transport> Connector<T> for TlsConnector {
         }
         adapter.0.set_timeout(timeout);
         let stream = TlsStream::new(adapter, conn)?;
+        if let Some(observer) = &self.observer
+            && let Some(handshake) = stream.connection().handshake_info()
+        {
+            observer(&Secured {
+                server_name: &name,
+                port: d.uri.port_u16().unwrap_or(443),
+                handshake,
+            });
+        }
         Ok(Some(Box::new(Secure {
             stream: Mutex::new(stream),
             buffers: LazyBuffers::new(d.config.input_buffer_size(), d.config.output_buffer_size()),

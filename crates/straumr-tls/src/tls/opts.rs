@@ -76,7 +76,6 @@ impl EngineCommon {
                 chain_ocsp_responses: _,
             key_shares: _,
             key_exchange_groups: _,
-            preferred_key_exchange_group: _,
             rng: _,
             signer: _,
             // Worked out from the options above, not one of them.

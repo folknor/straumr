@@ -11,6 +11,9 @@ use straumr_tls::{
     },
 };
 
+#[cfg(feature = "webpki-roots")]
+use straumr_tls::tls::ConfigBuilder;
+
 fn validity() -> Validity {
     Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -475,13 +478,12 @@ fn pki_public_hosts() {
     }
 }
 
-/// How servers fare without P-256 issuers: one handshake with each, one after the
-/// other and a second apart. It prints and judges nothing, but that the list can be
-/// read. A line of it is `host:port`, with `/smtp` behind it for STARTTLS.
+/// One handshake with every server of the list in SURVEY_HOSTS, one after the other
+/// and a second apart, with a configuration that `configure` completes. It prints
+/// what comes of them and judges nothing, but that the list can be read. A line of
+/// the list is `host:port`, with `/smtp` behind it for STARTTLS.
 #[cfg(feature = "webpki-roots")]
-#[test]
-#[ignore = "requires public internet and a list of servers in SURVEY_HOSTS"]
-fn survey_of_p256_issuers() {
+fn survey(configure: impl Fn(ConfigBuilder) -> ConfigBuilder) {
     use std::{
         io::{self, BufRead, BufReader, Write},
         net::{TcpStream, ToSocketAddrs},
@@ -489,7 +491,7 @@ fn survey_of_p256_issuers() {
     };
     use straumr_tls::{
         TlsStream,
-        tls::{Connection, Error, IssuerPolicy},
+        tls::{Connection, Error},
     };
 
     /// A line of SMTP after the other, up to the last one of the reply.
@@ -531,19 +533,23 @@ fn survey_of_p256_issuers() {
             tcp.write_all(b"STARTTLS\r\n")?;
             reply(&mut lines, "220")?;
         }
-        let config = Config::builder()
-            .os_rng()
-            .server_name(host)
-            .roots(RootCertStore::mozilla())
-            .issuer_policy(IssuerPolicy::refuse_p256())
+        let config = configure(Config::builder().os_rng().server_name(host))
             .build()
             .map_err(io::Error::other)?;
         let connection = Connection::client(&config).map_err(io::Error::other)?;
         let mut tls = TlsStream::new(tcp, connection)?;
+        let info = tls.connection().handshake_info().unwrap();
         let said = format!(
-            "{:?} {:?}",
-            tls.connection().negotiated_version(),
-            tls.connection().negotiated_group()
+            "{:?} {} {} {} {:#06x}{}",
+            info.version,
+            info.group.name(),
+            if info.retried { "retried" } else { "direct" },
+            info.cipher_suite.name(),
+            info.peer_signature_scheme.unwrap().0,
+            match tls.connection().extended_master_secret() {
+                Some(false) => " without EMS",
+                _ => "",
+            },
         );
         // The answer is known. How the server says goodbye does not matter.
         drop(tls.close());
@@ -564,4 +570,40 @@ fn survey_of_p256_issuers() {
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+/// How servers fare without P-256 issuers.
+#[cfg(feature = "webpki-roots")]
+#[test]
+#[ignore = "requires public internet and a list of servers in SURVEY_HOSTS"]
+fn survey_of_p256_issuers() {
+    use straumr_tls::tls::IssuerPolicy;
+    survey(|config| {
+        config
+            .roots(RootCertStore::mozilla())
+            .issuer_policy(IssuerPolicy::refuse_p256())
+    });
+}
+
+/// Which group, cipher suite and signature servers choose: from our default offer,
+/// or from the groups named in SURVEY_GROUPS, separated by commas. Certificates are
+/// not checked, since nothing is sent and an unknown root would hide the answer.
+#[cfg(feature = "webpki-roots")]
+#[test]
+#[ignore = "requires public internet and a list of servers in SURVEY_HOSTS"]
+fn survey_of_key_exchange() {
+    use straumr_tls::tls::NamedGroup;
+    let groups: Option<Vec<_>> = std::env::var("SURVEY_GROUPS").ok().map(|names| {
+        let named = names.split(',').map(NamedGroup::from_name);
+        named.collect::<Option<_>>().unwrap()
+    });
+    survey(|config| {
+        let config = config
+            .dangerously_accept_invalid_certificates()
+            .require_extended_master_secret(false);
+        match &groups {
+            Some(groups) => config.key_exchange_groups(groups),
+            None => config,
+        }
+    });
 }

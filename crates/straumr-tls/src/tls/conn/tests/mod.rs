@@ -66,6 +66,11 @@ fn p384_cert(seed: &[u8], name: &str) -> (Vec<u8>, BoxedEcdsaPrivateKey) {
     (cert.to_der().to_vec(), key)
 }
 
+/// Every group there is, for servers of tests that pick one through the client.
+fn all_groups() -> Vec<NamedGroup> {
+    crate::tls::groups::wire(&crate::tls::NamedGroup::ALL)
+}
+
 /// Runs a full in-process handshake with an RSA server, then exchanges
 /// application data in both directions.
 fn run(suites: &[CipherSuite], groups: &[NamedGroup]) {
@@ -89,7 +94,7 @@ fn run_with(server: (ServerConfig, Vec<u8>), suites: &[CipherSuite], groups: &[N
         suites,
         groups,
     );
-    let mut server = ServerConnection::new(server_config, srng);
+    let mut server = ServerConnection::new(server_config.with_groups(all_groups()), srng);
 
     drive_pair(&mut client, &mut server);
 
@@ -158,7 +163,8 @@ fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
 /// using the given offered suites/groups, then exchanges application data
 /// in both directions.
 fn run_with12(server: (ServerConfig12, Vec<u8>), suites: &[CipherSuite], groups: &[NamedGroup]) {
-    let (server_config, cert_der) = server;
+    let (mut server_config, cert_der) = server;
+    server_config.groups = crate::tls::groups::wire12(&crate::tls::NamedGroup::ALL);
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 

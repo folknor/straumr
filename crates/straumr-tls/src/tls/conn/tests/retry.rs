@@ -75,8 +75,8 @@ fn retry_repeats_the_default_suite_offer_in_order() {
         .collect();
     assert_eq!(first, defaults);
 
-    // P-384 is offered by default but gets no share, so this retry is legal.
-    let hrr = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::SECP384R1);
+    // X25519 is offered by default but gets no share, so this retry is legal.
+    let hrr = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::X25519);
     client.read_tls(&hrr);
     client.process_new_packets().unwrap();
     assert_eq!(suites(&client.write_tls()), first);
@@ -229,28 +229,113 @@ fn empty_retry_cookie_is_not_a_valid_change() {
 
 /// RFC 8446 §4.1.2: after a cookie-only HelloRetryRequest the client may
 /// only add the cookie; its `key_share` list must be the one CH1
-/// carried. The default client ships shares for a subset of its offered
-/// groups, and CH2 used to grow to a share per offered group.
+/// carried, to the byte. That holds for a client without shares too, though
+/// it leaves that server with no key exchange.
 #[test]
 fn cookie_only_hrr_keeps_ch1_key_shares() {
-    let (_server_config, cert_der) = rsa_server();
-    let mut roots = RootCertStore::new();
-    roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::new(b"cookie-hrr-client", b"nonce", &[]);
-    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
-    let ch1 = client.write_tls();
-    let ch1_groups = client_hello_share_groups(&ch1);
-    assert_eq!(
-        ch1_groups.len(),
-        super::client::DEFAULT_SHARE_GROUPS.len(),
-        "CH1 carries the default shares only"
-    );
+    for shares in [
+        &[NamedGroup::X25519MLKEM768, NamedGroup::SECP384R1][..],
+        &[NamedGroup::X25519],
+        &[],
+    ] {
+        let mut crng = HmacDrbg::<Sha256>::new(b"cookie-hrr-client", b"nonce", &[]);
+        let mut config = client_config(RootCertStore::new());
+        config.shares = shares.to_vec();
+        let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
+        let first = client.write_tls();
+        let sent = client_hello_shares(&first);
+        let groups: Vec<_> = sent.iter().map(|(g, _)| *g).collect();
+        assert_eq!(groups, shares);
 
-    client.read_tls(&synthetic_cookie_only_hrr_record(b"stateless-cookie"));
-    client.process_new_packets().unwrap();
-    let ch2 = client.write_tls();
-    assert!(!ch2.is_empty(), "client must emit CH2 after HRR");
-    assert_eq!(client_hello_share_groups(&ch2), ch1_groups);
+        client.read_tls(&synthetic_cookie_only_hrr_record(b"stateless-cookie"));
+        client.process_new_packets().unwrap();
+        // The same hello but for the cookie, which comes back as it was.
+        let mut second = decode_ch_record(&client.write_tls());
+        let (ty, cookie) = second.extensions.pop().unwrap();
+        assert_eq!(ty, crate::tls::codec::ExtensionType::COOKIE);
+        assert_eq!(cookie, b"\x00\x10stateless-cookie");
+        assert!(second == decode_ch_record(&first));
+    }
+}
+
+/// The hybrid has an X25519 key of its own, so that a retry from one group to the
+/// other never sends the same public key again.
+#[test]
+fn a_retry_never_repeats_an_x25519_key() {
+    use crate::mlkem::ENCAPS_KEY_BYTES;
+    const BOTH: [NamedGroup; 2] = [NamedGroup::X25519MLKEM768, NamedGroup::X25519];
+    let keys = |shares: &[(NamedGroup, Vec<u8>)]| {
+        shares
+            .iter()
+            .map(|(g, share)| match *g {
+                NamedGroup::X25519MLKEM768 => share[ENCAPS_KEY_BYTES..].to_vec(),
+                _ => share.clone(),
+            })
+            .collect::<Vec<_>>()
+    };
+    for (first, second) in [(BOTH[0], BOTH[1]), (BOTH[1], BOTH[0])] {
+        let (server_config, cert_der) = rsa_server();
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert_der).unwrap();
+        let mut crng = HmacDrbg::<Sha256>::new(b"x25519-twice", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"x25519-twice-s", b"nonce", &[]);
+        let mut client = ClientConnection::new_with_offer_partial_shares(
+            client_config(roots),
+            loopback(),
+            &mut crng,
+            &[CipherSuite::AES_128_GCM_SHA256],
+            &BOTH,
+            &[first],
+        );
+        let mut server =
+            ServerConnection::new(server_config.with_groups(alloc::vec![second]), srng);
+        let hello = client.write_tls();
+        server.read_tls(&hello);
+        server.process_new_packets().unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        let retry = client.write_tls();
+        let (hello, retry_shares) = (client_hello_shares(&hello), client_hello_shares(&retry));
+        assert_eq!((hello.len(), hello[0].0), (1, first));
+        assert_eq!((retry_shares.len(), retry_shares[0].0), (1, second));
+        assert_ne!(keys(&hello), keys(&retry_shares));
+        server.read_tls(&retry);
+        server.process_new_packets().unwrap();
+        drive_pair(&mut client, &mut server);
+        assert!(client.is_handshake_complete() && server.is_handshake_complete());
+        assert_eq!(client.negotiated_group(), Some(second));
+    }
+    // Nor are they the same within one hello.
+    let mut crng = HmacDrbg::<Sha256>::new(b"x25519-both", b"nonce", &[]);
+    let mut client = ClientConnection::new_with_offer(
+        client_config(RootCertStore::new()),
+        loopback(),
+        &mut crng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &BOTH,
+    );
+    let keys = keys(&client_hello_shares(&client.write_tls()));
+    assert_ne!(keys[0], keys[1]);
+}
+
+/// A group is only shared later if the server asks: the default client answers a
+/// retry for either of those that it offers without a share.
+#[test]
+fn the_default_client_answers_a_retry_for_every_group_it_did_not_share() {
+    for group in [NamedGroup::X25519, NamedGroup::SECP256R1] {
+        let (server_config, cert_der) = rsa_server();
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert_der).unwrap();
+        let mut crng = HmacDrbg::<Sha256>::new(b"unshared-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"unshared-s", b"nonce", &[]);
+        let mut client =
+            ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
+        let mut server = ServerConnection::new(server_config.with_groups(alloc::vec![group]), srng);
+        drive_pair(&mut client, &mut server);
+        assert!(client.is_handshake_complete() && server.is_handshake_complete());
+        assert!(client.hello_retry_request_seen() && server.hello_retry_request_sent());
+        assert_eq!(client.negotiated_group(), Some(group));
+    }
 }
 
 /// RFC 8446 §4.1.4: a HelloRetryRequest commits the server to TLS 1.3;
@@ -295,17 +380,12 @@ fn rejects_tls12_server_hello_after_hello_retry_request() {
     assert!(!client.downgrade_requested());
 }
 
-/// End-to-end HelloRetryRequest: server with
-/// `preferred_key_exchange_group = SECP384R1` and client advertising
-/// `[X25519, SECP384R1]` but only shipping a share for X25519. The
-/// server should send HRR, the client should retry with a SECP384R1
-/// share, and the handshake should complete with bidirectional app
-/// data flowing.
+/// End-to-end HelloRetryRequest: a client that supports P-384 but shares only
+/// X25519 is asked for the better group, and the handshake completes with
+/// application data flowing both ways.
 #[test]
-fn hello_retry_request_preferred_group_loopback() {
-    let (mut server_config, cert_der) = rsa_server();
-    server_config =
-        server_config.with_preferred_key_exchange_group(crate::tls::NamedGroup::Secp384r1);
+fn hello_retry_request_loopback() {
+    let (server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
@@ -329,6 +409,9 @@ fn hello_retry_request_preferred_group_loopback() {
 
     assert!(!client.is_handshaking(), "client did not finish after HRR");
     assert!(!server.is_handshaking(), "server did not finish after HRR");
+    assert!(client.hello_retry_request_seen() && server.hello_retry_request_sent());
+    assert_eq!(client.negotiated_group(), Some(NamedGroup::SECP384R1));
+    assert_eq!(server.negotiated_group(), Some(NamedGroup::SECP384R1));
 
     client.send_application_data(b"hrr ping").unwrap();
     let c = client.write_tls();
@@ -350,9 +433,7 @@ fn hello_retry_request_immutability_violation() {
     use crate::tls::codec::extension as ext;
     use crate::tls::codec::{ClientHello, ExtensionType, ReadCursor, read_handshake};
 
-    let (mut server_config, _cert_der) = rsa_server();
-    server_config =
-        server_config.with_preferred_key_exchange_group(crate::tls::NamedGroup::Secp384r1);
+    let (server_config, _cert_der) = rsa_server();
     let srng = HmacDrbg::<Sha256>::new(b"hrr-imm-server", b"nonce", &[]);
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -444,7 +525,7 @@ fn client_rejects_hrr_selecting_an_already_shared_group() {
 /// Builds a synthetic HelloRetryRequest record (handshake content type,
 /// plaintext): a `ServerHello` whose random is the HRR sentinel, carrying
 /// the given `selected_group` and the standard `supported_versions(TLS1.3)`.
-fn synthetic_hrr_record(suite: CipherSuite, selected_group: NamedGroup) -> Vec<u8> {
+pub(super) fn synthetic_hrr_record(suite: CipherSuite, selected_group: NamedGroup) -> Vec<u8> {
     use crate::tls::codec::{ExtensionType, ServerHello, hs_type, put_u16};
     // HRR magic random from RFC 8446 §4.1.3.
     let hrr_random: [u8; 32] = [
@@ -485,7 +566,7 @@ fn synthetic_hrr_record(suite: CipherSuite, selected_group: NamedGroup) -> Vec<u
 }
 
 /// A HelloRetryRequest carrying only a `cookie` (RFC 8446 §4.2.2).
-fn synthetic_cookie_only_hrr_record(cookie: &[u8]) -> Vec<u8> {
+pub(super) fn synthetic_cookie_only_hrr_record(cookie: &[u8]) -> Vec<u8> {
     use crate::tls::codec::{ExtensionType, ServerHello, write_record};
     let hrr_random: [u8; 32] = [
         0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
@@ -514,8 +595,8 @@ fn synthetic_cookie_only_hrr_record(cookie: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The `key_share` groups of a plaintext ClientHello record.
-fn client_hello_share_groups(record: &[u8]) -> Vec<NamedGroup> {
+/// The `key_share` entries of a plaintext ClientHello record.
+fn client_hello_shares(record: &[u8]) -> Vec<(NamedGroup, Vec<u8>)> {
     use crate::tls::codec::extension as ext;
     use crate::tls::codec::{ClientHello, ExtensionType, ReadCursor, read_handshake};
     let mut c = ReadCursor::new(&record[5..]);
@@ -523,11 +604,7 @@ fn client_hello_share_groups(record: &[u8]) -> Vec<NamedGroup> {
     assert_eq!(ty, crate::tls::codec::hs_type::CLIENT_HELLO);
     let ch = ClientHello::decode(body).unwrap();
     let ks = ext::find(&ch.extensions, ExtensionType::KEY_SHARE).unwrap();
-    ext::parse_client_key_shares(ks)
-        .unwrap()
-        .into_iter()
-        .map(|(g, _)| g)
-        .collect()
+    ext::parse_client_key_shares(ks).unwrap()
 }
 
 /// A plaintext HelloRetryRequest record (AES_128_GCM_SHA256, TLS 1.3) whose
@@ -631,10 +708,7 @@ fn compatibility_ccs_follows_the_first_server_message() {
             &[NamedGroup::X25519, NamedGroup::SECP384R1],
             &[NamedGroup::X25519],
         );
-        let mut server = ServerConnection::new(
-            server_config.with_preferred_key_exchange_group(crate::tls::NamedGroup::Secp384r1),
-            srng,
-        );
+        let mut server = ServerConnection::new(server_config, srng);
         // Our own client sends no session id, so both hellos get it here.
         let with_id = |record: &[u8]| {
             let mut hello = decode_ch_record(record);

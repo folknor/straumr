@@ -5,13 +5,13 @@ mod support;
 use std::{
     io::{self, Cursor, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use straumr_tls::{
     TlsConnector, TlsStream,
-    tls::{Config, Connection, Error as TlsError, RootCertStore},
+    tls::{Config, Connection, Error as TlsError, NamedGroup, RootCertStore},
 };
 use ureq::{
     Agent, Error, SendBody, Timeout,
@@ -44,6 +44,24 @@ fn agent(config: ureq::config::Config, tls: TlsConnector) -> Agent {
             .chain(tls),
         DefaultResolver::default(),
     )
+}
+
+/// What was reported, in order: name, port, key-exchange group and whether there
+/// was a retry.
+type Seen = Arc<Mutex<Vec<(String, u16, NamedGroup, bool)>>>;
+
+fn observed(tls: TlsConnector) -> (TlsConnector, Seen) {
+    let seen = Seen::default();
+    let log = Arc::clone(&seen);
+    let tls = tls.on_handshake(move |secured| {
+        log.lock().unwrap().push((
+            secured.server_name.to_string(),
+            secured.port,
+            secured.handshake.group,
+            secured.handshake.retried,
+        ));
+    });
+    (tls, seen)
 }
 
 fn accept(listener: &TcpListener) -> TcpStream {
@@ -165,14 +183,19 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
         tls.write_all(OK).unwrap();
         tls.close().unwrap();
     });
+    let (tls, seen) = observed(TlsConnector::with_roots(roots));
     let client = Agent::with_parts(
         config().build(),
-        ().chain(TcpConnector::default())
-            .chain(TlsConnector::with_roots(roots)),
+        ().chain(TcpConnector::default()).chain(tls),
         local,
     );
     assert_eq!(client.get("https://[::1]/").call().unwrap().status(), 200);
     task.join().unwrap();
+    // The port of the URL, not the one the resolver led to.
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("::1".to_owned(), 443, NamedGroup::X25519MlKem768, false)]
+    );
 }
 
 #[test]
@@ -537,12 +560,14 @@ fn ureq_projects_redirects_and_pooling() {
                 tls.write_all(OK).unwrap();
                 tls.close().unwrap();
             });
+            // The observer stays when the trust is changed after it.
+            let (tls, seen) = observed(TlsConnector::with_roots(roots));
             let client = agent(
                 config()
                     .max_redirects(if follow { 3 } else { 0 })
                     .max_idle_connections(if reuse { 1 } else { 0 })
                     .build(),
-                TlsConnector::with_roots(roots),
+                tls.dangerously_accept_invalid_hostnames(),
             );
             let mut response = client.get(format!("{url}/start")).call().unwrap();
             if !follow {
@@ -554,8 +579,28 @@ fn ureq_projects_redirects_and_pooling() {
             assert_eq!(response.status(), 200);
             assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
             task.join().unwrap();
+            // One for each connection, however many requests it carried.
+            assert_eq!(seen.lock().unwrap().len(), if reuse { 1 } else { 2 });
         }
     }
+}
+
+/// The port of the URL and a retry are reported as they were.
+#[test]
+fn ureq_reports_a_retry_on_another_port() {
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let classic = cfg.to_builder().key_exchange_groups(&[NamedGroup::X25519]);
+        ok_peer(listener, &classic.build().unwrap());
+    });
+    let (tls, seen) = observed(TlsConnector::with_roots(roots));
+    let response = agent(config().build(), tls).get(&url).call().unwrap();
+    assert_eq!(response.status(), 200);
+    task.join().unwrap();
+    let port = url.rsplit_once(':').unwrap().1.parse().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("localhost".to_owned(), port, NamedGroup::X25519, true)]
+    );
 }
 
 #[test]
@@ -574,10 +619,8 @@ fn ureq_projects_proxy_connect() {
         tls.close().unwrap();
     });
     let proxy = ureq::Proxy::new(&url.replacen("https:", "http:", 1)).unwrap();
-    let client = agent(
-        config().proxy(Some(proxy)).build(),
-        TlsConnector::with_roots(roots),
-    );
+    let (tls, seen) = observed(TlsConnector::with_roots(roots));
+    let client = agent(config().proxy(Some(proxy)).build(), tls);
     assert_eq!(
         client
             .get("https://localhost/tunnel")
@@ -589,6 +632,15 @@ fn ureq_projects_proxy_connect() {
         "ok"
     );
     task.join().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(
+            "localhost".to_owned(),
+            443,
+            NamedGroup::X25519MlKem768,
+            false
+        )]
+    );
 }
 
 fn tls_error(error: &ureq::Error) -> Option<&TlsError> {

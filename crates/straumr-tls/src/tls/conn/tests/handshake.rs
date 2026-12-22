@@ -46,12 +46,7 @@ fn client_discards_ephemeral_keys_after_server_hello() {
     roots.add_der(cert_der).unwrap();
     let mut crng = HmacDrbg::<Sha256>::new(b"eph-drop-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"eph-drop-s", b"nonce", &[]);
-    let mut cfg = client_config(roots);
-    cfg.groups = alloc::vec![
-        NamedGroup::X25519MLKEM768,
-        NamedGroup::X25519,
-        NamedGroup::SECP384R1
-    ];
+    let cfg = client_config(roots);
     let mut client = ClientConnection::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert!(client.holds_ephemeral_keys());

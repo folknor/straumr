@@ -27,6 +27,7 @@ use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
     finished_verify_data, kex, lookup_suite, tls_exporter, verify_signature,
 };
+use crate::tls::groups;
 use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
 #[cfg(test)]
 use crate::tls::{RootCertStore, crypto::HashAlg};
@@ -54,18 +55,12 @@ pub(crate) struct ClientConfig {
     /// Exercise future-version ClientHello values outside local policy.
     #[cfg(test)]
     pub test_wire_record_limit: Option<u16>,
-    /// Groups the first ClientHello carries a `key_share` for (a subset of
-    /// the offered groups). Empty (the default) means every offered group
-    /// when [`Self::groups`] is set, and [`DEFAULT_SHARE_GROUPS`] when it
-    /// is not. See [`crate::tls::Config::key_shares`].
-    pub key_share_groups: Vec<NamedGroup>,
     /// The key-exchange groups offered in `supported_groups`, in preference
-    /// order. Empty (the default) offers every group the engine implements
-    /// ([`NamedGroup::TLS13`]). Groups the
-    /// engine does not implement are dropped; a list that leaves nothing is
-    /// rejected at construction with [`crate::tls::ConfigError::NoUsableGroups`]. See
-    /// [`crate::tls::Config::key_exchange_groups`].
+    /// order, as `crate::tls::groups` resolved them.
     pub groups: Vec<NamedGroup>,
+    /// Those of `groups` that the first ClientHello carries a `key_share` for,
+    /// in the same order. With none the list on the wire is empty.
+    pub shares: Vec<NamedGroup>,
 }
 
 impl ClientConfig {
@@ -77,13 +72,15 @@ impl ClientConfig {
         }))
     }
     pub(crate) fn from_common(common: Arc<crate::tls::opts::EngineCommon>) -> Self {
+        let offer = groups::resolve(None, &crate::tls::NamedGroup::CLIENT);
+        let shares = groups::first_shares(&offer, None).unwrap_or_default();
         ClientConfig {
             common,
             offer_tls12: false,
             #[cfg(test)]
             test_wire_record_limit: None,
-            key_share_groups: Vec::new(),
-            groups: Vec::new(),
+            groups: groups::wire(&offer),
+            shares: groups::wire(&shares),
         }
     }
 }
@@ -128,44 +125,16 @@ struct PendingClientFlight {
     sats: Secret,
 }
 
-/// The groups the first ClientHello carries a `key_share` for when neither
-/// the offer ([`ClientConfig::groups`]) nor the shares
-/// ([`ClientConfig::key_share_groups`]) are configured.
-///
-pub(crate) const DEFAULT_SHARE_GROUPS: [NamedGroup; 3] = [
-    NamedGroup::TLS13[0],
-    NamedGroup::TLS13[1],
-    NamedGroup::TLS13[2],
-];
-
-/// Resolves [`ClientConfig::groups`] against [`NamedGroup::TLS13`]: an empty
-/// restriction offers the defaults; otherwise the restriction's order is
-/// kept and groups outside [`NamedGroup::TLS13`] are dropped. Fails closed
-/// when nothing is left, so a typo cannot silently widen the offer back to
-/// the defaults.
-pub(crate) fn select_offered_groups(restriction: &[NamedGroup]) -> Result<Vec<NamedGroup>, Error> {
-    if restriction.is_empty() {
-        return Ok(NamedGroup::TLS13.to_vec());
-    }
-    let mut out = Vec::with_capacity(restriction.len());
-    for g in restriction {
-        if NamedGroup::TLS13.contains(g) && !out.contains(g) {
-            out.push(*g);
-        }
-    }
-    if out.is_empty() {
-        return Err(crate::tls::ConfigError::NoUsableGroups.into());
-    }
-    Ok(out)
-}
-
-/// The client's ephemeral (EC)DHE private keys, one per curve, drawn up
-/// front so a HelloRetryRequest needs no RNG. X25519 and P-256 / P-384 are
-/// shared with the hybrid groups that embed them.
+/// The client's ephemeral (EC)DHE private keys, one per group, drawn up
+/// front so a HelloRetryRequest needs no RNG. The hybrid has an X25519 key of its
+/// own: RFC 9954 section 3.2 lets a key appear under several groups of one
+/// ClientHello, but says nothing of a second one, which a retry for X25519 would
+/// make of it.
 struct EcEphemerals {
     x25519: X25519PrivateKey,
     p256: BoxedEcdhPrivateKey,
     p384: BoxedEcdhPrivateKey,
+    hybrid_x25519: X25519PrivateKey,
 }
 
 /// A TLS 1.3 client connection.
@@ -183,25 +152,22 @@ pub struct ClientConnection {
     /// (and zeroized) once the ServerHello's key agreement is done; `None`
     /// from then on.
     ec_eph: Option<EcEphemerals>,
-    /// Ephemeral ML-KEM-768 key, shared by the X25519MLKEM768 and
-    /// SecP256r1MLKEM768 shares (as `x25519` and `p256` are shared with
-    /// the plain groups): RFC 9954 §3.2 lets the same `key_exchange` value
-    /// appear under several groups of one ClientHello, and the server
-    /// answers only one of them. Derived from `mlkem_seeds` by
+    /// Ephemeral ML-KEM-768 key. Derived from `mlkem_seeds` by
     /// [`Self::mlkem768`] when a share first needs it (`None` until then):
-    /// a client that offers no hybrid, or whose server never asks for one,
-    /// never pays the key generation.
+    /// a client that neither shares the hybrid nor is asked for it does not pay
+    /// the key generation.
     mlkem: Option<MlKem768DecapsKey>,
     mlkem_seeds: Zeroizing<[u8; 64]>,
     /// The `key_exchange` value of every group a hello has carried a share
     /// for, computed once by [`Self::prepare_key_shares`] and reused by
-    /// every build of the hello: CH2 after a HelloRetryRequest repeats
-    /// CH1's shares (RFC 8446 §4.1.2) without recomputing the public keys.
+    /// every build of the hello: after a HelloRetryRequest with only a cookie,
+    /// CH2 repeats CH1's shares (RFC 8446 §4.1.2). That a group is in here does
+    /// not say which hello shared it, see `ch1_share_groups`.
     key_shares: Vec<(NamedGroup, Vec<u8>)>,
 
     /// CH1 state retained for HelloRetryRequest replay (RFC 8446 §4.1.2):
-    /// CH2 must reuse the same client_random and offered_groups, narrowed to
-    /// the HRR-selected group.
+    /// CH2 has the same client_random, suites and groups. Only its key shares
+    /// are narrowed to the HRR-selected group.
     client_random: Random,
     offered_suites: Vec<CipherSuite>,
     offered_groups: Vec<NamedGroup>,
@@ -443,10 +409,11 @@ impl ClientConnection {
         }
         let available: Vec<_> = available.iter().map(|p| p.suite).collect();
         let suites = super::select_offered_suites(&config.common.cipher_suites, &available)?;
-        let groups = select_offered_groups(&config.groups)?;
-        Self::new_with_offer_inner(config, server_name, rng, &suites, &groups, &[])
+        let (groups, shares) = (config.groups.clone(), config.shares.clone());
+        Self::new_with_offer_inner(config, server_name, rng, &suites, &groups, &shares)
     }
 
+    /// Offers `groups` and shares a key for each.
     #[cfg(test)]
     pub(crate) fn new_with_offer<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
@@ -455,7 +422,7 @@ impl ClientConnection {
         suites: &[CipherSuite],
         groups: &[NamedGroup],
     ) -> Self {
-        Self::new_with_offer_inner(config, server_name, rng, suites, groups, &[])
+        Self::new_with_offer_inner(config, server_name, rng, suites, groups, groups)
             .expect("ClientConnection::new_with_offer: could not build ClientHello")
     }
 
@@ -463,9 +430,7 @@ impl ClientConnection {
     /// groups listed in `share_groups` (a subset of `groups`). Lets a test
     /// drive a deployment where the client advertises more groups in
     /// `supported_groups` than it ships shares for - the configuration HRR
-    /// exists to fix. Empty `share_groups` is equivalent to
-    /// [`new_with_offer`] (share for every offered group, or the default
-    /// shares for the default offer).
+    /// exists to fix.
     #[cfg(test)]
     pub(crate) fn new_with_offer_partial_shares<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
@@ -487,24 +452,10 @@ impl ClientConnection {
         groups: &[NamedGroup],
         share_groups: &[NamedGroup],
     ) -> Result<Self, Error> {
-        // An explicit `share_groups` (test drivers) wins; otherwise the
-        // configured `key_share_groups`, then the default shares.
-        let configured_shares = config.key_share_groups.clone();
-        let share_groups = if !share_groups.is_empty() {
-            share_groups
-        } else if !configured_shares.is_empty() {
-            configured_shares.as_slice()
-        } else if config.groups.is_empty() && groups == NamedGroup::TLS13 {
-            // The default offer: shares for the usual groups only (see
-            // `DEFAULT_SHARE_GROUPS`). An explicit offer gets a share for
-            // every group in it - the caller chose them.
-            &DEFAULT_SHARE_GROUPS[..]
-        } else {
-            &[][..]
-        };
         let x25519 = X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?;
         let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
         let p384 = BoxedEcdhPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
+        let hybrid_x25519 = X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?;
         let mut mlkem_seeds = Zeroizing::new([0u8; 64]);
         rng.try_fill_bytes(&mut mlkem_seeds[..])
             .map_err(Error::Entropy)?;
@@ -524,19 +475,19 @@ impl ClientConnection {
             server_name,
             state: State::WaitServerHello,
             pending_flight: None,
-            ec_eph: Some(EcEphemerals { x25519, p256, p384 }),
+            ec_eph: Some(EcEphemerals {
+                x25519,
+                p256,
+                p384,
+                hybrid_x25519,
+            }),
             mlkem: None,
             mlkem_seeds,
             key_shares: Vec::new(),
             client_random: random,
             offered_suites: suites.to_vec(),
             offered_groups: groups.to_vec(),
-            ch1_share_groups: groups
-                .iter()
-                .copied()
-                .filter(|g| share_groups.is_empty() || share_groups.contains(g))
-                .filter(|g| NamedGroup::TLS13.contains(g))
-                .collect(),
+            ch1_share_groups: share_groups.to_vec(),
             offered_extensions: Vec::new(),
             hrr: None,
             negotiated_group: None,
@@ -554,7 +505,7 @@ impl ClientConnection {
             downgrade_to_tls12: false,
             sent_client_hello: Vec::new(),
         };
-        conn.prepare_key_shares(groups, share_groups);
+        conn.prepare_key_shares(share_groups);
         let (hello, offered) =
             conn.build_client_hello(random, suites, groups, share_groups, &[])?;
         conn.offered_extensions = offered;
@@ -566,10 +517,10 @@ impl ClientConnection {
         Ok(conn)
     }
 
-    /// Builds a ClientHello. If `share_only` is non-empty, only those groups
-    /// get a `key_share` entry (used for HRR retry, where the server picked a
-    /// specific group); if empty, all `groups` get one. `extra_extensions`
-    /// (typically the HRR-supplied `cookie`) are appended verbatim.
+    /// Builds a ClientHello that offers `groups` and has a `key_share` entry for
+    /// each of `share_groups`, which are among them and in the same order.
+    /// `extra_extensions` (typically the HRR-supplied `cookie`) are appended
+    /// verbatim.
     ///
     /// With the bytes come the types of the extensions they carry.
     fn build_client_hello(
@@ -577,16 +528,13 @@ impl ClientConnection {
         random: Random,
         suites: &[CipherSuite],
         groups: &[NamedGroup],
-        share_only: &[NamedGroup],
+        share_groups: &[NamedGroup],
         extra_extensions: &[crate::tls::codec::RawExtension],
     ) -> Result<(Vec<u8>, Vec<ExtensionType>), Error> {
         let offer_tls12 = self.offer_tls12;
         // The caller prepares key shares before building the hello.
         let mut key_shares = Vec::new();
-        for &g in groups {
-            if !share_only.is_empty() && !share_only.contains(&g) {
-                continue;
-            }
+        for &g in share_groups {
             match self.key_shares.iter().find(|(k, _)| *k == g) {
                 Some((_, share)) => key_shares.push((g, share.clone())),
                 None => {
@@ -1174,17 +1122,14 @@ impl ClientConnection {
         // RFC 8446 §4.1.2: the only `key_share` change CH2 may make is
         // replacing the list with a single share for the HRR-selected group.
         // A cookie-only HRR (no `key_share`) therefore repeats CH1's shares
-        // exactly - an empty `share_only` would make `build_client_hello`
-        // emit a share for every offered group instead, which the server's
-        // CH1/CH2 comparison must refuse.
-        let share_only: alloc::vec::Vec<NamedGroup> = match selected_group {
+        // exactly, also where there were none.
+        let share_groups: alloc::vec::Vec<NamedGroup> = match selected_group {
             Some(g) => alloc::vec![g],
             None => self.ch1_share_groups.clone(),
         };
         // A share for the HRR-selected group, when CH1 carried none (the
         // key material was drawn at construction, so no RNG is needed).
-        let offered_groups = self.offered_groups.clone();
-        self.prepare_key_shares(&offered_groups, &share_only);
+        self.prepare_key_shares(&share_groups);
         let extras: alloc::vec::Vec<crate::tls::codec::RawExtension> =
             cookie_ext.into_iter().collect();
 
@@ -1192,7 +1137,7 @@ impl ClientConnection {
             self.client_random,
             &self.offered_suites.clone(),
             &self.offered_groups.clone(),
-            &share_only,
+            &share_groups,
             &extras,
         )?;
         self.core.emit_handshake(&ch2_wire);
@@ -1256,7 +1201,7 @@ impl ClientConnection {
                 // The ML-KEM contribution remains pristine even if X25519 is
                 // small-order, but TLS 1.3 mandates aborting either way.
                 let x_ss = eph
-                    .x25519
+                    .hybrid_x25519
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
                 // Combined secret: ML-KEM shared secret first, then X25519.
@@ -1299,38 +1244,26 @@ impl ClientConnection {
         })
     }
 
-    /// Computes the `key_exchange` value of every group among `groups`
-    /// (narrowed to `share_only` when that is non-empty) that
-    /// [`Self::build_client_hello`] will carry a share for and that no
-    /// earlier hello carried, into `key_shares`; the ML-KEM keys are
-    /// derived here. The X25519 public key is computed once for the two
-    /// default groups that carry it (X25519 and X25519MLKEM768); the NIST
-    /// hybrids (share-less by default) go through the `kex` helpers that
-    /// own the RFC 10024 layout.
-    fn prepare_key_shares(&mut self, groups: &[NamedGroup], share_only: &[NamedGroup]) {
+    /// Computes the `key_exchange` value of every one of `share_groups` that no
+    /// earlier hello carried, into `key_shares`; the ML-KEM key is derived here.
+    fn prepare_key_shares(&mut self, share_groups: &[NamedGroup]) {
         // Hellos are only built before the ServerHello, while the keys
         // still exist.
         if self.ec_eph.is_none() {
             return;
         }
-        let mut x25519_pub: Option<X25519PublicKey> = None;
-        for &g in groups {
-            if (!share_only.is_empty() && !share_only.contains(&g))
-                || self.key_shares.iter().any(|(k, _)| *k == g)
-            {
+        for &g in share_groups {
+            if self.key_shares.iter().any(|(k, _)| *k == g) {
                 continue;
             }
             let share = match g {
-                NamedGroup::X25519 => x25519_pub
-                    .get_or_insert_with(|| self.eph().x25519.public_key())
-                    .as_bytes()
-                    .to_vec(),
+                NamedGroup::X25519 => self.eph().x25519.public_key().as_bytes().to_vec(),
                 NamedGroup::SECP256R1 => self.eph().p256.public_key().to_sec1(),
                 NamedGroup::SECP384R1 => self.eph().p384.public_key().to_sec1(),
                 NamedGroup::X25519MLKEM768 => {
                     // RFC 9954 §3.1: ML-KEM-768 encapsulation key ‖ X25519
                     // key.
-                    let x = *x25519_pub.get_or_insert_with(|| self.eph().x25519.public_key());
+                    let x = self.eph().hybrid_x25519.public_key();
                     let mut share = self.mlkem768().encapsulation_key().to_bytes().to_vec();
                     share.extend_from_slice(x.as_bytes());
                     share
@@ -1839,15 +1772,24 @@ mod tests {
         ] {
             assert!(ext::find(&ch.extensions, ty).is_some());
         }
-        // Every implemented group is offered; the key_share carries the
-        // `DEFAULT_SHARE_GROUPS` (x25519mlkem768, x25519, secp256r1) and
-        // leaves the rest to a HelloRetryRequest.
+        // X25519 and P-256 are offered but not shared.
         let sg = ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS).unwrap();
-        assert_eq!(ext::parse_supported_groups(sg).unwrap(), NamedGroup::TLS13);
+        assert_eq!(
+            ext::parse_supported_groups(sg).unwrap(),
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::SECP384R1,
+                NamedGroup::X25519,
+                NamedGroup::SECP256R1
+            ]
+        );
         let ks = ext::find(&ch.extensions, ExtensionType::KEY_SHARE).unwrap();
         let shares = ext::parse_client_key_shares(ks).unwrap();
         let share_groups: Vec<_> = shares.iter().map(|(g, _)| *g).collect();
-        assert_eq!(share_groups, DEFAULT_SHARE_GROUPS);
+        assert_eq!(
+            share_groups,
+            [NamedGroup::X25519MLKEM768, NamedGroup::SECP384R1]
+        );
     }
 
     /// Neither hello asks for tickets or offers a PSK, and the one for both
@@ -2491,7 +2433,7 @@ mod tests {
             cipher_suite: CipherSuite::AES_128_GCM_SHA256,
             extensions: alloc::vec![
                 (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
-                ext::hrr_key_share(NamedGroup::SECP384R1),
+                ext::hrr_key_share(NamedGroup::X25519),
                 (ExtensionType::PRE_SHARED_KEY, alloc::vec![0, 0]),
             ],
         };

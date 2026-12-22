@@ -14,6 +14,8 @@
 //!   client/server `Connection` pair, the suite forced on both sides.
 //! - `tls-handshake`: fresh full TLS 1.2 ECDHE-ECDSA handshakes with both
 //!   AEADs offered in a chosen order, counting which suite each selected.
+//! - `tls-key-exchange`: TLS 1.3 ClientHellos, or whole handshakes, by which
+//!   groups the client sends key shares for.
 //! - `digest`: one streaming hash over a fixed number of bytes.
 //! - `mlkem`: ML-KEM-768 key generation, encapsulation or decapsulation.
 //! - `ct-eq`: `[u8]::ct_eq` over a batch of buffer pairs.
@@ -27,7 +29,8 @@ use straumr_tls::hash::{
 };
 use straumr_tls::mlkem::{MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey};
 use straumr_tls::tls::{
-    Config, Connection, ProtocolVersion, RootCertStore, SigningKey, SupportedCipherSuite,
+    Config, ConfigBuilder, Connection, NamedGroup, ProtocolVersion, RootCertStore, SigningKey,
+    SupportedCipherSuite,
 };
 use straumr_tls::x509::{AnyPrivateKey, Pkcs8ReadOptions};
 
@@ -36,6 +39,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
     let outcome = match name {
         "tls-bulk" => tls_bulk(args, report, markers),
         "tls-handshake" => tls_handshake(args, report, markers),
+        "tls-key-exchange" => tls_key_exchange(args, report, markers),
         "digest" => digest(args, report, markers),
         "mlkem" => mlkem(args, report, markers),
         "ct-eq" => ct_eq(args, report, markers),
@@ -145,17 +149,25 @@ const BULK_SUITES: &[(&str, SupportedCipherSuite)] = &[
     ),
 ];
 
-fn client_config(
+fn client_builder(
     identity: &Identity,
     version: ProtocolVersion,
     suites: &[SupportedCipherSuite],
-) -> Result<Config, Failure> {
+) -> ConfigBuilder {
     Config::builder()
         .os_rng()
         .versions(version, version)
         .cipher_suites(suites)
         .roots(identity.roots.clone())
         .server_name("localhost")
+}
+
+fn client_config(
+    identity: &Identity,
+    version: ProtocolVersion,
+    suites: &[SupportedCipherSuite],
+) -> Result<Config, Failure> {
+    client_builder(identity, version, suites)
         .build()
         .map_err(|e| format!("client config: {e:?}"))
 }
@@ -164,6 +176,7 @@ fn server_config(
     identity: &Identity,
     version: ProtocolVersion,
     suites: Option<&[SupportedCipherSuite]>,
+    groups: Option<&[NamedGroup]>,
 ) -> Result<Config, Failure> {
     let builder = Config::builder()
         .os_rng()
@@ -171,6 +184,10 @@ fn server_config(
         .identity(vec![identity.leaf.clone()], identity.key.clone());
     let builder = match suites {
         Some(suites) => builder.cipher_suites(suites),
+        None => builder,
+    };
+    let builder = match groups {
+        Some(groups) => builder.key_exchange_groups(groups),
         None => builder,
     };
     builder.build().map_err(|e| format!("server config: {e:?}"))
@@ -234,7 +251,7 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
         .ok_or("unknown suite")?;
     let version = suite.version();
     let client = client_config(&identity, version, &[suite])?;
-    let server = server_config(&identity, version, Some(&[suite]))?;
+    let server = server_config(&identity, version, Some(&[suite]), None)?;
     let mut c = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
     let mut s = Connection::server(&server).map_err(|e| format!("server: {e:?}"))?;
     let mut wire = Vec::new();
@@ -335,8 +352,9 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
     let version = ProtocolVersion::TLSv1_2;
     let client = client_config(&identity, version, &offer)?;
     // The server keeps its own suite list and order: which suite it picks
-    // from the offer is the question.
-    let server = server_config(&identity, version, None)?;
+    // from the offer is the question. The group is X25519, so that the cost does
+    // not follow the server's default.
+    let server = server_config(&identity, version, None, Some(&[NamedGroup::X25519]))?;
     report.put("order", order.as_str());
     report.put(
         "offered",
@@ -370,6 +388,108 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
     report.put("handshakes", count);
     report.put("selected_aes128gcm", aes);
     report.put("selected_chacha20", chacha);
+    phases.finish(report);
+    Ok(())
+}
+
+/// The key shares `tls-key-exchange` takes, by its `--shares` name.
+const SHARES: &[(&str, &[NamedGroup])] = &[
+    ("hybrid", &[NamedGroup::X25519MlKem768]),
+    (
+        "hybrid-p384",
+        &[NamedGroup::X25519MlKem768, NamedGroup::Secp384r1],
+    ),
+    (
+        "hybrid-x25519-p256",
+        &[
+            NamedGroup::X25519MlKem768,
+            NamedGroup::X25519,
+            NamedGroup::Secp256r1,
+        ],
+    ),
+    ("p384", &[NamedGroup::Secp384r1]),
+    ("x25519", &[NamedGroup::X25519]),
+];
+
+/// The groups its server accepts, by its `--server` name.
+const ACCEPTED: &[(&str, NamedGroup)] = &[
+    ("hybrid", NamedGroup::X25519MlKem768),
+    ("p384", NamedGroup::Secp384r1),
+    ("x25519", NamedGroup::X25519),
+];
+
+fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    const SUITE: SupportedCipherSuite = SupportedCipherSuite::Aes128GcmSha256;
+    let work = args.choice("work", &["client-hello", "handshake"])?;
+    let share_names: Vec<&str> = SHARES.iter().map(|(name, _)| *name).collect();
+    let shares_name = args.choice("shares", &share_names)?;
+    let server_names: Vec<&str> = ACCEPTED.iter().map(|(name, _)| *name).collect();
+    let server_name = args.choice("server", &server_names)?;
+    let count = args.u64("count")?;
+    if count == 0 {
+        return Err("--count must be positive".to_owned());
+    }
+    let mut phases = Phases::start(markers);
+    let identity = Identity::from_args(args)?;
+    let shares = SHARES
+        .iter()
+        .find(|(name, _)| *name == shares_name)
+        .map(|(_, shares)| *shares)
+        .ok_or("unknown shares")?;
+    let accepted = ACCEPTED
+        .iter()
+        .find(|(name, _)| *name == server_name)
+        .map(|(_, group)| *group)
+        .ok_or("unknown server group")?;
+    let version = ProtocolVersion::TLSv1_3;
+    // The offer is the same for all shares, and as long as the default one.
+    let client = client_builder(&identity, version, &[SUITE])
+        .key_exchange_groups(&[
+            NamedGroup::X25519MlKem768,
+            NamedGroup::Secp384r1,
+            NamedGroup::X25519,
+            NamedGroup::Secp256r1,
+        ])
+        .key_shares(shares)
+        .build()
+        .map_err(|e| format!("client config: {e:?}"))?;
+    let server = server_config(&identity, version, Some(&[SUITE]), Some(&[accepted]))?;
+    report.put("work", work.as_str());
+    report.put("shares", shares_name.as_str());
+    report.put("server", server_name.as_str());
+    report.put("identity", identity.kind);
+    put_kernels(report);
+
+    let mut wire = Vec::new();
+    let (mut hello_bytes, mut retried) = (0u64, 0u64);
+    phases.open_window();
+    for _ in 0..count {
+        let mut c = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
+        if work == "client-hello" {
+            wire.clear();
+            hello_bytes += c.pop_into(&mut wire).map_err(|e| format!("pop: {e:?}"))? as u64;
+            black_box(&wire);
+            continue;
+        }
+        let mut s = Connection::server(&server).map_err(|e| format!("server: {e:?}"))?;
+        handshake(&mut c, &mut s, &mut wire)?;
+        if c.negotiated_group() != Some(accepted) {
+            return Err(format!("negotiated {:?}", c.negotiated_group()));
+        }
+        retried += u64::from(c.hello_retry_request_used());
+    }
+    phases.close_window();
+    let expected = if work == "handshake" && !shares.contains(&accepted) {
+        count
+    } else {
+        0
+    };
+    if retried != expected {
+        return Err(format!("{retried} retries, want {expected}"));
+    }
+    report.put("count", count);
+    report.put("retried", retried);
+    report.put("hello_bytes", hello_bytes);
     phases.finish(report);
     Ok(())
 }

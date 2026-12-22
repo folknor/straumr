@@ -41,11 +41,17 @@ fn identity() -> Identity {
 fn describe(info: Option<&Info>) -> String {
     let info = info.expect("TLS info");
     format!(
-        "sni={} alpn={} certs={} {:?}",
+        "group={}{} sni={} alpn={} certs={} {:?}",
+        info.handshake.group.name(),
+        if info.handshake.retried {
+            "(retried)"
+        } else {
+            ""
+        },
         info.server_name.as_deref().unwrap_or("-"),
         String::from_utf8_lossy(info.alpn.as_deref().unwrap_or(b"-")),
         info.client_certificates.len(),
-        info.version.unwrap(),
+        info.handshake.version,
     )
 }
 
@@ -312,7 +318,11 @@ fn versions_names_alpn_and_clean_close() {
             }
             let mut s = connect(server.addr, config).unwrap();
             let seen = if alpn { "http/1.1" } else { "-" };
-            let want = format!("sni=localhost alpn={seen} certs=0 {version:?}");
+            let group = match version {
+                TLSv1_2 => "secp384r1",
+                _ => "X25519MLKEM768",
+            };
+            let want = format!("group={group} sni=localhost alpn={seen} certs=0 {version:?}");
             assert!(ask(&mut s).ends_with(&want));
             assert!(ask(&mut s).ends_with(&want));
             s.write_all(LAST).unwrap();
@@ -321,6 +331,33 @@ fn versions_names_alpn_and_clean_close() {
             assert!(s.connection().received_close_notify());
             assert!(rest.ends_with(&want), "{rest}");
         }
+        server.finish();
+    }
+}
+
+/// The server asks for its better group and tells the handler that it did. It has
+/// nothing for a client that only knows P-256.
+#[test]
+fn a_retry_is_reported_and_p256_alone_is_refused() {
+    use straumr_tls::tls::NamedGroup::{Secp256r1, Secp384r1, X25519};
+    for kind in ALL {
+        let id = identity();
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+        let classic = trust(&id)
+            .key_exchange_groups(&[X25519, Secp384r1])
+            .key_shares(&[X25519]);
+        let mut s = connect(server.addr, classic).unwrap();
+        assert!(ask(&mut s).contains("group=secp384r1(retried) "));
+        let old = trust(&id).key_exchange_groups(&[Secp256r1]);
+        let error = connect(server.addr, old).err().unwrap();
+        assert_eq!(
+            straumr_tls::tls::Error::of(&error),
+            Some(&straumr_tls::tls::Error::AlertReceived(
+                straumr_tls::tls::AlertDescription::HandshakeFailure
+            )),
+            "{kind:?}: {error:?}"
+        );
+        drop(s);
         server.finish();
     }
 }
@@ -930,10 +967,8 @@ fn websocket_over_a_blocking_stream() {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(
-            describe(up.info.tls.as_deref()).find("sni=localhost"),
-            Some(0)
-        );
+        let info = up.info.tls.as_ref().unwrap();
+        assert_eq!(info.server_name.as_deref(), Some("localhost"));
         let mut stream = up.stream;
         stream.set_read_timeout(TIME);
         let mut ws = straumr_ws::blocking::WebSocket::from_upgraded(

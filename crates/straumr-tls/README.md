@@ -101,6 +101,11 @@ below. The integration uses the public unversioned interface of ureq 3.6
 and turns ureq's default features off. Enable the ones you need, such as `json`
 or `gzip`, on your own ureq dependency.
 
+`TlsConnector::on_handshake` calls you with the server's name and a
+`tls::HandshakeInfo` after every handshake: the version, the cipher suite, the group
+of the key exchange and whether there was a HelloRetryRequest. Which groups
+are used is described in [HANDSHAKE.md](HANDSHAKE.md#key-exchange).
+
 A TLS failure arrives as `ureq::Error::Io`, and a timeout of ureq as its own:
 
 ```rust,ignore

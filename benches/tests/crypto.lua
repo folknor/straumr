@@ -161,6 +161,64 @@ test("tls-handshake refuses the RSA identity", function()
     assert(r.stage == "validate" and r.outcome == "refused", r.stage .. " " .. r.outcome)
 end)
 
+-- tls-key-exchange
+
+local function key_exchange_stderr(work, shares, server, count, retried)
+    return with_phases({
+        "work=" .. work, "shares=" .. shares, "server=" .. server, "identity=ecdsa",
+        "count=" .. count, "retried=" .. retried, "hello_bytes=0",
+    })
+end
+
+test("tls-key-exchange passes work, shares, server, count and identity", function()
+    local r = run {
+        bench = "tls-key-exchange",
+        params = { "--work", "handshake", "--shares", "hybrid", "--server", "x25519", "--count", "100" },
+        files = identity_files("ecdsa-p256"),
+        calls = { { stderr = key_exchange_stderr("handshake", "hybrid", "x25519", 100, 100) } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    local call = r.calls[1]
+    assert(call.argv[1] == "tls-key-exchange", call.argv[1])
+    local f = flags(call.argv)
+    assert(f.work == "handshake" and f.shares == "hybrid" and f.server == "x25519", "wrong argv")
+    assert(f.count == "100", tostring(f.count))
+    assert(f.key == FIXTURES .. "ecdsa-p256/leaf-key.p8", tostring(f.key))
+    assert(call.env.STRAUMR_TEST_CPU == "sandybridge", tostring(call.env.STRAUMR_TEST_CPU))
+    assert(r.record.child.retried == 100, tostring(r.record.child.retried))
+end)
+
+test("tls-key-exchange fails a child whose handshakes differ or that ran other work", function()
+    for _, stderr in ipairs({
+        key_exchange_stderr("handshake", "hybrid-p384", "hybrid", 100, 7),
+        key_exchange_stderr("handshake", "hybrid-p384", "hybrid", 100, 100),
+        key_exchange_stderr("handshake", "p384", "hybrid", 100, 0),
+        key_exchange_stderr("handshake", "hybrid-p384", "hybrid", 99, 0),
+    }) do
+        local r = run {
+            bench = "tls-key-exchange", params = { "--work", "handshake", "--count", "100" },
+            files = identity_files("ecdsa-p256"), calls = { { stderr = stderr } },
+        }
+        assert(r.outcome == "failed", r.outcome)
+    end
+end)
+
+test("tls-key-exchange fails a missing retry and a child without ClientHellos", function()
+    for _, case in ipairs({
+        { "handshake", "x25519" },
+        { "client-hello", "hybrid" },
+    }) do
+        local work, server = case[1], case[2]
+        local r = run {
+            bench = "tls-key-exchange",
+            params = { "--work", work, "--server", server, "--count", "100" },
+            files = identity_files("ecdsa-p256"),
+            calls = { { stderr = key_exchange_stderr(work, "hybrid-p384", server, 100, 0) } },
+        }
+        assert(r.outcome == "failed", r.outcome)
+    end
+end)
+
 -- digest
 
 local function digest_stderr(algo, bytes, updates)

@@ -442,7 +442,9 @@ The small blocking server takes it with `with_tls(acceptor)`.
 `Acceptor::with_config` for client certificates or to limit the versions. If an
 identity cannot be used, `IdentityError::of` finds the part at fault in the error.
 Handlers read the server name, ALPN answer and client certificates from
-`request.info.tls` or `Context::tls()`.
+`request.info.tls` or `Context::tls()`, and in its `handshake` the version, the
+cipher suite and the group of the key exchange. A client that supports only P-256
+there is refused, see `ConfigBuilder::key_exchange_groups`.
 
 Handshakes count against `max_connections` and have their own
 `handshake_timeout`. For an accept loop of your own, call `Acceptor::accept` on

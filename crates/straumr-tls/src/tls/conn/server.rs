@@ -58,19 +58,11 @@ pub(crate) struct ServerConfig {
     /// See the field of the same name in [`crate::tls::Config`].
     #[cfg(test)]
     pub(crate) chain_ocsp_responses: Vec<Option<Vec<u8>>>,
-    /// Deployment-shaped HelloRetryRequest knob (RFC 8446 §4.1.4). When
-    /// `Some(g)` and the client advertises `g` in `supported_groups` but did
-    /// not include a `key_share` for it, the server emits a HelloRetryRequest
-    /// asking the client to redo CH with a share for `g`. `None` (default)
-    /// preserves the prior first-acceptable-share-wins behaviour.
-    pub(crate) preferred_key_exchange_group: Option<crate::tls::NamedGroup>,
-    /// Key-exchange groups this server accepts, in ITS preference order
-    /// (default: every implemented group, [`NamedGroup::TLS13`]). The first
-    /// listed group the client sent a share for wins; when the client
-    /// shared none of them but advertised one in `supported_groups`, the
-    /// server asks for it with a HelloRetryRequest (RFC 8446 §4.1.4);
-    /// otherwise (or when the list is empty) the handshake fails. See
-    /// [`crate::tls::Config::key_exchange_groups`].
+    /// Key-exchange groups this server accepts, in its preference order, as
+    /// `crate::tls::groups` resolved them. The first one the client supports
+    /// is used. If the client sent no share for it, the server asks for one
+    /// with a HelloRetryRequest (RFC 8446 §4.1.4) rather than take a worse
+    /// group. With none in common the handshake fails.
     pub(crate) groups: Vec<NamedGroup>,
     /// Supported suites in server preference order, resolved once at configuration.
     pub(crate) cipher_suites: Vec<SuiteParams>,
@@ -78,7 +70,7 @@ pub(crate) struct ServerConfig {
 
 impl ServerConfig {
     #[cfg(test)]
-    fn with_groups(mut self, groups: Vec<NamedGroup>) -> Self {
+    pub(crate) fn with_groups(mut self, groups: Vec<NamedGroup>) -> Self {
         self.groups = groups;
         self
     }
@@ -104,8 +96,7 @@ impl ServerConfig {
             #[cfg(test)]
             chain_ocsp_responses: Vec::new(),
 
-            preferred_key_exchange_group: None,
-            groups: NamedGroup::TLS13.to_vec(),
+            groups: crate::tls::groups::wire(&crate::tls::NamedGroup::SERVER),
             cipher_suites: default_suites(crate::tls::ProtocolVersion::TLSv1_3),
         }
     }
@@ -139,16 +130,6 @@ impl ServerConfig {
     /// Staples `crl_der` for a client that asks for a CRL.
     pub fn with_stapled_crl(mut self, crl_der: Vec<u8>) -> Self {
         self.stapled_crl = Some(crl_der);
-        self
-    }
-
-    #[cfg(test)]
-    /// Sets the preferred key-exchange group (RFC 8446 §4.1.4). When the
-    /// client advertises the group in `supported_groups` but did not include
-    /// a `key_share` for it, the server emits a HelloRetryRequest asking the
-    /// client to redo CH with a share for this group.
-    pub fn with_preferred_key_exchange_group(mut self, g: crate::tls::NamedGroup) -> Self {
-        self.preferred_key_exchange_group = Some(g);
         self
     }
 
@@ -187,7 +168,8 @@ enum State {
 }
 
 /// RFC 8446 §4.1.4. Keep every invariant extension, including unknown
-/// ones, in wire order. We never issue cookies. PSKs are compared though none
+/// ones, in wire order. The key shares may change, but not the place of their
+/// extension. We never issue cookies. PSKs are compared though none
 /// is ever selected: a client may drop those that do not fit the suite of the
 /// retry, but neither add nor reorder any. Ages and binders do change.
 struct Ch1Immutable {
@@ -210,12 +192,14 @@ impl Ch1Immutable {
         hello.extensions.retain(|(ty, _)| {
             !matches!(
                 *ty,
-                ExtensionType::KEY_SHARE
-                    | ExtensionType::EARLY_DATA
-                    | ExtensionType::PRE_SHARED_KEY
-                    | ExtensionType::PADDING
+                ExtensionType::EARLY_DATA | ExtensionType::PRE_SHARED_KEY | ExtensionType::PADDING
             )
         });
+        for (ty, body) in &mut hello.extensions {
+            if *ty == ExtensionType::KEY_SHARE {
+                body.clear();
+            }
+        }
         let identities = match ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY) {
             Some(body) => ext::check_client_pre_shared_key(body)?,
             None => Vec::new(),
@@ -224,6 +208,12 @@ impl Ch1Immutable {
     }
 
     fn verify_ch2_matches(&self, ch: &ClientHello, hash_len: usize) -> Result<(), Error> {
+        // CH1 had it, or it would have been refused for the lack of it.
+        if ext::find(&ch.extensions, ExtensionType::KEY_SHARE).is_none()
+            && ext::find(&self.hello.extensions, ExtensionType::KEY_SHARE).is_some()
+        {
+            return Err(Error::MissingExtension);
+        }
         let retry = Self::from_ch(ch)?;
         if self.hello != retry.hello
             || ext::find(&ch.extensions, ExtensionType::EARLY_DATA).is_some()
@@ -445,7 +435,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     ) -> Result<(), Error> {
         debug_assert!(
             !matches!(self.state, State::WaitClientHelloRetry),
-            "second HelloRetryRequest attempted - preferred-group bug",
+            "second HelloRetryRequest attempted",
         );
         if matches!(self.state, State::WaitClientHelloRetry) {
             return Err(Error::HandshakeFailure);
@@ -1045,115 +1035,42 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         }
         self.core.transcript.update(raw);
 
-        // RFC 8446 §4.1.4 HRR pre-check: if the deployment named a preferred
-        // key-exchange group, the client advertised it in
-        // `supported_groups`, and the client did NOT include a share for
-        // that group, ask the client to retry.
-        if !is_retry
-            && let Some(preferred_pub) = self.config.preferred_key_exchange_group
-            // The preference is a hint inside `ServerConfig::groups`, not a
-            // way around it: a group the deployment did not enable (or that
-            // this engine cannot complete) is ignored.
-            && self.config.groups.contains(&preferred_pub.to_wire())
-            && NamedGroup::TLS13.contains(&preferred_pub.to_wire())
-        {
-            let preferred = preferred_pub.to_wire();
-            let supported = match ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS) {
-                Some(sg_body) => ext::parse_supported_groups(sg_body)?,
-                None => Vec::new(),
-            };
-            let shared_groups: Vec<NamedGroup> =
-                match ext::find(&ch.extensions, ExtensionType::KEY_SHARE) {
-                    Some(ks_body) => ext::parse_client_key_shares(ks_body)?
-                        .into_iter()
-                        .map(|(g, _)| g)
-                        .collect(),
-                    None => Vec::new(),
-                };
-            if supported.contains(&preferred) && !shared_groups.contains(&preferred) {
-                self.skip_early_data_of(&ch);
-                self.emit_hello_retry_request(&ch, suite, preferred)?;
-                return Ok(());
-            }
-        }
-        // RFC 8446 §4.1.4 (`ServerConfig::groups`): when the client shared
-        // none of the configured groups but advertised one in
-        // `supported_groups`, ask for the first such group by
-        // HelloRetryRequest. A client that neither shared nor advertised
-        // any of them cannot be served (`handshake_failure`, §4.2.7).
-        if !is_retry {
-            let shared_groups: Vec<NamedGroup> =
-                match ext::find(&ch.extensions, ExtensionType::KEY_SHARE) {
-                    Some(ks_body) => ext::parse_client_key_shares(ks_body)?
-                        .into_iter()
-                        .map(|(g, _)| g)
-                        .collect(),
-                    None => Vec::new(),
-                };
-            let usable = |g: &NamedGroup| NamedGroup::TLS13.contains(g);
-            if !self
-                .config
-                .groups
-                .iter()
-                .any(|g| usable(g) && shared_groups.contains(g))
-            {
-                let supported = match ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS) {
-                    Some(sg_body) => ext::parse_supported_groups(sg_body)?,
-                    None => Vec::new(),
-                };
-                let want = self
-                    .config
-                    .groups
-                    .iter()
-                    .copied()
-                    .find(|g| usable(g) && supported.contains(g))
-                    .ok_or(Error::HandshakeFailure)?;
-                self.skip_early_data_of(&ch);
-                self.emit_hello_retry_request(&ch, suite, want)?;
-                return Ok(());
-            }
-        }
-
-        // An answer to CH1. CH2 cannot offer early data (see above).
-        self.skip_early_data_of(&ch);
-
-        // Pick a key-exchange group offered by the client. On retry CH2
-        // MUST carry exactly one share, for the group we asked for in HRR
-        // (RFC 8446 §4.2.8); anything else is `illegal_parameter`.
+        // The group: the best of ours that the client supports, shared or not
+        // (RFC 8446 §4.1.1). After a retry it is the one we asked for.
         let ks_ext =
-            ext::find(&ch.extensions, ExtensionType::KEY_SHARE).ok_or(Error::HandshakeFailure)?;
+            ext::find(&ch.extensions, ExtensionType::KEY_SHARE).ok_or(Error::MissingExtension)?;
         let shares = ext::parse_client_key_shares(ks_ext)?;
-        let (group, client_pub): (&NamedGroup, &[u8]) = if let Some(want) = retry_group {
-            if shares.len() != 1 || shares[0].0 != want {
-                return Err(Error::IllegalParameter);
+        let group = match retry_group {
+            // CH2 MUST carry exactly one share, for that group (RFC 8446
+            // §4.2.8).
+            Some(asked) => {
+                if shares.len() != 1 || shares[0].0 != asked {
+                    return Err(Error::IllegalParameter);
+                }
+                asked
             }
-            // Defence in depth: the HRR only ever names an enabled group,
-            // but never complete a key exchange outside the configured set.
-            if !self.config.groups.contains(&want) || !NamedGroup::TLS13.contains(&want) {
-                return Err(Error::HandshakeFailure);
+            None => {
+                let supported = ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS)
+                    .ok_or(Error::MissingExtension)?;
+                let supported = ext::parse_supported_groups(supported)?;
+                let mut ours = self.config.groups.iter().copied();
+                ours.find(|g| supported.contains(g))
+                    .ok_or(Error::HandshakeFailure)?
             }
-            (&shares[0].0, shares[0].1.as_slice())
-        } else {
-            // Server preference order (`ServerConfig::groups`): the first
-            // configured group the client shared wins. The share-less case
-            // was turned into a HelloRetryRequest above.
-            let (g, k) = self
-                .config
-                .groups
-                .iter()
-                .filter(|g| NamedGroup::TLS13.contains(g))
-                .find_map(|g| shares.iter().find(|(sg, _)| sg == g))
-                .ok_or(Error::HandshakeFailure)?;
-            (g, k.as_slice())
         };
-        self.negotiated_group = Some(*group);
+        // In answer to CH1: CH2 cannot offer early data (see above).
+        self.skip_early_data_of(&ch);
+        let Some((_, client_pub)) = shares.iter().find(|(g, _)| *g == group) else {
+            return self.emit_hello_retry_request(&ch, suite, group);
+        };
+        self.negotiated_group = Some(group);
 
         // Server random and ephemeral key share.
         let mut random: Random = [0u8; 32];
         self.rng
             .try_fill_bytes(&mut random)
             .map_err(Error::Entropy)?;
-        let (server_pub, shared) = self.key_agreement(*group, client_pub)?;
+        let (server_pub, shared) = self.key_agreement(group, client_pub)?;
 
         // ServerHello with the selected suite and key share.
         let server_hello = ServerHello {
@@ -1161,7 +1078,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             session_id: ch.session_id.clone(),
             cipher_suite: suite.suite,
             extensions: alloc::vec![
-                ext::server_key_share(*group, &server_pub),
+                ext::server_key_share(group, &server_pub),
                 ext::server_supported_versions(),
             ],
         }
@@ -1753,8 +1670,9 @@ mod tests {
             pos: 0,
         };
 
-        // The trace negotiates AES-128-GCM, whatever this CPU would prefer.
-        let mut config = test_server_config();
+        // The trace negotiates AES-128-GCM, whatever this CPU would prefer, and
+        // X25519, though its client supports P-384 as well.
+        let mut config = test_server_config().with_groups(alloc::vec![NamedGroup::X25519]);
         config.cipher_suites =
             alloc::vec![crate::tls::SupportedCipherSuite::Aes128GcmSha256.params()];
         let mut server = ServerConnection::new(config, rng);
@@ -1789,7 +1707,8 @@ mod tests {
         let chain = test_server_config().identity.chain().to_vec();
         // rsa_pss_rsae_sha256, which the RFC 8448 ClientHello offers.
         let cfg =
-            ServerConfig::with_external(chain, alloc::vec![SignatureScheme::RSA_PSS_RSAE_SHA256]);
+            ServerConfig::with_external(chain, alloc::vec![SignatureScheme::RSA_PSS_RSAE_SHA256])
+                .with_groups(alloc::vec![NamedGroup::X25519]);
         let mut server = ServerConnection::new(
             cfg,
             ScriptedRng {
@@ -1988,15 +1907,20 @@ mod tests {
     /// handshake result.
     fn default_server_after_ch(
         groups: &[NamedGroup],
-        shares: &[(NamedGroup, alloc::vec::Vec<u8>)],
-    ) -> (ServerConnection<ScriptedRng>, Result<(), Error>) {
-        use crate::tls::codec::{CipherSuite, ClientHello};
-        let rng = ScriptedRng {
-            data: alloc::vec![0u8; 256],
-            pos: 0,
-        };
+        shares: &[(NamedGroup, Vec<u8>)],
+    ) -> (
+        ServerConnection<crate::rng::HmacDrbg<Sha256>>,
+        Result<(), Error>,
+    ) {
+        let rng = crate::rng::HmacDrbg::<Sha256>::new(b"default-server", b"nonce", &[]);
         let mut server = ServerConnection::new(test_server_config(), rng);
-        let raw = ClientHello {
+        let raw = forged_hello(groups, shares).encode();
+        let res = server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw);
+        (server, res)
+    }
+
+    fn forged_hello(groups: &[NamedGroup], shares: &[(NamedGroup, Vec<u8>)]) -> ClientHello {
+        ClientHello {
             legacy_version: 0x0303,
             random: [0x22; 32],
             session_id: alloc::vec::Vec::new(),
@@ -2008,9 +1932,6 @@ mod tests {
                 ext::client_key_shares(shares),
             ],
         }
-        .encode();
-        let res = server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw);
-        (server, res)
     }
 
     /// RFC 8446 §4.1.1 / §4.2.8: with no group list configured, a client
@@ -2048,27 +1969,153 @@ mod tests {
         );
     }
 
-    /// The default accept-set selects in server order (`NamedGroup::TLS13`):
-    /// X25519 beats a secp256r1 share the client listed first.
+    /// A share for `group` that is a valid public key. The hybrid's ML-KEM half is
+    /// one of a client's own.
+    fn valid_share(group: NamedGroup) -> (NamedGroup, Vec<u8>) {
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"valid-share", b"nonce", &[]);
+        let mut point = |curve| {
+            BoxedEcdhPrivateKey::try_generate(curve, &mut rng)
+                .unwrap()
+                .public_key()
+                .to_sec1()
+        };
+        let share = match group {
+            NamedGroup::SECP256R1 => point(CurveId::P256),
+            NamedGroup::SECP384R1 => point(CurveId::P384),
+            NamedGroup::X25519 => X25519PrivateKey::try_generate(&mut rng)
+                .unwrap()
+                .public_key()
+                .as_bytes()
+                .to_vec(),
+            _ => {
+                let (_, key) = crate::mlkem::MlKem768DecapsKey::from_seeds(&[1; 32], &[2; 32]);
+                let mut share = key.to_bytes().to_vec();
+                share.extend_from_slice(&valid_share(NamedGroup::X25519).1);
+                share
+            }
+        };
+        (group, share)
+    }
+
+    /// The server takes its best group of those the client supports, whatever the
+    /// client prefers, and asks for a share rather than take a worse one it has.
     #[test]
-    fn default_server_selects_in_server_order() {
-        let (server, _) = default_server_after_ch(
-            &[NamedGroup::SECP256R1, NamedGroup::X25519],
-            &[
-                (NamedGroup::SECP256R1, alloc::vec![0x04u8; 65]),
-                (NamedGroup::X25519, alloc::vec![0x42u8; 32]),
-            ],
+    fn the_best_common_group_wins_shared_or_not() {
+        use NamedGroup as G;
+        const HYBRID: G = G::X25519MLKEM768;
+        const GREASE: G = NamedGroup(0x0a0a);
+        for (supported, shared, expected, retry) in [
+            // The best one is shared, and last on the client's list.
+            (
+                &[G::X25519, G::SECP384R1, HYBRID][..],
+                &[G::X25519, G::SECP384R1, HYBRID][..],
+                HYBRID,
+                false,
+            ),
+            (
+                &[G::X25519, G::SECP384R1],
+                &[G::X25519, G::SECP384R1],
+                G::SECP384R1,
+                false,
+            ),
+            (&[GREASE, G::X25519], &[G::X25519], G::X25519, false),
+            // The best one is not shared, and others are.
+            (&[HYBRID, G::X25519], &[G::X25519], HYBRID, true),
+            (
+                &[HYBRID, G::SECP384R1, G::X25519],
+                &[G::SECP384R1, G::X25519],
+                HYBRID,
+                true,
+            ),
+            (
+                &[G::X25519, G::SECP256R1, G::SECP384R1],
+                &[G::X25519],
+                G::SECP384R1,
+                true,
+            ),
+            // A share for a group that this server does not use.
+            (&[G::SECP256R1, G::X25519], &[G::SECP256R1], G::X25519, true),
+            (&[G::X25519], &[], G::X25519, true),
+        ] {
+            let shares: Vec<_> = shared.iter().map(|&g| valid_share(g)).collect();
+            let (server, result) = default_server_after_ch(supported, &shares);
+            let context = alloc::format!("{supported:?} {shared:?}");
+            assert_eq!(result, Ok(()), "{context}");
+            if retry {
+                assert!(server.state == State::WaitClientHelloRetry, "{context}");
+                assert!(
+                    matches!(server.hrr, Some(Retry::Requested { group, .. }) if group == expected),
+                    "{context}"
+                );
+                assert_eq!(server.negotiated_group, None, "{context}");
+            } else {
+                assert!(server.hrr.is_none(), "{context}");
+                assert_eq!(server.negotiated_group, Some(expected), "{context}");
+            }
+        }
+    }
+
+    /// The second hello has exactly one share, for the group that was asked for,
+    /// and is otherwise the first one, with every extension in its place.
+    #[test]
+    fn the_second_hello_answers_what_was_asked() {
+        const X: NamedGroup = NamedGroup::X25519;
+        const P: NamedGroup = NamedGroup::SECP384R1;
+        let answer = |change: &dyn Fn(&mut ClientHello), shares: &[NamedGroup]| {
+            let (mut server, first) = default_server_after_ch(&[X, P], &[valid_share(X)]);
+            assert_eq!(first, Ok(()));
+            assert!(server.state == State::WaitClientHelloRetry);
+            let shares: Vec<_> = shares.iter().map(|&g| valid_share(g)).collect();
+            let mut hello = forged_hello(&[X, P], &shares);
+            change(&mut hello);
+            let raw = hello.encode();
+            let result = server.on_client_hello_retry(hs_type::CLIENT_HELLO, &raw[4..], &raw);
+            result.map(|()| server.negotiated_group)
+        };
+        let same = |_: &mut ClientHello| ();
+        assert_eq!(answer(&same, &[P]), Ok(Some(P)));
+        for shares in [&[X][..], &[X, P], &[]] {
+            assert_eq!(answer(&same, shares), Err(Error::IllegalParameter));
+        }
+        let moved = |hello: &mut ClientHello| hello.extensions.rotate_right(1);
+        assert_eq!(answer(&moved, &[P]), Err(Error::IllegalParameter));
+        let removed = |hello: &mut ClientHello| {
+            hello
+                .extensions
+                .retain(|(ty, _)| *ty != ExtensionType::KEY_SHARE);
+        };
+        assert_eq!(answer(&removed, &[P]), Err(Error::MissingExtension));
+    }
+
+    /// A bad share for the best group is the client's fault. It is not asked for
+    /// again, and no other group takes its place.
+    #[test]
+    fn a_bad_share_for_the_best_group_ends_the_handshake() {
+        let mut bad = valid_share(NamedGroup::SECP384R1);
+        bad.1[40] ^= 1;
+        let (server, result) = default_server_after_ch(
+            &[NamedGroup::SECP384R1, NamedGroup::X25519],
+            &[bad, valid_share(NamedGroup::X25519)],
         );
-        assert_eq!(server.negotiated_group, Some(NamedGroup::X25519));
+        assert_eq!(result, Err(Error::IllegalParameter));
         assert!(server.hrr.is_none());
     }
 
-    /// A client advertising no implemented group cannot be served
-    /// (`handshake_failure`, RFC 8446 §4.2.7), with or without a retry.
+    /// A client without a group of ours cannot be served (`handshake_failure`,
+    /// RFC 8446 §4.1.1), with or without a retry. By default that includes one
+    /// that has only P-256.
     #[test]
-    fn default_server_refuses_unimplemented_groups() {
-        let (_, res) = default_server_after_ch(&[NamedGroup(0x0a0a)], &[]);
-        assert!(matches!(res, Err(Error::HandshakeFailure)), "{res:?}");
+    fn default_server_refuses_clients_without_a_common_group() {
+        let p256 = [valid_share(NamedGroup::SECP256R1)];
+        for (group, shares) in [
+            (NamedGroup(0x0a0a), &[][..]),
+            (NamedGroup::SECP256R1, &[]),
+            (NamedGroup::SECP256R1, &p256),
+        ] {
+            let (server, res) = default_server_after_ch(&[group], shares);
+            assert_eq!(res, Err(Error::HandshakeFailure));
+            assert!(server.hrr.is_none());
+        }
     }
 
     /// RFC 8446 §4.2.3 / §9.2: certificate authentication without
@@ -2352,43 +2399,5 @@ mod tests {
                 Err(Error::IllegalParameter)
             );
         }
-    }
-
-    /// `with_preferred_key_exchange_group` cannot widen
-    /// `ServerConfig::groups`: a preferred group outside the configured set
-    /// must not trigger a HelloRetryRequest for it.
-    #[test]
-    fn preferred_group_outside_configured_groups_is_ignored() {
-        use crate::rng::HmacDrbg;
-        let cfg = test_server_config()
-            .with_groups(alloc::vec![NamedGroup::X25519])
-            .with_preferred_key_exchange_group(crate::tls::NamedGroup::Secp384r1);
-        let mut server =
-            ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"pref-s", b"nonce", &[]));
-        let mut crng = HmacDrbg::<Sha256>::new(b"pref-c", b"nonce", &[]);
-        let x25519_share = X25519PrivateKey::try_generate(&mut crng)
-            .unwrap()
-            .public_key()
-            .as_bytes()
-            .to_vec();
-        let ch1 = ClientHello {
-            legacy_version: 0x0303,
-            random: [0x44; 32],
-            session_id: Vec::new(),
-            cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
-            extensions: alloc::vec![
-                ext::client_supported_versions(),
-                ext::supported_groups_list(&[NamedGroup::X25519, NamedGroup::SECP384R1]),
-                ext::signature_algorithms(),
-                ext::client_key_shares(&[(NamedGroup::X25519, x25519_share)]),
-            ],
-        }
-        .encode();
-        server
-            .on_client_hello(hs_type::CLIENT_HELLO, &ch1[4..], &ch1)
-            .expect("CH1 should be served without a retry");
-        assert!(server.state != State::WaitClientHelloRetry);
-        assert!(server.hrr.is_none());
-        assert_eq!(server.negotiated_group, Some(NamedGroup::X25519));
     }
 }

@@ -41,7 +41,7 @@ use straumr_tls::{
     ec::BoxedEcdsaPrivateKey,
     rng::{CryptoRng, OsRng, RngCore},
     rsa::BoxedRsaPrivateKey,
-    tls::{self, Config, ConfigBuilder, Connection, ProtocolVersion, SigningKey},
+    tls::{self, Config, ConfigBuilder, Connection, HandshakeInfo, SigningKey},
     x509::{AnyPrivateKey, Certificate, Pkcs8ReadOptions, Time, Validity},
 };
 
@@ -244,8 +244,9 @@ pub struct Info {
     pub server_name: Option<String>,
     /// `http/1.1`, or nothing if the client did not offer ALPN.
     pub alpn: Option<Vec<u8>>,
-    pub version: Option<ProtocolVersion>,
-    pub cipher_suite: Option<&'static str>,
+    /// The protocol version, the cipher suite, the group of the key exchange and
+    /// whether this server asked for another key share, which costs a round trip.
+    pub handshake: HandshakeInfo,
     /// The client's DER chain, leaf first. Only a certificate that passed the
     /// configured `ClientAuth` gets this far. Empty for an anonymous client.
     pub client_certificates: Vec<Vec<u8>>,
@@ -256,24 +257,26 @@ impl std::fmt::Debug for Info {
         f.debug_struct("Info")
             .field("server_name_present", &self.server_name.is_some())
             .field("alpn", &self.alpn)
-            .field("version", &self.version)
-            .field("cipher_suite", &self.cipher_suite)
+            .field("handshake", &self.handshake)
             .field("client_certificate_count", &self.client_certificates.len())
             .finish()
     }
 }
 
 impl Info {
-    fn new(conn: &Connection) -> Arc<Self> {
-        Arc::new(Self {
+    /// Fails only for a handshake that is not complete.
+    fn new(conn: &Connection) -> io::Result<Arc<Self>> {
+        let handshake = conn
+            .handshake_info()
+            .ok_or_else(|| io::Error::other("the TLS handshake is not complete"))?;
+        Ok(Arc::new(Self {
             server_name: conn.peer_server_name().map(str::to_owned),
             alpn: conn.alpn_selected().map(<[u8]>::to_vec),
-            version: conn.negotiated_version(),
-            cipher_suite: conn.negotiated_cipher_suite_name(),
+            handshake,
             client_certificates: conn
                 .peer_certificates()
                 .map_or_else(Vec::new, |chain| chain.as_slice().to_vec()),
-        })
+        }))
     }
 }
 
@@ -344,7 +347,7 @@ impl Acceptor {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let stream = straumr_tls::TlsStream::new_async(io, self.connection()?).await?;
-        let info = Info::new(stream.connection());
+        let info = Info::new(stream.connection())?;
         Ok((stream, info))
     }
 }

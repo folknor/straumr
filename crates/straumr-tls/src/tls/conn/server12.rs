@@ -84,6 +84,7 @@ pub(crate) struct ServerConfig12 {
     pub(crate) supports_tls13: bool,
     /// Supported suites in server preference order, resolved once at configuration.
     pub(crate) cipher_suites: Vec<SuiteParams>,
+    /// The groups accepted, best first, as `crate::tls::groups` resolved them.
     pub(crate) groups: Vec<NamedGroup>,
 }
 
@@ -108,7 +109,7 @@ impl ServerConfig12 {
             supports_tls13: false,
 
             cipher_suites: default_suites(crate::tls::ProtocolVersion::TLSv1_2),
-            groups: NamedGroup::TLS12.to_vec(),
+            groups: crate::tls::groups::wire12(&crate::tls::NamedGroup::SERVER),
         }
     }
 
@@ -191,7 +192,7 @@ pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     p256: Option<BoxedEcdhPrivateKey>,
     /// Ephemeral P-384 ECDH private key (used when we pick SECP384R1).
     p384: Option<BoxedEcdhPrivateKey>,
-    /// Negotiated group (one of [`NamedGroup::TLS12`]).
+    /// Negotiated group (one of `ServerConfig12::groups`).
     group: Option<NamedGroup>,
 
     /// The suite and randoms (set on CH), then the master secret derived

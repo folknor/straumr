@@ -107,6 +107,25 @@ pub struct SignatureRequest {
     pub message: Vec<u8>,
 }
 
+/// What a completed handshake settled, from [`Connection::handshake_info`].
+///
+/// It says nothing about trust: a configuration without certificate verification
+/// completes its handshakes too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct HandshakeInfo {
+    pub version: ProtocolVersion,
+    pub cipher_suite: SupportedCipherSuite,
+    /// The group of the key exchange.
+    pub group: NamedGroup,
+    /// Whether there was a TLS 1.3 HelloRetryRequest, which cost a round trip. A
+    /// server sends one to ask for another key share, or to have a cookie echoed.
+    pub retried: bool,
+    /// What the peer signed the handshake with. `None` on a server whose client
+    /// has no certificate.
+    pub peer_signature_scheme: Option<SignatureScheme>,
+}
+
 /// A unified TLS connection (client or server, any supported
 /// version).
 ///
@@ -155,7 +174,7 @@ enum Lifecycle {
 impl Connection {
     /// Build a client connection for the configured versions and groups.
     pub fn client(config: &Config) -> Result<Self, Error> {
-        let plan = config.plan()?;
+        let versions = config.versions()?;
         if config.server_auth.requires_name() && config.server_name.is_none() {
             return Err(Error::MissingServerName);
         }
@@ -163,9 +182,8 @@ impl Connection {
             .client_verifier
             .as_ref()
             .is_some_and(|v| v.blocks());
-        let engine: Box<dyn SessionEngine> = match plan.admitted {
-            // When the range spans TLS 1.2 and 1.3 (e.g. the default
-            // `min 1.2 / max 1.3`), the client speaks first and so must offer
+        let engine: Box<dyn SessionEngine> = match versions {
+            // When the configuration can do TLS 1.2 and 1.3, the client speaks first and so must offer
             // both versions in one ClientHello and pick the engine from the
             // ServerHello. Start a 1.3 client emitting a hybrid ClientHello;
             // it downgrades to a 1.2 engine if the server selects 1.2.
@@ -206,18 +224,17 @@ impl Connection {
     /// Build a server connection for the versions with usable groups and suites.
     /// Requires `config.identity.is_some()`.
     pub fn server(config: &Config) -> Result<Self, Error> {
-        let plan = config.plan()?;
+        let versions = config.versions()?;
         if config.identity.is_none() {
             return Err(ConfigError::MissingIdentity.into());
         }
-        // The server serves the versions its suite list leaves usable (see
-        // `VersionPlan::usable`). When that is both, the engine cannot be
+        // When the server serves both versions, the engine cannot be
         // chosen from config alone - a 1.2-only client offers no
         // `supported_versions`, so the version is decided from the first
         // ClientHello. Defer construction: hold both shared engine
         // configurations and let the selector build the ONE matching engine
         // after peeking the ClientHello.
-        let engine: Box<dyn SessionEngine> = match plan.usable {
+        let engine: Box<dyn SessionEngine> = match versions {
             Versions::Both => Box::new(select::ServerSelector::new(select::PendingServer {
                 tls13: translate::server13(config),
                 tls12: translate::server12(config),
@@ -616,13 +633,26 @@ impl Connection {
     }
 
     /// The key-exchange group the handshake used: the group of the
-    /// ServerHello `key_share` on (D)TLS 1.3, the `ServerKeyExchange` curve
-    /// on (D)TLS 1.2. `None` until the handshake has fixed it.
+    /// ServerHello `key_share` on TLS 1.3, the `ServerKeyExchange` curve
+    /// on TLS 1.2. `None` until the handshake has fixed it.
     pub fn negotiated_group(&self) -> Option<NamedGroup> {
         self.engine
             .negotiated()
             .group
             .and_then(NamedGroup::from_wire)
+    }
+
+    /// What the handshake settled, once it has
+    /// [completed](Self::is_handshake_complete).
+    pub fn handshake_info(&self) -> Option<HandshakeInfo> {
+        let settled = self.established()?;
+        Some(HandshakeInfo {
+            version: settled.version?,
+            cipher_suite: settled.cipher_suite?,
+            group: NamedGroup::from_wire(settled.group?)?,
+            retried: settled.hello_retry_request,
+            peer_signature_scheme: settled.peer_signature_scheme,
+        })
     }
 
     /// The IANA `SignatureScheme` code point (RFC 8446 §4.2.3) the peer's

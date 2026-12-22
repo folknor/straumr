@@ -233,32 +233,79 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
 
 /// RFC 8446 §4.2.8: without a HelloRetryRequest the server must select
 /// one of the `KeyShareEntry` values the client actually sent. The
-/// default client lists secp521r1 in `supported_groups` but ships no
-/// share for it (`DEFAULT_SHARE_GROUPS`); a ServerHello answering with a
-/// secp521r1 share is `illegal_parameter`, not a key agreement against a
-/// share we never offered. (The same group reached through an HRR is
-/// fine - see `hello_retry_request_preferred_group_loopback`.)
+/// default client lists P-256 and X25519 in `supported_groups` but ships no
+/// share for them; a ServerHello answering with either is
+/// `illegal_parameter`, however good its key, and no key agreement runs.
+/// (Reached through an HRR they are fine - see
+/// `the_default_client_answers_a_retry_for_every_group_it_did_not_share`.)
 #[test]
 fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
-    let (_server_config, cert_der) = rsa_server();
-    let mut roots = RootCertStore::new();
-    roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::new(b"no-share-group-client", b"nonce", &[]);
-    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
-    let _ch1 = client.write_tls();
-
-    client.read_tls(&synthetic_tls13_server_hello(NamedGroup::SECP384R1, 97));
-    let err = client.process_new_packets().unwrap_err();
-    assert!(matches!(err, crate::tls::Error::IllegalParameter));
+    use crate::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
+    let mut rng = HmacDrbg::<Sha256>::new(b"no-share-group", b"nonce", &[]);
+    let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
+    for (group, key) in [
+        (NamedGroup::SECP256R1, p256.public_key().to_sec1()),
+        (NamedGroup::X25519, x25519.public_key().as_bytes().to_vec()),
+    ] {
+        let config = client_config(RootCertStore::new());
+        let mut client = ClientConnection::new(config, loopback(), &mut rng).unwrap();
+        let _ch1 = client.write_tls();
+        client.read_tls(&synthetic_tls13_server_hello(group, &key));
+        assert_eq!(
+            client.process_new_packets(),
+            Err(crate::tls::Error::IllegalParameter)
+        );
+        assert_eq!(client.negotiated_group(), None);
+    }
 }
 
-/// RFC 10024 §4.2 / RFC 8446 §4.2.8.2: a hostile `key_share` for one of
-/// the RFC 10024 hybrids or secp521r1 aborts the handshake with
-/// `illegal_parameter` on whichever side receives it - the server on a
-/// tampered ClientHello share, the client on a tampered ServerHello
-/// share - never with a panic or a `decode_error`. The tampering
+/// After a retry for one group only that one will do, though the first hello had a
+/// share for another. After one with only a cookie, only the groups shared then.
+#[test]
+fn the_server_hello_after_a_retry_keeps_to_the_shares() {
+    use super::retry::{synthetic_cookie_only_hrr_record, synthetic_hrr_record};
+    use crate::ec::{BoxedEcdhPrivateKey, x25519::X25519PrivateKey};
+    const P: NamedGroup = NamedGroup::SECP384R1;
+    const X: NamedGroup = NamedGroup::X25519;
+    let mut rng = HmacDrbg::<Sha256>::new(b"after-retry", b"nonce", &[]);
+    let p384 = BoxedEcdhPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
+    let p384 = p384.public_key().to_sec1();
+    let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
+    let x25519 = x25519.public_key().as_bytes().to_vec();
+    let asked = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, X);
+    let cookie = synthetic_cookie_only_hrr_record(b"cookie");
+    // The default client shares P-384 and not X25519.
+    for (retry, group, key, accepted) in [
+        (&asked, X, &x25519, true),
+        (&asked, P, &p384, false),
+        (&cookie, P, &p384, true),
+        (&cookie, X, &x25519, false),
+    ] {
+        let config = client_config(RootCertStore::new());
+        let mut client = ClientConnection::new(config, loopback(), &mut rng).unwrap();
+        client.write_tls();
+        client.read_tls(retry);
+        client.process_new_packets().unwrap();
+        client.write_tls();
+        client.read_tls(&synthetic_tls13_server_hello(group, key));
+        let result = client.process_new_packets();
+        if accepted {
+            assert_eq!(result, Ok(()));
+            assert_eq!(client.negotiated_group(), Some(group));
+        } else {
+            assert_eq!(result, Err(crate::tls::Error::IllegalParameter));
+            assert_eq!(client.negotiated_group(), None);
+        }
+    }
+}
+
+/// RFC 8446 §4.2.8.2: a hostile `key_share` for a NIST curve aborts the
+/// handshake with `illegal_parameter` on whichever side receives it - the
+/// server on a tampered ClientHello share, the client on a tampered
+/// ServerHello share - never with a panic or a `decode_error`. The tampering
 /// flips one byte of the ECDH point (off the curve), truncates the
-/// share, or zeroes it (no `0x04` tag, all-zero encapsulation key).
+/// share, or zeroes it (no `0x04` tag).
 #[test]
 fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
     use crate::tls::codec::extension as ext;
@@ -286,7 +333,7 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
                 &[CipherSuite::AES_128_GCM_SHA256],
                 &[group],
             );
-            let mut server = ServerConnection::new(server_config, srng);
+            let mut server = ServerConnection::new(server_config.with_groups(all_groups()), srng);
 
             // Server side: rewrite the client's share in place.
             let ch_rec = client.write_tls();
@@ -319,11 +366,7 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
             );
 
             // Client side: a ServerHello whose share is a tampered copy
-            // of the client's own (right group, wrong contents). An
-            // untampered copy would pass the client's checks for
-            // SecP384r1MLKEM1024, whose shares are the same size both
-            // ways - a ciphertext cannot be validated, only decapsulated
-            // (RFC 10024 §4.2) - so the tampering is what fails it.
+            // of the client's own (right group, wrong contents).
             let mut share = original;
             tamper(&mut share);
             let mut ks_body = Vec::new();
@@ -465,13 +508,13 @@ fn tls13_server_rejects_non_null_compression_methods() {
 }
 
 /// A plaintext ServerHello record selecting TLS 1.3 with a `key_share`
-/// for `group` (placeholder public key of `key_len` bytes).
-fn synthetic_tls13_server_hello(group: NamedGroup, key_len: usize) -> Vec<u8> {
+/// for `group`.
+fn synthetic_tls13_server_hello(group: NamedGroup, key: &[u8]) -> Vec<u8> {
     use crate::tls::codec::{ExtensionType, ServerHello, put_u16, write_record};
     let mut ks_body = Vec::new();
     put_u16(&mut ks_body, group.0);
     crate::tls::codec::with_len_u16(&mut ks_body, |b| {
-        b.extend_from_slice(&alloc::vec![0u8; key_len]);
+        b.extend_from_slice(key);
     });
     let sh = ServerHello {
         random: [0x44; 32],

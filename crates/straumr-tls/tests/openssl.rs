@@ -682,9 +682,12 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
                 .os_rng()
                 .versions(TLSv1_3, TLSv1_3)
                 .identity(vec![cert.to_der().to_vec()], key.clone());
-            if retry {
-                builder = builder.key_exchange_groups(&[NamedGroup::Secp384r1]);
-            }
+            // The peer shares X25519 and supports P-384 as well.
+            builder = builder.key_exchange_groups(&[if retry {
+                NamedGroup::Secp384r1
+            } else {
+                NamedGroup::X25519
+            }]);
             let conn = Connection::server(&builder.build().unwrap()).unwrap();
             let mut tls = TlsStream::new(socket, conn).unwrap();
             assert_eq!(tls.connection().hello_retry_request_used(), retry);

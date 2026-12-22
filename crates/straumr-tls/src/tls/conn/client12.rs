@@ -110,7 +110,7 @@ impl ClientConfig12 {
     pub(crate) fn from_common(common: Arc<crate::tls::opts::EngineCommon>) -> Self {
         ClientConfig12 {
             common,
-            groups: NamedGroup::TLS12.to_vec(),
+            groups: crate::tls::groups::wire12(&crate::tls::NamedGroup::CLIENT),
             send_fallback_scsv: false,
             accept_downgrade_sentinel: true,
 
@@ -494,13 +494,15 @@ impl ClientConnection12 {
         // complete: the 1.2 server selects its group from the hello's
         // `supported_groups` in ServerKeyExchange, and the pick is validated
         // against that real advertisement (as the suite is), not against a
-        // list of this engine's own - the hybrid hello offers every group
-        // the 1.3 engine implements.
+        // list of this engine's own.
         let groups: Vec<NamedGroup> =
             match ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS) {
                 Some(body) => ext::parse_supported_groups(body)?
                     .into_iter()
-                    .filter(|g| NamedGroup::TLS12.contains(g))
+                    .filter(|&g| {
+                        crate::tls::NamedGroup::from_wire(g)
+                            .is_some_and(crate::tls::NamedGroup::in_tls12)
+                    })
                     .collect(),
                 None => Vec::new(),
             };
@@ -999,10 +1001,10 @@ impl ClientConnection12 {
 
         // RFC 8446 §4.1.3: a TLS-1.3-aware server that downgraded to TLS 1.2
         // (or 1.1) sets the last 8 bytes of `server_random` to a sentinel.
-        // Our default 1.2 client never offers TLS 1.3, so seeing a sentinel
-        // here means we're either talking to a misconfigured server or are
-        // part of a fallback chain that hasn't opted in. Reject unless the
-        // caller explicitly enabled `accept_downgrade_sentinel`.
+        // This client did not offer 1.3, so the sentinel is what such a server
+        // has to send, and is accepted unless `accept_downgrade_sentinel` is
+        // off. After an offer of both versions the TLS 1.3 engine has refused
+        // it before this one gets to see the ServerHello.
         let tail: &[u8] = &sh.random[24..];
         let sentinel_seen =
             tail == DOWNGRADE_SENTINEL_TLS12 || tail == DOWNGRADE_SENTINEL_TLS11_OR_BELOW;

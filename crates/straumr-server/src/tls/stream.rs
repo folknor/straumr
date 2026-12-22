@@ -231,7 +231,7 @@ impl Stream {
         })?;
         // The last flight can be done just too late.
         left(end, clock())?;
-        let info = Info::new(tls.connection());
+        let info = Info::new(tls.connection())?;
         Ok(Self {
             tls,
             socket,

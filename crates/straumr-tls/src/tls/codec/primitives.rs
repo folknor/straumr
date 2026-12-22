@@ -81,8 +81,7 @@ u16_id!(
     NamedGroup {
         /// secp256r1 (NIST P-256).
         SECP256R1 = 0x0017,
-        /// secp384r1 (NIST P-384). Slower than the other curves we
-        /// support, so offered after X25519 and SECP256R1 by default.
+        /// secp384r1 (NIST P-384).
         SECP384R1 = 0x0018,
         /// P-521 certificate curve. This does not enable P-521 key exchange.
         SECP521R1 = 0x0019,
@@ -93,19 +92,6 @@ u16_id!(
         X25519MLKEM768 = 0x11ec,
     }
 );
-
-impl NamedGroup {
-    /// Default TLS 1.3 preference, including all implemented TLS 1.3 groups.
-    pub(crate) const TLS13: [Self; 4] = [
-        Self::X25519MLKEM768,
-        Self::X25519,
-        Self::SECP256R1,
-        Self::SECP384R1,
-    ];
-
-    /// Default TLS 1.2 preference, in the TLS 1.3 order without the hybrid.
-    pub(crate) const TLS12: [Self; 3] = [Self::TLS13[1], Self::TLS13[2], Self::TLS13[3]];
-}
 
 /// A TLS signature scheme code point (RFC 8446 §4.2.3).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -296,14 +282,3 @@ u16_id!(
         ECH_OUTER_EXTENSIONS = 0xfd00,
     }
 );
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tls12_groups_exclude_the_tls13_hybrid() {
-        assert_eq!(NamedGroup::TLS13[0], NamedGroup::X25519MLKEM768);
-        assert_eq!(NamedGroup::TLS12, NamedGroup::TLS13[1..]);
-    }
-}

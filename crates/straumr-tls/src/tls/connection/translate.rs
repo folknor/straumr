@@ -6,8 +6,11 @@ use crate::tls::ReferenceName;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::super::config::{Config, ConfigError, NameCheck, PlatformVerifier, ServerAuth};
+use super::super::config::{
+    Config, ConfigError, NameCheck, PlatformVerifier, ServerAuth, Versions,
+};
 use super::super::error::{AlertDescription, Error};
+use super::super::groups;
 use super::super::opts::EngineCommon;
 use super::super::version::ProtocolVersion;
 use super::super::{CertificateError, CertificateReason, VerifierError};
@@ -105,16 +108,13 @@ pub(super) fn common(cfg: &Config) -> Arc<EngineCommon> {
     )
 }
 
-fn tls13_client_config(cfg: &Config) -> super::super::conn::ClientConfig {
+fn tls13_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig, Error> {
     let mut cc = super::super::conn::ClientConfig::from_common(common(cfg));
-    if let Some(groups) = &cfg.key_shares {
-        cc.key_share_groups = groups.iter().map(|g| g.to_wire()).collect();
-    }
-    if let Some(groups) = &cfg.key_exchange_groups {
-        cc.groups = groups.iter().map(|g| g.to_wire()).collect();
-    }
-    cc.offer_tls12 = cfg.spans_tls12_and_tls13();
-    cc
+    let offer = cfg.client_groups();
+    cc.shares = groups::wire(&groups::first_shares(&offer, cfg.key_shares.as_deref())?);
+    cc.groups = groups::wire(&offer);
+    cc.offer_tls12 = cfg.versions()? == Versions::Both;
+    Ok(cc)
 }
 
 pub(super) fn build_tls13_client(
@@ -124,24 +124,8 @@ pub(super) fn build_tls13_client(
         .engines
         .client13
         .get_or_init(|| tls13_client_config(cfg))
-        .clone();
+        .clone()?;
     super::super::conn::ClientConnection::new(cc, cfg.server_name.clone(), &mut config_rng(cfg)?)
-}
-
-fn groups12(groups: Option<&[super::super::NamedGroup]>) -> Vec<super::super::codec::NamedGroup> {
-    let Some(groups) = groups else {
-        return super::super::codec::NamedGroup::TLS12.to_vec();
-    };
-    let wire: Vec<_> = groups
-        .iter()
-        .map(|g| g.to_wire())
-        .filter(|g| super::super::codec::NamedGroup::TLS12.contains(g))
-        .collect();
-    debug_assert!(
-        !wire.is_empty(),
-        "version_plan excludes TLS 1.2 without a usable group"
-    );
-    wire
 }
 
 /// Assembles the per-engine TLS 1.2 client config from the public `Config`.
@@ -149,7 +133,7 @@ fn groups12(groups: Option<&[super::super::NamedGroup]>) -> Vec<super::super::co
 /// [`Downgrade::adopt`] (version-spanning downgrade).
 fn tls12_client_config(cfg: &Config) -> super::super::conn::ClientConfig12 {
     let mut cc = super::super::conn::ClientConfig12::from_common(common(cfg));
-    cc.groups = groups12(cfg.key_exchange_groups.as_deref());
+    cc.groups = groups::wire12(&cfg.client_groups());
     cc
 }
 
@@ -220,10 +204,7 @@ fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig,
     #[cfg(test)]
     sc.chain_ocsp_responses
         .clone_from(&cfg.chain_ocsp_responses);
-    sc.preferred_key_exchange_group = cfg.preferred_key_exchange_group;
-    if let Some(groups) = &cfg.key_exchange_groups {
-        sc.groups = groups.iter().map(|g| g.to_wire()).collect();
-    }
+    sc.groups = groups::wire(&cfg.server_groups());
     sc.cipher_suites = server_suites(cfg, ProtocolVersion::TLSv1_3);
     Ok(sc)
 }
@@ -284,13 +265,9 @@ fn tls12_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig1
         .clone()
         .ok_or(ConfigError::MissingIdentity)?;
     let mut sc = super::super::conn::ServerConfig12::from_common(common, identity);
-    sc.groups = groups12(cfg.key_exchange_groups.as_deref());
+    sc.groups = groups::wire12(&cfg.server_groups());
     sc.cipher_suites = server_suites(cfg, ProtocolVersion::TLSv1_2);
     // The sentinel describes the original offer, before projecting onto 1.2.
-    sc.supports_tls13 = cfg.max_version == ProtocolVersion::TLSv1_3
-        && super::super::crypto::restriction_allows(
-            cfg.cipher_suites.as_deref(),
-            ProtocolVersion::TLSv1_3,
-        );
+    sc.supports_tls13 = cfg.versions()? != Versions::Tls12;
     Ok(sc)
 }
