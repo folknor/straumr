@@ -271,8 +271,9 @@ pub enum Error {
     /// A server that has nothing in common with what the client offers, and in what. Maps to
     /// `handshake_failure`.
     NothingInCommon(Negotiated),
-    /// The server answered the first hello with a fatal alert instead of its own, so
-    /// something in the offer did not suit it. An alert after the server's hello is
+    /// The server answered the first hello with an alert that ends the connection instead of
+    /// its own hello. As a rule something in the offer did not suit it, but the alert can also
+    /// be a `close_notify`. One after the server's hello, and any that a server gets, is
     /// [`AlertReceived`](Self::AlertReceived).
     OfferRefused(OfferRefused),
     /// The negotiated/offered version is unsupported.
@@ -308,7 +309,8 @@ pub enum Error {
     PeerFlood,
     /// Invalid peer key material, signature parameters or record contents.
     PeerMisbehaved,
-    /// A fatal alert was received from the peer.
+    /// The peer ended the connection with this alert. During the handshake that can be a
+    /// `close_notify`.
     AlertReceived(AlertDescription),
     /// Misuse of the API (e.g. writing before the handshake completes).
     InappropriateState,
@@ -422,7 +424,7 @@ impl core::fmt::Display for Error {
             Error::OutputQueued => f.write_str("TLS output is still queued"),
             Error::PeerFlood => f.write_str("TLS peer exceeded receive budget"),
             Error::PeerMisbehaved => f.write_str("invalid TLS peer parameters or record contents"),
-            Error::AlertReceived(a) => write!(f, "received fatal alert: {a:?}"),
+            Error::AlertReceived(a) => write!(f, "the TLS peer ended the connection with an alert: {a:?}"),
             Error::InappropriateState => f.write_str("operation not valid in this state"),
             Error::IllegalParameter => f.write_str("TLS illegal parameter"),
             Error::RecordOverflow => f.write_str("TLS record-size limit exceeded"),
@@ -494,7 +496,7 @@ impl From<super::pki::Fault> for Error {
 }
 
 impl Error {
-    /// The fatal alert that the peer ended the connection with, whether it had read more
+    /// The alert that the peer ended the connection with, whether it had read more
     /// than the first hello ([`AlertReceived`](Self::AlertReceived)) or not
     /// ([`OfferRefused`](Self::OfferRefused)). `None` if the fault was found on this side.
     pub fn peer_alert(&self) -> Option<AlertDescription> {

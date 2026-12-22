@@ -465,16 +465,25 @@ fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
     loop {
         let at = engine.inbound();
         let alert = match engine.records().next_message(at) {
-            Ok(Some(Incoming12::Handshake(msg))) => match engine.handle_handshake(&msg) {
-                Ok(()) => {
-                    engine.records().check_write_error()?;
-                    continue;
+            Ok(Some(Incoming12::Handshake(msg))) => {
+                // Our close_notify went out before the handshake completed:
+                // the flight this message may call for cannot follow it (RFC
+                // 5246 §7.2.1).
+                if engine.records().sent_close_notify && !engine.handshake_completed() {
+                    engine.close(CloseReason::Failed);
+                    return Err(Error::InappropriateState);
                 }
-                Err(e) => {
-                    fail(engine, &e);
-                    return Err(e);
+                match engine.handle_handshake(&msg) {
+                    Ok(()) => {
+                        engine.records().check_write_error()?;
+                        continue;
+                    }
+                    Err(e) => {
+                        fail(engine, &e);
+                        return Err(e);
+                    }
                 }
-            },
+            }
             // `next_message` refuses application data before the
             // handshake completes, so what arrives here is readable.
             Ok(Some(Incoming12::ApplicationData)) => continue,

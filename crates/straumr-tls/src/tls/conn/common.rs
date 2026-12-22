@@ -73,8 +73,13 @@ pub(super) fn drive13<E: Engine13>(engine: &mut E) -> Result<(), Error> {
                 // Our close_notify went out before the handshake completed:
                 // nothing may follow it (RFC 8446 §6.1), so the flight this
                 // message would call for can never be sent and the handshake
-                // can never complete.
-                if engine.core().sent_close_notify() && !engine.handshake_completed() {
+                // can never complete. Behind the peer's Finished no message
+                // calls for one, and a KeyUpdate still has to be followed to
+                // read what the peer answers.
+                if engine.core().sent_close_notify()
+                    && !engine.handshake_completed()
+                    && !engine.core().reads_application()
+                {
                     engine.close(CloseReason::Failed);
                     return Err(Error::InappropriateState);
                 }

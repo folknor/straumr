@@ -76,6 +76,17 @@ impl SignOp for Op {
 /// An end with `identity` that waits for the signature, and the other one. The first is a
 /// server or a client that was asked for its certificate.
 fn suspended(identity: Identity, at_server: bool) -> (Connection, Connection) {
+    let (mut client, mut server) = greeted(identity, at_server);
+    if at_server {
+        return (server, client);
+    }
+    assert!(matches!(server.drive(), Ok(Step::WantWrite)));
+    client.feed(&server.pop().unwrap()).unwrap();
+    (client, server)
+}
+
+/// A client and a server that has its hello.
+fn greeted(identity: Identity, at_server: bool) -> (Connection, Connection) {
     let local = Identity::new(vec![leaf()], SigningKey::Ecdsa(key())).unwrap();
     let (own, other) = if at_server {
         (identity, None)
@@ -95,11 +106,6 @@ fn suspended(identity: Identity, at_server: bool) -> (Connection, Connection) {
     let mut server = Connection::server(&server.build().unwrap());
     let mut client = Connection::client(&client.build().unwrap()).unwrap();
     server.feed(&client.pop().unwrap()).unwrap();
-    if at_server {
-        return (server, client);
-    }
-    assert!(matches!(server.drive(), Ok(Step::WantWrite)));
-    client.feed(&server.pop().unwrap()).unwrap();
     (client, server)
 }
 
@@ -246,6 +252,37 @@ fn a_client_shows_its_certificate_only_with_a_signature() {
             let error = peer.feed(&output).unwrap_err();
             assert_eq!(error, Error::AlertReceived(alert));
         }
+    }
+}
+
+/// A server that gives up behind its Finished is understood, and nobody needs to sign any
+/// more, whether the client hears of it at once or while it waits.
+#[test]
+fn a_server_that_gives_up_withdraws_the_request() {
+    for (at_once, closes) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (identity, asked) = device(Does::Waits);
+        let (mut client, mut server) = greeted(identity, false);
+        if !at_once {
+            client.feed(&server.pop().unwrap()).unwrap();
+            assert!(matches!(client.drive(), Ok(Step::WantSigner(None))));
+        }
+        let alert = if closes {
+            server.close().unwrap();
+            AlertDescription::CloseNotify
+        } else {
+            let alert = AlertDescription::HandshakeFailure;
+            server.abort_with_alert(alert).unwrap();
+            alert
+        };
+        let error = client.feed(&server.pop().unwrap()).unwrap_err();
+        assert_eq!(error, Error::AlertReceived(alert));
+        assert!(client.signature_request().is_none());
+        assert_eq!(asked.load(Ordering::Relaxed), usize::from(!at_once));
+        assert!(matches!(
+            client.pop().unwrap()[..],
+            [] | [20, 3, 3, 0, 1, 1]
+        ));
+        assert!(client.drive().is_err() && !client.is_handshake_complete());
     }
 }
 

@@ -241,8 +241,9 @@ what a peer did. What a peer sends of these all the same is answered so:
 the same. A second request may not follow before an update of the peer
 ([RFC 9846 section 4.7.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3)),
 so until then the call changes this side's key alone. Both roles answer a request
-at once, and further ones, if they sent no application data since, right before
-the next data they send. So there is no telling when a silent peer follows.
+at once, a client not before its own Finished, and further ones, if they sent no application data since, right before
+the next data they send. After its own close_notify, or its last possible update, a side
+follows without an answer. So there is no telling when a silent peer follows.
 
 ## Extended Master Secret
 
@@ -307,6 +308,8 @@ examples and the code responsible for each rule.
 | The path that Windows or macOS chose has only permitted keys and signatures | `../system/path.rs` | `the_operation_is_worked_out_from_the_real_key`, `a_key_that_is_not_permitted_by_name_is_none`, `system_judges_the_issuers_of_the_path` |
 | Offered PSKs, early data and session tickets lead to a full handshake or a refusal | `codec/extension.rs`, `codec/handshake.rs`, `conn/server.rs`, `conn/record13.rs`, both client engines | `an_offered_psk_is_checked_and_passed_over`, `openssl_clients_with_a_psk_get_a_full_handshake`, `the_second_hello_ends_the_early_data`, `skip_early_data_budget_is_bounded`, `unasked_session_tickets_are_dropped`, `client12_refuses_a_session_ticket`, `client_hellos_ask_for_no_tickets` |
 | A client sends its certificate only with its signature, and one that cannot sign says no more than `internal_error` | both client engines, `connection/mod.rs`, `../stream.rs` | `a_client_shows_its_certificate_only_with_a_signature`, `a_client_whose_own_key_fails_shows_no_certificate`, `a_wrong_signature_stays_here`, `a_blocking_handshake_that_is_not_signed_says_so` |
+| Each direction has its own time: a server is read under its application key from its Finished on, also while a client waits for a signature, and what it sent is given out after completion | `conn/client.rs`, `conn/record13.rs`, `conn/common.rs` | `a_server_goes_on_while_the_client_waits_for_a_signature`, `a_server_that_gives_up_withdraws_the_request`, `provide_signature_after_failure_does_not_resurrect_connection` |
+| Nobody who has said goodbye during the handshake sends more of it | `conn/common.rs`, `conn/record12.rs` | `tls12_no_flight_follows_an_early_close_notify`, `a_goodbye_withdraws_the_request` |
 | Ed25519 authenticates nobody | `signature_registry/`, `conn/peer.rs`, `crypto/sign.rs` | `ed25519_is_refused_from_either_role`, `openssl_ed25519_identities_find_no_scheme`, `verifiers_refuse_by_cause` |
 
 Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that

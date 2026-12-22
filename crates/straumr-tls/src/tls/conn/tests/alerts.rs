@@ -416,3 +416,42 @@ fn tls12_server_closes_on_fatal_alert() {
     assert!(server.process_new_packets().is_err());
     assert!(server.write_tls().is_empty() || !server.is_handshaking());
 }
+
+/// RFC 5246 §7.2.1: whoever has said goodbye during the handshake answers no message of it
+/// any more, neither with a flight nor with an alert. TLS 1.3 has this from its own loop.
+#[test]
+fn tls12_no_flight_follows_an_early_close_notify() {
+    let pair = || {
+        let (config, der) = rsa_server12();
+        let config = config.configure(|opts| {
+            opts.client_auth = Some(crate::tls::ClientAuth::new(RootCertStore::new(), false));
+        });
+        let mut roots = RootCertStore::new();
+        roots.add_der(der).unwrap();
+        let mut crng = HmacDrbg::<Sha256>::new(b"early-close-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"early-close-s", b"nonce", &[]);
+        let client = ClientConnection12::new(client_config12(roots), loopback(), &mut crng);
+        (client.unwrap(), ServerConnection12::new(config, srng))
+    };
+    let goodbye = [21, 3, 3, 0, 2, 1, 0];
+
+    let (mut client, mut server) = pair();
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    client.send_close_notify();
+    client.read_tls(&server.write_tls());
+    assert_eq!(client.process_new_packets(), Err(Error::InappropriateState));
+    assert_eq!(client.write_tls(), goodbye);
+    assert!(!client.is_handshaking() && !client.is_handshake_complete());
+
+    let (mut client, mut server) = pair();
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    client.read_tls(&server.write_tls());
+    client.process_new_packets().unwrap();
+    server.send_close_notify();
+    server.read_tls(&client.write_tls());
+    assert_eq!(server.process_new_packets(), Err(Error::InappropriateState));
+    assert_eq!(server.write_tls(), goodbye);
+    assert!(!server.is_handshaking() && !server.is_handshake_complete());
+}

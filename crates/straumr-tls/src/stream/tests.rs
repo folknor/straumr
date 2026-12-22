@@ -48,6 +48,8 @@ struct Pipe {
     broken: bool,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     wakers: [Option<core::task::Waker>; 2],
+    /// A write found no room.
+    refused: bool,
     /// The fatal alert that the peer got.
     alert: Option<AlertDescription>,
 }
@@ -76,6 +78,7 @@ impl Pipe {
             broken: false,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             wakers: [None, None],
+            refused: false,
             alert: None,
         }
     }
@@ -106,6 +109,7 @@ impl Read for Pipe {
 impl Write for Pipe {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.room == 0 {
+            self.refused = true;
             return Err(self.full.into());
         }
         let n = data.len().min(self.room);
@@ -342,8 +346,10 @@ fn an_alert_that_does_not_arrive_changes_nothing() {
         for at_server in [true, false] {
             let (conn, mut pipe) = unsigned(Fault::Refuses, at_server, false);
             (pipe.room, pipe.full) = (conn.pending_output() + 10, full);
-            let error = TlsStream::new(pipe, conn).unwrap_err();
+            let pipe = Lent(Rc::new(RefCell::new(pipe)));
+            let error = TlsStream::new(pipe.clone(), conn).unwrap_err();
             assert!(matches!(Error::of(&error), Some(Error::SignerFailed(_))));
+            assert!(pipe.0.borrow().refused, "all of it was tried");
         }
     }
 }

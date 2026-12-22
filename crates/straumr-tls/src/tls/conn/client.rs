@@ -117,12 +117,6 @@ struct PendingClientFlight {
     /// transcript: a device can be asked to sign in order to refuse on its owner's
     /// behalf, and then the server is not to see who that is.
     certificate: Vec<u8>,
-    /// Negotiated cipher suite.
-    suite: SuiteParams,
-    /// Client / server 1-RTT application secrets, installed once the flight
-    /// finishes.
-    cats: Secret,
-    sats: Secret,
 }
 
 /// A TLS 1.3 client connection.
@@ -305,23 +299,8 @@ impl ClientConnection {
             .map(|h| h.server_secret.as_slice().to_vec())
     }
 
-    /// `client_application_traffic_secret_0`, available after the handshake
-    /// completes.
-    pub fn client_application_traffic_secret_0(&self) -> Option<Vec<u8>> {
-        self.core
-            .traffic()
-            .map(|t| t.write_secret().as_slice().to_vec())
-    }
-
-    /// `server_application_traffic_secret_0`, available after the handshake
-    /// completes.
-    pub fn server_application_traffic_secret_0(&self) -> Option<Vec<u8>> {
-        self.core
-            .traffic()
-            .map(|t| t.read_secret().as_slice().to_vec())
-    }
-
-    /// `exporter_master_secret`, available after the handshake completes.
+    /// `exporter_master_secret`, available once the server's Finished was
+    /// verified. [`Self::tls_exporter`] waits for the end of the handshake.
     pub fn exporter_master_secret(&self) -> Option<Vec<u8>> {
         self.exporter_secret.as_ref().map(|s| s.as_slice().to_vec())
     }
@@ -331,10 +310,9 @@ impl ClientConnection {
     /// `(label, context)`. Returns `Err(InappropriateState)` before the
     /// handshake completes.
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        // The exporter secret is derived before the peer's Finished (and,
-        // on the server, the client's Certificate/CertificateVerify) has
-        // been verified; exporting then would hand out keying material
-        // bound to a handshake that may still fail.
+        // The exporter secret is there once the server's Finished is verified.
+        // Our own flight can still wait for a signature then; exporting would
+        // hand out keying material bound to a handshake that may still fail.
         if !self.is_handshake_complete() {
             return Err(Error::InappropriateState);
         }
@@ -665,13 +643,21 @@ impl ClientConnection {
     /// Removes and returns any received application plaintext.
     #[cfg(test)]
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
-        self.core.take_received()
+        let mut out = Vec::new();
+        self.take_received_into(&mut out);
+        out
     }
 
     /// [`take_received_plaintext`](Self::take_received_plaintext) appending
     /// to `out`; returns the count. Into an empty `out` the buffers trade
     /// places, so nothing allocates.
+    ///
+    /// A server can send data right behind its Finished. It is kept back until
+    /// the handshake has completed, for which a signature of ours can be missing.
     pub fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        if !self.is_handshake_complete() {
+            return 0;
+        }
         self.core.take_received_into(out)
     }
 
@@ -680,6 +666,9 @@ impl ClientConnection {
         self.core.send_close_notify();
         // The rest of a flight that waits for a signature could not follow it.
         self.pending_flight = None;
+        if !self.is_handshake_complete() {
+            self.exporter_secret = None;
+        }
         if self.core.received_close_notify() {
             self.close(CloseReason::Graceful);
         }
@@ -698,18 +687,21 @@ impl ClientConnection {
         drive13(self)
     }
 
-    /// Parks the engine in [`State::Closed`] for good. A suspended mTLS
-    /// flight (`pending_flight`, holding the 1-RTT application secrets) is
+    /// Parks the engine in [`State::Closed`] for good. If the handshake had not
+    /// completed, the application secrets go and so does any data that came
+    /// early. A suspended mTLS flight (`pending_flight`) is
     /// dropped with it: left in place, a later
     /// [`provide_signature`](Self::provide_signature) would emit
     /// CertificateVerify + Finished, install the application keys and mark
     /// the handshake complete on a connection that had already failed.
     fn close(&mut self, reason: CloseReason) {
+        let completed = self.is_handshake_complete();
+        if !completed {
+            self.core.abandon();
+            self.exporter_secret = None;
+        }
         if !matches!(self.state, State::Closed(_)) {
-            self.state = State::Closed(Closed {
-                reason,
-                completed: self.is_handshake_complete(),
-            });
+            self.state = State::Closed(Closed { reason, completed });
         }
         self.pending_flight = None;
     }
@@ -724,19 +716,21 @@ impl ClientConnection {
             State::WaitCertificate => self.on_certificate(msg_type, body, msg),
             State::WaitCertificateVerify => self.on_certificate_verify(msg_type, body, msg),
             State::WaitFinished => self.on_finished(msg_type, body, msg),
-            // Suspended mid-flight awaiting our own external signature; the peer
-            // must not be sending anything yet.
-            State::AwaitingCertVerifySignature => Err(Error::UnexpectedMessage),
-            State::Connected => self.on_post_handshake(msg_type, body),
+            // The server does not know that we wait for our own signature, and is
+            // past its Finished.
+            State::AwaitingCertVerifySignature | State::Connected => {
+                self.on_post_handshake(msg_type, body)
+            }
             State::Closed(_) => Err(Error::UnexpectedMessage),
         }
     }
 
-    /// Handles post-handshake messages (RFC 8446 §4.6).
+    /// Handles the messages behind the server's Finished (RFC 8446 §4.6).
     ///
     /// * `NewSessionTicket` (type 4) is checked and dropped. This client asks
     ///   for none, but some servers send them all the same, and nothing here
-    ///   resumes a session.
+    ///   resumes a session. A client that does not is to ignore them (RFC 9846
+    ///   §4.7.1), also one that comes before our own Finished.
     /// * `KeyUpdate` (type 24) rolls the read key forward and, if requested,
     ///   the write key plus an outgoing reply (`update_not_requested`).
     /// * Anything else fails with `unexpected_message`.
@@ -1240,10 +1234,9 @@ impl ClientConnection {
         let th = self.core.transcript.current_hash();
         crate::tls::crypto::verify_finished(suite.hash, shts, th.as_slice(), body)?;
         self.core.transcript.update(raw);
-        // RFC 8446 §5: no middlebox CCS after the peer's Finished, also
-        // while our own flight waits for an external signature; the
-        // Finished must have ended its record before that pause.
-        self.core.peer_finished()?;
+        // The next record has another key, so the Finished must have ended this
+        // one. Asked here, before anybody is told the secrets that follow.
+        self.core.require_handshake_boundary()?;
 
         // Derive the application traffic secrets over Hash(CH..server
         // Finished). Borrow ks just long enough to compute, then drop so
@@ -1272,8 +1265,17 @@ impl ClientConnection {
         }
         self.exporter_secret = Some(ems);
 
+        // The server writes under its application key from here on, whether or
+        // not our own flight has to wait. The handshake's negotiated inbound
+        // limit is carried across the key change.
+        let inbound_limit = self.core.record_size_limits().1;
+        let read = suite.crypter(&sats);
+        let traffic = TrafficSecrets::before_our_finished(suite, sats, cats);
+        self.core
+            .install_application(read, inbound_limit, traffic)?;
+
         if !self.cert_request_received {
-            return self.finish_client_flight(suite, cats, sats);
+            return self.finish_client_flight();
         }
         // RFC 8446 §4.4.3: the scheme MUST be one the CertificateRequest
         // offered. Without a certificate, or with a key that can sign under
@@ -1281,7 +1283,7 @@ impl ClientConnection {
         // out, without a CertificateVerify, and the server's policy decides.
         let Some(scheme) = self.client_cert_scheme() else {
             self.core.emit_handshake(&certificate_message(&[]));
-            return self.finish_client_flight(suite, cats, sats);
+            return self.finish_client_flight();
         };
         let identity = self.config.common.identity.as_deref();
         let identity = identity.ok_or(Error::InappropriateState)?;
@@ -1292,9 +1294,6 @@ impl ClientConnection {
             scheme,
             content: certificate_verify_content(false, th.as_slice()),
             certificate,
-            suite,
-            cats,
-            sats,
         };
         if matches!(identity.key, SigningKey::External { .. }) {
             self.pending_flight = Some(flight);
@@ -1309,13 +1308,13 @@ impl ClientConnection {
             self.signing_seed.take(),
             ProtocolVersion::TLSv1_3,
         )?;
-        self.finish_signed_flight(flight, &signature)
+        self.finish_signed_flight(&flight, &signature)
     }
 
     /// The only place where our certificate is sent: with the signature that goes with it.
     fn finish_signed_flight(
         &mut self,
-        flight: PendingClientFlight,
+        flight: &PendingClientFlight,
         signature: &[u8],
     ) -> Result<(), Error> {
         self.core.emit_handshake(&flight.certificate);
@@ -1325,18 +1324,14 @@ impl ClientConnection {
             with_len_u16(b, |s| s.extend_from_slice(signature));
         });
         self.core.emit_handshake(&msg);
-        self.finish_client_flight(flight.suite, flight.cats, flight.sats)
+        self.finish_client_flight()
     }
 
-    /// The end of every client flight: the client `Finished`, and the 1-RTT
-    /// application keys.
-    fn finish_client_flight(
-        &mut self,
-        suite: SuiteParams,
-        cats: Secret,
-        sats: Secret,
-    ) -> Result<(), Error> {
+    /// The end of every client flight: the client `Finished`, and our 1-RTT
+    /// application key.
+    fn finish_client_flight(&mut self) -> Result<(), Error> {
         let hs = self.hs.as_ref().ok_or(Error::InappropriateState)?;
+        let suite = hs.suite;
         let chts = &hs.client_secret;
         let th_for_cfin = self.core.transcript.current_hash();
         let verify_data = finished_verify_data(suite.hash, chts, th_for_cfin.as_slice());
@@ -1346,20 +1341,11 @@ impl ClientConnection {
         // The flight - CertificateVerify, Finished - must be queued before
         // the handshake may count as complete.
         self.core.check_write_error()?;
-
-        // Carry the handshake's negotiated inbound limit across the key change.
-        let inbound_limit = self.core.record_size_limits().1;
-        self.core.set_write(suite.crypter(&cats));
-        let read = suite.crypter(&sats);
-        self.core.install_application(
-            read,
-            inbound_limit,
-            TrafficSecrets::new(suite, sats, cats),
-        )?;
         // No further transcript hash is needed, so stop buffering handshake
         // bytes: post-handshake `KeyUpdate` traffic must not grow the heap for
         // the life of the connection.
         self.core.transcript.seal();
+        self.core.open_application_write()?;
         self.state = State::Connected;
         Ok(())
     }
@@ -1387,7 +1373,7 @@ impl ClientConnection {
         identity
             .ok_or(Error::InappropriateState)?
             .check_own_signature(flight.scheme, &flight.content, signature)?;
-        self.finish_signed_flight(flight, signature)
+        self.finish_signed_flight(&flight, signature)
     }
 
     /// Test hook: what a suspended flight begins with, for a server that is to be forged
@@ -2342,47 +2328,108 @@ mod tests {
         }
     }
 
+    const CLIENT_HANDSHAKE: [u8; 32] = [0x44; 32];
+    const CLIENT_APPLICATION: [u8; 32] = [0x11; 32];
+    const SERVER_APPLICATION: [u8; 32] = [0x22; 32];
+
+    /// One direction of a peer that follows its key updates.
+    struct Direction {
+        secret: Secret,
+        crypter: crate::tls::crypto::RecordCrypter,
+    }
+    impl Direction {
+        fn new(secret: Secret) -> Self {
+            let suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap();
+            Self {
+                crypter: suite.crypter(&secret),
+                secret,
+            }
+        }
+        fn step(&mut self) {
+            *self = Self::new(crate::tls::crypto::next_traffic_secret(
+                HashAlg::Sha256,
+                &self.secret,
+            ));
+        }
+        fn seal(&mut self, ct: ContentType, content: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            self.crypter.encrypt_into(ct, content, &mut out).unwrap();
+            out
+        }
+        fn key_update(&mut self, ask: u8) -> Vec<u8> {
+            let out = self.seal(ContentType::Handshake, &[24, 0, 0, 1, ask]);
+            self.step();
+            out
+        }
+        /// Takes one record off `wire`.
+        fn open(&mut self, wire: &mut Vec<u8>) -> (ContentType, Vec<u8>) {
+            let header: [u8; 5] = wire[..5].try_into().unwrap();
+            let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            let mut record: Vec<u8> = wire.drain(..5 + len).skip(5).collect();
+            let (ct, end) = self.crypter.decrypt_in_place(&header, &mut record).unwrap();
+            record.truncate(end);
+            (ct, record)
+        }
+    }
+
+    /// A client that waits for a signature, behind the Finished of a server.
+    fn awaiting_signature(seed: &[u8]) -> (ClientConnection, Direction) {
+        let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
+        let scheme = SignatureScheme(0x0403);
+        let own =
+            crate::tls::opts::EngineIdentity::with_external(vec![vec![0x30, 0]], vec![scheme]);
+        let mut client = ClientConnection::new(
+            ClientConfig::trusting(RootCertStore::new())
+                .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(own))),
+            host("h"),
+            &mut rng,
+        )
+        .unwrap();
+        let _ = client.write_tls();
+        // Just enough handshake state for `finish_client_flight` to run.
+        client.core.transcript.set_alg(HashAlg::Sha256);
+        let suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap();
+        let server_secret = Secret::new(&[0x55; 32]);
+        let core = &mut client.core;
+        core.set_write(suite.crypter(&Secret::new(&CLIENT_HANDSHAKE)));
+        core.install_handshake_read(suite.crypter(&server_secret), None)
+            .unwrap();
+        let (sats, cats) = (
+            Secret::new(&SERVER_APPLICATION),
+            Secret::new(&CLIENT_APPLICATION),
+        );
+        core.install_application(
+            suite.crypter(&sats),
+            None,
+            TrafficSecrets::before_our_finished(suite, sats, cats),
+        )
+        .unwrap();
+        client.hs = Some(HandshakeKeys {
+            suite,
+            ks: KeySchedule::new(HashAlg::Sha256),
+            client_secret: Secret::new(&CLIENT_HANDSHAKE),
+            server_secret,
+        });
+        client.exporter_secret = Some(Secret::new(&[0x66; 32]));
+        client.state = State::AwaitingCertVerifySignature;
+        client.pending_flight = Some(PendingClientFlight {
+            scheme,
+            content: alloc::vec![0x20; 64],
+            certificate: certificate_message(&[]),
+        });
+        assert!(client.pending_signature().is_some());
+        let server = Direction::new(Secret::new(&SERVER_APPLICATION));
+        (client, server)
+    }
+
     /// A client parked in `AwaitingCertVerifySignature` (external mTLS
-    /// signer) keeps the 1-RTT secrets in `pending_flight`. A fatal error or
-    /// alert used to close the connection but leave that flight in place, so
+    /// signer) keeps the rest of its flight in `pending_flight`. A fatal error
+    /// or alert used to close the connection but leave that flight in place, so
     /// a later `provide_signature` emitted CertificateVerify + Finished,
     /// installed application keys and reported the handshake complete on a
-    /// dead connection. It must now refuse and emit nothing.
+    /// dead connection. It must refuse and emit nothing.
     #[test]
     fn provide_signature_after_failure_does_not_resurrect_connection() {
-        let suspended = |seed: &[u8]| {
-            let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
-            let scheme = SignatureScheme(0x0403);
-            let own =
-                crate::tls::opts::EngineIdentity::with_external(vec![vec![0x30, 0]], vec![scheme]);
-            let mut client = ClientConnection::new(
-                ClientConfig::trusting(RootCertStore::new())
-                    .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(own))),
-                host("h"),
-                &mut rng,
-            )
-            .unwrap();
-            let _ = client.write_tls();
-            // Just enough handshake state for `finish_client_flight` to run.
-            client.core.transcript.set_alg(HashAlg::Sha256);
-            client.hs = Some(HandshakeKeys {
-                suite: lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap(),
-                ks: KeySchedule::new(HashAlg::Sha256),
-                client_secret: Secret::new(&[0x44; 32]),
-                server_secret: Secret::new(&[0x55; 32]),
-            });
-            client.state = State::AwaitingCertVerifySignature;
-            client.pending_flight = Some(PendingClientFlight {
-                scheme: SignatureScheme(0x0403),
-                content: alloc::vec![0x20; 64],
-                certificate: certificate_message(&[]),
-                suite: lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap(),
-                cats: Secret::new(&[0x11; 32]),
-                sats: Secret::new(&[0x22; 32]),
-            });
-            assert!(client.pending_signature().is_some());
-            client
-        };
         let check_dead = |client: &mut ClientConnection, expected| {
             assert!(client.pending_signature().is_none());
             assert!(matches!(
@@ -2397,49 +2444,133 @@ mod tests {
                 }) if reason == expected
             ));
             assert!(client.send_application_data(b"x").is_err());
+            assert!(client.core.is_abandoned() && client.exporter_secret.is_none());
+            assert!(client.write_tls().is_empty(), "nothing may be emitted");
         };
 
-        // Fatal alert from the peer (handshake_failure).
-        let mut client = suspended(b"sig-after-alert");
-        client.read_tls(&[21, 3, 3, 0, 2, 2, 40]);
-        assert!(matches!(
-            client.process_new_packets(),
-            Err(Error::AlertReceived(AlertDescription::HandshakeFailure))
-        ));
-        let _ = client.write_tls();
-        check_dead(
-            &mut client,
-            CloseReason::PeerAlert(AlertDescription::HandshakeFailure),
-        );
-        assert!(client.write_tls().is_empty(), "nothing may be emitted");
+        // A fatal alert of the peer, and a close_notify before completion. Data
+        // that came before them is lost.
+        for alert in [
+            AlertDescription::HandshakeFailure,
+            AlertDescription::CloseNotify,
+        ] {
+            let (mut client, mut server) = awaiting_signature(b"sig-after-alert");
+            client.read_tls(&server.seal(ContentType::ApplicationData, b"early"));
+            client.read_tls(&server.key_update(0));
+            client.read_tls(&server.seal(ContentType::Alert, &[2, alert.as_u8()]));
+            let error = client.process_new_packets().unwrap_err();
+            assert_eq!(error, Error::AlertReceived(alert));
+            check_dead(&mut client, CloseReason::PeerAlert(alert));
+            assert!(client.take_received_plaintext().is_empty());
+            assert_eq!(client.peer_key_updates(), 1);
+        }
 
-        // Pre-completion close_notify.
-        let mut client = suspended(b"sig-after-close");
-        client.read_tls(&[21, 3, 3, 0, 2, 1, 0]);
-        assert!(client.process_new_packets().is_err());
-        let _ = client.write_tls();
-        check_dead(
-            &mut client,
-            CloseReason::PeerAlert(AlertDescription::CloseNotify),
-        );
-
-        // A local protocol error (`fail()`): the peer sends a handshake
-        // message while our flight is suspended.
-        let mut client = suspended(b"sig-after-fail");
-        client.read_tls(&[22, 3, 3, 0, 4, 20, 0, 0, 0]);
+        // A local protocol error (`fail()`): the peer sends a message of the
+        // handshake once more while our flight is suspended.
+        let (mut client, mut server) = awaiting_signature(b"sig-after-fail");
+        client.read_tls(&server.seal(ContentType::Handshake, &[20, 0, 0, 0]));
         assert!(matches!(
             client.process_new_packets(),
             Err(Error::UnexpectedMessage)
         ));
         let _ = client.write_tls(); // the fatal alert
         check_dead(&mut client, CloseReason::Failed);
-        assert!(client.write_tls().is_empty(), "nothing may be emitted");
 
         // Control: while genuinely suspended, the signature is accepted. No key is known for
         // this identity, so nobody asks whose it is.
-        let mut client = suspended(b"sig-live");
+        let (mut client, _) = awaiting_signature(b"sig-live");
         assert!(client.provide_signature(&[0x33; 64]).is_ok());
         assert!(client.is_handshake_complete());
+    }
+
+    /// The server is past its Finished and uses its application keys, which it may update,
+    /// while the client still waits for a signature. The two directions do not disturb each
+    /// other, and nothing the server sent is seen before the handshake is complete.
+    #[test]
+    fn a_server_goes_on_while_the_client_waits_for_a_signature() {
+        let waiting = || {
+            let (mut client, mut server) = awaiting_signature(b"half-rtt");
+            let before = client.pending_signature();
+            client.read_tls(&server.seal(ContentType::ApplicationData, b"one "));
+            client.read_tls(&server.key_update(1));
+            client.read_tls(&server.seal(ContentType::ApplicationData, b"two "));
+            // Half of another update.
+            client.read_tls(&server.seal(ContentType::Handshake, &[24, 0]));
+            client.process_new_packets().unwrap();
+            assert_eq!(client.pending_signature(), before);
+            assert!(client.take_received_plaintext().is_empty());
+            for early in [
+                client.send_application_data(b"x"),
+                client.request_key_update(),
+            ] {
+                assert_eq!(early, Err(Error::InappropriateState));
+            }
+            assert!(client.write_tls().is_empty());
+            (client, server)
+        };
+
+        let (mut client, mut server) = waiting();
+        client.provide_signature(&[0x33; 64]).unwrap();
+        let mut wire = client.write_tls();
+        let mut handshake = Direction::new(Secret::new(&CLIENT_HANDSHAKE));
+        for message in [11, 15, 20] {
+            let (ct, body) = handshake.open(&mut wire);
+            assert_eq!((ct, body[0]), (ContentType::Handshake, message));
+        }
+        // The one answer that is owed, under the first application key.
+        let mut ours = Direction::new(Secret::new(&CLIENT_APPLICATION));
+        let answer = (ContentType::Handshake, vec![24, 0, 0, 1, 0]);
+        assert_eq!(ours.open(&mut wire), answer);
+        ours.step();
+        assert!(wire.is_empty());
+        assert_eq!(client.take_received_plaintext(), b"one two ");
+
+        client.read_tls(&server.seal(ContentType::Handshake, &[0, 1, 0]));
+        server.step();
+        client.read_tls(&server.seal(ContentType::ApplicationData, b"three"));
+        client.process_new_packets().unwrap();
+        assert_eq!(client.take_received_plaintext(), b"three");
+        assert_eq!(
+            (client.peer_key_updates(), client.sent_key_updates()),
+            (2, 1)
+        );
+        client.send_application_data(b"four").unwrap();
+        let mut wire = client.write_tls();
+        let data = (ContentType::ApplicationData, b"four".to_vec());
+        assert_eq!(ours.open(&mut wire), data);
+        assert!(wire.is_empty());
+
+        // Given up: one alert under the handshake key, and the data is gone.
+        let (mut client, _) = waiting();
+        client.abort(AlertDescription::InternalError);
+        let mut wire = client.write_tls();
+        let mut handshake = Direction::new(Secret::new(&CLIENT_HANDSHAKE));
+        let alert = (ContentType::Alert, vec![2, 80]);
+        assert_eq!(handshake.open(&mut wire), alert);
+        assert!(wire.is_empty() && client.take_received_plaintext().is_empty());
+        assert!(client.core.is_abandoned());
+
+        // Closed: the client still follows the server as far as its last alert, and keeps
+        // and answers nothing.
+        let (mut client, mut server) = waiting();
+        // As much as is kept for a reader. It must not hold up what follows.
+        client.core.io.app_in = vec![0; crate::tls::limits::MAX_PENDING_PLAINTEXT];
+        client.send_close_notify();
+        let mut wire = client.write_tls();
+        let mut handshake = Direction::new(Secret::new(&CLIENT_HANDSHAKE));
+        let goodbye = (ContentType::Alert, vec![1, 0]);
+        assert_eq!(handshake.open(&mut wire), goodbye);
+        assert!(client.exporter_secret.is_none());
+        client.read_tls(&server.seal(ContentType::Handshake, &[0, 1, 1]));
+        server.step();
+        client.read_tls(&server.seal(ContentType::ApplicationData, b"three"));
+        client.process_new_packets().unwrap();
+        assert!(client.core.io.app_in.is_empty());
+        client.read_tls(&server.seal(ContentType::Alert, &[1, 0]));
+        let error = client.process_new_packets().unwrap_err();
+        assert_eq!(error, Error::AlertReceived(AlertDescription::CloseNotify));
+        assert!(wire.is_empty() && client.write_tls().is_empty());
+        assert!(client.take_received_plaintext().is_empty());
     }
 
     /// A HelloRetryRequest cookie is echoed verbatim in CH2, so an

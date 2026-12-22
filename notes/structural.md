@@ -20,6 +20,20 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ---
 
+## TLS
+
+## STR-875 - A stream that waits for a signer does not hear its peer
+
+`shake_hands` in `straumr-tls/src/stream.rs` and both handshakes in `stream/asynchronous.rs` wait for
+the signer alone, and leave the transport unread. A device can take as long as its owner needs to
+find it. If the peer gives up meanwhile, or its timeout ends the connection, nobody notices until
+the device has answered, and the owner is asked for a signature that no one wants. A read timeout of
+a blocking transport does not end the wait either. The engine itself is ready for it: fed with an
+alert that ends the connection it withdraws the request and drops the operation of the signer. Move: the asynchronous
+drivers poll the transport beside the signer. A blocking one can only do that where the readiness
+is a descriptor and so is the transport, or look at the transport between slices of the wait, for
+which it would have to be non-blocking. From reading.
+
 ## Channels, locks and wakes
 
 ## STR-795 - Require the event-listener that wakes outside its lock, once there is one

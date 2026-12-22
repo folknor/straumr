@@ -59,18 +59,17 @@ enum ReadEpoch {
     /// Otherwise what is left of the budget goes on into the handshake epoch.
     Plaintext { skip: Option<usize> },
     /// The peer's handshake traffic key. Application data is refused: the
-    /// peer is not authenticated. `peer_finished` is set once its Finished
-    /// was verified, after which no `change_cipher_spec` may arrive.
+    /// peer is not authenticated. Its verified Finished ends this epoch.
     Handshake {
         crypter: RecordCrypter,
         skip: Option<usize>,
-        peer_finished: bool,
         inbound_limit: Option<crate::tls::RecordSizeLimit>,
         // The client learns the result only inside EncryptedExtensions.
         // Cover every record used to reassemble it, including padding.
         largest: usize,
     },
-    /// The peer's application traffic key, stepped by each `KeyUpdate`.
+    /// The peer's application traffic key, stepped by each `KeyUpdate`. The
+    /// peer uses it right behind its Finished, wherever our own flight is.
     /// `inbound_limit` is the `record_size_limit` we advertised and the peer
     /// acknowledged: the largest `TLSInnerPlaintext` (content + type byte +
     /// padding) a record may carry. It survives `KeyUpdate`.
@@ -124,11 +123,7 @@ impl ReadEpoch {
     fn ccs_allowed(&self) -> bool {
         matches!(
             self,
-            ReadEpoch::Plaintext { .. }
-                | ReadEpoch::Handshake {
-                    peer_finished: false,
-                    ..
-                }
+            ReadEpoch::Plaintext { .. } | ReadEpoch::Handshake { .. }
         )
     }
 
@@ -150,6 +145,11 @@ pub(crate) struct TrafficSecrets {
     suite: SuiteParams,
     read: Secret,
     write: Secret,
+    /// Our Finished is out and the record layer writes under `write`. A client
+    /// that waits for a signature reads in the application epoch already and
+    /// still writes under its handshake key: until this is set there is no
+    /// application data and no `KeyUpdate` of ours.
+    write_installed: bool,
     /// Length of the current run of back-to-back `KeyUpdate`s from the
     /// peer (see `MAX_CONSECUTIVE_KEY_UPDATES`); reset by any other record
     /// under the key an update retires.
@@ -160,7 +160,8 @@ pub(crate) struct TrafficSecrets {
     /// RFC 9846 §4.7.3: the peer sent `KeyUpdate(update_requested)` and we
     /// owe it a `KeyUpdate` of our own "prior to sending [our] next
     /// Application Data record", one however many requests arrived. It goes out
-    /// at the end of the processing drain, or, if we have answered already since
+    /// at the end of the processing drain, at a client not before its own
+    /// Finished, or, if we have answered already since
     /// our last application record, only right before the next one. So whoever
     /// is silent answers once. With an answer for each request a peer could make
     /// us queue output without bound while it never reads, and our updates,
@@ -176,11 +177,22 @@ pub(crate) struct TrafficSecrets {
 }
 
 impl TrafficSecrets {
+    /// For a server, which writes under `write` since its own Finished.
     pub(crate) fn new(suite: SuiteParams, read: Secret, write: Secret) -> Self {
+        TrafficSecrets {
+            write_installed: true,
+            ..Self::before_our_finished(suite, read, write)
+        }
+    }
+
+    /// For a client, whose Finished comes after that of its peer. See
+    /// [`ConnectionCore::open_application_write`].
+    pub(crate) fn before_our_finished(suite: SuiteParams, read: Secret, write: Secret) -> Self {
         TrafficSecrets {
             suite,
             read,
             write,
+            write_installed: false,
             consecutive: 0,
             received: 0,
             sent: 0,
@@ -192,15 +204,7 @@ impl TrafficSecrets {
 
     /// Whether an answer is owed that does not wait for application data.
     fn reply_is_due(&self) -> bool {
-        self.reply_pending && !self.answered
-    }
-
-    pub(crate) fn read_secret(&self) -> &Secret {
-        &self.read
-    }
-
-    pub(crate) fn write_secret(&self) -> &Secret {
-        &self.write
+        self.write_installed && self.reply_pending && !self.answered
     }
 
     pub(crate) fn received(&self) -> u64 {
@@ -346,7 +350,6 @@ impl ConnectionCore {
                 self.read = ReadEpoch::Handshake {
                     crypter,
                     skip,
-                    peer_finished: false,
                     largest: 0,
                     inbound_limit,
                 };
@@ -377,28 +380,14 @@ impl ConnectionCore {
         Ok(())
     }
 
-    /// The peer's Finished was verified. RFC 8446 §5 ends the middlebox
-    /// window here, and the next key change follows it, so the message must
-    /// have ended its record (checked now, before any pause for an external
-    /// signature).
-    pub(crate) fn peer_finished(&mut self) -> Result<(), Error> {
-        self.require_handshake_boundary()?;
-        match &mut self.read {
-            ReadEpoch::Handshake { peer_finished, .. } => {
-                *peer_finished = true;
-                Ok(())
-            }
-            _ => Err(Error::InappropriateState),
-        }
-    }
-
-    /// Moves the read side to the application epoch: `read` opens the
-    /// peer's next record, application plaintext is delivered from now on,
-    /// `inbound_limit` (our negotiated RFC 8449 limit) is enforced, and
-    /// `traffic` takes over `KeyUpdate`. The write key must already be the
-    /// one `traffic.write` derives - the client installs it just before,
-    /// the server at its own Finished - and is not reinstalled, so its
-    /// sequence number carries on.
+    /// The peer's Finished was verified, which moves the read side to the
+    /// application epoch: `read` opens the peer's next record, application
+    /// plaintext is taken in from now on, no `change_cipher_spec` is (RFC 8446
+    /// §5), `inbound_limit` (our negotiated RFC 8449 limit) is enforced, and
+    /// `traffic` takes over `KeyUpdate`. The write side is not touched: the one
+    /// of a server is there since its own Finished, with a sequence number that
+    /// carries on, and a client gets to it in
+    /// [`open_application_write`](Self::open_application_write).
     pub(crate) fn install_application(
         &mut self,
         read: RecordCrypter,
@@ -406,7 +395,7 @@ impl ConnectionCore {
         traffic: TrafficSecrets,
     ) -> Result<(), Error> {
         self.require_handshake_boundary()?;
-        if self.write.is_none() {
+        if self.write.is_none() || !matches!(self.read, ReadEpoch::Handshake { .. }) {
             return Err(Error::InappropriateState);
         }
         self.read = ReadEpoch::Application {
@@ -415,6 +404,51 @@ impl ConnectionCore {
         };
         self.traffic = Some(traffic);
         Ok(())
+    }
+
+    /// Our Finished is queued: everything of ours that follows goes out under the
+    /// application key, first of all the answer to a `KeyUpdate` that asked for
+    /// one in the meantime. The read side has its own time and stays as it is,
+    /// half a message of the peer included. This happens once, since the key
+    /// would start again with the same nonces.
+    pub(crate) fn open_application_write(&mut self) -> Result<(), Error> {
+        let traffic = self.traffic.as_mut().ok_or(Error::InappropriateState)?;
+        if core::mem::replace(&mut traffic.write_installed, true) {
+            return Err(Error::InappropriateState);
+        }
+        self.write = Some(traffic.suite.crypter(&traffic.write));
+        self.discharge_key_update_reply()?;
+        self.check_write_error()
+    }
+
+    /// Whether the peer's Finished was verified, so that what it sends is no
+    /// longer about the handshake.
+    pub(super) fn reads_application(&self) -> bool {
+        matches!(self.read, ReadEpoch::Application { .. })
+    }
+
+    /// The handshake ends without completing. What the peer sent behind its
+    /// Finished is never handed out, and nothing needs the traffic secrets. The
+    /// counts of key updates are still reported.
+    pub(super) fn abandon(&mut self) {
+        self.io.app_in = Vec::new();
+        if let Some(traffic) = &mut self.traffic {
+            traffic.read = Secret::new(&[]);
+            traffic.write = Secret::new(&[]);
+        }
+    }
+
+    /// Whether [`abandon`](Self::abandon) left nothing behind.
+    #[cfg(test)]
+    pub(super) fn is_abandoned(&self) -> bool {
+        let secrets = |t: &TrafficSecrets| [&t.read, &t.write].map(|s| s.as_slice().len());
+        self.io.app_in.is_empty() && self.traffic.as_ref().map(secrets) == Some([0, 0])
+    }
+
+    /// Whether data of the peer has a reader: the handshake is complete, or can
+    /// still be.
+    fn delivers(&self) -> bool {
+        !self.sent_close_notify || self.traffic.as_ref().is_some_and(|t| t.write_installed)
     }
 
     /// Whether the "skip rejected early data" window is still open (test and
@@ -549,7 +583,8 @@ impl ConnectionCore {
     /// keys exist; `Err(TooManyRecords)` if a record could not be protected
     /// - the bytes were NOT transmitted.
     pub(crate) fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.sent_close_notify || self.traffic.is_none() {
+        let open = |traffic: &TrafficSecrets| traffic.write_installed;
+        if self.sent_close_notify || !self.traffic.as_ref().is_some_and(open) {
             return Err(Error::InappropriateState);
         }
         self.check_write_error()?;
@@ -596,7 +631,7 @@ impl ConnectionCore {
     }
 
     /// Answers, with one `KeyUpdate`, every request of the drain that just
-    /// ended, unless we have answered since our last application record: then
+    /// ended, unless our own Finished is still to come or we have answered since our last application record: then
     /// the next one is preceded by the answer.
     pub(super) fn discharge_key_update_reply(&mut self) -> Result<(), Error> {
         if self
@@ -651,6 +686,9 @@ impl ConnectionCore {
     /// new key is installed only once the message is queued.
     fn emit_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
         let traffic = self.traffic.as_ref().ok_or(Error::InappropriateState)?;
+        if !traffic.write_installed {
+            return Err(Error::InappropriateState);
+        }
         if traffic.sent >= MAX_SENT_KEY_UPDATES {
             return Err(Error::TooManyRecords);
         }
@@ -784,6 +822,10 @@ impl ConnectionCore {
     pub(crate) fn send_close_notify(&mut self) {
         if !self.sent_close_notify {
             self.sent_close_notify = true;
+            if !self.delivers() {
+                // It would only be in the way of the peer's answer.
+                self.io.app_in = Vec::new();
+            }
             if let Some(traffic) = self.traffic.as_mut() {
                 traffic.reply_pending = false;
             }
@@ -1103,7 +1145,11 @@ impl ConnectionCore {
                         self.io
                             .budget
                             .account(self.io.app_in.len(), content.len())?;
-                        self.io.app_in.extend_from_slice(content);
+                        // A handshake that we closed never completes, so
+                        // nobody will ever collect this.
+                        if self.delivers() {
+                            self.io.app_in.extend_from_slice(content);
+                        }
                     }
                     // The handshake has not completed: the peer is not
                     // authenticated (under mTLS it may not have sent
@@ -1150,7 +1196,7 @@ mod tests {
 
     /// A core in the application epoch, reading and writing under `secret`.
     fn application_core(secret: &Secret) -> ConnectionCore {
-        let mut core = ConnectionCore::new_client();
+        let mut core = handshake_reader(secret);
         core.set_write(crypter(secret));
         let suite = crate::tls::crypto::lookup_suite(crate::tls::codec::CipherSuite(0x1301))
             .expect("TLS_AES_128_GCM_SHA256");
@@ -1545,8 +1591,7 @@ mod tests {
     }
 
     /// RFC 8446 §5: no `change_cipher_spec` after the peer's verified
-    /// Finished - also while the engine waits for its own external
-    /// signature, before the application keys are in.
+    /// Finished.
     #[test]
     fn ccs_after_peer_finished_is_unexpected() {
         let secret = Secret::new(&[0x55u8; 32]);
@@ -1554,7 +1599,7 @@ mod tests {
         let ccs = [20u8, 3, 3, 0, 1, 1];
         core.read_tls(&ccs);
         assert!(matches!(core.next_message(), Ok(None)));
-        core.peer_finished().unwrap();
+        let mut core = application_core(&secret);
         core.read_tls(&ccs);
         assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
     }
