@@ -2,16 +2,15 @@
 //! chain, raw public key or client chain trusted, and the caller's
 //! verifier hook. The record layer and handshake drivers call these checks.
 //!
-//! The engines keep their own mode decisions (verification off, whether a raw
-//! public key was negotiated, the TLS 1.2 key/suite and curve checks, which
-//! CRLs are in effect); this module owns the verification steps those modes
-//! share, so the engines and resumption run the same sequence.
+//! Both client engines collect a server's evidence unjudged and hand it to
+//! [`judge_server`] with the message that proves possession of the leaf key,
+//! so both versions run one sequence of checks.
 
 use crate::signature_registry::SignaturePolicy;
-use crate::tls::Error;
-use crate::tls::config::NameCheck;
+use crate::tls::config::{ChainStatus, NameCheck};
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
-use crate::tls::pki::{CrlStore, LeafIssuer, RootCertStore};
+use crate::tls::pki::{CrlStore, RootCertStore};
+use crate::tls::{CertType, Error};
 use crate::x509::{AnyPublicKey, Certificate, Time};
 use alloc::vec::Vec;
 
@@ -24,26 +23,23 @@ pub(crate) struct Trust<'a> {
     pub(crate) policy: &'a SignaturePolicy,
 }
 
-/// A server chain that passed path validation and, unless exempt, the name
-/// check.
-pub(crate) struct VerifiedServer {
-    serial: crate::x509::SerialNumber,
-    pub(crate) key: AnyPublicKey,
-    issuer: LeafIssuer,
-}
-
-/// Validates a server's chain for [`ChainPurpose::Server`] at `time` and
-/// matches its leaf against `name`, unless `check` exempts it: the one sequence the TLS 1.3 and 1.2
-/// clients and resumption share. A stapled OCSP response is checked
-/// separately ([`VerifiedServer::check_staple`]), since TLS 1.2 receives it
-/// in a later message.
+/// Validates a server's chain for [`ChainPurpose::Server`], matches its leaf
+/// against `name` unless `check` exempts it, and checks the stapled OCSP
+/// response if there is one, all at `time`: the one sequence live handshakes
+/// and resumption share. Returns the leaf key.
+///
+/// The staple is checked against the leaf's issuer within the validated path
+/// (the matched anchor when the leaf anchors directly), never the peer's
+/// `chain[1]`, which is unvalidated when the path closed at the leaf. Both
+/// `revoked` and `unknown` are refused.
 pub(crate) fn verify_server(
     trust: &Trust<'_>,
     chain: &crate::tls::CertChain,
     name: &crate::tls::ReferenceName,
     check: NameCheck,
+    staple: Option<&[u8]>,
     time: &Time,
-) -> Result<VerifiedServer, Error> {
+) -> Result<AnyPublicKey, Error> {
     let path = Verifier::new(
         trust.roots,
         trust.crls,
@@ -56,36 +52,89 @@ pub(crate) fn verify_server(
         NameCheck::Required => path.verify_hostname(name)?,
         NameCheck::Exempt => {}
     }
-    Ok(VerifiedServer {
-        serial: path.serial().clone(),
-        key: path.leaf_key,
-        issuer: path.leaf_issuer,
-    })
-}
-
-impl VerifiedServer {
-    /// Checks a stapled OCSP response against the leaf's issuer within the
-    /// validated path (the matched anchor when the leaf anchors directly),
-    /// never the peer's `chain[1]`, which is unvalidated when the path
-    /// closed at the leaf. `time` is the instant the staple is judged at,
-    /// which TLS 1.2 reads when the staple arrives. Rejects `revoked` and
-    /// `unknown` outright.
-    pub(crate) fn check_staple(
-        &self,
-        trust: &Trust<'_>,
-        staple: &[u8],
-        time: &Time,
-    ) -> Result<(), Error> {
+    if let Some(staple) = staple {
         crate::tls::pki::check_stapled_ocsp_for_issuer(
             trust.roots,
             trust.crls,
-            &self.issuer,
-            &self.serial,
+            &path.leaf_issuer,
+            path.serial(),
             staple,
             trust.policy,
             time,
-        )
+        )?;
     }
+    Ok(path.leaf_key)
+}
+
+/// What a server identified itself with in a handshake, unjudged.
+pub(super) struct ServerEvidence<'a> {
+    /// The negotiated format of `chain`.
+    pub(super) cert_type: CertType,
+    /// The certificates, or one bare `SubjectPublicKeyInfo`.
+    pub(super) chain: &'a crate::tls::CertChain,
+    /// The stapled OCSP response.
+    pub(super) staple: Option<&'a [u8]>,
+    /// Stapled CRLs, which count beside the configured ones.
+    pub(super) crls: Option<&'a CrlStore>,
+}
+
+/// The one judgement of a server in a live handshake, for both versions, and
+/// the only source of the key its handshake signature is checked under.
+///
+/// A raw public key is trusted by its pin alone. A certificate chain, its
+/// staple and the caller's verifier are all judged at one reading of the
+/// clock, so there is a moment at which everything held. `admit` refuses a
+/// key the negotiated parameters cannot use, before the verifier is asked.
+pub(super) fn judge_server(
+    common: &crate::tls::opts::EngineCommon,
+    name: Option<&crate::tls::ReferenceName>,
+    evidence: &ServerEvidence<'_>,
+    admit: impl FnOnce(&AnyPublicKey) -> Result<(), Error>,
+) -> Result<AnyPublicKey, Error> {
+    let policy = &common.signature_policy;
+    let chain = evidence.chain;
+    if evidence.cert_type == CertType::RawPublicKey {
+        // No chain, so no name, staple or CRL applies, and the certificate
+        // verifier has no say.
+        let key = peer_key(chain.leaf(), policy)?;
+        check_raw_key(&common.expected_raw_public_keys, chain.leaf())?;
+        admit(&key)?;
+        return Ok(key);
+    }
+    let now = crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock);
+    let key = if common.chain_status == ChainStatus::Verified {
+        let merged = evidence.crls.map(|crls| common.crls.merged_with(crls));
+        let trust = Trust {
+            roots: &common.roots,
+            crls: merged.as_ref().unwrap_or(&common.crls),
+            policy,
+        };
+        verify_server(
+            &trust,
+            chain,
+            name.ok_or(Error::MissingServerName)?,
+            common.name_check,
+            evidence.staple,
+            now.as_ref().map_err(Clone::clone)?,
+        )?
+    } else {
+        let leaf = parse_leaf(chain)?;
+        peer_key(leaf.spki_der().map_err(|_| Error::BadCertificate)?, policy)?
+    };
+    admit(&key)?;
+    run_certificate_verifier(
+        &common.client_verifier,
+        &crate::tls::PeerCertificates {
+            chain,
+            server_name: name,
+            verification: common.server_verification(),
+            name_exempt: common.name_check == NameCheck::Exempt,
+            peer_is_server: true,
+            ocsp_response: evidence.staple,
+            verification_time: now.as_ref().ok(),
+        },
+    )?;
+    Ok(key)
 }
 
 /// Validates the certificate chain a client presented to a server that
@@ -113,7 +162,7 @@ pub(crate) fn verify_client(
 
 /// The peer's leaf, parsed and held to the well-formedness every mode
 /// requires, verified or not.
-pub(crate) fn parse_leaf(chain: &crate::tls::CertChain) -> Result<Certificate, Error> {
+fn parse_leaf(chain: &crate::tls::CertChain) -> Result<Certificate, Error> {
     let leaf = Certificate::parse_der(chain.leaf()).map_err(|_| Error::BadCertificate)?;
     leaf.check_well_formed()
         .map_err(|_| Error::BadCertificate)?;
@@ -191,30 +240,6 @@ pub(super) fn check_raw_key(pins: &[Vec<u8>], spki: &[u8]) -> Result<(), Error> 
     } else {
         Err(Error::BadCertificate)
     }
-}
-
-/// Shows a server's X.509 chain to the verifier a client runs, for both
-/// versions, once the built-in checks `common` asks for have passed. Never
-/// called for a raw public key.
-pub(super) fn run_server_verifier(
-    common: &crate::tls::opts::EngineCommon,
-    chain: &crate::tls::CertChain,
-    server_name: Option<&crate::tls::ReferenceName>,
-    ocsp_response: Option<&[u8]>,
-    verification_time: Option<&Time>,
-) -> Result<(), Error> {
-    run_certificate_verifier(
-        &common.client_verifier,
-        &crate::tls::PeerCertificates {
-            chain,
-            server_name,
-            verification: common.server_verification(),
-            name_exempt: common.name_check == NameCheck::Exempt,
-            peer_is_server: true,
-            ocsp_response,
-            verification_time,
-        },
-    )
 }
 
 /// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)

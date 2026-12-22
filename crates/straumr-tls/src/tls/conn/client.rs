@@ -34,7 +34,6 @@ use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode, modes_wire};
 use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
 #[cfg(test)]
 use crate::tls::{CertTypePreference, RootCertStore};
-use crate::x509::AnyPublicKey;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -304,7 +303,6 @@ pub struct ClientConnection {
     /// CLIENT must send if `CertificateRequest` arrives). Defaults to
     /// `X509 = 0`.
     negotiated_client_cert_type: CertType,
-    leaf_key: Option<AnyPublicKey>,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under, for the negotiated-parameter report. `None` until
     /// then.
@@ -475,9 +473,8 @@ impl ClientConnection {
 
     /// DER bytes of the OCSP response stapled by the peer on the leaf
     /// `CertificateEntry`'s per-cert `status_request` extension (RFC 6066
-    /// §8 + RFC 8446 §4.4.2.1). Already validated against the chain when
-    /// `chain_status` was enabled. `None` when the server did not
-    /// staple.
+    /// §8 + RFC 8446 §4.4.2.1). Unjudged until
+    /// `CertificateVerify`. `None` when the server did not staple.
     pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
         self.peer_ocsp_response.as_deref()
     }
@@ -845,7 +842,6 @@ impl ClientConnection {
             peer_ocsp_response: None,
             negotiated_server_cert_type: CertType::X509, // X.509 default per RFC 7250.
             negotiated_client_cert_type: CertType::X509,
-            leaf_key: None,
             peer_signature_scheme: None,
             last_ticket: None,
             alpn_negotiated: None,
@@ -2358,73 +2354,18 @@ impl ClientConnection {
         }
 
         let chain = self.cert_chain.as_ref().ok_or(Error::BadCertificate)?;
-        // RFC 7250 §4.2: when RawPublicKey is the negotiated server-cert
-        // type, the leaf "Certificate" body is a bare `SubjectPublicKeyInfo`
-        // DER. There is no X.509 chain to validate; trust is established by
-        // matching the SPKI against the operator-configured allowlist
-        // (constant-time compare). Hostname and OCSP/CRL checks don't
-        // apply.
-        if self.negotiated_server_cert_type == CertType::RawPublicKey {
-            let spki = chain.leaf();
-            let leaf_key = super::peer::peer_key(spki, &self.config.common.signature_policy)?;
-            super::peer::check_raw_key(&self.config.common.expected_raw_public_keys, spki)?;
-            let th = self.core.transcript.current_hash();
-            let content = certificate_verify_content(true, th.as_slice());
-            verify_signature(
-                scheme,
-                &leaf_key,
-                &content,
-                &signature,
-                &self.config.common.signature_policy,
-            )?;
-            self.peer_signature_scheme = Some(scheme);
-            self.leaf_key = Some(leaf_key);
-            self.core.transcript.update(raw);
-            self.state = State::WaitFinished;
-            return Ok(());
-        }
-
-        // Recover the leaf key, verifying the chain, validity, and host name
-        // unless the configuration disables certificate verification. The
-        // signature policy applies to every chain signature.
-        let now = crate::tls::pki::verification_time(
-            self.config.common.verification_time.as_ref(),
-            &*self.config.common.clock,
-        );
-        let leaf_key =
-            if self.config.common.chain_status == crate::tls::config::ChainStatus::Verified {
-                let now = now.as_ref().map_err(Clone::clone)?;
-                // The peer's stapled CRLs count beside the configured ones.
-                let crls = self.config.common.crls.merged_with(&self.stapled_crls);
-                let trust = super::peer::Trust {
-                    roots: &self.config.common.roots,
-                    crls: &crls,
-                    policy: &self.config.common.signature_policy,
-                };
-                let verified = super::peer::verify_server(
-                    &trust,
-                    chain,
-                    self.server_name.as_ref().ok_or(Error::MissingServerName)?,
-                    self.config.common.name_check,
-                    now,
-                )?;
-                // RFC 6066 §8 / RFC 6960: a stapled OCSP response is only
-                // meaningful once the chain is trusted.
-                if let Some(ocsp) = self.peer_ocsp_response.as_deref() {
-                    verified.check_staple(&trust, ocsp, now)?;
-                }
-                verified.key
-            } else {
-                let leaf = super::peer::parse_leaf(chain)?;
-                let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
-                super::peer::peer_key(spki, &self.config.common.signature_policy)?
-            };
-        super::peer::run_server_verifier(
+        let leaf_key = super::peer::judge_server(
             &self.config.common,
-            chain,
             self.server_name.as_ref(),
-            self.peer_ocsp_response.as_deref(),
-            now.as_ref().ok(),
+            &super::peer::ServerEvidence {
+                cert_type: self.negotiated_server_cert_type,
+                chain,
+                staple: self.peer_ocsp_response.as_deref(),
+                crls: Some(&self.stapled_crls),
+            },
+            // The scheme alone decides which keys fit, and the signature
+            // check holds the key to it.
+            |_| Ok(()),
         )?;
 
         let th = self.core.transcript.current_hash();
@@ -2437,8 +2378,6 @@ impl ClientConnection {
             &self.config.common.signature_policy,
         )?;
         self.peer_signature_scheme = Some(scheme);
-
-        self.leaf_key = Some(leaf_key);
         self.core.transcript.update(raw);
         self.state = State::WaitFinished;
         Ok(())

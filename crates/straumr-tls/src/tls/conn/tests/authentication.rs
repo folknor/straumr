@@ -442,6 +442,206 @@ fn tls12_stapled_ocsp_revoked() {
     );
 }
 
+/// A wall clock that reads the scripted seconds in turn, then the last one
+/// for ever.
+struct ScriptedClock(std::sync::Mutex<(Vec<Option<u64>>, usize)>);
+
+impl ScriptedClock {
+    fn new(readings: &[Option<u64>]) -> alloc::sync::Arc<Self> {
+        alloc::sync::Arc::new(Self(std::sync::Mutex::new((readings.to_vec(), 0))))
+    }
+
+    fn script(&self, readings: &[Option<u64>]) {
+        *self.0.lock().unwrap() = (readings.to_vec(), 0);
+    }
+
+    fn times_read(&self) -> usize {
+        self.0.lock().unwrap().1
+    }
+}
+
+impl crate::tls::Clock for ScriptedClock {
+    fn unix_seconds(&self) -> Option<u64> {
+        let mut script = self.0.lock().unwrap();
+        let at = script.1.min(script.0.len() - 1);
+        script.1 += 1;
+        script.0[at]
+    }
+
+    fn monotonic(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
+/// Remembers every time a verifier was given.
+#[derive(Default)]
+struct SeenTimes(std::sync::Mutex<Vec<Option<Time>>>);
+
+impl crate::tls::CertificateVerifier for SeenTimes {
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "A poisoned fixture lock must fail the test"
+    )]
+    fn verify(
+        &self,
+        peer: &crate::tls::PeerCertificates<'_>,
+    ) -> Result<(), crate::tls::AlertDescription> {
+        self.0.lock().unwrap().push(peer.verification_time.cloned());
+        Ok(())
+    }
+}
+
+/// How a TLS 1.2 server that may staple goes about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Staple12 {
+    Unannounced,
+    /// `status_request` echoed, but the `CertificateStatus` never arrives.
+    LeftOut,
+    Sent,
+}
+
+/// A TLS 1.2 client on `clock`, and the server's flight to it as records:
+/// ServerHello, Certificate, CertificateStatus if sent, ServerKeyExchange, ServerHelloDone. The leaf expires in 2034, the staple in 2040.
+fn client12_before_the_flight(
+    staple: Staple12,
+    clock: &alloc::sync::Arc<ScriptedClock>,
+    verifier: &alloc::sync::Arc<SeenTimes>,
+) -> (ClientConnection12, Vec<Vec<u8>>) {
+    let (mut server_config, root_der, leaf_der) = ca_signed_ecdsa_leaf_12();
+    if staple != Staple12::Unannounced {
+        let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+        let der = crate::x509::OcspResponseBuilder::good(
+            &Certificate::from_der(leaf_der).unwrap(),
+            &Certificate::from_der(root_der.clone()).unwrap(),
+            Time::utc(2026, 4, 1, 0, 0, 0),
+            Some(Time::utc(2040, 1, 1, 0, 0, 0)),
+        )
+        .unwrap()
+        .sign(&CertSigner::Rsa(&ca_key))
+        .unwrap()
+        .to_der()
+        .to_vec();
+        server_config = server_config.configure(|opts| opts.stapled_ocsp_response = Some(der));
+    }
+    let mut roots = RootCertStore::new();
+    roots.add_der(root_der).unwrap();
+    let config = ClientConfig12::new(roots).configure(|opts| {
+        opts.clock = std::sync::Arc::<ScriptedClock>::clone(clock);
+        opts.client_verifier = Some(std::sync::Arc::<SeenTimes>::clone(verifier));
+    });
+    let mut crng = HmacDrbg::<Sha256>::new(b"one-judgement-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"one-judgement-s", b"nonce", &[]);
+    let mut client = ClientConnection12::new(config, loopback(), &mut crng).unwrap();
+    let mut server = ServerConnection12::new(server_config, srng);
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    let mut wire = server.write_tls();
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    while !wire.is_empty() {
+        let len = crate::tls::codec::read_record(&wire).unwrap().unwrap().len;
+        records.push(wire.drain(..len).collect());
+    }
+    if staple == Staple12::LeftOut {
+        records.remove(2);
+    }
+    assert_eq!(records.len(), if staple == Staple12::Sent { 5 } else { 4 });
+    (client, records)
+}
+
+/// Chain, staple and verifier are judged at one reading of the clock, so
+/// there is a moment at which all of them hold.
+#[test]
+fn tls12_chain_staple_and_verifier_share_one_reading() {
+    let valid = fixture_time().to_unix();
+    for staple in [Staple12::Unannounced, Staple12::LeftOut, Staple12::Sent] {
+        let clock = ScriptedClock::new(&[Some(valid)]);
+        let verifier = alloc::sync::Arc::new(SeenTimes::default());
+        let (mut client, records) = client12_before_the_flight(staple, &clock, &verifier);
+        // The clock goes back, then fails.
+        clock.script(&[Some(valid), Some(valid - 86_400), None]);
+        client.read_tls(&records.concat());
+        client.process_new_packets().unwrap();
+        assert!(client.wants_write(), "{staple:?}: no answering flight");
+        assert_eq!(
+            *verifier.0.lock().unwrap(),
+            [Some(Time::from_unix(valid))],
+            "{staple:?}"
+        );
+        assert_eq!(clock.times_read(), 1, "{staple:?}");
+    }
+}
+
+/// The chain is judged when the rest of the evidence is in, not when it
+/// arrived: one that expires in between is refused, and the verifier is not
+/// asked about it.
+#[test]
+fn tls12_chain_that_expires_before_the_judgement_is_refused() {
+    for staple in [Staple12::Unannounced, Staple12::LeftOut, Staple12::Sent] {
+        let clock = ScriptedClock::new(&[Some(fixture_time().to_unix())]);
+        let verifier = alloc::sync::Arc::new(SeenTimes::default());
+        let (mut client, records) = client12_before_the_flight(staple, &clock, &verifier);
+        client.read_tls(&records[..2].concat());
+        client.process_new_packets().unwrap();
+        clock.script(&[Some(Time::utc(2035, 1, 1, 0, 0, 0).to_unix())]);
+        client.read_tls(&records[2..].concat());
+        assert_eq!(
+            client.process_new_packets(),
+            Err(Error::CertificateExpired),
+            "{staple:?}"
+        );
+        assert!(verifier.0.lock().unwrap().is_empty(), "{staple:?}");
+    }
+}
+
+/// The judgement comes with ServerKeyExchange, neither earlier nor later: up
+/// to there neither the clock nor the verifier is asked, and from there on
+/// the server has proved itself. The client answers only after ServerHelloDone.
+#[test]
+fn tls12_server_is_judged_with_its_key_exchange() {
+    for staple in [Staple12::Unannounced, Staple12::LeftOut, Staple12::Sent] {
+        let clock = ScriptedClock::new(&[Some(fixture_time().to_unix())]);
+        let verifier = alloc::sync::Arc::new(SeenTimes::default());
+        let (mut client, records) = client12_before_the_flight(staple, &clock, &verifier);
+        clock.script(&[Some(fixture_time().to_unix())]);
+        let key_exchange = records.len() - 2;
+        for (at, record) in records.iter().enumerate() {
+            client.read_tls(record);
+            client.process_new_packets().unwrap();
+            let judged = at >= key_exchange;
+            assert_eq!(
+                verifier.0.lock().unwrap().len(),
+                usize::from(judged),
+                "{staple:?} {at}"
+            );
+            assert_eq!(clock.times_read(), usize::from(judged), "{staple:?} {at}");
+            assert_eq!(client.negotiated_group().is_some(), judged);
+            assert_eq!(client.peer_signature_scheme().is_some(), judged);
+            assert_eq!(client.wants_write(), at > key_exchange, "{staple:?} {at}");
+        }
+    }
+}
+
+/// A trusted certificate whose key the negotiated suite cannot use is refused
+/// before the verifier is asked about it.
+#[test]
+fn tls12_key_that_does_not_fit_the_suite_never_reaches_the_verifier() {
+    let clock = ScriptedClock::new(&[Some(fixture_time().to_unix())]);
+    let verifier = alloc::sync::Arc::new(SeenTimes::default());
+    let (mut client, mut records) =
+        client12_before_the_flight(Staple12::Unannounced, &clock, &verifier);
+    // Record and handshake headers, version, random, session id.
+    let hello = &mut records[0];
+    let suite = 5 + 4 + 2 + 32 + 1 + usize::from(hello[5 + 4 + 2 + 32]);
+    hello[suite..suite + 2].copy_from_slice(
+        &CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            .0
+            .to_be_bytes(),
+    );
+    client.read_tls(&records.concat());
+    assert_eq!(client.process_new_packets(), Err(Error::HandshakeFailure));
+    assert!(verifier.0.lock().unwrap().is_empty());
+}
+
 /// An RSA server config whose leaf certifies the key as `id-RSASSA-PSS`
 /// (RFC 4055): pinned to `hash` when `Some`, unrestricted when `None`.
 /// Plus the certificate DER.

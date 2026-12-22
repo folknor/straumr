@@ -72,19 +72,15 @@ impl ResumptionSession {
         // 8446 section 4.6.1 resumes only if the original certificate is
         // valid for the name now sent. So evidence for another name is
         // never offered, whichever configuration gathered it.
-        let Ok(verified) = super::super::conn::peer::verify_server(
+        super::super::conn::peer::verify_server(
             &trust,
             chain,
             name,
             crate::tls::config::NameCheck::Required,
+            evidence.staple.as_deref(),
             &time,
-        ) else {
-            return false;
-        };
-        evidence
-            .staple
-            .as_deref()
-            .is_none_or(|staple| verified.check_staple(&trust, staple, &time).is_ok())
+        )
+        .is_ok()
     }
 }
 

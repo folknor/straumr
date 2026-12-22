@@ -672,11 +672,8 @@ pub struct PeerCertificates<'a> {
     /// when pinned, else a reading of [`Config::clock`]. `None` when neither
     /// gives a time, which the built-in verification refuses with
     /// [`Error::NoVerificationTime`](super::Error::NoVerificationTime). It is
-    /// the reading the built-in verification used, except in a TLS 1.2 client.
-    /// There the verifier waits for the staple and the clock is read again
-    /// for it, so the time can differ or be missing although the chain
-    /// passed. A platform verifier checks validity at this time, not its own
-    /// clock.
+    /// the reading the built-in verification used. A platform
+    /// verifier checks validity at this time, not its own clock.
     pub verification_time: Option<&'a Time>,
 }
 

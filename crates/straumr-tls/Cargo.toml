@@ -36,6 +36,9 @@ idna.workspace = true
 ureq = { workspace = true, optional = true }
 webpki-root-certs = { workspace = true, optional = true}
 
+[target.'cfg(unix)'.dependencies]
+straumr-time.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"]}
 

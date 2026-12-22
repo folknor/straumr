@@ -271,25 +271,13 @@ pub(super) fn check_signing_curve(
     }
 }
 
-/// What the server identified itself with, accepted by the checks this engine
-/// makes itself. Only a certificate chain is shown to the caller's verifier.
-enum ServerCredential {
-    /// RFC 7250: one bare `SubjectPublicKeyInfo`, which matched a pin.
-    RawKey(crate::tls::CertChain),
-    X509 {
-        chain: crate::tls::CertChain,
-        /// The validated path, unless built-in verification is off.
-        verified: Option<alloc::boxed::Box<super::peer::VerifiedServer>>,
-    },
-}
-
 /// The client handshake progress.
 #[derive(PartialEq, Eq, Debug)]
 enum State {
     WaitServerHello,
     WaitCertificate,
-    /// RFC 6066 §8: after `Certificate`, the server emits a
-    /// `CertificateStatus` (type 22) iff it echoed `status_request` in SH.
+    /// RFC 6066 §8: after `Certificate`, a server that echoed
+    /// `status_request` in SH may send a `CertificateStatus` (type 22).
     WaitCertificateStatus,
     WaitServerKeyExchange,
     WaitServerHelloDone,
@@ -348,10 +336,9 @@ pub struct ClientConnection12 {
     /// from the ECDHE premaster + randoms or recovered from a stored session.
     session: Session12,
 
-    /// What the server's `Certificate` carried.
-    server_credential: Option<ServerCredential>,
-    /// Peer leaf public key, extracted from the leaf cert (verified or raw).
-    leaf_key: Option<AnyPublicKey>,
+    /// What the server's `Certificate` carried: its chain, or one bare
+    /// `SubjectPublicKeyInfo`. Unjudged until `ServerKeyExchange`.
+    cert_chain: Option<crate::tls::CertChain>,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under, for the negotiated-parameter report. `None` until
     /// then.
@@ -412,13 +399,12 @@ pub struct ClientConnection12 {
     /// the `session_hash` input to `extended_master_secret`.
     ems_session_hash: Option<Vec<u8>>,
     /// RFC 6066 §8: server echoed an empty `status_request` in SH. We then
-    /// expect a `CertificateStatus` handshake message (type 22) right after
+    /// allow a `CertificateStatus` handshake message (type 22) right after
     /// `Certificate`. If the SH echo is absent the server is not stapling,
     /// and the `WaitCertificateStatus` transition is skipped.
     server_echoed_ocsp_staple: bool,
     /// RFC 6066 §8: the OCSP response DER carried in `CertificateStatus`,
-    /// captured for caller inspection via [`Self::peer_ocsp_response`] and
-    /// for chain-bound verification once the leaf's issuer is known.
+    /// unjudged until `ServerKeyExchange`. Never set for a raw public key.
     peer_ocsp_response: Option<Vec<u8>>,
     /// RFC 7250: the certificate type the server's `Certificate` carries.
     /// `X509` unless the ServerHello selected `RawPublicKey` from our offer.
@@ -528,8 +514,7 @@ impl ClientConnection12 {
             offered_groups: groups.to_vec(),
             session: Session12::Unnegotiated,
 
-            server_credential: None,
-            leaf_key: None,
+            cert_chain: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
             peer_share: None,
@@ -654,8 +639,7 @@ impl ClientConnection12 {
             offered_groups: groups,
             session: Session12::Unnegotiated,
 
-            server_credential: None,
-            leaf_key: None,
+            cert_chain: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
             peer_share: None,
@@ -821,12 +805,10 @@ impl ClientConnection12 {
         self.visible_suite().map(|_| self.rec.version())
     }
 
+    /// What the server presented, judged or not: the public accessor withholds
+    /// it until the handshake completes.
     pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
-        self.server_credential
-            .as_ref()
-            .map(|credential| match credential {
-                ServerCredential::RawKey(chain) | ServerCredential::X509 { chain, .. } => chain,
-            })
+        self.cert_chain.as_ref()
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified
@@ -873,11 +855,9 @@ impl ClientConnection12 {
         self.resumed
     }
 
-    /// DER bytes of the OCSP response stapled by the peer (RFC 6066 §8),
-    /// when the server emitted a `CertificateStatus` handshake message. The
-    /// response has already been validated against the certificate chain
-    /// when `chain_status` was enabled - `None` here means the server
-    /// did not staple.
+    /// DER bytes of the OCSP response stapled by the peer (RFC 6066 §8), when
+    /// the server sent a `CertificateStatus`. Judged or not, like
+    /// [`Self::peer_certificates`].
     pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
         self.peer_ocsp_response.as_deref()
     }
@@ -1328,9 +1308,8 @@ impl ClientConnection12 {
             self.rec.peer_record_size_limit = Some(limit);
             self.rec.inbound_record_size_limit = Some(ours);
         }
-        // RFC 6066 §8: server commits to sending a `CertificateStatus`
-        // handshake message right after `Certificate` iff it echoes an empty
-        // `status_request` here.
+        // RFC 6066 §8: only a server that echoes an empty `status_request`
+        // here may send a `CertificateStatus` right after `Certificate`.
         if let Some(sr_body) = ext::find(&sh.extensions, ExtensionType::STATUS_REQUEST) {
             ext::parse_status_request_sh_ack(sr_body)?;
             self.server_echoed_ocsp_staple = true;
@@ -1445,103 +1424,31 @@ impl ClientConnection12 {
         if msg_type != hs_type::CERTIFICATE {
             return Err(Error::UnexpectedMessage);
         }
-        let (credential, leaf_key) = if self.negotiated_server_cert_type == CertType::RawPublicKey {
-            // RFC 7250 §3: the message carries one bare
-            // `SubjectPublicKeyInfo` in place of the chain. There is no PKI
-            // behind it - trust is the configured allowlist (shared with the
-            // TLS 1.3 engine) alone - and no host name to match. A server that
-            // negotiated a raw key and then sent none has nothing to
-            // authenticate with.
+        // Kept unjudged. The chain, the staple that may follow and the
+        // caller's verifier are judged together at `ServerKeyExchange`, whose
+        // signature is the first use of the leaf key.
+        let chain = if self.negotiated_server_cert_type == CertType::RawPublicKey {
+            // RFC 7250 §3: one bare `SubjectPublicKeyInfo` in place of the
+            // chain. A server that negotiated a raw key and then sent none
+            // has nothing to authenticate with.
             let spki = decode_raw_public_key_certificate(body)?;
             if spki.is_empty() {
                 return Err(Error::BadCertificate);
             }
-            let key = super::peer::peer_key(&spki, &self.config.common.signature_policy)?;
-            super::peer::check_raw_key(&self.config.common.expected_raw_public_keys, &spki)?;
-            let spki =
-                crate::tls::CertChain::new(alloc::vec![spki]).ok_or(Error::BadCertificate)?;
-            (ServerCredential::RawKey(spki), key)
+            alloc::vec![spki]
         } else {
-            let chain = CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain();
-            let chain = crate::tls::CertChain::new(chain).ok_or(Error::BadCertificate)?;
-
-            let (verified, key) =
-                if self.config.common.chain_status == crate::tls::config::ChainStatus::Verified {
-                    let now = crate::tls::pki::verification_time(
-                        self.config.common.verification_time.as_ref(),
-                        &*self.config.common.clock,
-                    )?;
-                    let trust = super::peer::Trust {
-                        roots: &self.config.common.roots,
-                        crls: &self.config.common.crls,
-                        policy: &self.config.common.signature_policy,
-                    };
-                    let verified = super::peer::verify_server(
-                        &trust,
-                        &chain,
-                        self.server_name.as_ref().ok_or(Error::MissingServerName)?,
-                        self.config.common.name_check,
-                        &now,
-                    )?;
-                    let key = verified.key.clone();
-                    (Some(alloc::boxed::Box::new(verified)), key)
-                } else {
-                    let leaf = super::peer::parse_leaf(&chain)?;
-                    let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
-                    let key = super::peer::peer_key(spki, &self.config.common.signature_policy)?;
-                    (None, key)
-                };
-            (ServerCredential::X509 { chain, verified }, key)
+            CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain()
         };
-
-        // The leaf's key family must match the suite's signature half.
-        let suite = self.session.negotiated()?.suite;
-        if !suite
-            .sig_kind
-            .is_some_and(|kind| key_matches_sig_kind(&leaf_key, kind))
-        {
-            return Err(Error::HandshakeFailure);
-        }
-
-        if let AnyPublicKey::Ecdsa(key) = &leaf_key {
-            check_signing_curve(key.curve(), &self.offered_groups)?;
-        }
-
-        self.server_credential = Some(credential);
-        self.leaf_key = Some(leaf_key);
+        self.cert_chain = Some(crate::tls::CertChain::new(chain).ok_or(Error::BadCertificate)?);
         self.transcript.update(raw);
-        // RFC 6066 §8: when the server echoed `status_request` in SH it owes
-        // us a `CertificateStatus` message next; otherwise jump straight to
-        // ServerKeyExchange. The caller's verifier waits for the staple.
-        if self.server_echoed_ocsp_staple {
-            self.state = State::WaitCertificateStatus;
+        // RFC 6066 §8: a server that echoed `status_request` may send a
+        // `CertificateStatus` next.
+        self.state = if self.server_echoed_ocsp_staple {
+            State::WaitCertificateStatus
         } else {
-            self.run_verifier()?;
-            self.state = State::WaitServerKeyExchange;
-        }
-        Ok(())
-    }
-
-    /// The caller's verifier, once the optional `CertificateStatus` is in,
-    /// so that it sees the staple. A raw key is none of its business: the pin
-    /// that let it through is the whole decision, as on TLS 1.3.
-    fn run_verifier(&self) -> Result<(), Error> {
-        let chain = match &self.server_credential {
-            Some(ServerCredential::X509 { chain, .. }) => chain,
-            Some(ServerCredential::RawKey(_)) => return Ok(()),
-            None => return Err(Error::BadCertificate),
+            State::WaitServerKeyExchange
         };
-        let now = crate::tls::pki::verification_time(
-            self.config.common.verification_time.as_ref(),
-            &*self.config.common.clock,
-        );
-        super::peer::run_server_verifier(
-            &self.config.common,
-            chain,
-            self.server_name.as_ref(),
-            self.peer_ocsp_response.as_deref(),
-            now.as_ref().ok(),
-        )
+        Ok(())
     }
 
     /// Test-only: emits any record under the client's write keys.
@@ -1554,76 +1461,32 @@ impl ClientConnection12 {
         self.rec.emit_encrypted(ct, payload)
     }
 
-    /// Verify the staple against the issuer retained from path validation.
+    /// Keeps the staple for the judgement at `ServerKeyExchange`.
     fn on_certificate_status(
         &mut self,
         msg_type: u8,
         body: &[u8],
         raw: &[u8],
     ) -> Result<(), Error> {
+        self.state = State::WaitServerKeyExchange;
         if msg_type != hs_type::CERTIFICATE_STATUS {
             // RFC 6066 §8: a server "MAY also choose not to send a
             // CertificateStatus message, even if [it] has sent a
-            // status_request extension in the server hello message". The
-            // flight then simply continues with the message that would have
-            // followed the staple.
-            self.run_verifier()?;
-            self.state = self.state_after_certificate_status();
-            return match self.state {
-                State::WaitServerHelloDone => self.on_server_hello_done(msg_type, body, raw),
-                _ => self.on_server_key_exchange(msg_type, body, raw),
-            };
+            // status_request extension in the server hello message".
+            return self.on_server_key_exchange(msg_type, body, raw);
         }
         let ocsp = ext::parse_certificate_status(body)?;
-        // Validate the staple against the chain (already verified by
-        // `on_certificate`) - against the leaf's ACTUAL issuer within the
-        // validated path (the matched trust anchor when the leaf anchors
-        // directly, else the in-chain signer), never `cert_chain[1]`, which
-        // is peer-chosen and unvalidated when the path closed at the leaf.
-        // With `chain_status` off (pinned-key flows), skip the check
-        // entirely - the caller has opted out of PKI altogether. A raw
-        // public key (RFC 7250) has no issuer to bind a staple to: the
-        // response is not authoritative for anything and is not retained.
-        if self.negotiated_server_cert_type == CertType::RawPublicKey {
-            self.transcript.update(raw);
-            self.state = self.state_after_certificate_status();
-            return Ok(());
+        // A raw public key (RFC 7250) has no issuer a staple could speak for,
+        // so the response is not retained.
+        if self.negotiated_server_cert_type != CertType::RawPublicKey {
+            self.peer_ocsp_response = Some(ocsp);
         }
-        if self.config.common.chain_status == crate::tls::config::ChainStatus::Verified {
-            // The staple is judged when it arrives, not when the chain did.
-            let now = crate::tls::pki::verification_time(
-                self.config.common.verification_time.as_ref(),
-                &*self.config.common.clock,
-            )?;
-            let trust = super::peer::Trust {
-                roots: &self.config.common.roots,
-                crls: &self.config.common.crls,
-                policy: &self.config.common.signature_policy,
-            };
-            let Some(ServerCredential::X509 {
-                verified: Some(verified),
-                ..
-            }) = &self.server_credential
-            else {
-                return Err(Error::BadCertificate);
-            };
-            verified.check_staple(&trust, &ocsp, &now)?;
-        }
-        self.peer_ocsp_response = Some(ocsp);
-        self.run_verifier()?;
         self.transcript.update(raw);
-        self.state = self.state_after_certificate_status();
         Ok(())
     }
 
-    /// The message expected once the server's `Certificate` (and optional
-    /// `CertificateStatus`) is in: `ServerKeyExchange` for every ECDHE suite,
-    /// `ServerHelloDone` for legacy static-RSA key transport, which has no
-    /// SKE.
-    fn state_after_certificate_status(&self) -> State {
-        State::WaitServerKeyExchange
-    }
-
+    /// Judges the server and verifies the signature that proves it holds the
+    /// leaf key. Nothing past this message is reached without both.
     fn on_server_key_exchange(
         &mut self,
         msg_type: u8,
@@ -1651,20 +1514,42 @@ impl ClientConnection12 {
             return Err(Error::IllegalParameter);
         }
 
+        let hello = self.session.negotiated()?;
+        let leaf_key = super::peer::judge_server(
+            &self.config.common,
+            self.server_name.as_ref(),
+            &super::peer::ServerEvidence {
+                cert_type: self.negotiated_server_cert_type,
+                chain: self.cert_chain.as_ref().ok_or(Error::BadCertificate)?,
+                staple: self.peer_ocsp_response.as_deref(),
+                crls: None,
+            },
+            |key| {
+                // The leaf's key family must match the suite's signature half.
+                if !hello
+                    .suite
+                    .sig_kind
+                    .is_some_and(|kind| key_matches_sig_kind(key, kind))
+                {
+                    return Err(Error::HandshakeFailure);
+                }
+                match key {
+                    AnyPublicKey::Ecdsa(key) => {
+                        check_signing_curve(key.curve(), &self.offered_groups)
+                    }
+                    _ => Ok(()),
+                }
+            },
+        )?;
+
         // Verify the SKE signature: `signed_message(cr, sr, group, point)`
         // signed under the leaf key per scheme `ske.scheme`.
-        let hello = self.session.negotiated()?;
         let msg = signed_message(
             &hello.client_random,
             &hello.server_random,
             ske.group,
             &ske.point,
         );
-        let leaf_key = self
-            .leaf_key
-            .as_ref()
-            .ok_or(Error::InappropriateState)?
-            .clone();
         verify_signature_tls12(
             ske.scheme,
             &leaf_key,
@@ -2717,19 +2602,15 @@ mod tests {
             }
             let mut rng = HmacDrbg::<Sha256>::new(b"no-clock-12", b"nonce", &[]);
             let mut c = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
-            let _ = c.write_tls();
-            c.state = State::WaitCertificate;
-            let suite = test_hello(&mut c);
-            c.transcript.set_alg(suite.hash);
-            let entry_len = u32::try_from(der.len()).unwrap();
-            let list_len = entry_len + 3;
-            let mut body = list_len.to_be_bytes()[1..].to_vec();
-            body.extend_from_slice(&entry_len.to_be_bytes()[1..]);
-            body.extend_from_slice(&der);
-            let mut raw = alloc::vec![hs_type::CERTIFICATE];
-            raw.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
-            raw.extend_from_slice(&body);
-            c.on_certificate(hs_type::CERTIFICATE, &body, &raw)
+            let key = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+            let mut server = crate::tls::conn::ServerConnection12::new(
+                crate::tls::conn::ServerConfig12::with_rsa(alloc::vec![der.clone()], key),
+                HmacDrbg::<Sha256>::new(b"no-clock-12-s", b"nonce", &[]),
+            );
+            server.read_tls(&c.write_tls());
+            server.process_new_packets().unwrap();
+            c.read_tls(&server.write_tls());
+            c.process_new_packets()
         };
         let pinned = Some(crate::x509::Time::utc(2025, 6, 1, 0, 0, 0));
         verify_with(pinned.clone(), true).unwrap();

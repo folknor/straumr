@@ -669,7 +669,8 @@ impl Connection {
     /// Closure codes (0 and 90, including their `Unknown` encodings)
     /// cannot signal failure and are replaced with `internal_error`.
     ///
-    /// Works in either role, during the handshake or after it. The alert is
+    /// Works in either role, during the handshake or after it, though
+    /// `peer_certificates` has nothing to check before the end. The alert is
     /// queued in the outgoing buffer - protected under the current write key
     /// once one is installed, in a plaintext record before that - so the
     /// caller must still [`pop`](Self::pop) and send it before closing the
@@ -753,14 +754,20 @@ impl Connection {
         self.engine.peer_server_name()
     }
 
-    /// The peer's certificate chain (leaf first, DER). A resumed client
-    /// reports the chain of the session it resumed. Returns None when the
-    /// peer has presented no certificate or raw key.
+    /// The peer's certificate chain (leaf first, DER), or its one raw public
+    /// key. A resumed client reports the chain of the session it resumed.
+    ///
+    /// `None` when the peer presented neither, and until the handshake has
+    /// [completed](Self::is_handshake_complete): a chain that is still to be
+    /// judged, or that failed, is not reported. To see a certificate chain
+    /// during the handshake, install a
+    /// [`CertificateVerifier`](super::CertificateVerifier). Completion does
+    /// not mean trust where the configuration turned verification off.
     pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
         if let Some(e) = self.resumed_evidence() {
             return e.chain.as_ref();
         }
-        self.engine.negotiated().peer_certificates
+        self.established()?.peer_certificates
     }
 
     /// The key-exchange group the handshake used: the group of the
@@ -877,18 +884,27 @@ impl Connection {
     /// Client: the DER `OCSPResponse` the server stapled (RFC 6066 §8 /
     /// RFC 6960), when it did. Unverified in platform and dangerous modes.
     /// A resumed client reports the staple of the session it resumed, or
-    /// none if that session had none.
+    /// none if that session had none. `None` until the handshake has
+    /// completed, like [`peer_certificates`](Self::peer_certificates).
     pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
         if let Some(e) = self.resumed_evidence() {
             return e.staple.as_deref();
         }
-        self.engine.negotiated().peer_ocsp_response
+        self.established()?.peer_ocsp_response
     }
 
     /// RFC 8449: `true` when both sides sent `record_size_limit`, so the
     /// negotiated limits bind this connection. TLS 1.3 only.
     pub fn record_size_limit_negotiated(&self) -> bool {
         self.engine.negotiated().record_size_limit
+    }
+
+    /// The engine's report once the handshake has completed. What the peer
+    /// presented is private to the engine before that, since the engine keeps
+    /// it from before it is judged and still has it after refusing it.
+    fn established(&self) -> Option<engine::Negotiated<'_>> {
+        self.is_handshake_complete()
+            .then(|| self.engine.negotiated())
     }
 
     fn resumed_evidence(&self) -> Option<&Evidence> {

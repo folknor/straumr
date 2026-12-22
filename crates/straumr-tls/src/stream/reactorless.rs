@@ -151,7 +151,7 @@ impl Worker {
                     if watch.upgrade().is_none() {
                         return Ok(());
                     }
-                    if readiness.wait_timeout(Some(slice))? {
+                    if readiness.wait_timeout(slice)? {
                         return Ok(());
                     }
                 }

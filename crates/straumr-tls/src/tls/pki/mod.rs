@@ -52,7 +52,6 @@ pub use identity::is_public_suffix;
 pub(crate) use identity::verify_hostname;
 #[allow(unused_imports)]
 pub(crate) use revocation::check_stapled_ocsp_for_issuer;
-pub(crate) use verify::LeafIssuer;
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 #[allow(unused_imports)]
 pub use store::RootCertStore;

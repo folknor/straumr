@@ -28,6 +28,7 @@
 use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use super::config::SigningKey;
 use super::error::Error;
@@ -150,35 +151,26 @@ impl Readiness {
     /// their reactor via the [`AsFd`](std::os::fd::AsFd) /
     /// [`AsRawFd`](std::os::fd::AsRawFd) impls instead.
     ///
-    /// `std` only (it blocks on `poll(2)` and returns [`std::io::Result`]). On
-    /// non-unix `std` it is a no-op (device keys there report no readiness).
+    /// On non-Unix platforms it is a no-op (device keys there report no
+    /// readiness).
     pub fn wait(&self) -> std::io::Result<()> {
-        while !self.wait_timeout(None)? {}
-        Ok(())
+        self.wait_timeout(Duration::MAX).map(drop)
     }
 
-    /// [`wait`](Self::wait) for at most `limit` (`None`: no limit). Whether
-    /// the descriptor became ready. The limit bounds the whole call, `EINTR`
-    /// retries included: each retry polls only for the time that is left.
-    pub fn wait_timeout(&self, limit: Option<core::time::Duration>) -> std::io::Result<bool> {
+    /// [`wait`](Self::wait) no longer than `limit`, which `Duration::MAX` turns
+    /// off. Any other limit is finite and bounds the whole call, `EINTR`
+    /// retries included, though the system waits in whole milliseconds,
+    /// rounded up, and may return a little late. Whether the descriptor became ready, which is asked
+    /// at least once, also with a zero limit.
+    pub fn wait_timeout(&self, limit: Duration) -> std::io::Result<bool> {
         #[cfg(unix)]
         {
-            // Wait for readability OR an error/hangup; the SignOp interprets
-            // what actually happened on the next resume().
-            let want = sys::POLLIN | sys::POLLPRI | sys::POLLERR | sys::POLLHUP;
-            let deadline = limit.map(|l| std::time::Instant::now() + l);
-            loop {
-                let timeout = match deadline {
-                    None => -1,
-                    Some(at) => {
-                        let left = at.saturating_duration_since(std::time::Instant::now());
-                        // Round up so a sub-millisecond remainder still waits.
-                        i32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
-                    }
-                };
+            poll_until_ready(limit, std::time::Instant::now, |timeout| {
                 let mut pfd = sys::Pollfd {
                     fd: std::os::fd::AsRawFd::as_raw_fd(&*self.fd),
-                    events: want,
+                    // Readability OR an error/hangup; the SignOp interprets
+                    // what actually happened on the next resume().
+                    events: sys::POLLIN | sys::POLLPRI | sys::POLLERR | sys::POLLHUP,
                     revents: 0,
                 };
                 // SAFETY: `pfd` is a single valid pollfd; nfds = 1; `timeout`
@@ -187,19 +179,45 @@ impl Readiness {
                 #[allow(unsafe_code)]
                 let rc = unsafe { sys::poll(&mut pfd as *mut sys::Pollfd, 1, timeout) };
                 if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(err);
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(rc > 0)
                 }
-                return Ok(rc > 0);
-            }
+            })
         }
         #[cfg(not(unix))]
         {
             let _ = limit;
             Ok(true)
+        }
+    }
+}
+
+/// Asks `poll`, which takes a `poll(2)` timeout and says whether the
+/// descriptor is ready, until it is or `limit` has passed on `clock`. A
+/// distant deadline takes several polls.
+#[cfg(unix)]
+fn poll_until_ready(
+    limit: Duration,
+    mut clock: impl FnMut() -> std::time::Instant,
+    mut poll: impl FnMut(core::ffi::c_int) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    let mut now = clock();
+    let deadline = straumr_time::Deadline::after(now, limit);
+    loop {
+        let timeout = deadline.wake(now).map_or(-1, |wake| {
+            // Rounded up, so that less than a millisecond still waits.
+            let left = wake.saturating_duration_since(now).as_nanos();
+            core::ffi::c_int::try_from(left.div_ceil(1_000_000)).unwrap_or(core::ffi::c_int::MAX)
+        });
+        match poll(timeout) {
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+        now = clock();
+        if deadline.passed(now) {
+            return Ok(false);
         }
     }
 }
@@ -347,5 +365,128 @@ impl SignOp for ReadySignOp {
             // only reachable on misuse.
             None => Err(Error::InappropriateState),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    const DAY_MS: i32 = 24 * 60 * 60 * 1000;
+
+    /// What one scripted poll does after the given time.
+    enum Then {
+        Ready,
+        Idle,
+        Interrupted,
+    }
+
+    /// Runs the wait against scripted polls. Returns its answer and the
+    /// timeouts it polled with. Every poll in the script must be used.
+    fn scripted(limit: Duration, script: Vec<(Duration, Then)>) -> (bool, Vec<i32>) {
+        let start = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut timeouts = Vec::new();
+        let mut script = script.into_iter();
+        let ready = poll_until_ready(
+            limit,
+            || start + elapsed.get(),
+            |timeout| {
+                timeouts.push(timeout);
+                let (takes, then) = script.next().expect("one poll too many");
+                elapsed.set(elapsed.get() + takes);
+                match then {
+                    Then::Ready => Ok(true),
+                    Then::Idle => Ok(false),
+                    Then::Interrupted => Err(ErrorKind::Interrupted.into()),
+                }
+            },
+        )
+        .unwrap();
+        assert!(script.next().is_none(), "a poll was left out");
+        (ready, timeouts)
+    }
+
+    #[test]
+    fn a_limit_that_is_off_waits_until_ready() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        assert_eq!(
+            scripted(
+                Duration::MAX,
+                alloc::vec![(day * 400, Then::Interrupted), (day, Then::Ready)]
+            ),
+            (true, alloc::vec![-1, -1])
+        );
+        let (device, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"x").unwrap();
+        let readiness = Readiness::new(device.into());
+        assert!(readiness.wait_timeout(Duration::MAX).unwrap());
+        readiness.wait().unwrap();
+    }
+
+    /// `poll` takes at most `i32::MAX` milliseconds, under 25 days. A longer
+    /// limit used to end with the first poll.
+    #[test]
+    fn a_limit_beyond_one_poll_is_waited_out_in_steps() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let polls = (0..30).map(|_| (day, Then::Idle)).collect();
+        assert_eq!(scripted(day * 30, polls), (false, alloc::vec![DAY_MS; 30]));
+        // The longest finite limit is no different, and does not overflow.
+        assert_eq!(
+            scripted(
+                Duration::MAX - Duration::from_nanos(1),
+                alloc::vec![(day, Then::Idle), (day, Then::Ready)]
+            ),
+            (true, alloc::vec![DAY_MS; 2])
+        );
+    }
+
+    #[test]
+    fn interruptions_and_roundings_stay_within_the_limit() {
+        let ms = Duration::from_millis(1);
+        // Only the time left is waited for, and an interruption does not
+        // outlive the limit.
+        assert_eq!(
+            scripted(
+                ms * 10,
+                alloc::vec![(ms * 4, Then::Interrupted), (ms * 6, Then::Interrupted)]
+            ),
+            (false, alloc::vec![10, 6])
+        );
+        // Less than a millisecond is not a spin with a timeout of zero.
+        let ns = Duration::from_nanos(1);
+        assert_eq!(
+            scripted(ns, alloc::vec![(ms, Then::Idle)]),
+            (false, alloc::vec![1])
+        );
+        assert_eq!(
+            scripted(ms + ns, alloc::vec![(ms * 2, Then::Idle)]),
+            (false, alloc::vec![2])
+        );
+    }
+
+    #[test]
+    fn a_zero_limit_asks_once() {
+        let (device, mut peer) = UnixStream::pair().unwrap();
+        let readiness = Readiness::new(device.into());
+        assert!(!readiness.wait_timeout(Duration::ZERO).unwrap());
+        peer.write_all(b"x").unwrap();
+        assert!(readiness.wait_timeout(Duration::ZERO).unwrap());
+        assert_eq!(
+            scripted(Duration::ZERO, alloc::vec![(Duration::ZERO, Then::Idle)]),
+            (false, alloc::vec![0])
+        );
+    }
+
+    #[test]
+    fn another_failure_of_poll_is_returned_at_once() {
+        let error = poll_until_ready(Duration::MAX, Instant::now, |_| {
+            Err(ErrorKind::InvalidInput.into())
+        });
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::InvalidInput);
     }
 }

@@ -24,22 +24,11 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## Time
 
-## CON-150 - Two crates still have their own answer to what a timeout means
+## CON-150 - The HTTP client has its own `NonZeroDuration`
 
-`straumr-time` owns the rule for the HTTP client, the proxy and WebSocket:
-`Duration::MAX` is off, any other value is finite, and a distant deadline is
-waited for in steps. Two sites are left:
-
-- `straumr-tls` `tls/signer.rs`: `wait_timeout(Some(limit))` computes
-  `Instant::now() + limit`, so `Some(Duration::MAX)` panics. A limit above
-  `i32::MAX` milliseconds is polled for once and then reported as not ready,
-  before its time.
-- `straumr-server` `time.rs`: its own `Deadline` reads `Duration::MAX` as off,
-  and also any finite budget that overflows the clock. Move to
-  `straumr_time::Deadline`; its `left` as an error on expiry is the server's.
-
-`NonZeroDuration` is also defined twice, in `straumr-http/src/client.rs` and
-`straumr-server/src/time.rs`, and could live in `straumr-time`.
+`straumr-time` has the type, and `straumr-server` re-exports it. The definition
+in `straumr-http/src/client.rs` is the same. Remove it there and re-export
+`straumr_time::NonZeroDuration`, as `lib.rs` does with `Deadline`.
 
 ---
 

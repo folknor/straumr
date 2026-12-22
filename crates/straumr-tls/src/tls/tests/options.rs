@@ -1038,8 +1038,8 @@ fn closure_codes_cannot_turn_an_abort_into_eof_or_continuation() {
     }
 }
 
-/// `abort_with_alert` after the handshake: the caller checked the peer
-/// certificate itself and refuses it. The alert is queued behind the
+/// `abort_with_alert` once the client has answered: the caller refuses the
+/// connection for a reason of its own. The alert is queued behind the
 /// client's final flight, protected, and the server reports it.
 #[test]
 fn abort_with_alert_after_handshake_reaches_the_peer() {
@@ -1056,9 +1056,17 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
         client.drive().unwrap();
         server.feed(&client.pop().unwrap()).unwrap();
         client.feed(&server.pop().unwrap()).unwrap();
-        assert_eq!(client.peer_certificates().unwrap().as_slice(), &chain[..]);
         // TLS 1.3: the client is done; TLS 1.2: it awaits the server's
-        // Finished. Either way its last flight is queued but not yet sent.
+        // Finished, and reports no certificate yet. Either way its last
+        // flight is queued but not yet sent.
+        let done = v == ProtocolVersion::TLSv1_3;
+        assert_eq!(client.is_handshake_complete(), done);
+        assert_eq!(
+            client
+                .peer_certificates()
+                .map(crate::tls::CertChain::as_slice),
+            done.then_some(&chain[..])
+        );
         client
             .abort_with_alert(AlertDescription::UnknownCa)
             .unwrap();
@@ -1077,6 +1085,112 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
             Err(Error::AlertReceived(AlertDescription::UnknownCa)),
             "{v:?}"
         );
+    }
+}
+
+/// What a peer presented, certificates and staple, is reported once the
+/// handshake has completed and not at any record before that, in either role.
+/// After a refusal it never is, whoever refused and however late.
+#[test]
+fn what_a_peer_presented_is_reported_only_after_completion() {
+    const DENIED: Error = Error::CertificateRejected(AlertDescription::AccessDenied);
+    let ca = CaFixture::new(b"report-ca");
+    let (server_leaf, server_key) = ca.issue(b"report-server", HOST, 2, &validity());
+    let (client_leaf, client_key) = ca.issue(b"report-client", "client.example", 3, &validity());
+    let staple = crate::x509::OcspResponseBuilder::good(
+        &Certificate::from_der(server_leaf.clone()).unwrap(),
+        &Certificate::from_der(ca.ca_der.clone()).unwrap(),
+        now(),
+        None,
+    )
+    .unwrap()
+    .sign(&CertSigner::Ecdsa(&ca.ca_key))
+    .unwrap()
+    .to_der()
+    .to_vec();
+    let refusal = || Recorder::new(Err(AlertDescription::AccessDenied));
+    for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        // The end that refuses first, if any: 0 is the client.
+        for (case, refused) in [
+            ("accepted", None),
+            ("unknown issuer", Some((0, Error::UnknownIssuer))),
+            ("client verifier", Some((0, DENIED))),
+            ("server verifier", Some((1, DENIED))),
+            ("client's last record", Some((1, Error::BadRecordMac))),
+        ] {
+            let mut server_cfg =
+                server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
+                    .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
+                    .stapled_ocsp_response(staple.clone())
+                    .verification_time(now());
+            if case == "server verifier" {
+                server_cfg = server_cfg.certificate_verifier(refusal());
+            }
+            let roots = if case == "unknown issuer" {
+                CaFixture::new(b"report-other-ca").roots()
+            } else {
+                ca.roots()
+            };
+            let mut client_cfg = verifying_client(v, v, roots)
+                .identity(vec![client_leaf.clone()], client_key.clone());
+            if case == "client verifier" {
+                client_cfg = client_cfg.certificate_verifier(refusal());
+            }
+            let mut ends = [
+                Connection::client(&client_cfg.build().unwrap()).unwrap(),
+                Connection::server(&server_cfg.build().unwrap()).unwrap(),
+            ];
+            let mut first_error = None;
+            // An end held a certificate that it did not report yet.
+            let mut withheld = [false; 2];
+            for flight in 0..5 {
+                let (from, to) = (flight % 2, (flight + 1) % 2);
+                drop(ends[from].drive());
+                let mut wire = ends[from].pop().unwrap_or_default();
+                if case == "client's last record" && flight == 2 {
+                    *wire.last_mut().unwrap() ^= 1;
+                }
+                while !wire.is_empty() {
+                    let len = crate::tls::codec::read_record(&wire).unwrap().unwrap().len;
+                    let record: Vec<u8> = wire.drain(..len).collect();
+                    if let Err(e) = ends[to].feed(&record) {
+                        first_error.get_or_insert((to, e));
+                    }
+                    let end = &ends[to];
+                    let done = end.is_handshake_complete();
+                    let (leaf, response) = [
+                        (&server_leaf, Some(staple.as_slice())),
+                        (&client_leaf, None),
+                    ][to];
+                    assert_eq!(
+                        end.peer_certificates().map(crate::tls::CertChain::leaf),
+                        done.then_some(leaf.as_slice()),
+                        "{v:?}: {case}"
+                    );
+                    assert_eq!(
+                        end.peer_ocsp_response(),
+                        response.filter(|_| done),
+                        "{v:?}: {case}"
+                    );
+                    withheld[to] |= !done && end.engine.negotiated().peer_certificates.is_some();
+                }
+            }
+            assert_eq!(first_error, refused, "{v:?}: {case}");
+            assert!(withheld[0], "{v:?}: {case}");
+            if case == "accepted" || case == "client's last record" {
+                assert!(withheld[1], "{v:?}: {case}");
+            }
+            // Only a TLS 1.3 client is done before the server judges it.
+            let server_refused = refused.is_some_and(|(end, _)| end == 1);
+            assert_eq!(
+                ends.map(|end| end.is_handshake_complete()),
+                [
+                    case == "accepted" || (server_refused && v == ProtocolVersion::TLSv1_3),
+                    case == "accepted"
+                ],
+                "{v:?}: {case}"
+            );
+        }
     }
 }
 

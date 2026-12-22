@@ -55,8 +55,7 @@ impl crate::tls::CertificateVerifier for Refuses {
 /// key: under one configuration a pinned key is accepted although the verifier
 /// would refuse it, and the certificate the same server could send instead is
 /// refused. Both versions, a version-spanning client that lands on 1.2, and a
-/// server that staples an OCSP response, which moves the verifier to a later
-/// message on TLS 1.2.
+/// server that staples an OCSP response, a message of its own on TLS 1.2.
 #[test]
 fn the_certificate_verifier_judges_certificates_and_never_raw_keys() {
     use crate::tls::{CertType, CertTypePreference};
