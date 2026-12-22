@@ -118,23 +118,51 @@ fn origin_certificates_and_address_overrides() {
     let (addr, proxy_log) = proxy(Rules::default());
     let route = format!("http://{addr}");
     let url = format!("https://localhost:{}/", https.port());
-    let (_, other) = identity(&[]);
-    for trust in [other, TlsPolicy::default()] {
+    let refused = |trust| {
         let c = client(ProxyConnector::new(explicit(&route)).with_origin_tls(trust));
         let Err(error) = c.send(Request::get(&url).unwrap()) else {
             panic!("untrusted origin accepted")
         };
+        error
+    };
+    let cause = |error: &straumr_http::Error| {
+        let source =
+            std::error::Error::source(error).and_then(|e| e.downcast_ref::<straumr_proxy::Error>());
+        let Some(straumr_proxy::Error::OriginTls(io)) = source else {
+            panic!("{error:?}")
+        };
+        let certificate = io
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<straumr_tls::tls::Error>())
+            .is_some_and(straumr_tls::tls::Error::is_certificate_error);
+        (io.kind(), certificate)
+    };
+    let (_, other) = identity(&[]);
+    let mut untrusting = vec![
+        other,
+        TlsPolicy::with_roots(straumr_tls::tls::RootCertStore::mozilla()),
+    ];
+    // The default also wants the installed roots where `native-roots` is on.
+    // Windows has no bundle of them, and then no handshake begins.
+    match TlsPolicy::configured() {
+        Ok(_) => untrusting.push(TlsPolicy::default()),
+        Err(missing) => {
+            let expected = cfg!(windows) && missing.kind() == std::io::ErrorKind::NotFound;
+            assert!(expected, "{missing}");
+            let error = refused(TlsPolicy::default());
+            assert_eq!(error.kind(), straumr_http::ErrorKind::OriginTls);
+            assert_eq!(cause(&error), (std::io::ErrorKind::NotFound, false));
+        }
+    }
+    for trust in untrusting {
+        let error = refused(trust);
         assert_eq!(
             error.kind(),
             straumr_http::ErrorKind::OriginCertificate(
                 straumr_tls::tls::AlertDescription::UnknownCa
             )
         );
-        let source = std::error::Error::source(&error)
-            .unwrap()
-            .downcast_ref::<straumr_proxy::Error>();
-        assert!(matches!(source, Some(straumr_proxy::Error::OriginTls(io))
-            if io.get_ref().and_then(|cause| cause.downcast_ref::<straumr_tls::tls::Error>()).is_some_and(straumr_tls::tls::Error::is_certificate_error)));
+        assert!(cause(&error).1);
     }
     assert!(log.lock().unwrap().is_empty());
     // The address goes to the proxy while the certificate still has to match

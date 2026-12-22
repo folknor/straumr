@@ -149,7 +149,13 @@ pub fn proxy(rules: Rules) -> (SocketAddr, Log) {
     });
     (addr, log)
 }
+/// The servers here listen on 127.0.0.1. Windows puts `::1` first for
+/// `localhost` and takes two seconds to find that nobody is there, more than
+/// some tests give a proxy for its answer.
 fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
+    if host == "localhost" {
+        return TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+    }
     let mut last = io::ErrorKind::NotFound.into();
     for addr in (host, port).to_socket_addrs()? {
         match TcpStream::connect(addr) {
