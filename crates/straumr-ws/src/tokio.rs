@@ -105,6 +105,7 @@ use ::tokio::{
 
 pub use straumr_time::TokioClock;
 use straumr_time::{Clock, Cutoff, Deadline, Sleep};
+use sync_wrapper::SyncWrapper;
 
 use crate::{
     AcceptPolicy, ClientHandshake, ServerHandshake,
@@ -351,9 +352,10 @@ impl Turn<'_, '_> {
 struct Timer {
     /// What the sleep is armed for, not always what a side wants.
     at: Instant,
-    /// Never locked, only reached through `&mut`: the mutex keeps a
-    /// [`WebSocket`] `Sync` without asking that of a clock's sleep.
-    sleep: Mutex<Sleep>,
+    /// Only reached through `&mut`: the wrapper keeps a [`WebSocket`] `Sync`
+    /// without asking that of a clock's sleep, and adds nothing to its size,
+    /// which every idle connection pays for.
+    sleep: SyncWrapper<Sleep>,
 }
 
 struct Core<S> {
@@ -391,14 +393,10 @@ impl<S> Core<S> {
                 let at = Deadline::at(first).wake(self.clock.now()).unwrap_or(first);
                 Timer {
                     at,
-                    sleep: Mutex::new(self.clock.sleep_until(at)),
+                    sleep: SyncWrapper::new(self.clock.sleep_until(at)),
                 }
             });
-            let sleep = timer
-                .sleep
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner);
-            ready!(sleep.as_mut().poll(turn.cx));
+            ready!(timer.sleep.get_mut().as_mut().poll(turn.cx));
             self.timer = None;
             // A cancelled operation can leave a deadline behind. Retire
             // both due waits so the other half cannot spin on that timer.
@@ -681,8 +679,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
 ///
 /// There is no timeout on the peer's request: use [`accept_until`].
 ///
-/// This and the openings below run on the clock of the runtime they are called
-/// in, and panic outside one.
+/// This, [`accept_with`], [`connect`] and [`connect_with`] run on the clock of
+/// the runtime they are called in, and panic outside one. [`accept_until`] and
+/// [`connect_until`] run on that of their deadline.
 ///
 /// # Errors
 ///

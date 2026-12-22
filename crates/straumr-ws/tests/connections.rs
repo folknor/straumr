@@ -56,6 +56,16 @@ fn heap() -> usize {
     CURRENT.load(Ordering::Relaxed)
 }
 
+/// Uses both directions of a pipe once. Their buffers, and on some systems
+/// their locks, are allocated on first use, and are not this crate's.
+async fn warm(a: &mut DuplexStream, b: &mut DuplexStream) {
+    let mut got = HI;
+    a.write_all(&HI).await.unwrap();
+    let _ = b.read_exact(&mut got).await.unwrap();
+    b.write_all(&HI).await.unwrap();
+    let _ = a.read_exact(&mut got).await.unwrap();
+}
+
 /// Lets every woken task run until it waits again.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -89,16 +99,19 @@ async fn test_ten_thousand_idle_connections() {
     let mut peers = Vec::with_capacity(CONNECTIONS);
     let mut streams = Vec::with_capacity(CONNECTIONS);
     for _ in 0..CONNECTIONS {
-        let (a, mut b) = duplex(1024);
-        // The pipe's own buffers are not this crate's: fill them once.
+        let (mut a, mut b) = duplex(1024);
+        warm(&mut a, &mut b).await;
         b.write_all(&HI).await.unwrap();
         peers.push(b);
         streams.push(a);
     }
+    let mut size = 0;
     let before = heap();
     for stream in streams.drain(..) {
         let ws = WebSocket::from_upgraded(stream, &[], Connection::server());
-        drop(tokio::spawn(serve(ws, send.subscribe(), Arc::clone(&done))));
+        let task = serve(ws, send.subscribe(), Arc::clone(&done));
+        size = size_of_val(&task);
+        drop(tokio::spawn(task));
     }
     // Every connection has received and sent: not only fresh ones are small.
     for peer in &mut peers {
@@ -108,7 +121,7 @@ async fn test_ten_thousand_idle_connections() {
     }
     settle().await;
     let idle = (heap() - before) / CONNECTIONS;
-    println!("heap per idle connection: {idle} bytes, task included");
+    println!("heap per idle connection: {idle} bytes, task included ({size} before tokio's part)");
     assert!(idle <= 2048, "{idle} bytes per idle connection");
 
     // Idle means idle: nothing is polled, nothing allocated.
@@ -146,7 +159,8 @@ async fn test_ten_thousand_idle_connections() {
 
     // The timer is there only with a keepalive, and the size of the halves.
     let base = heap();
-    let (a, _b) = duplex(64);
+    let (mut a, mut b) = duplex(64);
+    warm(&mut a, &mut b).await;
     let held = heap() - base;
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_ping_interval(Duration::from_secs(30)));

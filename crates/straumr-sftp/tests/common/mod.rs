@@ -216,6 +216,8 @@ pub fn pattern(length: usize) -> Vec<u8> {
 }
 
 /// A short-lived descendant probes the stderr pipe after the session closes.
+/// The probe is a shell of its own: where `sh` is bash 3.2, as on macOS, what a
+/// failed `printf` could not write came out with the next one.
 pub fn inherited_stderr_command(marker: &std::path::Path) -> Command {
     let mut command = straumr_test_support::require_peer("sh");
     command
@@ -226,7 +228,7 @@ pub fn inherited_stderr_command(marker: &std::path::Path) -> Command {
             trap '' PIPE
             exec 3>&2
             sleep 0.5
-            if printf late >&3 2>/dev/null; then printf open; else printf closed; fi
+            if (printf late) >&3 2>/dev/null; then printf open; else printf closed; fi
         ) </dev/null > "$1" &
         printf 'final\n' >&2
         exit 7

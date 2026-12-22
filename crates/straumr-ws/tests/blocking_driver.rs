@@ -281,6 +281,58 @@ fn test_blocking_timed_out_write_resumes() {
     );
 }
 
+/// A send that timed out has taken the message, however little of it left, and
+/// `flush` alone completes it. Sending it again is a second message.
+#[test]
+fn test_blocking_timed_out_send_is_completed_by_flush() {
+    /// All bytes are taken; the first flushes time out.
+    struct Unflushed(Vec<u8>, u32);
+    impl Read for Unflushed {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for Unflushed {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.1 == 0 {
+                return Ok(());
+            }
+            self.1 -= 1;
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    type Send = fn(&mut WebSocket<Script>) -> Result<(), Error>;
+    let sends: [Send; 4] = [
+        |ws| ws.send_text("x"),
+        |ws| ws.send_binary(b"x"),
+        |ws| ws.send(&Message::text("x")),
+        |ws| ws.ping(b"x"),
+    ];
+    for (send, opcode) in sends.into_iter().zip([0x1, 0x2, 0x1, 0x9]) {
+        let mut script = Script::reads([]);
+        script.then = Some(io::ErrorKind::WouldBlock);
+        let mut ws = server(script);
+        assert!(send(&mut ws).unwrap_err().is_timeout());
+        assert!(ws.get_ref().written.is_empty());
+        assert!(ws.flush().unwrap_err().is_timeout());
+        ws.get_mut().then = None;
+        ws.flush().unwrap();
+        ws.flush().unwrap();
+        assert_eq!(ws.get_ref().written, server_frame(opcode, true, b"x"));
+    }
+
+    let mut ws = WebSocket::from_upgraded(Unflushed(Vec::new(), 2), &[], Connection::server());
+    assert!(ws.send_text("x").unwrap_err().is_timeout());
+    assert_eq!(ws.connection().buffered_output(), 0);
+    assert!(ws.flush().unwrap_err().is_timeout());
+    ws.flush().unwrap();
+    assert_eq!(ws.get_ref().0, server_frame(0x1, true, b"x"));
+}
+
 /// The peer's Close is returned once its echo is out, or given up.
 #[test]
 fn test_blocking_close_waits_for_its_echo() {

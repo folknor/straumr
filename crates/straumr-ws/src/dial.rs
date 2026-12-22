@@ -573,7 +573,9 @@ pub(crate) mod blocking {
         }
 
         /// Ends the stream: a TLS close, then that of the socket, within the
-        /// write timeout. For after [`WebSocket::finish`].
+        /// write timeout. For after [`WebSocket::finish`]. When that timeout
+        /// passes the close may have begun: nothing more can be written, and
+        /// another call goes on with it.
         ///
         /// # Errors
         ///
@@ -600,7 +602,10 @@ pub(crate) mod blocking {
         }
     }
 
-    /// Only a poll is ever abandoned, and one that was pending did nothing.
+    /// Only a poll is ever abandoned. One that was pending took none of the
+    /// caller's bytes and gave none, but the stream may have moved: TLS sends
+    /// what it still holds and begins its close before it waits. It keeps how
+    /// far it got, so the same call made again goes on from there.
     fn wait<T>(
         clock: &Arc<dyn Clock>,
         timeout: Option<Duration>,

@@ -34,8 +34,21 @@
 //!
 //! A read or write that times out, or would block, returns that error
 //! ([`Error::is_timeout`]) and leaves the connection intact, even in the
-//! middle of a frame: call again to go on. So a stream with a deadline of its
-//! own ends a call when it wants to.
+//! middle of a frame. So a stream with a deadline of its own ends a call when
+//! it wants to. To go on:
+//!
+//! - after [`read`](WebSocket::read), [`read_into`](WebSocket::read_into),
+//!   [`flush`](WebSocket::flush) or [`finish`](WebSocket::finish), call the
+//!   same again;
+//! - after [`send`](WebSocket::send), [`send_text`](WebSocket::send_text),
+//!   [`send_binary`](WebSocket::send_binary), [`ping`](WebSocket::ping) or
+//!   [`close`](WebSocket::close), call [`flush`](WebSocket::flush). The message
+//!   was accepted, and some or all of it may have been written. To send it
+//!   again can send it twice; to close again is [`Error::Closed`].
+//!
+//! The stream has to survive its timeout too. The one `dial` returns survives
+//! the timeouts set on it. A blocking `straumr_tls::TlsStream` fails for good
+//! when a write times out, and so can a socket on Windows after any timeout.
 //!
 //! The [`Keepalive`](crate::Keepalive) runs on `std::time::Instant` unless
 //! the connection was given another clock, around every read. While a read
@@ -198,7 +211,12 @@ fn tcp_opening<T>(
 ) -> Result<T, Error> {
     let read_timeout = stream.read_timeout()?;
     let write_timeout = stream.write_timeout()?;
-    let result = handshake(&mut TcpOpening { stream, deadline });
+    let mut opening = TcpOpening { stream, deadline };
+    let result = handshake(&mut opening).and_then(|value| {
+        // The time can run out behind the last read or write.
+        opening.remaining()?;
+        Ok(value)
+    });
     let restore_read = stream.set_read_timeout(read_timeout);
     let restore_write = stream.set_write_timeout(write_timeout);
     let value = result?;
@@ -558,7 +576,9 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Errors
     ///
     /// [`Error::Closed`] after a Close, [`Error::Protocol`] for a send that
-    /// is refused for another reason, [`Error::Io`].
+    /// is refused for another reason, [`Error::Io`]. After a timeout
+    /// ([`Error::is_timeout`]) the message has been accepted: call
+    /// [`flush`](Self::flush) to go on, and do not send it again.
     ///
     /// # Examples
     ///
@@ -740,8 +760,9 @@ impl<S> WebSocket<S> {
         &self.driver.conn
     }
 
-    /// The connection, mutably, for example to send a fragmented message:
-    /// what it queues leaves with the next call. After a Close queued here the
+    /// The connection, mutably, for example to send a fragmented message, or
+    /// to queue one without writing it: what it queues leaves with the next
+    /// call, such as [`flush`](Self::flush). After a Close queued here the
     /// close timeout runs from that call.
     ///
     /// # Examples
@@ -796,5 +817,40 @@ impl<S> WebSocket<S> {
     /// ```
     pub fn into_inner(self) -> S {
         self.stream
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The time runs out behind the last read, where no later one notices.
+    #[test]
+    fn a_tcp_opening_that_ends_late_has_timed_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let own = Some(Duration::from_secs(7));
+        stream.set_read_timeout(own).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let late = |opening: &mut TcpOpening<'_>| {
+            while opening.remaining().is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let error = tcp_opening(&mut stream, deadline, |opening| {
+            late(opening);
+            opening.stream.set_read_timeout(None)?;
+            Ok(())
+        });
+        assert!(error.unwrap_err().is_timeout());
+        assert_eq!(stream.read_timeout().unwrap(), own);
+        // A failure of its own is not replaced.
+        let error = tcp_opening::<()>(&mut stream, deadline, |opening| {
+            late(opening);
+            Err(Error::Closed)
+        });
+        assert!(matches!(error, Err(Error::Closed)));
+        let hour = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(tcp_opening(&mut stream, hour, |_| Ok(1)).unwrap(), 1);
     }
 }

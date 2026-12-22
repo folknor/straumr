@@ -278,6 +278,14 @@ fn any_stream_will_do() {
 /// request, and returns the reply, or `None` to hang up.
 async fn scripted<F: Future<Output = Option<Vec<u8>>> + Send>(
     extensions: &'static [(&'static str, &'static str)],
+    answer: impl FnMut(Seen) -> F + Send + 'static,
+) -> Sftp {
+    scripted_with(quick(), extensions, answer).await
+}
+
+async fn scripted_with<F: Future<Output = Option<Vec<u8>>> + Send>(
+    options: SessionOptions,
+    extensions: &'static [(&'static str, &'static str)],
     mut answer: impl FnMut(Seen) -> F + Send + 'static,
 ) -> Sftp {
     let (client, mut server) = tokio::io::duplex(100);
@@ -303,7 +311,7 @@ async fn scripted<F: Future<Output = Option<Vec<u8>>> + Send>(
             }
         }
     });
-    Sftp::from_io(read, write, quick()).await.unwrap()
+    Sftp::from_io(read, write, options).await.unwrap()
 }
 
 #[test]
@@ -463,7 +471,13 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
             .arg(dir.path("pid"));
         let mut sftp = Sftp::from_command(command, quick()).await.unwrap();
         let pid = fs::read_to_string(dir.path("pid")).unwrap();
-        let alive = || fs::exists(format!("/proc/{}", pid.trim())).unwrap();
+        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        // A process that has ended can still be asked for until it is reaped.
+        let alive = || match rustix::process::test_kill_process(pid) {
+            Ok(()) => true,
+            Err(rustix::io::Errno::SRCH) => false,
+            Err(error) => panic!("{error}"),
+        };
         assert!(alive());
         let stat = tokio::time::timeout(Duration::from_millis(200), sftp.stat(common::remote("/")));
         assert!(stat.await.is_err(), "still waiting for the process to end");
@@ -473,8 +487,7 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
                 break;
             }
         }
-        let state = fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
-        assert!(!alive() || state.contains(" Z "), "{state}");
+        assert!(!alive(), "neither killed nor reaped");
         assert!(matches!(
             sftp.stat(common::remote("/")).await,
             Err(Error::Disconnected)
@@ -524,6 +537,111 @@ fn the_deadline_wakes_an_upload_that_waits_for_its_source() {
         let result = tokio::time::timeout(Duration::from_secs(5), upload).await;
         assert!(matches!(result.unwrap(), Err(Error::TimedOut(_))));
         assert!(!sftp.is_usable());
+    });
+}
+
+/// A deadline no timer can be set for is still only a distant one, for a source
+/// and a sink that both make the session wait.
+#[test]
+fn the_last_instant_of_the_clock_is_a_usable_deadline() {
+    run(async {
+        let mut sftp = connect().await;
+        let dir = Scratch::new();
+        let nearly = Duration::MAX - Duration::from_nanos(1);
+        let last = straumr_time::Deadline::after(Instant::now(), nearly).instant();
+        assert!(last.is_some());
+        sftp.set_deadline(last);
+        let content = pattern(1000);
+
+        let (source, mut writer) = tokio::io::duplex(10);
+        let late = content.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            writer.write_all(&late).await.unwrap();
+        });
+        assert_eq!(sftp.upload(dir.remote("f"), source).await.unwrap(), 1000);
+
+        let (sink, mut reader) = tokio::io::duplex(10);
+        let got = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        sftp.download_with(
+            dir.remote("f"),
+            sink,
+            &DownloadOptions::default(),
+            &mut DownloadCheckpoint::default(),
+        )
+        .await
+        .unwrap();
+        assert!(got.await.unwrap() == content);
+        sftp.close().await.unwrap();
+    });
+}
+
+/// Never has anything, and notes when it is asked.
+struct Silent<'a>(&'a mut Vec<tokio::time::Instant>);
+
+impl AsyncRead for Silent<'_> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut().0.push(tokio::time::Instant::now());
+        Poll::Pending
+    }
+}
+
+/// The timer goes no further than a day at a time. A wake in between is not the
+/// deadline, and the source is asked again.
+#[test]
+fn a_deadline_days_away_is_met_when_it_comes() {
+    fn now() -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let options = SessionOptions {
+            clock: now,
+            ..quick()
+        };
+        let mut sftp = scripted_with(options, &[], |r| async move {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                _ => status(r.id, StatusCode::OpUnsupported.as_raw()),
+            })
+        })
+        .await;
+        let day = straumr_time::MAX_WAIT;
+        let start = now();
+        let end = start + day * 5 / 2;
+        sftp.set_deadline(Some(end));
+        let mut asked = Vec::new();
+        let upload = sftp.upload(common::remote("/a"), Silent(&mut asked));
+        let error = tokio::time::timeout(day * 4, upload)
+            .await
+            .expect("woken for the deadline")
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::TimedOut(straumr_sftp::Timeout::Deadline)),
+            "{error}"
+        );
+        let slack = Duration::from_millis(5);
+        assert!(now() >= end && now() < end + slack);
+        for step in [start + day, start + day * 2] {
+            let near = |at: &tokio::time::Instant| {
+                let at = at.into_std();
+                at >= step && at < step + slack
+            };
+            assert!(asked.iter().any(near), "{asked:?}");
+        }
     });
 }
 

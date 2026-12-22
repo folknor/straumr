@@ -567,7 +567,10 @@ impl Error {
     }
 
     /// Whether the stream timed out or would have blocked. In the blocking
-    /// driver the connection is intact then: call again to go on.
+    /// driver the connection is intact then. A read, a flush or a finish is
+    /// called again to go on. A message being sent was accepted: go on with
+    /// [`flush`](crate::blocking::WebSocket::flush), since a second send can be
+    /// a second message. See the [module](crate::blocking#timeouts).
     ///
     /// # Examples
     ///

@@ -13,7 +13,7 @@ default = ["public-suffix"]
 public-suffix = ["straumr-http?/public-suffix"]
 # The async driver. It needs tokio for its traits, its timer, and to ask
 # whether a task has used its share of a turn.
-tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "straumr-time/tokio", "straumr-http?/tokio"]
+tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:sync_wrapper", "straumr-time/tokio", "straumr-http?/tokio"]
 # Open connections from a URL, with the sockets and TLS of straumr-http.
 dial = ["dep:straumr-http", "dep:futures-lite"]
 # Whom `dial` trusts by default.
@@ -33,6 +33,7 @@ getrandom.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 futures-core = { workspace = true, optional = true }
 futures-sink = { workspace = true, optional = true }
+sync_wrapper = { workspace = true, optional = true }
 
 [[example]]
 name = "autobahn"

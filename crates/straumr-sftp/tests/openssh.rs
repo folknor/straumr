@@ -1,16 +1,23 @@
 //! The real `ssh` and `sshd`, in a world of their own.
 //!
 //! `ssh` starts `sshd -i` as its proxy command, so nothing listens on a port
-//! and no other host is involved. All keys and known hosts are made for the
-//! test in a temporary directory.
+//! and no other host is involved. On macOS the proxy command connects to an
+//! `sshd -i` on a loopback port of the test instead. All keys and known hosts
+//! are made for the test in a temporary directory.
 #![cfg(unix)]
 
 mod common;
 
 use std::fs;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, pattern, quick};
@@ -18,9 +25,97 @@ use straumr_sftp::{Auth, Error, HostKeyPolicy, SessionOptions, Sftp, SshConfig, 
 
 const HOST: &str = "Sftp.Test.Invalid";
 
+/// Whether `sshd` needs a peer with an IP address. Once the user has logged in,
+/// Apple's sets up an audit session with that address and ends the connection if
+/// the system refuses it, as it does the "UNKNOWN" of a pipe.
+const NEEDS_ADDRESS: bool = cfg!(target_os = "macos");
+
+/// `sshd -i` for each connection to a loopback port, until dropped.
+struct Loopback {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accept: Option<JoinHandle<()>>,
+}
+
+/// Ended with their connections, however the thread that has them ends. A
+/// process that `sshd` made can still hold a connection, and `nc` waits for its
+/// end once an `ssh` that was killed cannot stop it.
+struct Servers(Vec<(Child, TcpStream)>);
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        for (server, connection) in &mut self.0 {
+            drop(connection.shutdown(Shutdown::Both));
+            drop(server.kill());
+            drop(server.wait());
+        }
+    }
+}
+
+impl Loopback {
+    fn start(sshd: impl Fn() -> Command + Send + 'static) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let accept = thread::spawn(move || {
+            let mut servers = Servers(Vec::new());
+            while !stopped.load(Ordering::SeqCst) {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::park_timeout(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                // Some systems hand the listener's mode on.
+                stream.set_nonblocking(false).unwrap();
+                let input = OwnedFd::from(stream.try_clone().unwrap());
+                let output = input.try_clone().unwrap();
+                let server = sshd()
+                    .stdin(input)
+                    .stdout(output)
+                    .stderr(Stdio::null())
+                    .spawn();
+                servers.0.push((server.unwrap(), stream));
+            }
+        });
+        Self {
+            address,
+            stop,
+            accept: Some(accept),
+        }
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(accept) = self.accept.take() {
+            accept.thread().unpark();
+            let ended = accept.join();
+            assert!(ended.is_ok() || thread::panicking(), "no server");
+        }
+    }
+}
+
 struct World {
+    /// Before the directory its servers use.
+    loopback: Option<Loopback>,
     dir: Scratch,
     user: String,
+}
+
+impl Drop for World {
+    /// A client is told little about why the server ended a connection.
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let log = fs::read_to_string(self.dir.path("sshd_log")).unwrap_or_default();
+            eprintln!("sshd said:\n{log}");
+        }
+    }
 }
 
 impl World {
@@ -32,7 +127,11 @@ impl World {
             .unwrap()
             .stdout;
         let user = String::from_utf8(user).unwrap().trim().to_owned();
-        let world = Self { dir, user };
+        let mut world = Self {
+            loopback: None,
+            dir,
+            user,
+        };
         world.keygen("host", "");
         world.keygen("key", "");
         world.keygen("locked", "pass phrase's \"$x\" %h");
@@ -62,6 +161,14 @@ impl World {
             world.dir.remote("authorized"),
         );
         fs::write(world.dir.path("sshd_config"), config).unwrap();
+        if NEEDS_ADDRESS {
+            let (config, log) = (world.dir.path("sshd_config"), world.dir.path("sshd_log"));
+            world.loopback = Some(Loopback::start(move || {
+                let mut sshd = straumr_test_support::require_peer("sshd");
+                sshd.arg("-i").arg("-f").arg(&config).arg("-E").arg(&log);
+                sshd
+            }));
+        }
         world
     }
 
@@ -82,9 +189,19 @@ impl World {
     }
 
     fn proxy(&self) -> String {
-        let sshd = straumr_test_support::require_path("sshd");
-        let sshd = sshd.to_str().unwrap().replace('\'', "'\\''");
-        format!("'{sshd}' -i -f '{}'", self.dir.remote("sshd_config"))
+        let program = |name| {
+            let path = straumr_test_support::require_path(name);
+            path.to_str().unwrap().replace('\'', "'\\''")
+        };
+        if let Some(Loopback { address, .. }) = &self.loopback {
+            return format!("'{}' {} {}", program("nc"), address.ip(), address.port());
+        }
+        format!(
+            "'{}' -i -f '{}' -E '{}'",
+            program("sshd"),
+            self.dir.remote("sshd_config"),
+            self.dir.remote("sshd_log"),
+        )
     }
 
     fn config(&self, auth: Auth) -> SshConfig {

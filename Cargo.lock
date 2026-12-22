@@ -1620,6 +1620,7 @@ dependencies = [
  "rustix",
  "straumr-diagnostics",
  "straumr-test-support",
+ "straumr-time",
  "tokio",
  "windows-sys 0.101.0",
 ]
@@ -1668,6 +1669,7 @@ dependencies = [
  "straumr-proxy",
  "straumr-time",
  "straumr-tls",
+ "sync_wrapper",
  "tokio",
 ]
 
@@ -1723,6 +1725,12 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "sync_wrapper"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "synstructure"

@@ -47,6 +47,7 @@ straumr-test-support = { path = "crates/straumr-test-support", version = "0.1.0"
 straumr-time = { version = "0.1.0", path = "crates/straumr-time" }
 straumr-tls = { version = "0.1.0", path = "crates/straumr-tls", default-features = false }
 straumr-ws = { version = "0.1.0", path = "crates/straumr-ws", default-features = false }
+sync_wrapper = { version = "1", default-features = false }
 tokio = { version = "1", default-features = false }
 tokio-util = "0.7"
 # The other side of straumr-ws-fuzz's differential target. Pure Rust without

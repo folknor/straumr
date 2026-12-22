@@ -60,7 +60,7 @@ impl Add<Duration> for Millis {
 ///
 /// | Setting | Default | Effect when due |
 /// |---|---|---|
-/// | [`ping_interval`](Self::with_ping_interval) | off | no frame arrived for this long: queue a Ping carrying the time |
+/// | [`ping_interval`](Self::with_ping_interval) | off | no byte arrived for this long: queue one Ping carrying the time, if there is room |
 /// | [`idle_timeout`](Self::with_idle_timeout) | off | no byte arrived for this long: fail with [`IdleTimeout`](crate::WsError::IdleTimeout), Close 1001 queued |
 /// | [`close_timeout`](Self::with_close_timeout) | 5 s | this end sent Close and the peer did not answer: fail with [`CloseTimeout`](crate::WsError::CloseTimeout), nothing more sent |
 /// | [`message_timeout`](Self::with_message_timeout) | 60 s | a data message, or a frame header or control frame, stayed incomplete this long: fail with [`MessageTimeout`](crate::WsError::MessageTimeout), Close 1008 queued |
@@ -78,7 +78,7 @@ impl Add<Duration> for Millis {
 /// use core::time::Duration;
 /// use straumr_ws::Keepalive;
 ///
-/// // A Ping every 30 s, give up after 75 s of silence.
+/// // A Ping after 30 s of silence, give up after 75 s.
 /// let k = Keepalive::new()
 ///     .with_ping_interval(Duration::from_secs(30))
 ///     .with_idle_timeout(Duration::from_secs(75));
@@ -127,9 +127,10 @@ impl Keepalive {
         }
     }
 
-    /// Queue a Ping when no frame has arrived for `interval`. Its 8-byte
-    /// payload is the `on_time` value (big-endian milliseconds), so the
-    /// Pong's round trip can be measured.
+    /// Queue a Ping when no byte has arrived for `interval`, not even part of
+    /// a frame. There is at most one for each silence, and none if the output
+    /// is full: the next can come only after something has arrived. Its 8-byte payload is the `on_time` value
+    /// (big-endian milliseconds), so the Pong's round trip can be measured.
     ///
     /// # Examples
     ///

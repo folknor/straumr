@@ -90,6 +90,9 @@ fn any_chunk_and_window_will_do() {
     }
 }
 
+// `hostile.rs` has the same against a scripted server, for systems without
+// `/proc`.
+#[cfg(target_os = "linux")]
 #[test]
 fn files_without_a_meaningful_size_can_be_read() {
     let mut sftp = connect();
@@ -171,7 +174,12 @@ fn metadata_and_names() {
     .unwrap();
     assert_eq!(fs::read(dir.path("hard")).unwrap(), b"12345");
 
-    assert_eq!(sftp.real_path(dir.remote(".//file")).unwrap(), file);
+    // The temporary directory can itself be behind a symbolic link.
+    let real = fs::canonicalize(dir.path("file")).unwrap();
+    assert_eq!(
+        sftp.real_path(dir.remote(".//file")).unwrap(),
+        common::remote(real.to_str().unwrap())
+    );
     assert!(sftp.exists(&file).unwrap());
     assert!(!sftp.exists(dir.remote("none")).unwrap());
     assert!(sftp.stat_vfs(&file).unwrap().block_size > 0);

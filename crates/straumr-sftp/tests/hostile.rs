@@ -446,6 +446,40 @@ fn the_size_limit_holds_for_every_kind_of_file() {
 }
 
 #[test]
+fn a_file_without_a_meaningful_size_is_read_to_its_end_on_request() {
+    let content = pattern(10_000);
+    let reads = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&reads);
+    let mut inner = file(content.clone(), 997);
+    let mut sftp = answering(quick(), &[], move |r| match r.kind {
+        FSTAT => Some(attrs(r.id, 0, 1)),
+        kind => {
+            *count.lock().unwrap() += u32::from(kind == READ);
+            inner(r)
+        }
+    });
+    let mut download = |length| {
+        let options = DownloadOptions {
+            length,
+            ..DownloadOptions::default()
+        };
+        let mut got = Vec::new();
+        sftp.download_with(
+            common::remote("/a"),
+            &mut got,
+            &options,
+            &mut DownloadCheckpoint::default(),
+        )
+        .unwrap();
+        got
+    };
+    assert_eq!(download(Length::Stat), b"");
+    assert_eq!(*reads.lock().unwrap(), 0);
+    assert!(download(Length::UntilEof) == content);
+    assert_eq!(download(Length::Stat), b"");
+}
+
+#[test]
 fn a_file_that_shrinks_or_changes_is_reported() {
     // Says 5000 bytes, has 3000.
     let mut inner = file(pattern(3000), usize::MAX);

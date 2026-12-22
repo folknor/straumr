@@ -14,11 +14,12 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::Child;
 use ::tokio::time::{Sleep, sleep_until};
+use straumr_time::Deadline;
 
 use crate::api::shared_methods;
 use crate::client::Client;
@@ -52,7 +53,9 @@ struct Pipes {
     read: Option<Pin<Box<dyn AsyncRead + Send>>>,
     write: Option<Pin<Box<dyn AsyncWrite + Send>>>,
     process: Option<Process>,
-    sleep: Option<(Instant, Pin<Box<Sleep>>)>,
+    /// The deadline `sleep` was set for, unless it has fired since.
+    armed: Option<Instant>,
+    sleep: Option<Pin<Box<Sleep>>>,
     buf: Vec<u8>,
     written: u64,
     /// What `written` was when `poll_step` last returned.
@@ -174,26 +177,33 @@ impl Transport for Pipes {
     }
 
     fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<()> {
+        // Tokio's clock is read first: time that passes between the two then
+        // makes the timer early, which is noticed, and never late.
+        let timer_now = ::tokio::time::Instant::now();
+        let now = (self.clock)();
+        if now >= deadline {
+            return Poll::Ready(());
+        }
+        // A step at a time. A timer for a very distant instant overflows.
+        let step = Deadline::at(deadline)
+            .wake(now)
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| Box::pin(sleep_until(timer_now)));
+        if self.armed != Some(deadline) {
+            sleep.as_mut().reset(timer_now + step);
+            self.armed = Some(deadline);
+        }
+        ready!(sleep.as_mut().poll(cx));
+        self.armed = None;
         if (self.clock)() >= deadline {
             return Poll::Ready(());
         }
-        let left = deadline.saturating_duration_since((self.clock)());
-        let wake = ::tokio::time::Instant::now() + left;
-        let (scheduled, sleep) = self
-            .sleep
-            .get_or_insert_with(|| (deadline, Box::pin(sleep_until(wake))));
-        if *scheduled != deadline {
-            *scheduled = deadline;
-            sleep.as_mut().reset(wake);
-        }
-        if sleep.as_mut().poll(cx).is_ready() {
-            if (self.clock)() >= deadline {
-                return Poll::Ready(());
-            }
-            // The injected clock may advance independently of Tokio's clock.
-            sleep.as_mut().reset(wake);
-            return sleep.as_mut().poll(cx);
-        }
+        // Only a step, or the session's clock is behind Tokio's. The next poll
+        // sets the timer again, so that one which is always ready cannot keep
+        // the caller from its other work.
+        cx.waker().wake_by_ref();
         Poll::Pending
     }
 
@@ -461,6 +471,7 @@ impl Sftp {
             read: Some(read),
             write: Some(write),
             process,
+            armed: None,
             sleep: None,
             buf: vec![0; crate::limits::IO_BUFFER],
             written: 0,
