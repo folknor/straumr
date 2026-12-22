@@ -101,6 +101,7 @@ pub(crate) mod listener;
 pub use context::{Cancelled, Context, Wait};
 use listener::Slot;
 pub(crate) mod transport;
+pub use endpoint::Socket;
 pub use listener::{FailureCause, ListenerEvent, Phase, Server, ShutdownHandle, StopToken};
 use std::cell::Cell;
 use std::io::{self, Read, Write};
@@ -109,42 +110,31 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use transport::{Conn, Transport};
 
-/// A stream whose next blocking operation can be bounded by a timeout.
-/// Implementations must apply the timeout to the entire operation, including flush.
-pub trait Stream: Read + Write {
-    fn read_timeout(&mut self, timeout: Duration) -> io::Result<()>;
-    fn write_timeout(&mut self, timeout: Duration) -> io::Result<()>;
-    /// Half-close the write side under the current write timeout. Reads must
-    /// remain usable for lingering close.
-    fn finish_writing(&mut self) -> io::Result<()>;
-}
-
-impl Stream for &TcpStream {
-    fn read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.set_read_timeout(Some(timeout))
-    }
-
-    fn write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.set_write_timeout(Some(timeout))
-    }
-
-    fn finish_writing(&mut self) -> io::Result<()> {
-        self.shutdown(Shutdown::Write)
-    }
-}
-
-impl Stream for TcpStream {
-    fn read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.set_read_timeout(Some(timeout))
-    }
-
-    fn write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.set_write_timeout(Some(timeout))
-    }
-
-    fn finish_writing(&mut self) -> io::Result<()> {
-        self.shutdown(Shutdown::Write)
-    }
+/// A stream whose operations can be bounded in time. [`Socket`] makes one of a
+/// TCP or Unix socket.
+///
+/// [`WouldBlock`](io::ErrorKind::WouldBlock) says that the time was not
+/// enough, or that the operation came back early, which it may. Nothing was
+/// transferred, and the driver looks at its clock and asks again. It does the
+/// same after [`Interrupted`](io::ErrorKind::Interrupted). Any other error,
+/// `TimedOut` included, ends the stream. A socket with a timeout of its own is
+/// therefore no good behind this on Windows, which reports `TimedOut` for it
+/// and leaves the socket unusable.
+///
+/// The driver reads no more from a stream that has ended. It may try to write
+/// the answer of a handler that was told of the failure, and a stream that
+/// cannot send it says so again.
+///
+/// A time of [`Duration::MAX`] is no limit.
+pub trait Stream {
+    /// Wait for input for as long as `wait`, a day at most. What has to be
+    /// sent before there is any, by TLS for one, has until `left`.
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize>;
+    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize>;
+    fn flush_within(&mut self, left: Duration) -> io::Result<()>;
+    /// Half-close the write side. Called once, so this one waits for all of
+    /// `left` if it has to. Reads must remain usable for lingering close.
+    fn finish_writing(&mut self, left: Duration) -> io::Result<()>;
 }
 
 /// Settings for the collect-then-call server.
@@ -322,9 +312,7 @@ impl Driver {
                 "HTTP parser requested input without space",
             ));
         }
-        let n = self
-            .io
-            .attempt(stream, deadline, true, |s| s.read(&mut buf[..n]))?;
+        let n = self.io.read(stream, deadline, &mut buf[..n])?;
         if n == 0 {
             conn.feed_eof();
         } else {
@@ -351,7 +339,7 @@ impl Driver {
         loop {
             self.io.remaining()?;
             let step = pump.poll(conn, self.io.now());
-            if deadline.left(self.io.now()).is_err() {
+            if deadline.passed(self.io.now()) {
                 return Ok(Err(BodyError::Timeout));
             }
             match step {
@@ -442,7 +430,7 @@ impl Driver {
     {
         let config = self.config;
         let start = self.io.now();
-        let deadline = Deadline::new(start, config.body_timeout);
+        let deadline = Deadline::after(start, config.body_timeout);
         self.io.phase(Phase::Body);
         let budget = BodyBudget::collection(config.collection_limit);
         let body = if framing == BodyFraming::None {
@@ -455,7 +443,15 @@ impl Driver {
         };
         self.io.remaining()?;
         match body {
-            Err(BodyError::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset => {
+            // The peer is known to be gone, so no reply is worth asking for.
+            Err(BodyError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Err(e);
             }
             Err(ref e) => {

@@ -97,8 +97,13 @@ impl<'a> Context<'a> {
     /// withdrawal guard alive around this call so that `?` drops it on
     /// cancellation. Ready replies win ties with the job deadline. The
     /// connection deadline and forced shutdown take priority over both.
-    pub fn wait<T>(&self, rx: &mpsc::Receiver<T>, deadline: Instant) -> Result<Wait<T>, Cancelled> {
+    pub fn wait<T>(
+        &self,
+        rx: &mpsc::Receiver<T>,
+        deadline: impl Into<Deadline>,
+    ) -> Result<Wait<T>, Cancelled> {
         use mpsc::{RecvTimeoutError, TryRecvError};
+        let deadline = deadline.into();
         loop {
             self.live()?;
             match rx.try_recv() {
@@ -108,7 +113,7 @@ impl<'a> Context<'a> {
             }
             self.check()?;
             let left = self.live()?;
-            let wait = deadline.saturating_duration_since(self.driver.io.now());
+            let wait = deadline.left(self.driver.io.now());
             if wait.is_zero() {
                 return Ok(match rx.try_recv() {
                     Ok(reply) => Wait::Ready(reply),
@@ -117,6 +122,7 @@ impl<'a> Context<'a> {
                 });
             }
             let slice = self.driver.config.disconnect_poll_interval.get();
+            let slice = slice.min(crate::time::MAX_WAIT);
             let outcome = rx.recv_timeout(wait.min(left).min(slice));
             self.live()?;
             match outcome {

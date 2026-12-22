@@ -3,9 +3,13 @@ use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use straumr_server::{BodyLimit, Response, blocking::Stream, web::*};
+use straumr_server::{
+    BodyLimit, Deadline, Response,
+    blocking::{Socket, Stream},
+    web::*,
+};
 
 fn socket() -> (TcpListener, std::net::SocketAddr) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -54,7 +58,7 @@ fn curl_node() {
     let (listener, addr) = socket();
     let server = thread::spawn(move || {
         for _ in 0..2 {
-            let stream = listener.accept().unwrap().0;
+            let stream = Socket::new(listener.accept().unwrap().0).unwrap();
             serve_connection(stream, &app(), config(), ContextInfo::default()).unwrap();
         }
     });
@@ -117,7 +121,7 @@ fn websocket() {
     wire.extend_from_slice(&[0x81, 0x82, 1, 2, 3, 4, b'h' ^ 1, b'i' ^ 2]);
     peer.write_all(&wire).unwrap();
     let up = serve_connection(
-        l.accept().unwrap().0,
+        Socket::new(l.accept().unwrap().0).unwrap(),
         &server,
         config(),
         ContextInfo::default(),
@@ -125,7 +129,7 @@ fn websocket() {
     .unwrap()
     .unwrap();
     let mut ws = WebSocket::from_upgraded(
-        up.stream,
+        up.stream.into_inner().unwrap(),
         &up.leftover,
         *up.state.downcast::<Connection>().ok().unwrap(),
     );
@@ -141,29 +145,65 @@ use straumr_tls::{
     tls::{Config as TlsConfig, Connection, RootCertStore, SigningKey},
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
-struct Tls(TlsStream<TcpStream>);
-impl Read for Tls {
+/// The caller's own TLS, over a socket that waits on the driver's behalf.
+struct Tls(TlsStream<Bounded>);
+struct Bounded {
+    socket: Socket,
+    /// One operation takes many reads and writes, which share these.
+    read_end: Deadline,
+    write_end: Deadline,
+}
+impl Read for Bounded {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        self.0.read(b)
+        loop {
+            let left = self.read_end.left(Instant::now());
+            match self.socket.read_within(b, left, left) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && !left.is_zero() => {}
+                result => return result,
+            }
+        }
     }
 }
-impl Write for Tls {
+impl Write for Bounded {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0.write(b)
+        loop {
+            let left = self.write_end.left(Instant::now());
+            match self.socket.write_within(b, left) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // Half a record is the end of the stream, so it says so.
+                    if left.is_zero() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                }
+                result => return result,
+            }
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        Ok(())
+    }
+}
+impl Tls {
+    fn within(&mut self, wait: Duration, left: Duration) -> &mut TlsStream<Bounded> {
+        let io = self.0.get_mut();
+        let now = Instant::now();
+        io.read_end = Deadline::after(now, wait);
+        io.write_end = Deadline::after(now, left);
+        &mut self.0
     }
 }
 impl Stream for Tls {
-    fn read_timeout(&mut self, d: Duration) -> io::Result<()> {
-        self.0.get_mut().set_read_timeout(Some(d))
+    fn read_within(&mut self, b: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
+        self.within(wait, left).read(b)
     }
-    fn write_timeout(&mut self, d: Duration) -> io::Result<()> {
-        self.0.get_mut().set_write_timeout(Some(d))
+    fn write_within(&mut self, b: &[u8], left: Duration) -> io::Result<usize> {
+        self.within(left, left).write(b)
     }
-    fn finish_writing(&mut self) -> io::Result<()> {
-        self.0.close()
+    fn flush_within(&mut self, left: Duration) -> io::Result<()> {
+        self.within(left, left).flush()
+    }
+    fn finish_writing(&mut self, left: Duration) -> io::Result<()> {
+        self.within(left, left).close()
     }
 }
 #[test]
@@ -190,10 +230,12 @@ fn tls_callback() {
         .unwrap();
     let (l, a) = socket();
     let task = thread::spawn(move || {
-        let socket = l.accept().unwrap().0;
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let handshake = Deadline::after(Instant::now(), Duration::from_secs(5));
+        let socket = Bounded {
+            socket: Socket::new(l.accept().unwrap().0).unwrap(),
+            read_end: handshake,
+            write_end: handshake,
+        };
         let stream = Tls(TlsStream::new(socket, Connection::server(&cfg).unwrap()).unwrap());
         serve_connection(stream, &app(), config(), ContextInfo::default()).unwrap();
     });

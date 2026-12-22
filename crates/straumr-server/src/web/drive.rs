@@ -28,6 +28,8 @@ pub struct Config {
     pub transport: crate::TransportConfig,
     pub exchange: crate::ExchangeConfig,
     /// Time to retain connection buffers while waiting for a new request.
+    /// The blocking [`serve_connection`] has no timer for it and lets go of
+    /// them at once.
     pub idle_buffer_timeout: Duration,
     /// Capacity above which each idle connection buffer is released. The
     /// default of zero keeps none.
@@ -186,7 +188,7 @@ impl<S> Socket<S> {
     /// Read from an asynchronous source on this thread, for as long as it may
     /// be silent and the connection has time.
     pub(super) fn pull(&self, source: &mut Source, buf: &mut [u8]) -> io::Result<usize> {
-        let deadline = Deadline::new(self.io.now(), self.silence);
+        let deadline = Deadline::after(self.io.now(), self.silence);
         let signal = blocking::Signal::here();
         let waker = Waker::from(Arc::clone(&signal));
         let mut cx = task::Context::from_waker(&waker);
@@ -205,7 +207,7 @@ impl<S> Socket<S> {
 }
 impl<S: Stream> Wire for Socket<S> {
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
-        self.io.attempt(&mut self.stream, d, true, |s| s.read(b))
+        self.io.read(&mut self.stream, d, b)
     }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
         self.io.output(&mut self.stream, d, &[b])
@@ -265,7 +267,7 @@ impl App {
 pub(super) use crate::exchange::BLOCK;
 impl Config {
     pub(super) fn budget(&self, duration: Duration) -> Deadline {
-        Deadline::new((self.transport.clocks.monotonic)(), duration)
+        Deadline::after((self.transport.clocks.monotonic)(), duration)
     }
 }
 async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline, cap: usize) -> io::Result<()> {
@@ -418,6 +420,16 @@ impl Upload {
                         self.pump.waited(
                             (cfg.transport.clocks.monotonic)().saturating_duration_since(start),
                         );
+                        // A connection that is over ends the exchange, also
+                        // if nobody wants the body any more: the handler may
+                        // take for ever.
+                        let result = match result {
+                            Err(e) if !crate::exchange::phase_timeout(&e) => {
+                                w.phase(Phase::Body);
+                                return Err(e);
+                            }
+                            result => result,
+                        };
                         if self.send.is_closed() {
                             if let Ok(Some(reply)) = result {
                                 return Ok(reply);
@@ -426,15 +438,11 @@ impl Upload {
                         }
                         match result {
                             Ok(Some(reply)) => return Ok(reply),
-                            Err(e) if crate::exchange::phase_timeout(&e) => {
+                            Err(e) => {
                                 self.fail(BodyError::read(e));
                                 return Ok(task.await);
                             }
-                            Err(e) => {
-                                w.phase(Phase::Body);
-                                return Err(e);
-                            }
-                            _ => {}
+                            Ok(None) => {}
                         }
                     }
                 }

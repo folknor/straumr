@@ -29,7 +29,6 @@ struct Script<'a> {
     input: &'a [u8],
     output: Vec<u8>,
     delay: [Duration; 3],
-    budget: Duration,
     read_size: usize,
     write_size: usize,
     finished: bool,
@@ -42,7 +41,6 @@ impl<'a> Script<'a> {
             input,
             output: Vec::new(),
             delay: [Duration::ZERO; 3],
-            budget: Duration::ZERO,
             read_size: usize::MAX,
             write_size: usize::MAX,
             finished: false,
@@ -50,47 +48,33 @@ impl<'a> Script<'a> {
         }
     }
 
-    fn tick(&mut self, op: usize) -> io::Result<()> {
-        self.attempts.push(self.budget);
-        CLOCK.set(clock() + self.delay[op].min(self.budget));
-        if self.delay[op] > self.budget {
+    fn tick(&mut self, op: usize, budget: Duration) -> io::Result<()> {
+        self.attempts.push(budget);
+        CLOCK.set(clock() + self.delay[op].min(budget));
+        if self.delay[op] > budget {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         Ok(())
     }
 }
 
-impl Read for Script<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        assert!(!buf.is_empty());
-        self.tick(0)?;
+impl Stream for Script<'_> {
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
+        assert!(!buf.is_empty() && wait <= left);
+        self.tick(0, wait)?;
         let cap = buf.len().min(self.read_size);
         self.input.read(&mut buf[..cap])
     }
-}
-
-impl Write for Script<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.tick(1)?;
+    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
+        self.tick(1, left)?;
         let n = data.len().min(self.write_size);
         self.output.extend_from_slice(&data[..n]);
         Ok(n)
     }
-    fn flush(&mut self) -> io::Result<()> {
-        self.tick(2)
+    fn flush_within(&mut self, left: Duration) -> io::Result<()> {
+        self.tick(2, left)
     }
-}
-
-impl Stream for Script<'_> {
-    fn read_timeout(&mut self, d: Duration) -> io::Result<()> {
-        self.budget = d;
-        Ok(())
-    }
-    fn write_timeout(&mut self, d: Duration) -> io::Result<()> {
-        self.budget = d;
-        Ok(())
-    }
-    fn finish_writing(&mut self) -> io::Result<()> {
+    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
         self.finished = true;
         Ok(())
     }
@@ -164,6 +148,146 @@ fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
             assert!(stream.attempts.is_empty());
         }
+    }
+}
+
+/// A connection that timed out by itself is over. Nothing is tried again on it
+/// and nobody gets an answer, even when a budget ends at the same moment.
+#[test]
+fn a_transport_timeout_is_not_the_drivers() {
+    struct Dead<'a>(&'a [u8], Duration);
+    impl Stream for Dead<'_> {
+        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+            if self.0.is_empty() {
+                CLOCK.set(clock() + self.1);
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.0.read(buf)
+        }
+        fn write_within(&mut self, _: &[u8], _: Duration) -> io::Result<usize> {
+            panic!("an answer on a dead connection")
+        }
+        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+            panic!("an answer on a dead connection")
+        }
+        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+            panic!("a goodbye on a dead connection")
+        }
+    }
+    let upload = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\na";
+    for input in [&b"GET /"[..], upload] {
+        for late in [ms(0), ms(10)] {
+            CLOCK.set(Instant::now());
+            let config = Config {
+                exchange: crate::ExchangeConfig {
+                    head_timeouts: crate::HeadTimeouts {
+                        head: ms(10),
+                        idle: None,
+                    },
+                    ..Default::default()
+                },
+                transport: crate::TransportConfig {
+                    clocks: clocks(),
+                    ..Default::default()
+                },
+                body_timeout: ms(10),
+                ..Config::default()
+            };
+            let error = Driver::new(config, clock(), None)
+                .drive(&mut Dead(input, late), &|_, _| -> Answer {
+                    Decision::ReadBody(|_, _| panic!("nobody waits for this"))
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(!crate::exchange::phase_timeout(&error));
+        }
+    }
+}
+
+/// The handler may still answer an upload the stream has lost, if the stream
+/// takes the answer. It is not read from again to discard the rest.
+#[test]
+fn a_stream_that_failed_a_read_is_not_read_again() {
+    struct Half<'a>(&'a [u8], bool, Vec<u8>);
+    impl Stream for Half<'_> {
+        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+            assert!(!self.1, "read again");
+            if self.0.is_empty() {
+                self.1 = true;
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.0.read(buf)
+        }
+        fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+            self.2.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let input = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\na";
+    let mut stream = Half(input, false, Vec::new());
+    Driver::new(Config::default(), Instant::now(), None)
+        .drive(&mut stream, &|_, _| -> Answer {
+            Decision::ReadBody(|body, _| {
+                assert!(matches!(body, Err(BodyError::Io(_))));
+                Ok(Response::new(crate::FinalStatus::BAD_REQUEST))
+            })
+        })
+        .unwrap();
+    assert!(stream.1 && stream.2.starts_with(b"HTTP/1.1 400 "));
+}
+
+/// A time that is off never runs out, and neither does what waiting took off
+/// it. The wait before a head has its own.
+#[test]
+fn a_budget_that_is_off_stays_off() {
+    use crate::exchange::{Exchange, Head, UploadPump, UploadStep};
+    CLOCK.set(Instant::now());
+    let mut conn = ServerConn::new();
+    let head = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n";
+    assert_eq!(conn.feed(head), head.len());
+    assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
+    let mut pump = UploadPump::new(Deadline::NEVER, Duration::MAX, ms(10), false);
+    #[cfg(feature = "web")]
+    pump.waited(ms(5));
+    assert!(matches!(
+        pump.poll(&mut conn, clock()),
+        Ok(UploadStep::Read(Deadline::NEVER))
+    ));
+
+    for (idle, first) in [
+        (None, Deadline::after(clock(), ms(10))),
+        (Some(Duration::MAX), Deadline::NEVER),
+    ] {
+        let config = crate::ExchangeConfig {
+            head_timeouts: crate::HeadTimeouts { head: ms(10), idle },
+            keep_alive: true,
+            ..Default::default()
+        };
+        let (mut exchange, mut conn) = Exchange::new(config, clock);
+        assert_eq!(conn.feed(GET), GET.len());
+        assert!(matches!(exchange.poll(&mut conn), Ok(Head::Call(_))));
+        let response = Response::new(crate::FinalStatus::NO_CONTENT);
+        let mut out = Vec::new();
+        conn.prepare_response(&response)
+            .unwrap()
+            .commit(None, &mut out);
+        assert_eq!(exchange.finish(&conn, false, || true), None);
+        while let Ok(Head::Again) = exchange.poll(&mut conn) {}
+        let Ok(Head::Read(end)) = exchange.poll(&mut conn) else {
+            panic!("the next head")
+        };
+        assert_eq!(end, first);
+        exchange.received();
+        let Ok(Head::Read(end)) = exchange.poll(&mut conn) else {
+            panic!("the next head")
+        };
+        assert_eq!(end, Deadline::after(clock(), ms(10)));
     }
 }
 
@@ -375,7 +499,7 @@ fn standalone_web_socket_uses_one_connection_deadline() {
     let mut stream = Script::new(GET);
     stream.delay[0] = ms(6);
     let mut wire = transport::Socket::new(stream, &cfg, &Default::default());
-    let request_budget = Deadline::new(clock(), ms(100));
+    let request_budget = Deadline::after(clock(), ms(100));
     assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
     let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);

@@ -1,4 +1,7 @@
-use crate::Admission;
+use crate::{
+    Admission,
+    time::{Deadline, MAX_WAIT},
+};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -6,25 +9,25 @@ use std::{
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AcceptBackoff {
-    retry: Option<(Instant, Duration)>,
+    /// Kept once it is over, until the next successful accept.
+    retry: Option<Deadline>,
 }
 
 impl AcceptBackoff {
     pub(crate) fn remaining(self, now: Instant) -> Option<Duration> {
-        let (start, delay) = self.retry?;
-        delay
-            .checked_sub(now.saturating_duration_since(start))
-            .filter(|left| !left.is_zero())
+        Some(self.retry?.left(now)).filter(|left| !left.is_zero())
     }
 
     /// Return whether this is the first failure since a successful accept.
+    /// The delay is a pause and no timeout, so there is always another try.
     pub(crate) fn fail(&mut self, now: Instant, delay: Duration) -> bool {
-        self.retry.replace((now, delay)).is_none()
+        let until = Deadline::after(now, delay.min(MAX_WAIT));
+        self.retry.replace(until).is_none()
     }
 }
 
 pub(crate) struct AdmissionQueue<T> {
-    waiting: VecDeque<(Instant, T)>,
+    waiting: VecDeque<(Deadline, T)>,
     capacity: usize,
     timeout: Duration,
 }
@@ -52,7 +55,8 @@ impl<T> AdmissionQueue<T> {
         if self.waiting.len() >= self.capacity {
             return Err(peer);
         }
-        self.waiting.push_back((now, peer));
+        self.waiting
+            .push_back((Deadline::after(now, self.timeout), peer));
         Ok(())
     }
 
@@ -60,17 +64,16 @@ impl<T> AdmissionQueue<T> {
         self.waiting.is_empty()
     }
 
-    /// Remaining time until the oldest waiter expires, including an elapsed deadline.
+    /// Time until the oldest waiter expires, zero if it has, for a wait of a
+    /// day at most. None if nobody waits or there is no limit.
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Duration> {
-        self.waiting.front().map(|(start, _)| {
-            self.timeout
-                .saturating_sub(now.saturating_duration_since(*start))
-        })
+        let end = self.waiting.front()?.0;
+        end.instant().map(|_| end.left(now).min(MAX_WAIT))
     }
 
     pub(crate) fn expire(&mut self, now: Instant) -> impl Iterator<Item = T> + '_ {
         std::iter::from_fn(move || {
-            if self.next_deadline(now) == Some(Duration::ZERO) {
+            if self.waiting.front().is_some_and(|(end, _)| end.passed(now)) {
                 return self.waiting.pop_front().map(|(_, peer)| peer);
             }
             None
@@ -140,6 +143,27 @@ mod tests {
         }
         let mut queue = AdmissionQueue::new(Admission::default(), Some(Duration::ZERO));
         assert_eq!(queue.push(now, 1), Err(1));
+    }
+
+    #[test]
+    fn a_wait_without_a_limit_is_not_timed_but_a_pause_ends() {
+        let now = Instant::now();
+        let almost = Duration::MAX - Duration::from_nanos(1);
+        for (timeout, step) in [(Duration::MAX, None), (almost, Some(MAX_WAIT))] {
+            let config = Admission {
+                admission_timeout: timeout,
+                ..Admission::default()
+            };
+            let mut queue = AdmissionQueue::new(config, Some(Duration::MAX));
+            assert_eq!(queue.push(now, 1), Ok(()));
+            assert_eq!(queue.next_deadline(now), step);
+            assert_eq!(queue.expire(now + MAX_WAIT * 9).count(), 0);
+        }
+        let mut backoff = AcceptBackoff::default();
+        assert!(backoff.fail(now, Duration::MAX));
+        assert_eq!(backoff.remaining(now), Some(MAX_WAIT));
+        assert_eq!(backoff.remaining(now + MAX_WAIT), None);
+        assert!(!backoff.fail(now + MAX_WAIT, Duration::ZERO));
     }
 
     #[test]

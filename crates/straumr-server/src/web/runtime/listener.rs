@@ -34,7 +34,11 @@ pub(super) trait Listen {
 impl Listen for TcpListener {
     type Stream = TcpStream;
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(TcpStream, Peer)>> {
-        self.poll_accept(cx).map_ok(|(s, p)| (s, Peer::Tcp(p)))
+        self.poll_accept(cx).map_ok(|(s, p)| {
+            // As the blocking listeners do.
+            drop(crate::blocking::endpoint::no_linger(&(&s).into()));
+            (s, Peer::Tcp(p))
+        })
     }
 }
 #[cfg(unix)]

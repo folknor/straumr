@@ -249,49 +249,31 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
 
 struct SlowWriter<'a> {
     request: &'a [u8],
-    budget: Duration,
-}
-
-impl Read for SlowWriter<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.request.read(buf)
-    }
-}
-
-impl Write for SlowWriter<'_> {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        let cost = Duration::from_millis(5);
-        thread::sleep(self.budget.min(cost));
-        if self.budget < cost {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        Ok(1)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 impl Stream for SlowWriter<'_> {
-    fn read_timeout(&mut self, _: Duration) -> io::Result<()> {
+    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        self.request.read(buf)
+    }
+    fn write_within(&mut self, _: &[u8], left: Duration) -> io::Result<usize> {
+        let cost = Duration::from_millis(5);
+        thread::sleep(left.min(cost));
+        if left < cost {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(1)
+    }
+    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
         Ok(())
     }
-    fn write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.budget = timeout;
-        Ok(())
-    }
-    fn finish_writing(&mut self) -> io::Result<()> {
+    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
         Ok(())
     }
 }
 
 #[test]
 fn test_slow_response_progress_does_not_refresh_write_deadline() {
-    let stream = SlowWriter {
-        request: GET,
-        budget: Duration::ZERO,
-    };
+    let stream = SlowWriter { request: GET };
     let config = Config {
         transport: straumr_server::TransportConfig {
             write_timeout: Duration::from_millis(60),

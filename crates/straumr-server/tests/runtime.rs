@@ -990,3 +990,79 @@ async fn a_request_that_leaves_its_worker_takes_no_leave_to_block_along() {
     stop.shutdown();
     assert_eq!(task.join().unwrap().unwrap(), 0);
 }
+
+/// A goodbye the evicted peer does not take, with no limit to writing.
+#[tokio::test]
+async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+    static GOODBYES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Stuck(tokio::net::TcpStream);
+    impl AsyncRead for Stuck {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for Stuck {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, data)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            GOODBYES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Poll::Pending
+        }
+    }
+    let mut app = App::default();
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+    });
+    let mut server = Server::new(app);
+    server.admission.max_connections = 1;
+    server.admission.max_pending = 1;
+    server.admission.drain_timeout = Duration::ZERO;
+    server.config.transport.write_timeout = Duration::MAX;
+    server.config.transport.linger_timeout = Duration::ZERO;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peers = async {
+        let mut open = Vec::new();
+        for _ in 0..3 {
+            let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+            peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                .await
+                .unwrap();
+            let mut status = [0; 12];
+            tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut status))
+                .await
+                .expect("the place is taken")
+                .unwrap();
+            assert_eq!(&status, b"HTTP/1.1 204");
+            open.push(peer);
+        }
+        // One for each of those that had to go.
+        assert_eq!(GOODBYES.load(std::sync::atomic::Ordering::SeqCst), 2);
+    };
+    server
+        .tcp_with(
+            listener,
+            peers,
+            |socket| async { Ok(Stuck(socket)) },
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+}

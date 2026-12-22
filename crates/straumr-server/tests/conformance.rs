@@ -163,6 +163,8 @@ struct Row {
     /// Another connection holds the only slot first, with an upload that
     /// takes longer than this one has to send its head.
     queued: bool,
+    /// What every budget is set to, instead of what the row says.
+    budgets: Option<Duration>,
 }
 
 const fn row(
@@ -189,6 +191,7 @@ const fn row(
         write_timeout: WATCHDOG,
         leftover: None,
         queued: false,
+        budgets: None,
     }
 }
 
@@ -306,6 +309,14 @@ const ROWS: &[Row] = &[
 
     Row { needs: Needs::Admission, queued: true, upload: Some(Duration::from_secs(60)), write_timeout: Duration::from_secs(60), ..row("waiting for a slot costs nothing of the time for a head",
         &["GET /text HTTP/1.1\nHost: a\n\n"], "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
+
+    // Budgets that are off, or end past the end of the clock.
+    Row { budgets: Some(Duration::MAX), ..row("no budget runs out if all of them are off",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 2\nExpect: 100-continue\n\n", "abGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 100 Continue\n\nHTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\nabHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
+    Row { budgets: Some(Duration::MAX.saturating_sub(Duration::from_nanos(1))), ..row("nor if all of them are as long as can be",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 2\nExpect: 100-continue\n\n", "abGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 100 Continue\n\nHTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\nabHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
 
     // Replies the driver cannot send.
     Row { failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("an invalid header",
@@ -453,9 +464,24 @@ impl Row {
             ..ExchangeConfig::streaming()
         };
         cfg.limits = cfg.limits.with_max_body(BodyLimit(self.max_body));
+        if let Some(all) = self.budgets {
+            cfg.head_timeouts = HeadTimeouts {
+                head: all,
+                idle: Some(all),
+            };
+        }
         cfg
     }
     fn admission(&self, usual: Admission) -> Admission {
+        if let Some(all) = self.budgets {
+            return Admission {
+                admission_timeout: all,
+                handshake_timeout: all,
+                accept_retry: all,
+                drain_timeout: all,
+                ..usual
+            };
+        }
         if !self.queued {
             return usual;
         }
@@ -475,7 +501,7 @@ impl Row {
             transport: transport(self),
             exchange: self.exchange(),
             collection_limit: BodyLimit(LIMIT),
-            body_timeout: self.upload.unwrap_or(WATCHDOG),
+            body_timeout: self.budgets.or(self.upload).unwrap_or(WATCHDOG),
             ..usual
         }
     }
@@ -483,10 +509,11 @@ impl Row {
         web::Config {
             transport: transport(self),
             exchange: self.exchange(),
-            upload_timeout: self.upload.unwrap_or(WATCHDOG),
-            upload_total: self.upload,
+            upload_timeout: self.budgets.or(self.upload).unwrap_or(WATCHDOG),
+            upload_total: self.budgets.or(self.upload),
             // Buffers go at once, so rows that wait also cover starting over.
-            idle_buffer_timeout: Duration::ZERO,
+            idle_buffer_timeout: self.budgets.unwrap_or_default(),
+            silence: self.budgets.unwrap_or(WATCHDOG),
             ..web::Config::default()
         }
     }
@@ -534,7 +561,13 @@ fn transport(row: &Row) -> TransportConfig {
             wall: || SystemTime::UNIX_EPOCH,
             monotonic: || Instant::now() + Duration::from_secs(SKEW.load(Ordering::SeqCst)),
         },
-        write_timeout: row.write_timeout,
+        write_timeout: row.budgets.unwrap_or(row.write_timeout),
+        connection_timeout: row.budgets,
+        tcp: straumr_server::TcpOptions {
+            // The kernel takes neither as it is.
+            user_timeout_floor: row.budgets.map(|_| Duration::from_nanos(1)),
+            keepalive: row.budgets.filter(|all| *all == Duration::MAX),
+        },
         ..TransportConfig::default()
     }
 }
@@ -787,7 +820,6 @@ struct Script {
     segments: std::collections::VecDeque<Vec<u8>>,
     drip: bool,
     end: End,
-    budget: Duration,
     finished: bool,
     out: Arc<Mutex<Vec<u8>>>,
 }
@@ -796,8 +828,8 @@ impl Script {
         self.out.lock().unwrap()
     }
 }
-impl Read for Script {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl Stream for Script {
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
         if self.segments.front().is_some_and(Vec::is_empty) {
             self.segments.pop_front();
             if !self.segments.is_empty() && !self.finished {
@@ -809,7 +841,7 @@ impl Read for Script {
             if self.end == End::Eof || self.finished {
                 return Ok(0);
             }
-            thread::sleep(self.budget);
+            thread::sleep(wait);
             return Err(ErrorKind::WouldBlock.into());
         };
         let n = next
@@ -820,25 +852,14 @@ impl Read for Script {
         next.drain(..n);
         Ok(n)
     }
-}
-impl Write for Script {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
         self.output().extend_from_slice(data);
         Ok(data.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
         Ok(())
     }
-}
-impl Stream for Script {
-    fn read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.budget = timeout;
-        Ok(())
-    }
-    fn write_timeout(&mut self, _: Duration) -> io::Result<()> {
-        Ok(())
-    }
-    fn finish_writing(&mut self) -> io::Result<()> {
+    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
         self.finished = true;
         Ok(())
     }
@@ -984,7 +1005,6 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
         segments: segments.clone().into(),
         drip: delivery == Drip,
         end: row.end,
-        budget: Duration::ZERO,
         finished: false,
         out: Arc::clone(&out),
     };
@@ -1052,6 +1072,10 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                 .with_events(tx);
             server.config = row.web();
             server.admission = row.admission(server.admission);
+            if let Some(all) = row.budgets {
+                server.worker_idle_timeout = all;
+                server.poll_retry = straumr_server::NonZeroDuration::new(all).unwrap();
+            }
             let stop = server.shutdown_handle();
             let task = thread::spawn(move || server.serve());
             let out = talk(addr, &segments, row.end, row.queued);
@@ -1136,6 +1160,9 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let mut server = runtime::Server::new(app(row, calls));
             server.config = row.web();
             server.admission = row.admission(server.admission);
+            if let Some(all) = row.budgets {
+                server.worker_idle_timeout = all;
+            }
             let (end, queued) = (row.end, row.queued);
             let out = rt().block_on(async move {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

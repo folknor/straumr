@@ -75,13 +75,23 @@ of a session between two messages, but not application code that is running on
 a thread. Take a `shutdown_handle()`
 before serving to stop a blocking listener from another thread.
 
+A timeout of `Duration::MAX` is off, in every configuration here. Any other is
+finite, however long. A pause before another try, such as `accept_retry`,
+always ends, after a day at most.
+
 The configurable monotonic clock measures elapsed time and deadlines.
 Readiness polling, condition-variable waits and Tokio wakeups use their
 driver timers. An injected clock does not wake an operating-system wait.
 
 The listeners support `TcpOptions` for keepalive and, on Linux,
 `TCP_USER_TIMEOUT`. The latter bounds the time TCP may keep data
-unacknowledged using at least the HTTP write budget.
+unacknowledged using at least the HTTP write budget, up to the 24 days that
+are the most the kernel takes.
+
+To serve a connection of your own, hand `blocking::serve_connection` or
+`web::serve_connection` a `blocking::Socket`, made from a TCP or Unix socket.
+It is non-blocking while the driver has it, and `into_inner` gives it back
+blocking after an upgrade. Any other transport implements `blocking::Stream`.
 
 ## An application on threads
 
@@ -222,9 +232,9 @@ version for a 426.
 On the blocking server `Reply::takeover` runs the session as a
 closure on the connection's thread. `Reply::session` keeps it on the poller
 instead and calls it when the peer sends something, when its `Notify` is rung
-from another thread, and when the server stops; its reads never wait. That is
-the one for many mostly idle sockets. Plain, TLS and Unix connections look the
-same to either.
+from another thread, and when the server stops; its reads never wait for the
+peer to send something. That is the one for many mostly idle sockets. Plain,
+TLS and Unix connections look the same to either.
 
 ```rust
 use std::io;
@@ -354,7 +364,8 @@ any allocator:
 
 - A connection keeps its parse buffer, field index and response buffers
   from one keep-alive request to the next, and frees them only after it has
-  been idle for a second, so an idle connection holds little.
+  been idle for a second, so an idle connection holds little. The blocking
+  `web::serve_connection` frees them as soon as it has to wait for a request.
 - An upload's body chunks go back to the connection to be filled again
   rather than being copied into a new buffer each.
 - A compressed reply takes its gzip or zstd encoder from a small per-thread

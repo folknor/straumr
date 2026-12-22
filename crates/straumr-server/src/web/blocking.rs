@@ -92,7 +92,9 @@ pub struct Server {
     /// One setting for every thread the server runs work on: connections the
     /// poller hands over and offloaded synchronous work alike.
     pub worker_idle_timeout: Duration,
-    /// Delay before retrying poll failures or deferred worker dispatch.
+    /// Delay before retrying poll failures or deferred worker dispatch, and
+    /// between two looks at a connection the poller cannot watch. A day at
+    /// most.
     pub poll_retry: crate::NonZeroDuration,
     places: Vec<endpoint::Source>,
     #[cfg(unix)]
@@ -293,10 +295,12 @@ impl Worker {
         let Some((leftover, upgrade)) = done else {
             return Ok(());
         };
+        let link = wire.link.take().expect("returned by the exchange");
         slot.phase(Phase::Upgrade);
+        link.remaining()?;
         let mut stream = Stream {
-            link: wire.link.take().expect("returned by the exchange"),
-            read: crate::time::MAX_OS_TIMEOUT,
+            link,
+            read: READ_TIMEOUT,
             write: self.config.transport.write_timeout,
             told: false,
             read_slice,
@@ -320,7 +324,8 @@ impl Worker {
                 };
                 let session = open(up(stream), notify)?;
                 let clock = self.config.transport.clocks.monotonic;
-                parked(slot, session, rung, cell, (total, clock)).await
+                let drain = self.admission.drain_timeout;
+                parked(slot, session, rung, cell, (total, clock, drain)).await
             }
             Upgrade::State(_) => unreachable!("refused before the 101"),
         }
@@ -334,7 +339,7 @@ async fn parked(
     mut session: Box<dyn Session>,
     rung: Arc<AtomicBool>,
     cell: &ParkCell,
-    (end, clock): (Deadline, fn() -> Instant),
+    (end, clock, drain): (Deadline, fn() -> Instant, Duration),
 ) -> io::Result<()> {
     let mut event = Event::Readable;
     let mut told = false;
@@ -349,9 +354,12 @@ async fn parked(
         }
     };
     let in_time = || {
-        end.left(clock())
-            .inspect_err(|_| slot.phase(Phase::Connection))
-            .map_err(|_| Cancelled::ConnectionDeadline)
+        slot.remaining(drain)?;
+        if end.passed(clock()) {
+            slot.phase(Phase::Connection);
+            return Err(Cancelled::ConnectionDeadline);
+        }
+        Ok(())
     };
     loop {
         in_time()?;
@@ -366,7 +374,7 @@ async fn parked(
             let ask = Ask {
                 times: Times {
                     wake: None,
-                    end: end.end(),
+                    end: end.instant(),
                 },
                 rung: Some(std::sync::Arc::<_>::clone(&rung)),
                 told,
@@ -463,6 +471,9 @@ impl Future for Parking<'_> {
         }
     }
 }
+
+/// How long a read of a connection taken over may take unless told otherwise.
+const READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Runs a connection on whatever thread it has. A wait for the socket parks
 /// it, and the thread goes. Any other wait, such as an async handler's, keeps
@@ -578,26 +589,29 @@ impl Wire for Direct<'_> {
         d: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
-        let mut shrink_at = self.link().now().checked_add(self.idle_buffer_timeout);
+        let mut shrink_at = Deadline::after(self.link().now(), self.idle_buffer_timeout);
         loop {
-            let result = self.link().try_read(b);
+            let write = self.link().write_timeout();
+            let result = self.link().try_read(b, d, write);
             if self.head && self.slot().woken() {
                 return Ok(0);
             }
+            // An error comes before the time: a connection that is over is
+            // not to be answered.
+            let result = result?;
             let now = self.link().now();
-            d.left(now)?;
-            if let Some(n) = result? {
+            crate::time::left(d, now)?;
+            if let Some(n) = result {
                 return Ok(n);
             }
-            if shrink_at.is_some_and(|at| now >= at) {
+            if shrink_at.passed(now) {
                 shrink();
-                shrink_at = None;
+                shrink_at = Deadline::NEVER;
             }
-            let ends = [d.end(), self.link().total().end()];
             let ask = Ask {
                 times: Times {
-                    wake: shrink_at,
-                    end: ends.into_iter().flatten().min(),
+                    wake: shrink_at.instant(),
+                    end: d.min(self.link().total()).instant(),
                 },
                 rung: None,
                 told: false,
@@ -826,9 +840,17 @@ impl AsyncRead for Borrowed {
 /// An upgraded connection, on TCP, TLS or a Unix socket. It keeps its
 /// admission slot until it is dropped, also on another thread.
 ///
-/// When the server stops, one read returns [`ErrorKind::TimedOut`] early. Look
-/// at [`ContextInfo::stopping`] after a timeout and say goodbye: later reads
-/// and writes work until the drain time ends. Timed-out reads can be resumed.
+/// When the server stops, one read of a session that took over returns
+/// [`ErrorKind::TimedOut`] early. Look at [`ContextInfo::stopping`] after a
+/// timeout and say goodbye: later reads and writes work until the drain time
+/// ends. A parked session gets [`Event::Stopping`] for that, and its reads
+/// return [`ErrorKind::WouldBlock`] at once when nothing has arrived.
+///
+/// Whatever returns `TimedOut` can be tried again. A connection that is over,
+/// by `connection_timeout` for one, returns
+/// [`ErrorKind::ConnectionAborted`] or what the system says. It is over as
+/// well if TLS could not send a record in time, or a parked session anything:
+/// nobody would tell the session when the peer reads again.
 ///
 /// Dropping it closes the socket without a TLS close_notify. Call
 /// [`close`](Self::close) first.
@@ -838,71 +860,81 @@ pub struct Stream {
     write: Duration,
     told: bool,
     read_slice: Duration,
-    /// False in a parked session, whose reads never wait.
+    /// False in a parked session, whose reads never wait for input.
     waits: bool,
 }
 impl Stream {
-    /// Bound every later read. The default is a day.
+    /// Bound every later read. The default is a day, and [`Duration::MAX`] is
+    /// no limit. A parked session's reads wait for nothing to arrive, so this
+    /// is not for them.
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         self.read = timeout;
     }
-    /// Bound every later write and the close. The default is the server's
+    /// Bound every later write and the close, and what TLS has to send in a
+    /// read of a parked session. The default is the server's
     /// `transport.write_timeout`.
     pub fn set_write_timeout(&mut self, timeout: Duration) {
         self.write = timeout;
     }
     /// End the write side, with close_notify on TLS. Reading remains possible.
     pub fn close(&mut self) -> io::Result<()> {
-        self.writing()?;
-        (&self.link.stream).finish_writing()
+        self.output(|stream, left| stream.finish_writing(left))
     }
-    fn writing(&mut self) -> io::Result<()> {
-        let budget = self.link.remaining()?.min(self.write);
-        if budget.is_zero() {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        (&self.link.stream).write_timeout(budget.min(crate::time::MAX_OS_TIMEOUT))
-    }
-}
-fn expired(error: io::Error) -> io::Error {
-    match error.kind() {
-        ErrorKind::WouldBlock => ErrorKind::TimedOut.into(),
-        _ => error,
+    /// What it has sent counts, however late it is.
+    fn output<T>(
+        &self,
+        mut op: impl FnMut(&mut &Transport, Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let end = Deadline::after(self.link.now(), self.write);
+        let left = || self.link.io.left(end);
+        crate::time::retry(left, |left| {
+            op(&mut &self.link.stream, left).map_err(|error| self.link.io.blame(error))
+        })
+        .map_err(|error| {
+            if !self.waits && crate::time::is_expired(&error) {
+                return io::Error::new(ErrorKind::ConnectionAborted, error);
+            }
+            crate::time::for_application(error)
+        })
     }
 }
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if !self.waits {
-            self.link.remaining()?;
-            return self.link.try_read(buf)?.ok_or(ErrorKind::WouldBlock.into());
+            let result = self.link.try_read(buf, Deadline::NEVER, self.write);
+            return result
+                .map_err(crate::time::for_application)?
+                .ok_or(ErrorKind::WouldBlock.into());
         }
-        let end = Deadline::new(self.link.now(), self.read);
-        loop {
-            let drain = self.link.remaining()?;
-            if !self.told && self.link.slot().stopping() {
-                self.told = true;
-                return Err(ErrorKind::TimedOut.into());
-            }
-            let slice = end.left(self.link.now())?.min(drain).min(self.read_slice);
-            (&self.link.stream).read_timeout(slice)?;
-            match (&self.link.stream).read(buf) {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
-                result => return result,
-            }
-        }
+        let (link, told) = (&self.link, &mut self.told);
+        let end = Deadline::after(link.now(), self.read);
+        crate::time::retry(
+            || {
+                // Asked first: an abort is a stop too, and must not pass for
+                // one that leaves time to say goodbye.
+                let stopping = !*told && link.slot().stopping();
+                let outer = link.remaining()?;
+                if stopping {
+                    *told = true;
+                    return Err(crate::time::expired());
+                }
+                Ok(crate::time::left(end, link.now())?.min(outer))
+            },
+            |left| match (&mut &link.stream).read_within(buf, left.min(self.read_slice), left) {
+                // The server may have cut it off itself.
+                Ok(0) => link.remaining().map(|_| 0).map_err(Into::into),
+                Ok(n) => Ok(n),
+                Err(error) => Err(link.io.blame(error)),
+            },
+        )
+        .map_err(crate::time::for_application)
     }
 }
 impl Write for Stream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.writing()?;
-        (&self.link.stream).write(data).map_err(expired)
+        self.output(|stream, left| stream.write_within(data, left))
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.writing()?;
-        (&self.link.stream).flush().map_err(expired)
+        self.output(|stream, left| stream.flush_within(left))
     }
 }

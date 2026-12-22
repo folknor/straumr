@@ -297,8 +297,9 @@ impl Acceptor {
         Connection::server(&config).map_err(io::Error::other)
     }
 
-    /// Perform the handshake on a blocking socket within `budget`. This is
-    /// for accept loops of your own, together with `web::serve_connection`.
+    /// Perform the handshake on a socket within `budget`. The stream makes it
+    /// non-blocking, as `blocking::Socket` does. This is for accept loops of
+    /// your own, together with `web::serve_connection`.
     /// `web::blocking::Server` does it for you. Call it on the connection's
     /// thread, not in the accept loop.
     pub fn accept(&self, socket: TcpStream, budget: Duration) -> io::Result<Stream> {
@@ -312,8 +313,8 @@ impl Acceptor {
         budget: Duration,
         clock: fn() -> Instant,
     ) -> io::Result<Stream> {
-        socket.set_nonblocking(false)?;
-        let end = crate::time::Deadline::new(clock(), budget);
+        let end = crate::time::Deadline::after(clock(), budget);
+        let socket = crate::blocking::Socket::new(socket)?.release();
         Stream::accept(self.connection()?, Arc::new(socket), None, end, clock)
     }
 

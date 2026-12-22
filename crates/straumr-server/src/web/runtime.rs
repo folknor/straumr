@@ -38,7 +38,7 @@ use super::{
 use crate::{
     admission::{AcceptBackoff, AdmissionQueue, idle_victims},
     blocking::{Cancelled, Phase},
-    time::Deadline,
+    time::{Deadline, MAX_WAIT, expired, left},
 };
 use futures_lite::FutureExt as _;
 use std::{
@@ -154,6 +154,8 @@ struct Socket<'a, S> {
     idle_registration: &'a IdleRegistration,
     can_upgrade: bool,
     idle: bool,
+    /// Another peer waits for the place.
+    evicted: bool,
     head: bool,
     id: u64,
     listener: usize,
@@ -165,9 +167,32 @@ impl<S> Socket<'_, S> {
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted {
                 count: 1
             });
+            self.evicted = true;
             return Ok(0);
         }
         result
+    }
+}
+/// Run `task` until `end`, None if that came first. The task gets one turn
+/// even if it has passed. Tokio cannot arm a timer for the last instants of
+/// the clock, so a distant end is waited for in steps. A timer that covered
+/// all the time left is the end, whatever an injected clock says by then.
+async fn within<T>(
+    clock: fn() -> Instant,
+    end: Deadline,
+    task: impl Future<Output = T>,
+) -> Option<T> {
+    if end == Deadline::NEVER {
+        return Some(task.await);
+    }
+    let mut task = std::pin::pin!(task);
+    loop {
+        let left = end.left(clock());
+        match timeout(left.min(MAX_WAIT), task.as_mut()).await {
+            Ok(done) => return Some(done),
+            Err(_) if left <= MAX_WAIT => return None,
+            Err(_) => {}
+        }
     }
 }
 async fn timed<T>(
@@ -175,10 +200,9 @@ async fn timed<T>(
     d: Deadline,
     task: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
-    let result = timeout(d.left(clock())?, task)
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)??;
-    d.left(clock())?;
+    left(d, clock())?;
+    let result = within(clock, d, task).await.ok_or_else(expired)??;
+    left(d, clock())?;
     Ok(result)
 }
 /// The time a transport may take to become a stream of requests. Only one
@@ -189,7 +213,7 @@ struct Handshake {
 }
 impl Handshake {
     async fn within<T>(self, opening: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-        let end = Deadline::new((self.clock)(), self.budget);
+        let end = Deadline::after((self.clock)(), self.budget);
         timed(self.clock, end, opening).await
     }
 }
@@ -202,17 +226,19 @@ async fn bounded<T>(
     start: Instant,
     task: impl Future<Output = io::Result<T>>,
 ) -> Result<T, (bool, io::Error)> {
-    let Some(total) = cfg.connection_timeout else {
-        return task.await.map_err(|e| (false, e));
-    };
-    let expired = |_| (true, io::Error::from(Cancelled::ConnectionDeadline));
+    let over = || (true, io::Error::from(Cancelled::ConnectionDeadline));
     let clock = cfg.clocks.monotonic;
-    let end = Deadline::new(start, total);
-    let done = timeout(end.left(clock()).map_err(expired)?, task)
+    let end = Deadline::after(start, cfg.connection_timeout.unwrap_or(Duration::MAX));
+    if end.passed(clock()) {
+        return Err(over());
+    }
+    let done = within(clock, end, task)
         .await
-        .map_err(|_| (true, Cancelled::ConnectionDeadline.into()))?
+        .ok_or_else(over)?
         .map_err(|e| (false, e))?;
-    end.left(clock()).map_err(expired)?;
+    if end.passed(clock()) {
+        return Err(over());
+    }
     Ok(done)
 }
 
@@ -235,13 +261,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         d: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
+        let clock = self.cfg.transport.clocks.monotonic;
+        let shrink_at = Deadline::after(clock(), self.cfg.idle_buffer_timeout);
         // Preserve the idle registration across the buffer shrink timer.
         let result = tokio::select! {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
             r = timed(self.cfg.transport.clocks.monotonic, d, self.stream.read(b)) => r,
-            () = tokio::time::sleep(self.cfg.idle_buffer_timeout) => {
+            _ = within(clock, shrink_at, std::future::pending::<()>()) => {
                 shrink();
                 return self.read(b, d).await;
             }
@@ -258,16 +286,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         use straumr_diagnostics::{Event, report};
         *self.phase = Phase::Linger;
+        if self.evicted {
+            // A goodbye that has to wait for the peer would hold the place.
+            drop(futures_lite::future::poll_once(self.stream.shutdown()).await);
+            return Ok(());
+        }
         let start = (self.cfg.transport.clocks.monotonic)();
         let policy = crate::blocking::transport::Closing::new(
             self.cfg.transport,
             start,
-            Duration::MAX,
+            Deadline::NEVER,
             unread,
         );
         timed(
             self.cfg.transport.clocks.monotonic,
-            Deadline::new(start, policy.write),
+            policy.end,
             self.stream.shutdown(),
         )
         .await?;
@@ -304,7 +337,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
         timed(
             self.cfg.transport.clocks.monotonic,
-            Deadline::new((self.cfg.transport.clocks.monotonic)(), self.cfg.silence),
+            Deadline::after((self.cfg.transport.clocks.monotonic)(), self.cfg.silence),
             futures_lite::AsyncReadExt::read(r.reader(), b),
         )
         .await
@@ -352,6 +385,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         idle_registration: host.idle,
         can_upgrade: host.can_upgrade,
         idle: false,
+        evicted: false,
         head: true,
         id: info.id,
         listener: info.listener,
@@ -404,10 +438,10 @@ impl App {
     pub fn request_timeout(&mut self, budget: Duration) {
         self.layer(move |req, next| async move {
             let clock = req.info.clocks.monotonic;
-            let deadline = Deadline::new(clock(), budget);
-            if let Ok(left) = deadline.left(clock())
-                && let Ok(reply) = timeout(left, next.run(req)).await
-                && deadline.left(clock()).is_ok()
+            let deadline = Deadline::after(clock(), budget);
+            if !deadline.passed(clock())
+                && let Some(reply) = within(clock, deadline, next.run(req)).await
+                && !deadline.passed(clock())
             {
                 return reply;
             }
@@ -733,10 +767,11 @@ impl Server {
                     };
                     // The handshake has a budget of its own, which may outlast
                     // the connection's. No request is served then.
-                    Deadline::optional(start, cfg.transport.connection_timeout)
-                        .left((cfg.transport.clocks.monotonic)())
-                        .inspect_err(|_| phase = Phase::Connection)
-                        .map_err(|_| Cancelled::ConnectionDeadline)?;
+                    let total = cfg.transport.connection_timeout.unwrap_or(Duration::MAX);
+                    if Deadline::after(start, total).passed((cfg.transport.clocks.monotonic)()) {
+                        phase = Phase::Connection;
+                        return Err(Cancelled::ConnectionDeadline.into());
+                    }
                     #[cfg(feature = "tls")]
                     let info = ContextInfo {
                         tls: ready.tls,
@@ -778,16 +813,24 @@ impl Server {
         }
         stop.send_replace(true);
         report!(Diagnostic::ServerStopping { forced: false });
-        if timeout(self.admission.drain_timeout, async {
+        let clock = self.config.transport.clocks.monotonic;
+        let drained = Deadline::after(clock(), self.admission.drain_timeout);
+        let ended = |result: Result<(), tokio::task::JoinError>| {
+            if result.is_err() {
+                report!(Diagnostic::ServerTaskPanicked);
+            }
+        };
+        within(clock, drained, async {
             while let Some(result) = tasks.join_next().await {
-                if result.is_err() {
-                    report!(Diagnostic::ServerTaskPanicked);
-                }
+                ended(result);
             }
         })
-        .await
-        .is_err()
-        {
+        .await;
+        // Some may be done that nobody has looked at in time.
+        while let Some(result) = tasks.try_join_next() {
+            ended(result);
+        }
+        if !tasks.is_empty() {
             report!(Diagnostic::ServerStopping { forced: true });
             report!(Diagnostic::ServerDrained {
                 survivors: tasks.len()

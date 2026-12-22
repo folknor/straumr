@@ -1,6 +1,7 @@
 use std::{io, net::TcpListener};
 use straumr_server::{
     BodyLimit, Response,
+    blocking::Socket,
     web::{App, Config, ContextInfo, serve_connection},
 };
 
@@ -11,8 +12,9 @@ fn main() -> io::Result<()> {
         Response::text(straumr_server::FinalStatus::OK, "hello\n").into()
     });
     for socket in listener.incoming() {
+        let socket = Socket::new(socket?)?;
         if let Err(error) =
-            serve_connection(socket?, &app, Config::default(), ContextInfo::default())
+            serve_connection(socket, &app, Config::default(), ContextInfo::default())
         {
             eprintln!("{error}");
         }

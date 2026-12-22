@@ -13,13 +13,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A connection cancellation must escape the exchange. Only local
-/// timeouts are eligible for a retry slice or a 408 response.
+/// A connection cancellation must escape the exchange, and so must a
+/// connection that timed out by itself. Only a budget of the driver's is
+/// eligible for a 408 response.
 pub(crate) fn phase_timeout(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::TimedOut && !cancelled(error)
+    crate::time::is_expired(error)
 }
 
 /// The connection itself is over, so there is nobody left to answer.
+#[cfg(feature = "web")]
 pub(crate) fn cancelled(error: &io::Error) -> bool {
     matches!(error.get_ref(), Some(cause) if cause.is::<crate::blocking::Cancelled>())
 }
@@ -205,7 +207,7 @@ impl Exchange {
             Self {
                 cfg,
                 now,
-                deadline: Deadline::new(now(), cfg.head_timeouts.head),
+                deadline: Deadline::after(now(), cfg.head_timeouts.head),
                 idle: false,
                 connect: false,
             },
@@ -215,7 +217,7 @@ impl Exchange {
 
     pub fn poll<'a>(&mut self, conn: &'a mut ServerConn) -> io::Result<Head<'a>> {
         let event = conn.poll();
-        if self.deadline.left((self.now)()).is_err() {
+        if self.deadline.passed((self.now)()) {
             return Ok(Head::Failed(HeadFailure::Timeout));
         }
         Ok(match event {
@@ -241,7 +243,7 @@ impl Exchange {
 
     pub fn received(&mut self) {
         if std::mem::take(&mut self.idle) {
-            self.deadline = Deadline::new((self.now)(), self.cfg.head_timeouts.head);
+            self.deadline = Deadline::after((self.now)(), self.cfg.head_timeouts.head);
         }
     }
 
@@ -282,7 +284,7 @@ impl Exchange {
         let timeouts = self.cfg.head_timeouts;
         let idle = timeouts.idle.filter(|_| !buffered);
         self.idle = idle.is_some();
-        self.deadline = Deadline::new(now, idle.unwrap_or(timeouts.head));
+        self.deadline = Deadline::after(now, idle.unwrap_or(timeouts.head));
         None
     }
 }
@@ -390,8 +392,7 @@ impl UploadState {
         }
     }
     pub fn total(&self) -> Deadline {
-        self.total
-            .map_or_else(|| Deadline::optional(Instant::now(), None), |(d, _)| d)
+        self.total.map_or(Deadline::NEVER, |(end, _)| end)
     }
     fn flow(&self) -> std::sync::MutexGuard<'_, UploadFlow> {
         self.flow
@@ -424,7 +425,7 @@ impl UploadState {
         }
         drop(flow);
         if let Some((total, now)) = self.total
-            && total.left(now()).is_err()
+            && total.passed(now())
         {
             return Err(self.fail(BodyError::Timeout));
         }
@@ -491,7 +492,9 @@ impl UploadPump {
         conn: &'a mut ServerConn,
         now: Instant,
     ) -> Result<UploadStep<'a>, BodyError> {
-        let left = self.total.left(now).map_err(|_| BodyError::Timeout)?;
+        if self.total.passed(now) {
+            return Err(BodyError::Timeout);
+        }
         match conn.poll().map_err(BodyError::Malformed)? {
             ServerEvent::Body(bytes) => {
                 self.expect = false;
@@ -503,11 +506,11 @@ impl UploadPump {
                 Ok(UploadStep::Data(bytes))
             }
             ServerEvent::NeedInput if std::mem::take(&mut self.expect) => Ok(UploadStep::Continue(
-                Deadline::new(now, self.write.min(left)),
+                Deadline::after(now, self.write).min(self.total),
             )),
-            ServerEvent::NeedInput => {
-                Ok(UploadStep::Read(Deadline::new(now, self.window.min(left))))
-            }
+            ServerEvent::NeedInput => Ok(UploadStep::Read(
+                Deadline::after(now, self.window).min(self.total),
+            )),
             ServerEvent::RequestEnd => Ok(UploadStep::End),
             _ => Err(BodyError::Invariant),
         }
@@ -519,6 +522,9 @@ impl UploadPump {
     }
     #[cfg(feature = "web")]
     pub fn waited(&mut self, elapsed: Duration) {
-        self.window = self.window.saturating_sub(elapsed);
+        // Less than no limit is still none.
+        if let Some(window) = straumr_time::limit(self.window) {
+            self.window = window.saturating_sub(elapsed);
+        }
     }
 }

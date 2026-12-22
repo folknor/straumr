@@ -1,46 +1,92 @@
 //! Blocking TLS over a socket shared with the listener's registry.
 use super::Info;
 use crate::{
-    blocking::{self, listener::Slot},
-    time::Deadline,
+    blocking::{self, endpoint, listener::Slot},
+    time::{Deadline, MAX_WAIT, expired, for_application, left, retry},
 };
+use rustix::event::PollFlags;
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::{Shutdown, TcpStream},
+    net::TcpStream,
     sync::Arc,
     time::{Duration, Instant},
 };
 use straumr_tls::{TlsStream, tls::Connection};
 
-const LONG: Duration = crate::time::MAX_OS_TIMEOUT;
-/// How often a TLS head read on Windows looks for a stop or an eviction: the
-/// default of the plain head reads' `head_read_slice`.
-const WOKEN_POLL: Duration = Duration::from_millis(100);
+/// How long a read may take unless told otherwise.
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// One TLS operation can take many socket operations, and a read can write.
-/// They all share the deadline `end`, so a trickling peer gains nothing.
+/// They share two deadlines, so a trickling peer gains nothing. A read that
+/// runs out of time can go on later. A record that was not sent whole cannot:
+/// the TLS stream fails for good with any error of a write. So output has a
+/// deadline of its own, and nothing that merely wants to look up ends it.
 struct Wire {
     clock: fn() -> Instant,
     socket: Arc<TcpStream>,
-    slot: Option<Arc<Slot>>,
-    end: Deadline,
-    /// Reads left in a probe, during which the socket does not block.
+    /// The connection's registration, with the time a stop leaves it.
+    slot: Option<(Arc<Slot>, Duration)>,
+    read_end: Deadline,
+    write_end: Deadline,
+    /// Reads left in a probe, none of which waits.
     probe: Option<usize>,
+    /// Sending the close_notify, which a stop is no reason to leave out.
+    closing: bool,
 }
 
 impl Wire {
-    fn bounded<T>(
+    /// Whether a stop or an eviction wants this thread back. It shuts the
+    /// read side of a head reader and of nobody else.
+    fn called_back(&self) -> bool {
+        self.slot
+            .as_ref()
+            .is_some_and(|(slot, _)| slot.reading_head() && slot.woken())
+    }
+
+    /// Whether to give up on output the peer does not take. Once evicted, the
+    /// connection holds up another peer.
+    fn given_up(&self) -> bool {
+        self.slot.as_ref().is_some_and(|(slot, _)| slot.evicted())
+            || (!self.closing && self.called_back())
+    }
+
+    /// What a stop leaves the connection. Nothing goes on after that.
+    fn remaining(&self) -> io::Result<Duration> {
+        match &self.slot {
+            Some((slot, drain)) => Ok(slot.remaining(*drain)?),
+            None => Ok(Duration::MAX),
+        }
+    }
+
+    /// Do `op` until `end`, which gives `over`. Before each wait, of `step` at
+    /// most, ask whether to `stop`: what needs no wait is done in any case.
+    fn attempt<T>(
         &self,
-        timeout: fn(&TcpStream, Option<Duration>) -> io::Result<()>,
-        mut op: impl FnMut(&TcpStream) -> io::Result<T>,
+        flags: PollFlags,
+        (end, over): (Deadline, ErrorKind),
+        step: Duration,
+        stop: impl Fn(&Self) -> bool,
+        mut op: impl FnMut() -> io::Result<T>,
     ) -> io::Result<T> {
-        crate::time::socket_attempt(
-            || self.end.left((self.clock)()),
-            |budget| {
-                timeout(&self.socket, Some(budget))?;
-                Ok(op(&self.socket))
-            },
-        )
+        let budget = || {
+            let drain = self.remaining()?;
+            let left = left(end, (self.clock)()).map_err(|_| io::Error::from(over))?;
+            Ok(left.min(drain))
+        };
+        retry(budget, |left| match op() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                if stop(self) {
+                    return Err(ErrorKind::ConnectionAborted.into());
+                }
+                if endpoint::wait(&*self.socket, flags, left.min(step))? {
+                    budget()?;
+                    op()
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        })
     }
 }
 
@@ -50,38 +96,24 @@ impl Read for Wire {
             Some(0) => return Err(ErrorKind::WouldBlock.into()),
             Some(left) => {
                 *left -= 1;
-                #[cfg(unix)]
-                let received = blocking::endpoint::recv_now(&*self.socket, buf);
-                #[cfg(windows)]
-                let received = blocking::endpoint::recv_now(&self.socket, buf);
-                #[cfg(not(any(unix, windows)))]
-                let received = (&*self.socket).read(buf);
-                received?
+                endpoint::read(&*self.socket, buf, Duration::ZERO)?
             }
-            // A stop or an eviction shuts no socket of a TLS head reader on
-            // Windows (see `Entry::wake`), so the read wakes up now and then
-            // to look.
-            None if cfg!(windows) && self.slot.as_ref().is_some_and(|s| s.reading_head()) => {
-                let slot = self.slot.as_ref();
-                crate::time::socket_attempt(
-                    || {
-                        if slot.is_some_and(|s| s.woken()) {
-                            return Err(ErrorKind::ConnectionAborted.into());
-                        }
-                        Ok(self.end.left((self.clock)())?.min(WOKEN_POLL))
-                    },
-                    |budget| {
-                        self.socket.set_read_timeout(Some(budget))?;
-                        Ok((&*self.socket).read(buf))
-                    },
-                )?
-            }
-            None => self.bounded(TcpStream::set_read_timeout, |mut s| s.read(buf))?,
+            None => self.attempt(
+                endpoint::READABLE,
+                (self.read_end, ErrorKind::WouldBlock),
+                MAX_WAIT,
+                Self::called_back,
+                || (&*self.socket).read(buf),
+            )?,
         };
-        // A stop or eviction shuts the read side to wake this thread. Reporting that as
-        // EOF would fail the TLS stream, which still has to say goodbye.
-        if n == 0 && self.slot.as_ref().is_some_and(|s| s.woken()) {
-            return Err(ErrorKind::ConnectionAborted.into());
+        // Reporting the shut read side as the end would fail the TLS stream,
+        // which still has to say goodbye. Anybody else's end is the peer's,
+        // unless the server has cut the connection off.
+        if n == 0 {
+            self.remaining()?;
+            if self.called_back() {
+                return Err(ErrorKind::ConnectionAborted.into());
+            }
         }
         Ok(n)
     }
@@ -90,16 +122,21 @@ impl Read for Wire {
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // The TLS stream cannot resume half a record, so even a probe waits.
-        #[cfg(not(any(unix, windows)))]
-        if self.probe.is_some() {
-            self.socket.set_nonblocking(false)?;
-        }
-        let result = self.bounded(TcpStream::set_write_timeout, |mut s| s.write(buf));
-        #[cfg(not(any(unix, windows)))]
-        if self.probe.is_some() {
-            self.socket.set_nonblocking(true)?;
-        }
-        result
+        // A shut read side ends no wait for output, on any system.
+        let step = if self.slot.is_some() {
+            endpoint::SAMPLE
+        } else {
+            MAX_WAIT
+        };
+        // `TimedOut` is not the driver's own error for a budget: after this
+        // one there is no stream left to answer on.
+        self.attempt(
+            PollFlags::OUT,
+            (self.write_end, ErrorKind::TimedOut),
+            step,
+            Self::given_up,
+            || (&*self.socket).write(buf),
+        )
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -109,6 +146,10 @@ impl Write for Wire {
 /// A blocking TLS connection. Each read, write and close is bounded as a whole
 /// by the timeout last set for its direction. A peer that disappears without
 /// close_notify gives [`ErrorKind::UnexpectedEof`].
+///
+/// A read that gives [`ErrorKind::TimedOut`] can be tried again. If a record
+/// could not be sent in time, in a write or in a read that had to answer the
+/// peer, the connection is over: [`ErrorKind::ConnectionAborted`].
 ///
 /// Dropping it sends nothing. Call [`close`](Self::close) to end a connection
 /// that you took over after an upgrade.
@@ -125,27 +166,34 @@ impl Stream {
     pub(crate) fn accept(
         conn: Connection,
         socket: Arc<TcpStream>,
-        slot: Option<Arc<Slot>>,
+        slot: Option<(Arc<Slot>, Duration)>,
         end: Deadline,
         clock: fn() -> Instant,
     ) -> io::Result<Self> {
-        let tls = TlsStream::new(
-            Wire {
-                clock,
-                socket: std::sync::Arc::<_>::clone(&socket),
-                slot,
-                end,
-                probe: None,
-            },
-            conn,
-        )?;
+        let wire = Wire {
+            clock,
+            socket: std::sync::Arc::<_>::clone(&socket),
+            slot,
+            read_end: end,
+            write_end: end,
+            probe: None,
+            closing: false,
+        };
+        let tls = TlsStream::new(wire, conn).map_err(|error| match error.kind() {
+            // No input came before `end`, or no room for output.
+            ErrorKind::WouldBlock => expired(),
+            ErrorKind::TimedOut if end.passed(clock()) => expired(),
+            _ => error,
+        })?;
+        // The last flight can be done just too late.
+        left(end, clock())?;
         let info = Info::new(tls.connection());
         Ok(Self {
             tls,
             socket,
             info,
-            read: LONG,
-            write: LONG,
+            read: READ_TIMEOUT,
+            write: READ_TIMEOUT,
             finished: false,
         })
     }
@@ -155,12 +203,14 @@ impl Stream {
     }
 
     /// The socket, for its addresses or to shut it down from another thread.
-    /// Reading from it or writing to it breaks the connection.
+    /// Reading from it, writing to it or changing its blocking mode breaks
+    /// the connection.
     pub fn socket(&self) -> &TcpStream {
         &self.socket
     }
 
     /// Bound every later read. The default after accepting is a day.
+    /// [`Duration::MAX`] is no limit.
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         self.read = timeout;
     }
@@ -175,15 +225,25 @@ impl Stream {
         if self.finished {
             return Ok(());
         }
-        self.start(self.write);
-        self.tls.close()?;
-        self.finished = true;
-        self.socket.shutdown(Shutdown::Write)
+        self.finish(self.write).map_err(for_application)
     }
 
-    fn start(&mut self, budget: Duration) {
+    fn finish(&mut self, left: Duration) -> io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.start(Duration::ZERO, left);
+        self.tls.get_mut().closing = true;
+        self.tls.close()?;
+        self.finished = true;
+        self.socket.shutdown(std::net::Shutdown::Write)
+    }
+
+    fn start(&mut self, read: Duration, write: Duration) {
         let wire = self.tls.get_mut();
-        wire.end = Deadline::new((wire.clock)(), budget);
+        let now = (wire.clock)();
+        wire.read_end = Deadline::after(now, read);
+        wire.write_end = Deadline::after(now, write);
     }
 
     /// Read decrypted bytes that are there without waiting. `None` when the
@@ -192,12 +252,10 @@ impl Stream {
     pub(crate) fn try_read(
         &mut self,
         buf: &mut [u8],
-        write_budget: Duration,
+        left: Duration,
         reads: &mut usize,
     ) -> io::Result<Option<usize>> {
-        self.start(write_budget);
-        #[cfg(not(any(unix, windows)))]
-        self.socket.set_nonblocking(true)?;
+        self.start(Duration::ZERO, left);
         self.tls.get_mut().probe = Some(*reads);
         let result = self.tls.read(buf);
         *reads = self
@@ -206,8 +264,6 @@ impl Stream {
             .probe
             .take()
             .expect("probe budget installed");
-        #[cfg(not(any(unix, windows)))]
-        self.socket.set_nonblocking(false)?;
         match result {
             Ok(n) => Ok(Some(n)),
             Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
@@ -218,32 +274,213 @@ impl Stream {
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.start(self.read);
-        self.tls.read(buf)
+        self.start(self.read, self.read);
+        self.tls.read(buf).map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock => expired(),
+            _ => for_application(error),
+        })
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.start(self.write);
-        self.tls.write(buf)
+        self.start(Duration::ZERO, self.write);
+        self.tls.write(buf).map_err(for_application)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.start(self.write);
-        self.tls.flush()
+        self.start(Duration::ZERO, self.write);
+        self.tls.flush().map_err(for_application)
     }
 }
 
 impl blocking::Stream for Stream {
-    fn read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.set_read_timeout(timeout);
-        Ok(())
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
+        self.start(wait, left);
+        self.tls.read(buf)
     }
-    fn write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.set_write_timeout(timeout);
-        Ok(())
+    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
+        self.start(Duration::ZERO, left);
+        self.tls.write(data)
     }
-    fn finish_writing(&mut self) -> io::Result<()> {
-        self.close()
+    fn flush_within(&mut self, left: Duration) -> io::Result<()> {
+        self.start(Duration::ZERO, left);
+        self.tls.flush()
+    }
+    fn finish_writing(&mut self, left: Duration) -> io::Result<()> {
+        self.finish(left)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocking::{
+        endpoint::{Endpoint, Security},
+        listener::Fate,
+    };
+    use std::net::TcpListener;
+
+    const DRAIN: Duration = Duration::from_secs(60);
+
+    fn wire(reading_head: bool) -> (TcpStream, Wire) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
+        let socket = Arc::new(socket.release());
+        // Woken as a TLS connection is.
+        let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
+        let security = Security::Tls(crate::tls::Acceptor::new(identity).unwrap());
+        let endpoint = Endpoint::Tcp(Arc::clone(&socket), security);
+        let wire = Wire {
+            clock: Instant::now,
+            socket,
+            slot: Some((Arc::new(Slot::register(endpoint, reading_head)), DRAIN)),
+            read_end: Deadline::NEVER,
+            write_end: Deadline::NEVER,
+            probe: None,
+            closing: false,
+        };
+        (peer, wire)
+    }
+    fn soon() -> Deadline {
+        Deadline::after(Instant::now(), Duration::from_millis(250))
+    }
+    /// Write until the peer's buffers are full and more.
+    fn fill(wire: &mut Wire) -> ErrorKind {
+        loop {
+            if let Err(error) = wire.write(&[0; 1 << 16]) {
+                return error.kind();
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_goes_on_after_its_time_but_a_record_does_not() {
+        let (mut peer, mut wire) = wire(false);
+        wire.read_end = soon();
+        let mut buf = [0; 4];
+        let error = wire.read(&mut buf).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        // Output has its own time, although that of the read is over.
+        assert_eq!(wire.write(b"out").unwrap(), 3);
+        peer.write_all(b"in").unwrap();
+        wire.read_end = Deadline::NEVER;
+        assert_eq!(wire.read(&mut buf).unwrap(), 2);
+
+        wire.write_end = soon();
+        let error = loop {
+            if let Err(error) = wire.write(&[0; 1 << 16]) {
+                break error;
+            }
+        };
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(!crate::exchange::phase_timeout(&error));
+    }
+
+    /// The peer takes nothing and there is no limit to that, or one that ends
+    /// after everything that is to be noticed.
+    #[test]
+    fn a_stop_ends_the_wait_for_output_unless_that_is_the_goodbye() {
+        use ErrorKind::{ConnectionAborted, TimedOut};
+        // None of it is waited for for ever, should it go wrong.
+        const LIMIT: Duration = Duration::from_secs(2);
+        for (fate, head, closing, expected) in [
+            (Fate::Stopped, true, false, ConnectionAborted),
+            (Fate::Stopped, true, true, TimedOut),
+            (Fate::Stopped, false, false, TimedOut),
+            (Fate::Evicted, true, false, ConnectionAborted),
+            (Fate::Evicted, true, true, ConnectionAborted),
+            (Fate::Forced, true, true, ConnectionAborted),
+            (Fate::Forced, false, false, ConnectionAborted),
+        ] {
+            let at = format!("{fate:?} head={head} closing={closing}");
+            let (_peer, mut wire) = wire(head);
+            wire.closing = closing;
+            wire.write_end = Deadline::after(Instant::now(), LIMIT);
+            let slot = Arc::clone(&wire.slot.as_ref().unwrap().0);
+            let end = std::thread::scope(|scope| {
+                let writing = scope.spawn(|| fill(&mut wire));
+                std::thread::sleep(Duration::from_millis(100));
+                slot.meet(fate);
+                writing.join().unwrap()
+            });
+            // The system may be the first to say so once both sides are shut.
+            assert!(
+                end == expected || (matches!(fate, Fate::Forced) && end == ErrorKind::BrokenPipe),
+                "{at}: {end:?}"
+            );
+        }
+    }
+
+    /// What has room goes out after an eviction, and nothing is waited for: a
+    /// peer that takes a little now and then would hold the place for ever.
+    #[test]
+    fn an_evicted_peer_gets_what_it_takes_at_once() {
+        let (_peer, mut wire) = wire(true);
+        wire.closing = true;
+        wire.write_end = Deadline::after(Instant::now(), Duration::from_secs(5));
+        let slot = Arc::clone(&wire.slot.as_ref().unwrap().0);
+        slot.meet(Fate::Evicted);
+        assert_eq!(wire.write(b"goodbye").unwrap(), 7);
+        assert_eq!(fill(&mut wire), ErrorKind::ConnectionAborted);
+        // Best of a few, since any one of them may be held up.
+        let quickest = (0..5).map(|_| {
+            let start = Instant::now();
+            assert_eq!(fill(&mut wire), ErrorKind::ConnectionAborted);
+            start.elapsed()
+        });
+        assert!(quickest.min().unwrap() < endpoint::SAMPLE / 2);
+    }
+
+    #[test]
+    fn a_connection_cut_off_did_not_lose_its_peer() {
+        for (fate, drain) in [(Fate::Forced, DRAIN), (Fate::Stopped, Duration::ZERO)] {
+            for head in [false, true] {
+                let (_peer, mut wire) = wire(head);
+                wire.closing = true;
+                let (slot, time) = wire.slot.as_mut().unwrap();
+                *time = drain;
+                slot.meet(fate);
+                // Although there is room for it.
+                let errors = [
+                    wire.write(b"late").unwrap_err(),
+                    wire.read(&mut [0; 4]).unwrap_err(),
+                ];
+                for error in errors {
+                    assert!(error.get_ref().unwrap().is::<blocking::Cancelled>());
+                }
+            }
+        }
+    }
+
+    /// The end of what a head reader reads is its own server's doing then,
+    /// and that of anybody else the peer's.
+    #[test]
+    fn a_stop_is_not_taken_for_the_end_of_the_peer() {
+        for head in [true, false] {
+            let (peer, mut wire) = wire(head);
+            let slot = Arc::clone(&wire.slot.as_ref().unwrap().0);
+            slot.meet(Fate::Stopped);
+            assert!(wire.remaining().is_ok());
+            if !head {
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            for probe in [None, Some(1)] {
+                wire.probe = probe;
+                let result = wire.read(&mut [0; 4]).map_err(|error| error.kind());
+                let expected = if head {
+                    // Nothing shuts the read side there.
+                    let quiet = cfg!(windows) && probe.is_some();
+                    Err(if quiet {
+                        ErrorKind::WouldBlock
+                    } else {
+                        ErrorKind::ConnectionAborted
+                    })
+                } else {
+                    Ok(0)
+                };
+                assert_eq!(result, expected, "{probe:?}");
+            }
+        }
     }
 }

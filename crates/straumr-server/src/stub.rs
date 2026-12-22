@@ -28,12 +28,16 @@
 //! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
 use crate::{
     BodyPlan, OwnedRequestHead, Response, ServerConn,
-    blocking::{BodyError, Config, Context, Decision, Driver, Final, Server, ShutdownHandle},
+    blocking::{
+        BodyError, Config, Context, Decision, Driver, Final, Server, ShutdownHandle,
+        endpoint::Endpoint,
+    },
     exchange::Exchange,
+    time::Deadline,
 };
 use std::{
     io,
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     ops::ControlFlow,
     sync::{Arc, Mutex},
     thread,
@@ -164,14 +168,18 @@ impl Reply {
     fn reply(
         self,
         driver: &Driver,
-        stream: &mut &TcpStream,
+        stream: &mut &Endpoint,
         conn: &mut ServerConn,
         exchange: &Exchange,
     ) -> io::Result<ControlFlow<()>> {
         let deadline = driver.io.write_deadline();
         let pause = |delay: Duration| -> io::Result<()> {
-            if !delay.is_zero() {
-                thread::sleep(delay.min(driver.io.left(deadline)?));
+            // Nothing wakes this, so it looks up for a forced stop.
+            const STEP: Duration = Duration::from_millis(50);
+            let until = Deadline::after(driver.io.now(), delay);
+            while !until.passed(driver.io.now()) {
+                let left = until.left(driver.io.now());
+                thread::sleep(left.min(driver.io.left(deadline)?).min(STEP));
                 driver.io.left(deadline)?;
             }
             Ok(())
@@ -242,11 +250,11 @@ impl From<Response> for Reply {
     }
 }
 
-impl Final<&TcpStream> for Reply {
+impl Final<&Endpoint> for Reply {
     fn send(
         self,
         driver: &Driver,
-        stream: &mut &TcpStream,
+        stream: &mut &Endpoint,
         conn: &mut ServerConn,
         exchange: &Exchange,
     ) -> io::Result<ControlFlow<()>> {
@@ -254,7 +262,7 @@ impl Final<&TcpStream> for Reply {
         let result = self.reply(driver, stream, conn, exchange);
         if reset {
             // A normal half-close would turn the intended reset into a FIN.
-            rustix::net::sockopt::set_socket_linger(*stream, Some(Duration::ZERO))?;
+            stream.reset_on_close()?;
             return result.map(|_| ControlFlow::Break(()));
         }
         result
@@ -337,8 +345,7 @@ impl Stub {
             listener
                 .serve(move |slot, origin| {
                     let driver = Driver::new(config, origin.start, Some(slot));
-                    let socket = slot.tcp().expect("loopback TCP listener");
-                    let result = driver.drive(&mut &*socket, &|head, _| {
+                    let result = driver.drive(&mut slot.socket(), &|head, _| {
                         let head = head.to_owned();
                         let mut pending = Incomplete::start(&tracker);
                         let rules = &rules;

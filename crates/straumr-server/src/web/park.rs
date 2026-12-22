@@ -5,7 +5,10 @@
 //! macOS, `poll` elsewhere) and hands each that has work to the server's
 //! [`Threads`], which reuses threads that have just finished.
 use super::sync::{Job, Threads};
-use crate::blocking::endpoint::Endpoint;
+use crate::{
+    blocking::endpoint::Endpoint,
+    time::{Deadline, MAX_WAIT},
+};
 use std::{
     collections::{BTreeSet, HashMap},
     io,
@@ -50,7 +53,15 @@ impl Times {
 struct Parked {
     socket: Endpoint,
     times: Times,
+    /// When to look at a socket the system did not take for watching. There
+    /// is no word of its input otherwise. None if it is watched.
+    look: Option<Instant>,
     task: Task,
+}
+impl Parked {
+    fn next(&self) -> Option<Instant> {
+        self.times.next().into_iter().chain(self.look).min()
+    }
 }
 
 #[derive(Default)]
@@ -69,7 +80,7 @@ struct Table {
 impl Table {
     fn claim(&mut self, key: u64) -> Option<Parked> {
         let parked = self.parked.remove(&key)?;
-        if let Some(at) = parked.times.next() {
+        if let Some(at) = parked.next() {
             self.timers.remove(&(at, key));
         }
         Some(parked)
@@ -77,9 +88,9 @@ impl Table {
     /// The next moment something is due, `retry` from now at the latest.
     fn due(&self, now: Instant, retry: Duration) -> Instant {
         let deferred = self.backlog.iter().filter_map(|(times, _)| times.next());
-        deferred
-            .chain(self.timers.first().map(|(at, _)| *at))
-            .fold(now + retry, Instant::min)
+        let ends = deferred.chain(self.timers.first().map(|(at, _)| *at));
+        let retry = Deadline::after(now, retry.min(MAX_WAIT));
+        ends.chain(retry.instant()).min().unwrap_or(now)
     }
 }
 
@@ -103,7 +114,7 @@ impl Poller {
         let poller = Arc::new(Self {
             clock,
             threads,
-            retry: retry.min(crate::time::MAX_OS_TIMEOUT),
+            retry: retry.min(MAX_WAIT),
             sys: sys::Sys::new()?,
             table: Mutex::default(),
             paused: Condvar::new(),
@@ -139,38 +150,42 @@ impl Poller {
             drop(task);
             return;
         }
-        if let Err(error) = self.sys.add(&socket, key) {
-            // Without a registration it has to wait on a thread.
-            drop(table);
+        let refused = self.sys.add(&socket, key).err();
+        // Running it at once would find nothing to read and park it again.
+        let look = refused.as_ref().and_then(|_| {
+            let now = (self.clock)();
+            Deadline::after(now, self.retry).instant()
+        });
+        let parked = Parked {
+            socket,
+            times,
+            look,
+            task,
+        };
+        if let Some(at) = parked.next() {
+            table.timers.insert((at, key));
+            if table.next.is_some_and(|next| at < next) {
+                self.wake();
+            }
+        }
+        let old = table.parked.insert(key, parked);
+        drop(table);
+        debug_assert!(old.is_none(), "parked twice");
+        if let Some(error) = refused {
             straumr_diagnostics::report!(
                 straumr_diagnostics::Event::ServerPollRegistrationFailed {
                     id: key,
                     kind: error.kind(),
                 }
             );
-            let parked = Parked {
-                socket,
-                times,
-                task,
-            };
-            return self.dispatch(parked, Reason::Ready);
         }
-        if let Some(at) = times.next() {
-            table.timers.insert((at, key));
-            if table.next.is_some_and(|next| at < next) {
-                self.wake();
-            }
+    }
+
+    /// Before the task runs, which can park the socket again.
+    fn unwatch(&self, key: u64, parked: &Parked) {
+        if parked.look.is_none() {
+            self.sys.delete(&parked.socket, key);
         }
-        let old = table.parked.insert(
-            key,
-            Parked {
-                socket,
-                times,
-                task,
-            },
-        );
-        drop(table);
-        debug_assert!(old.is_none(), "parked twice");
     }
 
     /// Claim the only task for this registration while holding the table lock.
@@ -179,7 +194,7 @@ impl Poller {
     /// deleted. A concurrent notification cannot claim the removed entry.
     fn take(&self, key: u64) -> Option<Parked> {
         let parked = self.table().claim(key)?;
-        self.sys.delete(&parked.socket, key);
+        self.unwatch(key, &parked);
         Some(parked)
     }
 
@@ -214,7 +229,7 @@ impl Poller {
         let backlog = std::mem::take(&mut table.backlog);
         drop(table);
         for (key, entry) in &parked {
-            self.sys.delete(&entry.socket, *key);
+            self.unwatch(*key, entry);
         }
         drop((parked, backlog));
     }
@@ -259,7 +274,7 @@ impl Poller {
                 }
                 let now = (self.clock)();
                 let retry = if table.backlog.is_empty() {
-                    crate::time::MAX_IDLE_WAIT
+                    MAX_WAIT
                 } else {
                     self.retry
                 };
@@ -306,13 +321,15 @@ impl Poller {
                         break;
                     }
                     let parked = table.claim(key).expect("timers name the parked only");
-                    self.sys.delete(&parked.socket, key);
-                    expired.push(parked);
+                    self.unwatch(key, &parked);
+                    let over = parked.times.next().is_some_and(|at| at <= now);
+                    let reason = if over { Reason::Expired } else { Reason::Ready };
+                    expired.push((parked, reason));
                 }
                 (expired, std::mem::take(&mut table.backlog))
             };
-            for parked in expired {
-                self.dispatch(parked, Reason::Expired);
+            for (parked, reason) in expired {
+                self.dispatch(parked, reason);
             }
             for (times, job) in backlog {
                 self.submit(times, job);
@@ -321,7 +338,8 @@ impl Poller {
     }
 }
 
-/// The key of the bell, which wakes the poller's thread.
+/// The key of the bell, which wakes the poller's thread, as epoll has it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const BELL: u64 = u64::MAX;
 
 /// A local datagram queue wakes the poller without depending on a loopback
@@ -385,15 +403,10 @@ impl Bell {
     }
 }
 
-fn timespec(timeout: Duration) -> rustix::event::Timespec {
-    // A day at most: old Linux kernels refuse timeouts past 24 days.
-    rustix::event::Timespec::try_from(timeout.min(crate::time::MAX_OS_TIMEOUT))
-        .expect("timeout is capped at a day")
-}
-
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod sys {
-    use super::{BELL, Bell, Duration, Endpoint, io, timespec};
+    use super::{BELL, Bell, Duration, Endpoint, io};
+    use crate::blocking::endpoint::timespec;
     use rustix::{
         buffer::spare_capacity,
         event::epoll::{self, CreateFlags, EventData, EventFlags},
@@ -456,12 +469,23 @@ mod sys {
     target_os = "dragonfly"
 ))]
 mod sys {
-    use super::{BELL, Bell, Duration, Endpoint, io};
+    use super::{Bell, Duration, Endpoint, io};
     use rustix::{
         buffer::spare_capacity,
         event::kqueue::{self, Event, EventFilter, EventFlags},
         fd::{AsRawFd, OwnedFd},
     };
+
+    /// The bell's key as the queue has it: as wide as a pointer.
+    const RUNG: usize = usize::MAX;
+
+    /// The key of a connection, if it fits and is not the bell's.
+    fn narrow(key: u64) -> io::Result<usize> {
+        usize::try_from(key)
+            .ok()
+            .filter(|key| *key != RUNG)
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    }
 
     pub(super) struct Sys {
         kqueue: OwnedFd,
@@ -473,11 +497,11 @@ mod sys {
                 kqueue: kqueue::kqueue()?,
                 bell: Bell::new()?,
             };
-            sys.change(sys.bell.0.as_raw_fd(), EventFlags::ADD, BELL)?;
+            sys.change(sys.bell.0.as_raw_fd(), EventFlags::ADD, RUNG)?;
             Ok(sys)
         }
-        fn change(&self, fd: std::os::fd::RawFd, flags: EventFlags, key: u64) -> io::Result<()> {
-            let udata = std::ptr::without_provenance_mut(key as usize);
+        fn change(&self, fd: std::os::fd::RawFd, flags: EventFlags, key: usize) -> io::Result<()> {
+            let udata = std::ptr::without_provenance_mut(key);
             let change = [Event::new(EventFilter::Read(fd), flags, udata)];
             let mut none = Vec::new();
             // SAFETY: kevent's contract is that the descriptors it watches
@@ -493,18 +517,18 @@ mod sys {
         }
         pub fn add(&self, socket: &Endpoint, key: u64) -> io::Result<()> {
             let flags = EventFlags::ADD | EventFlags::ONESHOT;
-            self.change(socket.fd().as_raw_fd(), flags, key)
+            self.change(socket.fd().as_raw_fd(), flags, narrow(key)?)
         }
-        pub fn delete(&self, socket: &Endpoint, key: u64) {
-            // Gone already if it fired.
-            let _ = self.change(socket.fd().as_raw_fd(), EventFlags::DELETE, key);
+        pub fn delete(&self, socket: &Endpoint, _key: u64) {
+            // Found by its descriptor, and gone already if it fired.
+            let _delete_result = self.change(socket.fd().as_raw_fd(), EventFlags::DELETE, 0);
         }
         pub fn ring(&self) {
             self.bell.ring();
         }
         pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
             let mut events = Vec::with_capacity(1024);
-            let timeout = timeout.map(|t| t.min(crate::time::MAX_OS_TIMEOUT));
+            let timeout = timeout.map(|t| t.min(crate::time::MAX_WAIT));
             // SAFETY: as in `change`.
             #[allow(unsafe_code)]
             let result =
@@ -514,9 +538,9 @@ mod sys {
                 Err(e) => return Err(e.into()),
             }
             for event in &events {
-                match event.udata().addr() as u64 {
-                    k if k == BELL as usize as u64 => self.bell.drain(),
-                    key => keys.push(key),
+                match event.udata().addr() {
+                    RUNG => self.bell.drain(),
+                    key => keys.push(key as u64),
                 }
             }
             Ok(())
@@ -542,11 +566,19 @@ mod sys {
     ))
 ))]
 mod fallback {
-    use super::{BELL, Bell, Duration, Endpoint, HashMap, Mutex, PoisonError, io, timespec};
+    use super::{Bell, Duration, Endpoint, HashMap, Mutex, PoisonError, io};
+    use crate::blocking::endpoint::timespec;
     use rustix::event::{PollFd, PollFlags, poll};
 
+    #[derive(Default)]
+    struct Set {
+        sockets: HashMap<u64, Endpoint>,
+        /// A wait has the sockets as they were when it began, and keeps them
+        /// open.
+        waiting: bool,
+    }
     pub(super) struct Sys {
-        set: Mutex<HashMap<u64, Endpoint>>,
+        set: Mutex<Set>,
         bell: Bell,
     }
     impl Sys {
@@ -556,27 +588,51 @@ mod fallback {
                 bell: Bell::new()?,
             })
         }
-        fn set(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Endpoint>> {
+        fn set(&self) -> std::sync::MutexGuard<'_, Set> {
             self.set.lock().unwrap_or_else(PoisonError::into_inner)
         }
+        #[cfg(test)]
+        pub fn is_waiting(&self) -> bool {
+            self.set().waiting
+        }
         pub fn add(&self, socket: &Endpoint, key: u64) -> io::Result<()> {
-            self.set().insert(key, socket.clone());
+            self.set().sockets.insert(key, socket.clone());
             // The wait in progress does not watch it yet.
             self.bell.ring();
             Ok(())
         }
         pub fn delete(&self, _socket: &Endpoint, key: u64) {
-            self.set().remove(&key);
+            let mut set = self.set();
+            let removed = set.sockets.remove(&key).is_some();
+            // Whoever takes the connection may close it, and the peer is to
+            // hear of that now and not when something else ends the wait.
+            if removed && set.waiting {
+                self.bell.ring();
+            }
         }
         pub fn ring(&self) {
             self.bell.ring();
         }
         pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
-            let set: Vec<(u64, Endpoint)> =
-                self.set().iter().map(|(k, s)| (*k, s.clone())).collect();
+            let set: Vec<(u64, Endpoint)> = {
+                let mut set = self.set();
+                set.waiting = true;
+                set.sockets.iter().map(|(k, s)| (*k, s.clone())).collect()
+            };
+            let result = self.wait_for(&set, keys, timeout);
+            drop(set);
+            self.set().waiting = false;
+            result
+        }
+        fn wait_for(
+            &self,
+            set: &[(u64, Endpoint)],
+            keys: &mut Vec<u64>,
+            timeout: Option<Duration>,
+        ) -> io::Result<()> {
             let mut fds = Vec::with_capacity(set.len() + 1);
             fds.push(PollFd::new(&self.bell.0, PollFlags::IN));
-            for (_, socket) in &set {
+            for (_, socket) in set {
                 fds.push(socket.poll_fd());
             }
             let timeout = timeout.map(timespec);
@@ -587,9 +643,8 @@ mod fallback {
             if !fds[0].revents().is_empty() {
                 self.bell.drain();
             }
-            for (fd, (key, _)) in fds[1..].iter().zip(&set) {
+            for (fd, (key, _)) in fds[1..].iter().zip(set) {
                 if !fd.revents().is_empty() {
-                    debug_assert_ne!(*key, BELL);
                     keys.push(*key);
                 }
             }
@@ -762,9 +817,81 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             thread::yield_now();
         };
-        assert!(next <= Instant::now() + crate::time::MAX_IDLE_WAIT);
+        assert!(next <= Instant::now() + MAX_WAIT);
         poller.finish();
         watcher.join().unwrap();
+    }
+
+    /// The system refuses what cannot be polled. Such a connection is looked
+    /// at now and then, and whoever wants it finds it meanwhile.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_socket_nobody_watches_is_looked_at_in_turn() {
+        const RETRY: Duration = Duration::from_millis(40);
+        // Epoll takes the same descriptor only once.
+        let refused = |poller: &Poller| {
+            let (peer, socket) = pair();
+            poller.sys.add(&socket, 99).unwrap();
+            (peer, socket)
+        };
+        let (poller, watcher) = Poller::start(Instant::now, Threads::default(), RETRY).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (_peer, socket) = refused(&poller);
+        let sent = tx.clone();
+        let start = Instant::now();
+        let task = Box::new(move |why| sent.send((why, start.elapsed())).unwrap());
+        poller.park(1, socket, until(start + Duration::from_secs(60)), task);
+        let (why, after) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(why == Reason::Ready && after >= RETRY, "{why:?} {after:?}");
+        poller.finish();
+        watcher.join().unwrap();
+
+        let (poller, watcher) =
+            Poller::start(Instant::now, Threads::default(), Duration::from_secs(60)).unwrap();
+        for (key, reason) in [
+            (1, Reason::Notified),
+            (2, Reason::Stopping),
+            (3, Reason::Expired),
+        ] {
+            let (_peer, socket) = refused(&poller);
+            let tx = tx.clone();
+            let end = Instant::now() + Duration::from_millis(if key == 3 { 20 } else { 30_000 });
+            let task = Box::new(move |why| tx.send((why, Duration::ZERO)).unwrap());
+            poller.park(key, socket, until(end), task);
+            match key {
+                1 => assert!(poller.notify(1)),
+                2 => poller.stopping(),
+                _ => {}
+            }
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().0, reason);
+            assert!(poller.table().timers.is_empty());
+        }
+        poller.finish();
+        watcher.join().unwrap();
+    }
+
+    /// The wait in progress holds the sockets it began with.
+    #[test]
+    fn a_connection_taken_from_the_fallback_can_be_closed() {
+        let sys = fallback::Sys::new().unwrap();
+        let (mut peer, socket) = pair();
+        sys.add(&socket, 7).unwrap();
+        // The bell has rung for that, so this wait does not last.
+        sys.wait(&mut Vec::new(), Some(Duration::from_secs(5)))
+            .unwrap();
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| sys.wait(&mut Vec::new(), Some(Duration::from_secs(60))));
+            while !sys.is_waiting() {
+                assert!(!waiting.is_finished(), "nothing ended it");
+                thread::yield_now();
+            }
+            sys.delete(&socket, 7);
+            drop(socket);
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
+            waiting.join().unwrap().unwrap();
+        });
+        assert!(!sys.is_waiting());
     }
 
     #[test]

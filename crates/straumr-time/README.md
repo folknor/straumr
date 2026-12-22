@@ -9,5 +9,6 @@ What a timeout means in the straumr crates that use it:
   distant deadline a day at a time. An operating system call that cannot be
   continued after it timed out gets the longest timeout it takes instead.
 
-`Deadline` holds the first two rules and `Deadline::wake` the third. The crate
+`Deadline` holds the first two rules and `Deadline::wake` the third.
+`NonZeroDuration` is for an interval that would spin if it were zero. The crate
 has no clock, no timer and no dependencies.

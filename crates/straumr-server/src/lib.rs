@@ -50,7 +50,7 @@ use straumr_http_core::{
 };
 #[cfg(feature = "web")]
 use straumr_http_core::{BodyToken, OutgoingBody};
-pub use time::NonZeroDuration;
+pub use straumr_time::{Deadline, NonZeroDuration};
 
 pub mod blocking;
 mod exchange;
@@ -88,6 +88,10 @@ const DEFAULT_LINGER_BYTES: usize = 1024 * 1024;
 
 /// Connection budgets shared by all transports. A zero linger time
 /// disables discarding, while finishing writes retains its write budget.
+///
+/// Here and in every other configuration of this crate, a timeout of
+/// [`Duration::MAX`] is off. A pause before another try, such as
+/// [`Admission::accept_retry`], always ends, after a day at most.
 #[derive(Clone, Copy, Debug)]
 pub struct TransportConfig {
     pub clocks: Clocks,
@@ -222,10 +226,13 @@ impl Default for HeadTimeouts {
 /// Kernel TCP timers for accepted connections. Unix sockets ignore these options.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpOptions {
-    /// Enable keepalive after this much idle time. `None` keeps the socket default.
+    /// Enable keepalive after this much idle time. `None` and
+    /// [`Duration::MAX`] keep the socket default.
     pub keepalive: Option<Duration>,
     /// On Linux, bound unacknowledged data using the larger of this floor
-    /// and the HTTP write timeout. `None` keeps the kernel default.
+    /// and the HTTP write timeout, or 24 days, the longest the kernel takes,
+    /// if that is longer or there is none. `None` and [`Duration::MAX`] keep
+    /// the kernel default, which gives up after a quarter of an hour or so.
     pub user_timeout_floor: Option<Duration>,
 }
 impl TcpOptions {
@@ -239,12 +246,16 @@ impl TcpOptions {
 
     fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
         socket.set_tcp_nodelay(true)?;
-        if let Some(idle) = self.keepalive {
+        if let Some(idle) = self.keepalive.and_then(straumr_time::limit) {
             socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle))?;
         }
         #[cfg(target_os = "linux")]
-        if let Some(floor) = self.user_timeout_floor {
-            socket.set_tcp_user_timeout(Some(floor.max(write_timeout)))?;
+        if let Some(floor) = self.user_timeout_floor.and_then(straumr_time::limit) {
+            // A signed count of milliseconds, where zero is the default.
+            const LONGEST: Duration = Duration::from_millis(i32::MAX as u64);
+            let bound = floor.max(write_timeout).min(LONGEST);
+            let round = Duration::from_nanos(999_999);
+            socket.set_tcp_user_timeout(Some(bound.saturating_add(round).min(LONGEST)))?;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = write_timeout;
@@ -255,6 +266,40 @@ impl TcpOptions {
 mod admission;
 mod clock;
 mod time;
+
+/// The kernel counts milliseconds in a signed integer, and zero is its own
+/// default.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn tcp_timers_take_every_budget() {
+    let ms = Duration::from_millis;
+    let longest = ms(i32::MAX as u64);
+    for (floor, write, set) in [
+        (None, ms(5), None),
+        (Some(Duration::MAX), ms(5), None),
+        (Some(ms(9)), ms(5), Some(ms(9))),
+        (Some(ms(5)), ms(9), Some(ms(9))),
+        (Some(ms(5)), Duration::from_micros(9100), Some(ms(10))),
+        (Some(Duration::ZERO), Duration::from_nanos(1), Some(ms(1))),
+        (Some(ms(5)), longest + ms(1), Some(longest)),
+        (Some(ms(5)), Duration::MAX, Some(longest)),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = socket2::SockRef::from(&socket);
+        let options = TcpOptions {
+            keepalive: Some(Duration::MAX),
+            user_timeout_floor: floor,
+        };
+        options.apply(&socket, write).unwrap();
+        assert_eq!(
+            socket.tcp_user_timeout().unwrap(),
+            set,
+            "{floor:?} {write:?}"
+        );
+        assert!(!socket.keepalive().unwrap());
+    }
+}
 
 fn spawn_named<T: Send + 'static>(
     name: &str,

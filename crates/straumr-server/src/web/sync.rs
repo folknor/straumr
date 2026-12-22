@@ -4,7 +4,10 @@
 use super::{
     App, ContextInfo, Incoming, Next, Packet, Producer, Reader, Reply, Request, Task, drive::BLOCK,
 };
-use crate::{BodyLimit, Response};
+use crate::{
+    BodyLimit, Response,
+    time::{Deadline, MAX_WAIT},
+};
 use futures_lite::{future::block_on, io::Cursor};
 use std::{
     cell::Cell,
@@ -13,11 +16,11 @@ use std::{
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Counts running synchronous calls against a limit, without a queue. The
@@ -125,7 +128,8 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
 /// keeps threads: it never caps them. Connections are bounded by admission,
 /// offloads by the [`App`]'s permits, which a server shares with every other
 /// server serving the same `App`. The newest idle thread is taken first, and
-/// one left idle for the idle timeout ends.
+/// one left idle for the idle timeout ends, as do all of them with the last
+/// clone.
 ///
 /// Each server builds its own from its `worker_idle_timeout`. Work that no
 /// server drives, such as [`App::call`] from your own code or
@@ -137,13 +141,30 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
 pub struct Threads(Arc<Pool>);
 struct Pool {
     idle_timeout: Duration,
-    /// Threads waiting for work, each with the way to hand it some, newest
-    /// last. One that waits and is not listed belongs to a [`Reserved`].
-    spare: Mutex<Vec<(u64, mpsc::Sender<Job>)>>,
+    /// Threads waiting for work, newest last. One that waits and is not
+    /// listed belongs to a [`Reserved`].
+    spare: Mutex<Vec<Spare>>,
     ids: AtomicU64,
     /// No thread can be started, as on a system that has run out of them.
     #[cfg(test)]
     barren: std::sync::atomic::AtomicBool,
+}
+/// The way to hand a thread some work. There is one for each thread, and it is
+/// in the list, in a [`Reserved`] or with the job the thread has. An idle
+/// thread has neither this nor the pool, so it ends when nobody else has.
+struct Worker {
+    id: u64,
+    tx: mpsc::Sender<Work>,
+}
+struct Spare {
+    worker: Worker,
+    /// When it has been idle for long enough.
+    until: Deadline,
+}
+struct Work {
+    job: Job,
+    worker: Worker,
+    threads: Threads,
 }
 impl Default for Threads {
     /// Idle threads end after ten seconds.
@@ -154,7 +175,7 @@ impl Default for Threads {
 impl Threads {
     pub fn new(idle_timeout: Duration) -> Self {
         Self(Arc::new(Pool {
-            idle_timeout: idle_timeout.min(crate::time::MAX_OS_TIMEOUT),
+            idle_timeout,
             spare: Mutex::default(),
             ids: AtomicU64::new(0),
             #[cfg(test)]
@@ -170,15 +191,21 @@ impl Threads {
         static SHARED: std::sync::LazyLock<Threads> = std::sync::LazyLock::new(Threads::default);
         SHARED.clone()
     }
-    fn spare(&self) -> MutexGuard<'_, Vec<(u64, mpsc::Sender<Job>)>> {
+    fn spare(&self) -> MutexGuard<'_, Vec<Spare>> {
         self.0.spare.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// List a thread that is idle from now on.
+    fn rest(&self, worker: Worker) {
+        let mut spare = self.spare();
+        let until = Deadline::after(Instant::now(), self.0.idle_timeout);
+        spare.push(Spare { worker, until });
     }
     /// Take an idle thread, or start one, without giving it anything to do
     /// yet. Only that can fail.
     pub(crate) fn reserve(&self) -> io::Result<Reserved> {
         let spare = self.spare().pop();
         let worker = match spare {
-            Some(worker) => worker,
+            Some(spare) => spare.worker,
             None => self.start()?,
         };
         Ok(Reserved {
@@ -186,16 +213,18 @@ impl Threads {
             worker: Some(worker),
         })
     }
-    fn start(&self) -> io::Result<(u64, mpsc::Sender<Job>)> {
+    fn start(&self) -> io::Result<Worker> {
         #[cfg(test)]
         if self.0.barren.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
         let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        let (threads, own) = (self.clone(), tx.clone());
-        crate::spawn_named("straumr-worker", move || threads.work(id, &own, &rx))?;
-        Ok((id, tx))
+        let (pool, idle_timeout) = (Arc::downgrade(&self.0), self.0.idle_timeout);
+        crate::spawn_named("straumr-worker", move || {
+            Self::work(&pool, idle_timeout, id, &rx);
+        })?;
+        Ok(Worker { id, tx })
     }
     /// Hand `job` to an idle thread, or start one. When no thread can be
     /// started the job comes back unstarted with the error.
@@ -210,25 +239,46 @@ impl Threads {
     }
     /// A thread of the pool: run jobs until none comes for a while. A
     /// panicking job ends its thread, which was in no idle list at the time.
-    fn work(self, id: u64, own: &mpsc::Sender<Job>, jobs: &mpsc::Receiver<Job>) {
+    fn work(pool: &Weak<Pool>, idle_timeout: Duration, id: u64, jobs: &mpsc::Receiver<Work>) {
         /// Between looks at whether a reservation was given up. It keeps a
         /// pool with no idle time at all from spinning.
-        const RESERVED: Duration = Duration::from_secs(1);
-        let mut wait = self.0.idle_timeout;
+        const RESERVED: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
+        // It was started for a reservation.
+        let mut wait = idle_timeout.max(RESERVED);
         loop {
-            if let Ok(job) = jobs.recv_timeout(wait) {
-                job();
-                self.spare().push((id, own.clone()));
-                wait = self.0.idle_timeout;
-                continue;
+            let next = match straumr_time::limit(wait) {
+                None => jobs.recv().map_err(Into::into),
+                Some(wait) => jobs.recv_timeout(wait.min(MAX_WAIT)),
+            };
+            match next {
+                Ok(Work {
+                    job,
+                    worker,
+                    threads,
+                }) => {
+                    job();
+                    threads.rest(worker);
+                    wait = idle_timeout;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let Some(threads) = pool.upgrade().map(Self) else {
+                        return;
+                    };
+                    let mut spare = threads.spare();
+                    let Some(at) = spare.iter().position(|spare| spare.worker.id == id) else {
+                        // Reserved: its job is on the way, or it will be
+                        // listed again.
+                        wait = idle_timeout.max(RESERVED);
+                        continue;
+                    };
+                    wait = spare[at].until.left(Instant::now());
+                    if wait.is_zero() {
+                        spare.remove(at);
+                        return;
+                    }
+                }
             }
-            let mut spare = self.spare();
-            if let Some(at) = spare.iter().position(|(i, _)| *i == id) {
-                spare.remove(at);
-                return;
-            }
-            // Reserved: its job is on the way, or it will be listed again.
-            wait = self.0.idle_timeout.max(RESERVED);
         }
     }
 }
@@ -236,22 +286,27 @@ impl Threads {
 /// once, and does not even wake up for it.
 pub(crate) struct Reserved {
     threads: Threads,
-    worker: Option<(u64, mpsc::Sender<Job>)>,
+    worker: Option<Worker>,
 }
 impl Reserved {
     pub fn run(mut self, job: Job) {
-        if let Some((_, tx)) = self.worker.take() {
-            // The thread cannot be gone: it ends only while it is listed as
-            // idle, or by the panic of a job it has.
-            let sent = tx.send(job).is_ok();
-            debug_assert!(sent, "a reserved thread ended");
+        if let Some(worker) = self.worker.take() {
+            let tx = worker.tx.clone();
+            let work = Work {
+                job,
+                worker,
+                threads: self.threads.clone(),
+            };
+            // It ends only while it is listed as idle, or by the panic of a
+            // job it has.
+            assert!(tx.send(work).is_ok(), "a reserved thread ended");
         }
     }
 }
 impl Drop for Reserved {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            self.threads.spare().push(worker);
+            self.threads.rest(worker);
         }
     }
 }
@@ -536,9 +591,9 @@ impl ContextInfo {
             return stop.wait(timeout);
         }
         let clock = self.clocks.monotonic;
-        let start = clock();
+        let end = Deadline::after(clock(), timeout);
         while !self.stopping() {
-            let left = timeout.saturating_sub(clock().saturating_duration_since(start));
+            let left = end.left(clock());
             if left.is_zero() {
                 return false;
             }
@@ -748,19 +803,70 @@ mod tests {
         assert_ne!(ran_on, std::thread::current().id());
     }
 
+    /// A job that has its thread report, now and when the thread ends.
+    fn witness() -> (Job, mpsc::Receiver<&'static str>) {
+        struct Last(mpsc::Sender<&'static str>);
+        impl Drop for Last {
+            fn drop(&mut self) {
+                // Nobody listens once the test has failed.
+                let _heard = self.0.send("ended");
+            }
+        }
+        thread_local! {
+            static LAST: Cell<Option<Last>> = const { Cell::new(None) };
+        }
+        let (tx, rx) = mpsc::channel();
+        let job = Box::new(move || {
+            tx.send("ran").unwrap();
+            LAST.set(Some(Last(tx)));
+        });
+        (job, rx)
+    }
+
+    /// However long it may be idle, given its reservation back or not.
+    #[test]
+    fn an_idle_thread_ends_with_its_pool() {
+        const SOON: Duration = Duration::from_secs(5);
+        for idle in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+            let threads = Threads::new(idle);
+            let (job, seen) = witness();
+            assert!(threads.submit(job).is_ok());
+            assert_eq!(seen.recv_timeout(SOON), Ok("ran"));
+            while threads.spare().is_empty() {
+                std::thread::yield_now();
+            }
+            drop(threads.reserve().unwrap());
+            assert_eq!(threads.0.ids.load(Ordering::Relaxed), 1);
+            assert!(seen.recv_timeout(Duration::from_millis(20)).is_err());
+            drop(threads);
+            assert_eq!(seen.recv_timeout(SOON), Ok("ended"));
+        }
+    }
+
+    /// Time spent reserved is not idle time.
+    #[test]
+    fn a_reservation_given_back_starts_the_idle_time_again() {
+        let threads = Threads::new(Duration::from_secs(3600));
+        drop(threads.reserve().unwrap());
+        let since = threads.spare()[0].until.instant().unwrap();
+        let reserved = threads.reserve().unwrap();
+        let held = Duration::from_millis(20);
+        std::thread::sleep(held);
+        drop(reserved);
+        assert_eq!(threads.0.ids.load(Ordering::Relaxed), 1);
+        assert!(threads.spare()[0].until.instant().unwrap() >= since + held);
+    }
+
     #[test]
     fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
         let threads = Threads::new(Duration::ZERO);
         let reserved = threads.reserve().unwrap();
         std::thread::sleep(Duration::from_millis(20));
         assert!(threads.spare().is_empty());
-        let (tx, rx) = mpsc::channel();
-        reserved.run(Box::new(move || tx.send(()).unwrap()));
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let start = std::time::Instant::now();
-        while Arc::strong_count(&threads.0) > 1 {
-            assert!(start.elapsed() < Duration::from_secs(5), "still there");
-            std::thread::yield_now();
+        let (job, seen) = witness();
+        reserved.run(job);
+        for expected in ["ran", "ended"] {
+            assert_eq!(seen.recv_timeout(Duration::from_secs(5)), Ok(expected));
         }
         assert!(threads.spare().is_empty());
     }

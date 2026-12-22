@@ -1018,6 +1018,101 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
     server.finish();
 }
 
+/// It tries again after every timeout, as sessions do, so the end of the
+/// connection must not look like one.
+#[test]
+fn a_session_that_took_over_hears_that_its_time_is_up() {
+    use straumr_server::blocking::{Cancelled, FailureCause};
+    let (heard, end) = mpsc::channel();
+    let mut app = App::default();
+    app.blocking_route(
+        straumr_server::Method::GET,
+        "/ws",
+        BodyLimit(0),
+        move |req| {
+            let heard = heard.clone();
+            let upgrade = AcceptPolicy::new()
+                .with_endpoint(Endpoint::Known(Transport::Plain))
+                .upgrade(&req.head.view())
+                .unwrap();
+            let (head, connection) = upgrade.into_parts();
+            Reply::takeover(head, move |mut up| {
+                up.stream.set_read_timeout(SHORT / 8);
+                let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
+                let mut timeouts = 0;
+                let error = loop {
+                    match ws.read() {
+                        Err(error) if error.is_timeout() => timeouts += 1,
+                        result => break result.unwrap_err(),
+                    }
+                };
+                heard.send(timeouts).unwrap();
+                Err(io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    match error {
+                        straumr_ws::Error::Io(error) => {
+                            assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+                            *error
+                                .get_ref()
+                                .unwrap()
+                                .downcast_ref::<Cancelled>()
+                                .unwrap()
+                        }
+                        error => panic!("{error:?}"),
+                    },
+                ))
+            })
+        },
+    );
+    let (tx, events) = mpsc::sync_channel(8);
+    let mut server = Server::new(app).with_events(tx);
+    server.config.transport.connection_timeout = Some(SHORT);
+    let server = Running::start(server);
+    let _session = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    let timeouts = end.recv_timeout(TIME).expect("the session goes on");
+    assert!((1..100).contains(&timeouts), "{timeouts}");
+    assert!(matches!(
+        events.recv_timeout(TIME).unwrap(),
+        ListenerEvent::Failure {
+            cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
+            ..
+        }
+    ));
+    server.finish();
+}
+
+/// Its own server has shut the socket, which reads as the end of the peer.
+#[test]
+fn a_session_that_took_over_hears_that_it_is_cut_off() {
+    use straumr_server::blocking::Cancelled;
+    let (heard, end) = mpsc::channel();
+    let mut app = App::default();
+    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        let heard = heard.clone();
+        let head = Response::switching_protocols("demo");
+        Reply::takeover(head, move |mut up| {
+            heard.send(None).unwrap();
+            let error = up.stream.read(&mut [0; 8]).unwrap_err();
+            let cause = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>());
+            heard.send(Some((error.kind(), cause.copied()))).unwrap();
+            Ok(())
+        })
+    });
+    let server = Running::start(Server::new(app));
+    let mut peer = server.connect();
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
+        .unwrap();
+    assert_eq!(end.recv_timeout(TIME).unwrap(), None);
+    // It is most likely in its read by then, and hears the same if not.
+    thread::sleep(Duration::from_millis(50));
+    server.stop.abort();
+    assert_eq!(
+        end.recv_timeout(TIME).unwrap(),
+        Some((ErrorKind::ConnectionAborted, Some(Cancelled::Forced)))
+    );
+    drop(server.join.join().unwrap());
+}
+
 #[test]
 fn connection_timeout_ends_the_wait_for_a_slot() {
     let mut app = App::default();
@@ -1099,7 +1194,10 @@ fn the_blocking_server_needs_no_worker_whatever_thread_it_is_on() {
 /// Also without a listener, and on a stream of the caller's own.
 #[test]
 fn a_silent_source_ends_with_its_budget_or_the_connection() {
-    use straumr_server::web::{Config, ContextInfo, serve_connection};
+    use straumr_server::{
+        blocking::Socket,
+        web::{Config, ContextInfo, serve_connection},
+    };
     for (silence, total) in [(SHORT, None), (TIME * 4, Some(SHORT))] {
         let mut app = App::default();
         app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
@@ -1114,7 +1212,7 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         };
         cfg.transport.connection_timeout = total;
         let start = Instant::now();
-        let stream = listener.accept().unwrap().0;
+        let stream = Socket::new(listener.accept().unwrap().0).unwrap();
         let error = serve_connection(stream, &app, cfg, ContextInfo::default())
             .err()
             .expect("the source never ends");

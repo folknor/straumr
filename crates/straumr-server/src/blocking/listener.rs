@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     Peer,
     admission::{AdmissionQueue, idle_victims},
+    time::MAX_WAIT,
 };
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
@@ -278,7 +279,8 @@ impl ShutdownHandle {
         evicted.len()
     }
 
-    /// Whether a stop or an eviction shut the read side of this connection.
+    /// Whether the server stops or wants this connection's place for another.
+    /// A connection that reads a head has been woken for that.
     pub(crate) fn woken(&self, id: u64) -> bool {
         let state = self.lock();
         state.stopped.is_some() || state.active.get(&id).is_some_and(|e| e.evicted)
@@ -298,30 +300,32 @@ impl ShutdownHandle {
     /// Zero is final only after stop. A handler counts itself, so wait from
     /// outside handlers. Application-owned worker threads need their own join.
     pub fn wait(&self, timeout: Duration) -> usize {
-        self.wait_until(Deadline::new(self.now(), timeout), false)
+        self.wait_until(Deadline::after(self.now(), timeout), false)
     }
 
     fn wait_until(&self, deadline: Deadline, draining: bool) -> usize {
         let mut state = self.lock();
         while !state.active.is_empty() && !(draining && state.forced) {
-            let Ok(left) = deadline.left(self.now()) else {
+            let left = deadline.left(self.now());
+            if left.is_zero() {
                 break;
-            };
+            }
             state = self
                 .0
                 .changed
-                .wait_timeout(state, left.min(crate::time::MAX_IDLE_WAIT))
+                .wait_timeout(state, left.min(MAX_WAIT))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
         state.active.len()
     }
 
+    /// Sleep until a stop, `delay` or a day at most.
     fn pause(&self, delay: Duration) {
         let _wait = self
             .0
             .changed
-            .wait_timeout_while(self.lock(), delay, |s| s.stopped.is_none())
+            .wait_timeout_while(self.lock(), delay.min(MAX_WAIT), |s| s.stopped.is_none())
             .unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -340,14 +344,14 @@ impl StopToken {
     }
     /// Sleep for `timeout`, or less when the server stops. True once it does.
     pub fn wait(&self, timeout: Duration) -> bool {
-        let end = Deadline::new(self.0.now(), timeout);
-        while let Ok(left) = end.left(self.0.now()) {
-            if self.stopping() {
-                return true;
+        let end = Deadline::after(self.0.now(), timeout);
+        loop {
+            let left = end.left(self.0.now());
+            if left.is_zero() || self.stopping() {
+                return self.stopping();
             }
-            self.0.pause(left.min(crate::time::MAX_IDLE_WAIT));
+            self.0.pause(left);
         }
-        self.stopping()
     }
 }
 
@@ -418,7 +422,7 @@ impl Slot {
     pub fn socket(&self) -> &Endpoint {
         &self.socket
     }
-    #[cfg(any(feature = "tls", feature = "stub"))]
+    #[cfg(feature = "tls")]
     pub fn tcp(&self) -> Option<Arc<TcpStream>> {
         match self.socket() {
             Endpoint::Tcp(socket, _) => Some(std::sync::Arc::<_>::clone(socket)),
@@ -496,7 +500,15 @@ impl Slot {
             .is_some_and(|entry| entry.reading_head)
     }
 
-    /// Whether a stop or an eviction shut the read side of a socket.
+    /// Whether another peer is to have the place. That peer waits for it.
+    #[cfg(feature = "tls")]
+    pub fn evicted(&self) -> bool {
+        let state = self.stop().lock();
+        state.active.get(&self.id).is_some_and(|e| e.evicted)
+    }
+
+    /// Whether the server stops or wants the place for another peer. If it
+    /// reads a head, it has been woken for that.
     pub fn woken(&self) -> bool {
         self.stop().woken(self.id)
     }
@@ -518,10 +530,54 @@ impl Slot {
             return Err(Cancelled::Forced);
         }
         match state.stopped {
-            Some(start) => Deadline::new(start, drain)
-                .left(self.stop().now())
+            Some(start) => crate::time::left(Deadline::after(start, drain), self.stop().now())
                 .map_err(|_| Cancelled::DrainExpired),
             None => Ok(Duration::MAX),
+        }
+    }
+}
+
+/// What becomes of a registered connection, without a listener to do it.
+#[cfg(all(test, feature = "tls"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Fate {
+    Stopped,
+    Evicted,
+    Forced,
+}
+#[cfg(all(test, feature = "tls"))]
+impl Slot {
+    pub fn register(socket: Endpoint, reading_head: bool) -> Self {
+        let events = Events::default();
+        let entry = Entry {
+            socket: socket.clone(),
+            reading_head,
+            idle: None,
+            evicted: false,
+        };
+        events.stop.lock().active.insert(1, entry);
+        Self {
+            id: 1,
+            peer: Peer::InProcess,
+            listener: 0,
+            socket,
+            _registration: Registration {
+                id: 1,
+                stop: events.stop.clone(),
+            },
+            events,
+            phase: Mutex::new(Phase::Setup),
+        }
+    }
+    pub fn meet(&self, fate: Fate) {
+        match fate {
+            Fate::Stopped => self.stop().shutdown(),
+            Fate::Forced => self.stop().abort(),
+            Fate::Evicted => {
+                let mut state = self.stop().lock();
+                state.active.get_mut(&self.id).unwrap().evicted = true;
+                self.socket.wake(false);
+            }
         }
     }
 }
@@ -547,7 +603,9 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.stop.lock().active.remove(&self.id);
+        // Closing the socket is none of the registry's business.
+        let entry = self.stop.lock().active.remove(&self.id);
+        drop(entry);
         self.stop.0.changed.notify_all();
         #[cfg(any(unix, windows))]
         self.stop.wake_accept();
@@ -715,7 +773,7 @@ impl Listen {
         );
         let start = stop.stop(false);
         drop(self);
-        let survivors = stop.wait_until(Deadline::new(start, drain), true);
+        let survivors = stop.wait_until(Deadline::after(start, drain), true);
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerDrained { survivors });
         stop.abort();
         result.map(|()| survivors)
@@ -827,11 +885,7 @@ impl Listen {
                         .iter()
                         .filter_map(|retry| retry.remaining(now))
                         .min();
-                    let timeout = wait
-                        .into_iter()
-                        .chain(backoff)
-                        .min()
-                        .map(|duration| duration.min(crate::time::MAX_OS_TIMEOUT));
+                    let timeout = wait.into_iter().chain(backoff).min();
                     let ready_sources = self
                         .sources
                         .iter()
@@ -839,12 +893,10 @@ impl Listen {
                         .filter(|(_, retry)| retry.remaining(now).is_none())
                         .map(|(bound, _)| bound);
                     fds.clear();
-                    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+                    use rustix::event::{PollFd, PollFlags, poll};
                     fds.push(PollFd::new(&wake, PollFlags::IN));
                     fds.extend(ready_sources.map(Source::poll_fd));
-                    let timeout = timeout.map(|duration| {
-                        Timespec::try_from(duration).expect("timeout is capped at a day")
-                    });
+                    let timeout = timeout.map(super::endpoint::timespec);
                     match poll(&mut fds, timeout.as_ref()) {
                         Ok(_) | Err(rustix::io::Errno::INTR) => {}
                         Err(error) => {

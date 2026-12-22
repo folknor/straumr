@@ -25,6 +25,35 @@ pub const fn limit(timeout: Duration) -> Option<Duration> {
     }
 }
 
+/// A duration that is not zero, for what is done again at that interval.
+///
+/// ```
+/// use std::time::Duration;
+/// use straumr_time::NonZeroDuration;
+///
+/// assert_eq!(NonZeroDuration::new(Duration::ZERO), None);
+/// let tick = Duration::from_nanos(1);
+/// assert_eq!(NonZeroDuration::new(tick).unwrap().get(), tick);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NonZeroDuration(Duration);
+
+impl NonZeroDuration {
+    #[must_use]
+    pub const fn new(duration: Duration) -> Option<Self> {
+        if duration.is_zero() {
+            None
+        } else {
+            Some(Self(duration))
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
 /// When something ends, if ever. [`Deadline::NEVER`] is later than every
 /// instant.
 ///
