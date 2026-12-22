@@ -1,18 +1,13 @@
 # Plan: post-quantum TLS, and the way off 256-bit curves
 
-Written 2026-12-22 against `9682b60`. A plan to be queued, not a description of
-the code. It was argued over three rounds with a second agent, and both sides
-agree on the mechanism. Nothing in it has been built, run or measured, except
-where a survey is cited.
+Started 2026-12-22 against `9682b60`. W1 through W4, W6 and W7 are implemented. The physical qualification
+commands are collected below. W5 and the March change belong to the owner.
 
 - Background and sources: `notes/post-quantum.md`.
 - Survey of 127 external peers and our own services: `research/tls-report.md`
   (gitignored, on `bygg`). "The survey" below.
 - Code to port and test vectors: `research/purecrypto` (MIT) and
   `research/rscrypto` (Apache-2.0), both gitignored.
-
-The code is changing quickly. Statements about today's code were read, not
-tested. Check them before relying on them.
 
 ## Why
 
@@ -36,7 +31,7 @@ what real peers need, and say plainly what that does not guarantee.**
 | Versions | TLS 1.3 | 1.3 and 1.2 | 1.3 and 1.2 |
 | Key exchange, in order | X25519MLKEM768 alone by default, SecP384r1MLKEM1024 alone by explicit choice | X25519MLKEM768, P-384, X25519, P-256 | X25519MLKEM768, P-384, X25519 |
 | First key shares | The hybrid | X25519MLKEM768 and P-384 | n/a |
-| Peer authentication | P-384 now; then P-384 or ML-DSA; then ML-DSA only | RSA from 2048 bits, P-256, P-384; ML-DSA once we have it | Certificate we present: P-384 when we generate it |
+| Peer authentication | P-384 by default, P-384 or ML-DSA and ML-DSA alone by explicit choice | RSA from 2048 bits, P-256, P-384 | Certificate we present: P-384 when we generate it |
 | P-256 CA keys | Refused | Accepted until the default flips, see "The March deadline" | n/a |
 | Skipping certificate checks | Not available | Explicit, dangerous, per account | n/a |
 
@@ -121,12 +116,7 @@ Done when:
 - P-384 cost per connection is measured on Sandy Bridge. The client will now
   compute a P-384 share for every connection, even when the hybrid wins.
 
-**State: done, but for the cost on Sandy Bridge**, which needs that machine. On it:
-
-    brokkr bench --rounds 3 --versus shares tls-key-exchange --shares hybrid,hybrid-p384
-    brokkr bench --rounds 3 --versus server tls-key-exchange --work handshake --server hybrid,p384,x25519
-
-See "Measurements to run alongside".
+**State: done except for the physical Xeon measurements below.**
 
 The defaults of both roles, and what a client shares, are in
 `straumr-tls/src/tls/groups.rs`. The engines get lists that are resolved there, so W4
@@ -255,12 +245,6 @@ Settled with the sparring partner:
 - A caller's own `platform_verifier` does not tell its path, so a rule that refuses
   anything beside it fails at `build`. When the default flips, such a configuration
   has to say `accept_p256()`.
-
-Left for W4: the other 256-bit curves in paths the systems choose, delegated OCSP
-responders, and the `signature_algorithms_cert` we send. That still offers
-P-256 signatures under a rule that refuses them, and a server with two chains could
-choose better if it did not. In TLS 1.2 the same value means any curve with
-SHA-256.
 
 ### W3. Delete what nobody uses
 
@@ -418,25 +402,62 @@ Caddy sites that refuse P-384.
 Done when each such connection is listed with the software at each end, and
 reports a hybrid key exchange and a permitted certificate on both sides.
 
-### W6. ML-DSA
+### W6 and W7. Private TLS 1.3
 
-Remaining links in `notes/W6-design.md`:
+Physical qualification and native CI remain for W6. W7 supplied ML-KEM-1024 and
+SecP384r1MLKEM1024. Both roles now choose a single hybrid independently of
+the authentication mode at profile construction. See `crates/straumr-tls/HANDSHAKE.md`
+for the exact lists, verification rules and evidence. Public and private defaults
+are unchanged. The client reserves entropy for a local ML-DSA signature before
+its first hello. The server retains its cryptographic RNG and draws directly.
 
-- Wire ML-DSA into TLS `CertificateVerify` in both directions, client
-  certificates, external signers and local TLS identities.
-- TLS 1.3 only. It must stay refused in TLS 1.2.
-- PRIVATE gains two modes: P-384 *or* ML-DSA, for the transition, and ML-DSA only.
-  Supporting ML-DSA does not prove that a connection used it.
+The primitive tests previously passed 615 ACVP and 1,138 Wycheproof cases,
+RFC 9881 imports and the instrumented Valgrind run with both controls on Linux
+x86-64. The checker observes executed branches and addresses in one build.
+Repeat the release-code inspection when changing arithmetic, flags or compiler.
+The checker requires the local RFC fixtures and a baseline build. Regenerate
+the vector fixtures from the crate root with
+`python3 testdata/mldsa/convert.py ../../research/rscrypto/testdata/mldsa`.
 
-Done when:
+On Linux x86-64, OpenSSL 3.6.5 passed all 48 handshake cases. The matrix
+covers both roles, three parameter sets, both hybrids, ordinary and mutual
+authentication, each with and without retry. The in-process profile tests
+also exercise fragmented ML-DSA-87 chains with 64-byte record limits under
+Sandy Bridge and AVX2-without-AES dispatch masks. These masks only remove
+features. They do not substitute for the physical runs.
 
-- It interoperates with OpenSSL both ways, with and without client certificates.
-- Decoders are fuzzed, including the standalone key and signature decoders.
-- It runs on Sandy Bridge, and on a CPU with AVX2 but no AES-NI. One of our
-  servers is such a machine.
+To repeat the decoder runs from `devtools/fuzz`, use
+`python3 run_all.py 20 6 mldsa_keys mldsa_signature mldsa_der p384_mlkem1024_client_share p384_mlkem1024_server_share`.
+Each target gets a separate brokkr run. Inputs can edit full-size fixtures
+even when the object is larger than the engine's input limit.
 
-There are no public ML-DSA authorities yet, and Mozilla favours Merkle Tree
-Certificates for the web. This is for private connections first.
+### Commands for the two physical servers
+
+On **both** the Sandy Bridge Xeon and the AVX2 machine without AES-NI,
+run from the workspace root with OpenSSL 3.5 or newer on PATH. Use a
+generic baseline on both so the compiler cannot assume AES-NI. Leave the
+CPU mask unset. Record the commit, CPU features, compiler and peer version,
+test results and bench IDs with the measurements. The ML-KEM bench measures
+768 only. The tests cover both sizes. Use debug tests on both hosts.
+
+```sh
+openssl version
+RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --debug -p straumr-tls --sweep all mlkem
+RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --debug -p straumr-tls --sweep all mldsa::vectors
+RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --debug -p straumr-tls --sweep all mldsa::tests::openssl
+RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --debug -p straumr-tls --sweep all profiles::
+RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --debug -p straumr-tls --sweep all openssl_mldsa
+RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --debug -p straumr-server --sweep all mldsa_identities
+brokkr bench --iterations 3 mlkem --build native --mask none --op keygen,encapsulate,decapsulate --count 80000
+```
+
+On the **Xeon only**, measure the extra P-384 share as the difference of
+the first pair and record the whole handshakes separately.
+
+```sh
+brokkr bench --rounds 3 --versus shares tls-key-exchange --shares hybrid,hybrid-p384
+brokkr bench --rounds 3 --versus server tls-key-exchange --work handshake --server hybrid,p384,x25519
+```
 
 ## The March deadline
 
@@ -478,11 +499,7 @@ This does not wait for W3 to W7.
   medians, three rounds of 4,000 hellos, brokkr invocations
   `ffb4a8f9da5948abb50f3211c1379e5f` and `e0a1dae4979b4bb4b2af4f9b91cd5e41`).
   The two peer-point multiplications in a P-384 handshake still use the general ladder.
-  The physical Xeon remains to be measured with
-  `brokkr bench --rounds 3 --versus shares tls-key-exchange --shares hybrid,hybrid-p384`,
-  whose difference is the P-384 share, and for whole handshakes
-  `brokkr bench --rounds 3 --versus server tls-key-exchange --work handshake --server hybrid,p384,x25519`.
-  Both take `--commit` too. The shares that we sent before, `hybrid-x25519-p256`, cannot be
+  Both Xeon benchmarks take `--commit` too. The shares that we sent before, `hybrid-x25519-p256`, cannot be
   asked for since W4: a client cannot be told to send them.
   Their figure is the 30 us above.
 - Of the peers with only TLS 1.2, Peppol and mail.ru accept our AEAD suites:
@@ -504,7 +521,7 @@ Post-quantum tests need OpenSSL 3.5 or newer.
 | Linux, locally on `bygg` | 3.6.5 when checked |
 | Windows CI | 4.1.0 as reported, from Git for Windows; changes with the image |
 | macOS CI | Installs OpenSSL 4; was 3.5.10 from Homebrew |
-| Linux CI | Compiles only |
+| Linux CI | Rust 1.95 baseline tests with OpenSSL 4 |
 
 Check the version of the binary actually called. macOS also has LibreSSL as
 `/usr/bin/openssl`. If OpenSSL is missing or too old in CI, the test must fail,
@@ -516,7 +533,7 @@ None of these blocks W1, W2 or W3.
 
 1. When should PRIVATE require ML-DSA, with P-384 no longer accepted?
 2. Should PRIVATE default to SecP384r1MLKEM1024? Both policies offer it alone through
-   `private_p384_mlkem1024()` under [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html).
+   `private_with(PrivateExchange::Secp384r1MlKem1024, authentication)` under [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html).
    Strict CNSA 2.0 may want ML-KEM-1024 alone. Read `draft-becker-cnsa2-tls-profile` before deciding.
 3. When does PUBLIC drop standalone 256-bit key exchange? A published attack would
    settle it.

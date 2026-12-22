@@ -31,6 +31,8 @@ pub enum SigningKey {
     Rsa(BoxedRsaPrivateKey),
     /// ECDSA key; the scheme is chosen from the curve at sign time.
     Ecdsa(BoxedEcdsaPrivateKey),
+    /// Pure ML-DSA in TLS 1.3, with the parameter set of the leaf.
+    MlDsa(crate::mldsa::PrivateKey),
     /// An **external** signing key: no key material is held in-process. When the
     /// handshake needs the `CertificateVerify` signature it suspends; the caller fetches the bytes via
     /// [`Connection::signature_request`](crate::tls::Connection::signature_request),
@@ -64,6 +66,7 @@ impl SigningKey {
         Some(match self {
             SigningKey::Rsa(k) => AnyPublicKey::Rsa(k.public_key()),
             SigningKey::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
+            SigningKey::MlDsa(k) => AnyPublicKey::MlDsa(k.public_key().clone()),
             SigningKey::External { .. } => return None,
         })
     }
@@ -82,6 +85,8 @@ pub struct Identity {
     /// The key of the leaf, with the restrictions that it has there.
     leaf: AnyPublicKey,
     shown: Arc<ShownChain>,
+    /// The entire transmitted list must be eligible, even beyond a pin.
+    chain_in_tls12: bool,
     /// Signs under this whatever anybody permits or asks for.
     #[cfg(test)]
     insists: Option<SignatureScheme>,
@@ -90,6 +95,16 @@ pub struct Identity {
 /// What a `Certificate` message can hold: a 24-bit length, less some room for what may
 /// be stapled.
 const MAX_CHAIN: usize = (1 << 24) - (1 << 17);
+
+// Check the algorithm identifiers even for links that ShownChain cannot
+// verify. An omitted issuer does not hide the algorithm of its signature.
+fn chain_member_in_tls12(cert: &Certificate) -> Result<bool, crate::x509::Error> {
+    use crate::mldsa::ParameterSet;
+    let signature = cert.signature_algorithm_oid()?;
+    let mut spki = crate::der::Reader::new(cert.spki_der()?).read_sequence()?;
+    let subject = crate::der::parse_oid(spki.read_sequence()?.read_oid()?)?;
+    Ok(ParameterSet::from_oid(&signature).is_none() && ParameterSet::from_oid(&subject).is_none())
+}
 
 impl Identity {
     /// DER certificates, leaf first, and the key of the leaf.
@@ -115,6 +130,9 @@ impl Identity {
     /// Whether the policy permits the issuers in the chain is for `build` to say, see
     /// [`ConfigError::IdentityIssuerNotPermitted`]. A signature by an algorithm that this crate
     /// does not know is no fault.
+    ///
+    /// TLS 1.2 is disabled if a certificate uses an ML-DSA key or signature,
+    /// or its subject algorithm identifier cannot be read.
     ///
     /// A peer can take less than fits a message. This crate reads 64 certificates and
     /// 128 KiB at most.
@@ -162,6 +180,7 @@ impl Identity {
         }
         let chain = CertChain::new(chain).ok_or(ConfigError::IdentityChainEmpty)?;
         let unreadable = |index| move |cause| ConfigError::IdentityCertificate { index, cause };
+        let mut chain_in_tls12 = true;
         let shown = ShownChain::of(chain.as_slice());
         for (index, der) in chain.as_slice().iter().enumerate() {
             let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
@@ -174,6 +193,7 @@ impl Identity {
                     });
                 }
             }
+            chain_in_tls12 &= chain_member_in_tls12(&certificate).unwrap_or(false);
             let broken = certificate.signed_with_broken_hash();
             if broken.map_err(unreadable(index))? && !shown.is_self_signed(index) {
                 return Err(ConfigError::IdentityWeakSignature { index });
@@ -200,6 +220,7 @@ impl Identity {
             signer,
             leaf,
             shown: Arc::new(shown),
+            chain_in_tls12,
             #[cfg(test)]
             insists: None,
         })
@@ -273,6 +294,9 @@ impl Identity {
                 Vec::new()
             };
         }
+        if version == ProtocolVersion::TLSv1_2 && !self.chain_in_tls12 {
+            return Vec::new();
+        }
         let form = self.key.leaf_form(self.chain.as_slice());
         let mut schemes = self.key.schemes(version, Some(form));
         schemes.retain(|&scheme| {
@@ -288,6 +312,7 @@ impl Identity {
     pub(crate) fn unchecked(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         Self {
             shown: Arc::new(ShownChain::of(&chain)),
+            chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),
             leaf: key.public_key().unwrap(),
             key,
@@ -307,6 +332,7 @@ impl Identity {
         let leaf = crate::test_util::p384_key(b"hostile").public_key();
         Self {
             shown: Arc::new(ShownChain::of(&chain)),
+            chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),
             key: SigningKey::External {
                 schemes: alloc::vec![scheme],
@@ -357,6 +383,7 @@ mod tests {
                 schemes: vec![
                     SignatureScheme::ECDSA_SECP384R1_SHA384,
                     SignatureScheme::RSA_PSS_RSAE_SHA256,
+                    SignatureScheme::MLDSA44,
                 ],
             },
         )

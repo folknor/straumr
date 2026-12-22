@@ -6,7 +6,7 @@ needs.
 
 | Crate | Purpose |
 | --- | --- |
-| [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509, and trust roots |
+| [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509 and trust roots, with hybrid key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
 | [straumr-server](crates/straumr-server) | HTTP/1.1 server and web layer |
 | [straumr-http-core](crates/straumr-http-core) | HTTP/1.1 and HTTP/2 grammar and sans-IO engines, shared by the client and the server |
 | [straumr-http](crates/straumr-http) | Pooled HTTP/1.1 and HTTP/2 client |

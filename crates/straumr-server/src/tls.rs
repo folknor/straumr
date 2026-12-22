@@ -179,6 +179,7 @@ impl Identity {
         let key = match key {
             AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
             AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
+            AnyPrivateKey::MlDsa(key) => SigningKey::MlDsa(key),
             _ => {
                 let error = "a key of this kind cannot sign";
                 return Err(identity_input(IdentityField::PrivateKey, error));
@@ -410,6 +411,40 @@ mod tests {
             Certificate::self_signed_general(&signer, &name, &validity, 1, false, &["localhost"])
                 .unwrap();
         Identity::checked(vec![cert.to_der().to_vec()], AnyPrivateKey::Ecdsa(key)).unwrap()
+    }
+
+    #[test]
+    fn mldsa_identities_load_and_rotate_under_the_chosen_policy() {
+        use straumr_tls::mldsa::ParameterSet;
+        use tls::{PrivateAuthentication, PrivateExchange};
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2044, 1, 1, 0, 0, 0),
+        );
+        let (leaf, key) =
+            Certificate::loopback_mldsa(ParameterSet::MlDsa44, &validity, &[]).unwrap();
+        let identity =
+            Identity::from_der(vec![leaf.to_der().to_vec()], &key.to_pkcs8_der()).unwrap();
+        assert!(Acceptor::new(identity.clone()).is_err());
+        let policy = ServerPolicy::private_with(
+            PrivateExchange::X25519MlKem768,
+            PrivateAuthentication::MlDsa,
+        );
+        let config = ServerConfig::builder(policy, identity.into())
+            .build()
+            .unwrap();
+        let acceptor = Acceptor::with_config(&config).unwrap();
+        let (leaf, key) =
+            Certificate::loopback_mldsa(ParameterSet::MlDsa87, &validity, &[]).unwrap();
+        let pem = straumr_tls::der::pem_encode("PRIVATE KEY", &key.to_pkcs8_der());
+        acceptor
+            .set_identity(Identity::from_pem(&leaf.to_pem(), &pem).unwrap())
+            .unwrap();
+        assert!(
+            acceptor
+                .set_identity(Identity::self_signed(&["localhost"]).unwrap())
+                .is_err()
+        );
     }
 
     #[test]

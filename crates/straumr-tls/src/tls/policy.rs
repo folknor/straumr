@@ -21,24 +21,51 @@ use crate::ec::CurveId;
 use crate::signature_registry::{SignaturePolicy, Use};
 use alloc::vec::Vec;
 
+/// Authentication at both ends of a private connection, including issuers
+/// and revocation evidence. ML-DSA includes the 44, 65 and 87 parameter sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PrivateAuthentication {
+    /// ECDSA on P-384, the private default.
+    P384,
+    /// Either family at each step of the path, for migration.
+    P384OrMlDsa,
+    /// Only ML-DSA, including the handshake signature.
+    MlDsa,
+}
+
+impl PrivateAuthentication {
+    pub(crate) fn signatures(self) -> SignaturePolicy {
+        use crate::signature_registry::AlgorithmId;
+        let base = match self {
+            Self::P384 => return SignaturePolicy::private(),
+            Self::P384OrMlDsa => SignaturePolicy::private(),
+            Self::MlDsa => SignaturePolicy::empty(),
+        };
+        base.permit(AlgorithmId::MlDsa87)
+            .permit(AlgorithmId::MlDsa65)
+            .permit(AlgorithmId::MlDsa44)
+    }
+}
+
 /// What a policy starts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Profile {
     PublicClient,
     PublicServer,
     /// The same for both roles.
-    Private(PrivateExchange),
+    Private(PrivateExchange, PrivateAuthentication),
 }
 
 impl Profile {
     const fn is_private(self) -> bool {
-        matches!(self, Self::Private(_))
+        matches!(self, Self::Private(..))
     }
 
     const fn versions(self) -> Versions {
         match self {
             Self::PublicClient | Self::PublicServer => Versions::Both,
-            Self::Private(_) => Versions::Tls13,
+            Self::Private(..) => Versions::Tls13,
         }
     }
 
@@ -47,7 +74,7 @@ impl Profile {
         match self {
             Self::PublicClient => &NamedGroup::CLIENT,
             Self::PublicServer => &NamedGroup::SERVER,
-            Self::Private(exchange) => exchange.groups(),
+            Self::Private(exchange, _) => exchange.groups(),
         }
     }
 
@@ -59,14 +86,14 @@ impl Profile {
     const fn has_rsa(self) -> bool {
         match self {
             Self::PublicClient | Self::PublicServer => true,
-            Self::Private(_) => false,
+            Self::Private(..) => false,
         }
     }
 
     fn signatures(self) -> SignaturePolicy {
         match self {
             Self::PublicClient | Self::PublicServer => SignaturePolicy::modern(),
-            Self::Private(_) => SignaturePolicy::private(),
+            Self::Private(_, auth) => auth.signatures(),
         }
     }
 }
@@ -348,17 +375,13 @@ impl ClientPolicy {
     ///
     /// No key exchange and no signature rests on a 256-bit curve alone.
     pub fn private() -> Self {
-        Self(Requested::new(Profile::Private(
-            PrivateExchange::X25519MlKem768,
-        )))
+        Self::private_with(PrivateExchange::X25519MlKem768, PrivateAuthentication::P384)
     }
 
-    /// Like [`private`](Self::private), with SecP384r1MLKEM1024 as the only key
-    /// exchange. Both ends must choose it explicitly. There is no fallback.
-    pub fn private_p384_mlkem1024() -> Self {
-        Self(Requested::new(Profile::Private(
-            PrivateExchange::Secp384r1MlKem1024,
-        )))
+    /// Starts a TLS 1.3 private profile with one hybrid and an explicit
+    /// authentication rule. Both ends must agree on the hybrid. There is no fallback.
+    pub fn private_with(exchange: PrivateExchange, authentication: PrivateAuthentication) -> Self {
+        Self(Requested::new(Profile::Private(exchange, authentication)))
     }
 
     /// Permits no other versions than these. One that the profile does not have is
@@ -524,13 +547,13 @@ impl ServerPolicy {
     /// own, and only a leaf that it trusts as itself has none. The issuers of such a leaf
     /// need not be sent.
     pub fn private() -> Self {
-        Self::new(Profile::Private(PrivateExchange::X25519MlKem768))
+        Self::private_with(PrivateExchange::X25519MlKem768, PrivateAuthentication::P384)
     }
 
-    /// Like [`private`](Self::private), with SecP384r1MLKEM1024 as the only key
-    /// exchange. Both ends must choose it explicitly. There is no fallback.
-    pub fn private_p384_mlkem1024() -> Self {
-        Self::new(Profile::Private(PrivateExchange::Secp384r1MlKem1024))
+    /// Starts a TLS 1.3 private profile with one hybrid and an explicit
+    /// authentication rule. Both ends must agree on the hybrid. There is no fallback.
+    pub fn private_with(exchange: PrivateExchange, authentication: PrivateAuthentication) -> Self {
+        Self::new(Profile::Private(exchange, authentication))
     }
 
     /// See [`ClientPolicy::versions`].
@@ -804,7 +827,13 @@ mod tests {
         let mut expected = of(ClientPolicy::private());
         expected.1 = vec![0x11ed];
         expected.2 = vec![0x11ed];
-        assert_eq!(of(ClientPolicy::private_p384_mlkem1024()), expected);
+        assert_eq!(
+            of(ClientPolicy::private_with(
+                PrivateExchange::Secp384r1MlKem1024,
+                PrivateAuthentication::P384
+            )),
+            expected
+        );
         assert_eq!(ClientPolicy::default(), ClientPolicy::public());
     }
 
@@ -887,7 +916,26 @@ mod tests {
                 ]),
             public().tls13_only().issuers(IssuerPolicy::refuse_p256()),
             ClientPolicy::private(),
-            ClientPolicy::private_p384_mlkem1024(),
+            ClientPolicy::private_with(
+                PrivateExchange::Secp384r1MlKem1024,
+                PrivateAuthentication::P384,
+            ),
+            ClientPolicy::private_with(
+                PrivateExchange::X25519MlKem768,
+                PrivateAuthentication::P384OrMlDsa,
+            ),
+            ClientPolicy::private_with(
+                PrivateExchange::X25519MlKem768,
+                PrivateAuthentication::MlDsa,
+            ),
+            ClientPolicy::private_with(
+                PrivateExchange::Secp384r1MlKem1024,
+                PrivateAuthentication::P384OrMlDsa,
+            ),
+            ClientPolicy::private_with(
+                PrivateExchange::Secp384r1MlKem1024,
+                PrivateAuthentication::MlDsa,
+            ),
         ] {
             let offer = in_numbers(&policy.offer().unwrap());
             assert_eq!(
@@ -1046,7 +1094,10 @@ mod tests {
             ),
             (ClientPolicy::private(), &[0x0304], &[0x11ec], &ALL[..3]),
             (
-                ClientPolicy::private_p384_mlkem1024(),
+                ClientPolicy::private_with(
+                    PrivateExchange::Secp384r1MlKem1024,
+                    PrivateAuthentication::P384,
+                ),
                 &[0x0304],
                 &[0x11ed],
                 &ALL[..3],

@@ -34,6 +34,7 @@ const LEVELS: &[Level] = &[
     level("clmul-only", &["pclmulqdq", "ssse3"]),
     level("westmere", &["sse4.2", "aes", "pclmulqdq"]),
     level("sandybridge", &["avx", "aes", "pclmulqdq"]),
+    level("avx2-no-aes", &["avx2"]),
     level("avx2-only", &["avx2", "aes", "pclmulqdq"]),
     level(
         "haswell",

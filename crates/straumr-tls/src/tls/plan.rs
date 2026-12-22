@@ -165,9 +165,7 @@ impl ClientPlan {
 
         let old_rsa: Vec<_> = SCHEMES
             .into_iter()
-            .filter(|s| {
-                has(SigKind::Rsa) && !s.is_ecdsa() && wanted.possible(v12, Use::Handshake, *s)
-            })
+            .filter(|s| has(SigKind::Rsa) && s.is_rsa() && wanted.possible(v12, Use::Handshake, *s))
             .collect();
         let safe = |s: &SignatureScheme| wanted.safe_in_tls12(*s);
         let old_ecdsa: Vec<_> = if !has(SigKind::Ecdsa) {
@@ -305,7 +303,7 @@ impl CertificateRequestPlan {
         const RSA_SIGN: u8 = 1;
         const ECDSA_SIGN: u8 = 64;
         let mut types = Vec::new();
-        if self.schemes.iter().any(|s| !s.is_ecdsa()) {
+        if self.schemes.iter().any(|s| s.is_rsa()) {
             types.push(RSA_SIGN);
         }
         if self.schemes.iter().any(|s| s.is_ecdsa()) {

@@ -1379,7 +1379,9 @@ impl ClientConnection12 {
         let cert_type = match cc.key() {
             SigningKey::Rsa(_) => 1u8,
             SigningKey::Ecdsa(_) => 64u8,
-            SigningKey::External { .. } => return Err(Error::UnsupportedKeyType),
+            SigningKey::MlDsa(_) | SigningKey::External { .. } => {
+                return Err(Error::UnsupportedKeyType);
+            }
         };
         if !cr.cert_types.contains(&cert_type) {
             return Ok(None);

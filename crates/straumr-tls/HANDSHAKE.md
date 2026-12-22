@@ -45,8 +45,8 @@ comes of it. A combination that cannot be used fails there, before there is a pe
 | --- | --- | --- |
 | Versions | TLS 1.3 and 1.2 | TLS 1.3 |
 | Key exchange | see below | X25519MLKEM768 by default, SecP384r1MLKEM1024 by explicit choice |
-| Handshake signatures | RSA from 2048 bits, P-256, P-384 | P-384 with SHA-384 |
-| Certificates | the same, P-521 and RSA PKCS#1 with SHA-512 | P-384 |
+| Handshake signatures | RSA from 2048 bits, P-256, P-384 | P-384 with SHA-384 by default, optional ML-DSA modes below |
+| Certificates | the same, P-521 and RSA PKCS#1 with SHA-512 | P-384 by default, same optional modes |
 | Verification | can be switched off, in part or in whole | always |
 | Extended Master Secret | can be switched off for TLS 1.2 | not needed, and cannot be switched off |
 
@@ -135,6 +135,43 @@ the server's hello, the client returns `Error::OfferRefused`, with the alert, th
 what the server had asked for in a retry. `Error::peer_alert` has the alert of the peer in
 either case, before the hello or after it.
 
+### Private authentication
+
+`ClientPolicy::private_with(exchange, authentication)` and
+`ServerPolicy::private_with(exchange, authentication)` choose the starting profile.
+The second argument is a `PrivateAuthentication`. It applies both to the local identity
+and to peer authentication, including client certificates. All modes require TLS 1.3
+and built-in verification.
+
+| Mode | Handshake and certificate lists in preference order |
+| --- | --- |
+| `P384` (default) | P-384 with SHA-384 |
+| `P384OrMlDsa` | ML-DSA-87, -65, -44, P-384 with SHA-384 |
+| `MlDsa` | ML-DSA-87, -65, -44 |
+
+When P-384 is allowed it can also sign certificates with SHA-256 or SHA-512.
+A transition path may mix the two families. The rule applies to the leaf, the
+issuers on the chosen path through the anchor, CRL signatures and OCSP responders.
+An exact pin on a CA-issued leaf relies on no issuer. The signature on each
+handshake is still required. After completion, `handshake_info().unwrap().peer_signature_scheme`
+identifies the signature actually verified, or is `None` for a client without a
+certificate. In transition mode this says nothing about the family of each issuer.
+
+The [IANA TLS SignatureScheme registry](https://www.iana.org/assignments/tls-parameters/#tls-signaturescheme)
+assigns `0x0904`, `0x0905` and `0x0906` to ML-DSA-44, -65 and -87 respectively.
+[Use of ML-DSA in TLS 1.3 §3](https://datatracker.ietf.org/doc/html/draft-ietf-tls-mldsa-06#section-3)
+requires the exact set of the leaf. Local and external signers sign the complete
+CertificateVerify input, including the TLS context string, with pure ML-DSA,
+empty FIPS 204 context and a raw signature. For directly installed local keys the client reserves signing
+entropy before its first hello and the server draws when it signs. A `LocalSigner`
+installed as a device draws when asked on either side.
+
+Neither TLS 1.2 list can authorize an ML-DSA signature, even in a mixed offer.
+A local identity disables TLS 1.2 if **any** transmitted certificate uses an
+ML-DSA subject key or signature, even if self-signed or missing its issuer, or
+if the subject algorithm cannot be read. On receipt, only signatures relied on
+for authentication count. Unused certificates cannot invalidate a permitted path.
+
 ## Key exchange
 
 | | Client | Server |
@@ -144,8 +181,8 @@ either case, before the hello or after it.
 
 These are the groups of the public profile, best first. `ClientPolicy::private()` and
 `ServerPolicy::private()` use X25519MLKEM768 alone. To use SecP384r1MLKEM1024 alone, choose
-`ClientPolicy::private_p384_mlkem1024()` and `ServerPolicy::private_p384_mlkem1024()`.
-The private authentication rules are the same. There is no fallback.
+`PrivateExchange::Secp384r1MlKem1024` in `private_with` at both ends. The other choice
+is `PrivateExchange::X25519MlKem768`. Each permits one hybrid. There is no fallback.
 `key_exchange_groups`, `hybrid_only` and `no_256_bit_key_exchange` can only remove groups
 from the starting choice. The order stays.
 

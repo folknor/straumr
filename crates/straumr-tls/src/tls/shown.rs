@@ -155,6 +155,7 @@ mod tests {
         match key {
             SigningKey::Ecdsa(key) => CertSigner::Ecdsa(key),
             SigningKey::Rsa(key) => CertSigner::Rsa(key),
+            SigningKey::MlDsa(key) => CertSigner::MlDsa(key),
             SigningKey::External { .. } => unreachable!(),
         }
     }

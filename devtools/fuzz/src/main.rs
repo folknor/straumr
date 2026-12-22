@@ -8,6 +8,7 @@
 //! ones are in [`http1`].
 
 mod http1;
+mod pq;
 
 use std::time::Instant;
 
@@ -503,6 +504,6 @@ const TARGETS: &[Target] = &[
 ];
 
 fn main() -> std::io::Result<()> {
-    let targets = [TARGETS, http1::TARGETS].concat();
+    let targets = [TARGETS, http1::TARGETS, pq::TARGETS].concat();
     straumr_fuzz_engine::main_in(&targets, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
 }

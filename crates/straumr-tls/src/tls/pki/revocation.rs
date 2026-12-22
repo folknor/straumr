@@ -1766,7 +1766,18 @@ mod tests {
         let now = Time::utc(2026, 6, 1, 0, 0, 0);
         let public = SignaturePolicy::modern;
         let without = || public().without_curve(CurveId::P256);
+        use crate::mldsa::{ParameterSet, PrivateKey};
+        use crate::tls::PrivateAuthentication;
+        let keys = [
+            ParameterSet::MlDsa44,
+            ParameterSet::MlDsa65,
+            ParameterSet::MlDsa87,
+        ]
+        .map(|set| PrivateKey::from_seed(set, &[7; 32]));
         for (signer, by_public, by_the_ban, by_private) in [
+            (CertSigner::MlDsa(&keys[0]), false, false, false),
+            (CertSigner::MlDsa(&keys[1]), false, false, false),
+            (CertSigner::MlDsa(&keys[2]), false, false, false),
             (CertSigner::Ecdsa(&p256), true, false, false),
             (CertSigner::Ecdsa(&p384), true, true, true),
             (CertSigner::Ecdsa(&p521), true, true, false),
@@ -1805,6 +1816,14 @@ mod tests {
                     (public(), by_public),
                     (without(), by_the_ban),
                     (SignaturePolicy::private(), by_private),
+                    (
+                        PrivateAuthentication::MlDsa.signatures(),
+                        matches!(signer, CertSigner::MlDsa(_)),
+                    ),
+                    (
+                        PrivateAuthentication::P384OrMlDsa.signatures(),
+                        by_private || matches!(signer, CertSigner::MlDsa(_)),
+                    ),
                 ] {
                     let rules = Rules {
                         roots: &RootCertStore::new(),

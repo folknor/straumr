@@ -157,6 +157,10 @@ impl SignatureScheme {
 }
 
 impl SignatureScheme {
+    pub(crate) fn is_rsa(self) -> bool {
+        self.is_rsa_pkcs1() || self.is_rsa_pss_rsae() || self.is_rsa_pss_pss()
+    }
+
     /// Whether this scheme is one of the `rsa_pkcs1_*` family (high byte
     /// `0x04`/`0x05`/`0x06`, low byte `0x01`). RFC 8446 §4.4.3 forbids
     /// these schemes in TLS 1.3 `CertificateVerify`; they may appear only

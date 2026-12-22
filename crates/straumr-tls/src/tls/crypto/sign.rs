@@ -10,7 +10,7 @@
 #[cfg(test)]
 use crate::ec::CurveId;
 use crate::hash::{HashId, Sha256, Sha384, Sha512};
-use crate::rng::RngCore;
+use crate::rng::{CryptoRng, RngCore};
 use crate::rsa::{BoxedRsaPrivateKey, Mgf1Scheme, Pkcs1Digest, PssSalt, PssSpec};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_id, find_by_tls_scheme, operation};
 use crate::tls::Error;
@@ -146,16 +146,16 @@ fn sign_rsa_tls12<R: RngCore>(
 }
 
 /// The client borrows the configured entropy source only while creating
-/// the connection. Reserve signing entropy only for a local RSA identity.
+/// the connection. Reserve signing entropy for local RSA and ML-DSA identities.
 /// A version handoff transfers ownership and signing consumes it once.
 pub(crate) struct SigningSeed(Zeroizing<[u8; 32]>);
 
 impl SigningSeed {
     pub(crate) fn reserve(
         cert: Option<&crate::tls::opts::EngineIdentity>,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Option<Self>, Error> {
-        if !cert.is_some_and(|cert| matches!(cert.key, SigningKey::Rsa(_))) {
+        if !cert.is_some_and(|cert| matches!(cert.key, SigningKey::Rsa(_) | SigningKey::MlDsa(_))) {
             return Ok(None);
         }
         let mut seed = Zeroizing::new([0; 32]);
@@ -219,14 +219,14 @@ impl SigningKey {
     pub(crate) fn leaf_form(&self, chain: &[Vec<u8>]) -> LeafRsaForm {
         match self {
             Self::Rsa(_) | Self::External { .. } => leaf_rsa_form(chain),
-            Self::Ecdsa(_) => LeafRsaForm::Other,
+            Self::Ecdsa(_) | Self::MlDsa(_) => LeafRsaForm::Other,
         }
     }
 
     /// Only the TLS 1.3 engines can suspend for a signature.
     pub(crate) fn supports_signing_version(&self, version: ProtocolVersion) -> bool {
         match version {
-            ProtocolVersion::TLSv1_2 => !matches!(self, Self::External { .. }),
+            ProtocolVersion::TLSv1_2 => matches!(self, Self::Rsa(_) | Self::Ecdsa(_)),
             ProtocolVersion::TLSv1_3 => true,
             _ => false,
         }
@@ -260,6 +260,14 @@ impl SigningKey {
                     .collect()
             }
             Self::Ecdsa(key) => alloc::vec![crate::signature_registry::ecdsa_scheme(key.curve())],
+            Self::MlDsa(key) => {
+                use crate::mldsa::ParameterSet;
+                alloc::vec![match key.parameter_set() {
+                    ParameterSet::MlDsa44 => SignatureScheme::MLDSA44,
+                    ParameterSet::MlDsa65 => SignatureScheme::MLDSA65,
+                    ParameterSet::MlDsa87 => SignatureScheme::MLDSA87,
+                }]
+            }
             Self::External { schemes } => schemes
                 .iter()
                 .copied()
@@ -290,7 +298,7 @@ impl SigningKey {
         version: ProtocolVersion,
         scheme: SignatureScheme,
         content: &[u8],
-        rng: Option<&mut impl RngCore>,
+        rng: Option<&mut (impl RngCore + CryptoRng)>,
     ) -> Result<Vec<u8>, Error> {
         if !self.schemes(version, None).contains(&scheme) {
             return Err(Error::UnsupportedSignatureScheme(scheme.0));
@@ -323,6 +331,10 @@ impl SigningKey {
                     .map_err(|_| Error::HandshakeFailure)?;
                 Ok(sig.to_der())
             }
+            // The TLS context string is already in content. FIPS 204 ctx is empty.
+            Self::MlDsa(key) => key
+                .try_sign(rng.ok_or(Error::InappropriateState)?, content)
+                .map_err(Error::Entropy),
             Self::External { .. } => Err(Error::UnsupportedKeyType),
         }
     }

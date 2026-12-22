@@ -150,7 +150,7 @@ impl ServerConfig12 {
         match &self.identity.key {
             SigningKey::Rsa(_) => Some(SigKind::Rsa),
             SigningKey::Ecdsa(_) => Some(SigKind::Ecdsa),
-            SigningKey::External { .. } => None,
+            SigningKey::MlDsa(_) | SigningKey::External { .. } => None,
         }
     }
 

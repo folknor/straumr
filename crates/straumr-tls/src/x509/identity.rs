@@ -60,7 +60,7 @@ impl Certificate {
     }
 
     /// Creates an ML-DSA loopback certificate and key with the same SANs and
-    /// purpose as [`Self::loopback_server`]. TLS profiles do not enable ML-DSA.
+    /// purpose as [`Self::loopback_server`]. Use an explicit private ML-DSA policy for TLS.
     pub fn loopback_mldsa(
         set: ParameterSet,
         validity: &Validity,

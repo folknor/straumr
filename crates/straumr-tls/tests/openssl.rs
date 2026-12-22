@@ -9,8 +9,8 @@ use std::{
 use straumr_tls::{
     TlsStream,
     tls::{
-        ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion::*, ServerConfig,
-        ServerPolicy,
+        ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
+        ProtocolVersion::*, ServerConfig, ServerPolicy,
     },
 };
 
@@ -65,6 +65,7 @@ enum Case {
     StrictHybrid,
     Mutual,
     Retry,
+    MutualRetry,
     Hybrid,
     BadShare(Damage),
 }
@@ -191,6 +192,20 @@ fn openssl_secp384r1_mlkem1024_malformed_shares() {
     }
 }
 
+#[test]
+fn openssl_mldsa() {
+    for scheme in ["mldsa44", "mldsa65", "mldsa87"] {
+        for case in [Case::Normal, Case::Mutual, Case::Retry, Case::MutualRetry] {
+            for (code, suite, group) in [
+                (0x1302, "TLS_AES_256_GCM_SHA384", "SecP384r1MLKEM1024"),
+                (0x1301, "TLS_AES_128_GCM_SHA256", "X25519MLKEM768"),
+            ] {
+                scenario(code, suite, group, scheme, scheme, case);
+            }
+        }
+    }
+}
+
 fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case: Case) {
     use straumr_tls::tls::{AlertDescription, ClientAuth, Error, NamedGroup, Negotiated};
     eprintln!("{suite} {group} {scheme} {case:?}");
@@ -202,9 +217,28 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     let v13 = code >> 8 == 0x13;
     let v = if v13 { TLSv1_3 } else { TLSv1_2 };
     let target = NamedGroup::from_name(group).unwrap();
-    let private = target == NamedGroup::Secp384r1MlKem1024;
+    let retry = matches!(case, Case::Retry | Case::MutualRetry);
+    let mutual = matches!(case, Case::Mutual | Case::MutualRetry);
+    let pq = match kind {
+        "mldsa44" => Some(0x0904),
+        "mldsa65" => Some(0x0905),
+        "mldsa87" => Some(0x0906),
+        _ => None,
+    };
+    let auth = if pq.is_some() {
+        PrivateAuthentication::MlDsa
+    } else {
+        PrivateAuthentication::P384
+    };
+    let exchange = match target {
+        NamedGroup::Secp384r1MlKem1024 => Some(PrivateExchange::Secp384r1MlKem1024),
+        NamedGroup::X25519MlKem768 if pq.is_some() => Some(PrivateExchange::X25519MlKem768),
+        _ => None,
+    };
+    let private = exchange.is_some();
     let mut groups = vec![target];
     let mut openssl_groups = group.to_owned();
+    let retry_groups = format!("X25519:{group}");
     // In TLS 1.2 the offer also constrains the certificate's curve.
     if !v13
         && let Some(curve) = match kind {
@@ -222,9 +256,9 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     // Our client, with the groups that the OpenSSL server has too.
     let client = || {
         let both = matches!(case, Case::Hybrid | Case::StrictHybrid)
-            || (!v13 && case == Case::Mutual && !scheme.is_empty());
-        let policy = if private {
-            ClientPolicy::private_p384_mlkem1024().cipher_suites(&[id(code)])
+            || (!v13 && mutual && !scheme.is_empty());
+        let policy = if let Some(exchange) = exchange {
+            ClientPolicy::private_with(exchange, auth).cipher_suites(&[id(code)])
         } else if both {
             ClientPolicy::public().cipher_suites(&[id(code), id(0x1301)])
         } else {
@@ -234,7 +268,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         };
         let policy = match case {
             Case::Hybrid | Case::StrictHybrid => policy,
-            Case::Retry if private => policy.first_shares(&[]),
+            Case::Retry | Case::MutualRetry if private => policy.first_shares(&[]),
             Case::Retry => policy
                 .key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp384r1])
                 .first_shares(&[]),
@@ -248,15 +282,15 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         if case != Case::StrictHybrid {
             builder = builder.require_extended_master_secret(case != Case::Legacy);
         }
-        if case == Case::Mutual {
+        if mutual {
             let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone());
             builder = builder.identity(identity.unwrap());
         }
         builder.build().unwrap()
     };
     // The groups say nothing of the certificate here. P-256 is none that a server has.
-    let server_policy = if private {
-        ServerPolicy::private_p384_mlkem1024()
+    let server_policy = if let Some(exchange) = exchange {
+        ServerPolicy::private_with(exchange, auth)
     } else {
         ServerPolicy::public()
     }
@@ -272,7 +306,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     let mut ours = ServerConfig::builder(server_policy, identity)
         .alpn(vec![b"http/1.1".to_vec()])
         .require_extended_master_secret(case != Case::Legacy);
-    if case == Case::Mutual {
+    if mutual {
         ours = ours.client_auth(ClientAuth::new(roots.clone(), true));
     }
     let ours = ours.build();
@@ -342,8 +376,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             // Its own list as a server says nothing of its certificate, but it does of
             // that of a client.
             match (server, case) {
-                (true, Case::Retry) if private => "X25519:SecP384r1MLKEM1024",
-                (true, Case::Retry) => "X25519:secp384r1",
+                (true, _) if retry => &retry_groups,
                 (true, _) | (false, Case::Mutual) => &openssl_groups,
                 (false, _) => group,
             },
@@ -357,10 +390,10 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             Case::Legacy | Case::Strict | Case::StrictHybrid => {
                 cmd.arg("-no_ems");
             }
-            Case::Mutual if server => {
+            Case::Mutual | Case::MutualRetry if server => {
                 cmd.args(["-cert", "cert.pem", "-key", "key.pem"]);
             }
-            Case::Mutual => {
+            Case::Mutual | Case::MutualRetry => {
                 cmd.args([
                     "-Verify",
                     "1",
@@ -463,17 +496,25 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                     .is_err()
             );
         }
-        if case == Case::Mutual {
+        if mutual {
             assert_eq!(
                 tls.connection().peer_certificates().unwrap().leaf(),
                 cert.to_der()
             );
         }
-        if private || case == Case::Retry {
+        if let Some(expected) = pq {
+            let info = tls.connection().handshake_info().unwrap();
             assert_eq!(
-                tls.connection().hello_retry_request_used(),
-                case == Case::Retry
+                info.peer_signature_scheme.map(|s| s.0),
+                (!server || mutual).then_some(expected)
             );
+            assert_eq!(
+                tls.connection().peer_certificates().is_some(),
+                !server || mutual
+            );
+        }
+        if private || retry {
+            assert_eq!(tls.connection().hello_retry_request_used(), retry);
         }
         assert_eq!(tls.connection().negotiated_version(), Some(v));
         assert_eq!(

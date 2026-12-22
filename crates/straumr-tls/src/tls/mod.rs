@@ -42,7 +42,7 @@ pub use crypto::SupportedCipherSuite;
 pub use error::{
     Alert, AlertDescription, AlertLevel, Error, Negotiated, OfferRefused, RetryRequest,
 };
-pub use groups::NamedGroup;
+pub use groups::{NamedGroup, PrivateExchange};
 pub use identity::{Identity, SigningKey};
 pub use keylog::KeyLog;
 pub use keylog::{WriterKeyLog, file_keylog};
@@ -51,7 +51,7 @@ pub use pki::{
     CertChain, CertificatePolicy, CertificateReason, CrlStore, IssuerPolicy, NameForm, OcspRefusal,
     PathLimit, RootCertStore, StoreError, is_public_suffix,
 };
-pub use policy::{ClientPolicy, Offer, PolicySetting, ServerPolicy};
+pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, ServerPolicy};
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::LocalSigner;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure};

@@ -354,18 +354,28 @@ What changed since, by the old name. The entries themselves are below.
 - `signature_registry::AlgorithmId` adds `MlDsa44`, `MlDsa65` and `MlDsa87`
   (`ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`). Update exhaustive matches.
   Opt in per set with `SignaturePolicy::permit` for offline chain checking.
-  TLS profiles still refuse all three. ML-DSA key usage is checked for each
+  ML-DSA key usage is checked for each
   role, including direct and delegated OCSP signatures.
 
 #### Groups and signatures of the handshake
 
 - TLS 1.3 adds `NamedGroup::Secp384r1MlKem1024` (`SecP384r1MLKEM1024`, `0x11ed`).
   `NamedGroup::ALL` has five entries. No default changes. Select this group alone with
-  `ClientPolicy::private_p384_mlkem1024()` and `ServerPolicy::private_p384_mlkem1024()`.
-  `key_exchange_groups` cannot add it to another policy. Both ends must agree in advance.
+  `PrivateExchange::Secp384r1MlKem1024` in `ClientPolicy::private_with` and
+  `ServerPolicy::private_with`. These replace `private_p384_mlkem1024()` on both roles.
+  Both ends must agree on one hybrid. The other choice is `PrivateExchange::X25519MlKem768`.
 - A well-framed X25519MLKEM768 share of the wrong length now gives `IllegalParameter`
   and alert 47, previously `Decode` and alert 50.
-- No handshake is signed with ML-DSA.
+- The second argument to `private_with` is `PrivateAuthentication::{P384, P384OrMlDsa, MlDsa}`.
+  Both enums are non-exhaustive. `private()` still selects X25519MLKEM768 and P-384.
+  The ML-DSA modes permit all three sets in TLS 1.3. `find_by_tls_scheme` resolves
+  their existing code points for both uses in that version only.
+- `tls::SigningKey::MlDsa(mldsa::PrivateKey)` signs locally. External devices receive
+  the entire CertificateVerify input and return raw signatures. Check the completed
+  `HandshakeInfo::peer_signature_scheme` for the actual peer signature.
+  A local chain containing ML-DSA or an unreadable subject algorithm disables TLS 1.2.
+  The straumr-server identity loaders and rotation accept ML-DSA keys. Use
+  `Acceptor::with_config` with an explicit private policy.
 
 ### straumr-http-core
 

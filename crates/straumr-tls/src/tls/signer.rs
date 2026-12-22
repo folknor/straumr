@@ -375,7 +375,7 @@ pub struct LocalSigner {
 
 impl LocalSigner {
     /// Wrap an in-process [`SigningKey`]. Intended for the in-process variants
-    /// (`Rsa`/`Ecdsa`); wrapping
+    /// (`Rsa`/`Ecdsa`/`MlDsa`); wrapping
     /// [`SigningKey::External`](super::SigningKey::External) is a
     /// misuse and fails at sign time.
     pub fn new(key: SigningKey) -> Self {
@@ -398,6 +398,8 @@ impl HandshakeSigner for LocalSigner {
         entropy: &dyn super::EntropySource,
     ) -> Result<Box<dyn SignOp>, Error> {
         struct Source<'a>(&'a dyn super::EntropySource);
+        // EntropySource requires a cryptographically secure source.
+        impl crate::rng::CryptoRng for Source<'_> {}
         impl crate::rng::RngCore for Source<'_> {
             fn fill_bytes(&mut self, dest: &mut [u8]) {
                 self.0.fill(dest);

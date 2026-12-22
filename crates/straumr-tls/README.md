@@ -54,7 +54,7 @@ and gets no answer. Only a `user_canceled` at warning level is passed over.
 Use `tls::RecordSizeLimit::new(bytes)` to validate a limit before passing it to
 the configuration builder.
 
-`x509::AnyPrivateKey` reads RSA, ECDSA and X25519 keys in PKCS#8.
+`x509::AnyPrivateKey` reads RSA, ECDSA, ML-DSA and X25519 keys in PKCS#8.
 
 `Connection::drive` reports whether to feed or drain the wire buffers.
 After the handshake, call `send` and `recv` for plaintext. Drain `pop`
@@ -454,6 +454,27 @@ key and no Ed25519 certificate. See
 generates a self-signed P-384 certificate and private key. The IP SAN
 127.0.0.1 is always present. Pass the key as `tls::SigningKey::Ecdsa` and
 install the exact certificate in the client's store.
+
+For ML-DSA-44, -65 or -87, use `tls::SigningKey::MlDsa` with an
+`mldsa::PrivateKey` and a matching certificate. For tests,
+`Certificate::loopback_mldsa(set, &validity, &["localhost"])` generates both.
+Choose authentication explicitly on both sides, including for client certificates.
+
+```rust
+use straumr_tls::tls::{ClientPolicy, PrivateAuthentication, PrivateExchange, ServerPolicy};
+
+let exchange = PrivateExchange::Secp384r1MlKem1024;
+let auth = PrivateAuthentication::MlDsa;
+let client = ClientPolicy::private_with(exchange, auth);
+let server = ServerPolicy::private_with(exchange, auth);
+```
+
+Choose `P384OrMlDsa` during migration to permit either family throughout the path.
+`private()` uses `X25519MlKem768` and `P384`. Public policies exclude ML-DSA.
+After the handshake, inspect `Connection::handshake_info` for the actual
+`peer_signature_scheme`. External signers sign the complete request message with
+pure ML-DSA and an empty context, returning raw bytes. An identity containing
+an ML-DSA key or certificate signature disables TLS 1.2.
 
 Use `Certificate::parse_der` to check structure before reading the issuer,
 subject, SANs, validity, SPKI or SHA-256 and legacy SHA-1 thumbprints.

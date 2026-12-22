@@ -6,7 +6,16 @@ use straumr_tls::{
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
 pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) {
+    use straumr_tls::mldsa::{ParameterSet, PrivateKey};
     let key = match kind {
+        "mldsa44" | "mldsa65" | "mldsa87" => {
+            let set = match kind {
+                "mldsa44" => ParameterSet::MlDsa44,
+                "mldsa65" => ParameterSet::MlDsa65,
+                _ => ParameterSet::MlDsa87,
+            };
+            SigningKey::MlDsa(PrivateKey::try_generate(set, &mut OsRng).unwrap())
+        }
         "rsa" | "pss256" | "pss384" | "pss512" => SigningKey::Rsa(
             BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../../testdata/rsa2048_test_a.pem"))
                 .unwrap(),
@@ -50,6 +59,10 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
             );
             (signer, pem_encode("PRIVATE KEY", &der))
         }
+        SigningKey::MlDsa(k) => (
+            CertSigner::MlDsa(k),
+            straumr_tls::der::pem_encode("PRIVATE KEY", &k.to_pkcs8_der()),
+        ),
         SigningKey::Rsa(k) => (CertSigner::Rsa(k), k.to_pkcs8_pem()),
         SigningKey::Ecdsa(k) => (CertSigner::Ecdsa(k), k.to_pkcs8_pem()),
         _ => panic!(),

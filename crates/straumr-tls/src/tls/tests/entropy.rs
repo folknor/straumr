@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::{PrivateAuthentication, PrivateExchange};
 
 #[test]
 fn client_reports_entropy_failure_during_key_generation() {
@@ -15,10 +16,16 @@ fn client_reports_entropy_failure_during_key_generation() {
         }
     }
 
-    let retry = ClientConfig::builder(ClientPolicy::private_p384_mlkem1024().first_shares(&[]))
-        .server_name(super::options::HOST)
-        .build()
-        .unwrap();
+    let retry = ClientConfig::builder(
+        ClientPolicy::private_with(
+            PrivateExchange::Secp384r1MlKem1024,
+            PrivateAuthentication::P384,
+        )
+        .first_shares(&[]),
+    )
+    .server_name(super::options::HOST)
+    .build()
+    .unwrap();
     for config in [tls13_client_cfg(), tls12_client_cfg(), retry] {
         let config = config.to_builder().rng(Arc::new(Unavailable));
         let config = config.build().unwrap();
@@ -65,12 +72,18 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
     }
     let key = crate::test_util::p384_key(b"retry");
     let leaf = self_signed(&CertSigner::Ecdsa(&key), &validity());
-    let config = ClientConfig::builder(ClientPolicy::private_p384_mlkem1024().first_shares(&[]))
-        .roots(roots_of(&leaf))
-        .verification_time(now())
-        .server_name(HOST)
-        .build()
-        .unwrap();
+    let config = ClientConfig::builder(
+        ClientPolicy::private_with(
+            PrivateExchange::Secp384r1MlKem1024,
+            PrivateAuthentication::P384,
+        )
+        .first_shares(&[]),
+    )
+    .roots(roots_of(&leaf))
+    .verification_time(now())
+    .server_name(HOST)
+    .build()
+    .unwrap();
     let start = |fail_at_seeds| {
         let source = Arc::new(Script {
             draws: AtomicUsize::new(0),
@@ -94,10 +107,16 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
     ));
     let mut client = start(false).unwrap();
     let own = Identity::new(vec![leaf], crate::tls::SigningKey::Ecdsa(key)).unwrap();
-    let server = ServerConfig::builder(ServerPolicy::private_p384_mlkem1024(), own)
-        .verification_time(now())
-        .build()
-        .unwrap();
+    let server = ServerConfig::builder(
+        ServerPolicy::private_with(
+            PrivateExchange::Secp384r1MlKem1024,
+            PrivateAuthentication::P384,
+        ),
+        own,
+    )
+    .verification_time(now())
+    .build()
+    .unwrap();
     let out = run(&mut client, &mut Connection::server(&server));
     assert_eq!((out.client, out.server), (Ok(()), Ok(())));
     assert!(client.handshake_info().unwrap().retried);

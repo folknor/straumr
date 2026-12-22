@@ -193,7 +193,10 @@ pub fn find_by_oid(oid: &[u64]) -> Option<&'static dyn SignatureAlgorithm> {
 }
 
 /// The schemes this crate can verify, in the order they are offered.
-pub(crate) const SCHEMES: [SignatureScheme; 12] = [
+pub(crate) const SCHEMES: [SignatureScheme; 15] = [
+    SignatureScheme::MLDSA87,
+    SignatureScheme::MLDSA65,
+    SignatureScheme::MLDSA44,
     SignatureScheme::ECDSA_SECP256R1_SHA256,
     SignatureScheme::ECDSA_SECP384R1_SHA384,
     SignatureScheme::ECDSA_SECP521R1_SHA512,
@@ -217,7 +220,8 @@ pub(crate) const SCHEMES: [SignatureScheme; 12] = [
 /// one goes with any curve: a P-384 key may sign with `(sha256, ecdsa)`, which
 /// wolfSSL does. TLS 1.3 gave the same code points one curve each (RFC 8446 §4.2.3),
 /// and keeps RSA PKCS#1 v1.5 for the signatures of certificates. Nothing here
-/// verifies EdDSA, ML-DSA or the Brainpool curves, and SHA-1 has no scheme here.
+/// verifies EdDSA or Brainpool. The [IANA TLS SignatureScheme registry](https://www.iana.org/assignments/tls-parameters/#tls-signaturescheme)
+/// assigns ML-DSA-44, -65 and -87 to 0x0904, 0x0905 and 0x0906 for TLS 1.3.
 pub fn find_by_tls_scheme(
     version: ProtocolVersion,
     usage: Use,
@@ -232,6 +236,9 @@ pub fn find_by_tls_scheme(
     let pkcs1 = |id| (tls12 || usage == Use::Chain).then_some(id);
     let ecdsa = |any, pair| Some(if tls12 { any } else { pair });
     let id = match scheme {
+        SignatureScheme::MLDSA44 if !tls12 => Some(Id::MlDsa44),
+        SignatureScheme::MLDSA65 if !tls12 => Some(Id::MlDsa65),
+        SignatureScheme::MLDSA87 if !tls12 => Some(Id::MlDsa87),
         SignatureScheme::ECDSA_SECP256R1_SHA256 => {
             ecdsa(Id::EcdsaSha256AnyCurve, Id::EcdsaP256Sha256)
         }
@@ -785,7 +792,7 @@ mod tests {
 
     /// Every code point there is, in both versions and uses. RFC 5246 names a hash
     /// for ECDSA and RFC 8446 a curve too, and TLS 1.3 has PKCS#1 v1.5 in
-    /// certificates alone. SHA-1, EdDSA, Brainpool and ML-DSA are nowhere.
+    /// certificates alone. ML-DSA is for TLS 1.3 alone. SHA-1, EdDSA and Brainpool are nowhere.
     #[test]
     fn a_tls_scheme_has_one_meaning_for_a_version_and_use() {
         use AlgorithmId as Id;
@@ -807,6 +814,11 @@ mod tests {
             (0x0503, Id::EcdsaSha384AnyCurve),
             (0x0603, Id::EcdsaSha512AnyCurve),
         ];
+        let pq = [
+            (0x0904, Id::MlDsa44),
+            (0x0905, Id::MlDsa65),
+            (0x0906, Id::MlDsa87),
+        ];
         let pairs = [
             (0x0403, Id::EcdsaP256Sha256),
             (0x0503, Id::EcdsaP384Sha384),
@@ -816,8 +828,8 @@ mod tests {
         for (version, usage, expected) in [
             (tls12, Use::Handshake, [&both[..], &pkcs1, &any].concat()),
             (tls12, Use::Chain, [&both[..], &pkcs1, &any].concat()),
-            (tls13, Use::Handshake, [&both[..], &pairs].concat()),
-            (tls13, Use::Chain, [&both[..], &pkcs1, &pairs].concat()),
+            (tls13, Use::Handshake, [&both[..], &pairs, &pq].concat()),
+            (tls13, Use::Chain, [&both[..], &pkcs1, &pairs, &pq].concat()),
             (ProtocolVersion::TLSv1_1, Use::Handshake, Vec::new()),
         ] {
             for code in 0..=u16::MAX {

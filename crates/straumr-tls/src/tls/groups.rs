@@ -30,7 +30,8 @@ pub enum NamedGroup {
 /// Each private policy starts with exactly one hybrid. Narrowing a policy
 /// cannot switch to the other one or permit a fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PrivateExchange {
+#[non_exhaustive]
+pub enum PrivateExchange {
     X25519MlKem768,
     Secp384r1MlKem1024,
 }
