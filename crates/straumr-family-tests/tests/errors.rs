@@ -360,6 +360,56 @@ fn an_answer_that_does_not_come() {
     server.join().unwrap().unwrap();
 }
 
+/// The proxy says the same either way, and it is one event with one kind. Only the
+/// evidence tells that it had the request itself in one case, and a `CONNECT` in the
+/// other.
+#[test]
+fn a_proxy_that_wants_a_login() {
+    use std::io::Write;
+    for forward in [false, true] {
+        let (proxy, peer) = serve(1, |mut socket| {
+            head(&mut socket);
+            socket.write_all(
+                b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=\"r\"\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+        });
+        let (way, connector) = through(proxy, TlsPolicy::default(), forward);
+        let client = BlockingClient::new(Config {
+            connector,
+            total_timeout: LIMIT,
+            ..Config::default()
+        });
+        let url = format!("http://origin.test/{SECRET}");
+        let request = Request::new(straumr_http::Method::POST, &url).unwrap();
+        let failure = client.send(request).err().unwrap();
+        reads_well(&failure);
+        assert_eq!(
+            failure.kind(),
+            ErrorKind::ProxyAuthenticationRequired,
+            "{way}"
+        );
+        assert!(
+            matches!(
+                cause(&failure),
+                Some(straumr_proxy::Error::AuthenticationRequired)
+            ),
+            "{way} {failure:?}"
+        );
+        let (dispatch, stage, reused) = if forward {
+            (Dispatch::Sent, None, Some(false))
+        } else {
+            (Dispatch::NotSent, Some(ConnectStage::Connector), None)
+        };
+        assert_eq!(failure.dispatch(), Some(dispatch), "{way}");
+        assert_eq!(failure.connect_stage(), stage, "{way}");
+        assert_eq!(failure.connection_reused(), reused, "{way}");
+        assert_eq!(failure.unprocessed(), !forward, "{way}");
+        is_final(failure);
+        peer.join().unwrap().unwrap();
+    }
+}
+
 /// What a factory says is somebody else's text. It is the cause, and nobody else's
 /// message or `Debug` has it.
 #[test]

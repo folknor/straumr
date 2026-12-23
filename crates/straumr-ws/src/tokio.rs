@@ -114,7 +114,7 @@ use ::tokio::{
 };
 
 pub use straumr_time::TokioClock;
-use straumr_time::{Clock, Cutoff, Deadline, Sleep};
+use straumr_time::{Clock, Cutoff, Deadline, Sleep, over};
 use sync_wrapper::SyncWrapper;
 
 use crate::{
@@ -754,21 +754,23 @@ impl Item<'_> {
 // ---------------------------------------------------------------------------
 // Opening
 
+/// A stream that is polled waits with `Pending`. What it calls a timeout itself
+/// is its end, and not that of the deadline of the opening.
 struct TokioIo<'a, S>(&'a mut S, &'a Cutoff);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut buf = ReadBuf::new(chunk);
-        ready!(Pin::new(&mut *self.0).poll_read(cx, &mut buf))?;
+        ready!(Pin::new(&mut *self.0).poll_read(cx, &mut buf)).map_err(over)?;
         Poll::Ready(Ok(buf.filled().len()))
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.0).poll_write(cx, bytes)
+        Pin::new(&mut *self.0).poll_write(cx, bytes).map_err(over)
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0).poll_flush(cx)
+        Pin::new(&mut *self.0).poll_flush(cx).map_err(over)
     }
 
     fn cutoff(&self) -> Option<&Cutoff> {

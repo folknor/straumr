@@ -108,7 +108,14 @@ impl core::fmt::Display for LimitKind {
     }
 }
 
-/// A configured HTTP budget outside the supported range.
+/// A configured HTTP budget outside the supported range. Only a checked builder of
+/// [`Limits`] makes one.
+///
+/// ```compile_fail,E0639
+/// use straumr_http_core::{InvalidLimit, LimitKind};
+/// let _ = InvalidLimit { limit: LimitKind::Headers, supplied: 0, min: 1, max: 2 };
+/// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidLimit {
     pub limit: LimitKind,

@@ -105,6 +105,8 @@ pub(crate) struct Attempts {
     write_timeout: Option<io::Error>,
     wrote: bool,
     read: Option<ReadFeedback>,
+    /// When the last read was asked for.
+    asked: Duration,
 }
 
 impl Attempts {
@@ -409,7 +411,16 @@ impl Driver {
                 self.read_done = true;
                 self.conn.feed_eof();
             }
-            ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // A pollable stream has the timers beside it. A blocking one is asked
+            // again, and signals that come often enough would put them off for
+            // ever. The peer was silent when the read began. It is not known to
+            // be now: the process may have been stopped since, and what came
+            // meanwhile lies there unread.
+            ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if turn.blocking {
+                    self.silent(turn.asked);
+                }
+            }
             ReadFeedback::Failed(e) => {
                 self.read_done = true;
                 if lingering && e.kind() == io::ErrorKind::UnexpectedEof {
@@ -441,14 +452,19 @@ impl Driver {
             ReadFeedback::Yielded => turn.read = Some(result),
             quiet => {
                 turn.read = Some(quiet);
-                if !lingering
-                    && !self.watch(now)
-                    && self.write_failure().is_none()
-                    && let Err(e) = self.conn.tick(now)
-                {
-                    self.hold(now, Err(e));
-                }
+                self.silent(now);
             }
+        }
+    }
+
+    /// A read found that nothing had come by `now`.
+    fn silent(&mut self, now: Duration) {
+        if !matches!(self.delivery, Delivery::Ended(_))
+            && !self.watch(now)
+            && self.write_failure().is_none()
+            && let Err(e) = self.conn.tick(now)
+        {
+            self.hold(now, Err(e));
         }
     }
 
@@ -540,8 +556,11 @@ impl Driver {
                         break;
                     }
                     let request = self.input(late, turn);
-                    if !fresh && !late && matches!(request, Request::Read { .. }) {
-                        self.conn.before_read(now);
+                    if matches!(request, Request::Read { .. }) {
+                        turn.asked = now;
+                        if !fresh && !late {
+                            self.conn.before_read(now);
+                        }
                     }
                     if turn.blocking
                         && matches!(request, Request::Wait(_))
@@ -742,6 +761,61 @@ mod tests {
             Ok(Err(Error::Protocol(WsError::IdleTimeout)))
         ));
         assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
+    }
+
+    /// Signals that come before every timeout of the stream hold up no timer. The
+    /// time after the read began does not count yet: with the process stopped,
+    /// input can have come that nobody has looked for.
+    #[test]
+    fn an_interrupted_blocking_read_ticks_as_of_its_beginning() {
+        let conn = Connection::server().with_keepalive(
+            crate::Keepalive::new()
+                .with_ping_interval(Duration::from_millis(10))
+                .with_idle_timeout(Duration::from_millis(30)),
+        );
+        let mut d = Driver::new(conn, &[]);
+        let interrupted = || ReadFeedback::Failed(io::ErrorKind::Interrupted.into());
+        let later = |millis: u64| Duration::from_millis(3_600_000 + millis);
+
+        let t = &mut Attempts::blocking();
+        assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+        d.read(later(0), t, false, interrupted());
+        assert!(matches!(
+            receive(&mut d, later(0), t),
+            Err(Request::Read { .. })
+        ));
+        assert_eq!(d.conn.feed(&[0x81, 0x80, 0, 0, 0, 0]), 6);
+        d.read(later(0), t, false, ReadFeedback::Bytes(6));
+        assert_eq!(
+            receive(&mut d, later(0), t).unwrap().unwrap(),
+            Message::text("")
+        );
+
+        let t = &mut Attempts::blocking();
+        assert!(matches!(
+            receive(&mut d, later(12), t),
+            Err(Request::Read { .. })
+        ));
+        d.read(later(13), t, false, interrupted());
+        assert!(matches!(receive(&mut d, later(13), t), Err(Request::Write)));
+        assert_eq!(d.conn.output()[0], 0x89, "a Ping");
+        let n = d.conn.output().len();
+        d.wrote(later(13), t, Ok(n));
+        assert!(matches!(receive(&mut d, later(13), t), Err(Request::Flush)));
+        d.flushed(later(13), t, Ok(()));
+        for asked in [14, 30] {
+            assert!(matches!(
+                receive(&mut d, later(asked), t),
+                Err(Request::Read { .. })
+            ));
+            d.read(later(30), t, false, interrupted());
+        }
+        assert!(matches!(receive(&mut d, later(30), t), Err(Request::Write)));
+        d.wrote(later(30), t, Err(io::ErrorKind::BrokenPipe.into()));
+        assert!(matches!(
+            receive(&mut d, later(30), t),
+            Ok(Err(Error::Protocol(WsError::IdleTimeout)))
+        ));
     }
 
     #[test]

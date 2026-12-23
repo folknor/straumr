@@ -14,6 +14,9 @@ What a timeout means in the straumr crates that use it:
 
 A stream says "go on" with `WouldBlock`, or `TimedOut` from a read. One that a
 timeout has ended must not, and `over` makes the error it gives instead.
+`ended_by` finds the timeout in that again. A stream that is polled waits with
+`Pending` alone, so whatever timeout it returns has ended it: `poll_stream`
+says so, and has an interrupted call polled again.
 
 A deadline means something only on the clock it was made with. `Cutoff` is a
 deadline with its `Clock`, and what crosses from one crate or task to another

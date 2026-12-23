@@ -496,6 +496,13 @@ impl<S> TlsStream<S> {
                 self.no_input_ready()?;
                 return Poll::Pending;
             }
+            // Pending is how this transport says to come again. A timeout is
+            // the end of its connection, and is kept like that of a write.
+            Poll::Ready(Err(error)) => {
+                self.no_input_ready()?;
+                self.input.set(Failure::output(error));
+                return Poll::Ready(self.input.check());
+            }
             Poll::Ready(result) => result,
         };
         let n = self.heard(result)?;

@@ -1365,6 +1365,23 @@ mod sides {
         assert_eq!(s.get_ref().reads, reads);
     }
 
+    /// A system reports a peer that is gone as a timeout. To a reader that would
+    /// say to go on.
+    #[test]
+    fn a_timeout_of_an_asynchronous_transport_ends_the_reads() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        s.get_mut().silence = ErrorKind::TimedOut;
+        let before = s.get_ref().reads;
+        for _ in 0..2 {
+            let Poll::Ready(Err(e)) = tasks.read(&mut s) else {
+                panic!("missing failure")
+            };
+            assert_eq!(e.kind(), ErrorKind::ConnectionAborted);
+            assert_eq!(transport_error(&e).unwrap().kind(), ErrorKind::TimedOut);
+        }
+        assert_eq!(s.get_ref().reads, before + 1, "it was asked again");
+    }
+
     /// The budget for reads is spent on the last piece of a record. What it
     /// completes is handed out, and nobody is told to come again for it.
     #[test]

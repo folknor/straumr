@@ -20,8 +20,10 @@ impl fmt::Debug for SafeDebug<'_> {
         };
         let mut out = f.debug_struct("Custom");
         out.field("kind", &self.0.kind());
-        if straumr_tls::transport_error(self.0).is_some() {
-            // Its own `Debug` follows this rule.
+        if straumr_tls::transport_error(self.0).is_some()
+            || straumr_time::ended_by(self.0).is_some()
+        {
+            // Their own `Debug` follows this rule.
             return out.field("error", &payload).finish();
         }
         match Known::find(payload) {
@@ -112,6 +114,12 @@ mod tests {
             io::Error::other(crate::socket::DialError::Local(foreign())),
         ] {
             let shown = format!("{:?}", SafeDebug(&error));
+            assert!(!shown.contains(MARKER), "{shown}");
+            assert!(shown.contains("TimedOut"), "{shown}");
+        }
+        // A socket that a timeout has ended has another kind, and still says so.
+        for error in [foreign(), io::ErrorKind::TimedOut.into()] {
+            let shown = format!("{:?}", SafeDebug(&straumr_time::over(error)));
             assert!(!shown.contains(MARKER), "{shown}");
             assert!(shown.contains("TimedOut"), "{shown}");
         }

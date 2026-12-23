@@ -87,7 +87,8 @@ before dropping the stream to send the alert.
 A write, flush or `close()` that gives `WouldBlock` can be made again and goes
 on where it stopped. A transport that fails otherwise ends the output for good,
 with a timeout too: that is then `ConnectionAborted`, with the timeout as its source.
-A read can be made again after `WouldBlock` and `TimedOut`. It sends what is
+A blocking read can be made again after `WouldBlock` and `TimedOut`. For an
+asynchronous one a timeout of the transport is the end, as for a write. A read sends what is
 owed first, so it can give `WouldBlock` for want of room. `output_owed()` tells
 which it was, and `read_past_output` reads all the same if the transport never
 waits.

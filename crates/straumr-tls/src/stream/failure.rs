@@ -67,8 +67,9 @@ impl Failure {
         }
     }
 
-    /// The transport takes nothing more. For whoever writes a timeout is a
-    /// call to go on, which this is not.
+    /// The transport takes nothing more, or an asynchronous one gives nothing
+    /// more. For whoever writes or reads a timeout is a call to go on, which this
+    /// is not.
     pub(super) fn output(error: io::Error) -> Self {
         match error.kind() {
             ErrorKind::TimedOut | ErrorKind::WouldBlock => {

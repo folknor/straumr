@@ -243,6 +243,75 @@ async fn test_tokio_opening_deadline() {
     assert!(start.elapsed() >= limit);
 }
 
+/// The system gave up on the connection, with all of the time left.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn a_dead_stream_is_not_the_deadline_of_the_opening() {
+    use std::{
+        io::{self, ErrorKind},
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    /// Whether writes work.
+    struct Dead(bool);
+    fn dead<T>() -> Poll<io::Result<T>> {
+        Poll::Ready(Err(ErrorKind::TimedOut.into()))
+    }
+    impl AsyncRead for Dead {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            dead()
+        }
+    }
+    impl AsyncWrite for Dead {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.0 {
+                return Poll::Ready(Ok(bytes.len()));
+            }
+            dead()
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let deadline = within(Duration::from_secs(60));
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let mut errors = Vec::new();
+    for writes in [false, true] {
+        let stream = Dead(writes);
+        let result =
+            straumr_ws::tokio::connect_until(stream, "a.example", "/", &handshake, &deadline);
+        errors.extend(result.await.err());
+    }
+    let policy = straumr_ws::AcceptPolicy::new();
+    let result = straumr_ws::tokio::accept_until(Dead(true), &policy, &deadline);
+    errors.extend(result.await.err());
+    assert_eq!(errors.len(), 3);
+    for error in errors {
+        assert!(!error.is_timeout(), "{error:?}");
+        let Error::Io(error) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+        let timeout = straumr_time::ended_by(&error).unwrap();
+        assert_eq!(timeout.kind(), ErrorKind::TimedOut);
+    }
+}
+
 #[cfg(feature = "tokio")]
 fn within(limit: std::time::Duration) -> straumr_ws::Cutoff {
     let clock = std::sync::Arc::new(straumr_ws::tokio::TokioClock::current());

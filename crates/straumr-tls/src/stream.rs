@@ -54,12 +54,22 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// `InvalidData` for a write that the session refuses, such as one past the
 /// last record of its keys, are answers to that call alone and took nothing.
 ///
-/// A read that can be made again gives `WouldBlock` or `TimedOut`, whichever
-/// the transport said. It sends what is owed before it waits for input, so a
+/// A blocking read that can be made again gives `WouldBlock` or `TimedOut`, whichever
+/// the transport said. An asynchronous one waits instead, so a timeout of its
+/// transport has ended that, and is `ConnectionAborted` as for a write. A read sends what is owed before it waits for input, so a
 /// blocking read can give `WouldBlock` for want of room as well: see
 /// [`output_owed`](Self::output_owed). A read that failed otherwise fails the
 /// same way from then on, after the data that was decrypted before. Unless TLS
 /// itself failed, writes still work after that.
+///
+/// A transport that says [`Interrupted`](ErrorKind::Interrupted) is asked again at
+/// once, and nobody hears of it. This stream does not know what timeout the
+/// transport has, so the transport has to keep the time across interruptions. A
+/// blocking socket does not: each call has the whole timeout again, and on Linux a
+/// signal with a handler ends the wait of one that has a timeout even with
+/// `SA_RESTART`. Where such signals can come more often than the timeout, wrap the
+/// socket in a transport that says `WouldBlock` once the time since the first call
+/// has passed.
 ///
 /// A constructor that fails leaves no stream to go on with. It gives the
 /// transport's own error as it was, a timeout included. If a signer fails, cannot
@@ -469,7 +479,8 @@ impl<S: Read + Write> TlsStream<S> {
     /// this driver no way to interrupt. Bound it on the transport before the
     /// call (`TcpStream::set_read_timeout` / `set_write_timeout`, or a
     /// wrapper that fails after a deadline); a timeout surfaces as that
-    /// I/O error and ends the handshake. Callers with an overall budget, such
+    /// I/O error and ends the handshake. The timeouts of a socket bound each
+    /// read and write by itself, and start over after a signal. Callers with an overall budget, such
     /// as the HTTP connectors, use the asynchronous stream instead.
     pub fn new(io: S, conn: Connection) -> io::Result<Self> {
         let mut stream = Self::start(io, conn);
@@ -562,6 +573,7 @@ impl<S: Read + Write> TlsStream<S> {
     fn receive(&mut self) -> io::Result<()> {
         let mut buf = [0; DRIVER_READ_CHUNK];
         let size = self.read_size();
+        // The transport keeps the time across these: see the type.
         let result = loop {
             match self.io.read(&mut buf[..size]) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,

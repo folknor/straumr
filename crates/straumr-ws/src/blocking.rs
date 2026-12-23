@@ -59,6 +59,14 @@
 //! read timeout of at most the ping interval and call
 //! [`read`](WebSocket::read) again after each timeout.
 //!
+//! A call to the stream that gives `Interrupted` is made again. A socket has its
+//! whole timeout again then, so signals that come more often than that keep a
+//! call from returning, in the opening handshake as well. The keepalive ticks all
+//! the same, but not below a TLS stream that deals with the interruption itself.
+//! If the process handles signals regularly, use a stream that keeps the time
+//! across them, as the one of `dial` does, and [`accept_tcp_until`] or
+//! [`connect_tcp_until`] for the opening.
+//!
 //! ## The end
 //!
 //! One deadline, the close timeout of the keepalive, runs from the first of
@@ -251,17 +259,28 @@ impl TcpOpening<'_> {
     }
 }
 
+/// A socket says `WouldBlock` once its timeout has passed, so `TimedOut` is a
+/// connection that the system has given up, and not the deadline of the opening.
+/// Windows says it of both, and nothing tells them apart.
+fn socket_failure(error: io::Error) -> io::Error {
+    if !cfg!(windows) && error.kind() == io::ErrorKind::TimedOut {
+        straumr_time::over(error)
+    } else {
+        error
+    }
+}
+
 impl Read for TcpOpening<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(bytes)
+        self.stream.read(bytes).map_err(socket_failure)
     }
 }
 
 impl Write for TcpOpening<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(bytes)
+        self.stream.write(bytes).map_err(socket_failure)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -836,6 +855,19 @@ impl<S> WebSocket<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dead_socket_is_not_the_deadline_of_an_opening() {
+        let dead = socket_failure(io::ErrorKind::TimedOut.into());
+        assert_eq!(is_timeout(&dead), cfg!(windows));
+        let ended_by = straumr_time::ended_by(&dead).map(io::Error::kind);
+        assert_eq!(
+            ended_by,
+            (!cfg!(windows)).then_some(io::ErrorKind::TimedOut)
+        );
+        let own = socket_failure(io::ErrorKind::WouldBlock.into());
+        assert!(is_timeout(&own));
+    }
 
     /// The time runs out behind the last read, where no later one notices.
     #[test]

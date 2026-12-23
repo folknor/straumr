@@ -24,7 +24,9 @@ knows both. Most faults this model was made for were in such conversions.
    one that cannot be used reaches nobody: a TLS policy, above all. One that only an answer
    calls for, such as a login that Basic cannot carry, fails here when it is called for.
 5. **`Display` is a sentence about this layer. The cause is in `source()` and nowhere
-   else.** Whoever prints a chain of our errors reads nothing twice. The READMEs show the
+   else.** Whoever prints a chain of our errors reads no sentence twice. A number that is
+   part of a kind, such as the proxy's status or the code of a reset, is in the sentence of
+   that kind, and can be in the one of its cause as well. The READMEs show the
    loop, and no crate has a printer. An outer type that only passes an inner one on, as
    `tls::Error::Certificate` does, takes its sentence and its source, and is no link of
    its own.
@@ -69,9 +71,16 @@ For a write, a flush or a close only `WouldBlock` means that the same call can b
 again. A write that gives it has taken nothing of its input, while a flush can have got
 further. Any other failure of the transport is the end of that direction. A
 `TimedOut` that ended a stream is therefore reported as `ConnectionAborted`, with the
-original as its source: `straumr_time::over` does that. A read that can be made again gives
+original as its source: `straumr_time::over` does that, and `ended_by` finds the original
+again. `TlsStream` does the same with what its transport says to a write, a flush or a
+close, and there `transport_error` finds it. A read that can be made again gives
 `WouldBlock` or `TimedOut`. `Interrupted` is dealt with inside. An answer to one call alone
 ends nothing: the rustdoc of `TlsStream` names the two it has.
+
+A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
+system does of a connection that is dead, has ended it, for a read too. The sockets of
+straumr-http and the drivers of straumr-ws report it as above. So it is no limit of ours
+that has passed, and `is_timeout()` is false for it, in straumr-http and in straumr-ws.
 
 This is about calls on a stream and not about what an application sends with them. A
 WebSocket message whose sending timed out may have been accepted. `flush` goes on with it,

@@ -57,6 +57,22 @@ pub fn over(error: io::Error) -> io::Error {
     }
 }
 
+/// The timeout that [`over`] put behind `error`, if that made it. `Debug` of
+/// such an error shows nothing that a payload of the timeout may quote.
+///
+/// ```
+/// use std::io::{Error, ErrorKind};
+///
+/// let over = straumr_time::over(ErrorKind::TimedOut.into());
+/// assert_eq!(straumr_time::ended_by(&over).unwrap().kind(), ErrorKind::TimedOut);
+/// assert!(straumr_time::ended_by(&Error::other(over)).is_none(), "not further down");
+/// ```
+#[must_use]
+pub fn ended_by(error: &io::Error) -> Option<&io::Error> {
+    let over = error.get_ref()?.downcast_ref::<Over>()?;
+    Some(&over.0)
+}
+
 /// The result of polling a stream whose only wait is [`Poll::Pending`].
 /// Retry interruptions on the next poll, giving the deadline a turn.
 /// A timeout returned by the stream itself is final, as in [`over`].
