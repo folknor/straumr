@@ -38,9 +38,17 @@ pub(crate) enum Incoming {
     Alert(Alert),
 }
 
+/// Which end of the connection this is.
+#[derive(Clone, Copy)]
+enum Role {
+    Client,
+    Server,
+}
+
 /// Which key opens the peer's records, and so what those records may carry.
 ///
-/// Every receive rule of TLS 1.3 is a function of this one state: the RFC
+/// Every receive rule of TLS 1.3 is a function of this one state, and one of the
+/// [`Role`] as well (see [`takes_plain_alert`](Self::takes_plain_alert)): the RFC
 /// 8446 §5 middlebox `change_cipher_spec` window, whether decrypted
 /// application plaintext may reach the application (only once the peer is
 /// authenticated), the RFC 8446 §4.2.10 budget for skipping early data, and
@@ -125,6 +133,25 @@ impl ReadEpoch {
             self,
             ReadEpoch::Plaintext { .. } | ReadEpoch::Handshake { .. }
         )
+    }
+
+    /// Whether an alert may come in plaintext, which is how a peer sends it that has
+    /// no key of its own in use yet (RFC 8446 §6). A server has one before the first
+    /// alert that can follow its ServerHello. A client may have none long after we have
+    /// the key for its records: it has not got our ServerHello or cannot use it, or it
+    /// puts its key to use only for its last flight and refuses our certificate before
+    /// that, as OpenSSL does. The first record that opens shows that it has one. Until
+    /// then anybody on the path can end the handshake with a reason of his choice, as he
+    /// could before the hello. Records that do not open, such as early data, show
+    /// nothing, and do not count in `seq`.
+    fn takes_plain_alert(&self, role: Role) -> bool {
+        match (self, role) {
+            (ReadEpoch::AwaitingHello | ReadEpoch::Plaintext { .. }, _) => true,
+            (ReadEpoch::Handshake { crypter, .. }, Role::Server) => crypter.seq() == 0,
+            (ReadEpoch::Handshake { .. }, Role::Client) | (ReadEpoch::Application { .. }, _) => {
+                false
+            }
+        }
     }
 
     /// The rejected-early-data skip budget, where one can be armed.
@@ -256,6 +283,7 @@ impl TrafficSecrets {
 /// The shared record-layer / transcript / buffering core.
 pub(crate) struct ConnectionCore {
     pub(super) io: RecordBuffers,
+    role: Role,
     read: ReadEpoch,
     write: Option<RecordCrypter>,
     /// The application traffic secrets, once the read side reached the
@@ -281,17 +309,18 @@ impl ConnectionCore {
     /// A client core: its ClientHello is the first thing it sends, so it
     /// reads plaintext with the middlebox window open.
     pub(crate) fn new_client() -> Self {
-        Self::with_read(ReadEpoch::Plaintext { skip: None })
+        Self::with_read(Role::Client, ReadEpoch::Plaintext { skip: None })
     }
 
     /// A server core, waiting for the first ClientHello.
     pub(crate) fn new_server() -> Self {
-        Self::with_read(ReadEpoch::AwaitingHello)
+        Self::with_read(Role::Server, ReadEpoch::AwaitingHello)
     }
 
-    fn with_read(read: ReadEpoch) -> Self {
+    fn with_read(role: Role, read: ReadEpoch) -> Self {
         ConnectionCore {
             io: RecordBuffers::default(),
+            role,
             read,
             write: None,
             traffic: None,
@@ -1117,7 +1146,8 @@ impl ConnectionCore {
             }
             ContentType::Handshake => {
                 // RFC 8446 §5: once read keys are installed, every
-                // record except CCS (in the middlebox-compat window)
+                // record except CCS (in the middlebox-compat window) and
+                // the alert of a client without a key
                 // MUST be `application_data` (ciphertext). A plaintext
                 // Handshake record at this point is an injection
                 // attempt - refuse rather than feed it into the
@@ -1140,9 +1170,9 @@ impl ConnectionCore {
                 self.append_handshake_bytes(fragment)?;
             }
             ContentType::Alert => {
-                // Same rule as Handshake above: plaintext Alert after
-                // read keys are active is forbidden (RFC 8446 §5).
-                if keyed {
+                // Asked before the alert is looked at: one that may not be
+                // here is an unexpected record, whatever is in it.
+                if !self.read.takes_plain_alert(self.role) {
                     return Err(Error::UnexpectedMessage);
                 }
                 return Ok(Some(Incoming::Alert(Alert::decode(fragment)?)));
@@ -1535,6 +1565,87 @@ mod tests {
         );
         core.read_tls(&junk);
         assert!(matches!(core.next_message(), Err(Error::BadRecordMac)));
+    }
+
+    /// A client sends its alert in plaintext as long as it has put no key to use, which
+    /// ends with the first of its records that opens, whatever that was. A server has a
+    /// key as soon as its ServerHello is out.
+    #[test]
+    fn a_server_takes_a_plaintext_alert_until_a_record_opens() {
+        let secret = Secret::new(&[0x11; 32]);
+        let plain = |body: &[u8]| {
+            let mut out = Vec::new();
+            write_record(&mut out, ContentType::Alert, ProtocolVersion::TLSv1_2, body).unwrap();
+            out
+        };
+        let fatal = plain(&[2, 40]);
+        let canceled = plain(&[1, 90]);
+        let ccs = [20, 3, 3, 0, 1, 1];
+        // Under a key that nobody here has.
+        let early = crypter(&Secret::new(&[0x22; 32]))
+            .encrypt(ContentType::ApplicationData, b"0-RTT bytes")
+            .unwrap();
+        let server = |skip: Option<usize>| {
+            let mut core = ConnectionCore::new_server();
+            core.hello_received();
+            if let Some(budget) = skip {
+                core.skip_rejected_early_data(budget);
+            }
+            core.install_handshake_read(crypter(&secret), None).unwrap();
+            core
+        };
+        let hears = |core: &mut ConnectionCore, code: u8| {
+            let heard = core.next_message();
+            assert!(matches!(heard, Ok(Some(Incoming::Alert(a))) if a.description.as_u8() == code));
+        };
+
+        let mut core = server(None);
+        core.read_tls(&[&ccs[..], &canceled, &ccs, &fatal].concat());
+        hears(&mut core, 90);
+        hears(&mut core, 40);
+
+        let mut core = server(Some(2 * early.len()));
+        core.read_tls(&[&early[..], &early, &fatal].concat());
+        hears(&mut core, 40);
+        // What did not open ends the connection first where it is not to be skipped.
+        for budget in [None, Some(2 * early.len() - 1)] {
+            let mut core = server(budget);
+            core.read_tls(&[&early[..], &early, &fatal].concat());
+            assert!(matches!(core.next_message(), Err(Error::BadRecordMac)));
+        }
+
+        // Not one that can be read, but one that may be there.
+        for body in [&[][..], &[2], &[2, 40, 2, 40], &[7, 40]] {
+            let mut core = server(None);
+            core.read_tls(&plain(body));
+            assert!(matches!(core.next_message(), Err(Error::Decode)));
+        }
+
+        // Neither a cancellation nor a message of the handshake moves the epoch on.
+        for (content_type, body) in [
+            (ContentType::Alert, &[1, 90][..]),
+            (ContentType::Handshake, &[11, 0, 0, 0]),
+        ] {
+            for late in [&fatal, &canceled, &plain(&[])] {
+                let mut core = server(None);
+                core.read_tls(&crypter(&secret).encrypt(content_type, body).unwrap());
+                assert!(matches!(core.next_message(), Ok(Some(_))));
+                core.read_tls(late);
+                assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+            }
+        }
+
+        // A client takes none from its server, though it has opened nothing yet.
+        let mut core = handshake_reader(&secret);
+        core.read_tls(&fatal);
+        assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+        // The key of the application starts to count again, and that changes nothing.
+        for role in [Role::Client, Role::Server] {
+            let mut core = application_core(&secret);
+            core.role = role;
+            core.read_tls(&fatal);
+            assert!(matches!(core.next_message(), Err(Error::UnexpectedMessage)));
+        }
     }
 
     /// The skip budget is finite: past it a `bad_record_mac` is fatal again,

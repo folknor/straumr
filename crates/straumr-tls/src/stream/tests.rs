@@ -446,16 +446,11 @@ type Leaving = (fn(&mut Pipe), Result<AlertDescription, (ErrorKind, bool)>);
 fn leavings() -> [Leaving; 3] {
     [
         (
-            // Not under any key if it is a client that has not heard of ours, for whose
-            // server that is no alert any more.
+            // Not under any key if it is a client that has not heard of ours.
             |pipe| {
                 let alert = AlertDescription::HandshakeFailure;
-                if pipe.peer.negotiated_version().is_some() {
-                    pipe.peer.abort_with_alert(alert).unwrap();
-                    pipe.collect();
-                } else {
-                    pipe.inbox.extend([21, 3, 3, 0, 2, 2, alert.as_u8()]);
-                }
+                pipe.peer.abort_with_alert(alert).unwrap();
+                pipe.collect();
             },
             Ok(AlertDescription::HandshakeFailure),
         ),
@@ -476,18 +471,8 @@ fn nobody_signed(
     watch: &Watch,
     pipe: &Pipe,
     room: usize,
-    at_server: bool,
 ) {
     let left = watch.dropped.load(Ordering::Relaxed);
-    if at_server && expected.is_ok() {
-        // See `leavings`.
-        assert_eq!(Error::of(error), Some(&Error::UnexpectedMessage));
-        assert_eq!(
-            (left, pipe.alert),
-            (1, Some(AlertDescription::UnexpectedMessage))
-        );
-        return;
-    }
     match expected {
         Ok(alert) => assert_eq!(Error::of(error).unwrap().peer_alert(), Some(alert)),
         Err(seen) => assert_eq!((error.kind(), Error::of(error).is_some()), seen),
@@ -526,14 +511,7 @@ fn a_blocking_wait_for_a_signer_hears_the_peer_leave() {
                 look(pipe, signer, buf)
             });
             let error = error.unwrap_err();
-            nobody_signed(
-                &error,
-                expected,
-                &watch,
-                &pipe.0.borrow(),
-                room.unwrap(),
-                at_server,
-            );
+            nobody_signed(&error, expected, &watch, &pipe.0.borrow(), room.unwrap());
         }
     }
 }
@@ -1205,14 +1183,7 @@ mod sides {
                         }
                     });
                     let error = error.unwrap_err();
-                    nobody_signed(
-                        &error,
-                        expected,
-                        &watch,
-                        &pipe.0.borrow(),
-                        room.unwrap(),
-                        at_server,
-                    );
+                    nobody_signed(&error, expected, &watch, &pipe.0.borrow(), room.unwrap());
                 }
             }
         }

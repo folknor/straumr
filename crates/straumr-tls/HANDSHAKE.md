@@ -19,7 +19,8 @@ thread of the handshake's own, which a cancelled handshake releases within one p
 thread `TlsStream::new_awaiting` does better: the caller waits for both, with a deadline if there
 is one. Either driver stops listening once the session has taken in 512 KiB, since a TLS 1.3 server
 may send data by then that nobody can read yet. An end behind that is not heard.
-A close_notify counts as giving up as well, a mere `user_canceled` of a server does not, although it ends one direction alone.
+A close_notify during the handshake counts as giving up, although it ends one direction alone. A
+`user_canceled` by itself does not.
 
 Use `AsyncWriteExt::flush` before waiting for a response and
 `AsyncWriteExt::shutdown` for orderly closure. The blocking equivalents
@@ -158,6 +159,12 @@ pre-shared key. The client only hears `handshake_failure`. If a fatal alert come
 the server's hello, the client returns `Error::OfferRefused`, with the alert, the offer and
 what the server had asked for in a retry. `Error::peer_alert` has the alert of the peer in
 either case, before the hello or after it.
+
+A client that refuses the server's certificate often says so in plaintext, since it has put
+no key to use by then, and a TLS 1.3 server understands that until it opens
+the first record under the client's handshake key. The reason in such an alert is not authenticated: anybody on the path can end
+the handshake with one of his choice. A client that has sent early data may send its alert
+under the key for that, which no server here has. It is skipped with the early data.
 
 ### Private authentication
 
@@ -325,7 +332,7 @@ examples and the code responsible for each rule.
 | What a [signature scheme](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.3) stands for in each version, in offers and checks alike, and no empty lists | `../signature_registry/`, `config.rs`, `crypto/sign.rs`, `codec/handshake12.rs` | `a_tls_scheme_has_one_meaning_for_a_version_and_use`, `a_policy_means_the_same_in_both_versions`, `a_version_without_permitted_signatures_is_off`, `certificate_request_12_has_no_empty_vectors` |
 | [TLS 1.2 record boundaries](https://www.rfc-editor.org/rfc/rfc5246.html#section-6.2.1), plaintext length and alert reassembly | `conn/record12.rs`, `codec/alert.rs` | `tls12_plaintext_records_have_no_room_for_ciphertext_expansion`, `tls12_alerts_follow_message_boundaries`, `tls12_alerts_after_version_selection` |
 | [Record size limits](https://www.rfc-editor.org/rfc/rfc8449.html#section-4) as the version has them | `config.rs`, both TLS 1.2 engines | `a_record_size_limit_is_announced_as_its_version_has_it` |
-| TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, `conn/record13.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes` |
+| TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, `conn/record13.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes`, `a_server_takes_a_plaintext_alert_until_a_record_opens`, `openssl_clients_that_refuse_the_certificate_are_understood` |
 | [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/records.rs`, `conn/record12.rs`, `conn/record13.rs`, `connection/` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |
 | [TLS 1.2 state transitions](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4), downgrade protection and EMS | `conn/client12.rs`, `conn/server12.rs`, `crypto/prf.rs` | `tls12_client_rejects_handshake_fragment_spanning_ccs`, `tls12_server_writes_downgrade_sentinel`, `tls12_no_ems_carries_data_and_exports_nothing`, `tls12_finished_mismatch_is_decrypt_error` |
 | [The version a server chooses](https://www.rfc-editor.org/rfc/rfc5246.html#appendix-E.1), and that a TLS 1.2 ServerHello answers what was offered | `codec/handshake.rs`, both client engines | `a_server_that_chooses_an_older_version_is_told_that`, `a_tls12_server_hello_may_have_no_extensions`, `client12_refuses_alpn_it_did_not_offer` |
@@ -340,6 +347,7 @@ examples and the code responsible for each rule.
 | A client sends its certificate only with its signature, and one that cannot sign says no more than `internal_error` | both client engines, `connection/mod.rs`, `../stream.rs` | `a_client_shows_its_certificate_only_with_a_signature`, `a_client_whose_own_key_fails_shows_no_certificate`, `a_wrong_signature_stays_here`, `a_blocking_handshake_that_is_not_signed_says_so` |
 | Each direction has its own time: a server is read under its application key from its Finished on, also while a client waits for a signature, and what it sent is given out after completion | `conn/client.rs`, `conn/record13.rs`, `conn/common.rs` | `a_server_goes_on_while_the_client_waits_for_a_signature`, `a_server_that_gives_up_withdraws_the_request`, `provide_signature_after_failure_does_not_resurrect_connection` |
 | Nobody who has said goodbye during the handshake sends more of it | `conn/common.rs`, `conn/record12.rs` | `tls12_no_flight_follows_an_early_close_notify`, `a_goodbye_withdraws_the_request` |
+| Nothing goes to a peer that has ended the connection with an alert | `connection/mod.rs` | `a_client_that_gives_up_early_is_heard_and_sent_nothing`, `an_alert_of_the_peer_drops_what_was_queued` |
 | Ed25519 authenticates nobody | `signature_registry/`, `conn/peer.rs`, `crypto/sign.rs` | `ed25519_is_refused_from_either_role`, `openssl_ed25519_identities_find_no_scheme`, `verifiers_refuse_by_cause` |
 
 Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that

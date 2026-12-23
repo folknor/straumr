@@ -311,6 +311,11 @@ pub enum Error {
     PeerMisbehaved,
     /// The peer ended the connection with this alert. During the handshake that can be a
     /// `close_notify`.
+    ///
+    /// An alert that came in plaintext can be from anybody on the path. So it is with every
+    /// one that a server gets before it has opened a record of the client, a client's
+    /// refusal of the certificate among them, and with one that a client gets before the
+    /// server's hello.
     AlertReceived(AlertDescription),
     /// Misuse of the API (e.g. writing before the handshake completes).
     InappropriateState,
@@ -510,6 +515,8 @@ impl Error {
     /// The alert that the peer ended the connection with, whether it had read more
     /// than the first hello ([`AlertReceived`](Self::AlertReceived)) or not
     /// ([`OfferRefused`](Self::OfferRefused)). `None` if the fault was found on this side.
+    /// Early in a handshake it is not authenticated: see
+    /// [`AlertReceived`](Self::AlertReceived).
     pub fn peer_alert(&self) -> Option<AlertDescription> {
         match self {
             Error::AlertReceived(alert) => Some(*alert),

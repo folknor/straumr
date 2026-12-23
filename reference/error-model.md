@@ -136,7 +136,9 @@ that two ends have nothing in common, which is always the server, says in what
 `OfferRefused`: the alert, what was offered, and what a retry had asked for. After the hello
 it is `AlertReceived`. Which of the two is decided by the engine having settled on a suite,
 after it has dealt with the alert, so nothing in the engines depends on it. `peer_alert()`
-answers for both, and is what to ask whose doing the end was.
+answers for both, and is what to ask whose doing the end was. An alert that came in
+plaintext, as a client's can until the server opens a record under its handshake key, is not
+authenticated.
 
 A refused certificate is one variant, `Error::Certificate`, whatever refused it. Its
 reason, its position in the chain and its alert are settled where the fault is found.

@@ -940,6 +940,45 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
     }
 }
 
+/// An OpenSSL client that refuses our certificate says why, and the server hears it. In
+/// middlebox compatibility mode, its default, it has the keys by then and still sends that
+/// alert in plaintext.
+#[test]
+fn openssl_clients_that_refuse_the_certificate_are_understood() {
+    use straumr_tls::tls::{AlertDescription, Error};
+    let (key, cert, _, _) = support::identity("p384");
+    let (_, other, _, _) = support::identity("p256");
+    let scratch = straumr_test_support::Scratch::new("refusing-peer");
+    let dir = scratch.path();
+    fs::write(dir.join("trusted.pem"), other.to_pem()).unwrap();
+    for flags in [
+        &["-tls1_2"][..],
+        &["-tls1_3"],
+        &["-tls1_3", "-no_middlebox"],
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cmd = straumr_test_support::require_peer("openssl");
+        cmd.current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .args(["s_client", "-connect"])
+            .arg(listener.local_addr().unwrap().to_string())
+            .args(["-CAfile", "trusted.pem", "-verify_return_error"])
+            .args(flags);
+        let _client = Peer(cmd.spawn().unwrap());
+        let socket = bound(listener.accept().unwrap().0);
+        let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone()).unwrap();
+        let config = ServerConfig::builder(ServerPolicy::public(), identity);
+        let error = TlsStream::new(socket, Connection::server(&config.build().unwrap()))
+            .expect_err("an untrusted certificate");
+        assert_eq!(
+            Error::of(&error),
+            Some(&Error::AlertReceived(AlertDescription::UnknownCa)),
+            "{flags:?}"
+        );
+    }
+}
+
 /// Ed25519 is offered in neither direction, so an OpenSSL server that has no
 /// other certificate finds nothing to sign with, and an OpenSSL client has no
 /// certificate to send.

@@ -457,7 +457,8 @@ impl Connection {
 
     /// Wire bytes from the peer into the engine. Returns the number of
     /// bytes consumed. An error is terminal even if a prefix was processed.
-    /// Do not retry the slice. Drain any pending alert with `pop`.
+    /// Do not retry the slice. Drain any pending alert with `pop`. If it was the peer that
+    /// ended the connection with an alert, nothing is pending any more, and what was is lost.
     pub fn feed(&mut self, wire_in: &[u8]) -> Result<usize, Error> {
         if self.lifecycle != Lifecycle::Open {
             return Err(Error::InappropriateState);
@@ -484,6 +485,13 @@ impl Connection {
         loop {
             let (chunk, tail) = rest.split_at(rest.len().min(super::limits::FEED_CHUNK));
             if let Err(e) = self.feed_chunk(chunk) {
+                // An alert that ends the connection is not answered, nor
+                // followed by what was meant for a peer that goes on, such as
+                // the flight for a hello in the same chunk. That leaves a gap
+                // in the records, behind which nothing is sent any more.
+                if e.peer_alert().is_some() {
+                    self.engine.write_into(&mut Vec::new());
+                }
                 self.fail();
                 return Err(e);
             }
@@ -534,7 +542,7 @@ impl Connection {
     /// App bytes into the engine (post-handshake).
     ///
     /// The sealed records wait in the engine until [`pop`](Self::pop) drains
-    /// them. When the records (including framing and any key updates)
+    /// them, or the peer ends the connection with an alert. When the records (including framing and any key updates)
     /// would take a non-empty queue past 4 MiB, nothing is
     /// queued and [`Error::OutputBufferFull`] is returned. Drain the queue
     /// and send again. An empty queue can take one larger write.
