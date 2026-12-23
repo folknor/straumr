@@ -328,6 +328,18 @@ fn in_time<T>(total: &Cutoff, connect: &Cutoff, result: Result<T>) -> Result<T> 
     late.map_or(Ok(value), |late| Err(Error::new(late)))
 }
 
+/// A cutoff race stops late successes, but returns failures as they came.
+/// A reader or the connection can fail in the poll that spends the last
+/// of the request's time. Keep that failure behind the total timeout too.
+fn within_total<T>(total: &Cutoff, result: Result<T>) -> Result<T> {
+    match result {
+        Err(error) if error.kind() == ErrorKind::TotalTimeout => Err(error),
+        Err(error) if total.expired() => Err(error.behind_total(total.end())),
+        Ok(_) if total.expired() => Err(Error::new(ErrorKind::TotalTimeout)),
+        result => result,
+    }
+}
+
 /// Pools its connections. One is used again only from the Tokio runtime it was
 /// opened in, since that has to run for the connection to go on. A runtime
 /// that is neither run nor shut down also keeps the places its connections
@@ -448,13 +460,13 @@ impl Client {
             Some(outer) if Arc::ptr_eq(outer.clock(), &clock) => outer.within(timeout),
             Some(_) => return Err(hop.failure(Error::invalid(InvalidRequest::Clock))),
         };
-        total
+        let result = total
             .race(
                 self.follow(req, &total, &home, &mut hop),
                 Error::new(ErrorKind::TotalTimeout),
             )
-            .await
-            .map_err(|error| hop.failure(error))
+            .await;
+        within_total(&total, result).map_err(|error| hop.failure(error))
     }
     async fn follow(
         &self,
@@ -564,22 +576,19 @@ impl Reading {
             return late();
         }
         let max = self.budget.probe().min(out.len());
-        let n = match Pin::new(&mut self.reader).poll_read(cx, &mut out[..max]) {
-            // A decoder or a reader can take its time.
-            Poll::Ready(Ok(_)) if self.total.cutoff().expired() => return late(),
-            Poll::Ready(read) => read?,
+        let read = match Pin::new(&mut self.reader).poll_read(cx, &mut out[..max]) {
+            Poll::Ready(read) => read.map_err(Error::from),
             Poll::Pending if self.total.poll(cx).is_ready() => return late(),
             Poll::Pending => return Poll::Pending,
         };
-        Poll::Ready(
-            self.budget
-                .accept(n)
-                .map(|()| n)
-                .map_err(|failure| match failure {
-                    BodyFailure::Limit(limit) => Error::limit(limit),
-                    BodyFailure::Range(reason) => Error::with_source(ErrorKind::Resume, reason),
-                }),
-        )
+        let result = read.and_then(|n| {
+            self.budget.accept(n).map_err(|failure| match failure {
+                BodyFailure::Limit(limit) => Error::limit(limit),
+                BodyFailure::Range(reason) => Error::with_source(ErrorKind::Resume, reason),
+            })?;
+            Ok(n)
+        });
+        Poll::Ready(within_total(self.total.cutoff(), result))
     }
 }
 
@@ -876,6 +885,53 @@ mod clock_tests {
                 .unwrap()
                 .contains(&(time + Duration::from_secs(2)))
         );
+    }
+
+    struct LateFailure(Arc<straumr_test_support::HandClock>);
+
+    impl AsyncRead for LateFailure {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.slip(Duration::from_secs(1));
+            Poll::Ready(Err(Error::new(ErrorKind::Truncated).into()))
+        }
+    }
+
+    fn assert_late(error: &Error, cause: ErrorKind) {
+        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+        let source = std::error::Error::source(error).unwrap();
+        assert_eq!(source.downcast_ref::<Error>().unwrap().kind(), cause);
+    }
+
+    #[test]
+    fn total_keeps_the_failure_of_a_late_upload_probe() {
+        let clock = straumr_test_support::HandClock::new();
+        let client = BlockingClient::new(Config {
+            clock: Some(clock.handle()),
+            total_timeout: Duration::from_secs(1),
+            ..Config::default()
+        });
+        let request = Request::get("http://a.test/")
+            .unwrap()
+            .body(Body::stream(LateFailure(clock), Some(0)));
+        let error = client.send(request).err().unwrap();
+        assert_late(&error, ErrorKind::RequestBody);
+        assert!(error.unprocessed());
+    }
+
+    #[test]
+    fn total_keeps_the_failure_of_a_late_response_read() {
+        let clock = straumr_test_support::HandClock::new();
+        let mut reading = Reading {
+            total: Cutoff::after(clock.handle(), Duration::from_secs(1)).alarm(),
+            reader: Box::new(LateFailure(clock)),
+            budget: BodyBudget::new(DecodedBytes(3), None, BufferedBytes(3)),
+        };
+        let read = std::future::poll_fn(|cx| reading.poll(cx, &mut [0]));
+        assert_late(&block_on(read).unwrap_err(), ErrorKind::Truncated);
     }
 
     /// Time goes on between any two looks at the clock. When both limits end

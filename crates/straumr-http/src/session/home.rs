@@ -11,20 +11,25 @@ pub(crate) enum Home {
     Runtime(tokio::runtime::Handle),
 }
 
-impl PartialEq for Home {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            #[cfg(feature = "blocking")]
-            (Self::Thread, Self::Thread) => true,
-            #[cfg(feature = "tokio")]
-            (Self::Runtime(a), Self::Runtime(b)) => a.id() == b.id(),
-            #[cfg(all(feature = "blocking", feature = "tokio"))]
-            _ => false,
-        }
-    }
+/// The pool key for a runtime, without keeping the runtime alive.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HomeId {
+    #[cfg(feature = "blocking")]
+    Thread,
+    #[cfg(feature = "tokio")]
+    Runtime(tokio::runtime::Id),
 }
 
 impl Home {
+    pub(crate) fn id(&self) -> HomeId {
+        match self {
+            #[cfg(feature = "blocking")]
+            Self::Thread => HomeId::Thread,
+            #[cfg(feature = "tokio")]
+            Self::Runtime(runtime) => HomeId::Runtime(runtime.id()),
+        }
+    }
+
     pub(crate) fn current(driver: Driver) -> Self {
         match driver {
             #[cfg(feature = "blocking")]

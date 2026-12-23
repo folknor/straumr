@@ -1,8 +1,8 @@
 //! Connection admission and reuse. The pool never runs a connector.
 use super::*;
-use async_lock::{Mutex as Gate, MutexGuardArc};
+use async_lock::MutexGuardArc;
 use std::sync::{
-    Mutex, MutexGuard,
+    Mutex, MutexGuard, Weak,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 
@@ -10,7 +10,7 @@ type Origins = HashMap<Arc<url::Origin>, Origin>;
 
 pub(super) struct Pool {
     origins: Mutex<Origins>,
-    /// Numbers checkouts and failed dials in the order they came in, under
+    /// Numbers checkouts in the order they came in, under
     /// the lock. A clock could not tell: it may stand still between two of
     /// them, and requests from two runtimes need not share one.
     count: AtomicU64,
@@ -21,35 +21,35 @@ pub(super) struct Pool {
     prefer_h2: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum RoutePartition {
     Shared,
     Path(String),
 }
 
+/// Dials can be shared exactly where connections can. A different
+/// runtime might not be running and can have its own clock.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RouteKey(RoutePartition, session::HomeId);
+
 struct Connection {
-    partition: RoutePartition,
-    /// Only requests from here may use it. Another runtime can have another
-    /// time, and cannot know that this one is being run.
-    home: Home,
+    route: RouteKey,
+    protocol: Protocol,
     entry: Entry,
 }
 
-struct DialFailure {
-    number: u64,
-    partition: RoutePartition,
-    error: Error,
-}
+/// Checkouts that wait for the same route share one answer. The pool
+/// never owns the failure: its cause can itself own a client or a response.
+type Gate = async_lock::Mutex<Option<Error>>;
+type Guard = MutexGuardArc<Option<Error>>;
 
 struct Origin {
     last_checkout: u64,
     connections: Vec<Connection>,
-    negotiated_h1: bool,
-    gate: Arc<Gate<()>>,
+    gates: HashMap<RouteKey, Weak<Gate>>,
     // One clone per outstanding dial. Clones are minted only under the
     // topology lock. Dropping a cancelled dial needs no lock or cleanup task.
     pending: Arc<()>,
-    failure: Option<DialFailure>,
 }
 
 impl Origin {
@@ -57,11 +57,28 @@ impl Origin {
         Self {
             last_checkout: number,
             connections: Vec::new(),
-            negotiated_h1: false,
-            gate: Arc::default(),
+            gates: HashMap::new(),
             pending: Arc::default(),
-            failure: None,
         }
+    }
+
+    fn gate(&mut self, route: &RouteKey) -> Option<Arc<Gate>> {
+        if let Some(gate) = self.gates.get(route).and_then(Weak::upgrade) {
+            return Some(gate);
+        }
+        // An HTTP/1 fallback on a different route says nothing about ours.
+        if self
+            .connections
+            .iter()
+            .any(|c| c.route == *route && c.protocol == Protocol::Http1)
+        {
+            return None;
+        }
+        // A cancelled checkout need not take the pool lock.
+        self.gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::default();
+        self.gates.insert(route.clone(), Arc::downgrade(&gate));
+        Some(gate)
     }
 
     fn dialing(&self) -> usize {
@@ -70,7 +87,7 @@ impl Origin {
 
     fn evictable(&self) -> bool {
         self.dialing() == 0
-            && Arc::strong_count(&self.gate) == 1
+            && self.gates.values().all(|gate| gate.strong_count() == 0)
             && !self.connections.iter().any(|c| c.entry.busy())
     }
 
@@ -110,9 +127,8 @@ pub(super) enum Checkout<'a> {
 
 enum Entered<'a> {
     Ahead(Checkout<'a>),
-    /// The gate also pins its origin while it is waited for. With the number
-    /// of the checkout.
-    Behind(Arc<Gate<()>>, RoutePartition, u64),
+    /// The gate also pins its origin while it is waited for.
+    Behind(Arc<Gate>, RouteKey),
 }
 
 // The gate stays locked through checkin so concurrent HTTP/2 callers can
@@ -120,16 +136,13 @@ enum Entered<'a> {
 pub(super) struct DialTicket<'a> {
     pool: &'a Pool,
     key: &'a Arc<url::Origin>,
-    partition: RoutePartition,
+    route: RouteKey,
     home: &'a Home,
     pending: Arc<()>,
     slot: Slot,
     // Whoever waits for the gate goes on when it is dropped, and must find
     // the host's and the client's room given back by then.
-    gate: Option<MutexGuardArc<()>>,
-    // Last: a connector's error in it can run any code as it drops, such as a
-    // request that needs this gate.
-    evicted: Option<Box<Origin>>,
+    gate: Option<Guard>,
 }
 
 impl DialTicket<'_> {
@@ -141,13 +154,12 @@ impl DialTicket<'_> {
     ) -> Result<Reservation> {
         // Dropped from the last to the first.
         let Self {
-            evicted: _evicted,
             gate: _gate,
             pending,
             slot,
             pool,
             key,
-            partition,
+            route,
             home,
         } = self;
         let protocol = transport.protocol;
@@ -155,10 +167,9 @@ impl DialTicket<'_> {
             session::spawn(slot, transport, Arc::clone(cfg), home, Arc::clone(clock))?;
         let mut origins = pool.lock()?;
         let origin = known(&mut origins, key);
-        origin.negotiated_h1 = protocol == Protocol::Http1;
         origin.connections.push(Connection {
-            partition,
-            home: home.clone(),
+            route,
+            protocol,
             entry,
         });
         // Replace the dial with its connection atomically for the host cap.
@@ -169,35 +180,20 @@ impl DialTicket<'_> {
     /// Whoever waits for this dial is given its failure too, unless that is only
     /// the end of the time that this request had, or may be: they have their own,
     /// and go on to dial one after the other. A broken pool tells them itself.
-    pub fn failed(self, error: Error) {
+    pub fn failed(mut self, error: Error) {
         straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailed);
-        if !error.is_shared() {
-            return;
+        // Detach the failed gate before releasing it. Its waiters all
+        // get this answer, even if another dial begins or ends before
+        // they run. A later checkout gets a fresh gate.
+        if error.is_shared()
+            && let Some(guard) = &mut self.gate
+            && let Ok(mut origins) = self.pool.lock()
+        {
+            known(&mut origins, self.key).gates.remove(&self.route);
+            **guard = Some(error.clone());
         }
-        // Dropped from the last to the first.
-        let _displaced;
-        let Self {
-            evicted: _evicted,
-            gate: _gate,
-            slot: _slot,
-            pending: _pending,
-            pool,
-            key,
-            partition,
-            home: _,
-        } = self;
-        _displaced = {
-            let Ok(mut origins) = pool.lock() else {
-                return;
-            };
-            let number = pool.number(&mut origins);
-            let origin = known(&mut origins, key);
-            origin.failure.replace(DialFailure {
-                number,
-                partition,
-                error,
-            })
-        };
+        drop(self);
+        drop(error);
     }
 }
 
@@ -233,7 +229,7 @@ impl Pool {
         key: &'a Arc<url::Origin>,
         partition: RoutePartition,
         home: &'a Home,
-        evicted: &mut Option<Box<Origin>>,
+        evicted: &mut bool,
     ) -> Result<Entered<'a>> {
         let mut origins = self.lock()?;
         let number = self.number(&mut origins);
@@ -244,27 +240,25 @@ impl Pool {
                 .min_by_key(|(_, p)| p.last_checkout)
                 .map(|(k, _)| Arc::clone(k))
                 .ok_or_else(|| full(PoolLimit::Origins))?;
-            // Its connections make room at once. The rest of it holds a
-            // connector's error, which outlives every lock and the gate.
-            *evicted = origins.remove(&victim).map(Box::new);
-            if let Some(evicted) = evicted {
-                evicted.connections.clear();
-            }
+            // Dropping the connections makes room at once.
+            *evicted = origins.remove(&victim).is_some();
         }
         let origin = origins
             .entry(Arc::clone(key))
             .or_insert_with(|| Origin::new(number));
         origin.last_checkout = number;
-        let guard = if self.prefer_h2 && !origin.negotiated_h1 {
-            let gate = Arc::clone(&origin.gate);
+        let route = RouteKey(partition, home.id());
+        let guard = if self.prefer_h2
+            && let Some(gate) = origin.gate(&route)
+        {
             match gate.try_lock_arc() {
                 Some(guard) => Some(guard),
-                None => return Ok(Entered::Behind(gate, partition, number)),
+                None => return Ok(Entered::Behind(gate, route)),
             }
         } else {
             None
         };
-        self.take(key, partition, home, number, guard, origins)
+        self.take(key, route, home, guard, origins)
             .map(Entered::Ahead)
     }
 
@@ -283,23 +277,25 @@ impl Pool {
         if deadline.expired() {
             return Err(timeout());
         }
-        let mut evicted = None;
-        let mut entered = self.enter(key, partition, home, &mut evicted);
-        if evicted.is_some() {
+        let mut evicted = false;
+        let entered = self.enter(key, partition, home, &mut evicted);
+        if evicted {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpOriginsEvicted {
                 count: 1
             });
         }
-        if let Ok(Entered::Ahead(Checkout::Dial(ticket))) = &mut entered {
-            ticket.evicted = evicted.take();
-        }
         let checkout = match entered? {
             Entered::Ahead(checkout) => checkout,
-            Entered::Behind(gate, partition, number) => {
+            Entered::Behind(gate, route) => {
                 let guard = deadline
                     .race(async { Ok(gate.lock_arc().await) }, timeout())
                     .await?;
-                self.take(key, partition, home, number, Some(guard), self.lock()?)?
+                if let Some(error) = guard.clone() {
+                    drop(guard);
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailureReused);
+                    return Err(error);
+                }
+                self.take(key, route, home, Some(guard), self.lock()?)?
             }
         };
         if let Checkout::Dial(ticket) = &checkout
@@ -314,19 +310,16 @@ impl Pool {
         Ok(checkout)
     }
 
-    /// The slot of a dial may still have to be waited for. A dial that failed
-    /// since checkout `number` came in answers for it too, but only here:
-    /// whoever has a ticket goes on to dial.
+    /// The slot of a dial may still have to be waited for.
     ///
     /// `origins` comes after `guard`, to be dropped before it: letting go of
     /// the gate wakes a caller, whose waker can run any code.
     fn take<'a>(
         &'a self,
         key: &'a Arc<url::Origin>,
-        partition: RoutePartition,
+        route: RouteKey,
         home: &'a Home,
-        number: u64,
-        guard: Option<MutexGuardArc<()>>,
+        guard: Option<Guard>,
         mut origins: MutexGuard<'_, Origins>,
     ) -> Result<Checkout<'a>> {
         let origin = known(&mut origins, key);
@@ -334,19 +327,10 @@ impl Pool {
         if let Some(reservation) = origin
             .connections
             .iter()
-            .filter(|c| c.partition == partition && c.home == *home)
+            .filter(|c| c.route == route)
             .find_map(|c| c.entry.reserve())
         {
             return Ok(Checkout::Reused(reservation));
-        }
-        if let Some(failure) = &origin.failure
-            && failure.number > number
-            && failure.partition == partition
-        {
-            let error = failure.error.clone();
-            drop(origins);
-            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailureReused);
-            return Err(error);
         }
         if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
             && !origin.evict()
@@ -367,12 +351,11 @@ impl Pool {
         let ticket = DialTicket {
             pool: self,
             key,
-            partition,
+            route,
             home,
             pending,
             slot,
             gate: guard,
-            evicted: None,
         };
         Ok(Checkout::Dial(ticket))
     }
@@ -494,6 +477,63 @@ mod tests {
         ));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn h2_waiters_keep_the_failure_of_their_own_dial() {
+        let pool = Pool::new(&Config {
+            protocol: Protocol::Http2,
+            ..Config::default()
+        });
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let checkout = |path: &str| pool.checkout(&a, Path(path.into()), &home, &end);
+        let Checkout::Dial(first) = checkout("/a").await.unwrap() else {
+            panic!()
+        };
+        let mut same = std::pin::pin!(checkout("/a"));
+        assert!(poll_once(&mut same).await.is_none());
+        // These routes cannot share a connection, so neither waits for
+        // the other. Let both fail before the waiter runs.
+        let Checkout::Dial(second) = checkout("/b").await.unwrap() else {
+            panic!()
+        };
+        first.failed(Error::new(ErrorKind::Connect));
+        second.failed(Error::new(ErrorKind::Proxy));
+        // Even a fresh dial of the same route cannot hold up the answer.
+        let again = checkout("/a").await.unwrap();
+        assert!(matches!(again, Checkout::Dial(_)));
+        assert_eq!(same.await.err().unwrap().kind(), ErrorKind::Connect);
+    }
+
+    #[tokio::test]
+    async fn an_http1_fallback_does_not_split_a_dial_on_another_route() {
+        let cfg = Config {
+            protocol: Protocol::Http2,
+            ..Config::default()
+        };
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let checkout = |path: &str| pool.checkout(&a, Path(path.into()), &home, &end);
+        let Checkout::Dial(first) = checkout("/a").await.unwrap() else {
+            panic!()
+        };
+        let transport =
+            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
+        let held = first
+            .connected(transport, &settings(&cfg), end.clock())
+            .unwrap();
+        let Checkout::Dial(next) = checkout("/b").await.unwrap() else {
+            panic!()
+        };
+        let mut waiter = std::pin::pin!(checkout("/b"));
+        assert!(poll_once(&mut waiter).await.is_none());
+        next.failed(Error::new(ErrorKind::Connect));
+        assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
+        drop(held);
+    }
+
     #[tokio::test]
     async fn h2_waiter_uses_checked_in_capacity_only_when_reuse_is_enabled() {
         for idle_pool in [None, Config::default().idle_pool] {
@@ -529,6 +569,32 @@ mod tests {
             }
             drop(reservation);
         }
+    }
+
+    #[test]
+    fn a_parked_runtime_cannot_hold_up_another_runtimes_dial() {
+        let pool = Pool::new(&Config {
+            protocol: Protocol::Http2,
+            ..Config::default()
+        });
+        let a = key("a.test");
+        let [one, two] = [(); 2].map(|()| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+        });
+        let (here, end) = one.block_on(async { (home(), deadline()) });
+        let first = one
+            .block_on(pool.checkout(&a, Shared, &here, &end))
+            .unwrap();
+        two.block_on(async {
+            let there = home();
+            let end = deadline();
+            let other = poll_once(pool.checkout(&a, Shared, &there, &end)).await;
+            assert!(matches!(other, Some(Ok(Checkout::Dial(_)))));
+        });
+        drop(first);
     }
 
     /// A connection stays with the runtime that runs it, and gives way there
@@ -656,12 +722,17 @@ mod tests {
     /// A connector's error can hold anything, also something that sends a
     /// request to the same origin when it is dropped.
     #[tokio::test]
-    async fn a_displaced_error_drops_when_the_gate_is_open() {
-        #[derive(Debug)]
-        struct Late(
-            Arc<std::sync::OnceLock<Arc<Gate<()>>>>,
-            Arc<std::sync::OnceLock<bool>>,
-        );
+    async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
+        struct Late {
+            pool: Arc<Pool>,
+            key: Arc<url::Origin>,
+            open: Arc<std::sync::OnceLock<bool>>,
+        }
+        impl std::fmt::Debug for Late {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Late")
+            }
+        }
         impl std::fmt::Display for Late {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("late")
@@ -670,9 +741,16 @@ mod tests {
         impl std::error::Error for Late {}
         impl Drop for Late {
             fn drop(&mut self) {
-                let gate = self.0.get();
-                self.1
-                    .get_or_init(|| gate.is_some_and(|gate| gate.try_lock().is_some()));
+                // The topology lock, the gate and the only slot must
+                // all be free before the connector's error is dropped.
+                self.open.get_or_init(|| {
+                    if self.pool.origins.try_lock().is_err() {
+                        return false;
+                    }
+                    let home = home();
+                    let entered = self.pool.enter(&self.key, Shared, &home, &mut false);
+                    matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.slot.granted())
+                });
             }
         }
         for replaced in [true, false] {
@@ -681,7 +759,13 @@ mod tests {
                 ..Config::default()
             };
             cfg.limits.origins = 1;
-            let pool = Pool::new(&cfg);
+            cfg.limits.connections = 1;
+            let pool = Arc::new(Pool::new(&cfg));
+            let late = |key, open| Late {
+                pool: Arc::clone(&pool),
+                key,
+                open,
+            };
             let (a, b) = (key("a.test"), key("b.test"));
             let home = home();
             let end = deadline();
@@ -691,19 +775,25 @@ mod tests {
             else {
                 panic!()
             };
-            // The gate that matters is the one of the origin dialed next.
-            let gate = Arc::default();
-            let late = Late(Arc::clone(&gate), Arc::clone(&open));
-            let error = Error::with_source(ErrorKind::Connect, late);
+            let error =
+                Error::with_source(ErrorKind::Connect, late(Arc::clone(&a), Arc::clone(&open)));
+            let mut waiter = Box::pin(pool.checkout(&a, Shared, &home, &end));
+            assert!(poll_once(&mut waiter).await.is_none());
             ticket.failed(error);
+            assert!(open.get().is_none(), "the waiter still needs the error");
+            let shared = waiter.await.err().unwrap();
+            assert_eq!(shared.kind(), ErrorKind::Connect);
+            drop(shared);
+            // No subsequent failure or eviction should be needed to free it.
+            assert_eq!(open.get(), Some(&true));
             let Checkout::Dial(ticket) = pool.checkout(next, Shared, &home, &end).await.unwrap()
             else {
                 panic!()
             };
-            assert!(open.get().is_none(), "dropped with the gate held");
-            gate.set(Arc::clone(&pool.lock().unwrap()[next].gate))
-                .unwrap();
-            ticket.failed(Error::new(ErrorKind::Connect));
+            // Without a waiter the error must also outlive the gate.
+            let open = Arc::default();
+            let late = late(Arc::clone(next), Arc::clone(&open));
+            ticket.failed(Error::with_source(ErrorKind::Connect, late));
             assert_eq!(open.get(), Some(&true));
         }
     }

@@ -23,7 +23,7 @@ mod http1;
 mod http2;
 mod slots;
 
-pub(crate) use home::Home;
+pub(crate) use home::{Home, HomeId};
 
 use pipe::{Bin, Capacity, Ending, Expiry, IdleSince, Job, Line, Next};
 pub(crate) use pipe::{Entry, Head, Progress, Reservation};
@@ -1674,12 +1674,17 @@ impl<E: Engine> Session<E> {
         }
     }
 
-    fn readable(&self) -> bool {
-        self.wire.exclusive().is_none_or(|(key, limit)| {
-            self.active
-                .get(&key)
-                .is_none_or(|x| x.job.pipe().buffered.load(SeqCst) < limit)
-        })
+    /// The next read can contain both the head and the body. Only the
+    /// reader can reduce the buffered count while the pump is reading.
+    fn read_room(&self) -> usize {
+        let Some((key, limit)) = self.wire.exclusive() else {
+            return BODY_BLOCK;
+        };
+        let Some(x) = self.active.get(&key) else {
+            return BODY_BLOCK;
+        };
+        let buffered = x.job.pipe().buffered.load(SeqCst);
+        limit.saturating_sub(buffered).min(BODY_BLOCK)
     }
 
     fn io_progress(&mut self, now: Instant) {
@@ -1803,9 +1808,8 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             let Some(next) = s.tick(begun)? else {
                 return Poll::Ready(Ok(()));
             };
-            let read = s
-                .readable()
-                .then(|| Pin::new(&mut *io).poll_read(cx, &mut buf));
+            let room = s.read_room();
+            let read = (room > 0).then(|| Pin::new(&mut *io).poll_read(cx, &mut buf[..room]));
             let now = clock.now();
             match read {
                 Some(Poll::Ready(Ok(0))) => return Poll::Ready(s.ended(now)),
@@ -3309,6 +3313,34 @@ mod tests {
             assert!(p.output().is_empty(), "nothing is written after a failure");
             assert_eq!(evidence(&call).dispatch, Dispatch::MaybeSent);
             assert!(p.entry.reserve().is_none());
+        }
+    }
+
+    #[test]
+    fn http1_read_ahead_never_exceeds_the_room_in_the_pipe() {
+        for body in [
+            "Content-Length: 6\r\n\r\nabcdef",
+            "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n4\r\ncdef\r\n0\r\n\r\n",
+        ] {
+            let small = |cfg: &Settings, now| {
+                let mut cfg = Config::clone(cfg);
+                cfg.limits.h1_read_ahead = 3;
+                h1(&Settings::new(cfg).unwrap(), now)
+            };
+            let (mut p, mut call) = pumped(small, Duration::MAX, Body::empty());
+            p.run();
+            p.push(format!("HTTP/1.1 200 OK\r\n{body}").as_bytes());
+            p.run();
+            let (_, mut reader) = call.answer().unwrap();
+            for byte in b"abc" {
+                assert_eq!(call.pipe.buffered.load(SeqCst), 3);
+                assert_eq!(take(&mut reader, 1).unwrap(), [*byte]);
+                p.run();
+            }
+            assert_eq!(take(&mut reader, 3).unwrap(), b"def");
+            p.run();
+            assert_eq!(read(reader).1.unwrap(), 0);
+            assert!(p.entry.idle());
         }
     }
 

@@ -105,11 +105,12 @@ HTTP/1.1 response without a body or with a zero
 Dropping any other response, or a request that is still being sent, frees its
 place at once too, or lets the next request replace the connection. Another
 caller can take that place first. With HTTP/2 preferred, requests that can use the same
-connection wait for one dial, and its failure is that of all of them. A timeout is that
-only if the connector said that it was of a limit it has itself. After any other the next
-one dials within its own time. At the client-wide cap a new connection
-waits, within the connect timeout, for one that is closing, if there is one
-that nobody else waits for.
+connection wait for one dial and share its failure. Different runtimes and
+paths that the connector routes separately have independent dials. A timeout
+is shared only if the connector says it reached a limit of its own. After
+any other timeout the next caller dials within its own time. At the
+client-wide cap a new connection waits, within the connect timeout, for
+one that is closing, if there is one that nobody else waits for.
 Holding an unread response also holds a reservation. The pool opens another
 connection on saturation until the per-origin or client-wide cap. At the
 origin limit the pool evicts the least recently used eligible origin.

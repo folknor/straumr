@@ -256,15 +256,10 @@ impl RedirectPolicy {
         }
         let mut headers = std::mem::take(&mut head.request_headers);
         if cross_origin {
-            let mut clean = HeaderMap::new();
-            for k in [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT] {
-                if let Some(v) = headers.get(&k)
-                    && can_forward_cross_origin(v)
-                {
-                    clean.insert(k, v.clone());
-                }
-            }
-            headers = clean;
+            // A list such as Accept can be split over several field lines.
+            // Keep their order and apply the policy to each value.
+            let allowed = [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT];
+            headers.retain(|name, value| allowed.contains(name) && can_forward_cross_origin(value));
         }
         if rewrite {
             for name in [
@@ -659,6 +654,22 @@ mod tests {
                 assert_eq!(request.headers.contains_key(k), !rewrite);
             }
         }
+    }
+
+    #[test]
+    fn cross_origin_preserves_the_order_of_eligible_field_lines() {
+        let mut req = get();
+        for (text, sensitive) in [("en", false), ("private", true), ("fr;q=0.5", false)] {
+            let mut value = HeaderValue::from_static(text);
+            value.set_sensitive(sensitive);
+            req.headers.append(ACCEPT_LANGUAGE, value);
+        }
+        let next = step(&mut follow(), req, 307, &["https://other.test/"]).unwrap();
+        let RedirectStep::Follow { next, .. } = next else {
+            panic!()
+        };
+        let values = next.request.headers.get_all(ACCEPT_LANGUAGE);
+        assert!(values.iter().eq(["en", "fr;q=0.5"]));
     }
 
     #[test]
