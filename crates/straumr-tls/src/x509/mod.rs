@@ -34,7 +34,7 @@ pub use extension::{
     PolicyOid,
 };
 pub use name::{DistinguishedName, Name, NameAttribute, NameValue, ToName};
-pub(crate) use name::{EMPTY_NAME, read_subject};
+pub(crate) use name::{EMPTY_NAME, check_directory_string, read_subject};
 pub use name_constraints::{
     DnsSubtree, EmailSubtree, GeneralNameForm, GeneralNameForms, HostSubtree, IpSubtree,
     NameConstraints, NameSubtrees,
@@ -248,8 +248,11 @@ pub enum Error {
     /// It has more entries of a kind than this crate reads, which says nothing
     /// about whether it is sound.
     LimitExceeded(ParseLimit),
-    /// A name has an attribute whose value is of a type this crate does not
-    /// read. That says nothing about it either.
+    /// There is a name that this crate does not read: one with an attribute whose
+    /// value is of another type than it knows, or an `otherName`, `x400Address`,
+    /// `ediPartyName` or `registeredID` where it would have to be acted on, such
+    /// as in a critical `subjectAltName`. That says nothing about whether the rest
+    /// is sound either.
     UnsupportedName,
     /// A signature failed verification.
     Verification,
@@ -308,7 +311,7 @@ impl core::fmt::Display for Error {
                 ParseLimit::PolicyMappings => "more policy mappings than are read",
             }),
             Error::UnsupportedName => {
-                f.write_str("a name contains an unsupported attribute value type")
+                f.write_str("a name is of a form, or has a type of value, that is not supported")
             }
             Error::Verification => f.write_str("X.509 signature verification failed"),
             Error::Expired => f.write_str("X.509 certificate outside its validity period"),

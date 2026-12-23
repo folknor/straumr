@@ -342,7 +342,7 @@ pub fn extended_key_usage(oids: &[&[u64]]) -> Extension {
 /// non-empty; the caller is expected to mark it critical (by post-mutating
 /// the returned struct) when the subject DN is empty. An entry that names nobody,
 /// such as an empty [`GeneralName::DirectoryName`], is refused when a
-/// certificate is issued with it.
+/// certificate is issued or a request is made with it.
 pub fn subject_alt_name(names: &[GeneralName]) -> Extension {
     let mut body = Vec::new();
     for n in names {

@@ -56,6 +56,18 @@ impl Name {
         self.der == EMPTY_NAME
     }
 
+    /// Refuses, for whoever signs, a name that has attributes and is blank in all
+    /// of them. It names nobody, and unlike an empty one it does not say so: a
+    /// `subjectAltName` cannot stand in for it, and it falls under constraints on
+    /// names. See [`walk`] for why it can be read.
+    pub(crate) fn check_for_signing(&self) -> Result<(), Error> {
+        let blank = |a: NameAttribute<'_>| matches!(a.value(), NameValue::Text(t) if is_blank(&t));
+        if !self.is_empty() && self.attributes().all(blank) {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
+
     /// Its relative distinguished names in order, each with all of its
     /// attributes. Nearly always that is one.
     pub fn rdns(&self) -> impl Iterator<Item = Vec<NameAttribute<'_>>> {
@@ -84,6 +96,10 @@ impl core::fmt::Debug for Name {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.rdns()).finish()
     }
+}
+
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
 /// The DER of a name without attributes.
@@ -135,8 +151,8 @@ impl core::fmt::Debug for NameAttribute<'_> {
 /// What can be given as the name of a subject or an issuer: a [`Name`], which is
 /// used as it is, or a [`DistinguishedName`] to write one from.
 pub trait ToName: sealed::Sealed {
-    /// The name. It fails for a [`DistinguishedName`] with a character that its
-    /// attribute cannot hold.
+    /// The name. It fails for a [`DistinguishedName`] with a part that is blank or
+    /// has a character that its attribute cannot hold.
     fn to_name(&self) -> Result<Name, Error>;
 }
 
@@ -226,8 +242,20 @@ impl DistinguishedName {
 
     /// The name with these attributes. It fails for one that no reader would
     /// take: a control character, or one beyond ASCII in the country or the
-    /// e-mail address.
+    /// e-mail address. It fails as well for a part that is empty or only white
+    /// space (RFC 5280 appendix A.1 asks for a character at least). Leave such a
+    /// part `None`.
     pub fn to_name(&self) -> Result<Name, Error> {
+        let parts = [
+            &self.country,
+            &self.organization,
+            &self.organizational_unit,
+            &self.common_name,
+            &self.email_address,
+        ];
+        if parts.into_iter().flatten().any(|part| is_blank(part)) {
+            return Err(Error::Malformed);
+        }
         Name::from_der(&self.to_der())
     }
 
@@ -282,6 +310,13 @@ pub(crate) fn read_subject(
 /// [`Error::UnsupportedName`] comes only once all the rest is found in order, so
 /// it hides nothing that is wrong beside the values that are not supported. Those
 /// are not looked into.
+///
+/// An empty string is read, even if the name has nothing else, although RFC 5280
+/// appendix A.1 gives most attributes at least one character. Refusing it would
+/// refuse a server over a value that vouches for nothing: hosts are found in the
+/// `subjectAltName`, and names are linked by their bytes. Constraints on names
+/// count it like any other. What is signed here is held to more, see
+/// [`Name::check_for_signing`].
 fn walk<'a>(
     reader: &mut Reader<'a>,
     mut f: impl FnMut(usize, NameAttribute<'a>) -> Result<(), Error>,
@@ -438,6 +473,21 @@ fn decode_directory_string(tag: u8, value: &[u8]) -> Result<String, Error> {
     let mut s = String::new();
     for_each_directory_char(tag, value, |c| s.push(c))?;
     Ok(s)
+}
+
+/// Checks a `DirectoryString` that nobody reads: one of its five types, with at
+/// least one character. As in a [`Name`] there is no control character, and a
+/// PrintableString can have the characters that issuers put there regardless.
+pub(crate) fn check_directory_string(tag: u8, value: &[u8]) -> Result<(), Error> {
+    let mut bad = tag == tag::IA5_STRING || value.is_empty();
+    for_each_directory_char(tag, value, |c| {
+        // A BMPString has no surrogate pairs.
+        bad |= c.is_control() || (tag == TAG_BMP && c > '\u{ffff}');
+    })?;
+    if bad {
+        return Err(Error::Malformed);
+    }
+    Ok(())
 }
 
 /// The decoding behind [`decode_directory_string`]: feeds each character of
@@ -797,8 +847,47 @@ mod tests {
             DistinguishedName::common_name("two\nlines"),
             DistinguishedName::new().with_country("\u{d8}"),
             DistinguishedName::new().with_email_address("a@b\u{fc}cher.example"),
+            DistinguishedName::common_name(""),
+            DistinguishedName::common_name(" \u{a0}"),
+            dn.clone().with_country(""),
+            dn.clone().with_organization(""),
+            dn.clone().with_organizational_unit(" "),
+            dn.with_email_address(""),
         ] {
             assert!(bad.to_name().is_err(), "{bad:?}");
+        }
+    }
+
+    /// A blank name can be read and not signed. Beside something that names
+    /// somebody a blank attribute is let through as it was read.
+    #[test]
+    fn a_blank_name_is_not_signed() {
+        const UID: &[u64] = oid::X500_UNIQUE_IDENTIFIER;
+        let one = |arcs: &[u64], tag_byte, value: &[u8]| {
+            let atv = encode_sequence(&[oid_tlv(arcs), encode_tlv(tag_byte, value)].concat());
+            encode_tlv(tag::SET, &atv)
+        };
+        let cn = |tag_byte, value: &[u8]| one(oid::COMMON_NAME, tag_byte, value);
+        let empty = cn(tag::UTF8_STRING, b"");
+        let read = |rdns: &[&[u8]]| Name::from_der(&encode_sequence(&rdns.concat())).unwrap();
+        for blank in [
+            read(&[&empty]),
+            read(&[
+                &empty,
+                &one(oid::ORGANIZATION, tag::PRINTABLE_STRING, b"  "),
+            ]),
+            read(&[&cn(TAG_BMP, &[0, b' '])]),
+            read(&[&cn(TAG_UNIVERSAL, &[0, 0, 0, b' '])]),
+        ] {
+            assert!(!blank.is_empty());
+            assert_eq!(blank.check_for_signing(), Err(Error::Malformed));
+        }
+        for named in [
+            read(&[]),
+            read(&[&one(oid::ORGANIZATION, tag::UTF8_STRING, b"Corp"), &empty]),
+            read(&[&one(UID, tag::BIT_STRING, &[0])]),
+        ] {
+            assert_eq!(named.check_for_signing(), Ok(()), "{named:?}");
         }
     }
 

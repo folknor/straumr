@@ -231,7 +231,8 @@ pub struct CrlBuilder {
 impl CrlBuilder {
     /// Starts a new CRL of `issuer`: the subject of the CA's certificate, as
     /// [`Certificate::subject`](super::Certificate::subject) gives it. It is
-    /// [`Error::Malformed`] if that is empty (RFC 5280 §5.1.2.3).
+    /// [`Error::Malformed`] if that is empty (RFC 5280 §5.1.2.3) or has nothing
+    /// but white space in its attributes.
     ///
     /// RFC 5280 §5.2.3 requires conforming CRL issuers to include a
     /// `cRLNumber` extension, and the chain validator refuses a CRL without
@@ -245,6 +246,7 @@ impl CrlBuilder {
         if issuer.is_empty() {
             return Err(Error::Malformed);
         }
+        issuer.check_for_signing()?;
         Ok(CrlBuilder {
             issuer,
             this_update,
@@ -1816,5 +1818,8 @@ mod tests {
             new(&DistinguishedName::common_name("two\nlines")),
             Err(Error::Malformed)
         );
+        let blank = DistinguishedName::common_name(" ").to_der();
+        let blank = Name::from_der(&blank).unwrap();
+        assert_eq!(new(&blank), Err(Error::Malformed));
     }
 }

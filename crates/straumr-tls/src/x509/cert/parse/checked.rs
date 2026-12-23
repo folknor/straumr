@@ -182,23 +182,34 @@ impl<'a> SubjectAltNames<'a> {
             Form::Email => self.emails.push(ia5_san_name(value)?),
             Form::Uri => self.uris.push(ia5_san_name(value)?),
             Form::Directory => self.directory.push(directory_san_name(value)?),
-            Form::RegisteredId if !critical && is_canonical_oid(value) => {}
-            Form::Other | Form::X400 | Form::EdiParty if !critical && !value.is_empty() => {}
-            _ => return Err(Error::Malformed),
+            Form::RegisteredId | Form::Other | Form::X400 | Form::EdiParty => {
+                check_unread_name(form, value)?;
+                // Whoever cannot process a critical extension has to refuse it.
+                if critical {
+                    return Err(Error::UnsupportedName);
+                }
+            }
         }
         Ok(())
     }
 
-    /// Refuses, for whoever issues, a value with an entry that no strict reader
-    /// takes. What only this crate cannot read passes, because others can: a form
-    /// it does not know in a critical extension, or a directoryName with an
-    /// attribute it does not support.
-    pub(in crate::x509::cert) fn check_for_issuing(der: &'a [u8]) -> Result<(), Error> {
+    /// Refuses, for whoever signs, a value with an entry that no strict reader
+    /// takes, or with a directoryName that is blank. What only this crate cannot
+    /// read passes, because others can: a form it does not know in a critical
+    /// extension, or a directoryName with an attribute it does not support.
+    pub(in crate::x509::cert) fn check_for_signing(der: &'a [u8]) -> Result<(), Error> {
         let mut names = Self::default();
-        walk_general_names(der, |form, value| match names.add(form, value, false) {
+        let checked = walk_general_names(der, |form, value| {
+            names.add(form, value, false)?;
+            if form == Form::Directory {
+                Name::from_der(directory_san_name(value)?)?.check_for_signing()?;
+            }
+            Ok(())
+        });
+        match checked {
             Err(Error::UnsupportedName) => Ok(()),
-            added => added,
-        })
+            checked => checked,
+        }
     }
 }
 

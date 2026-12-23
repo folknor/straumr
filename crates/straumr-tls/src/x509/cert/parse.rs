@@ -11,7 +11,8 @@ use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{ExtendedKeyUsage, Extension, KeyUsage, KeyUsageBits};
 use crate::x509::name_constraints::{ia5_name, parse_name_constraints};
 use crate::x509::{
-    EMPTY_NAME, Error, KeyPurpose, Name, NameConstraints, ParseLimit, PolicyOid, Validity, oid,
+    EMPTY_NAME, Error, GeneralName, KeyPurpose, Name, NameConstraints, ParseLimit, PolicyOid,
+    Validity, check_directory_string, oid,
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 
@@ -879,7 +880,8 @@ impl Certificate {
     ///
     /// [`Error::LimitExceeded`] and [`Error::UnsupportedName`] say that this crate reads
     /// no further, because there are more extensions or another type of value in a name
-    /// than it takes, and nothing about whether the certificate is sound.
+    /// than it takes, and nothing about whether the certificate is sound. Entries of
+    /// a `subjectAltName` in forms it does not know are no matter here.
     ///
     /// Whatever [`parse_der`](Self::parse_der) accepts passes here too. That one looks
     /// closer, at the key, the parameters of the signature and the contents of the
@@ -1170,13 +1172,41 @@ fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {
 ///   hostname matcher. IPs belong in the iPAddress (`[7]`) slot - see
 ///   [`Certificate::subject_alt_ips`];
 /// * have no empty label ([`has_empty_dns_label`]): `a..b`, `.a`, `a..`.
-pub(in crate::x509) fn parse_dns_names(der: &[u8], out: &mut Vec<String>) -> Result<(), Error> {
+fn parse_dns_names(der: &[u8], out: &mut Vec<String>) -> Result<(), Error> {
     walk_general_names(der, |t, value| {
         if t == Form::Dns {
             out.push(String::from(dns_san_name(value)?));
         }
         Ok(())
     })
+}
+
+/// Every entry of a `SubjectAltName` value in its order, each exactly as it is
+/// encoded: written again they give the same bytes. An entry that
+/// [`GeneralName`] cannot express is [`Error::UnsupportedName`], so that nobody
+/// takes the list for all of them.
+pub(in crate::x509) fn parse_general_names(der: &[u8]) -> Result<Vec<GeneralName>, Error> {
+    let mut out = Vec::new();
+    walk_general_names(der, |form, value| {
+        out.push(match form {
+            Form::Dns => GeneralName::Dns(dns_san_name(value)?.into()),
+            Form::Ip => match ip_san_name(value)? {
+                SanIp::V4(ip) => GeneralName::IpV4(ip),
+                SanIp::V6(ip) => GeneralName::IpV6(ip),
+            },
+            Form::Email => GeneralName::Email(ia5_san_name(value)?.into()),
+            Form::Uri => GeneralName::Uri(ia5_san_name(value)?.into()),
+            Form::Directory => {
+                GeneralName::DirectoryName(Name::from_der(directory_san_name(value)?)?)
+            }
+            Form::RegisteredId | Form::Other | Form::X400 | Form::EdiParty => {
+                check_unread_name(form, value)?;
+                return Err(Error::UnsupportedName);
+            }
+        });
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 fn dns_san_name(value: &[u8]) -> Result<&str, Error> {
@@ -1189,8 +1219,12 @@ fn dns_san_name(value: &[u8]) -> Result<&str, Error> {
 
 /// Walks a `GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName` body
 /// (the value of a `subjectAltName` extension), handing each entry's
-/// form and content octets to `f`. An empty list, or trailing bytes after
-/// the SEQUENCE, is `Malformed`.
+/// form and content octets to `f`. An empty list is `Malformed`, and trailing
+/// bytes after the SEQUENCE are an error of the DER.
+///
+/// If `f` gives [`Error::UnsupportedName`] for an entry, that comes only once the
+/// framing is found in order and `f` has seen all entries, so it hides nothing
+/// that `f` finds wrong with another.
 fn walk_general_names<'a>(
     der: &'a [u8],
     mut f: impl FnMut(Form, &'a [u8]) -> Result<(), Error>,
@@ -1202,13 +1236,78 @@ fn walk_general_names<'a>(
     if seq.is_empty() {
         return Err(Error::Malformed);
     }
+    let mut unsupported = false;
     while !seq.is_empty() {
         let (t, value) = seq.read_any()?;
-        f(Form::decode(t)?, value)?;
+        match f(Form::decode(t)?, value) {
+            Err(Error::UnsupportedName) => unsupported = true,
+            read => read?,
+        }
     }
     // No trailing bytes after the SEQUENCE inside extnValue.
     reader.finish()?;
+    if unsupported {
+        return Err(Error::UnsupportedName);
+    }
     Ok(())
+}
+
+/// Checks the structure of an entry of a form that is not read here (RFC 5280
+/// §4.2.1.6 and appendix A). What the value of an `otherName` has to be depends on
+/// its type and is not looked into. Of an `x400Address` only the outline is.
+fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
+    if value.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if form == Form::RegisteredId {
+        return if is_canonical_oid(value) {
+            Ok(())
+        } else {
+            Err(Error::Malformed)
+        };
+    }
+    let mut r = Reader::new(value);
+    match form {
+        // SEQUENCE { type-id OID, value [0] EXPLICIT ANY }
+        Form::Other => {
+            if !is_canonical_oid(r.read_oid()?) {
+                return Err(Error::Malformed);
+            }
+            let mut value = Reader::new(r.read_tlv(tag::context(0))?);
+            value.skip_unknown()?;
+            value.finish()?;
+        }
+        // SEQUENCE { nameAssigner [0] DirectoryString OPTIONAL,
+        //            partyName    [1] DirectoryString }
+        Form::EdiParty => {
+            let string = |der| {
+                let mut string = Reader::new(der);
+                let (tag, text) = string.read_any()?;
+                string.finish()?;
+                check_directory_string(tag, text)
+            };
+            if r.peek_tag() == Some(tag::context(0)) {
+                string(r.read_tlv(tag::context(0))?)?;
+            }
+            string(r.read_tlv(tag::context(1))?)?;
+        }
+        // SEQUENCE { SEQUENCE, SEQUENCE SIZE (1..) OF OPTIONAL,
+        //            SET SIZE (1..) OF OPTIONAL }
+        Form::X400 => {
+            r.read_sequence()?;
+            if r.peek_tag() == Some(tag::SEQUENCE) && r.read_sequence()?.is_empty() {
+                return Err(Error::Malformed);
+            }
+            if r.peek_tag() == Some(tag::SET) && r.read_set_of()?.is_empty() {
+                return Err(Error::Malformed);
+            }
+        }
+        // The caller reads these itself.
+        Form::RegisteredId | Form::Dns | Form::Ip | Form::Email | Form::Uri | Form::Directory => {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(r.finish()?)
 }
 
 /// Validates a SAN entry carried as an IA5String (dNSName, rfc822Name,
@@ -1342,8 +1441,8 @@ mod tests {
     use crate::x509::cert::build_tbs_raw;
     use crate::x509::name_constraints::{self, NameSubtrees};
     use crate::x509::{
-        AnyPrivateKey, AnyPublicKey, DistinguishedName, DnsSubtree, EmailSubtree, GeneralName,
-        HostSubtree, IpSubtree, algorithm_identifier,
+        AnyPrivateKey, AnyPublicKey, DistinguishedName, DnsSubtree, EmailSubtree, HostSubtree,
+        IpSubtree, algorithm_identifier,
     };
     use crate::x509::{cert::CaRole, extension};
     use alloc::vec;
@@ -3279,13 +3378,11 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let name = org_name(tag::UTF8_STRING, "Corp");
         let other_name = encode_context(
             0,
-            &encode_sequence(
-                &[
-                    oid_tlv(&[1, 3, 6, 1, 4, 1, 311, 20, 2, 3]),
-                    encode_context(0, &encode_tlv(tag::UTF8_STRING, b"u@corp")),
-                ]
-                .concat(),
-            ),
+            &[
+                oid_tlv(&[1, 3, 6, 1, 4, 1, 311, 20, 2, 3]),
+                encode_context(0, &encode_tlv(tag::UTF8_STRING, b"u@corp")),
+            ]
+            .concat(),
         );
         let body = [
             subtree_of(&encode_tlv(0x81, b".Example.COM"), &[]),

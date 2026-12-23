@@ -1,7 +1,7 @@
 //! PKCS#10 certification requests (CSRs).
 //!
-//! A `CertificationRequest` binds a subject name (and optional `subjectAltName`
-//! dNSNames, carried as an `extensionRequest` attribute) to a public key, signed
+//! A `CertificationRequest` binds a subject name (and an optional `subjectAltName`,
+//! carried as an `extensionRequest` attribute) to a public key, signed
 //! by the corresponding private key. A CA turns one into a certificate with
 //! [`Certificate::issue_from_csr`](super::Certificate::issue_from_csr).
 
@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::cert::parse_dns_names;
+use super::cert::{check_extensions, names_from_strings, parse_general_names};
 use super::extension::{self, Extension, GeneralName};
 use super::{AnyPublicKey, CertSigner, Error, Name, ToName, oid};
 use crate::der::{
@@ -55,7 +55,11 @@ fn attributes(exts: &[Extension]) -> Vec<u8> {
 impl CertificationRequest {
     /// Creates a CSR for `subject`, signed by `signer`. The request's public key
     /// is the signer's; `dns_names`, when non-empty, are requested as a
-    /// `subjectAltName` via an `extensionRequest` attribute.
+    /// `subjectAltName` via an `extensionRequest` attribute. As in
+    /// [`Certificate::issue_general`](super::Certificate::issue_general) an IPv4
+    /// address becomes an iPAddress entry, and an IPv6 address is refused: make a
+    /// [`GeneralName::IpV6`] for it, with
+    /// [`create_with_extensions`](Self::create_with_extensions).
     pub fn create(
         signer: &CertSigner,
         subject: &dyn ToName,
@@ -64,29 +68,39 @@ impl CertificationRequest {
         let exts = if dns_names.is_empty() {
             Vec::new()
         } else {
-            let names: Vec<GeneralName> = dns_names
-                .iter()
-                .map(|s| GeneralName::Dns((*s).into()))
-                .collect();
-            vec![extension::subject_alt_name(&names)]
+            vec![extension::subject_alt_name(&names_from_strings(dns_names))]
         };
         Self::create_with_extensions(signer, subject, &exts)
     }
 
     /// Creates a CSR for `subject` carrying an arbitrary slice of v3 extensions
     /// inside an `extensionRequest` PKCS#9 attribute (`SEQUENCE OF Extension`).
-    /// An empty slice yields a CSR with an empty `attributes [0]` field. A
-    /// subject with a character that its attribute cannot hold is an error.
+    /// An empty slice yields a CSR with an empty `attributes [0]` field.
+    ///
+    /// Not signed is what a CA would have to refuse, by the rules of
+    /// [`Certificate::issue_with_extensions`](super::Certificate::issue_with_extensions):
+    /// a subject with a character that its attribute cannot hold or with nothing
+    /// but white space, an extension that is there twice, and a `subjectAltName`
+    /// with an entry that names nobody or that a reader has to refuse. The subject
+    /// can be empty. The other extensions are the caller's own affair.
     pub fn create_with_extensions(
         signer: &CertSigner,
         subject: &dyn ToName,
         extensions: &[Extension],
     ) -> Result<Self, Error> {
+        let subject = subject.to_name()?;
+        subject.check_for_signing()?;
+        check_extensions(extensions)?;
+        Self::sign(signer, &subject, extensions)
+    }
+
+    /// Signs whatever it is given.
+    fn sign(signer: &CertSigner, subject: &Name, extensions: &[Extension]) -> Result<Self, Error> {
         let spki = signer.public_key().to_spki_der();
         let cri = encode_sequence(
             &[
                 encode_integer(&[0]), // version v1 (0)
-                subject.to_name()?.to_der().to_vec(),
+                subject.to_der().to_vec(),
                 spki,
                 attributes(extensions),
             ]
@@ -237,17 +251,25 @@ impl CertificationRequest {
         Ok(())
     }
 
-    /// The dNSName entries requested via an `extensionRequest`/`subjectAltName`
-    /// attribute, or an empty list if none.
-    pub fn subject_alt_names(&self) -> Result<Vec<String>, Error> {
-        let mut names = Vec::new();
+    /// Every name requested as a `subjectAltName`, of whatever form and in order,
+    /// or an empty list without that extension. Issuance copies all of them, so
+    /// whoever authorizes the request goes through the whole list.
+    ///
+    /// It is [`Error::UnsupportedName`] if there is an entry that [`GeneralName`]
+    /// cannot express, such as an `otherName`, whether or not the extension is
+    /// critical. [`extension_requests`](Self::extension_requests) gives the
+    /// encoded value then.
+    pub fn requested_alt_names(&self) -> Result<Vec<GeneralName>, Error> {
+        // All of the request is read first, so that no error about a name hides a
+        // second `subjectAltName` after this one.
+        let mut names = None;
         self.walk_extension_requests(|eid, _critical, value| {
             if eid == oid::SUBJECT_ALT_NAME {
-                parse_dns_names(value, &mut names)?;
+                names = Some(value.to_vec());
             }
             Ok(())
         })?;
-        Ok(names)
+        names.map_or(Ok(Vec::new()), |value| parse_general_names(&value))
     }
 
     /// Returns every v3 extension this CSR requests via its
@@ -304,6 +326,10 @@ mod tests {
     use crate::rng::HmacDrbg;
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
 
+    fn dns(name: &str) -> GeneralName {
+        GeneralName::Dns(name.into())
+    }
+
     fn ec_signer_key() -> BoxedEcdsaPrivateKey {
         let mut rng = HmacDrbg::<Sha256>::new(b"csr-test", b"nonce", &[]);
         BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap()
@@ -327,8 +353,8 @@ mod tests {
         // Fields parse back, signature verifies.
         assert_eq!(csr.subject().unwrap(), subject.to_name().unwrap());
         assert_eq!(
-            csr.subject_alt_names().unwrap(),
-            ["csr.example", "www.csr.example"]
+            csr.requested_alt_names().unwrap(),
+            [dns("csr.example"), dns("www.csr.example")]
         );
         assert!(matches!(csr.public_key().unwrap(), AnyPublicKey::Ecdsa(_)));
         csr.verify_self_signed().unwrap();
@@ -374,7 +400,7 @@ mod tests {
         let bad = CertificationRequest::from_der(bad).unwrap();
         assert!(matches!(bad.subject(), Err(Error::Malformed)));
         assert!(matches!(bad.public_key(), Err(Error::Malformed)));
-        assert!(matches!(bad.subject_alt_names(), Err(Error::Malformed)));
+        assert!(matches!(bad.requested_alt_names(), Err(Error::Malformed)));
         assert!(bad.verify_self_signed().is_err());
         // The untouched request still parses.
         CertificationRequest::from_der(der)
@@ -431,10 +457,9 @@ mod tests {
         let csr = CertificationRequest::create_with_extensions(&signer, &subject, &exts).unwrap();
         csr.verify_self_signed().unwrap();
 
-        // SANs still surface via the legacy accessor.
         assert_eq!(
-            csr.subject_alt_names().unwrap(),
-            ["ext-csr.example", "alt.example"]
+            csr.requested_alt_names().unwrap(),
+            [dns("ext-csr.example"), dns("alt.example")]
         );
         // The full extension list comes back, byte-for-byte, in order.
         let got = csr.extension_requests().unwrap();
@@ -461,11 +486,15 @@ mod tests {
                     value: alloc::vec![5, 0],
                 })
                 .collect();
-            let name = DistinguishedName::common_name("many");
+            let name = DistinguishedName::common_name("many").to_name().unwrap();
             let signer = CertSigner::Ecdsa(&key);
-            let csr = CertificationRequest::create_with_extensions(&signer, &name, &exts).unwrap();
+            let csr = CertificationRequest::sign(&signer, &name, &exts).unwrap();
+            // Whoever asks is held to the defect, not to the bound.
+            let created = CertificationRequest::create_with_extensions(&signer, &name, &exts);
+            let repeats = ids[1..].contains(&ids[0]);
+            assert_eq!(created.err(), repeats.then_some(Error::Malformed));
             let count = csr.extension_requests().map(|exts| exts.len());
-            assert_eq!(csr.subject_alt_names().err(), count.err());
+            assert_eq!(csr.requested_alt_names().err(), count.err());
             count
         };
         let ids: Vec<u64> = (0..65).collect();
@@ -484,19 +513,149 @@ mod tests {
     /// disagree on the names requested.
     #[test]
     fn csr_rejects_duplicate_requested_extension() {
-        use crate::x509::extension::{GeneralName, subject_alt_name};
+        use crate::x509::extension::subject_alt_name;
         let key = ec_signer_key();
-        let csr = CertificationRequest::create_with_extensions(
-            &CertSigner::Ecdsa(&key),
-            &DistinguishedName::common_name("dup"),
-            &[
-                subject_alt_name(&[GeneralName::Dns("a.example".into())]),
-                subject_alt_name(&[GeneralName::Dns("b.example".into())]),
-            ],
-        )
-        .unwrap();
-        assert!(matches!(csr.extension_requests(), Err(Error::Malformed)));
-        assert!(matches!(csr.subject_alt_names(), Err(Error::Malformed)));
+        let signer = CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("dup").to_name().unwrap();
+        let second = subject_alt_name(&[dns("b.example")]);
+        // One that cannot be read does not hide that there is another.
+        let foreign = Extension {
+            value: encode_sequence(&encode_tlv(0x88, &[0x2b, 6, 1])),
+            ..second.clone()
+        };
+        for first in [subject_alt_name(&[dns("a.example")]), foreign] {
+            let exts = [first, second.clone()];
+            let csr = CertificationRequest::sign(&signer, &name, &exts).unwrap();
+            csr.verify_self_signed().unwrap();
+            assert_eq!(csr.extension_requests(), Err(Error::Malformed));
+            assert_eq!(csr.requested_alt_names(), Err(Error::Malformed));
+            assert_eq!(
+                CertificationRequest::create_with_extensions(&signer, &name, &exts),
+                Err(Error::Malformed)
+            );
+        }
+    }
+
+    fn issue(signer: &CertSigner, csr: &CertificationRequest) -> Result<Certificate, Error> {
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        );
+        let issuer = DistinguishedName::common_name("Issuing CA");
+        Certificate::issue_from_csr(signer, &issuer, csr, &validity, 7, false)
+    }
+
+    /// What the CA is shown is what it certifies, down to the bytes: names of
+    /// every form, in their order, twice if they are there twice.
+    #[test]
+    fn a_certificate_has_the_names_of_the_request() {
+        let key = ec_signer_key();
+        let signer = CertSigner::Ecdsa(&key);
+        let atv = |arcs: &[u64], text: &str| {
+            encode_sequence(
+                &[oid_tlv(arcs), encode_tlv(tag::UTF8_STRING, text.as_bytes())].concat(),
+            )
+        };
+        let rdn = [atv(oid::COMMON_NAME, "x"), atv(oid::ORGANIZATION, "Corp")].concat();
+        let directory = Name::from_der(&encode_sequence(&encode_tlv(tag::SET, &rdn))).unwrap();
+        let names = [
+            dns("Host.Example."),
+            GeneralName::IpV6(core::net::Ipv6Addr::LOCALHOST.octets()),
+            GeneralName::Email("a@host.example".into()),
+            dns("host.example"),
+            GeneralName::DirectoryName(directory),
+            GeneralName::Uri("https://host.example/".into()),
+            GeneralName::IpV4([10, 0, 0, 1]),
+            dns("host.example"),
+        ];
+        let mut san = extension::subject_alt_name(&names);
+        for (subject, critical) in [
+            (DistinguishedName::new(), true),
+            (DistinguishedName::common_name("host"), false),
+        ] {
+            // Whether it is critical is decided by the certificate.
+            san.critical = !critical;
+            let exts = core::slice::from_ref(&san);
+            let csr =
+                CertificationRequest::create_with_extensions(&signer, &subject, exts).unwrap();
+            assert_eq!(csr.requested_alt_names().unwrap(), names);
+            let extensions = issue(&signer, &csr).unwrap().extensions().unwrap();
+            let issued = extensions.iter().find(|e| e.oid == san.oid).unwrap();
+            assert_eq!(issued.value, san.value);
+            assert_eq!(issued.critical, critical);
+        }
+        let hosts = ["10.0.0.1", "host.example"];
+        let csr = CertificationRequest::create(&signer, &DistinguishedName::new(), &hosts).unwrap();
+        assert_eq!(
+            csr.requested_alt_names().unwrap(),
+            [GeneralName::IpV4([10, 0, 0, 1]), dns("host.example")]
+        );
+        issue(&signer, &csr).unwrap();
+    }
+
+    /// Nobody signs a request with names that a CA has to refuse. If somebody else
+    /// did, they are not left out without a word.
+    #[test]
+    fn a_name_that_no_ca_takes_is_not_requested() {
+        let key = ec_signer_key();
+        let signer = CertSigner::Ecdsa(&key);
+        let subject = DistinguishedName::common_name("x").to_name().unwrap();
+        for bad in [
+            "",
+            " ",
+            "::1",
+            "a..b",
+            "10.1",
+            "010.0.0.1",
+            "b\u{fc}cher.example",
+        ] {
+            let refused = CertificationRequest::create(&signer, &subject, &["a.example", bad]);
+            assert_eq!(refused, Err(Error::Malformed), "{bad:?}");
+        }
+        let san = |entries: &[Vec<u8>]| Extension {
+            oid: oid::SUBJECT_ALT_NAME.to_vec(),
+            critical: false,
+            value: encode_sequence(&entries.concat()),
+        };
+        let blank = encode_sequence(&encode_tlv(
+            tag::SET,
+            &encode_sequence(&[oid_tlv(oid::COMMON_NAME), encode_tlv(0x0c, &[])].concat()),
+        ));
+        let foreign = encode_tlv(0x88, &[0x2b, 6, 1]);
+        for (ext, signed, read) in [
+            (san(&[]), false, Some(Error::Malformed)),
+            // Others can read it.
+            (
+                san(&[dns("a.example").to_der(), foreign.clone()]),
+                true,
+                Some(Error::UnsupportedName),
+            ),
+            (
+                san(&[foreign, dns("").to_der()]),
+                false,
+                Some(Error::Malformed),
+            ),
+            (san(&[encode_tlv(0xa4, &blank)]), false, None),
+        ] {
+            let exts = core::slice::from_ref(&ext);
+            let created = CertificationRequest::create_with_extensions(&signer, &subject, exts);
+            assert_eq!(created.is_ok(), signed, "{ext:02x?}");
+            let csr = CertificationRequest::sign(&signer, &subject, exts).unwrap();
+            assert_eq!(csr.requested_alt_names().err(), read, "{ext:02x?}");
+            assert_eq!(
+                issue(&signer, &csr).err(),
+                Some(read.unwrap_or(Error::Malformed))
+            );
+        }
+
+        // A subject that is there and names nobody, beside a host.
+        let blank = Name::from_der(&blank).unwrap();
+        let hosts = ["a.example"];
+        assert!(CertificationRequest::create(&signer, &blank, &hosts).is_err());
+        let exts = [extension::subject_alt_name(&names_from_strings(&hosts))];
+        let csr = CertificationRequest::sign(&signer, &blank, &exts).unwrap();
+        assert_eq!(csr.subject().unwrap(), blank);
+        assert_eq!(issue(&signer, &csr).err(), Some(Error::Malformed));
     }
 
     /// F4 / F5: the `extensionRequest` attribute is read as strictly as a
@@ -539,7 +698,10 @@ mod tests {
             CertificationRequest::from_der(der).unwrap()
         };
         let clean = build(&[], &[], &[], &[]);
-        assert_eq!(clean.subject_alt_names().unwrap(), ["strict.example"]);
+        assert_eq!(
+            clean.requested_alt_names().unwrap(),
+            [dns("strict.example")]
+        );
         assert_eq!(
             clean.extension_requests().unwrap(),
             core::slice::from_ref(&san)
@@ -559,7 +721,7 @@ mod tests {
         // A NULL after extnValue inside the Extension SEQUENCE.
         let junk = build(&[], &encode_null(), &[], &[]);
         assert!(junk.extension_requests().is_err());
-        assert!(junk.subject_alt_names().is_err());
+        assert!(junk.requested_alt_names().is_err());
         // Junk after the last Extension inside the Extensions SEQUENCE.
         assert!(
             build(&[], &[], &encode_null(), &[])

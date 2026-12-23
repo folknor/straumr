@@ -3104,16 +3104,16 @@ mod tests {
     // ---- unsupported subtree forms -----------------------------------------
 
     /// A raw `otherName` GeneralName (`[0]`, constructed): a UPN-style
-    /// `SEQUENCE { type-id OID, value [0] EXPLICIT UTF8String }`.
+    /// `IMPLICIT SEQUENCE { type-id OID, value [0] EXPLICIT UTF8String }`.
     fn other_name_tlv(value: &str) -> Vec<u8> {
-        use crate::der::{encode_context, encode_sequence, encode_string, oid_tlv, tag};
+        use crate::der::{encode_context, encode_string, oid_tlv, tag};
         // Microsoft UPN 1.3.6.1.4.1.311.20.2.3.
         let body = [
             oid_tlv(&[1, 3, 6, 1, 4, 1, 311, 20, 2, 3]),
             encode_context(0, &encode_string(tag::UTF8_STRING, value)),
         ]
         .concat();
-        encode_context(0, &encode_sequence(&body))
+        encode_context(0, &body)
     }
 
     /// A raw `subjectAltName` extension from pre-encoded GeneralName TLVs.

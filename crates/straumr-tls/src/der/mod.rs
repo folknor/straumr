@@ -176,7 +176,8 @@ impl<'a> Reader<'a> {
     /// as the LENGTH and assign a different element boundary than a conformant
     /// parser would - and `read_element` hands those boundaries straight to
     /// signature verification. No ASN.1 structure this crate supports uses a
-    /// tag number ≥ 31, so the form is rejected outright.
+    /// tag number ≥ 31, so the form is rejected outright. Only
+    /// [`skip_unknown`](Self::skip_unknown) takes it.
     fn read_tag(&mut self) -> Result<u8, Error> {
         let tag = self.read_u8()?;
         // DER has no end-of-contents marker. Universal tag 15 is reserved.
@@ -317,6 +318,28 @@ impl<'a> Reader<'a> {
         Ok(&start[..header + len])
     }
 
+    /// Reads past one element of a type that is not known here, such as the value
+    /// of an `otherName`. So its tag number can be 31 or more, in as many octets
+    /// as it takes and no more (X.690 §8.1.2.4).
+    pub(crate) fn skip_unknown(&mut self) -> Result<(), Error> {
+        if self.peek_tag().is_some_and(|tag| tag & 0x1f == 0x1f) {
+            self.read_u8()?;
+            let mut octet = self.read_u8()?;
+            // A leading zero, or a number that fits the first octet.
+            if octet == 0x80 || octet < 0x1f {
+                return Err(Error::Malformed);
+            }
+            while octet & 0x80 != 0 {
+                octet = self.read_u8()?;
+            }
+        } else {
+            self.read_tag()?;
+        }
+        let len = self.read_length()?;
+        self.take(len)?;
+        Ok(())
+    }
+
     /// Succeeds only if all input has been consumed.
     pub fn finish(self) -> Result<(), Error> {
         if self.data.is_empty() {
@@ -400,6 +423,34 @@ mod tests {
         assert_eq!(encode_integer(&[0x80]), vec![0x02, 0x02, 0x00, 0x80]);
         // Leading zeros are stripped.
         assert_eq!(encode_integer(&[0x00, 0x00, 0x2a]), vec![0x02, 0x01, 0x2a]);
+    }
+
+    /// Where the type is unknown a high tag number is one element like any other,
+    /// in its one encoding.
+    #[test]
+    fn skips_an_element_of_any_tag() {
+        for good in [
+            &[0x05u8, 0][..],
+            &[0x9f, 0x1f, 0],
+            &[0xbf, 0x81, 0x00, 2, 5, 0],
+        ] {
+            let mut r = Reader::new(good);
+            assert_eq!(r.skip_unknown(), Ok(()), "{good:02x?}");
+            assert!(r.is_empty());
+        }
+        for bad in [
+            &[][..],
+            &[0x00, 0],
+            &[0x9f],
+            &[0x9f, 0x1e, 0],
+            &[0x9f, 0x80, 0x1f, 0],
+            &[0x9f, 0x81],
+            &[0x9f, 0x1f],
+            &[0x9f, 0x1f, 1],
+            &[0x9f, 0x1f, 0x80, 0, 0],
+        ] {
+            assert!(Reader::new(bad).skip_unknown().is_err(), "{bad:02x?}");
+        }
     }
 
     #[test]

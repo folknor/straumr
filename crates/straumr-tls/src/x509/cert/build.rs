@@ -13,31 +13,34 @@ use crate::x509::{
 };
 use crate::x509::{extension, oid};
 
-/// Translates the legacy `(is_ca, sans)` shape into a fresh [`Extension`]
-/// vector: critical basicConstraints + (when non-empty) non-critical
-/// subjectAltName. Each `sans` string is auto-routed to the correct
-/// GeneralName variant by shape: an IPv4 dotted-quad becomes iPAddress
-/// (`[7]` 4-byte form); any other string goes into dNSName (`[2]`). IPv6
-/// strings require the explicit `GeneralName::IpV6` form via a caller
-/// that builds extensions directly - this helper handles only IPv4 and
-/// hostnames because that's what the existing `&[&str]` callers use.
-pub(crate) fn legacy_extensions(is_ca: bool, sans: &[&str]) -> Vec<Extension> {
-    let mut v = Vec::new();
-    v.push(extension::basic_constraints(is_ca, None));
-    if !sans.is_empty() {
-        let names: Vec<GeneralName> = sans
-            .iter()
-            .map(|s| {
-                if let Some(v4) = parse_ipv4(s) {
-                    GeneralName::IpV4(v4)
-                } else {
-                    GeneralName::Dns((*s).into())
-                }
-            })
-            .collect();
-        v.push(extension::subject_alt_name(&names));
+/// The names behind the `dns_names` of certificates and requests: an IPv4
+/// dotted-quad is an iPAddress, and any other string a dNSName. An IPv6 address
+/// is refused later as the dNSName it is not. It takes a
+/// [`GeneralName::IpV6`] from a caller who builds the extension.
+pub(in crate::x509) fn names_from_strings(names: &[&str]) -> Vec<GeneralName> {
+    names
+        .iter()
+        .map(|name| match parse_ipv4(name) {
+            Some(ip) => GeneralName::IpV4(ip),
+            None => GeneralName::Dns((*name).into()),
+        })
+        .collect()
+}
+
+/// A critical basicConstraints and, if there are `names`, a non-critical
+/// subjectAltName.
+fn basic_extensions(is_ca: bool, names: &[GeneralName]) -> Vec<Extension> {
+    let mut extensions = alloc::vec![extension::basic_constraints(is_ca, None)];
+    if !names.is_empty() {
+        extensions.push(extension::subject_alt_name(names));
     }
-    v
+    extensions
+}
+
+/// [`basic_extensions`] for names given as strings.
+#[cfg(test)]
+pub(crate) fn legacy_extensions(is_ca: bool, sans: &[&str]) -> Vec<Extension> {
+    basic_extensions(is_ca, &names_from_strings(sans))
 }
 
 /// Encodes the `[3] Extensions` field for an arbitrary slice of extensions.
@@ -76,12 +79,29 @@ pub(crate) fn build_tbs_raw(
     Ok(encode_sequence(&body))
 }
 
+/// Refuses to sign, in a certificate or a request, an extension that comes twice
+/// (RFC 5280 §4.2) and a `subjectAltName` with an entry that is malformed or
+/// names nobody (§4.2.1.6). It gives the `subjectAltName` if there is one.
+pub(in crate::x509) fn check_extensions(
+    extensions: &[Extension],
+) -> Result<Option<&Extension>, Error> {
+    let mut seen = BTreeSet::new();
+    if !extensions.iter().all(|e| seen.insert(e.oid.as_slice())) {
+        return Err(Error::Malformed);
+    }
+    let names = extensions.iter().find(|e| e.oid == oid::SUBJECT_ALT_NAME);
+    if let Some(names) = names {
+        SubjectAltNames::check_for_signing(&names.value)?;
+    }
+    Ok(names)
+}
+
 /// What this crate and other strict readers refuse a certificate for is not
 /// signed: no issuer, no positive serial number (RFC 5280 §4.1.2.2 and
-/// §4.1.2.4), an extension that comes twice (§4.2), a `subjectAltName` with an
-/// entry that is malformed or names nobody (§4.2.1.6), and an empty subject
+/// §4.1.2.4), what [`check_extensions`] refuses, and an empty subject
 /// unless a critical `subjectAltName` is in its place and it is of nobody who
-/// signs certificates or CRLs (§4.1.2.6).
+/// signs certificates or CRLs (§4.1.2.6). Neither is a name that is blank,
+/// although it can be read.
 ///
 /// Extensions are read no further than that. Beside an empty subject those that
 /// say what the key may sign have to be readable, since the answer hangs on them.
@@ -91,19 +111,16 @@ fn check_identity(
     serial: u64,
     extensions: &[Extension],
 ) -> Result<(), Error> {
-    let mut seen = BTreeSet::new();
-    let unique = extensions.iter().all(|e| seen.insert(e.oid.as_slice()));
-    if serial == 0 || issuer.is_empty() || !unique {
+    if serial == 0 || issuer.is_empty() {
         return Err(Error::Malformed);
     }
-    let find = |oid: &[u64]| extensions.iter().find(|e| e.oid == oid);
-    let names = find(oid::SUBJECT_ALT_NAME);
-    if let Some(names) = names {
-        SubjectAltNames::check_for_issuing(&names.value)?;
-    }
+    issuer.check_for_signing()?;
+    subject.check_for_signing()?;
+    let names = check_extensions(extensions)?;
     if !subject.is_empty() {
         return Ok(());
     }
+    let find = |oid: &[u64]| extensions.iter().find(|e| e.oid == oid);
     if !names.is_some_and(|names| names.critical) {
         return Err(Error::Malformed);
     }
@@ -121,10 +138,10 @@ fn check_identity(
     Ok(())
 }
 
-/// [`legacy_extensions`] for this subject: `subjectAltName` is critical if
+/// [`basic_extensions`] for this subject: `subjectAltName` is critical if
 /// nothing else names it (RFC 5280 §4.2.1.6).
-fn default_extensions(subject: &Name, is_ca: bool, sans: &[&str]) -> Vec<Extension> {
-    let mut extensions = legacy_extensions(is_ca, sans);
+fn default_extensions(subject: &Name, is_ca: bool, names: &[GeneralName]) -> Vec<Extension> {
+    let mut extensions = basic_extensions(is_ca, names);
     if subject.is_empty() {
         for extension in &mut extensions {
             extension.critical |= extension.oid == oid::SUBJECT_ALT_NAME;
@@ -278,7 +295,7 @@ impl Certificate {
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
         let subject = subject.to_name()?;
-        let exts = default_extensions(&subject, is_ca, dns_names);
+        let exts = default_extensions(&subject, is_ca, &names_from_strings(dns_names));
         Self::issue_under(
             signer,
             &issuer.to_name()?,
@@ -293,16 +310,18 @@ impl Certificate {
     /// Issues a certificate carrying an arbitrary slice of v3 extensions.
     ///
     /// This is the broadest entry point - every other `issue_*` helper is
-    /// either a wrapper around it ([`issue_general`](Self::issue_general)
-    /// translates `is_ca`/`dns_names` into a default extension vector and
-    /// calls into here) or a thin RSA-only convenience.
+    /// the same with default extensions ([`issue_general`](Self::issue_general)
+    /// makes them from `is_ca` and `dns_names`) or a thin RSA-only convenience.
     ///
     /// Issuing is [`Error::Malformed`] or a DER error, here as in the others
-    /// and in [`prepare`](Self::prepare), if verifiers would have to refuse the
-    /// certificate for who it is about:
+    /// and in [`prepare`](Self::prepare), if the certificate does not say who it
+    /// is about as it has to. Verifiers would refuse nearly all of these:
     ///
     /// - The serial number is zero, the issuer is empty, or a name has a
     ///   character that it cannot hold.
+    /// - The issuer, the subject or a `directoryName` has attributes and nothing
+    ///   but white space in them, or a
+    ///   [`DistinguishedName`](crate::x509::DistinguishedName) has one such part. Verifiers may let that pass.
     /// - The subject is empty and no critical `subjectAltName` takes its place.
     ///   For a CA, or whoever may sign certificates or CRLs by the `keyUsage`,
     ///   nothing takes its place.
@@ -429,10 +448,17 @@ impl Certificate {
     /// Issues a certificate from a verified PKCS#10 [`CertificationRequest`].
     ///
     /// The CSR's self-signature is checked first; the new certificate takes its
-    /// complete subject, public key, and `subjectAltName` dNSNames from the
-    /// request. The caller must authorize all of that: every one of the
+    /// complete subject, public key, and every entry of the `subjectAltName` from
+    /// the request. The caller must authorize all of that: every one of the
     /// [`Name::attributes`] of [`CertificationRequest::subject`] and of the
-    /// [`subject_alt_names`](CertificationRequest::subject_alt_names).
+    /// [`requested_alt_names`](CertificationRequest::requested_alt_names). It fails
+    /// if that list cannot be given, as for an `otherName`.
+    ///
+    /// The other extensions are not the requester's: `basicConstraints` says what
+    /// `is_ca` does, without a path length, and nothing else that is requested is
+    /// taken over, a restriction of a CA included. The `subjectAltName` is critical
+    /// if the subject is empty and only then. To issue with other extensions, use
+    /// [`issue_with_extensions`](Self::issue_with_extensions).
     pub fn issue_from_csr(
         signer: &CertSigner,
         issuer: &dyn ToName,
@@ -444,9 +470,7 @@ impl Certificate {
         csr.verify_self_signed()?;
         let subject = csr.subject()?;
         let subject_key = csr.public_key()?;
-        let sans = csr.subject_alt_names()?;
-        let san_refs: Vec<&str> = sans.iter().map(alloc::string::String::as_str).collect();
-        let extensions = default_extensions(&subject, is_ca, &san_refs);
+        let extensions = default_extensions(&subject, is_ca, &csr.requested_alt_names()?);
         Self::issue_under(
             signer,
             &issuer.to_name()?,
@@ -558,7 +582,7 @@ mod tests {
     /// either. Beyond that the names are the caller's.
     #[test]
     fn a_san_names_somebody() {
-        use crate::der::{encode_string, encode_tlv, oid_tlv, tag};
+        use crate::der::{encode_oid, encode_string, encode_tlv, oid_tlv, tag};
         use GeneralName::{Dns, Email, IpV6, Uri};
         use alloc::string::String;
         let key = crate::test_util::p384_key(b"san");
@@ -632,26 +656,44 @@ mod tests {
         let postal_address = rdn(&[2, 5, 4, 16], encode_sequence(&line));
         let directory = |rdns: &[u8]| encode_tlv(0xa4, &encode_sequence(rdns));
         let id = [&[0x69, 0x83][..], &[0xff; 17], &[0x7f]].concat();
-        for (entry, plain, critical) in [
-            (
-                encode_tlv(0x88, &[0x2b, 6, 1]),
-                Ok(()),
-                Err(Error::Malformed),
-            ),
-            (encode_tlv(0x88, &id), Ok(()), Err(Error::Malformed)),
-            (
-                directory(&postal_address),
-                Err(Error::UnsupportedName),
-                Err(Error::UnsupportedName),
-            ),
-        ] {
-            for (is_critical, expected) in [(false, plain), (true, critical)] {
+        // Forms by their type, with a value beside an `otherName`'s OID.
+        let type_id = [6, 3, 0x2a, 3, 4];
+        let other = |value: &[u8]| encode_tlv(0xa0, &[&type_id[..], value].concat());
+        let party = |value: &[u8]| encode_tlv(0xa5, value);
+        // The type "a" with the value "b", and the common name "x".
+        let domain_defined = [0x30, 8, 0x30, 6, 0x13, 1, b'a', 0x13, 1, b'b'];
+        let extended = [0x31, 10, 0x30, 8, 0x80, 1, 1, 0xa1, 3, 0x13, 1, b'x'];
+        let unread = [
+            encode_tlv(0x88, &[0x2b, 6, 1]),
+            encode_tlv(0x88, &id),
+            other(&[0xa0, 3, tag::UTF8_STRING, 1, b'x']),
+            // Its type can have a tag number that nothing here uses.
+            other(&[0xa0, 3, 0x9f, 0x1f, 0]),
+            encode_tlv(0xa0, &[&encode_oid(&id)[..], &[0xa0, 2, 5, 0]].concat()),
+            encode_tlv(0xa3, &[0x30, 0]),
+            encode_tlv(0xa3, &[&[0x30, 0][..], &domain_defined, &extended].concat()),
+            party(&[0xa1, 3, tag::UTF8_STRING, 1, b'x']),
+            party(&[0xa0, 3, 0x13, 1, b'x', 0xa1, 4, 0x1e, 2, 0, b'x']),
+        ]
+        .map(|entry| (entry, Ok(())));
+        let unread_value = (directory(&postal_address), Err(Error::UnsupportedName));
+        for (entry, plain) in unread.into_iter().chain([unread_value]) {
+            for (is_critical, expected) in [(false, plain), (true, Err(Error::UnsupportedName))] {
                 let san = raw(is_critical, core::slice::from_ref(&entry));
                 assert!(issue(core::slice::from_ref(&san)).is_ok(), "{entry:02x?}");
                 assert_eq!(read(&san), expected, "{entry:02x?}");
-                // It hides nothing that comes after it.
-                let hiding = raw(is_critical, &[entry.clone(), Dns(String::new()).to_der()]);
-                assert!(issue(&[hiding]).is_err());
+                // It hides nothing that is wrong on either side of it.
+                let bad = Dns(String::new()).to_der();
+                for entries in [[entry.clone(), bad.clone()], [bad, entry.clone()]] {
+                    let hiding = raw(is_critical, &entries);
+                    assert_eq!(read(&hiding), Err(Error::Malformed));
+                    assert_eq!(issue(&[hiding]).err(), Some(Error::Malformed));
+                }
+                let mut trailing = san;
+                trailing.value.extend([5, 0]);
+                let expected = Error::Der(crate::der::Error::TrailingData);
+                assert_eq!(read(&trailing), Err(expected));
+                assert_eq!(issue(&[trailing]).err(), Some(expected));
             }
         }
         let empty_rdn = encode_tlv(tag::SET, &[]);
@@ -659,14 +701,49 @@ mod tests {
             directory(&[&postal_address[..], &empty_rdn].concat()),
             directory(&[&empty_rdn[..], &postal_address].concat()),
             encode_tlv(0x88, &[0x2b, 0x80, 1]),
-            encode_tlv(0x88, &[]),
-            encode_tlv(0xa0, &[]),
+            encode_tlv(0xa0, &[0xff]),
+            encode_tlv(0xa0, &[6, 2, 0x2b, 0x80, 0xa0, 2, 5, 0]),
+            encode_tlv(0xa0, &[0x30, 9, 6, 3, 0x2a, 3, 4, 0xa0, 2, 5, 0]),
+            other(&[]),
+            other(&[0xa0, 0]),
+            other(&[0xa0, 4, 5, 0, 5, 0]),
+            other(&[0xa0, 2, 5, 0, 5, 0]),
+            other(&[0xa1, 2, 5, 0]),
+            encode_tlv(0xa3, &[5, 0]),
+            encode_tlv(0xa3, &[0x30, 0, 0x30, 0]),
+            encode_tlv(0xa3, &[0x30, 0, 0x31, 0]),
+            encode_tlv(0xa3, &[0x30, 0, 5, 0]),
+            party(&[0x30, 0]),
+            party(&[0xa1, 3, tag::PRINTABLE_STRING, 1, 0]),
+            // U+1F600 is beyond the plane that a BMPString has.
+            party(&[0xa1, 6, 0x1e, 4, 0xd8, 0x3d, 0xde, 0]),
+            party(&[0xa0, 3, tag::UTF8_STRING, 1, b'x']),
+            party(&[0xa1, 2, 5, 0]),
+            party(&[0xa1, 2, tag::UTF8_STRING, 0]),
+            party(&[0xa1, 3, tag::UTF8_STRING, 1, 0xff]),
+            party(&[0xa1, 3, tag::IA5_STRING, 1, b'x']),
+            party(&[0xa1, 3, tag::UTF8_STRING, 1, b'x', 5, 0]),
         ] {
-            assert!(
-                issue(&[raw(false, core::slice::from_ref(&bad))]).is_err(),
-                "{bad:02x?}"
-            );
+            for is_critical in [false, true] {
+                let san = raw(is_critical, core::slice::from_ref(&bad));
+                let refused = read(&san).unwrap_err();
+                assert_ne!(refused, Error::UnsupportedName, "{bad:02x?}");
+                assert_eq!(issue(&[san]).err(), Some(refused), "{bad:02x?}");
+            }
         }
+        for form in [0xa0, 0x81, 0x82, 0xa3, 0xa5, 0x86, 0x87, 0x88] {
+            for is_critical in [false, true] {
+                let san = raw(is_critical, &[encode_tlv(form, &[])]);
+                assert_eq!(read(&san), Err(Error::Malformed), "{form:02x}");
+                assert_eq!(issue(&[san]).err(), Some(Error::Malformed), "{form:02x}");
+            }
+        }
+
+        // It can be read and names nobody.
+        let blank = cn(" ").to_der();
+        let san = raw(false, &[encode_tlv(0xa4, &blank)]);
+        assert_eq!(read(&san), Ok(()));
+        assert_eq!(issue(&[san]).err(), Some(Error::Malformed));
 
         let trailing = [encode_sequence(&postal_address), crate::der::encode_null()].concat();
         let san = raw(false, &[encode_tlv(0xa4, &trailing)]);
@@ -739,7 +816,42 @@ mod tests {
         let mut san = extension::subject_alt_name(&[GeneralName::Dns("host.example".into())]);
         assert!(issue(&ca, &empty, 1, core::slice::from_ref(&san)).is_err());
         san.critical = true;
-        issue(&ca, &empty, 1, core::slice::from_ref(&san)).unwrap();
+        let san = core::slice::from_ref(&san);
+        issue(&ca, &empty, 1, san).unwrap();
+
+        // A blank name is no empty one, so nothing takes its place. One that was
+        // read is no better than one that would be written.
+        assert!(issue(&ca, &cn(""), 1, san).is_err());
+        assert!(issue(&ca, &cn("leaf").with_organization(" "), 1, san).is_err());
+        let blank = Name::from_der(&cn("").to_der()).unwrap();
+        let ca = ca.to_name().unwrap();
+        for (issuer, subject) in [(&ca, &blank), (&blank, &ca)] {
+            let issued = Certificate::issue_with_extensions(
+                &signer, issuer, subject, &public, &validity, 1, san,
+            );
+            assert_eq!(issued.err(), Some(Error::Malformed));
+            let algorithm = SignatureAlgId::EcdsaSha384;
+            let prepared =
+                Certificate::prepare(algorithm, issuer, subject, &public, &validity, 1, san);
+            assert_eq!(prepared.err(), Some(Error::Malformed));
+        }
+        // It is still read.
+        let algorithm = signer.algorithm_identifier();
+        let spki = public.to_spki_der();
+        let tbs = build_tbs_raw(
+            1,
+            blank.to_der(),
+            blank.to_der(),
+            &validity,
+            &spki,
+            &algorithm,
+            &[],
+        )
+        .unwrap();
+        let der = encode_sequence(&[tbs, algorithm, encode_bit_string(&[1])].concat());
+        let read = Certificate::parse_der(&der).unwrap();
+        assert_eq!(read.check_well_formed(), Ok(()));
+        assert_eq!(read.subject().unwrap(), blank);
     }
 
     /// A CA whose name this crate would not write itself keeps it in all that is

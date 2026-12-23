@@ -10,8 +10,9 @@ use super::extension::{ExtendedKeyUsage, KeyPurpose, KeyUsage};
 pub use build::PreparedCertificate;
 #[cfg(test)]
 pub(crate) use build::{build_tbs_raw, legacy_extensions};
+pub(super) use build::{check_extensions, names_from_strings};
 pub use parse::SanIp;
-pub(super) use parse::parse_dns_names;
+pub(super) use parse::parse_general_names;
 pub(crate) use parse::{
     CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames,
 };
