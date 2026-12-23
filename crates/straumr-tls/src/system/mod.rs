@@ -51,7 +51,8 @@ pub(crate) use path::judge;
 ///
 /// On other systems the installed roots are read once, honoring
 /// `SSL_CERT_FILE` and `SSL_CERT_DIR`, and the built-in verifier checks the
-/// chain.
+/// chain. A program with raised privileges, which must not take these from
+/// whoever starts it, uses [`from_sources`](Self::from_sources).
 ///
 /// To reach a server whose certificate is for another name, follow
 /// `system_trust` with

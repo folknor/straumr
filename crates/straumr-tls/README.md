@@ -147,6 +147,15 @@ or `gzip`, on your own ureq dependency.
 of the key exchange and whether there was a HelloRetryRequest. Which groups
 are used is described in [HANDSHAKE.md](HANDSHAKE.md#key-exchange).
 
+What ureq has settings for itself, its `tls_config`, is not read: neither roots nor a switch
+for verification in there change anything here.
+
+A response body without a length ends with the server's close_notify. If the connection is
+cut before that, reading the body fails, also where ureq over another TLS would take it for
+complete. An error after the first bytes of an answer has the kind `Other` instead of
+`UnexpectedEof`, `ConnectionReset` or `ConnectionAborted` for that reason. `Error::of` and
+`transport_error` still tell what it was.
+
 A TLS failure arrives as `ureq::Error::Io`, and a timeout of ureq as its own:
 
 ```rust
@@ -230,6 +239,10 @@ of the two variables names a source. Use
 `configured()` for the union of all enabled sources, which is an error if it
 holds no root. Each certificate counts once across sources. Adding a bundle
 that contains only roots already in the store succeeds and adds zero roots.
+
+The two variables count in a program with raised privileges (setuid) as well, where
+OpenSSL passes over them. Whoever starts it says with them whom it trusts. Such a program
+names its sources itself, with `add_native_roots_from` or `SystemTrust::from_sources`.
 
 None of these stores knows what Windows or macOS trusts or distrusts. A root
 installed only in the Windows certificate store or the macOS keychain is missing

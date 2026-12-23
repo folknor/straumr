@@ -425,4 +425,8 @@ impl PathVerifier for Verifier {
             Ok(alloc::vec![evaluated(&trust)?])
         }
     }
+
+    fn supplied(&self, cert: &[u8]) -> bool {
+        self.0.iter().any(|extra| extra.der == cert)
+    }
 }

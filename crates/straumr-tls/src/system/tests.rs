@@ -697,6 +697,88 @@ fn system_self_signed_server() {
     assert!(ask(&chain, "elsewhere", &[&cert]).is_err());
 }
 
+/// A self-signed server whose certificate says CA, as those of `openssl req -x509` do.
+fn own_ca(key: &BoxedEcdsaPrivateKey) -> Certificate {
+    Certificate::self_signed_with_extensions(
+        &CertSigner::Ecdsa(key),
+        &Name::common_name(&names().0),
+        &current(),
+        1,
+        &[
+            basic_constraints(true, None),
+            key_usage(Ku::DIGITAL_SIGNATURE | Ku::KEY_CERT_SIGN),
+            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+            subject_alt_name(&[San::Dns("localhost".into())]),
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn system_self_signed_server_that_says_ca() {
+    let cert = own_ca(&key());
+    let chain = [cert.to_der().to_vec()];
+    assert_eq!(ask(&chain, "localhost", &[&cert]), Ok(()));
+    assert!(ask(&chain, "elsewhere", &[&cert]).is_err());
+    assert!(ask(&chain, "localhost", &[]).is_err());
+    // Another certificate for the same host is not the one that was supplied.
+    assert!(ask(&chain, "localhost", &[&own_ca(&key())]).is_err());
+}
+
+/// TLS looks at the leaf before the platform does, and lets one that says CA pass if it
+/// was supplied as a root. The platform accepting it is not enough.
+#[test]
+fn a_leaf_that_says_ca_has_to_be_a_supplied_root() {
+    use crate::tls::{
+        ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, SigningKey,
+    };
+    struct Accepts {
+        leaf: Vec<u8>,
+        supplied: bool,
+    }
+    impl crate::tls::config::PathVerifier for Accepts {
+        fn accepted_path(
+            &self,
+            _: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
+            Ok(vec![vec![self.leaf.clone()]])
+        }
+        fn supplied(&self, cert: &[u8]) -> bool {
+            self.supplied && cert == self.leaf
+        }
+    }
+    let key = key();
+    let leaf = own_ca(&key).to_der().to_vec();
+    let identity = Identity::new(vec![leaf.clone()], SigningKey::Ecdsa(key)).unwrap();
+    let server = ServerConfig::builder(ServerPolicy::public(), identity)
+        .build()
+        .unwrap();
+    for (supplied, name, expected) in [
+        (true, "localhost", Ok(())),
+        (true, "elsewhere", Err(refused(Reason::NameMismatch))),
+        (
+            false,
+            "localhost",
+            Err(refused(Reason::ExactAnchorRequired)),
+        ),
+    ] {
+        let verifier = Accepts {
+            leaf: leaf.clone(),
+            supplied,
+        };
+        let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(verifier)));
+        let client = ClientConfig::builder(ClientPolicy::public())
+            .system_trust(&trust)
+            .server_name(name)
+            .build()
+            .unwrap();
+        let mut client = Connection::client(&client).unwrap();
+        let mut server = Connection::server(&server);
+        let out = crate::tls::pair::run(&mut client, &mut server);
+        assert_eq!(out.client, expected, "{supplied} {name}");
+    }
+}
+
 /// `revoked` or `good` for `cert` from `now` on, by the CA that issued it.
 fn response(
     now: &Time,

@@ -30,6 +30,14 @@ struct Platform {
     issuers: super::super::IssuerPolicy,
 }
 impl Platform {
+    /// Nobody tells what a verifier of the caller's trusts.
+    fn supplied(&self, _leaf: &[u8]) -> bool {
+        match &self.verifier {
+            PlatformVerifier::Opaque(_) => false,
+            #[cfg(feature = "system-trust")]
+            PlatformVerifier::System(verifier) => verifier.supplied(_leaf),
+        }
+    }
     fn ask(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
         match &self.verifier {
             PlatformVerifier::Opaque(verifier) => verifier.verify(peer),
@@ -63,7 +71,7 @@ impl CertificateVerifier for Platform {
         } else {
             NameCheck::Required
         };
-        super::super::pki::platform_leaf(leaf, name, check)?;
+        super::super::pki::platform_leaf(leaf, name, check, self.supplied(leaf))?;
         self.ask(peer).map_err(|answer| match answer {
             // The verifier did not say it, so look at the certificate. Only for
             // an answer that is about the chain as a whole or about its leaf,

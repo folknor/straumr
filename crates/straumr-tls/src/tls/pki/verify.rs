@@ -138,19 +138,22 @@ pub(super) fn check_leaf_profile(
 }
 
 /// What TLS checks of a leaf before it asks a platform verifier. `check`
-/// decides about the name alone.
+/// decides about the name alone, and `supplied` says that the caller gave the
+/// verifier this very certificate as a root.
 pub(crate) fn platform_leaf(
     der: &[u8],
     name: &ReferenceName,
     check: NameCheck,
+    supplied: bool,
 ) -> Result<(), CertificateError> {
     let at_leaf = |reason| CertificateError::from(Fault::at(reason, 0));
     let cert = decode_peer(der).map_err(at_leaf)?.fields;
     CaRole::Leaf
         .check_critical_extensions(&cert)
         .map_err(|oid| at_leaf(CertificateReason::UnsupportedCritical(oid)))?;
-    // The platform preflight has no proof of an exact local anchor.
-    if check_leaf_profile(&cert, ChainPurpose::Server).map_err(at_leaf)? == LeafKind::ExactAnchor {
+    // What the platform trusts by itself is no proof of an exact local anchor.
+    let kind = check_leaf_profile(&cert, ChainPurpose::Server).map_err(at_leaf)?;
+    if kind == LeafKind::ExactAnchor && !supplied {
         return Err(at_leaf(CertificateReason::ExactAnchorRequired));
     }
     match check {
@@ -410,16 +413,17 @@ mod tests {
                 platform_leaf(
                     der,
                     &ReferenceName::parse("leaf.example").unwrap(),
-                    NameCheck::Required
+                    NameCheck::Required,
+                    false
                 )
                 .is_ok(),
                 accepted
             );
             // An exemption is about the name and nothing else.
             let other = ReferenceName::parse("other.example").unwrap();
-            assert!(platform_leaf(der, &other, NameCheck::Required).is_err());
+            assert!(platform_leaf(der, &other, NameCheck::Required, false).is_err());
             assert_eq!(
-                platform_leaf(der, &other, NameCheck::Exempt).is_ok(),
+                platform_leaf(der, &other, NameCheck::Exempt, false).is_ok(),
                 accepted
             );
             assert_eq!(
@@ -466,15 +470,14 @@ mod tests {
             let pinned = issue(1);
             let mut roots = RootCertStore::new();
             roots.add_der(pinned.clone()).unwrap();
-            assert_eq!(
-                platform_leaf(
-                    &pinned,
-                    &ReferenceName::parse("leaf.example").unwrap(),
-                    NameCheck::Required
-                )
-                .is_ok(),
-                !ca
-            );
+            for supplied in [false, true] {
+                let ask = |name| {
+                    let name = ReferenceName::parse(name).unwrap();
+                    platform_leaf(&pinned, &name, NameCheck::Required, supplied).is_ok()
+                };
+                assert_eq!(ask("leaf.example"), !ca || supplied);
+                assert!(!ask("other.example"));
+            }
             Verifier::new(
                 &roots,
                 &CrlStore::new(),

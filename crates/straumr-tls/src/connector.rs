@@ -2,7 +2,7 @@
 use crate::tls::config::{NameCheck, ServerAuth};
 use crate::{
     TlsStream,
-    stream::{invalid, transport_error},
+    stream::{invalid, transport_error, with_kind},
     tls::{ClientConfig, ConfigError, Connection, HandshakeInfo, ReferenceName},
 };
 use alloc::{boxed::Box, sync::Arc, vec};
@@ -25,7 +25,11 @@ use ureq::{
 ///
 /// Everything about it is in the [`ClientConfig`]: whom it trusts, what it offers, its clock.
 /// Whoever has one has settings that can be used, so nothing about them is left to be found
-/// once there is a connection.
+/// once there is a connection. The `tls_config` of ureq is not read, whether it asks for less
+/// verification or for other roots.
+///
+/// A body without a length that is cut off before the server's close_notify is an error, and
+/// not the end that ureq would make of it.
 ///
 /// It goes to every server that a URL, a redirect or a proxy leads to, and so do an exemption
 /// or a verifier in the configuration.
@@ -204,6 +208,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
         Ok(Some(Box::new(Secure {
             stream: Mutex::new(stream),
             buffers: LazyBuffers::new(d.config.input_buffer_size(), d.config.output_buffer_size()),
+            answered: false,
         })))
     }
 }
@@ -255,11 +260,26 @@ fn reported(error: io::Error) -> Error {
     }
 }
 
+/// A failure after the first bytes of an answer. ureq takes three kinds for the end of a
+/// body that has no length, so whoever cuts the connection could shorten one unnoticed.
+/// The server ends it with its close_notify, which is no error here.
+fn cut_off(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset => with_kind(error, io::ErrorKind::Other),
+        _ => error,
+    }
+}
+
 // An outstanding external signing operation is Send but need not be Sync.
 // Transport requires Sync, and all access here is exclusive.
 struct Secure {
     stream: Mutex<TlsStream<Wire>>,
     buffers: LazyBuffers,
+    /// Something has arrived since the last output. Before that there is no body, and a
+    /// failure keeps its kind, by which a caller knows a pooled connection that was closed.
+    answered: bool,
 }
 impl fmt::Debug for Secure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -271,6 +291,7 @@ impl Transport for Secure {
         &mut self.buffers
     }
     fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
+        self.answered = false;
         let s = self
             .stream
             .get_mut()
@@ -293,7 +314,12 @@ impl Transport for Secure {
             .get_mut()
             .map_err(|_| io::Error::other("TLS stream lock poisoned"))?;
         s.get_mut().0.set_timeout(timeout);
-        let n = s.read(self.buffers.input_append_buf()).map_err(reported)?;
+        let n = match s.read(self.buffers.input_append_buf()) {
+            Ok(n) => n,
+            Err(error) if self.answered => return Err(reported(cut_off(error))),
+            Err(error) => return Err(reported(error)),
+        };
+        self.answered |= n > 0;
         self.buffers.input_appended(n);
         Ok(n > 0)
     }

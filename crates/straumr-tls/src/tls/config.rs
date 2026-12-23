@@ -88,6 +88,12 @@ pub(crate) trait PathVerifier: Send + Sync {
         &self,
         peer: &PeerCertificates<'_>,
     ) -> Result<Vec<Vec<Vec<u8>>>, super::VerifierError>;
+
+    /// Whether the caller supplied this very certificate as a root. Only then may a
+    /// server show one that says CA: it is trusted as itself.
+    fn supplied(&self, _cert: &[u8]) -> bool {
+        false
+    }
 }
 
 impl Default for ServerAuth {

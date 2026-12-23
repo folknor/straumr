@@ -110,6 +110,20 @@ pub(super) fn unmistaken(error: io::Error) -> io::Error {
     }
 }
 
+/// `error` under another kind, for a caller that would misread its own. What
+/// [`tls::Error::of`](Error::of) and [`transport_error`] found in it they still find, and
+/// an error that was the transport's own is what the second finds now.
+#[cfg(feature = "ureq")]
+pub(crate) fn with_kind(error: io::Error, kind: ErrorKind) -> io::Error {
+    match error.downcast::<Error>() {
+        Ok(own) => io::Error::new(kind, own),
+        Err(error) => match error.downcast::<TransportError>() {
+            Ok(below) => io::Error::new(kind, below),
+            Err(error) => io::Error::new(kind, TransportError(Arc::new(error))),
+        },
+    }
+}
+
 /// The first failure of one direction. Nothing replaces or clears it.
 #[derive(Default)]
 pub(super) struct Latch(Option<Failure>);
@@ -177,6 +191,31 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
             let said = transport_error(&error).unwrap();
             assert_eq!(said.raw_os_error(), Some(code));
+        }
+    }
+
+    #[cfg(feature = "ureq")]
+    #[test]
+    fn another_kind_hides_no_cause() {
+        let own = Failure::Own(ErrorKind::UnexpectedEof, Error::Truncated).error();
+        let own = with_kind(own, ErrorKind::Other);
+        assert_eq!(own.kind(), ErrorKind::Other);
+        assert_eq!(Error::of(&own), Some(&Error::Truncated));
+        assert!(transport_error(&own).is_none());
+        let reset = || io::Error::from_raw_os_error(104);
+        let timeout = Failure::output(ErrorKind::TimedOut.into()).error();
+        for (error, said) in [
+            (reset(), reset().kind()),
+            (
+                ErrorKind::ConnectionReset.into(),
+                ErrorKind::ConnectionReset,
+            ),
+            (timeout, ErrorKind::TimedOut),
+        ] {
+            let error = with_kind(error, ErrorKind::Other);
+            assert_eq!(error.kind(), ErrorKind::Other);
+            assert_eq!(transport_error(&error).unwrap().kind(), said);
+            assert_eq!(Error::of(&error), None);
         }
     }
 

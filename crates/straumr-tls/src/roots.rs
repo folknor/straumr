@@ -123,7 +123,13 @@ impl RootCertStore {
     /// and each occurrence of a certificate that does not parse or is refused
     /// as an anchor are skipped and listed in the report. A missing PEM footer
     /// does not hide the next block. An unreadable bundle named by
-    /// `SSL_CERT_FILE` or directory named by `SSL_CERT_DIR` aborts the load.
+    /// `SSL_CERT_FILE` or directory named by `SSL_CERT_DIR` aborts the load. An
+    /// empty entry of `SSL_CERT_DIR` names no directory.
+    ///
+    /// Unlike OpenSSL, this heeds the two variables in a program with raised
+    /// privileges (setuid) as well, where whoever starts it says with them whom
+    /// it trusts. Such a program names its sources itself, with
+    /// [`add_native_roots_from`](Self::add_native_roots_from).
     ///
     /// On macOS this reads the bundle file the system ships, not the trust
     /// settings of the keychains: roots an administrator added to or removed
@@ -354,10 +360,10 @@ impl NativeRoots {
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 mod native {
     use super::{NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Skipped};
-    use alloc::{sync::Arc, vec::Vec};
+    use alloc::{borrow::Cow, sync::Arc, vec::Vec};
     use std::{
         collections::HashMap,
-        ffi::OsString,
+        ffi::{OsStr, OsString},
         io::ErrorKind,
         path::{Path, PathBuf},
     };
@@ -411,12 +417,19 @@ mod native {
         pub env: bool,
     }
 
+    /// The directories in a value of `SSL_CERT_DIR`. An empty entry, as before a
+    /// variable that was not set, names none.
+    fn listed_dirs(value: &OsStr) -> Vec<PathBuf> {
+        std::env::split_paths(value)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect()
+    }
+
     impl Sources {
         pub fn from_env() -> Self {
             let var = |name| std::env::var_os(name).filter(|v: &OsString| !v.is_empty());
             let file = var("SSL_CERT_FILE").map(PathBuf::from);
-            let dirs =
-                var("SSL_CERT_DIR").map(|dirs| std::env::split_paths(&dirs).collect::<Vec<_>>());
+            let dirs = var("SSL_CERT_DIR").map(|dirs| listed_dirs(&dirs));
             Self {
                 env: true,
                 ..Self::with_overrides(file.as_deref(), dirs.as_deref())
@@ -584,10 +597,10 @@ mod native {
             }
             return;
         }
-        let Ok(text) = core::str::from_utf8(bytes) else {
-            skip(None, SkipReason::UnknownFormat);
-            return;
-        };
+        // The text between the certificates can be in any encoding. A character that
+        // is replaced here inside a block makes that block malformed.
+        let decoded = alloc::string::String::from_utf8_lossy(bytes);
+        let text = &*decoded;
         // A missing footer belongs to this entry alone. Bound each search
         // for it by the start of the next block, including non-certificates.
         // Resume only at a header on its own line. A marker embedded in
@@ -631,7 +644,12 @@ mod native {
             }
         }
         if index == 0 {
-            skip(None, SkipReason::NoCertificate);
+            // Nothing is replaced in what is text to begin with.
+            let reason = match decoded {
+                Cow::Borrowed(_) => SkipReason::NoCertificate,
+                Cow::Owned(_) => SkipReason::UnknownFormat,
+            };
+            skip(None, reason);
         }
     }
 
@@ -784,6 +802,59 @@ mod native {
                 let report = read_bundle(&alloc::format!("{prefix}# {good}"));
                 assert_eq!(report.loaded, 0);
                 assert_eq!(report.skipped.len(), 1);
+            }
+        }
+
+        /// The comments of a bundle are of no concern, and neither is their encoding.
+        #[test]
+        fn text_that_is_not_utf8_costs_no_certificate() {
+            let read = |bytes: &[u8]| {
+                let mut report = NativeRoots::default();
+                add_file(
+                    &mut RootCertStore::new(),
+                    &mut HashMap::new(),
+                    &mut report,
+                    Path::new("bundle.pem"),
+                    bytes,
+                );
+                report
+            };
+            let latin1 = &b"# Autorit\xe9 Racine\n"[..];
+            let (first, second) = (pem(), pem());
+            let bundle = [latin1, first.as_bytes(), latin1, second.as_bytes()].concat();
+            let report = read(&bundle);
+            assert_eq!(report.loaded, 2, "{report:?}");
+            assert!(report.skipped.is_empty());
+
+            // Inside a certificate it does count.
+            let broken = first.replace("MI", "??").into_bytes();
+            let broken = broken.iter().map(|&b| if b == b'?' { 0xe9 } else { b });
+            let report = read(&broken.collect::<Vec<_>>());
+            assert_eq!(report.loaded, 0);
+            assert!(matches!(
+                report.skipped[0].reason,
+                SkipReason::MalformedPem(_)
+            ));
+            for (bytes, text) in [(latin1, false), (&b"# nothing"[..], true)] {
+                let report = read(bytes);
+                let [skipped] = &report.skipped[..] else {
+                    panic!("{report:?}");
+                };
+                assert_eq!(matches!(skipped.reason, SkipReason::NoCertificate), text);
+                assert_eq!(matches!(skipped.reason, SkipReason::UnknownFormat), !text);
+            }
+        }
+
+        #[test]
+        fn an_empty_entry_names_no_directory() {
+            let joined = |dirs: &[&str]| std::env::join_paths(dirs).unwrap();
+            for (value, expected) in [
+                (joined(&["a", ""]), &["a"][..]),
+                (joined(&["", "a", "", "b"]), &["a", "b"]),
+                (joined(&["", ""]), &[]),
+            ] {
+                let expected: Vec<_> = expected.iter().map(PathBuf::from).collect();
+                assert_eq!(listed_dirs(&value), expected);
             }
         }
 

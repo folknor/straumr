@@ -613,6 +613,111 @@ fn ureq_does_not_pool_a_stream_with_unread_plaintext() {
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
+/// Says that the connection failed where the socket says that it ended.
+#[derive(Clone, Copy, Debug)]
+struct EndsWith(Option<io::ErrorKind>);
+#[derive(Debug)]
+struct Ending<T>(T, Option<io::ErrorKind>);
+
+impl<T: Transport> Connector<T> for EndsWith {
+    type Out = Ending<T>;
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        previous: Option<T>,
+    ) -> Result<Option<Self::Out>, Error> {
+        Ok(previous.map(|transport| Ending(transport, self.0)))
+    }
+}
+impl<T: Transport> Transport for Ending<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+    fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
+        self.0.transmit_output(n, timeout)
+    }
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        match (self.0.await_input(timeout)?, self.1) {
+            (false, Some(kind)) => Err(io::Error::from(kind).into()),
+            (more, _) => Ok(more),
+        }
+    }
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+}
+
+/// ureq takes some kinds of errors for the end of a body without a length. Whoever cuts the
+/// connection could shorten one, and only the server's close_notify says that it is whole.
+#[test]
+fn ureq_does_not_take_a_cut_for_the_end_of_a_body() {
+    let cut = [
+        None,
+        Some(io::ErrorKind::ConnectionReset),
+        Some(io::ErrorKind::ConnectionAborted),
+    ];
+    for (closed, end) in [(true, None)]
+        .into_iter()
+        .chain(cut.map(|end| (false, end)))
+    {
+        for answer in [
+            &b"HTTP/1.1 200 OK\r\n\r\npart"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart",
+        ] {
+            let (url, roots, _, task) = peer(move |listener, cfg| {
+                let mut tls = secure(accept(listener), cfg).unwrap();
+                head(&mut tls);
+                tls.write_all(answer).unwrap();
+                if closed {
+                    tls.close().unwrap();
+                }
+            });
+            let client = Agent::with_parts(
+                config().build(),
+                ().chain(TcpConnector::default())
+                    .chain(EndsWith(end))
+                    .chain(trusting(roots)),
+                DefaultResolver::default(),
+            );
+            let body = client.get(&url).call().unwrap().body_mut().read_to_string();
+            task.join().unwrap();
+            let sized = answer.ends_with(b"9\r\n\r\npart");
+            if closed {
+                assert_eq!(body.ok().as_deref(), (!sized).then_some("part"));
+                continue;
+            }
+            let error = body.expect_err("a part was taken for the whole");
+            let Error::Io(error) = error else {
+                panic!("{error:?}");
+            };
+            match end {
+                None => assert_eq!(TlsError::of(&error), Some(&TlsError::Truncated)),
+                Some(kind) => {
+                    let said = straumr_tls::transport_error(&error).unwrap();
+                    assert_eq!(said.kind(), kind);
+                }
+            }
+        }
+    }
+}
+
+/// Before an answer there is no body to shorten, and the kind says what happened to the
+/// connection.
+#[test]
+fn ureq_hears_of_a_closed_connection_by_its_kind() {
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let mut tls = secure(accept(listener), cfg).unwrap();
+        head(&mut tls);
+    });
+    let error = agent(config().build(), trusting(roots)).get(&url).call();
+    task.join().unwrap();
+    let Err(Error::Io(error)) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(TlsError::of(&error), Some(&TlsError::Truncated));
+}
+
 /// The port of the URL and a retry are reported as they were.
 #[test]
 fn ureq_reports_a_retry_on_another_port() {

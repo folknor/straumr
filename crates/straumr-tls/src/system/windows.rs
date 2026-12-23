@@ -81,6 +81,10 @@ impl PathVerifier for Verifier {
     ) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
         check(peer, &self.0)
     }
+
+    fn supplied(&self, cert: &[u8]) -> bool {
+        self.0.iter().any(|extra| extra.der == cert)
+    }
 }
 
 /// Ask Windows about the chain a server sent, for its name and time. An
