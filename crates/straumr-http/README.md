@@ -279,13 +279,14 @@ never `TimedOut`: a timeout is `ConnectionAborted`, and an answer that was cut o
 `UnexpectedEof`.
 
 No kind says whether to retry. `Error::unprocessed()` is true if it is certain
-that nobody acted on the HTTP request: nothing of it was sent, or an HTTP/2
-server promised, by `REFUSED_STREAM` or a `GOAWAY`, that it did nothing with it.
+that nobody acted on the HTTP request: it could not be made, nothing of it was sent,
+or an HTTP/2 server promised, by `REFUSED_STREAM` or a `GOAWAY`, that it did nothing with it.
 It is never true after a response, an interim one and a redirect included. False
 also means that it is not known, so treat the request as potentially processed.
 It says nothing about what came before the request, such as a login at a proxy,
 nor whether a second attempt would do better, nor whether the body can be had
-again.
+again. It is about one request, or one call to send with its redirects: if the second
+request of an operation could not be made, that says nothing about the first.
 
 `Error::dispatch()` is the transport progress. `NotSent` rules out writes of the
 HTTP request, though a TLS handshake, a `CONNECT` or a proxy login may have gone
@@ -295,10 +296,18 @@ request, including framing. After a redirect it is the furthest that any request
 of the call came. `connection_reused()` tells whether an earlier request had
 begun on the connection.
 
-`dispatch()` is `None` for an error that is about no request, such as one from the
-parsers in `resume` or from `Error::new`. An `io::Error` from elsewhere that `?`
-turns into this type, for example from the file a response is copied to, has the
-kind `Io` and no progress either.
+Every error of `send` and `send_within` and of a `Response` has a `dispatch()`. So has
+every error of making a request, with the methods of `Request` and `Multipart` or with
+`resume`: it is `NotSent`, and `unprocessed()` is true. A function that makes a request
+and sends it, with `?` on both, can therefore judge the one error it gets.
+
+`None` says nothing either way, so do not take it for `NotSent`. The settings of a
+client have it, `Error::new`, and `resume::acknowledged` and `resume::next_expected`,
+which read the answer to a request that was sent. An `io::Error` from elsewhere that `?`
+turns into this type, for example from the file a response is copied to, has the kind `Io`,
+no progress, and the `io::Error` as its source. So has one that carries an `Error` that is
+`unprocessed()`. No response gives that as a reader, so it is about another request than
+the one that was answered. Look for it in the source.
 
 Automatic decoding applies to complete responses with a single supported
 coding. If HTTP framing ends cleanly before the first encoded byte, the body

@@ -191,7 +191,8 @@ pub enum ErrorKind {
     Reset(h2::ErrorCode),
     /// The peer sent a `GOAWAY` with this code that left the stream out.
     GoAway(h2::ErrorCode),
-    /// An [`io::Error`] from outside the client, made into this type by `?`.
+    /// An [`io::Error`] from outside the client, made into this type by `?`. It is
+    /// the source.
     Io,
 }
 
@@ -234,14 +235,41 @@ pub enum Dispatch {
     Sent,
 }
 
-/// What is known of the request that an error is about. Only the client makes
-/// one, from what it recorded of that very exchange.
+/// What is known of the request that an error is about. The client makes it from
+/// what it recorded of that very exchange, and [`Unbuilt`] for a request that
+/// never got to a client.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Evidence {
     pub dispatch: Dispatch,
     pub unprocessed: bool,
     pub reused: Option<bool>,
     pub redirected: bool,
+}
+
+/// Why a request could not be made. Only what makes one gives this. It becomes an
+/// [`Error`] that says that nothing was sent, which no error that exists already
+/// can be turned into: that one could be about a request that was.
+pub(crate) enum Unbuilt {
+    Invalid(crate::InvalidRequest),
+    /// A header map cannot hold the field.
+    HeaderMap,
+    /// There was no random boundary for a multipart form.
+    Random(getrandom::Error),
+}
+impl From<Unbuilt> for Error {
+    fn from(why: Unbuilt) -> Self {
+        let error = match why {
+            Unbuilt::Invalid(why) => Self::invalid(why),
+            Unbuilt::HeaderMap => Self::limit(LimitKind::HeaderMap),
+            Unbuilt::Random(e) => Self::with_source(ErrorKind::Local(LocalKind::Random), e),
+        };
+        // As of a call that failed before it had a connection.
+        let (_, evidence) = crate::session::Progress::evidence(None, &[]);
+        Self {
+            evidence: Some(evidence),
+            ..error
+        }
+    }
 }
 
 /// The limit behind a connect timeout. Whoever ended the attempt says it: a look
@@ -570,7 +598,8 @@ impl Error {
         self.tls.as_deref().map(|(peer, error)| (*peer, error))
     }
 
-    /// The failing hop's origin, excluding credentials, path and query.
+    /// The failing hop's origin, excluding credentials, path and query. `None` for
+    /// a request that could not be made: there was no hop.
     pub fn origin(&self) -> Option<&url::Origin> {
         self.origin.as_deref()
     }
@@ -595,9 +624,20 @@ impl Error {
         self
     }
 
-    /// How much was sent, or `None` for an error that is not about a request of
-    /// the client, such as one that a parser gave or that was made with
-    /// [`Self::new`].
+    /// How much of the request was sent that this error is about.
+    ///
+    /// Every error has it that comes from sending a request, from a
+    /// [`Response`](crate::Response), or from making a request: from the methods of
+    /// [`Request`](crate::Request) and [`Multipart`](crate::Multipart) and those
+    /// functions in [`resume`](crate::resume) that return one. Of a request that
+    /// could not be made it is [`Dispatch::NotSent`].
+    ///
+    /// `None` is an error about no request that is known. It says neither that one
+    /// was sent nor that none was, so do not take it for `NotSent`. The settings of
+    /// a client have it, what reads a server's answer in `resume`,
+    /// [`Self::new`], and an [`io::Error`] from elsewhere that `?` made into this
+    /// type, such as from the file that a response was copied to: that request was
+    /// answered.
     ///
     /// After a redirect this is the furthest that any request of the call came,
     /// at least [`Dispatch::MaybeSent`], since the first one was answered. A
@@ -606,15 +646,19 @@ impl Error {
         self.evidence.map(|known| known.dispatch)
     }
 
-    /// Whether it is certain that nobody acted on the HTTP request: nothing of
-    /// it was sent, or an HTTP/2 server gave its word that it did nothing with
-    /// it. Never after a response of any kind, an interim one included, and so
+    /// Whether it is certain that nobody acted on the HTTP request: it could not be
+    /// made, nothing of it was sent, or an HTTP/2 server gave its word that it did
+    /// nothing with it. Never after a response of any kind, an interim one included, and so
     /// never after a redirect. False also means that it is not known.
     ///
     /// This speaks of the HTTP request only. A lookup, a `CONNECT` or a login
     /// at a proxy may have gone before it, and the reader of its body may have
     /// been read from. Whether the request would do better a second time is
     /// another question.
+    ///
+    /// It is about one request, or one call to send with its redirects. If an
+    /// operation has several, and a later one could not be made, that says nothing
+    /// about those before it.
     pub fn unprocessed(&self) -> bool {
         self.evidence.is_some_and(|known| known.unprocessed)
     }
@@ -823,13 +867,20 @@ impl From<Error> for io::Error {
     }
 }
 
-/// Gives back the client's own error if a reader of this crate wrapped one.
-/// Anything else came from outside the client, such as from where a response was
-/// copied to, and says nothing about a request: [`ErrorKind::Io`].
+/// Gives back the client's own error if that is the payload, as it is when a
+/// [`Response`](crate::Response) fails as a reader. Anything else came from outside
+/// the client, such as from where a response was copied to, and says nothing about a
+/// request: [`ErrorKind::Io`], with the `io::Error` as its source.
+///
+/// An [`Error`] that is [`unprocessed`](Error::unprocessed) becomes `Io` too, and stays
+/// in the source. No response gives one, since its request was answered. So it is about
+/// another request, perhaps one of the writer that the response was copied to, and must
+/// not say of the answered one that nobody acted on it.
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         e.get_ref()
             .and_then(|e| e.downcast_ref::<Self>())
+            .filter(|error| !error.unprocessed())
             .cloned()
             .unwrap_or_else(|| Self::with_source(ErrorKind::Io, e))
     }
@@ -853,17 +904,122 @@ mod tests {
             assert_eq!(error.connection_reused(), None);
             assert!(!error.unprocessed() && !error.redirected());
         }
-        let known = Evidence {
-            dispatch: Dispatch::Sent,
-            unprocessed: true,
-            reused: Some(true),
-            redirected: false,
+        let through_io = |dispatch, unprocessed| {
+            let known = Evidence {
+                dispatch,
+                unprocessed,
+                reused: Some(true),
+                redirected: false,
+            };
+            let origin = Arc::new(url::Origin::new_opaque());
+            let error = Error::new(ErrorKind::PingTimeout).of(&origin, None, known);
+            Error::from(io::Error::from(error))
         };
-        let origin = Arc::new(url::Origin::new_opaque());
-        let ours = Error::new(ErrorKind::PingTimeout).of(&origin, None, known);
-        let ours = Error::from(io::Error::other(ours));
-        assert!(ours.is_timeout() && ours.unprocessed());
-        assert_eq!(ours.dispatch(), Some(Dispatch::Sent));
+        // An early answer can end a request of which nothing had gone.
+        for dispatch in [Dispatch::NotSent, Dispatch::MaybeSent, Dispatch::Sent] {
+            let ours = through_io(dispatch, false);
+            assert_eq!(ours.kind(), ErrorKind::PingTimeout);
+            assert_eq!(ours.dispatch(), Some(dispatch));
+        }
+        // No response gives this, so it is about another request.
+        for dispatch in [Dispatch::NotSent, Dispatch::Sent] {
+            let other = through_io(dispatch, true);
+            assert_eq!(other.kind(), ErrorKind::Io);
+            assert_eq!(other.dispatch(), None);
+            assert!(!other.unprocessed() && other.origin().is_none());
+            let io = other.source().unwrap().downcast_ref::<io::Error>().unwrap();
+            let kept = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+            assert_eq!(kept.kind(), ErrorKind::PingTimeout);
+            assert_eq!(kept.dispatch(), Some(dispatch));
+            assert!(kept.unprocessed());
+        }
+    }
+
+    /// Every way for a request not to be made, and beside it the same kinds from
+    /// where a request may have been sent.
+    #[test]
+    fn a_request_that_could_not_be_made_was_not_sent() {
+        use crate::{Body, InvalidRequest as Why, Multipart, Request, resume};
+        struct Unserialisable;
+        impl serde::Serialize for Unserialisable {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("no"))
+            }
+        }
+        const URL: &str = "https://a.test/";
+        let get = || Request::get(URL).unwrap();
+        let full = || {
+            let mut request = get();
+            for n in 0.. {
+                match request.header(&format!("x-{n}"), "") {
+                    Ok(more) => request = more,
+                    Err(error) => return error,
+                }
+            }
+            unreachable!()
+        };
+        let form = Multipart::new;
+        let invalid = |result: Result<Request>, why| (result.err().unwrap(), Some(why));
+        let part = |result: Result<Multipart>, why| (result.err().unwrap(), Some(why));
+        for (error, why) in [
+            invalid(Request::new(http::Method::PUT, "a"), Why::Url),
+            invalid(Request::get("https://["), Why::Url),
+            invalid(get().header("a b", ""), Why::HeaderName),
+            invalid(get().header("a", "\n"), Why::HeaderValue),
+            invalid(get().bearer("\n"), Why::HeaderValue),
+            invalid(get().basic("a:b", ""), Why::BasicCredentials),
+            invalid(get().query(&Unserialisable), Why::Query),
+            invalid(get().json(&Unserialisable), Why::Json),
+            invalid(get().form(&Unserialisable), Why::Form),
+            invalid(get().range(2, Some(1)), Why::Range),
+            part(form().text("\n", ""), Why::PartName),
+            part(
+                form().part("a", Some("\n"), "a/b", Body::empty()),
+                Why::PartName,
+            ),
+            part(form().part("a", None, "\n", Body::empty()), Why::PartType),
+            invalid(resume::download("a", 0, "\"e\""), Why::Url),
+            invalid(resume::download(URL, 0, "e"), Why::EntityTag),
+            invalid(
+                resume::download_sized(URL, 1, "\"e\"", 1),
+                Why::ResumeOffset,
+            ),
+            invalid(resume::upload(URL, 0, 1, Body::empty()), Why::UploadChunk),
+            invalid(resume::upload("a", 0, 1, Body::bytes(*b"b")), Why::Url),
+            invalid(resume::probe("a", 1), Why::Url),
+            (full(), None),
+            (get().header(&"a".repeat(1 << 16), "").err().unwrap(), None),
+            // The system does not fail to order.
+            (Unbuilt::Random(getrandom::Error::UNSUPPORTED).into(), None),
+        ] {
+            assert_eq!(error.dispatch(), Some(Dispatch::NotSent), "{error:?}");
+            assert!(error.unprocessed() && !error.redirected());
+            assert_eq!(error.connection_reused(), None);
+            assert!(error.origin().is_none() && error.stream().is_none());
+            let source = error.source().and_then(|e| e.downcast_ref::<Why>());
+            assert_eq!(source, why.as_ref());
+        }
+        assert_eq!(full().kind(), ErrorKind::Limit(LimitKind::HeaderMap));
+
+        let answer = resume::next_expected(&serde_json::Value::Null, 1).unwrap_err();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::RANGE, http::HeaderValue::from_static("x"));
+        let mut config = crate::Config::default();
+        config.limits.origins = 0;
+        for error in [
+            answer,
+            resume::acknowledged(&headers, 1).unwrap_err(),
+            config.validate().unwrap_err(),
+            // As a connector or a response gives them, until the client knows better.
+            Error::invalid(Why::Scheme),
+            Error::limit(LimitKind::HeaderMap),
+        ] {
+            assert_eq!(error.dispatch(), None, "{error:?}");
+            assert!(!error.unprocessed());
+        }
     }
 
     #[test]

@@ -55,11 +55,11 @@ on.
 
 | Fact | Decided by |
 |---|---|
-| How far an HTTP request came, and whether it was processed | the record of that very exchange (`Progress` in straumr-http). It replaces whatever an error from elsewhere claims, and no public constructor can claim it. |
+| How far an HTTP request came, and whether it was processed | for a request that could not be made, whatever failed to make it: it was never handed to a client. From then on the record of that very exchange (`Progress` in straumr-http) and of the redirects before it. That replaces whatever an error from elsewhere claims, and no public constructor of an error can claim it. |
 | Whose TLS an error is about | whoever runs that TLS, or declares it as `Transport::tls_peer`. Nobody finds it by searching a chain. |
 | Whether a call on a stream can be repeated | the stream that waited |
 | Whose limit ended an attempt | whoever ended it. No look at a clock afterwards can tell. |
-| Whose failure a dial was | the dial, as a `DialError` |
+| Whose failure a dial was | the dial, as a `DialError`. For a connector of straumr-proxy with a `Network` of the caller, that network, which also says what was waited for when the time ran out. As long as it has said nothing, that is this side. |
 | What became of a change over SFTP | one entry in the client, from before the request goes out until the call that asked has returned |
 | Whose failure ended a connection of the server | the operation that failed (`FailureCause`) |
 | Whether an error is a signer's | `Connection::drive` in straumr-tls, around its two calls of the signer, and `TlsStream` where it cannot wait for one |
@@ -145,7 +145,7 @@ limit of the connector's own can mark one down.
 
 ## What may be repeated
 
-`unprocessed()` is true if nothing of the request was sent, or if an HTTP/2 server gave its
+`unprocessed()` is true if the request could not be made, if nothing of it was sent, or if an HTTP/2 server gave its
 word that it did nothing with it. It is never true after a response of any kind, an interim
 one and a redirect included. It speaks of the HTTP request only: not of a `CONNECT` or a
 login before it, of what reading its body did, or of whether that can be read again.
@@ -154,6 +154,16 @@ The record behind it is written before a failure is told and before code of othe
 can fail, under one lock, so that no two moments mix. What is uncertain counts as
 `MaybeSent`. After a redirect `dispatch()` is the furthest that any request of the call came,
 and at least `MaybeSent`. A dial that failed for several requests says nothing of any of them.
+
+Both speak of one request, or of one call to send with its redirects. That a later request
+of the same operation could not be made says nothing of an earlier one. Every error from
+making or sending a request and from its response has a `dispatch()`. `None` establishes
+neither that something was sent nor that nothing was. What a cause says of its request
+belongs to that cause. So an `io::Error` becomes the client's own error again only if a
+response can have given it as a reader. One that carries an unprocessed error cannot come
+from there, since that request was answered: it becomes `Io`, and keeps the other as its
+source. Otherwise a writer that failed over a request of its own would say of the answered
+one that nobody acted on it.
 
 Over SFTP, `Unconfirmed` and `CommitUnknown` say that a change was asked for and not
 answered. What decides is the last byte: a request that was not handed over in full cannot

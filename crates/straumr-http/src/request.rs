@@ -1,7 +1,11 @@
 use super::*;
+use crate::error::Unbuilt;
 use std::time::{Duration, SystemTime};
 
 /// Request framing and authority come exclusively from the body and URL.
+///
+/// A method here that fails says so of a request that was never sent:
+/// [`Error::unprocessed`] is true of its error.
 pub struct Request {
     pub method: Method,
     pub url: Url,
@@ -49,7 +53,7 @@ impl std::fmt::Debug for Request {
 
 impl Request {
     pub fn new(method: Method, url: &str) -> Result<Self> {
-        let url = Url::parse(url).map_err(|_| Error::invalid(InvalidRequest::Url))?;
+        let url = Url::parse(url).map_err(|_| Unbuilt::Invalid(InvalidRequest::Url))?;
         Ok(Self {
             method,
             url,
@@ -73,17 +77,17 @@ impl Request {
             let long = name.len() > usize::from(u16::MAX)
                 && straumr_http_core::grammar::is_token(name.as_bytes());
             if long {
-                Error::limit(LimitKind::HeaderMap)
+                Unbuilt::HeaderMap
             } else {
-                Error::invalid(InvalidRequest::HeaderName)
+                Unbuilt::Invalid(InvalidRequest::HeaderName)
             }
         })?;
         let mut value = HeaderValue::from_bytes(value.as_ref())
-            .map_err(|_| Error::invalid(InvalidRequest::HeaderValue))?;
+            .map_err(|_| Unbuilt::Invalid(InvalidRequest::HeaderValue))?;
         value.set_sensitive(straumr_http_core::fields::is_credential(&name));
         self.headers
             .try_insert(name, value)
-            .map_err(|_| Error::limit(LimitKind::HeaderMap))?;
+            .map_err(|_| Unbuilt::HeaderMap)?;
         Ok(self)
     }
     pub fn bearer(self, token: &str) -> Result<Self> {
@@ -96,7 +100,7 @@ impl Request {
                 .chain(password.bytes())
                 .any(|b| b.is_ascii_control())
         {
-            return Err(Error::invalid(InvalidRequest::BasicCredentials));
+            return Err(Unbuilt::Invalid(InvalidRequest::BasicCredentials).into());
         }
         use base64::{Engine, engine::general_purpose::STANDARD};
         self.header(
@@ -106,7 +110,7 @@ impl Request {
     }
     pub fn query(mut self, fields: &impl Serialize) -> Result<Self> {
         let q = serde_urlencoded::to_string(fields)
-            .map_err(|_| Error::invalid(InvalidRequest::Query))?;
+            .map_err(|_| Unbuilt::Invalid(InvalidRequest::Query))?;
         if !q.is_empty() {
             let q = self
                 .url
@@ -122,13 +126,14 @@ impl Request {
     }
     pub fn json(self, value: &impl Serialize) -> Result<Self> {
         self.body(Body::bytes(
-            serde_json::to_vec(value).map_err(|_| Error::invalid(InvalidRequest::Json))?,
+            serde_json::to_vec(value).map_err(|_| Unbuilt::Invalid(InvalidRequest::Json))?,
         ))
         .header("content-type", "application/json")
     }
     pub fn form(self, value: &impl Serialize) -> Result<Self> {
         self.body(Body::bytes(
-            serde_urlencoded::to_string(value).map_err(|_| Error::invalid(InvalidRequest::Form))?,
+            serde_urlencoded::to_string(value)
+                .map_err(|_| Unbuilt::Invalid(InvalidRequest::Form))?,
         ))
         .header("content-type", "application/x-www-form-urlencoded")
     }
@@ -138,7 +143,7 @@ impl Request {
     }
     pub fn range(self, start: u64, end: Option<u64>) -> Result<Self> {
         if end.is_some_and(|n| n < start) {
-            return Err(Error::invalid(InvalidRequest::Range));
+            return Err(Unbuilt::Invalid(InvalidRequest::Range).into());
         }
         self.header(
             "range",

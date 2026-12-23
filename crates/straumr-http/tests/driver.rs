@@ -1988,12 +1988,16 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         }
     }
     let refused = h2_result(frame(3, 0, 1, &7u32.to_be_bytes())).unwrap_err();
-    assert!(refused.unprocessed());
-    for (at, dispatch, unprocessed) in [
-        (At::Connector, Dispatch::NotSent, true),
-        (At::Write, Dispatch::NotSent, true),
-        (At::Response, Dispatch::Sent, false),
-    ] {
+    let unbuilt = Request::get("https://[").err().unwrap();
+    assert!(refused.unprocessed() && unbuilt.unprocessed());
+    for (refused, (at, dispatch, unprocessed)) in [&refused, &unbuilt].into_iter().flat_map(|e| {
+        [
+            (At::Connector, Dispatch::NotSent, true),
+            (At::Write, Dispatch::NotSent, true),
+            (At::Response, Dispatch::Sent, false),
+        ]
+        .map(|case| (e, case))
+    }) {
         let (url, t) = if at == At::Connector {
             ("http://a.invalid/".into(), None)
         } else {
@@ -2022,6 +2026,31 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         if let Some(t) = t {
             t.join().unwrap();
         }
+    }
+    // From where the answer is copied to.
+    struct Sink(Error);
+    impl Write for Sink {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.clone().into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for foreign in [&refused, &unbuilt] {
+        let (url, t) = server(|mut s| {
+            head(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+                .unwrap();
+        });
+        let post = Request::new(Method::POST, &url).unwrap();
+        let mut response = BlockingClient::new(setup()).send(post).unwrap();
+        let error: Error = io::copy(&mut response, &mut Sink(foreign.clone()))
+            .unwrap_err()
+            .into();
+        assert_eq!((error.kind(), error.dispatch()), (ErrorKind::Io, None));
+        assert!(!error.unprocessed());
+        t.join().unwrap();
     }
     // As the reader of a body, once some of the request is out.
     let (url, t) = server(|mut s| drop(io::copy(&mut s, &mut io::sink())));

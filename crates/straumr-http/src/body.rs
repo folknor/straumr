@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::Unbuilt;
 use futures_lite::{AsyncRead, AsyncReadExt, io::Cursor};
 use std::{
     pin::Pin,
@@ -176,7 +177,8 @@ impl AsyncRead for Checked {
     }
 }
 
-/// Streaming multipart/form-data with per-part length enforcement.
+/// Streaming multipart/form-data with per-part length enforcement. Its errors are
+/// about a request that was never sent, as those of [`Request`].
 #[derive(Default)]
 pub struct Multipart {
     boundary_salt: Option<[u8; 16]>,
@@ -204,11 +206,11 @@ impl Multipart {
     ) -> Result<Self> {
         fn quote(s: &str) -> Result<String> {
             if s.chars().any(char::is_control) {
-                return Err(Error::invalid(InvalidRequest::PartName));
+                return Err(Unbuilt::Invalid(InvalidRequest::PartName).into());
             }
             Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
         }
-        HeaderValue::from_str(mime).map_err(|_| Error::invalid(InvalidRequest::PartType))?;
+        HeaderValue::from_str(mime).map_err(|_| Unbuilt::Invalid(InvalidRequest::PartType))?;
         let mut head = format!("Content-Disposition: form-data; name=\"{}\"", quote(name)?);
         if let Some(file) = filename {
             head.push_str(&format!("; filename=\"{}\"", quote(file)?));
@@ -228,7 +230,7 @@ impl Multipart {
                             straumr_diagnostics::Event::EntropyUnavailable
                         );
                     })
-                    .map_err(|e| Error::with_source(ErrorKind::Local(LocalKind::Random), e))?;
+                    .map_err(Unbuilt::Random)?;
                 salt
             }
         };

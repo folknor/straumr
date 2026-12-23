@@ -1,6 +1,11 @@
 //! Resume from server-confirmed offsets only. The application owns persistence,
 //! retries, provider session creation and the identity of the local file.
+//!
+//! What makes a request here fails as the methods of [`Request`] do, and
+//! [`Error::unprocessed`] is true. What reads an answer, [`acknowledged`] and
+//! [`next_expected`], says nothing of the request behind it.
 use super::*;
+use crate::error::Unbuilt;
 
 fn tag(value: &[u8]) -> bool {
     value.len() >= 2
@@ -46,7 +51,7 @@ pub(crate) struct Download {
 /// Also pin the complete length learned from the original response.
 pub fn download_sized(url: &str, offset: u64, etag: &str, total: u64) -> Result<Request> {
     if offset >= total {
-        return Err(Error::invalid(InvalidRequest::ResumeOffset));
+        return Err(Unbuilt::Invalid(InvalidRequest::ResumeOffset).into());
     }
     let mut req = download(url, offset, etag)?;
     req.resume.as_mut().unwrap().total = Some(total);
@@ -55,7 +60,7 @@ pub fn download_sized(url: &str, offset: u64, etag: &str, total: u64) -> Result<
 /// Reject a 200 restart before returning any bytes to an appending caller.
 pub fn download(url: &str, offset: u64, etag: &str) -> Result<Request> {
     if !tag(etag.as_bytes()) {
-        return Err(Error::invalid(InvalidRequest::EntityTag));
+        return Err(Unbuilt::Invalid(InvalidRequest::EntityTag).into());
     }
     let mut r = Request::get(url)?
         .range(offset, None)?
@@ -147,7 +152,7 @@ pub fn upload(url: &str, offset: u64, total: u64, chunk: Body) -> Result<Request
         .length
         .and_then(|size| offset.checked_add(size))
         .filter(|n| *n <= total && *n > offset)
-        .ok_or_else(|| Error::invalid(InvalidRequest::UploadChunk))?;
+        .ok_or(Unbuilt::Invalid(InvalidRequest::UploadChunk))?;
     put(url, format!("bytes {offset}-{}/{total}", next - 1), chunk)
 }
 pub fn probe(url: &str, total: u64) -> Result<Request> {
