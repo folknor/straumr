@@ -148,7 +148,9 @@ fn rsassa_pss_algid(hash: HashId) -> Vec<u8> {
 /// the digest. The salt is derived (HMAC-DRBG) from the public modulus and
 /// the message: PSS's security does not rest on salt secrecy or
 /// unpredictability - a verifier recovers the salt from the signature - so
-/// a public, message-bound derivation keeps PSS issuance deterministic.
+/// a public, message-bound derivation keeps PSS issuance deterministic. The
+/// blinding of the private operation has to be unpredictable, so its salt is
+/// not derived here.
 fn sign_pss_deterministic<D: Digest>(
     key: &BoxedRsaPrivateKey,
     tbs: &[u8],
@@ -161,7 +163,8 @@ fn sign_pss_deterministic<D: Digest>(
         nonce.as_ref(),
         b"straumr x509 RSASSA-PSS salt",
     );
-    Ok(PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).sign(key, tbs, &mut drbg)?)
+    let spec = PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest);
+    Ok(spec.sign_with_public_salt(key, tbs, &mut drbg)?)
 }
 
 impl CertSigner<'_> {

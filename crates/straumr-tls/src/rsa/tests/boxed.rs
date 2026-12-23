@@ -1872,6 +1872,60 @@ fn raw_round_trips_across_sizes() {
     }
 }
 
+/// The PSS salt of an issued certificate is derived from public values. If the
+/// blinding came from there too, two copies of a key would repeat each other.
+#[test]
+fn deterministic_pss_issuance_does_not_repeat_the_blinding() {
+    let issue = || {
+        let key = rsa_test_key_a();
+        let signer = crate::x509::CertSigner::RsaPss(&key, crate::hash::HashId::Sha256);
+        let sig = signer.sign(b"tbs").unwrap();
+        // The next pair on the same walk is a function of the one just used.
+        let next = key.blind_cache.take(&key.public.mont, 0, || None).unwrap();
+        (sig, next)
+    };
+    let (first, second) = (issue(), issue());
+    assert_eq!(first.0, second.0);
+    assert_ne!(first.1, second.1);
+}
+
+/// Primes that do not factor `n` undo the blinding wrongly on both paths.
+#[test]
+fn primes_of_another_modulus_sign_nothing() {
+    let (good, other) = (rsa_test_key_a(), crate::test_util::rsa_test_key_b());
+    let key = BoxedRsaPrivateKey::from_components_with_primes(
+        good.public.n.clone(),
+        good.public.e.clone(),
+        good.d.clone(),
+        other.p.clone(),
+        other.q.clone(),
+    );
+    assert!(key.crt.is_some());
+    assert_eq!(key.sign_pkcs1v15::<Sha256>(b"m"), Err(Error::InvalidKey));
+}
+
+/// With 1025 bits the encoded message has one octet less than the modulus. What
+/// the signature leaves in that octet has to be zero.
+#[test]
+fn pss_refuses_a_value_above_the_encoded_message() {
+    let mut rng = HmacDrbg::<Sha256>::new(b"pss-1025", b"nonce", &[]);
+    let key =
+        crate::rsa::fixtures::try_generate(1025, BoxedUint::from_u64(65537), &mut rng, 0).unwrap();
+    let pk = key.public_key();
+    let spec = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest);
+    // At least one encoding in eight stays below the modulus with the bit added.
+    let verdict = (0..256).find_map(|_| {
+        let sig = spec.sign(&key, b"m", &mut rng).unwrap();
+        spec.verify(&pk, b"m", &sig).unwrap();
+        let mut em = raw_public(&pk, &sig).unwrap();
+        assert_eq!((em.len(), em[0]), (129, 0));
+        em[0] = 1;
+        let sig = raw_private(&key, &em).ok()?;
+        Some(spec.verify(&pk, b"m", &sig))
+    });
+    assert_eq!(verdict, Some(Err(Error::Verification)));
+}
+
 /// Concurrent signing with one key: threads race for the blinding
 /// cache, the losers take the stateless path, and every signature is
 /// still the deterministic PKCS#1 v1.5 one.

@@ -1,6 +1,8 @@
 //! Parameterized RSA-PSS signatures.
+use super::private_op::{ambient_salt, salt_from};
 use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, PssHasher, emsa};
 use crate::rng::RngCore;
+use crate::zeroize::Zeroizing;
 use alloc::{vec, vec::Vec};
 use core::marker::PhantomData;
 
@@ -40,15 +42,39 @@ impl<S: PssHasher> PssSpec<S> {
     }
 
     /// Sign with a fresh salt. Any-length recovery is verification-only.
+    ///
+    /// `rng` also blinds the private operation, so it has to be unpredictable.
     pub fn sign(
         &self,
         key: &BoxedRsaPrivateKey,
         msg: &[u8],
         rng: &mut impl RngCore,
     ) -> Result<Vec<u8>, Error> {
+        self.sign_blinded(key, msg, rng, |rng| salt_from(rng).map_err(Error::Entropy))
+    }
+
+    /// [`sign`](Self::sign) with a source that anybody can compute, for signatures
+    /// that have to come out the same every time. It makes the PSS salt alone. The
+    /// private operation is blinded from the OS, as for `sign_pkcs1v15`.
+    pub(crate) fn sign_with_public_salt(
+        &self,
+        key: &BoxedRsaPrivateKey,
+        msg: &[u8],
+        rng: &mut impl RngCore,
+    ) -> Result<Vec<u8>, Error> {
+        self.sign_blinded(key, msg, rng, |_| Ok(ambient_salt()))
+    }
+
+    fn sign_blinded<R: RngCore>(
+        &self,
+        key: &BoxedRsaPrivateKey,
+        msg: &[u8],
+        rng: &mut R,
+        blind: impl FnOnce(&mut R) -> Result<Zeroizing<[u8; 16]>, Error>,
+    ) -> Result<Vec<u8>, Error> {
         let len = self.salt_len().ok_or(Error::InvalidSaltPolicy)?;
         let mut out = vec![0; key.public.k];
-        emsa::sign_pss_scheme::<S, _, _>(key, msg, len, rng, &mut out)?;
+        emsa::sign_pss_scheme::<S, _, _>(key, msg, len, rng, blind, &mut out)?;
         Ok(out)
     }
 

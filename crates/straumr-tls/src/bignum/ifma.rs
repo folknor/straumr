@@ -456,8 +456,10 @@ fn ladder_kernel<const V: usize, const K: usize>(
     outs: [&mut [Limb]; K],
 ) {
     let d = ms[0].d;
-    let n: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].n));
-    let rr: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].rr));
+    // Copies of the moduli, which are the primes of an RSA key: wiped below
+    // like everything made from the bases.
+    let mut n: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].n));
+    let mut rr: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].rr));
     let k0: [u64; K] = core::array::from_fn(|k| ms[k].k0);
     let mut one = Zv::<V>::ZERO;
     one.0[0][0] = 1;
@@ -470,7 +472,7 @@ fn ladder_kernel<const V: usize, const K: usize>(
     let mul = |a: [&Zv<V>; K], b: [&Zv<V>; K]| amm::<V, K>(a, b, &n, k0, d);
 
     // The Montgomery one, R mod n (below 2n).
-    let one_m = mul(core::array::from_fn(|k| &rr[k]), ones);
+    let mut one_m = mul(core::array::from_fn(|k| &rr[k]), ones);
     let (joint, size, width, bits) = match jobs[0] {
         Job::Pow { bits, .. } => (false, 32usize, 5usize, bits),
         Job::Pow2 { bits, .. } => (true, 16, 2, bits),
@@ -479,18 +481,20 @@ fn ladder_kernel<const V: usize, const K: usize>(
     for k in 0..K {
         tables[k][0] = one_m[k];
     }
+    wipe_all(&mut one_m);
     // Plain bases → Montgomery form (`base · R² · R⁻¹`).
     let mut plain: [[Zv<V>; 2]; K] = core::array::from_fn(|k| match jobs[k] {
         Job::Pow { base, .. } => [digits_of(base), Zv::ZERO],
         Job::Pow2 { a, b, .. } => [digits_of(a), digits_of(b)],
     });
-    let base_m = mul(
+    let mut base_m = mul(
         core::array::from_fn(|k| &plain[k][0]),
         core::array::from_fn(|k| &rr[k]),
     );
     for k in 0..K {
         tables[k][1] = base_m[k];
     }
+    wipe_all(&mut base_m);
     if !joint {
         // table[i] = base^i.
         for i in 2..size {
@@ -504,13 +508,14 @@ fn ladder_kernel<const V: usize, const K: usize>(
         }
     } else {
         // table[i + 4j] = a^i · b^j.
-        let b_m = mul(
+        let mut b_m = mul(
             core::array::from_fn(|k| &plain[k][1]),
             core::array::from_fn(|k| &rr[k]),
         );
         for k in 0..K {
             tables[k][4] = b_m[k];
         }
+        wipe_all(&mut b_m);
         for (dst, src) in [(8usize, 4usize), (12, 8)] {
             let r = mul(
                 core::array::from_fn(|k| &tables[k][src]),
@@ -576,13 +581,15 @@ fn ladder_kernel<const V: usize, const K: usize>(
     for t in &mut tables {
         wipe_all(t);
     }
+    wipe_all(&mut n);
+    wipe_all(&mut rr);
 }
 
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn pow_public_kernel<const V: usize>(m: &IfmaModulus, base: &[Limb], exp: u64, out: &mut [Limb]) {
     let d = m.d;
-    let n = [zv_from::<V>(&m.n)];
-    let rr = zv_from::<V>(&m.rr);
+    let mut n = [zv_from::<V>(&m.n)];
+    let mut rr = zv_from::<V>(&m.rr);
     let mut one = Zv::<V>::ZERO;
     one.0[0][0] = 1;
     let mul = |a: &Zv<V>, b: &Zv<V>| amm::<V, 1>([a], [b], &n, [m.k0], d)[0];
@@ -608,6 +615,8 @@ fn pow_public_kernel<const V: usize>(m: &IfmaModulus, base: &[Limb], exp: u64, o
     finish(m, &res, out);
     res.wipe();
     acc.wipe();
+    wipe_all(&mut n);
+    rr.wipe();
 }
 
 #[cfg(test)]

@@ -107,8 +107,9 @@ pub enum Error {
     InvalidLength,
     /// Signature verification failed.
     Verification,
-    /// The key's component values are not a well-formed RSA public/private key
-    /// (e.g. `e = 0`, `e` even, `e ≥ n`).
+    /// The components of a private key do not fit together. From signing: the
+    /// result failed the check with the public exponent, because of that or
+    /// of a fault in the computation, and was not released.
     InvalidKey,
     /// An encrypted PKCS#8 key was not decrypted, for the reason given.
     Decryption(crate::der::pkcs8::pbes2::Error),

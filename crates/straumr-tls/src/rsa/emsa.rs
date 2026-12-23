@@ -19,6 +19,7 @@ use super::{Error, Pkcs1Digest};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::hash::{Digest, ExtendableOutput, Shake128, Shake256, XofReader};
 use crate::rng::RngCore;
+use crate::zeroize::Zeroizing;
 use core::marker::PhantomData;
 
 /// The raw RSA public operation (`m^e mod n`) plus modulus metadata.
@@ -279,11 +280,15 @@ impl<X: PssShake> PssHasher for ShakeScheme<X> {
     }
 }
 
+/// `rng` makes the PSS salt and `blind` then the blinding salt. Every verifier
+/// recovers the first from the signature, so it can come from a public source.
+/// The second must not.
 pub(super) fn sign_pss_scheme<S: PssHasher, K: RawPrivate, R: RngCore>(
     key: &K,
     msg: &[u8],
     salt_len: usize,
     rng: &mut R,
+    blind: impl FnOnce(&mut R) -> Result<Zeroizing<[u8; 16]>, Error>,
     out: &mut [u8],
 ) -> Result<(), Error> {
     let k = key.key_size();
@@ -296,9 +301,7 @@ pub(super) fn sign_pss_scheme<S: PssHasher, K: RawPrivate, R: RngCore>(
     // and the leading octet stays zero.
     out.fill(0);
     emsa_pss_encode::<S, R>(msg, em_bits, salt_len, rng, &mut out[k - em_len..])?;
-    // The blinding salt comes from the same source, after the PSS salt, so
-    // a seeded source still yields the same signature as before.
-    let blind = super::private_op::salt_from(rng).map_err(Error::Entropy)?;
+    let blind = blind(rng)?;
     key.raw_private_in_place(out, &blind)
 }
 

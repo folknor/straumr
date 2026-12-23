@@ -77,7 +77,7 @@ pub(super) fn salt_from<R: crate::rng::RngCore + ?Sized>(
 }
 
 /// The salt of a private operation whose caller supplied no entropy source
-/// (`sign_pkcs1v15`, raw private operations): fresh OS entropy, or all-zero
+/// (`sign_pkcs1v15`, `PssSpec::sign_with_public_salt`): fresh OS entropy, or all-zero
 /// when the target has no OS source or it fails. The blinder then rests on
 /// the key-derived seed and the per-key operation counter alone, which still
 /// changes on every operation but is shared by clones and forked copies.
@@ -394,8 +394,9 @@ impl core::fmt::Debug for BoxedRsaCrt {
 /// not for something derived on every key parse); likewise each multi-prime
 /// coefficient `tᵢ = (r₁ ⋯ rᵢ₋₁)^(rᵢ−2) mod rᵢ`. Degenerate primes (even,
 /// tiny, or equal) yield `None`; a key whose primes merely *lie* (wrong
-/// factors for `n`) still gets parameters, and the fault check in
-/// [`raw_private_checked_boxed`] routes it to the non-CRT path at runtime.
+/// factors for `n`) still gets parameters, and the check in
+/// [`raw_private_checked_boxed`] refuses its results: the full-width path
+/// unblinds with the same primes and is wrong as well.
 pub(super) fn derive_crt_boxed(
     p: &BoxedUint,
     q: &BoxedUint,
@@ -582,9 +583,9 @@ fn invertible_blinder(
 /// ```
 ///
 /// Every exponentiation runs the constant-time windowed ladder with secret
-/// exponents of public width; the reductions mod each prime are
-/// constant-time long division, and `sub_mod` / `mul_mod` / the widening
-/// `add` and `mul` have operand-independent schedules. The caller MUST
+/// exponents of public width; the reductions mod each prime are a fixed
+/// number of Montgomery multiplications, and `sub_residues` / `mul_mod` / the
+/// widening `add` and `mul` have operand-independent schedules. The caller MUST
 /// fault-check the result (`m^e ≡ c mod n`) before releasing it: a fault in
 /// one CRT half - or a key imported with inconsistent primes - otherwise
 /// yields output that factors `n` (Boneh-DeMillo-Lipton).
@@ -680,7 +681,7 @@ pub(super) fn raw_private_crt_blinded(
 /// Garner recombination of the two-prime CRT residues:
 /// `m = m_q + q·(qInv·(m_p − m_q) mod p)`, the value below `p·q` congruent
 /// to `m_p` mod `p` and `m_q` mod `q`. Constant-time arithmetic throughout
-/// (masked `sub_mod`, Montgomery `mul_mod`, fixed-schedule `add` / `mul`).
+/// (masked `sub_residues`, Montgomery `mul_mod`, fixed-schedule `add` / `mul`).
 fn garner(
     key: &BoxedRsaPrivateKey,
     crt: &BoxedRsaCrt,
@@ -709,8 +710,8 @@ fn blind_walk_index(blinding_seed: &[u8; 32], nonce: u32, salt: &[u8; 16]) -> us
     m.update(b"t");
     m.update(&nonce.to_be_bytes());
     m.update(salt);
-    let tag = m.finalize();
-    (tag.as_ref()[0] & 0x0f) as usize
+    let tag = Zeroizing::digest(m.finalize());
+    (tag.bytes.as_ref()[0] & 0x0f) as usize
 }
 
 /// A fresh blinding base for the cache: `(xᵉ, x⁻¹) mod n` for an

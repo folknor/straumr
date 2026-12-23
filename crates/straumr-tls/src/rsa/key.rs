@@ -424,9 +424,9 @@ impl BoxedRsaPrivateKey {
     /// [`from_pkcs8_der`](Self::from_pkcs8_der), which check the primes
     /// against `n` and `d` against `e` in every prime field). Degenerate
     /// primes (even, below 3 bits, or repeated) disable the CRT fast path
-    /// rather than panic; a key whose primes do not actually factor `n` is
-    /// caught by the per-operation fault check and served by the full-width
-    /// `c^d mod n` path instead.
+    /// rather than panic. A key whose primes do not actually factor `n`
+    /// cannot sign: they also undo the blinding, so the check of the result
+    /// fails and signing returns [`Error::InvalidKey`].
     ///
     /// # Panics
     /// Panics if `n` is even or zero (the Montgomery precomputation requires an
