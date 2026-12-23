@@ -5,9 +5,11 @@
 mod common;
 
 use std::{
+    cell::{Cell, RefCell},
     collections::VecDeque,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
+    rc::Rc,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -15,6 +17,7 @@ use std::{
 
 use common::{client_frame, close_payload, server_frame};
 use straumr_test_support::HandClock;
+use straumr_time::{Waits, Watch, without_waiting};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message, OwnedCloseFrame,
@@ -802,4 +805,316 @@ fn test_driver_clock_includes_first_wait_after_upgrade() {
             ));
         }
     }
+}
+
+type Event = Box<dyn FnOnce(&Wire)>;
+
+/// What a socket without room does, step by step. Every wait takes the next event.
+struct Wire {
+    now: Cell<Instant>,
+    room: Cell<usize>,
+    written: RefCell<Vec<u8>>,
+    input: RefCell<VecDeque<Vec<u8>>>,
+    waits: RefCell<VecDeque<Event>>,
+    /// What happens in a write that may not wait.
+    in_write: RefCell<Option<Event>>,
+    /// What happens once a read has found nothing.
+    after_read: RefCell<Option<Event>>,
+    /// What happens once the whole of the stuck message is out.
+    when_out: RefCell<Option<Event>>,
+    /// Interrupts every read that may not wait.
+    interrupt: RefCell<Option<Box<dyn Fn()>>>,
+    /// How much was out by each read that gave something.
+    out_by_read: RefCell<Vec<usize>>,
+    /// How many writes have waited for their whole time.
+    late_writes: Cell<u32>,
+}
+
+/// A transport that takes part in waiting both ways.
+struct BothWays {
+    wire: Rc<Wire>,
+    waits: Waits,
+    read_timeout: Duration,
+}
+
+struct Watching(Rc<Wire>);
+impl Watch for Watching {
+    fn left(&self, end: straumr_time::Deadline) -> Duration {
+        end.left(self.0.now.get())
+    }
+    fn wait(&self, end: straumr_time::Deadline) -> io::Result<()> {
+        let event = self.0.waits.borrow_mut().pop_front();
+        match (event, end.instant()) {
+            (Some(event), _) => event(&self.0),
+            (None, Some(end)) => self.0.now.set(end),
+            (None, None) => panic!("this waits for ever"),
+        }
+        Ok(())
+    }
+}
+
+impl Read for BothWays {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(interrupt) = &*self.wire.interrupt.borrow()
+            && self.waits.suspended()
+        {
+            interrupt();
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let piece = self.wire.input.borrow_mut().pop_front();
+        let Some(piece) = piece else {
+            assert!(self.waits.suspended(), "this waits for input alone");
+            let end = straumr_time::Deadline::after(self.wire.now.get(), self.read_timeout);
+            self.waits
+                .no_input(end, || Box::new(Watching(Rc::clone(&self.wire))));
+            if let Some(event) = self.wire.after_read.take() {
+                event(&self.wire);
+            }
+            return Err(io::ErrorKind::WouldBlock.into());
+        };
+        let out = self.wire.written.borrow().len();
+        self.wire.out_by_read.borrow_mut().push(out);
+        buf[..piece.len()].copy_from_slice(&piece);
+        Ok(piece.len())
+    }
+}
+
+impl Write for BothWays {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let event = if self.waits.suspended() {
+            self.wire.in_write.take()
+        } else {
+            None
+        };
+        if let Some(event) = event {
+            event(&self.wire);
+        }
+        let n = bytes.len().min(self.wire.room.get());
+        if n == 0 {
+            if !self.waits.suspended() {
+                self.wire.late_writes.set(self.wire.late_writes.get() + 1);
+            }
+            return Err(self.waits.no_room());
+        }
+        self.wire.room.set(self.wire.room.get() - n);
+        self.wire.written.borrow_mut().extend(&bytes[..n]);
+        if self.wire.written.borrow().len() == 8
+            && let Some(event) = self.wire.when_out.take()
+        {
+            event(&self.wire);
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// With a message of eight bytes sent, of which three have left.
+fn stuck(read_timeout: Duration) -> (WebSocket<BothWays>, Rc<Wire>) {
+    let wire = Rc::new(Wire {
+        now: Cell::new(Instant::now()),
+        room: Cell::new(3),
+        written: RefCell::default(),
+        input: RefCell::default(),
+        waits: RefCell::default(),
+        in_write: RefCell::default(),
+        after_read: RefCell::default(),
+        when_out: RefCell::default(),
+        interrupt: RefCell::default(),
+        out_by_read: RefCell::default(),
+        late_writes: Cell::new(0),
+    });
+    let stream = BothWays {
+        wire: Rc::clone(&wire),
+        waits: Waits::default(),
+        read_timeout,
+    };
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    assert!(ws.send_text("stuck!").unwrap_err().is_timeout());
+    assert_eq!(wire.late_writes.take(), 1);
+    (ws, wire)
+}
+
+fn events(wire: &Wire, events: impl IntoIterator<Item = Event>) {
+    wire.waits.borrow_mut().extend(events);
+}
+
+const FOREVER: Duration = Duration::MAX;
+
+/// The peer says nothing until it has the whole message, which goes out in pieces, and
+/// no read timeout is set.
+#[test]
+fn test_blocking_read_sends_the_rest_of_a_message() {
+    let (mut ws, wire) = stuck(FOREVER);
+    events(
+        &wire,
+        [
+            Box::new(|_: &Wire| ()) as Event,
+            Box::new(|wire| wire.room.set(2)),
+            Box::new(|wire| {
+                assert_eq!(wire.written.borrow().len(), 5);
+                wire.room.set(100);
+            }),
+        ],
+    );
+    *wire.when_out.borrow_mut() = Some(Box::new(|wire| {
+        let answer = client_frame(1, true, b"answer");
+        wire.input.borrow_mut().push_back(answer);
+    }));
+    assert_eq!(ws.read().unwrap(), Message::text("answer"));
+    assert_eq!(*wire.written.borrow(), server_frame(1, true, b"stuck!"));
+    assert_eq!(wire.late_writes.get(), 1);
+}
+
+/// Waits that end for nothing do not put the read timeout off, and no write waits
+/// meanwhile.
+#[test]
+fn test_blocking_read_timeout_holds_while_output_is_stuck() {
+    let second = Duration::from_secs(1);
+    let (mut ws, wire) = stuck(second * 3);
+    let start = wire.now.get();
+    let nothing = || Box::new(move |wire: &Wire| wire.now.set(wire.now.get() + second)) as Event;
+    events(&wire, [nothing(), nothing()]);
+    assert!(ws.read().unwrap_err().is_timeout());
+    assert_eq!(wire.now.get() - start, second * 3);
+    assert_eq!(wire.late_writes.get(), 1);
+    // And again, for the whole time.
+    assert!(ws.read().unwrap_err().is_timeout());
+    assert_eq!(wire.now.get() - start, second * 6);
+}
+
+/// It comes when the time is up, behind the read that found nothing.
+#[test]
+fn test_blocking_last_look_comes_after_the_last_write() {
+    for timeout in [Duration::ZERO, Duration::from_secs(1)] {
+        let (ws, wire) = stuck(timeout);
+        let clock = HandClock::new();
+        let time = Arc::clone(&clock);
+        // An idle timeout that has passed for anybody who takes this for silence.
+        let conn = Connection::server()
+            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
+        let mut ws =
+            WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, move || time.time());
+        assert!(ws.send_text("x").unwrap_err().is_timeout());
+        clock.advance(Duration::from_secs(60));
+        *wire.after_read.borrow_mut() = Some(Box::new(|wire| {
+            wire.now.set(wire.now.get() + Duration::from_secs(9));
+            let input = client_frame(1, true, b"here");
+            wire.input.borrow_mut().push_back(input);
+            // A write in the last look would show.
+            wire.room.set(100);
+        }));
+        assert_eq!(ws.read().unwrap(), Message::text("here"));
+        assert_eq!(*wire.out_by_read.borrow(), [3]);
+    }
+}
+
+/// A peer that sends without a pause does not keep the output back.
+#[test]
+fn test_blocking_flood_does_not_hold_up_stuck_output() {
+    let (mut ws, wire) = stuck(FOREVER);
+    let mut input = wire.input.borrow_mut();
+    input.push_back(client_frame(1, false, b"a"));
+    input.extend((0..9).map(|_| client_frame(0, false, b"")));
+    input.push_back(client_frame(0, true, b"b"));
+    drop(input);
+    *wire.in_write.borrow_mut() = Some(Box::new(|wire| {
+        // The first try in the exchange finds none, and it is there after that.
+        *wire.in_write.borrow_mut() = Some(Box::new(|wire| wire.room.set(100)));
+    }));
+    assert_eq!(ws.read().unwrap(), Message::text("ab"));
+    assert_eq!(wire.out_by_read.borrow()[..2], [3, 8]);
+    assert_eq!(*wire.written.borrow(), server_frame(1, true, b"stuck!"));
+}
+
+/// What is heard while the output is stuck costs one write timeout and no second one
+/// for the reply.
+#[test]
+fn test_blocking_message_past_stuck_output_waits_for_no_reply() {
+    let (mut ws, wire) = stuck(FOREVER);
+    for payload in [b"1", b"2"] {
+        let ping = client_frame(9, true, payload);
+        wire.input.borrow_mut().push_back(ping);
+        assert_eq!(
+            ws.read().unwrap(),
+            Message::Ping(ControlPayload::new(payload).unwrap())
+        );
+        assert_eq!(wire.late_writes.take(), 1);
+    }
+}
+
+/// Somebody around it has said that nothing may wait.
+#[test]
+fn test_blocking_read_waits_for_nothing_where_that_is_forbidden() {
+    let (mut ws, _wire) = stuck(FOREVER);
+    let no_room = ws.get_ref().waits.no_room();
+    let read = without_waiting(&no_room, || ws.read()).unwrap();
+    assert!(read.unwrap_err().is_timeout());
+}
+
+/// The time to close runs out while it waits. Nothing is sent after that, and the
+/// Close of the peer is still found.
+#[test]
+fn test_blocking_close_deadline_ends_stuck_output() {
+    let (ws, wire) = stuck(FOREVER);
+    let (mut ws, clock) = closing(ws.into_inner());
+    assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
+    let before = wire.written.borrow().len();
+    events(
+        &wire,
+        [Box::new(move |wire: &Wire| {
+            clock.advance(CLOSING * 2);
+            wire.room.set(100);
+            let close = client_frame(8, true, &close_payload(1000, ""));
+            wire.input.borrow_mut().push_back(close);
+        }) as Event],
+    );
+    assert!(ws.read().unwrap().is_close());
+    assert_eq!(wire.written.borrow().len(), before);
+}
+
+/// The same, during a write that finds no room, with no search allowed after the end.
+#[test]
+fn test_blocking_close_deadline_within_a_stuck_write_ends_the_reading() {
+    let (ws, wire) = stuck(FOREVER);
+    let clock = HandClock::new();
+    let time = Arc::clone(&clock);
+    let conn = Connection::server()
+        .with_limits(Limits::new().with_close_search(0))
+        .with_keepalive(Keepalive::new().with_close_timeout(CLOSING));
+    let mut ws =
+        WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, move || time.time());
+    assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
+    let close = client_frame(8, true, &close_payload(1000, ""));
+    wire.input.borrow_mut().push_back(close);
+    *wire.in_write.borrow_mut() = Some(Box::new(move |_| clock.advance(CLOSING * 2)));
+    assert!(matches!(
+        ws.read(),
+        Err(Error::Protocol(WsError::CloseTimeout))
+    ));
+    assert_eq!(wire.input.borrow().len(), 1);
+}
+
+/// Interruptions that never stop hold up no timer.
+#[test]
+fn test_blocking_interrupted_exchange_keeps_the_time() {
+    let (ws, wire) = stuck(FOREVER);
+    let clock = HandClock::new();
+    let time = Arc::clone(&clock);
+    let conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
+    let mut ws =
+        WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, move || time.time());
+    assert!(ws.send_text("x").unwrap_err().is_timeout());
+    let interrupts = Cell::new(0);
+    *wire.interrupt.borrow_mut() = Some(Box::new(move || {
+        interrupts.set(interrupts.get() + 1);
+        assert!(interrupts.get() < 20, "the time stands still");
+        clock.advance(Duration::from_secs(1));
+    }));
+    assert!(matches!(
+        ws.read(),
+        Err(Error::Protocol(WsError::IdleTimeout))
+    ));
 }

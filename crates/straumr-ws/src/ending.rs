@@ -75,6 +75,9 @@ pub(crate) enum Request {
         max: Option<usize>,
         discard: bool,
     },
+    /// The output is stuck. Goes on with it and reads, whichever is possible
+    /// first. Only a blocking driver is asked for it.
+    Exchange,
     Shutdown,
     Wait(Option<Millis>),
 }
@@ -102,11 +105,14 @@ pub(crate) struct Attempts {
     flush_stream: bool,
     pub(crate) write_pending: bool,
     pub(crate) shutdown: Option<Poll<io::Result<()>>>,
-    write_timeout: Option<io::Error>,
+    pub(crate) write_timeout: Option<io::Error>,
+    /// The timeout of a write to a transport that can wait in both directions at
+    /// once. For the rest of the call no input is given up for a write.
+    pub(crate) stuck: Option<io::Error>,
     wrote: bool,
     read: Option<ReadFeedback>,
     /// When the last read was asked for.
-    asked: Duration,
+    pub(crate) asked: Duration,
 }
 
 impl Attempts {
@@ -322,6 +328,16 @@ impl Driver {
         }
     }
 
+    /// What there is to send, if anything still may be sent and the driver still
+    /// reads for a message.
+    pub(crate) fn offer(&mut self, now: Duration) -> Option<Request> {
+        let offers = !self.watch(now)
+            && self.abandoned.is_none()
+            && self.pending()
+            && matches!(self.delivery, Delivery::Reading);
+        offers.then(|| self.output_request())
+    }
+
     fn output_request(&self) -> Request {
         if self.conn.buffered_output() > 0 {
             Request::Write
@@ -469,20 +485,25 @@ impl Driver {
     }
 
     /// A read and a write alternate on a pollable transport. A blocking
-    /// transport must finish the write before waiting for a reply, unless
-    /// the write itself timed out.
+    /// transport must finish the write before waiting for a reply. If the
+    /// write itself timed out it does both together.
     fn input(&self, late: bool, turn: &Attempts) -> Request {
         #[cfg(any(feature = "tokio", test))]
         if matches!(turn.read, Some(ReadFeedback::Skipped)) {
             return Request::Wait(None);
         }
+        let stuck = turn.write_timeout.is_some() || turn.stuck.is_some();
         if (turn.blocking || !turn.wrote || turn.read.is_some())
             && self.pending()
             && self.abandoned.is_none()
-            && turn.write_timeout.is_none()
             && !turn.write_pending
         {
-            return self.output_request();
+            if !stuck {
+                return self.output_request();
+            }
+            if turn.read.is_none() {
+                return Request::Exchange;
+            }
         }
         if turn.read.is_some() {
             // A yielding stream has arranged its own wake. Returning an
@@ -556,7 +577,7 @@ impl Driver {
                         break;
                     }
                     let request = self.input(late, turn);
-                    if matches!(request, Request::Read { .. }) {
+                    if matches!(request, Request::Read { .. } | Request::Exchange) {
                         turn.asked = now;
                         if !fresh && !late {
                             self.conn.before_read(now);

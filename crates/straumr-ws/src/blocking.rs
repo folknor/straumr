@@ -60,7 +60,21 @@
 //! `TimedSocket`, or a transport with `straumr_time::Waits`, does it look for input if there is no
 //! room for that. Over anything else a peer that takes nothing can be taken for one that is
 //! silent. The stream that `dial` returns keeps its timeouts too, and reads whether or not there is
-//! room. For the opening there are
+//! room.
+//!
+//! A read first writes what is left of earlier messages. Once a write of it has given its
+//! timeout, the same call goes on with both at once: it returns what the peer
+//! says, and sends the rest as soon as there is room. Waiting for either lasts as long as a read of
+//! the stream may, so without a read timeout until one of the two happens. Once all is out, the
+//! read for the message begins, with a read timeout of its own. A `TimedSocket` and the stream of
+//! `dial` can do that, also under a blocking `TlsStream`, and so can a transport of your own that says
+//! how with `straumr_time::Waits::no_input`. If it has `Waits` and does not say how, the call gives a timeout as soon as
+//! nothing can go on. Over a stream without any of that, such as a bare `TcpStream`, the call
+//! waits for input alone, and a peer that says nothing until it has the whole message waits as well:
+//! there a write timeout needs a read timeout beside it, and a [`flush`](WebSocket::flush) or
+//! another read after each.
+//!
+//! For the opening there are
 //! [`accept_until`] and [`connect_until`]. Any other stream has to keep the time across
 //! interruptions itself.
 //!
@@ -104,7 +118,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use straumr_time::Deadline;
+use straumr_time::{Deadline, Exchanged, Step as Next, exchange, without_waiting};
 pub use straumr_time::{Socket, TimedSocket};
 
 use crate::{
@@ -478,38 +492,29 @@ impl<S: Read + Write> WebSocket<S> {
 
     fn pump<T>(
         &mut self,
-        mut turn: Attempts,
+        turn: &mut Attempts,
         mut step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Step<T>,
     ) -> Result<T, Error> {
         loop {
             let now = self.elapsed();
-            match step(&mut self.driver, now, &mut turn) {
+            match step(&mut self.driver, now, turn) {
                 Ok(result) => return result,
                 Err(Request::Write) => {
                     let result = self.stream.write(self.driver.conn.output());
-                    self.driver.wrote(self.elapsed(), &mut turn, result);
+                    self.driver.wrote(self.elapsed(), turn, result);
                 }
                 Err(Request::Flush) => {
                     let result = self.stream.flush();
-                    self.driver.flushed(self.elapsed(), &mut turn, result);
+                    self.driver.flushed(self.elapsed(), turn, result);
                 }
+                Err(Request::Exchange) => self.exchange(turn),
                 Err(Request::Read {
                     max,
                     discard: false,
                 }) => {
-                    let buf = self.driver.conn.read_buf();
-                    let size = max.map_or(buf.len(), |limit| limit.min(buf.len()));
-                    let result = match self.stream.read(&mut buf[..size]) {
-                        Ok(0) => ReadFeedback::Eof,
-                        Ok(n) => {
-                            self.driver.conn.commit(n);
-                            ReadFeedback::Bytes(n)
-                        }
-                        Err(e) if is_timeout(&e) => ReadFeedback::Timeout(e),
-                        Err(e) => ReadFeedback::Failed(e),
-                    };
+                    let result = self.take_in(max);
                     self.driver
-                        .read(self.elapsed(), &mut turn, max.is_some(), result);
+                        .read(self.elapsed(), turn, max.is_some(), result);
                 }
                 Err(Request::Shutdown | Request::Read { discard: true, .. }) => {
                     unreachable!("caller owns blocking teardown")
@@ -521,10 +526,108 @@ impl<S: Read + Write> WebSocket<S> {
         }
     }
 
+    /// One read of the stream.
+    fn take_in(&mut self, max: Option<usize>) -> ReadFeedback {
+        let buf = self.driver.conn.read_buf();
+        let size = max.map_or(buf.len(), |limit| limit.min(buf.len()));
+        match self.stream.read(&mut buf[..size]) {
+            Ok(0) => ReadFeedback::Eof,
+            Ok(n) => {
+                self.driver.conn.commit(n);
+                ReadFeedback::Bytes(n)
+            }
+            Err(e) if is_timeout(&e) => ReadFeedback::Timeout(e),
+            Err(e) => ReadFeedback::Failed(e),
+        }
+    }
+
+    /// Reads while the output goes on as soon as there is room, until something is
+    /// read or all is out. The peer may say nothing before it has the rest. Over a
+    /// transport that cannot do this it is a plain read.
+    fn exchange(&mut self, turn: &mut Attempts) {
+        let Some(no_room) = turn.stuck.take().or_else(|| turn.write_timeout.take()) else {
+            unreachable!("an exchange follows a write that timed out")
+        };
+        let mut silence = io::Error::from(io::ErrorKind::WouldBlock);
+        let ended = exchange(&no_room, |last| self.both_ways(turn, last, &mut silence));
+        let read = match ended {
+            // Nothing is stuck any more, or nothing more is to be sent.
+            Exchanged::Done(None) => return,
+            Exchanged::Done(Some(read)) => read,
+            Exchanged::NotNow => ReadFeedback::Timeout(silence),
+            Exchanged::Failed(error) => ReadFeedback::Failed(error),
+            Exchanged::Unable => {
+                turn.write_timeout = Some(no_room);
+                let read = self.take_in(None);
+                return self.driver.read(self.elapsed(), turn, false, read);
+            }
+        };
+        turn.stuck = Some(no_room);
+        self.driver.read(self.elapsed(), turn, false, read);
+    }
+
+    /// One operation in each direction. The output comes first, so that a peer that
+    /// never stops sending does not keep it back, and the read last, since only that
+    /// tells silence.
+    fn both_ways(
+        &mut self,
+        turn: &mut Attempts,
+        last: bool,
+        silence: &mut io::Error,
+    ) -> Next<Option<ReadFeedback>> {
+        let mut now = self.elapsed();
+        let Some(offer) = self.driver.offer(now) else {
+            return Next::Done(None);
+        };
+        let mut moved = false;
+        if !last {
+            let flush = matches!(offer, Request::Flush);
+            let result = if flush {
+                self.stream.flush().map(|()| 0)
+            } else {
+                self.stream.write(self.driver.conn.output())
+            };
+            moved = !matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+            if moved {
+                let now = self.elapsed();
+                if flush {
+                    self.driver.flushed(now, turn, result.map(drop));
+                } else {
+                    self.driver.wrote(now, turn, result);
+                }
+            }
+            // The time to close can have run out meanwhile, also without room.
+            now = self.elapsed();
+            if self.driver.offer(now).is_none() {
+                return Next::Done(None);
+            }
+        }
+        turn.asked = now;
+        match self.take_in(None) {
+            ReadFeedback::Timeout(e) => {
+                *silence = e;
+                if moved { Next::Again } else { Next::Blocked }
+            }
+            ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {
+                let now = self.elapsed();
+                self.driver.read(now, turn, false, ReadFeedback::Failed(e));
+                // That can have ended the connection.
+                match self.driver.offer(now) {
+                    Some(_) => Next::Again,
+                    None => Next::Done(None),
+                }
+            }
+            read => Next::Done(Some(read)),
+        }
+    }
+
     /// Reads until a message, Ping, Pong, or Close arrives. A Ping queues
     /// its Pong immediately. If writing it would block, the Ping is still
     /// returned and the next read or flush resumes the write. A Close
     /// waits for its echo or the end of the connection.
+    ///
+    /// Messages of this end that are not out yet go on meanwhile, see
+    /// [Timeouts](self#timeouts).
     ///
     /// # Errors
     ///
@@ -573,13 +676,22 @@ impl<S: Read + Write> WebSocket<S> {
         mut poll_message: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
         wrap_close: impl Fn(Message) -> T,
     ) -> Result<T, Error> {
-        let message = self.pump(Attempts::blocking(), |driver, now, turn| {
+        let mut turn = Attempts::blocking();
+        let message = self.pump(&mut turn, |driver, now, turn| {
             driver.receive(now, turn, &mut poll_message, &wrap_close)
         })?;
         // Automatic replies are best effort. A write failure stays in the
-        // driver, and cannot take back a message already delivered.
+        // driver, and cannot take back a message already delivered. Nor does it
+        // wait once more for output that is known to be stuck.
         if self.driver.conn.buffered_output() > 0 {
-            drop(self.pump(Attempts::blocking(), Driver::drain));
+            let mut reply = || drop(self.pump(&mut Attempts::blocking(), Driver::drain));
+            let stuck = turn.stuck.take();
+            if stuck
+                .and_then(|no_room| without_waiting(&no_room, &mut reply))
+                .is_none()
+            {
+                reply();
+            }
         }
         Ok(message)
     }
@@ -590,7 +702,7 @@ impl<S: Read + Write> WebSocket<S> {
     ) -> Result<(), Error> {
         self.driver.sendable(self.elapsed())?;
         send(&mut self.driver.conn).map_err(Error::refused)?;
-        self.pump(Attempts::blocking(), Driver::drain)
+        self.pump(&mut Attempts::blocking(), Driver::drain)
     }
 
     /// Sends a text message.
@@ -713,7 +825,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// ```
     pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error> {
         self.driver.sendable(self.elapsed())?;
-        self.pump(Attempts::blocking(), |driver, now, turn| {
+        self.pump(&mut Attempts::blocking(), |driver, now, turn| {
             driver.close(now, turn, code, reason)
         })
     }
@@ -730,8 +842,8 @@ impl<S: Read + Write> WebSocket<S> {
     /// Nothing is read before this end's Close is written, or the close
     /// timeout has passed. If the peer may be waiting for room itself, with
     /// a message that nobody takes, call [`read`](Self::read) until it
-    /// returns the Close: that reads on while a write would block. Under TLS that takes
-    /// the right transport, see [Timeouts](self#timeouts).
+    /// returns the Close: that reads on while a write would block, and goes on with the
+    /// write when it can. That takes the right transport, see [Timeouts](self#timeouts).
     ///
     /// # Errors
     ///
@@ -750,7 +862,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn finish(&mut self) -> Result<(), Error> {
-        self.pump(Attempts::blocking(), Driver::finish)
+        self.pump(&mut Attempts::blocking(), Driver::finish)
     }
 
     /// Writes everything queued and flushes the stream.
@@ -767,7 +879,7 @@ impl<S: Read + Write> WebSocket<S> {
     ///
     /// See [`send_text`](Self::send_text).
     pub fn flush(&mut self) -> Result<(), Error> {
-        self.pump(Attempts::explicit_flush(), Driver::drain)
+        self.pump(&mut Attempts::explicit_flush(), Driver::drain)
     }
 }
 

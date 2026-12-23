@@ -1,5 +1,6 @@
 //! A blocking WebSocket over TLS whose peer sends and takes nothing. What the peer
-//! says is still heard, and is no silence, through one TLS stream and through two.
+//! says is still heard, and is no silence, through one TLS stream and through two. And
+//! once the peer takes something, a read sends the rest.
 
 use std::{
     io::{Read, Write},
@@ -78,23 +79,11 @@ where
     (client, server.join().unwrap())
 }
 
-/// `client` has a write timeout and none for its reads, so a wait for input that never
-/// comes would be for ever. `nudge` has the TLS next to the socket ask for new keys.
-fn talk<C, P>(client: C, server: P, nudge: impl FnOnce(&mut P))
-where
-    C: Read + Write,
-    P: Read + Write + Send + 'static,
-{
-    let clock = HandClock::new();
-    let time = Arc::clone(&clock);
-    let connection = ClientHandshake::try_new().unwrap().connection().unwrap();
-    let mut ws = WebSocket::from_upgraded_with_clock(client, &[], connection, move || time.time())
-        .with_keepalive(Keepalive::new().with_idle_timeout(IDLE));
-    let mut peer = WebSocket::from_upgraded(server, &[], straumr_ws::Connection::server());
-
+/// Sends blocks until the peer has no room for more, and says how many. A message whose
+/// sending timed out is accepted. The system can find more room a little later, and that
+/// is over once nothing has moved for a while.
+fn fill<C: Read + Write>(ws: &mut WebSocket<C>) -> usize {
     let block = vec![7; BLOCK];
-    // A message whose sending timed out is accepted. The system can find more room a
-    // little later, and that is over once nothing has moved for a while.
     let (mut sent, mut stuck) = (0, 0);
     while stuck < 5 {
         let gone = if stuck == 0 {
@@ -105,28 +94,95 @@ where
         };
         stuck = if gone.is_ok() { 0 } else { stuck + 1 };
     }
+    sent
+}
+
+/// `client` has a write timeout and none for its reads, so a wait for input that never
+/// comes would be for ever. `patience` sets one where silence is expected. `nudge` has the
+/// TLS next to the socket ask for new keys.
+fn talk<C, P>(
+    client: C,
+    server: P,
+    patience: impl Fn(&mut C, Option<Duration>),
+    nudge: impl FnOnce(&mut P),
+) where
+    C: Read + Write,
+    P: Read + Write + Send + 'static,
+{
+    let clock = HandClock::new();
+    let time = Arc::clone(&clock);
+    let connection = ClientHandshake::try_new().unwrap().connection().unwrap();
+    let mut ws = WebSocket::from_upgraded_with_clock(client, &[], connection, move || time.time())
+        .with_keepalive(Keepalive::new().with_idle_timeout(IDLE));
+    let mut peer = WebSocket::from_upgraded(server, &[], straumr_ws::Connection::server());
+
+    let sent = fill(&mut ws);
+    patience(ws.get_mut(), Some(WRITE));
     assert!(ws.read().unwrap_err().is_timeout(), "nothing has come");
     nudge(peer.get_mut());
     assert!(ws.read().unwrap_err().is_timeout(), "no message has come");
+    patience(ws.get_mut(), None);
     for text in ["one", "two"] {
         peer.send_text(text).unwrap();
         // Nobody has looked for so long.
         clock.advance(IDLE * 2);
         assert_eq!(ws.read().unwrap(), Message::text(text));
     }
+    // From here on the peer says nothing until it has every message, and nobody
+    // flushes: the read alone gets the rest out.
     let reader = thread::spawn(move || {
+        thread::sleep(WRITE * 2);
         for _ in 0..sent {
             assert_eq!(peer.read().unwrap(), Message::Binary(vec![7; BLOCK]));
         }
+        peer.send_text("all of it").unwrap();
         assert!(peer.read().unwrap().is_close());
     });
-    while let Err(error) = ws.flush() {
-        assert!(error.is_timeout(), "{error}");
-    }
+    assert_eq!(ws.read().unwrap(), Message::text("all of it"));
     while let Err(error) = ws.finish() {
         assert!(error.is_timeout(), "{error}");
     }
     reader.join().unwrap();
+}
+
+#[test]
+fn a_peer_that_takes_nothing_is_heard_over_a_socket() {
+    let (mut client, server) = sockets();
+    client.set_write_timeout(Some(WRITE));
+    let socket = client.get_ref().try_clone().unwrap();
+    guarded(socket, || {
+        talk(client, server, TimedSocket::set_read_timeout, |_| ());
+    });
+}
+
+/// Both ends are in the middle of a message, and both only read.
+#[test]
+fn two_ends_that_are_stuck_get_each_other_going() {
+    let (mut client, server) = sockets();
+    let mut server = TimedSocket::new(server).unwrap();
+    client.set_write_timeout(Some(WRITE));
+    server.set_write_timeout(Some(WRITE));
+    let socket = client.get_ref().try_clone().unwrap();
+    guarded(socket, || {
+        let (client, server) = secured(client, server);
+        let connection = ClientHandshake::try_new().unwrap().connection().unwrap();
+        let mut near = WebSocket::from_upgraded(client, &[], connection);
+        let mut far = WebSocket::from_upgraded(server, &[], straumr_ws::Connection::server());
+        let (to_far, to_near) = (fill(&mut near), fill(&mut far));
+        let other = thread::spawn(move || {
+            for _ in 0..to_far {
+                assert_eq!(far.read().unwrap(), Message::Binary(vec![7; BLOCK]));
+            }
+            while let Err(error) = far.finish() {
+                assert!(error.is_timeout(), "{error}");
+            }
+        });
+        for _ in 0..to_near {
+            assert_eq!(near.read().unwrap(), Message::Binary(vec![7; BLOCK]));
+        }
+        assert!(near.read().unwrap().is_close());
+        other.join().unwrap();
+    });
 }
 
 #[test]
@@ -136,7 +192,12 @@ fn a_peer_that_takes_nothing_is_heard_over_tls() {
     let socket = client.get_ref().try_clone().unwrap();
     guarded(socket, || {
         let (client, server) = secured(client, server);
-        talk(client, server, |tls| tls.request_key_update().unwrap());
+        let patience = |tls: &mut TlsStream<TimedSocket>, time| {
+            tls.get_mut().set_read_timeout(time);
+        };
+        talk(client, server, patience, |tls| {
+            tls.request_key_update().unwrap();
+        });
     });
 }
 
@@ -149,7 +210,10 @@ fn a_peer_that_takes_nothing_is_heard_over_tls_within_tls() {
     guarded(socket, || {
         let (client, server) = secured(client, server);
         let (client, server) = secured(client, server);
-        talk(client, server, |tls| {
+        let patience = |tls: &mut TlsStream<TlsStream<TimedSocket>>, time| {
+            tls.get_mut().get_mut().set_read_timeout(time);
+        };
+        talk(client, server, patience, |tls| {
             tls.get_mut().request_key_update().unwrap();
         });
     });

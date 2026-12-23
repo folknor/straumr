@@ -1,4 +1,4 @@
-use crate::{Deadline, MAX_WAIT, Waits, over};
+use crate::{Deadline, MAX_WAIT, Waits, Watch, over, waits::PACE};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     net::sockopt::{set_socket_linger, socket_linger},
@@ -9,6 +9,7 @@ use std::{
     fmt,
     io::{self, ErrorKind, Read, Write},
     net::TcpStream,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -18,10 +19,6 @@ const STEP: Duration = if cfg!(windows) { SAMPLE } else { MAX_WAIT };
 
 /// How often a wait that nothing may wake looks for a reason to end.
 const SAMPLE: Duration = Duration::from_millis(100);
-
-/// How long to leave a socket alone that says it is ready and is not. A wait that
-/// took at least this long is one that waited.
-const PACE: Duration = Duration::from_millis(10);
 
 /// The most to hand the system in one write. Winsock can take a send whole, of
 /// whatever size, although there is little room, and no timeout sees then that the
@@ -40,7 +37,7 @@ mod family {
     use super::{Duration, io};
     use rustix::fd::AsFd;
 
-    pub trait Family: AsFd {
+    pub trait Family: AsFd + 'static {
         /// The longest wait for room at a time.
         const WRITE_STEP: Duration;
         /// What a socket must not have that is never to make its owner wait.
@@ -115,7 +112,8 @@ fn no_linger(socket: &TcpStream) -> io::Result<()> {
 /// A write that found no room says so in a way that lets a stream above look for input
 /// all the same. Whoever puts a stream of their own in between and passes that error on
 /// makes a promise with it: see [`without_waiting`](crate::without_waiting). In there no call
-/// waits, whatever its timeout or deadline, and `WouldBlock` is said at once.
+/// waits, whatever its timeout or deadline, and `WouldBlock` is said at once. With
+/// [`exchange`](crate::exchange) that stream can wait for input and for room together.
 ///
 /// ```
 /// use std::{io::{ErrorKind, Read}, net::{TcpListener, TcpStream}, time::Duration};
@@ -141,7 +139,8 @@ fn no_linger(socket: &TcpStream) -> io::Result<()> {
 /// as it is unless somebody sets it: a wait for input goes by it, even if less was asked
 /// for.
 pub struct TimedSocket<S = TcpStream> {
-    socket: S,
+    /// Shared only for as long as an exchange waits.
+    socket: Arc<S>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     waits: Waits,
@@ -164,7 +163,7 @@ impl<S: Socket> TimedSocket<S> {
         socket.prepare()?;
         socket.set_nonblocking(true)?;
         Ok(Self {
-            socket,
+            socket: Arc::new(socket),
             read_timeout,
             write_timeout,
             waits: Waits::default(),
@@ -172,10 +171,13 @@ impl<S: Socket> TimedSocket<S> {
     }
 
     /// The socket, blocking, also if it was not before. Its own timeouts are what they
-    /// were.
+    /// were. It fails if an [`exchange`](crate::exchange) in another thread waits for the
+    /// socket, which takes one whose step has given the socket away.
     pub fn into_inner(self) -> io::Result<S> {
-        self.socket.set_nonblocking(false)?;
-        Ok(self.socket)
+        let socket = Arc::try_unwrap(self.socket)
+            .map_err(|_| io::Error::other("another thread waits for the socket"))?;
+        socket.set_nonblocking(false)?;
+        Ok(socket)
     }
 
     /// The socket, to ask for its addresses, say. Reading from it or writing to it
@@ -212,7 +214,12 @@ impl<S: Socket> TimedSocket<S> {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.call(READABLE, end, true, |socket| socket.read(buf))
+        let read = self.call(READABLE, end, true, |socket| socket.read(buf));
+        if matches!(&read, Err(error) if error.kind() == ErrorKind::WouldBlock) {
+            self.waits
+                .no_input(end, || Box::new(BothWays(Arc::downgrade(&self.socket))));
+        }
+        read
     }
 
     /// A write that waits until `end` and not for the write timeout. Once it has seen that
@@ -242,11 +249,38 @@ impl<S: Socket> TimedSocket<S> {
         op: impl FnMut(&S) -> io::Result<usize>,
     ) -> io::Result<usize> {
         let steps = OnSocket {
-            socket: &self.socket,
+            socket: &*self.socket,
             flags,
             op,
         };
         complete(steps, end, look_again, !self.waits.suspended())
+    }
+}
+
+/// Waits for input and for room, whichever is first.
+struct BothWays<S>(Weak<S>);
+
+impl<S: Socket> Watch for BothWays<S> {
+    fn left(&self, end: Deadline) -> Duration {
+        end.left(Instant::now())
+    }
+
+    fn wait(&self, end: Deadline) -> io::Result<()> {
+        // Without the socket the next step says what there is to say.
+        let Some(socket) = self.0.upgrade() else {
+            return Ok(());
+        };
+        // What no wait for room is told of, the next attempt finds out.
+        let limit = self.left(end).min(STEP).min(S::WRITE_STEP);
+        let mut fds = [PollFd::new(&*socket, READABLE | PollFlags::OUT)];
+        match poll(&mut fds, Some(&timespec(limit))).map_err(io::Error::from) {
+            Err(error)
+                if !matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) =>
+            {
+                Err(error)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -693,6 +727,58 @@ mod tests {
         assert!(start.elapsed() >= MS * 20, "it waits again");
     }
 
+    /// One write and one read, as a driver above makes them.
+    fn both_ways(near: &mut TimedSocket, last: bool) -> crate::Step<&'static str> {
+        if !last && near.write(b"rest").is_ok() {
+            return crate::Step::Done("room");
+        }
+        match near.read(&mut [0]) {
+            Ok(n) => {
+                assert_eq!(n, 1);
+                crate::Step::Done("input")
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), WouldBlock);
+                crate::Step::Blocked
+            }
+        }
+    }
+
+    #[test]
+    fn an_exchange_waits_for_input_and_for_room() {
+        use crate::Exchanged::{Done, NotNow};
+        let (mut near, mut far) = pair();
+        near.set_write_timeout(Some(MS * 50));
+        let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
+        // Nothing here may wait for the time of a write any more.
+        near.set_write_timeout(None);
+
+        near.set_read_timeout(Some(MS * 60));
+        let start = Instant::now();
+        let ended = crate::exchange(&full, |last| both_ways(&mut near, last));
+        assert!(matches!(ended, NotNow), "{ended:?}");
+        assert!(start.elapsed() >= MS * 60);
+
+        near.set_read_timeout(None);
+        let peer = thread::spawn(move || {
+            thread::sleep(MS * 30);
+            far.write_all(b"x").unwrap();
+            far
+        });
+        let ended = crate::exchange(&full, |last| both_ways(&mut near, last));
+        assert!(matches!(ended, Done("input")), "{ended:?}");
+        let mut far = peer.join().unwrap();
+        let peer = thread::spawn(move || {
+            thread::sleep(MS * 30);
+            io::copy(&mut far, &mut io::sink()).unwrap()
+        });
+        let ended = crate::exchange(&full, |last| both_ways(&mut near, last));
+        assert!(matches!(ended, Done("room")), "{ended:?}");
+        // Nobody holds on to the socket.
+        drop(near.into_inner().unwrap());
+        peer.join().unwrap();
+    }
+
     #[test]
     fn shutting_a_clone_down_ends_a_wait() {
         let (mut near, _far) = pair();
@@ -735,6 +821,36 @@ mod tests {
         assert_eq!(near.read(&mut [0]).unwrap_err().kind(), WouldBlock);
         far.write_all(b"x").unwrap();
         assert_eq!(near.read(&mut [0]).unwrap(), 1);
+    }
+
+    /// Linux tells no wait of it, so the write has to be tried again now and then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exchange_notices_a_unix_peer_that_reads_no_more() {
+        let (near, far) = UnixStream::pair().unwrap();
+        let mut near = TimedSocket::new(near).unwrap();
+        near.set_write_timeout(Some(MS));
+        let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
+        near.set_read_timeout(Some(Duration::from_secs(20)));
+        let peer = thread::spawn(move || {
+            thread::sleep(MS * 30);
+            far.shutdown(std::net::Shutdown::Read).unwrap();
+            far
+        });
+        let ended = crate::exchange(&full, |last| {
+            assert!(!last, "nobody noticed");
+            match near.write(b"x") {
+                Err(error) if error.kind() == WouldBlock => {}
+                written => return crate::Step::Done(written),
+            }
+            assert_eq!(near.read(&mut [0]).unwrap_err().kind(), WouldBlock);
+            crate::Step::Blocked
+        });
+        let crate::Exchanged::Done(Err(error)) = ended else {
+            panic!("{ended:?}")
+        };
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        drop(peer.join().unwrap());
     }
 
     #[cfg(unix)]

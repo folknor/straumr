@@ -96,6 +96,16 @@ whatever output is stuck, and that every write and flush without room passes the
 cannot promise it always gives a bare `WouldBlock`. Over a
 transport without the mark a timeout from a read of a blocking `TlsStream` can be one for want of room.
 
+That one look is all that a read of TLS does, whose caller hears of the timeout and calls again. The
+blocking WebSocket has the rest of its message itself and has to notice when there is room, for the
+peer may say nothing until it has all of it. `straumr_time::exchange` makes steps that write and read under the
+same promise, and waits between them, with no stream in the way, for input or for room. The
+transport says how with `Waits::no_input`. The end is the first of those that its reads had when
+they found nothing, whatever moves meanwhile, and behind it comes a last look for input alone, so that nothing
+that came during a write is taken for silence. Nobody waits within a `without_waiting` that is
+around the exchange. A transport that has the mark and does not say how to wait gives a timeout
+after such a step. Without the mark the WebSocket waits for input alone.
+
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of
 straumr-http and the drivers of straumr-ws report it as above. So it is no limit of ours

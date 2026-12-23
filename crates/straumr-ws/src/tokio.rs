@@ -535,6 +535,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     self.driver
                         .read(self.elapsed(), &mut attempts, max.is_some(), result);
                 }
+                Err(Request::Exchange) => {
+                    unreachable!("a write that is polled has no timeout")
+                }
                 Err(Request::Shutdown) => {
                     ready!(turn.spend());
                     let mut stream = Pin::new(&mut self.stream);

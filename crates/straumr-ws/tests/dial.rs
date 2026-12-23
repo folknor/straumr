@@ -1127,3 +1127,59 @@ fn test_a_dial_error_does_not_repeat_its_source() {
         });
     }
 }
+
+/// Takes a stream, reads nothing until asked to, and answers once it has all of the
+/// messages.
+fn answers_late<S: Read + Write>(stream: S, go: &mpsc::Receiver<usize>) {
+    let policy = AcceptPolicy::new().with_protocols(&["jmap"]).unwrap();
+    let mut ws = blocking::accept_with(stream, &policy).unwrap().0;
+    for _ in 0..go.recv().unwrap() {
+        assert_eq!(ws.read().unwrap(), Message::Binary(vec![7; BLOCK]));
+    }
+    ws.send_text("all of it").unwrap();
+    assert!(ws.read().unwrap().is_close());
+}
+const BLOCK: usize = 60_000;
+
+/// No read timeout is set, and the peer is silent until it has the whole message, so
+/// the read has to send the rest.
+#[test]
+fn test_a_dialled_read_sends_what_is_stuck() {
+    let (config, policy) = identity(&[b"http/1.1"]);
+    for secure in [false, true] {
+        let (go, told) = mpsc::channel();
+        let told = Mutex::new(told);
+        let config = config.clone();
+        let addr = serve(move |s| {
+            let told = told.lock().unwrap();
+            if secure {
+                let tls = TlsStream::new(s, Connection::server(&config)).unwrap();
+                answers_late(tls, &told);
+            } else {
+                answers_late(s, &told);
+            }
+        });
+        let scheme = if secure { "wss" } else { "ws" };
+        let url = format!("{scheme}://localhost:{}/", addr.port());
+        let dialer = Dialer::new().with_tls(policy.clone()).with_address(addr);
+        let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
+        ws.get_mut().set_write_timeout(Some(SHORT));
+        let mut sent = 1;
+        while ws.send_binary(&vec![7; BLOCK]).is_ok() {
+            sent += 1;
+        }
+        let peer = thread::spawn(move || {
+            thread::sleep(SHORT * 2);
+            go.send(sent).unwrap();
+        });
+        let (done, end) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            assert_eq!(ws.read().unwrap(), Message::text("all of it"));
+            ws.finish().unwrap();
+            done.send(()).unwrap();
+        });
+        end.recv_timeout(LIMIT / 2).expect("the read hangs");
+        reader.join().unwrap();
+        peer.join().unwrap();
+    }
+}
