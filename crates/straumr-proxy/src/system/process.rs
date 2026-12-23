@@ -15,10 +15,10 @@ use straumr_tls::Zeroizing;
 // A reader whose pipe is still held by a descendant keeps its permit.
 static READERS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::HELPER_READERS);
 
-/// Standard output in the C locale. None when the program is missing or says
-/// it failed, which is how they report that there is nothing to read. An
-/// error when it does not end by `end`, is ended by a signal or prints
-/// something unreadable.
+/// Standard output, untranslated and in UTF-8. None when the program is
+/// missing or says it failed, which is how they report that there is nothing
+/// to read. An error when it does not end by `end`, is ended by a signal or
+/// prints something unreadable.
 #[cfg(unix)]
 pub(crate) fn run(
     program: SettingsHelper,
@@ -45,7 +45,12 @@ pub(crate) fn run_unless(
         .ok_or_else(|| fail(Failure::ReaderCapacity))?;
     let child = Command::new(program.command())
         .args(args)
-        .env("LC_ALL", "C")
+        // In the plain C locale GLib prints a `?` for every letter outside
+        // ASCII. A password would be another one, and a `?` in a bypass list
+        // is a wildcard. A system without this locale gives that one.
+        .env("LC_ALL", "C.UTF-8")
+        // It would still choose a translation.
+        .env_remove("LANGUAGE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -174,7 +179,7 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .map(|s| s.as_str()),
-            Some("C\n")
+            Some("C.UTF-8\n")
         );
         for unbounded in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
             let out = run("sh", &["-c", "echo x"], unbounded).unwrap();

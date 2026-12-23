@@ -15,8 +15,12 @@ fn entries(list: &str) -> impl Iterator<Item = (String, &str)> {
     list.split([';', ' ', '\t'])
         .filter(|e| !e.is_empty())
         .map(|e| match e.split_once('=') {
-            Some((scheme, server)) => (scheme.to_ascii_lowercase(), server),
-            None => (String::new(), e),
+            Some((scheme, server)) if crate::target::valid_scheme(scheme) => {
+                (scheme.to_ascii_lowercase(), server)
+            }
+            // The `=` is one of a login, or the entry cannot be read. Taken for
+            // a protocol nobody knows it would be passed over.
+            _ => (String::new(), e),
         })
 }
 
@@ -91,6 +95,22 @@ mod tests {
             s.manual(&Target::new("imap", "mail.example", 143).unwrap())
                 .is_err()
         );
+    }
+
+    /// What stands before a `=` is a protocol only if it can be one.
+    #[test]
+    fn an_equals_sign_does_not_hide_a_proxy() {
+        let s = read("http://user:pa=ss@proxy.corp:8080", "");
+        assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
+        assert_eq!(
+            s.proxies.https.expect_proxy().credentials,
+            Some(crate::Credentials::new("user", "pa=ss"))
+        );
+        let s = read("https=user:pa=ss@proxy.corp:8080", "");
+        assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
+        assert_eq!(via(&s, "http://a.x/"), "direct");
+        let s = read("proxy:80=x", "");
+        assert!(s.manual(&Target::parse("http://a.x/").unwrap()).is_err());
     }
 
     #[test]

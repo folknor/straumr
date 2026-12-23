@@ -180,6 +180,8 @@ impl Proxy {
     /// Reads `[scheme://][user[:password]@]host[:port]`. The scheme defaults
     /// to http. Credentials are percent-decoded. A path is ignored for HTTP
     /// proxies, as curl does, and refused for SOCKS, where it names a socket.
+    /// An `@` in it is refused too: that is a login with a `/`, `?` or `#` that
+    /// is not percent-encoded, and its user would be taken for the proxy.
     pub fn parse(text: &str) -> Result<Self> {
         Self::parse_endpoint(text, Scheme::Http, Vocabulary::Curl, None)
     }
@@ -212,7 +214,9 @@ impl Proxy {
             None => (default, text),
         };
         let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-        if separate_port.is_some() && !matches!(path, "" | "/") {
+        // `user:12#34@proxy` would name port 12 of the host `user`, and the
+        // address of a proxy is shown in errors.
+        if path.contains('@') || separate_port.is_some() && !matches!(path, "" | "/") {
             return Err(Error::Invalid(crate::InvalidInput::ProxyHost));
         }
         if scheme.is_socks() && !matches!(path, "" | "/") {
@@ -532,6 +536,20 @@ mod tests {
             let proxy = Proxy::parse(&format!("p:3128{tail}")).unwrap();
             assert_eq!(proxy, Proxy::parse("http://p:3128").unwrap());
         }
+    }
+
+    /// The start of a password is no port, and its user no proxy.
+    #[test]
+    fn a_login_that_ends_the_authority_early_names_no_proxy() {
+        for delimiter in ['/', '?', '#'] {
+            for scheme in ["", "http://", "https://", "socks5h://"] {
+                let text = format!("{scheme}user:12{delimiter}34@proxy:3128");
+                assert!(Proxy::parse(&text).is_err(), "{text}");
+            }
+        }
+        let escaped = Proxy::parse("http://user:12%2F34@proxy:3128").unwrap();
+        assert_eq!(escaped.to_string(), "http://proxy:3128");
+        assert_eq!(escaped.credentials, Some(Credentials::new("user", "12/34")));
     }
 
     #[test]

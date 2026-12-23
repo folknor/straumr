@@ -1,7 +1,7 @@
 //! Which targets skip the proxy, in the syntax of each settings source.
 use crate::host::HostPattern;
 use crate::{
-    Target,
+    Target, TargetScheme,
     host::{loopback, split_port},
 };
 use std::net::IpAddr;
@@ -13,6 +13,7 @@ pub enum Dialect {
     /// `NO_PROXY`. A bare name covers its subdomains.
     NoProxy,
     /// Windows `ProxyOverride`, with `<local>` for a name without a dot.
+    /// `*.example.com` leaves out `example.com` itself.
     WinInet,
     MacOs,
     /// GNOME and MATE `ignore-hosts`.
@@ -34,11 +35,27 @@ enum Rule {
     Network(IpAddr, u8),
 }
 
+/// A rule, and the only protocol and port it holds for if it names them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    scheme: Option<TargetScheme>,
+    rule: Rule,
+    port: Option<u16>,
+}
+
+/// A WebSocket begins as a web request, so what is said of one holds for both.
+fn same_protocol(a: &TargetScheme, b: &TargetScheme) -> bool {
+    match (a, b) {
+        (TargetScheme::Web(a), TargetScheme::Web(b)) => a.transport() == b.transport(),
+        _ => a == b,
+    }
+}
+
 /// A parsed bypass list. Rules compare the host as written: an address rule
 /// matches address literals and never causes a DNS lookup.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Bypass {
-    rules: Vec<(Rule, Option<u16>)>,
+    rules: Vec<Entry>,
     skipped: Vec<String>,
     reversed: bool,
     pub(crate) loopback: bool,
@@ -83,7 +100,9 @@ impl Bypass {
         }
         list
     }
-    /// Entries that could not be read. Their hosts keep using the proxy.
+    /// Entries that could not be read. Their hosts keep using the proxy. In a
+    /// [`Dialect::KdeReversed`] list they could be any host, so with one of
+    /// them every host uses it.
     pub fn skipped(&self) -> &[String] {
         &self.skipped
     }
@@ -94,9 +113,10 @@ impl Bypass {
         let ip = target.ip();
         let host = target.host();
         let host = host.as_str();
-        let listed = self.rules.iter().any(|(rule, port)| {
-            port.is_none_or(|p| p == target.port)
-                && match rule {
+        let listed = self.rules.iter().any(|entry| {
+            entry.port.is_none_or(|p| p == target.port)
+                && (entry.scheme.as_ref()).is_none_or(|s| same_protocol(s, target.scheme()))
+                && match &entry.rule {
                     Rule::Everything => true,
                     Rule::Local => ip.is_none() && !host.contains('.'),
                     Rule::Host(pattern) => ip.is_none() && pattern.matches(host),
@@ -107,15 +127,28 @@ impl Bypass {
                     }
                 }
         });
-        listed != self.reversed
+        if self.reversed {
+            // The host may be the one that an unreadable entry sends to the proxy.
+            !listed && self.skipped.is_empty()
+        } else {
+            listed
+        }
     }
 }
 
-fn parse(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
-    // WinINet and KDE lists sometimes carry a scheme.
-    let entry = entry
-        .split_once("://")
-        .map_or(entry, |(_, rest)| rest.trim_end_matches('/'));
+/// `[scheme://]place`. An entry for one protocol says nothing of the others.
+fn parse(entry: &str, dialect: Dialect) -> Option<Entry> {
+    let (scheme, place) = match entry.split_once("://") {
+        Some((scheme, place)) => (
+            Some(TargetScheme::parse(scheme).ok()?),
+            place.trim_end_matches('/'),
+        ),
+        None => (None, entry),
+    };
+    let (rule, port) = parse_place(place, dialect)?;
+    Some(Entry { scheme, rule, port })
+}
+fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
     let entry = entry.to_ascii_lowercase();
     match entry.as_str() {
         "*" => return Some((Rule::Everything, None)),
@@ -147,7 +180,8 @@ fn parse(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
         return Some((
             Rule::Host(HostPattern::Domain {
                 name: idna(name)?,
-                apex: true,
+                // To Windows this is a wildcard before a dot like any other.
+                apex: dialect != Dialect::WinInet,
             }),
             port,
         ));
@@ -548,7 +582,21 @@ mod tests {
                 "http://192.168.4.4/",
                 true,
             ),
-            (WinInet, "192.168.*;http://h.x/", "https://h.x/", true),
+            (WinInet, "192.168.*;http://h.x/", "http://h.x/", true),
+            // A scheme is a condition like a port.
+            (WinInet, "192.168.*;http://h.x/", "ws://h.x/", true),
+            (WinInet, "192.168.*;http://h.x/", "https://h.x/", false),
+            (WinInet, "https://*", "https://h.x/", true),
+            (WinInet, "https://*", "http://h.x/", false),
+            (NoProxy, "imap://h.x:143", "imap://h.x:143/", true),
+            (NoProxy, "imap://h.x", "https://h.x/", false),
+            (Kde, "http://10.0.0.0/8", "http://10.1.1.1/", true),
+            (Kde, "http://10.0.0.0/8", "https://10.1.1.1/", false),
+            (NoProxy, "a b://h.x", "https://h.x/", false),
+            // Only the wildcard of Windows leaves out the domain itself.
+            (WinInet, "*.corp.x", "http://a.b.corp.x/", true),
+            (WinInet, "*.corp.x", "http://corp.x/", false),
+            (GSettings, "*.corp.x", "http://corp.x/", true),
             (WinInet, "w?w.x", "http://wow.x/", true),
             (GSettings, "a.x", "http://b.a.x/", false),
             (MacOs, "169.254/16", "http://169.254.1.1/", true),
@@ -571,6 +619,18 @@ mod tests {
             list.skipped(),
             ["[bad", "10.0.0.0/99", "h:port", "<subnet>"]
         );
+    }
+    /// A reversed list names the hosts that have to use the proxy. One that is
+    /// lost must not take its host past it.
+    #[test]
+    fn an_unreadable_entry_of_a_reversed_list_bypasses_nobody() {
+        let target = Target::parse("http://10.1.1.1/").unwrap();
+        let list = |text| Bypass::parse(text, Dialect::KdeReversed);
+        assert!(list("a.x").matches(&target));
+        assert!(!list("a.x,10.0.0.0/8").matches(&target));
+        let lost = list("a.x,10.0.0.0/99");
+        assert_eq!(lost.skipped(), ["10.0.0.0/99"]);
+        assert!(!lost.matches(&target));
     }
     proptest::proptest! {
         #[test]

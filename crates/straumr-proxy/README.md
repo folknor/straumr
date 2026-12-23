@@ -134,11 +134,20 @@ In GNOME a zero port disables a proxy, and HTTPS uses the HTTP proxy when
 its own is disabled. NetworkManager supplies automatic proxy configuration.
 Its browser-only setting does not affect this client. A configured PAC URL
 takes precedence over an inline script. Only when both are empty does
-NetworkManager's automatic mode select WPAD.
+NetworkManager's automatic mode select WPAD. KDE's settings are those of
+`kioslaverc` in `XDG_CONFIG_HOME` over those in `XDG_CONFIG_DIRS`, except for
+what an administrator locked there with `[$i]`. A mode that is not known is an
+error for every target, in any of these.
+
+A proxy URL can have a login, in which `/`, `?`, `#` and `%` have to be
+percent-encoded. A path after an HTTP proxy is ignored, but one with an `@`
+is refused: it is the rest of a login that was not encoded.
 
 `NO_PROXY` takes names, which cover their subdomains, addresses, CIDR ranges,
 each with an optional port, `*`, and globs. The forms `example.com`,
-`.example.com` and `*.example.com` all include the domain itself.
+`.example.com` and `*.example.com` all include the domain itself. An entry
+with a scheme, such as `http://example.com`, holds for that protocol alone.
+`http` includes `ws`, and `https` includes `wss`.
 Address rules match address literals and never resolve a name. Discovered
 settings leave loopback targets alone unless `NO_PROXY` holds `<-loopback>`.
 This removes only the implicit exception. Explicit bypass rules still apply.

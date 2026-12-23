@@ -102,6 +102,15 @@ impl SystemSettings {
             bypass: Bypass::parse("", crate::Dialect::NoProxy),
         }
     }
+    /// Something is chosen here and what it is cannot be read, so every
+    /// target that these settings decide for is refused.
+    #[cfg(any(all(unix, not(target_os = "macos")), test))]
+    fn unreadable(origin: Origin) -> Self {
+        let mut s = Self::new(origin);
+        // Unset slots use this one.
+        s.proxies.fallback = ProxySlot::Unreadable;
+        s
+    }
     /// Read this machine's settings. None when there are none, and an error
     /// when there may be some that cannot be read. A helper program that is
     /// missing or reports failure counts as having nothing to read, since that

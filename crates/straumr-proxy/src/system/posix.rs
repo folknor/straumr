@@ -70,7 +70,8 @@ fn strings(value: &str) -> Vec<Zeroizing<String>> {
     }
     out
 }
-/// None when the schema is missing.
+/// None when the schema is missing. A mode that is not known is no choice to
+/// go direct.
 fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSettings> {
     let raw = |schema: &str, key: &str| {
         values
@@ -78,6 +79,9 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             .map_or("", |value| value.as_str())
     };
     let text = |schema: &str, key: &str| strings(raw(schema, key)).pop().unwrap_or_default();
+    if raw(schema, "mode").is_empty() {
+        return None;
+    }
     let mut s = SystemSettings::new(origin);
     match text(schema, "mode").as_str() {
         "none" => {}
@@ -128,30 +132,58 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
                 Dialect::GSettings,
             );
         }
-        _ => return None,
+        _ => return Some(SystemSettings::unreadable(origin)),
     }
     Some(s)
 }
 
-/// The `[Proxy Settings]` section of `kioslaverc`.
-fn kde(text: &str) -> Option<SystemSettings> {
-    let mut inside = false;
+/// Whether options such as `[$i]` or `[$ie]` have the one that locks a value
+/// against the files that come later.
+fn locks(options: &str) -> bool {
+    options
+        .split('[')
+        .filter_map(|option| option.strip_prefix('$'))
+        .any(|option| option.contains('i'))
+}
+/// The `[Proxy Settings]` section of every `kioslaverc`, merged as KConfig
+/// does it. The least important file is the first. Those before the user's
+/// own are the administrator's, who can lock a key, the section or the file.
+fn kde(files: &[impl AsRef<str>]) -> Option<SystemSettings> {
     let mut found = false;
-    let mut values = BTreeMap::new();
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            inside = line == "[Proxy Settings]";
-            found |= inside;
-        } else if inside && let Some((key, value)) = line.split_once('=') {
-            // A key may carry flags, such as `ProxyType[$e]`.
-            let key = key.split('[').next().unwrap_or(key).trim();
-            values.insert(key.to_ascii_lowercase(), value.trim().to_string());
+    let mut section_locked = false;
+    let mut values: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for file in files {
+        let mut inside = false;
+        let mut lock_section = false;
+        let mut lock_file = false;
+        for line in file.as_ref().lines().map(str::trim) {
+            if line == "[$i]" {
+                lock_file = true;
+            } else if let Some(rest) = line.strip_prefix("[Proxy Settings]") {
+                // Options can follow. A name would be a section inside this one.
+                inside = !section_locked && (rest.is_empty() || rest.starts_with("[$"));
+                found |= inside;
+                lock_section |= inside && locks(rest);
+            } else if line.starts_with('[') {
+                inside = false;
+            } else if inside && let Some((key, value)) = line.split_once('=') {
+                // A key may carry options too, such as `ProxyType[$e]`.
+                let (key, options) = key.split_once('[').unwrap_or((key, ""));
+                let key = key.trim().to_ascii_lowercase();
+                if values.get(&key).is_none_or(|(_, locked)| !locked) {
+                    values.insert(key, (value.trim().to_string(), locks(options)));
+                }
+            }
+        }
+        section_locked |= lock_section;
+        if lock_file {
+            break;
         }
     }
     if !found {
         return None;
     }
-    let get = |key: &str| values.get(key).map_or("", String::as_str);
+    let get = |key: &str| values.get(key).map_or("", |(value, _)| value.as_str());
     let mut s = SystemSettings::new(Origin::Kde);
     match get("proxytype") {
         "" | "0" => {}
@@ -167,10 +199,12 @@ fn kde(text: &str) -> Option<SystemSettings> {
                     .then(|| value.split_once(char::is_whitespace).unwrap_or((value, "")));
                 s.set_at(key, endpoint, Vocabulary::Kde);
             }
-            let dialect = if get("reversedexception").eq_ignore_ascii_case("true") {
-                Dialect::KdeReversed
-            } else {
-                Dialect::Kde
+            // KConfig takes for true whatever does not say false. The wrong
+            // way round, the list would send its hosts past the proxy.
+            let reversed = get("reversedexception").to_ascii_lowercase();
+            let dialect = match reversed.as_str() {
+                "" | "false" | "no" | "off" | "0" => Dialect::Kde,
+                _ => Dialect::KdeReversed,
             };
             s.bypass = Bypass::parse(get("noproxyfor"), dialect);
         }
@@ -183,8 +217,9 @@ fn kde(text: &str) -> Option<SystemSettings> {
             });
         }
         "3" => s.auto_detect = true,
-        // 4 is the environment, which was read before this.
-        _ => return None,
+        // The environment, which was read before this.
+        "4" => return None,
+        _ => return Some(SystemSettings::unreadable(Origin::Kde)),
     }
     Some(s)
 }
@@ -193,8 +228,11 @@ fn kde(text: &str) -> Option<SystemSettings> {
 /// Only `auto` is a choice. `none` is what every connection starts with.
 fn network_manager(output: &str) -> Option<SystemSettings> {
     let mut lines = output.splitn(3, '\n');
-    if lines.next()?.trim() != "auto" {
-        return None;
+    match lines.next()?.trim() {
+        "auto" => {}
+        // A connection that is part of another one has no proxy settings.
+        "" | "--" | "none" => return None,
+        _ => return Some(SystemSettings::unreadable(Origin::NetworkManager)),
     }
     // Terse output escapes colons and backslashes.
     let unescape = |value: &str| {
@@ -224,27 +262,42 @@ fn network_manager(output: &str) -> Option<SystemSettings> {
 #[derive(Default)]
 pub(crate) struct DesktopEnvironment {
     desktop: String,
-    config_dir: Option<std::path::PathBuf>,
+    /// Where KDE keeps its files, the least important directory first.
+    config_dirs: Vec<std::path::PathBuf>,
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 impl DesktopEnvironment {
     pub(crate) fn from_vars(vars: &[(std::ffi::OsString, std::ffi::OsString)]) -> Self {
-        use std::path::PathBuf;
+        use std::{
+            ffi::{OsStr, OsString},
+            path::PathBuf,
+        };
         let get = |key| {
             vars.iter()
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| value)
         };
+        let shared = get("XDG_CONFIG_DIRS")
+            .filter(|dirs| !dirs.is_empty())
+            .map_or(OsStr::new("/etc/xdg"), OsString::as_os_str);
+        // The variable has the most important one first.
+        let mut config_dirs: Vec<_> = std::env::split_paths(shared)
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        config_dirs.reverse();
+        config_dirs.extend(
+            get("XDG_CONFIG_HOME")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| get("HOME").map(|home| PathBuf::from(home).join(".config"))),
+        );
         Self {
             desktop: get("XDG_CURRENT_DESKTOP")
                 .and_then(|value| value.to_str())
                 .unwrap_or_default()
                 .to_owned(),
-            config_dir: get("XDG_CONFIG_HOME")
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| get("HOME").map(|home| PathBuf::from(home).join(".config"))),
+            config_dirs,
         }
     }
 }
@@ -264,14 +317,15 @@ pub(crate) fn read(
         Ok(output.and_then(|out| gsettings(&parse_gsettings(&out), schema, origin)))
     };
     let kioslaverc = || {
-        let Some(dir) = &env.config_dir else {
-            return Ok(None);
-        };
-        match std::fs::read_to_string(dir.join("kioslaverc")) {
-            Ok(text) => Ok(kde(&text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(crate::Error::KdeSettings(error)),
+        let mut files = Vec::new();
+        for dir in &env.config_dirs {
+            match std::fs::read_to_string(dir.join("kioslaverc")) {
+                Ok(text) => files.push(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(crate::Error::KdeSettings(error)),
+            }
         }
+        Ok(kde(&files))
     };
     let network = || {
         let active = ["-g", "UUID", "connection", "show", "--active"];
@@ -341,6 +395,117 @@ mod tests {
     fn gnome(text: &str) -> Option<SystemSettings> {
         gsettings(&parse_gsettings(text), SCHEMA, Origin::Gnome)
     }
+    fn kde(text: &str) -> Option<SystemSettings> {
+        super::kde(&[text])
+    }
+
+    /// Only a mode that says so means that there is nothing here.
+    #[test]
+    fn an_unknown_mode_is_not_an_absent_one() {
+        let target = Target::parse("https://a.x/").unwrap();
+        for (settings, origin) in [
+            (gnome(&format!("{SCHEMA} mode 'other'")), Origin::Gnome),
+            (gnome(&format!("{SCHEMA} mode ''")), Origin::Gnome),
+            (kde("[Proxy Settings]\nProxyType=5"), Origin::Kde),
+            (kde("[Proxy Settings]\nProxyType=manual"), Origin::Kde),
+            (network_manager("other\n\n\n"), Origin::NetworkManager),
+        ] {
+            let settings = settings.unwrap();
+            assert!(settings.configured(), "{origin:?}");
+            assert!(matches!(
+                settings.manual(&target),
+                Err(crate::Error::InvalidSystemSettings(of)) if of == origin
+            ));
+        }
+        for absent in ["", "\n\n", "--\n--\n--\n", "none\n\n\n"] {
+            assert!(network_manager(absent).is_none(), "{absent:?}");
+        }
+    }
+
+    #[test]
+    fn kde_files_are_merged_and_can_be_locked() {
+        let proxy = |files: &[&str]| {
+            let s = super::kde(files).unwrap();
+            match &s.proxies.http {
+                crate::ProxySlot::Set(proxy) => proxy.to_string(),
+                other => format!("{other:?}"),
+            }
+        };
+        const OWN: &str = "[Proxy Settings]\nProxyType=0\nhttpProxy=http://own 1\n";
+        let shared = |section: &str, option: &str| {
+            format!("{section}\nProxyType{option}=1\nhttpProxy{option}=http://shared 1\n")
+        };
+        for (section, option, both) in [
+            ("[Proxy Settings]", "", "Unset"),
+            ("[Proxy Settings]", "[$e]", "Unset"),
+            ("[Proxy Settings]", "[$i]", "http://shared:1"),
+            ("[Proxy Settings]", "[$ie]", "http://shared:1"),
+            ("[Proxy Settings]", "[$e][$i]", "http://shared:1"),
+            ("[Proxy Settings][$i]", "", "http://shared:1"),
+            ("[$i]\n[Proxy Settings]", "", "http://shared:1"),
+        ] {
+            let shared = shared(section, option);
+            assert_eq!(proxy(&[&shared]), "http://shared:1", "{shared}");
+            assert_eq!(proxy(&[&shared, OWN]), both, "{shared}");
+        }
+        // The user's file wins key by key.
+        let shared = shared("[Proxy Settings]", "");
+        let host = "[Proxy Settings]\nhttpProxy=http://own 1\n";
+        assert_eq!(proxy(&[&shared, host]), "http://own:1");
+        assert_eq!(proxy(&[&shared, "[Other]\nhttpProxy=x"]), "http://shared:1");
+        assert!(kde("[Proxy Settings][Inner]\nProxyType=1").is_none());
+        assert!(super::kde(&[] as &[&str]).is_none());
+    }
+
+    /// The list means the opposite, so nothing else than a no may be one.
+    #[test]
+    fn a_reversed_kde_list_is_known_by_any_yes() {
+        for (value, reversed) in [
+            ("true", true),
+            ("True", true),
+            ("1", true),
+            ("yes", true),
+            ("on", true),
+            ("false", false),
+            ("No", false),
+            ("off", false),
+            ("0", false),
+            ("", false),
+        ] {
+            let s = kde(&format!(
+                "[Proxy Settings]\nProxyType=1\nhttpProxy=http://p 1\n\
+                 NoProxyFor=a.x\nReversedException={value}\n"
+            ))
+            .unwrap();
+            assert_eq!(direct(&s, "http://a.x/"), !reversed, "{value}");
+            assert_eq!(direct(&s, "http://b.x/"), reversed, "{value}");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn kde_directories_end_with_the_users_own() {
+        let dirs = |vars: &[(&str, &str)]| {
+            let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+                vars.iter().map(|(k, v)| (k.into(), v.into())).collect();
+            let env = DesktopEnvironment::from_vars(&vars);
+            let shown = env.config_dirs.iter().map(|dir| dir.to_str().unwrap());
+            shown.collect::<Vec<_>>().join(" ")
+        };
+        for (vars, expected) in [
+            (&[][..], "/etc/xdg"),
+            (&[("HOME", "/h")], "/etc/xdg /h/.config"),
+            (&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/c")], "/etc/xdg /c"),
+            (
+                &[("HOME", "/h"), ("XDG_CONFIG_DIRS", "/first:relative:/last")],
+                "/last /first /h/.config",
+            ),
+            (&[("XDG_CONFIG_DIRS", "")], "/etc/xdg"),
+        ] {
+            assert_eq!(dirs(vars), expected);
+        }
+    }
+
     #[test]
     fn discovery_gsettings_preserves_escaped_values() {
         let values = strings(r#"['a\tb', 'c\\d', 'x\ny', 'a\u0007b']"#);
