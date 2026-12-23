@@ -48,6 +48,9 @@ struct Origin {
     last_checkout: u64,
     connections: Vec<Connection>,
     gates: HashMap<RouteKey, Weak<Gate>>,
+    // A generation ends on checkin or when a watched connection gains
+    // room. Closing the channel wakes every checkout in this generation.
+    change: Option<(async_channel::Sender<()>, async_channel::Receiver<()>)>,
     // One clone per outstanding dial. Clones are minted only under the
     // topology lock. Dropping a cancelled dial needs no lock or cleanup task.
     pending: Arc<()>,
@@ -59,6 +62,7 @@ impl Origin {
             last_checkout: number,
             connections: Vec::new(),
             gates: HashMap::new(),
+            change: None,
             pending: Arc::default(),
         }
     }
@@ -184,6 +188,13 @@ impl DialTicket<'_> {
         });
         // Replace the dial with its connection atomically for the host cap.
         drop(pending);
+        // Another waiter can take the gate and start another dial before
+        // the rest run. They must watch the new connection as well.
+        let change = origin.change.take();
+        drop(origins);
+        if let Some((tx, _)) = change {
+            tx.close();
+        }
         Ok(reservation)
     }
 
@@ -278,6 +289,37 @@ impl Pool {
             .map(Entered::Ahead)
     }
 
+    /// Keep the original place in the gate queue while watching matching
+    /// connections. A wake promises nothing: another checkout may win it.
+    async fn available(&self, key: &Arc<url::Origin>, route: &RouteKey) -> Result<Reservation> {
+        loop {
+            let watch = self.lock()?.get_mut(key).map(|origin| {
+                if origin.change.as_ref().is_some_and(|(tx, _)| tx.is_closed()) {
+                    origin.change = None;
+                }
+                let (tx, rx) = origin
+                    .change
+                    .get_or_insert_with(|| async_channel::bounded(1));
+                let place = origin
+                    .connections
+                    .iter()
+                    .filter(|c| c.route == *route)
+                    .find_map(|c| c.entry.reserve_or_watch(tx));
+                // Keep both ends alive while registered. Eviction under
+                // the pool lock must never close a channel and run a waker.
+                (place, tx.clone(), rx.clone())
+            });
+            let Some((place, _keep, watch)) = watch else {
+                // Only a detached, failed gate can outlive its origin.
+                return std::future::pending().await;
+            };
+            if let Some(place) = place {
+                return Ok(place);
+            }
+            let _closed = watch.recv().await;
+        }
+    }
+
     /// Nothing starts and no wait ends well past `deadline`. The lock is no
     /// such wait, so the caller judges what this returns once more.
     pub async fn checkout<'a>(
@@ -303,9 +345,18 @@ impl Pool {
         let checkout = match entered? {
             Entered::Ahead(checkout) => checkout,
             Entered::Behind(gate, route) => {
-                let guard = deadline
-                    .race(async { Ok(gate.lock_arc().await) }, timeout())
-                    .await?;
+                enum Ready {
+                    Dial(Guard),
+                    Place(Reservation),
+                }
+                let wait = futures_lite::future::or(
+                    async { Ok(Ready::Dial(gate.lock_arc().await)) },
+                    async { self.available(key, &route).await.map(Ready::Place) },
+                );
+                let guard = match deadline.race(wait, timeout()).await? {
+                    Ready::Dial(guard) => guard,
+                    Ready::Place(place) => return Ok(Checkout::Reused(place)),
+                };
                 if let Some(error) = guard.clone() {
                     drop(guard);
                     // As in `enter`: that dial may not be needed any more. Nothing
@@ -622,6 +673,51 @@ mod tests {
         drop(next);
         second.failed(Error::new(ErrorKind::Connect));
         assert!(matches!(waiter.await, Ok(Checkout::Reused(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h2_waiters_wake_as_places_come_free_during_a_dial() {
+        let mut cfg = Config {
+            protocol: Protocol::Http2,
+            ..Config::default()
+        };
+        cfg.limits.h2_streams = 1;
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let checkout = || Box::pin(pool.checkout(&a, Shared, &home, &end));
+        let Checkout::Dial(first) = checkout().await.unwrap() else {
+            panic!()
+        };
+        // Both waiters join before the first connection even exists.
+        let mut next = checkout();
+        let mut other = checkout();
+        assert!(poll_once(&mut next).await.is_none());
+        assert!(poll_once(&mut other).await.is_none());
+        let (io, _peer) = tokio::io::duplex(4096);
+        let transport = Transport::origin(
+            tokio_util::compat::TokioAsyncReadCompatExt::compat(io),
+            Protocol::Http2,
+        );
+        let held = first
+            .connected(transport, &settings(&cfg), end.clock())
+            .unwrap();
+        let Checkout::Dial(stalled) = next.await.unwrap() else {
+            panic!()
+        };
+        let mut waiter = checkout();
+        assert!(poll_once(&mut waiter).await.is_none());
+        assert!(poll_once(&mut other).await.is_none());
+        // Release from a separate task so success requires a wake.
+        tokio::spawn(async move { drop(held) });
+        let Checkout::Reused(held) = waiter.await.unwrap() else {
+            panic!()
+        };
+        assert!(poll_once(&mut other).await.is_none());
+        tokio::spawn(async move { drop(held) });
+        assert!(matches!(other.await, Ok(Checkout::Reused(_))));
+        drop(stalled);
     }
 
     #[tokio::test]

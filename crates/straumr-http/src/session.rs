@@ -70,6 +70,9 @@ mod pipe {
         /// the bodies callers hold on to.
         used: usize,
         max: usize,
+        /// Close outside the lock when callers waiting for a shared dial
+        /// can try this connection again.
+        room: Option<Sender<()>>,
         /// Places that need the wire. A complete body still waiting for its
         /// reader does not.
         leases: usize,
@@ -82,6 +85,9 @@ mod pipe {
         settling: bool,
     }
     impl Shared {
+        fn available(&self) -> bool {
+            self.state == ConnState::Open && self.used < self.max
+        }
         /// Returns what stage the place was at.
         fn settle(&mut self, place: &Place, to: Stage) -> Stage {
             let mut stage = place.stage.lock().unwrap_or_else(PoisonError::into_inner);
@@ -166,7 +172,17 @@ mod pipe {
             self.shared.lock().unwrap_or_else(PoisonError::into_inner)
         }
         pub(super) fn set_max(&self, max: usize) {
-            self.lock().max = max;
+            let mut shared = self.lock();
+            shared.max = max;
+            Self::notify_room(shared);
+        }
+        fn notify_room(mut shared: std::sync::MutexGuard<'_, Shared>) {
+            if shared.available()
+                && let Some(room) = shared.room.take()
+            {
+                drop(shared);
+                room.close();
+            }
         }
         /// Takes the next request out of the queue. `room`: another head may be
         /// encoded. A request that can never go out does not wait for that.
@@ -202,6 +218,7 @@ mod pipe {
             }
             if let Some(error) = refusal {
                 shared.refuse(&job);
+                Self::notify_room(shared);
                 return Next::Refused(job, error);
             }
             shared.settle(job.place(), Stage::Admitted);
@@ -438,8 +455,13 @@ mod pipe {
                         }
                         shared.reap = true;
                     }
-                    Stage::Read | Stage::Free => return,
+                    Stage::Read => {
+                        Capacity::notify_room(shared);
+                        return;
+                    }
+                    Stage::Free => return,
                 }
+                Capacity::notify_room(shared);
             }
             cap.wake.wake();
             // Last: a reader of the caller's can take its time to drop, or
@@ -504,10 +526,18 @@ mod pipe {
         }
         pub fn reserve(&self) -> Option<Reservation> {
             let mut shared = self.cap.lock();
-            if shared.state != ConnState::Open || shared.used >= shared.max {
-                return None;
+            shared.available().then(|| self.place(&mut shared))
+        }
+        /// Check and subscribe under the same lock that frees a place.
+        pub fn reserve_or_watch(&self, change: &Sender<()>) -> Option<Reservation> {
+            let mut shared = self.cap.lock();
+            if shared.available() {
+                return Some(self.place(&mut shared));
             }
-            Some(self.place(&mut shared))
+            if shared.state == ConnState::Open {
+                shared.room = Some(change.clone());
+            }
+            None
         }
         fn place(&self, shared: &mut Shared) -> Reservation {
             shared.used += 1;
@@ -1684,7 +1714,14 @@ impl<E: Engine> Session<E> {
             return BODY_BLOCK;
         };
         let buffered = x.job.pipe().buffered.load(SeqCst);
-        limit.saturating_sub(buffered).min(BODY_BLOCK)
+        let room = limit.saturating_sub(buffered);
+        // Small application reads must not turn into equally small socket
+        // reads. Wait for half the pipe or a full block, whichever is less.
+        // Only a nonempty pipe can be held back, so its reader can progress.
+        if room < (limit / 2).min(BODY_BLOCK) {
+            return 0;
+        }
+        room.min(BODY_BLOCK)
     }
 
     fn io_progress(&mut self, now: Instant) {
@@ -1794,6 +1831,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     let mut alarm = Cutoff::after(Arc::clone(&clock), Duration::MAX).alarm();
     let mut buf = vec![0; BODY_BLOCK];
     let mut flush = false;
+    let mut retried_read = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
         s.cap.wake.register(cx.waker());
         // Limit work per wake even when both ends are continuously ready.
@@ -1833,6 +1871,20 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                     return Poll::Ready(Err(first.unwrap_or(error)));
                 }
                 Some(Poll::Pending) => {
+                    // A write error can arrive before the reactor reports
+                    // the peer's reply. TLS can itself be yielding here.
+                    if s.dead.is_some() && !retried_read {
+                        retried_read = true;
+                        #[cfg(feature = "tokio")]
+                        if std::pin::pin!(tokio::task::yield_now())
+                            .poll(cx)
+                            .is_pending()
+                        {
+                            return Poll::Pending;
+                        }
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
                     if let Some(dead) = s.dead.take() {
                         return Poll::Ready(Err(dead));
                     }
@@ -3319,6 +3371,46 @@ mod tests {
             assert!(p.output().is_empty(), "nothing is written after a failure");
             assert_eq!(evidence(&call).dispatch, Dispatch::MaybeSent);
             assert!(p.entry.reserve().is_none());
+        }
+    }
+
+    #[test]
+    fn a_failed_write_gives_the_reactor_a_turn_to_report_the_answer() {
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.script.0.lock().unwrap().breaks = Some(Vec::new());
+        assert!(p.turn());
+        assert!(p.script.0.lock().unwrap().broke);
+        p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+        p.run();
+        assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
+    }
+
+    #[test]
+    fn small_http1_body_reads_refill_in_blocks() {
+        for limit in [2000, BODY_BLOCK * 3] {
+            let small = |cfg: &Settings, now| {
+                let mut cfg = Config::clone(cfg);
+                cfg.limits.h1_read_ahead = limit;
+                h1(&Settings::new(cfg).unwrap(), now)
+            };
+            let (mut p, mut call) = pumped(small, Duration::MAX, Body::empty());
+            p.run();
+            let n = 2 * limit;
+            p.push(format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n").as_bytes());
+            p.push(&vec![b'x'; n]);
+            p.run();
+            let (_, mut reader) = call.answer().unwrap();
+            let refill = (limit / 2).min(BODY_BLOCK);
+            for taken in 1..=refill {
+                assert_eq!(take(&mut reader, 1).unwrap(), b"x");
+                p.run();
+                let expected = if taken == refill {
+                    limit
+                } else {
+                    limit - taken
+                };
+                assert_eq!(call.pipe.buffered.load(SeqCst), expected);
+            }
         }
     }
 
