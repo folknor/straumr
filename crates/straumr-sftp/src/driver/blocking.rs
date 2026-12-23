@@ -33,9 +33,10 @@ use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Res, Result};
 use crate::local::{BlockingFile, open_blocking_upload};
+use crate::login::Login;
 use crate::process::ProcessFailure;
 use crate::session::Session;
-use crate::ssh::{SshConfig, Startup, ValidatedSshConfig};
+use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Blocking, StepError, Transport, checked_read, checked_write};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
@@ -290,11 +291,7 @@ impl Shared {
     fn collect(&self, mut stderr: Stderr, tail: &Mutex<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
         while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
-            if tail
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .record_read(&buf, read)
-            {
+            if crate::process::record(tail, &buf, read) {
                 return;
             }
         }
@@ -322,11 +319,7 @@ impl Shared {
                 continue;
             }
             backoff = crate::process::Backoff::default();
-            if tail
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .record_read(&buf, read)
-            {
+            if crate::process::record(tail, &buf, read) {
                 return;
             }
         }
@@ -431,25 +424,23 @@ type Stderr = crate::windows_pipe::ProcessStderr;
 enum Chore {
     /// Comes first.
     Collect(Stderr),
-    /// Wait for a process that had not ended yet when the session did. The log
-    /// goes after it, since the process can have it open.
-    Reap(Child, Option<Arc<crate::process::HostKeyLog>>),
+    /// Wait for a process that had not ended yet when the session did.
+    Reap(Child),
 }
 
 struct Process {
     child: Child,
-    host_key_log: Option<Arc<crate::process::HostKeyLog>>,
     stderr: Arc<Mutex<ProcessFailure>>,
     keeper: SyncSender<Chore>,
 }
 
 impl Process {
-    /// What is known now, and whether more could come.
-    fn failure(&mut self) -> (Failure, bool) {
+    /// Look at the process and at what is known of it.
+    fn observe(&mut self) -> MutexGuard<'_, ProcessFailure> {
         let result = self.child.try_wait();
         let mut state = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
         state.observe_wait(result);
-        (state.failure(), state.is_complete())
+        state
     }
 }
 
@@ -512,12 +503,11 @@ impl Pipes {
                             shared.collect(stderr, &tail);
                         }
                     }
-                    Chore::Reap(mut child, log) => {
+                    Chore::Reap(mut child) => {
                         drop(collector);
                         if let Err(error) = child.wait() {
                             crate::process::report_stop_failure(&error);
                         }
-                        drop(log);
                         return;
                     }
                 }
@@ -652,10 +642,7 @@ impl Pipes {
             let (reap, error) = crate::process::stop(&mut process.child, look, Child::kill);
             failure = error;
             if reap {
-                give(
-                    &process.keeper,
-                    Chore::Reap(process.child, process.host_key_log),
-                );
+                give(&process.keeper, Chore::Reap(process.child));
             }
         }
         failure
@@ -738,7 +725,7 @@ impl Transport for Pipes {
 
     fn known_failure(&mut self) -> Failure {
         let mut failure = match &mut self.process {
-            Some(process) => process.failure().0,
+            Some(process) => process.observe().last_words(),
             None => Failure::default(),
         };
         // Before stopping, which can make the threads fail as well.
@@ -751,7 +738,7 @@ impl Transport for Pipes {
     }
 
     fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
-        self.wait_for_process(deadline, |process| process.failure().1);
+        self.wait_for_process(deadline, |process| process.observe().is_complete());
         Poll::Ready(self.known_failure())
     }
 
@@ -879,28 +866,14 @@ impl Sftp {
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
         let launch = config.command(options.connect_timeout)?.launch();
-        Self::from_process(
-            launch.command,
-            None,
-            options,
-            timer,
-            deadline,
-            Some(&launch.startup),
-        )
+        Self::from_process(launch.command, None, options, timer, deadline, launch.login)
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
     pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
         let launch = config.command(options.connect_timeout).launch();
-        Self::from_process(
-            launch.command,
-            None,
-            options,
-            timer,
-            deadline,
-            Some(&launch.startup),
-        )
+        Self::from_process(launch.command, None, options, timer, deadline, launch.login)
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
@@ -940,22 +913,24 @@ impl Sftp {
         options: SessionOptions,
         timer: Option<Timer>,
         deadline: Deadline,
-        startup: Option<&Startup>,
+        login: Option<Login>,
     ) -> Result<Self> {
         let collects = stderr.is_none();
-        let tail = Arc::new(Mutex::new(ProcessFailure::new(collects)));
+        let tail = Arc::new(Mutex::new(ProcessFailure::new(collects, login)));
         let mut pipes = Pipes::new(timer);
         let keeper = pipes.start_keeper(&tail)?;
         let (reader, writer) = pipes.start_io()?;
         let spawn_error = crate::process::prepare_process(&mut command, stderr);
         let child = command.spawn().map_err(&spawn_error)?;
+        tail.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .started(Some(child.id()));
         // From here `pipes` owns the child: an error below stops it.
         let child = &mut pipes
             .process
             .insert(Process {
                 child,
-                host_key_log: startup.and_then(|startup| startup.log.clone()),
-                stderr: tail,
+                stderr: Arc::clone(&tail),
                 keeper,
             })
             .child;
@@ -999,7 +974,7 @@ impl Sftp {
         }
         give(&reader, stdout);
         give(&writer, stdin);
-        Self::start(pipes, options, deadline, startup)
+        Self::start(pipes, options, deadline, Some(&*tail))
     }
 
     /// Speak SFTP over a reader and a writer that are already connected to a
@@ -1041,9 +1016,9 @@ impl Sftp {
         pipes: Pipes,
         options: SessionOptions,
         deadline: Deadline,
-        startup: Option<&Startup>,
+        ssh: Option<&Mutex<ProcessFailure>>,
     ) -> Result<Self> {
-        run(Client::start(pipes, options, deadline, startup))?.map(|client| Self { client })
+        run(Client::start(pipes, options, deadline, ssh))?.map(|client| Self { client })
     }
 
     shared_methods!(block, Blocking, [Read], [Write]);
@@ -1370,7 +1345,7 @@ mod tests {
         faults::slow();
         // Collected, left to a file, and stopped before the pipe was handed over.
         for (piped, given) in [(true, true), (false, false), (true, false)] {
-            let tail = Arc::new(Mutex::new(ProcessFailure::new(piped)));
+            let tail = Arc::new(Mutex::new(ProcessFailure::new(piped, None)));
             let mut pipes = Pipes::new(None);
             let keeper = pipes.start_keeper(&tail).unwrap();
             let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
@@ -1390,7 +1365,6 @@ mod tests {
             }
             pipes.process = Some(Process {
                 child,
-                host_key_log: None,
                 stderr: tail,
                 keeper,
             });

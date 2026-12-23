@@ -21,7 +21,7 @@ mod atomic;
 mod transfer;
 use atomic::Atomic;
 use std::future::poll_fn;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,9 @@ use crate::change::{
 use crate::error::{
     Capability, Change, Error, Failure, Fault, Limit, LocalOp, Op, Res, Result, Timeout, Violation,
 };
+use crate::login::Verdict;
 use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, StatVfs};
+use crate::process::ProcessFailure;
 use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
 use crate::session::{Answer, CLOSE_RESERVE, Call, MAX_OUTSTANDING, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport};
@@ -111,7 +113,7 @@ impl<T: Transport> Client<T> {
         transport: T,
         options: SessionOptions,
         deadline: Deadline,
-        startup: Option<&crate::ssh::Startup>,
+        ssh: Option<&Mutex<ProcessFailure>>,
     ) -> Result<Self> {
         let mut client = Self {
             session: Session::new(),
@@ -147,30 +149,30 @@ impl<T: Transport> Client<T> {
         if !client.is_usable() && result.is_ok() {
             result = Err(client.ended().await);
         }
-        let log = startup.and_then(crate::ssh::Startup::finish);
         match result.map_err(|fault| fault.error) {
             Ok(()) => {
                 client.deadline = Deadline::NEVER;
                 client.idle_left = Some(client.options.idle_timeout.get());
                 Ok(client)
             }
-            Err(Error::TimedOut { mut failure, .. }) => {
-                crate::ssh::Startup::join(&mut failure, log);
-                Err(Error::TimedOut {
-                    limit: Timeout::Connect,
-                    failure,
-                })
-            }
+            Err(Error::TimedOut { failure, .. }) => Err(Error::TimedOut {
+                limit: Timeout::Connect,
+                failure,
+            }),
             // After the server has spoken SFTP, its messages can no longer be
             // those of ssh about the login.
             Err(Error::Closed(failure)) if client.session.is_ready() => {
                 Err(Error::Connect(failure))
             }
-            Err(Error::Closed(failure)) => Err(if startup.is_some() {
-                crate::ssh::Startup::classify(failure, log)
-            } else {
-                Error::Connect(failure)
-            }),
+            Err(Error::Closed(failure)) => {
+                let verdict = ssh
+                    .and_then(|ssh| ssh.lock().unwrap_or_else(PoisonError::into_inner).verdict());
+                Err(match verdict {
+                    Some(Verdict::HostKey) => Error::HostKey(failure),
+                    Some(Verdict::Denied) => Error::Authentication(failure),
+                    None => Error::Connect(failure),
+                })
+            }
             Err(error) => Err(error),
         }
     }

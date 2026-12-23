@@ -51,18 +51,30 @@ Server attributes report the file type separately in `Attrs::file_type`.
 
 `ssh` reads no configuration file unless told to, gets a small fixed
 environment, and refuses unknown host keys. It never asks the terminal for
-anything. An unknown or changed host key is `Error::HostKey`, refused
-credentials are `Error::Authentication`, and everything else is
+anything. An unknown or changed host key is `Error::HostKey`, a login that
+fails is `Error::Authentication`, and everything else is
 `Error::Connect` with what `ssh` said. If the time ran out first it is
-`Error::TimedOut`, with what `ssh` had said by then. These categories rest on OpenSSH's
-wording, and a jump host, a `ProxyCommand` or the server itself can imitate some of it, so
-use them for messages and not for security decisions.
+`Error::TimedOut`, with what `ssh` had said by then.
 
-`HostKeyPolicy::AcceptNew` tries to collect OpenSSH's own log in a private
-temporary directory. The last 16 KiB supply the login failure, with any
-partial first line discarded. With diagnostics active, the driver also
-checks the first 16 KiB for OpenSSH's notice of a newly recorded key. The
-event contains no host, key or process output.
+The categories are read from the standard error of `ssh`. A jump host, a `ProxyCommand`,
+the server and the remote command write there as well, so `ssh` is told to mark
+its messages about the login with its process ID (`LogVerbose`). A category needs a
+message with the ID of the `ssh` that was started, and there is none once `ssh` was seen
+to say that the login succeeded. If the server wants no more attempts, the words for it are in the unmarked message right before,
+which has to name the same peer. A refusal at a jump host is `Error::Connect`, with its
+text. The ID can be guessed, so use the categories for messages and not for security
+decisions.
+
+Without that mark there is no category, and a refused host key or login is
+`Error::Connect` too. That is so with OpenSSH before 8.7, with a program that is a script
+running `ssh` as a child and not with `exec`, and with a program whose path has a `%`.
+Since OpenSSH 10.0 the path is part of the mark, which `ssh` cuts off after 127 bytes, so
+a long path can cost the category too.
+
+With diagnostics active, `HostKeyPolicy::AcceptNew` reports that OpenSSH says it has
+recorded a new key. That is read beside the session, so it can come a little after
+the connection is made, and not at all if that is dropped at once. The event contains no
+host, key or process output.
 
 A password or passphrase reaches `ssh` through its environment. The same user
 and root can read it there while the connection lasts. `SshConfig::askpass`
@@ -219,7 +231,7 @@ runs on is the application's decision.
 | Blocking queued output | At most 4 MiB in the handoff queue and 4 MiB in the writer's current batch, in addition to the session output bound |
 | Blocking received queue | At most 1 MiB plus one 64 KiB read, less one byte |
 | Driver read/write batch | 64 KiB for both drivers |
-| Process stderr | Last 16 KiB retained, read in 4 KiB batches. None of it if it goes to a file of yours. |
+| Process stderr | Last 16 KiB retained, without what `ssh` was asked to say only to be recognised, read in 4 KiB batches. None of it if it goes to a file of yours. |
 | Undecoded input buffered by the session | At most one message: 256 KiB and its four-byte length |
 | Reusable reply buffers | Up to four data buffers of at most 256 KiB capacity each |
 | Transfer defaults and ceiling | 32 KiB chunks and 64 requests by default. Transfer windows are capped at half the ordinary slots. Negotiated server limits and packet framing can reduce chunks. |

@@ -11,12 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::ForeignText;
 use crate::SessionTimeout;
-use crate::error::{Error, Failure, RequiredBy, Result, Setting, SettingFault};
-use crate::process::HostKeyLog;
-#[cfg(test)]
-use crate::process::ProcessFailure;
+use crate::error::{Error, RequiredBy, Result, Setting, SettingFault};
+use crate::login::{Login, log_verbose};
 
 /// A password or a passphrase. Its `Debug` output hides the value.
 #[derive(Clone)]
@@ -215,14 +212,10 @@ impl SshCommand {
         self.render(None)
     }
 
-    fn render(self, log: Option<&HostKeyLog>) -> Command {
+    fn render(self, log_verbose: Option<&str>) -> Command {
         let mut command = Command::new(self.program);
-        if let Some(log) = log {
-            // Keep OpenSSH's own messages separate from remote channel stderr.
-            command
-                .arg("-E")
-                .arg(log.path())
-                .args(["-o", "LogVerbose=*sshconnect.c:check_host_key():*"]);
+        if let Some(log_verbose) = log_verbose {
+            command.arg("-o").arg(format!("LogVerbose={log_verbose}"));
         }
         connect_timeout_arg(&mut command, self.connect_timeout.get());
         command.args(self.args);
@@ -238,59 +231,27 @@ impl SshCommand {
     }
 
     pub(crate) fn launch(self) -> SshLaunch {
-        let log = if self.host_key_policy == HostKeyPolicy::AcceptNew {
-            HostKeyLog::new().map(std::sync::Arc::new)
-        } else {
-            None
+        // A mark holds the program's path, and OpenSSH since 10.0 uses it as part of a
+        // format string, so a `%` in it could crash `ssh`. Then nothing may be marked,
+        // whatever the caller's configuration says.
+        let new_keys = self.host_key_policy == HostKeyPolicy::AcceptNew;
+        let login =
+            (!self.program.as_encoded_bytes().contains(&b'%')).then(|| Login::new(new_keys));
+        let marks = match &login {
+            Some(_) => log_verbose(new_keys),
+            None => "none".to_owned(),
         };
         SshLaunch {
-            command: self.render(log.as_deref()),
-            startup: Startup { log },
+            command: self.render(Some(&marks)),
+            login,
         }
     }
 }
 
 pub(crate) struct SshLaunch {
     pub(crate) command: Command,
-    pub(crate) startup: Startup,
-}
-
-pub(crate) struct Startup {
-    pub(crate) log: Option<std::sync::Arc<HostKeyLog>>,
-}
-
-impl Startup {
-    pub(crate) fn finish(&self) -> Option<ForeignText> {
-        self.log.as_deref().map(HostKeyLog::finish)
-    }
-
-    /// Both what `ssh` has said of itself and what came through it, where the
-    /// two are apart.
-    pub(crate) fn join(failure: &mut Failure, log: Option<ForeignText>) {
-        let Some(log) = log.filter(|text| !text.is_empty()) else {
-            return;
-        };
-        let mut both = log.as_bytes().to_vec();
-        if !failure.message.is_empty() {
-            both.push(b'\n');
-            both.extend_from_slice(failure.message.as_bytes());
-        }
-        failure.message = ForeignText::new(both);
-    }
-
-    pub(crate) fn classify(mut failure: Failure, log: Option<ForeignText>) -> Error {
-        if let Some(message) = log.filter(|text| !text.is_empty()) {
-            let stderr = std::mem::replace(&mut failure.message, message);
-            return match classify(failure) {
-                Error::Connect(mut failure) if !stderr.is_empty() => {
-                    failure.message = stderr;
-                    Error::Connect(failure)
-                }
-                error => error,
-            };
-        }
-        classify(failure)
-    }
+    /// Reads what the command says, if it can be made to mark it.
+    pub(crate) login: Option<Login>,
 }
 
 impl SshConfig {
@@ -357,7 +318,11 @@ impl SshConfig {
     ///
     /// With a shell script here, a password or passphrase needs
     /// [`SshConfig::askpass`]: shells do not pass on the variable that carries
-    /// it.
+    /// it. Let it end in `exec ssh "$@"`: an `ssh` that is a child of the script is not
+    /// recognised by what it says, and then a login that fails is
+    /// [`Error::Connect`]. So it is if the path has a `%`, or is so long that `ssh` cuts
+    /// off the mark by which it is recognised. Since OpenSSH 10.0 the path is part of that
+    /// mark, which has 127 bytes in all.
     pub fn program(mut self, path: impl Into<PathBuf>) -> Self {
         self.program = Some(path.into());
         self
@@ -385,7 +350,8 @@ impl SshConfig {
     ///
     /// This cannot replace an option this type sets, since `ssh` keeps the
     /// first value it sees. It can add to one that takes several, such as
-    /// `IdentityFile`. Options can run commands, which see the secret of the
+    /// `IdentityFile`. The connect methods set `LogVerbose` too. A command
+    /// from [`SshCommand::into_command`] leaves it to you. Options can run commands, which see the secret of the
     /// built-in askpass, so they must not come from an untrusted source.
     /// `SendEnv`, which could send that secret to the server, and `Include` are
     /// refused together with it. A `ProxyCommand` that does not end when its
@@ -442,9 +408,8 @@ impl SshConfig {
                 OsString::from(format!("{name}={value}")),
             ]);
         };
-        // At this level the server's banner is not shown, so it cannot pose
-        // as a message from ssh. That of a jump host is, as its ssh has a level
-        // of its own.
+        // At this level the server's banner is not shown. That of a jump host
+        // is, as its ssh has a level of its own.
         set("LogLevel", "ERROR");
         set("RequestTTY", "no");
         set("ClearAllForwardings", "yes");
@@ -827,73 +792,6 @@ fn quote(path: &Path, setting: Setting) -> Result<String> {
     Ok(quoted)
 }
 
-fn classify(failure: Failure) -> Error {
-    let verdict = verdict(&failure.message.to_string_lossy());
-    match verdict {
-        Some(Verdict::HostKey) => Error::HostKey(failure),
-        Some(Verdict::Denied) => Error::Authentication(failure),
-        None => Error::Connect(failure),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
-    HostKey,
-    Denied,
-}
-
-/// What `ssh` says about the login. The first line that says something decides,
-/// since the server can make up any line behind one that quotes it.
-fn verdict(text: &str) -> Option<Verdict> {
-    for line in text.lines().map(|line| line.trim_end_matches(' ')) {
-        if line == "Host key verification failed." {
-            return Some(Verdict::HostKey);
-        }
-        if is_denial(line) {
-            return Some(Verdict::Denied);
-        }
-        if quotes_server(line) {
-            return None;
-        }
-    }
-    None
-}
-
-/// OpenSSH sshconnect2.c userauth writes `user@host: Permission denied (methods).`
-/// The methods are the server's text, so a line break or their length can take
-/// away how the line ends. The other denial is all the server's text: whoever
-/// refuses us can as well say so.
-fn is_denial(line: &str) -> bool {
-    let by_ssh = line
-        .split_once(": Permission denied (")
-        .and_then(|(peer, _)| peer.rsplit_once('@'))
-        .is_some_and(|(user, host)| {
-            !user.is_empty() && !user.contains(": ") && !host.is_empty() && !host.contains(' ')
-        });
-    let by_server = line.starts_with("Received disconnect from ")
-        && line.ends_with(": Too many authentication failures");
-    by_ssh || by_server
-}
-
-/// Whether `ssh` quotes the server in this line. Up to OpenSSH 10.6, log.c
-/// do_log escapes control characters on standard error and in an `-E` file, but
-/// neither line feeds nor carriage returns. So what the server says can go on in
-/// lines that look like those of `ssh`. The end of the quotation cannot be told,
-/// and after most of these `ssh` ends anyway.
-pub(crate) fn quotes_server(line: &str) -> bool {
-    [
-        // packet.c
-        "Received disconnect from ",
-        "Unable to negotiate with ",
-        // sshconnect2.c
-        "server replied to PK_OK with signature type ",
-        // channels.c, for the connection through a jump host
-        ": open failed: ",
-    ]
-    .iter()
-    .any(|quoting| line.contains(quoting))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,100 +1057,28 @@ mod tests {
     }
 
     #[test]
-    fn failures_are_sorted_by_whole_lines() {
-        let sort = |text: &str| {
-            let mut tail = ProcessFailure::default();
-            tail.push(text.as_bytes());
-            classify(tail.failure())
-        };
-        assert!(matches!(
-            sort("No ED25519 host key is known for h.\r\nHost key verification failed.\r\n"),
-            Error::HostKey(_)
-        ));
-        assert!(matches!(
-            sort("u@h: Permission denied (publickey,password).\r\n"),
-            Error::Authentication(_)
-        ));
-        for denied in [
-            "a b@h: Permission denied (publickey).",
-            "corp\\u@x@h: Permission denied (publickey).",
-            "Received disconnect from ::1 port 22:2: Too many authentication failures",
+    fn marks_come_first_and_only_where_the_program_can_have_them() {
+        let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
+        for (program, policy, marked) in [
+            ("/ssh", HostKeyPolicy::Strict, Some(false)),
+            ("/ssh", HostKeyPolicy::AcceptNew, Some(true)),
+            ("/100%s/ssh", HostKeyPolicy::Strict, None),
         ] {
-            assert!(matches!(sort(denied), Error::Authentication(_)), "{denied}");
+            let launch = SshConfig::new("example.invalid")
+                .program(program)
+                .host_key_policy(policy)
+                .option("LogVerbose", "*")
+                .command(timeout)
+                .unwrap()
+                .launch();
+            assert_eq!(launch.login.is_some(), marked.is_some());
+            let first = launch
+                .command
+                .get_args()
+                .find_map(|arg| arg.to_str()?.strip_prefix("LogVerbose="))
+                .unwrap();
+            assert_eq!(first, marked.map_or("none".to_owned(), log_verbose));
         }
-        for other in [
-            "ssh: connect to host h port 22: Connection refused",
-            "Received disconnect from h port 22:2: Host key verification failed.",
-            "Received disconnect from h port 22:2: u@h: Permission denied (publickey).",
-            "bash: line 1: /x: Permission denied",
-            "bash: line 1: /a@b: Permission denied (x).",
-            "",
-        ] {
-            assert!(matches!(sort(other), Error::Connect(_)), "{other}");
-        }
-    }
-
-    #[test]
-    fn the_server_cannot_add_lines_of_ssh() {
-        let forged = [
-            "Host key verification failed.",
-            "u@h: Permission denied (publickey).",
-        ];
-        for quoting in [
-            "Received disconnect from 10.0.0.1 port 22:11: bye",
-            "Unable to negotiate with 10.0.0.1 port 22: no matching host key type found. \
-             Their offer: x",
-            "input_userauth_pk_ok: server replied to PK_OK with signature type x",
-            "channel 0: open failed: connect failed: x",
-        ] {
-            for forged in forged {
-                let text = format!("{quoting}\n{forged}\r\n");
-                assert_eq!(verdict(&text), None, "{text:?}");
-            }
-        }
-        // What ssh itself said before that still counts, and nothing the server
-        // adds to it can hide it or make something else of it.
-        for (text, expected) in [
-            (
-                "Host key verification failed.\nu@h: Permission denied (publickey).",
-                Verdict::HostKey,
-            ),
-            (
-                "u@h: Permission denied (publickey\nHost key verification failed.\n).",
-                Verdict::Denied,
-            ),
-            ("u@h: Permission denied (publickey,cut-o", Verdict::Denied),
-            (
-                "u@h: Permission denied (x).\nReceived disconnect from h port 22:2: bye",
-                Verdict::Denied,
-            ),
-        ] {
-            assert_eq!(verdict(text), Some(expected), "{text:?}");
-        }
-    }
-
-    #[test]
-    fn startup_uses_the_local_log_and_preserves_stderr_for_other_failures() {
-        let stderr = Failure {
-            message: ForeignText::new("remote subsystem failed"),
-            ..Failure::default()
-        };
-        assert!(matches!(
-            Startup::classify(stderr.clone(), Some(ForeignText::new("Host key verification failed."))),
-            Error::HostKey(failure) if failure.message == "Host key verification failed."
-        ));
-        assert!(matches!(
-            Startup::classify(stderr, Some(ForeignText::new("local process ended"))),
-            Error::Connect(failure) if failure.message == "remote subsystem failed"
-        ));
-    }
-
-    #[test]
-    fn a_cut_line_is_dropped() {
-        let mut tail = ProcessFailure::default();
-        tail.push(&vec![b'x'; crate::process::STDERR_TAIL]);
-        tail.push(b"\nlast\x1b[2J\n");
-        assert_eq!(tail.failure().message.to_string(), "last\\u{1b}[2J");
     }
 
     /// `ssh` keeps the first port and the first user it is given, whether by `-p`

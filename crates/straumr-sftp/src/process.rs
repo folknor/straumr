@@ -1,11 +1,13 @@
 //! Shared process failure and stderr collection.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::process::ExitStatus;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp};
+use crate::login::{Login, Verdict};
 
 /// Process outcome and bounded stderr collected independently by the driver.
 /// No Debug, which would show the output.
@@ -13,29 +15,100 @@ use crate::error::{Failure, PipeFailure, PipeOp};
 pub(crate) struct ProcessFailure {
     exit: Option<ExitStatus>,
     wait_error: Option<PipeFailure>,
-    bytes: Vec<u8>,
-    /// Whether `bytes` begins inside a line.
-    cut: bool,
+    tail: Tail,
+    /// Reads what an `ssh` that was started here says, on its way to `tail`.
+    login: Option<Login>,
     read_error: Option<PipeFailure>,
     /// Whether the stream has ended.
     ended: bool,
-    /// Whom to wake when it ends. Its owner does that, after it has let go of
-    /// the lock around this: a waker can poll the waiting task at once, and
-    /// that asks here again.
+    /// Whether somebody has the last words. What is read after them changes nothing,
+    /// so that the verdict is about the text that goes with it.
+    closed: bool,
+    /// Whom to wake when it ends.
     #[cfg(feature = "tokio")]
     pub(crate) waker: Option<std::task::Waker>,
 }
 
+/// The last of what was written.
+#[derive(Clone, Default)]
+struct Tail {
+    bytes: Vec<u8>,
+    /// Whether `bytes` begins inside a line.
+    cut: bool,
+}
+
+impl Tail {
+    fn push(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+        if self.bytes.len() > STDERR_TAIL {
+            let surplus = self.bytes.len() - STDERR_TAIL;
+            self.cut = self.bytes[surplus - 1] != b'\n';
+            self.bytes.drain(..surplus);
+        }
+    }
+
+    fn text(&self) -> ForeignText {
+        // The CR of every CRLF goes, and no other.
+        let mut text = Vec::with_capacity(self.bytes.len());
+        for (at, &byte) in self.bytes.iter().enumerate() {
+            if byte != b'\r' || self.bytes.get(at + 1) != Some(&b'\n') {
+                text.push(byte);
+            }
+        }
+        let mut text = text.as_slice();
+        if self.cut {
+            // The first line has lost its start and could now read as another.
+            let end = text.iter().position(|&b| b == b'\n');
+            text = end.map_or(&[], |end| &text[end + 1..]);
+        }
+        ForeignText::new(text.trim_ascii())
+    }
+}
+
+/// Record a read of standard error, and return whether it was the last.
+///
+/// The observer and the waker are somebody else's code, which can ask here again.
+/// They are called without the lock.
+pub(crate) fn record(state: &Mutex<ProcessFailure>, buf: &[u8], result: io::Result<usize>) -> bool {
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let ended = state.record_read(buf, result);
+    let new_host_key = state.login.as_mut().is_some_and(Login::take_new_host_key);
+    #[cfg(feature = "tokio")]
+    let waker = if ended { state.waker.take() } else { None };
+    drop(state);
+    if new_host_key {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted);
+    }
+    #[cfg(feature = "tokio")]
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+    ended
+}
+
 impl ProcessFailure {
     /// Without a pipe there is no end of it to wait for.
-    pub(crate) fn new(collects_stderr: bool) -> Self {
+    pub(crate) fn new(collects_stderr: bool, login: Option<Login>) -> Self {
         Self {
             ended: !collects_stderr,
+            login,
             ..Self::default()
         }
     }
 
-    pub(crate) fn record_read(&mut self, buf: &[u8], result: std::io::Result<usize>) -> bool {
+    /// The process runs. Said before anything of it is recorded.
+    pub(crate) fn started(&mut self, pid: Option<u32>) {
+        if let Some(login) = &mut self.login {
+            login.started(pid);
+        }
+    }
+
+    /// What `ssh` has said of the login so far.
+    pub(crate) fn verdict(&self) -> Option<Verdict> {
+        self.login.as_ref().and_then(Login::verdict)
+    }
+
+    fn record_read(&mut self, buf: &[u8], result: io::Result<usize>) -> bool {
         let count = result.unwrap_or_else(|error| {
             self.read_error = Some(PipeFailure::new(PipeOp::ReadStderr, error));
             0
@@ -45,12 +118,13 @@ impl ProcessFailure {
         self.ended
     }
 
-    pub(crate) fn push(&mut self, bytes: &[u8]) {
-        self.bytes.extend_from_slice(bytes);
-        if self.bytes.len() > STDERR_TAIL {
-            let surplus = self.bytes.len() - STDERR_TAIL;
-            self.cut = self.bytes[surplus - 1] != b'\n';
-            self.bytes.drain(..surplus);
+    fn push(&mut self, bytes: &[u8]) {
+        if self.closed {
+            return;
+        }
+        match &mut self.login {
+            Some(login) => self.tail.push(&login.read(bytes)),
+            None => self.tail.push(bytes),
         }
     }
 
@@ -68,21 +142,21 @@ impl ProcessFailure {
         (self.exit.is_some() || self.wait_error.is_some()) && self.ended
     }
 
+    /// What is known now, and nothing that comes later counts.
+    pub(crate) fn last_words(&mut self) -> Failure {
+        self.closed = true;
+        self.failure()
+    }
+
     pub(crate) fn failure(&self) -> Failure {
-        // The CR of every CRLF goes, and no other.
-        let mut text = Vec::with_capacity(self.bytes.len());
-        for (at, &byte) in self.bytes.iter().enumerate() {
-            if byte != b'\r' || self.bytes.get(at + 1) != Some(&b'\n') {
-                text.push(byte);
+        let message = match self.login.as_ref().map(Login::pending) {
+            None | Some([]) => self.tail.text(),
+            Some(pending) => {
+                let mut tail = self.tail.clone();
+                tail.push(pending);
+                tail.text()
             }
-        }
-        let mut text = text.as_slice();
-        if self.cut {
-            // The first line has lost its start and could now read as another.
-            let end = text.iter().position(|&b| b == b'\n');
-            text = end.map_or(&[], |end| &text[end + 1..]);
-        }
-        let text = text.trim_ascii();
+        };
         Failure {
             exit_code: self.exit.and_then(|exit| exit.code()),
             #[cfg(unix)]
@@ -91,7 +165,7 @@ impl ProcessFailure {
                 .and_then(|exit| std::os::unix::process::ExitStatusExt::signal(&exit)),
             #[cfg(not(unix))]
             signal: None,
-            message: ForeignText::new(text),
+            message,
             io: self
                 .read_error
                 .as_ref()
@@ -175,146 +249,49 @@ pub(crate) fn prepare_process(
     }
 }
 
-pub(crate) struct HostKeyLog(std::path::PathBuf);
-
-impl HostKeyLog {
-    pub(crate) fn path(&self) -> std::path::PathBuf {
-        self.0.join("ssh.log")
-    }
-
-    pub(crate) fn new() -> Option<Self> {
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce)
-            .inspect_err(|_| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
-            })
-            .ok()?;
-        let dir =
-            std::env::temp_dir().join(format!("straumr-ssh-{:032x}", u128::from_ne_bytes(nonce)));
-        #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&dir).ok()?;
-        let log = Self(dir);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(log.0.join("ssh.log")).ok()?;
-        Some(log)
-    }
-
-    pub(crate) fn finish(&self) -> ForeignText {
-        let message = std::fs::File::open(self.path())
-            .map(Self::read_log)
-            .unwrap_or_default();
-        // Unix unlinks an open log immediately. On platforms where the
-        // child still holds it open, the process retains the cleanup guard.
-        self.remove();
-        message
-    }
-
-    fn read_log(mut file: impl Read + Seek) -> ForeignText {
-        // A key can be accepted early, but the reason for a failed login
-        // comes last. Bound both reads even if ssh is still writing.
-        let mut bytes = Vec::new();
-        drop((&mut file).take(STDERR_TAIL as u64).read_to_end(&mut bytes));
-        let text = String::from_utf8_lossy(&bytes);
-        if records_host_key(&text) {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted);
-        }
-        if bytes.len() == STDERR_TAIL
-            && let Ok(length) = file.seek(SeekFrom::End(0))
-            && length > STDERR_TAIL as u64
-        {
-            // Include one byte before the tail so push can tell whether
-            // the first retained line is whole.
-            let count = STDERR_TAIL as u64 + 1;
-            bytes.clear();
-            if file.seek(SeekFrom::Start(length - count)).is_ok() {
-                drop(file.take(count).read_to_end(&mut bytes));
-            }
-        }
-        let mut tail = ProcessFailure::default();
-        tail.push(&bytes);
-        tail.failure().message
-    }
-
-    fn remove(&self) {
-        drop(std::fs::remove_file(self.0.join("ssh.log")));
-        drop(std::fs::remove_dir(&self.0));
-    }
-}
-
-impl Drop for HostKeyLog {
-    fn drop(&mut self) {
-        self.remove();
-    }
-}
-
-/// Whether `ssh` says in its log that it has recorded a new host key: OpenSSH
-/// sshconnect.c check_host_key, behind the place in the source that `LogVerbose`
-/// adds. Since 8.7 that has the process in brackets too. The place counts only at
-/// the start of a line, and only before the server is quoted.
-fn records_host_key(log: &str) -> bool {
-    log.lines()
-        .take_while(|line| !crate::ssh::quotes_server(line))
-        .any(|line| {
-            line.split_once(":check_host_key():")
-                .is_some_and(|(file, message)| {
-                    file.ends_with("sshconnect.c")
-                        && !file.contains(": ")
-                        && message.contains(": Warning: Permanently added '")
-                        && message.ends_with("to the list of known hosts.")
-                })
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The verdict does not depend on what is kept, and a line without an end is
+    /// kept too.
     #[test]
-    fn a_long_local_log_classifies_the_last_failure_and_drops_a_cut_line() {
-        let denial = "user@host: Permission denied (publickey).";
-        let mut log = vec![b'x'; STDERR_TAIL * 2];
-        log.extend_from_slice(b"Host key verification failed.\n");
-        log.extend_from_slice(denial.as_bytes());
-        let message = HostKeyLog::read_log(io::Cursor::new(log));
-        assert_eq!(message, denial);
-        assert!(matches!(
-            crate::ssh::Startup::classify(Failure::default(), Some(message)),
-            crate::Error::Authentication(_)
-        ));
+    fn a_verdict_outlives_the_text_it_was_read_from() {
+        let mut state = ProcessFailure::new(true, Some(Login::new(true)));
+        state.started(Some(7));
+        state.push(b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n");
+        assert_eq!(state.failure().message, "no");
+        assert_eq!(state.verdict(), Some(Verdict::HostKey));
+        state.push(&vec![b'x'; STDERR_TAIL * 2]);
+        state.push(b"\nthe end");
+        assert_eq!(state.failure().message, "the end");
+        assert_eq!(state.verdict(), Some(Verdict::HostKey));
     }
 
     #[test]
-    fn only_ssh_itself_records_a_host_key() {
-        let added = "Warning: Permanently added 'h' (ED25519) to the list of known hosts.";
-        let place = "sshconnect.c:check_host_key():1437";
-        for tag in [
-            place.to_owned(),
-            format!("{place} (pid=7)"),
-            format!("{place} (bin=/usr/bin/ssh, pid=7)"),
-        ] {
-            let line = format!("{tag}: {added}");
-            assert!(records_host_key(&line), "{line}");
-            assert!(records_host_key(&format!("other\r\n{line}\r\nother")));
-            // Said by the server, in the line that quotes it and in one more.
-            for gap in ["", "\n"] {
-                let text = format!("Received disconnect from h port 22:2: {gap}{line}");
-                assert!(!records_host_key(&text), "{text:?}");
-            }
-            assert!(!records_host_key(&format!("x: {line}")));
+    fn the_verdict_is_that_of_the_last_words() {
+        let refusal = b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n";
+        let mut state = ProcessFailure::new(true, Some(Login::new(true)));
+        state.started(Some(7));
+        assert_eq!(state.last_words().message, "");
+        assert!(!state.record_read(refusal, Ok(refusal.len())));
+        assert_eq!(state.verdict(), None);
+        assert_eq!(state.failure().message, "");
+        assert!(state.record_read(&[], Ok(0)));
+    }
+
+    /// The tail is not longer for the line that is still held back.
+    #[test]
+    fn a_line_without_an_end_counts_for_the_limit() {
+        let mut state = ProcessFailure::new(true, Some(Login::new(true)));
+        state.push(b"cut\n");
+        for _ in 0..STDERR_TAIL / 16 - 1 {
+            state.push(b"fifteen letters\n");
         }
-        assert!(!records_host_key(added));
+        state.push(b"fifteen letters.");
+        let message = state.failure().message;
+        assert!(message.as_bytes().starts_with(b"fifteen letters\n"));
+        assert_eq!(message.as_bytes().len(), STDERR_TAIL);
     }
 
     #[test]

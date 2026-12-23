@@ -9,6 +9,7 @@ mod driver;
 mod error;
 mod limits;
 mod local;
+mod login;
 pub mod model;
 mod process;
 pub mod session;

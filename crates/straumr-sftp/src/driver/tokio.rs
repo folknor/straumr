@@ -32,9 +32,10 @@ use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
 use crate::local::{TokioFile, open_tokio_upload};
+use crate::login::Login;
 use crate::process::ProcessFailure;
 use crate::session::Session;
-use crate::ssh::{SshConfig, Startup, ValidatedSshConfig};
+use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
@@ -42,7 +43,6 @@ use crate::types::{
 
 struct Process {
     child: Child,
-    _host_key_log: Option<Arc<crate::process::HostKeyLog>>,
     stderr: Arc<Mutex<ProcessFailure>>,
     /// Reads standard error, unless that goes to a file of the caller.
     stderr_task: Option<::tokio::task::JoinHandle<()>>,
@@ -247,7 +247,7 @@ impl Transport for Pipes {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             state.observe_wait(exit);
-            failure = state.failure();
+            failure = state.last_words();
         }
         failure.io = self.failure.clone().or(failure.io);
         failure.cleanup = self.stop();
@@ -430,15 +430,7 @@ impl Sftp {
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
         let launch = config.command(options.connect_timeout)?.launch();
-        Self::from_process(
-            launch.command,
-            None,
-            options,
-            timer,
-            deadline,
-            Some(&launch.startup),
-        )
-        .await
+        Self::from_process(launch.command, None, options, timer, deadline, launch.login).await
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
@@ -448,15 +440,7 @@ impl Sftp {
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options);
         let launch = config.command(options.connect_timeout).launch();
-        Self::from_process(
-            launch.command,
-            None,
-            options,
-            timer,
-            deadline,
-            Some(&launch.startup),
-        )
-        .await
+        Self::from_process(launch.command, None, options, timer, deadline, launch.login).await
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
@@ -492,7 +476,7 @@ impl Sftp {
         options: SessionOptions,
         timer: Timer,
         deadline: Deadline,
-        startup: Option<&Startup>,
+        login: Option<Login>,
     ) -> Result<Self> {
         let collects = stderr.is_none();
         let spawn_error = crate::process::prepare_process(&mut command, stderr);
@@ -520,7 +504,9 @@ impl Sftp {
         if collects != stderr.is_some() {
             return Err(spawn_error(io::Error::other("the stderr pipe is missing")));
         }
-        let tail = Arc::new(Mutex::new(ProcessFailure::new(collects)));
+        let mut state = ProcessFailure::new(collects, login);
+        state.started(child.id());
+        let tail = Arc::new(Mutex::new(state));
         let stderr_task = stderr.map(|mut stderr| {
             let tail = Arc::clone(&tail);
             ::tokio::spawn(async move {
@@ -534,13 +520,7 @@ impl Sftp {
                         ::tokio::task::yield_now().await;
                         continue;
                     }
-                    let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
-                    if tail.record_read(&buf, read) {
-                        let waker = tail.waker.take();
-                        drop(tail);
-                        if let Some(waker) = waker {
-                            waker.wake();
-                        }
+                    if crate::process::record(&tail, &buf, read) {
                         return;
                     }
                 }
@@ -551,15 +531,14 @@ impl Sftp {
             Box::pin(stdin),
             Some(Process {
                 child,
-                _host_key_log: startup.and_then(|startup| startup.log.clone()),
-                stderr: tail,
+                stderr: Arc::clone(&tail),
                 stderr_task,
                 runtime: ::tokio::runtime::Handle::current(),
             }),
             options,
             timer,
             deadline,
-            startup,
+            Some(&*tail),
         )
         .await
     }
@@ -591,7 +570,7 @@ impl Sftp {
         options: SessionOptions,
         timer: Timer,
         deadline: Deadline,
-        startup: Option<&Startup>,
+        ssh: Option<&Mutex<ProcessFailure>>,
     ) -> Result<Self> {
         let pipes = Pipes {
             timer,
@@ -605,7 +584,7 @@ impl Sftp {
             finished: false,
             failure: None,
         };
-        let client = Client::start(pipes, options, deadline, startup).await?;
+        let client = Client::start(pipes, options, deadline, ssh).await?;
         Ok(Self { client })
     }
 

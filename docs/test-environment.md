@@ -5,10 +5,11 @@ gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. OpenSSL 3.6 is
 the first whose `s_server` staples for a whole chain (`-status_all`). The OpenSSH
 tests also use the usual Unix utilities. The test support crate checks the peer
 paths in the full sweep. Its resolver searches PATH and the customary OpenSSH
-server directories. Tests that support standalone skips print a missing-peer
-message. Required peers fail with the program name. The proxy tests need `::1`
-as well as `127.0.0.1` on the loopback interface, and on Linux a TLS test needs
-`127.0.0.2`.
+server directories. The SFTP tests need an ssh of 8.7 or later: older ones do not
+mark their messages with a process ID, so no login failure has a category. Tests
+that support standalone skips print a missing-peer message. Required peers fail
+with the program name. The proxy tests need `::1` as well as `127.0.0.1` on the
+loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 
 Tests create private scratch directories under the OS temporary directory and
 remove them on scope exit, including during unwinding. Set the platform's

@@ -248,6 +248,37 @@ fn a_process_that_fails_says_why() {
     });
 }
 
+/// The process ID is there before anything is read, and the verdict when the process
+/// has ended.
+#[cfg(unix)]
+#[test]
+fn only_the_process_started_here_says_how_the_login_went() {
+    use std::os::unix::fs::PermissionsExt;
+    run(async {
+        let dir = Scratch::new();
+        let program = dir.path("ssh");
+        for (pid, refused) in [("$$", true), ("1$$", false)] {
+            let line =
+                format!("sshconnect2.c:userauth():1 (pid={pid}): u@h: Permission denied (x).");
+            fs::write(
+                &program,
+                format!("#!/bin/sh\necho \"{line}\" >&2\nexit 255\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let config = straumr_sftp::SshConfig::new("h.invalid").program(&program);
+            let error = Sftp::connect_with(&config, quick()).await.unwrap_err();
+            match error {
+                Error::Authentication(failure) if refused => {
+                    assert_eq!(failure.message, "u@h: Permission denied (x).");
+                }
+                Error::Connect(_) if !refused => {}
+                error => panic!("{pid}: {error}"),
+            }
+        }
+    });
+}
+
 #[test]
 fn any_stream_will_do() {
     run(async {

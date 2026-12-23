@@ -576,8 +576,8 @@ pub struct Failure {
     pub signal: Option<i32>,
     /// The end of what the process wrote to standard error, from the first whole
     /// line of it on, with plain line breaks and no blanks around it. Part of it
-    /// can be text chosen by the server. Empty where standard error went to a file
-    /// of yours.
+    /// can be text chosen by the server. The marks by which `ssh` was recognised
+    /// are left out. Empty where standard error went to a file of yours.
     pub message: ForeignText,
     /// The first transport I/O failure, when one was observed.
     pub io: Option<PipeFailure>,
@@ -704,13 +704,24 @@ pub enum Error {
     Connect(Failure),
     /// `ssh` refused the server's host key.
     ///
-    /// This and [`Error::Authentication`] are read from what `ssh` wrote. There
-    /// a jump host, a `ProxyCommand` or a server that has let us in can write as
-    /// well, so tell the user, but trust no other key because of it.
-    HostKey(Failure),
-    /// The server refused the credentials.
+    /// This and [`Error::Authentication`] are read from standard error of `ssh`,
+    /// where others write too. Each needs a line that the `ssh` started here has marked
+    /// with its process ID, and none counts once `ssh` was seen to say that the login
+    /// succeeded. So neither is about a jump host: a refusal there is
+    /// [`Error::Connect`], with its text. A guessed ID can still deceive, so tell the
+    /// user, but trust no other key because of it.
     ///
-    /// It can say that there were too many failures before `ssh` has checked its
+    /// OpenSSH before 8.7 does not write its ID, and then both are
+    /// [`Error::Connect`]. [`SshConfig::program`](crate::SshConfig::program) names other
+    /// cases.
+    HostKey(Failure),
+    /// The login failed: the server refused the credentials, or `ssh` could not use
+    /// them, such as an encrypted key without its passphrase.
+    ///
+    /// The words for too many attempts are read from an unmarked line, if the marked one
+    /// behind it says that the same peer ended the connection.
+    ///
+    /// The server can say that there were too many failures before `ssh` has checked its
     /// host key, so this alone does not show that a password is wrong.
     Authentication(Failure),
     /// A time limit expired.

@@ -157,13 +157,7 @@ impl World {
         )
         .unwrap();
         fs::write(world.dir.path("empty"), "").unwrap();
-        let config = format!(
-            "HostKey {}\nAuthorizedKeysFile {}\nStrictModes no\nUsePAM no\nPidFile none\n\
-             KbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n",
-            world.dir.remote("host"),
-            world.dir.remote("authorized"),
-        );
-        fs::write(world.dir.path("sshd_config"), config).unwrap();
+        world.serve("");
         if NEEDS_ADDRESS {
             let (config, log) = (world.dir.path("sshd_config"), world.dir.path("sshd_log"));
             world.loopback = Some(Loopback::start(move || {
@@ -173,6 +167,17 @@ impl World {
             }));
         }
         world
+    }
+
+    /// Configure `sshd` for the connections from now on.
+    fn serve(&self, more: &str) {
+        let config = format!(
+            "HostKey {}\nAuthorizedKeysFile {}\nStrictModes no\nUsePAM no\nPidFile none\n\
+             KbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n{more}",
+            self.dir.remote("host"),
+            self.dir.remote("authorized"),
+        );
+        fs::write(self.dir.path("sshd_config"), config).unwrap();
     }
 
     fn keygen(&self, name: &str, passphrase: &str) {
@@ -332,6 +337,8 @@ fn unknown_and_changed_host_keys_are_refused() {
                         failure.message.to_string_lossy().contains(text),
                         "{failure}"
                     );
+                    let marked = failure.message.to_string_lossy().contains("():");
+                    assert!(!marked, "{failure}");
                     assert!(failure.exit_code == Some(255));
                 }
                 error => panic!("{known}: {error}"),
@@ -345,9 +352,15 @@ fn unknown_and_changed_host_keys_are_refused() {
         .config(world.key("key", None))
         .known_hosts(world.dir.path("new"))
         .host_key_policy(HostKeyPolicy::AcceptNew);
-    connect(&config).unwrap();
-    assert_eq!(ACCEPTED.load(Ordering::Relaxed), 1);
-    connect(&config).unwrap();
+    let session = connect(&config).unwrap();
+    // Standard error is read beside the session.
+    let started = Instant::now();
+    while ACCEPTED.load(Ordering::Relaxed) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "not reported");
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(session);
+    connect(&config).unwrap().close().unwrap();
     let strict = config.host_key_policy(HostKeyPolicy::Strict);
     connect(&strict).unwrap();
     assert_eq!(ACCEPTED.load(Ordering::Relaxed), 1);
@@ -377,6 +390,102 @@ fn refused_credentials_are_an_authentication_error() {
         assert!(matches!(error, Error::Authentication(_)), "{error}");
         assert!(started.elapsed() < Duration::from_secs(8));
     }
+}
+
+/// As with an agent that has more keys than the server lets one try. New versions
+/// count a key that is only asked about apart, so this gives a password.
+#[test]
+fn a_server_that_wants_no_more_attempts_refused_the_login() {
+    let world = World::new();
+    world.serve("MaxAuthTries 1\n");
+    let error = connect(&world.config(Auth::Password("wrong".into()))).unwrap_err();
+    assert!(matches!(error, Error::Authentication(_)), "{error}");
+    assert!(error.to_string().contains("Too many"), "{error}");
+}
+
+const POSES: [&str; 2] = [
+    "Host key verification failed.",
+    "u@h: Permission denied (publickey).",
+];
+
+/// Standard error of `ssh` is also that of its proxy, such as the `ssh` for a jump
+/// host.
+#[test]
+fn a_proxy_cannot_be_mistaken_for_ssh() {
+    let world = World::new();
+    for pose in POSES {
+        let config = |then: &str| {
+            // `ssh` puts an `exec` before the command, so a list needs a file.
+            let proxy = world.script("proxy", &format!("echo '{pose}' >&2\n{then}"));
+            let proxy = format!("'{}'", proxy.display());
+            SshConfig::new(HOST)
+                .program(straumr_test_support::require_path("ssh"))
+                .user(&world.user)
+                .known_hosts(world.dir.path("known"))
+                .auth(world.key("stranger", None))
+                .option("ProxyCommand", proxy)
+        };
+        for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+            let error = connect(&config("exit 1").host_key_policy(policy)).unwrap_err();
+            let Error::Connect(failure) = &error else {
+                panic!("{error}");
+            };
+            assert!(failure.message.to_string_lossy().contains(pose), "{error}");
+        }
+        // What `ssh` itself says is still found behind it.
+        let config = config(&format!("exec {}", world.proxy()));
+        let error = connect(&config).unwrap_err();
+        assert!(matches!(error, Error::Authentication(_)), "{error}");
+        let error = connect(&config.known_hosts(world.dir.path("wrong"))).unwrap_err();
+        assert!(matches!(error, Error::HostKey(_)), "{error}");
+    }
+}
+
+/// Once the login has succeeded, standard error is that of the remote command, which
+/// can be an `ssh` too. `sshd` does not pass it on for a subsystem, others can.
+#[test]
+fn the_remote_command_cannot_be_mistaken_for_ssh() {
+    let world = World::new();
+    let mark = |function: &str| format!("sshconnect2.c:{function}():1 (bin=ssh, pid='$$'): ");
+    let refused = format!(
+        "{}Host key verification failed.",
+        mark("verify_host_key_callback")
+    );
+    let logged_in = format!("{}Authenticated to h.", mark("ssh_userauth2"));
+    let fails = |lines: &[&str]| {
+        let mut body: String = lines
+            .iter()
+            .map(|line| format!("echo '{line}' >&2\n"))
+            .collect();
+        body.push_str("exit 255");
+        let config = world.config(Auth::Default);
+        connect(&config.program(world.script("pose", &body))).unwrap_err()
+    };
+    let error = fails(&[&refused]);
+    assert!(matches!(error, Error::HostKey(_)), "{error}");
+    for lines in [&[POSES[0]][..], &[&logged_in, &refused]] {
+        let error = fails(lines);
+        let Error::Connect(failure) = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(failure.message, POSES[0]);
+    }
+}
+
+/// Only the `ssh` that was started here is asked, so a script has to become it.
+#[test]
+fn a_script_that_becomes_ssh_is_recognised() {
+    let world = World::new();
+    let ssh = straumr_test_support::require_path("ssh");
+    let ssh = ssh.display();
+    let config = world.config(world.key("stranger", None));
+    let script = world.script("becomes", &format!("exec '{ssh}' \"$@\""));
+    let error = connect(&config.clone().program(script)).unwrap_err();
+    assert!(matches!(error, Error::Authentication(_)), "{error}");
+    let script = world.script("runs", &format!("'{ssh}' \"$@\"\nexit $?"));
+    let error = connect(&config.program(script)).unwrap_err();
+    assert!(matches!(error, Error::Connect(_)), "{error}");
+    assert!(error.to_string().contains("Permission denied"), "{error}");
 }
 
 /// The built-in askpass answers one exact question, so this pins the question
@@ -594,14 +703,14 @@ fn text_after_the_server_has_spoken_is_not_about_the_login() {
     let body = format!(
         "take() {{ dd bs=1 count=\"$1\" 2>/dev/null || exit 1; }}\n\
          take 9 >/dev/null\ncat '{}'\ntake 1 >/dev/null\n\
-         echo 'Host key verification failed.' >&2\nexit 255",
+         echo \"sshconnect2.c:verify_host_key_callback():1 (pid=$$): Host key\" >&2\nexit 255",
         world.dir.remote("version"),
     );
     let config = world
         .config(Auth::Default)
         .program(world.script("pose", &body));
     match connect(&config).unwrap_err() {
-        Error::Connect(failure) => assert!(failure.message.to_string_lossy().contains("Host key")),
+        Error::Connect(failure) => assert_eq!(failure.message, "Host key"),
         error => panic!("{error}"),
     }
 }
