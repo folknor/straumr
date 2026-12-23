@@ -144,8 +144,16 @@ pub(crate) trait Wire {
     fn head(&mut self, _head: bool) -> bool {
         true
     }
-    /// Between requests, `since` then, another peer may have the place.
-    fn idle(&mut self, _since: Option<Instant>) {}
+    /// Between requests, `since` then, another peer may have the place. False
+    /// if one has it, and the connection has to close.
+    fn idle(&mut self, _since: Instant) -> bool {
+        true
+    }
+    /// A request has begun after that, and another peer has to wait for longer.
+    /// False if one has the place already.
+    fn resume(&mut self) -> bool {
+        true
+    }
 }
 /// Drive one blocking stream of your own, such as a TLS adapter. For listeners
 /// use [`super::blocking::Server`]. Synchronous handlers run on a thread of
@@ -925,8 +933,9 @@ pub(crate) async fn drive(
         cfg: &cfg,
         whose: &whose,
     };
+    // The connection has waited for this head since it got its place, which is
+    // what counts for making room.
     w.phase(Phase::Head);
-    w.head(true);
     loop {
         let head = loop {
             if w.stopping() {
@@ -944,14 +953,18 @@ pub(crate) async fn drive(
                 Head::Read(d) => {
                     let cap = exchange.capacity(&c);
                     let result = if c.progress() == Progress::Idle {
-                        // We can park even before the first request. Eviction
+                        // We can park even before the first request. Being idle
                         // and buffer retention both need the end of a prior
                         // exchange and work without a separate idle timeout.
+                        // Until then the place is kept for its grace.
                         let since = exchange.idle_since(&c);
                         let shrink_at = since.map_or(Deadline::NEVER, |start| {
                             Deadline::after(start, cfg.idle_buffer_timeout)
                         });
-                        w.idle(since);
+                        if since.is_some_and(|since| !w.idle(since)) {
+                            close(w, false).await?;
+                            return Ok(None);
+                        }
                         let mut first = [0; 512];
                         let mut shrink = || {
                             c.shrink_idle_above(cfg.idle_buffer_bytes);
@@ -964,8 +977,7 @@ pub(crate) async fn drive(
                         let n = w
                             .idle_read(&mut first[..cap.min(512)], d, shrink_at, &mut shrink)
                             .await;
-                        w.idle(None);
-                        n.map_err(Failed::wire).and_then(|n| {
+                        let fed = n.map_err(Failed::wire).and_then(|n| {
                             if n == 0 {
                                 c.feed_eof();
                             } else if c.feed(&first[..n]) != n {
@@ -973,7 +985,15 @@ pub(crate) async fn drive(
                                 return Err(Failed::internal(full));
                             }
                             Ok(())
-                        })
+                        });
+                        // Empty lines are nothing, and leave it as idle as
+                        // before.
+                        let begun = fed.is_ok() && c.progress() != Progress::Idle;
+                        if since.is_some() && begun && !w.resume() {
+                            close(w, false).await?;
+                            return Ok(None);
+                        }
+                        fed
                     } else {
                         receive(w, &mut c, d, cap).await
                     };
@@ -988,6 +1008,12 @@ pub(crate) async fn drive(
             }
         };
         if !w.head(false) {
+            // There is no answer, but it did fail.
+            if let Err(failure) = head
+                && failure.stands()
+            {
+                whose.failure(Phase::Head, failure.failed());
+            }
             close(w, false).await?;
             return Ok(None);
         }

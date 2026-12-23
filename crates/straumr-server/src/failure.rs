@@ -409,6 +409,12 @@ impl Failed {
         let over = self.cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline);
         self.at(if over { Phase::Connection } else { phase })
     }
+    /// Whether this server ended the operation itself, to stop or to give the
+    /// place to another peer. What failed before that is no such thing, even
+    /// if the connection has to go by the time somebody asks.
+    pub fn cut_short(&self) -> bool {
+        cut_short(&self.error)
+    }
     pub fn ended(self, current: Phase) -> ConnectionError {
         ConnectionError {
             phase: self.phase.unwrap_or(current),
@@ -425,6 +431,42 @@ impl From<Cancelled> for Failed {
 impl From<BodyError> for Failed {
     fn from(error: BodyError) -> Self {
         Self::new(error.cause(), error.into())
+    }
+}
+
+/// What a read of a head says of a connection that has to go. Once this server
+/// has shut the socket, the system can call it reset if the peer goes on
+/// sending, and nobody can tell that from a reset by the peer. So the end of
+/// the connection is the server's doing then, and any other failure is not.
+pub(crate) fn unless_shut(error: io::Error, woken: impl FnOnce() -> bool) -> io::Error {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+    let ended = matches!(
+        error.kind(),
+        ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected
+    );
+    if ended && error.raw_os_error().is_some() && woken() {
+        return CutShort.into();
+    }
+    error
+}
+/// See [`Failed::cut_short`].
+pub(crate) fn cut_short(error: &io::Error) -> bool {
+    #[cfg(feature = "tls")]
+    let error = straumr_tls::transport_error(error).unwrap_or(error);
+    matches!(error.get_ref(), Some(payload) if payload.is::<CutShort>())
+}
+/// This server gave up waiting for the peer, see [`Failed::cut_short`].
+#[derive(Debug)]
+pub(crate) struct CutShort;
+impl fmt::Display for CutShort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the server ended the connection")
+    }
+}
+impl Error for CutShort {}
+impl From<CutShort> for io::Error {
+    fn from(cut: CutShort) -> Self {
+        Self::new(io::ErrorKind::ConnectionAborted, cut)
     }
 }
 
@@ -611,6 +653,34 @@ mod tests {
             // A reply's source that fails with it had it from somewhere else.
             let source = Failed::application(body.into());
             assert_eq!(source.cause, FailureCause::Application);
+        }
+    }
+
+    /// By what the operation said and not by its kind, which others have too.
+    #[test]
+    fn only_the_servers_own_cut_is_no_failure() {
+        assert!(Failed::wire(CutShort.into()).cut_short());
+        for error in [
+            io::Error::from(io::ErrorKind::ConnectionAborted),
+            io::ErrorKind::ConnectionReset.into(),
+            Cancelled::Forced.into(),
+            foreign(),
+        ] {
+            assert!(!Failed::wire(error).cut_short());
+        }
+    }
+
+    /// The end of a socket may be this server's doing. Nothing else is.
+    #[test]
+    fn a_reset_after_the_servers_own_shutdown_is_no_failure() {
+        #[cfg(unix)]
+        let reset = || io::Error::from(rustix::io::Errno::CONNRESET);
+        #[cfg(windows)]
+        let reset = || io::Error::from_raw_os_error(10054);
+        assert!(cut_short(&unless_shut(reset(), || true)));
+        assert!(!cut_short(&unless_shut(reset(), || false)));
+        for other in [crate::time::expired(), foreign(), Cancelled::Forced.into()] {
+            assert!(!cut_short(&unless_shut(other, || true)));
         }
     }
 

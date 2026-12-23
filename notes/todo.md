@@ -39,16 +39,6 @@ Without another engine: run the script in a process of its own with a memory
 limit. Open question: a library has no binary of its own to start, so the
 application would have to supply one or let itself be started again.
 
-### Silent clients hold a slot of the server
-
-A client that connects and says nothing keeps one of the 256 places until the
-head timeout, 30 seconds by default. A few hundred of them keep others out.
-Idle keep-alive connections make room for new peers, these do not.
-
-- Recommended: let a connection that has not sent a byte make room as well when
-  the limit is reached. A shorter default would hurt slow clients instead.
-- Behind a reverse proxy it does not matter.
-
 ### HTTP/2 in the server
 
 `straumr-http-core` has the server side of HTTP/2, and `straumr-server` does not

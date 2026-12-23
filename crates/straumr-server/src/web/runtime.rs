@@ -35,18 +35,17 @@ use super::{
 };
 use crate::{
     Cancelled, ConnectionError, EventSink, ListenerEvent, Phase,
-    admission::{AcceptBackoff, AdmissionQueue, idle_victims},
+    admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
     failure::{Failed, silent},
     time::{Deadline, MAX_WAIT, expired, left},
 };
 use futures_lite::FutureExt as _;
 use std::{
-    collections::HashMap,
     future::{Future, poll_fn},
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
         mpsc::SyncSender,
     },
@@ -56,96 +55,95 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{Notify, Semaphore, watch},
+    sync::{Notify, watch},
     task::JoinSet,
     time::timeout,
 };
 
+/// The places of a server, and what tells its accept loop of changes.
 #[derive(Default)]
 struct Pressure {
-    entries: Mutex<HashMap<u64, IdleEntry>>,
+    places: Mutex<Places<Arc<Notify>>>,
     changed: Notify,
 }
 
-struct IdleEntry {
-    since: Instant,
-    evicted: bool,
-    wake: Arc<Notify>,
-}
-
 impl Pressure {
-    fn evict(&self, wanted: usize) {
-        if wanted == 0 {
-            return;
+    fn lock(&self) -> MutexGuard<'_, Places<Arc<Notify>>> {
+        self.places.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Have connections make room for whoever waits. When to ask again, if
+    /// those are not enough.
+    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> Deadline {
+        let mut places = self.lock();
+        let (victims, next) = places.evict(demand, limit, now);
+        for &id in &victims {
+            let wake = places.holder(id).expect("selected under registry lock");
+            wake.notify_one();
         }
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let victims = idle_victims(
-            entries
-                .iter()
-                .map(|(&id, e)| (id, Some(e.since), e.evicted)),
-            wanted,
-        );
-        for id in victims {
-            let entry = entries.get_mut(&id).expect("selected under registry lock");
-            entry.evicted = true;
-            entry.wake.notify_one();
+        drop(places);
+        if !victims.is_empty() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEvicted {
+                count: victims.len()
+            });
         }
+        next
     }
 }
 
-struct IdleRegistration {
+/// The place of a connection, from its admission until this is dropped.
+struct Held {
     pressure: Arc<Pressure>,
     id: u64,
+    clock: fn() -> Instant,
+    /// Told once if the connection has to make room.
     wake: Arc<Notify>,
 }
 
-impl IdleRegistration {
-    fn new(pressure: Arc<Pressure>, id: u64) -> Self {
+impl Held {
+    fn admit(pressure: Arc<Pressure>, id: u64, clock: fn() -> Instant) -> Self {
+        let wake = Arc::default();
+        let now = clock();
+        pressure.lock().admit(id, now, Arc::clone(&wake));
         Self {
             pressure,
             id,
-            wake: Arc::default(),
+            clock,
+            wake,
         }
     }
 
-    fn enter(&self, since: Instant) {
-        self.pressure
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                self.id,
-                IdleEntry {
-                    since,
-                    evicted: false,
-                    wake: Arc::<_>::clone(&self.wake),
-                },
-            );
-        self.pressure.changed.notify_one();
+    /// False if the place is another's: the connection has to close.
+    fn enter(&self, stage: Stage) -> bool {
+        let entered = self.pressure.lock().enter(self.id, stage);
+        if entered.wake {
+            self.pressure.changed.notify_one();
+        }
+        entered.kept
     }
 
-    /// Arbitrate a completed read against an eviction under the same lock.
-    fn leave(&self) -> bool {
-        let mut entries = self
-            .pressure
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if entries.get(&self.id).is_some_and(|entry| entry.evicted) {
-            return true;
-        }
-        entries.remove(&self.id);
-        false
+    /// The same, for one that waits for a head from now on.
+    fn head(&self) -> bool {
+        let now = (self.clock)();
+        let stage = self.pressure.lock().head(now);
+        self.enter(stage)
+    }
+
+    /// It closes from here on. Whether it had to.
+    fn close(&self) -> bool {
+        self.pressure.lock().close(self.id)
+    }
+
+    fn evicted(&self) -> bool {
+        self.pressure.lock().evicted(self.id)
     }
 }
 
-impl Drop for IdleRegistration {
+impl Drop for Held {
     fn drop(&mut self) {
-        self.pressure
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
+        let wake = self.pressure.lock().remove(self.id);
+        drop(wake);
+        self.pressure.changed.notify_one();
     }
 }
 
@@ -154,31 +152,16 @@ struct Socket<'a, S> {
     cfg: Config,
     total: Deadline,
     stop: watch::Receiver<bool>,
-    idle_registration: &'a IdleRegistration,
+    place: &'a Held,
     can_upgrade: bool,
-    idle: bool,
-    /// Another peer waits for the place.
-    evicted: bool,
     head: bool,
     eof: bool,
     whose: Whose,
     phase: &'a mut Phase,
 }
-impl<S> Socket<'_, S> {
-    fn finish_read(&mut self, result: io::Result<usize>) -> io::Result<usize> {
-        if self.idle && self.idle_registration.leave() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted {
-                count: 1
-            });
-            self.evicted = true;
-            return Ok(0);
-        }
-        result
-    }
-}
 impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
     async fn say_goodbye(&mut self, unread: bool) -> io::Result<()> {
-        if self.evicted {
+        if self.place.close() {
             // A goodbye that has to wait for the peer would hold the place.
             drop(futures_lite::future::poll_once(self.stream.shutdown()).await);
             return Ok(());
@@ -312,9 +295,11 @@ impl Handshake {
 }
 // One outer timer includes queueing, handshake, exchanges and any upgrade.
 // A connection timeout aborts the operation even while a handler is pending.
+// What is `settled` by then stays so, however late the clock is looked at.
 async fn bounded<T>(
     clock: fn() -> Instant,
     end: Deadline,
+    settled: impl FnOnce(&T) -> bool,
     task: impl Future<Output = Result<T, Failed>>,
 ) -> Result<T, Failed> {
     let over = || Failed::from(Cancelled::ConnectionDeadline).at(Phase::Connection);
@@ -325,7 +310,7 @@ async fn bounded<T>(
         {
             Err(failed.at(Phase::Connection))
         }
-        Ok(_) if end.passed(clock()) => Err(over()),
+        Ok(done) if !settled(&done) && end.passed(clock()) => Err(over()),
         result => result,
     }
 }
@@ -355,13 +340,12 @@ fn input(
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
-            _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
+            _ = self.place.wake.notified(), if self.head => Ok(0),
             r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| input(cx, &mut self.stream, b, &mut self.eof)) => r,
-        };
-        self.finish_read(result)
+        }
     }
     async fn idle_read(
         &mut self,
@@ -379,18 +363,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
                 within(clock, shrink_at, std::future::pending::<()>()).await;
             }
         };
-        // Preserve the idle registration across the buffer shrink timer.
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
-            _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
+            _ = self.place.wake.notified(), if self.head => Ok(0),
             r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| input(cx, &mut self.stream, b, &mut self.eof)) => r,
             _ = release => {
                 shrink();
-                return self.read(b, d).await;
+                self.read(b, d).await
             }
-        };
-        self.finish_read(result)
+        }
     }
     async fn write(&mut self, mut b: &[u8], d: Deadline) -> io::Result<()> {
         let clock = self.cfg.transport.clocks.monotonic;
@@ -450,21 +432,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     fn stopping(&self) -> bool {
         *self.stop.borrow()
     }
-    fn idle(&mut self, since: Option<Instant>) {
-        if let Some(since) = since {
-            self.idle_registration.enter(since);
-        }
-        self.idle = since.is_some();
+    fn idle(&mut self, since: Instant) -> bool {
+        self.place.enter(Stage::Idle(since))
+    }
+    fn resume(&mut self) -> bool {
+        self.place.head()
     }
     fn head(&mut self, head: bool) -> bool {
         self.head = head;
-        true
+        if head {
+            self.place.head()
+        } else {
+            self.place.enter(Stage::Busy)
+        }
     }
+}
+/// How a connection of the listener ended without a failure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Served,
+    /// By the server: another peer has the place, or it stopped during the
+    /// handshake. That it took its time is no failure either.
+    Cut,
 }
 /// What a connection borrows from whoever accepted it.
 struct Host<'a> {
     total: Deadline,
-    idle: &'a IdleRegistration,
+    place: &'a Held,
     can_upgrade: bool,
     threads: &'a Threads,
     phase: &'a mut Phase,
@@ -483,10 +477,8 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         cfg,
         total: host.total,
         stop: info.shutdown.clone().unwrap_or(rx),
-        idle_registration: host.idle,
+        place: host.place,
         can_upgrade: host.can_upgrade,
-        idle: false,
-        evicted: false,
         head: true,
         eof: false,
         whose: host.whose.clone(),
@@ -512,7 +504,8 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     info: ContextInfo,
     events: EventSink,
 ) -> Result<Option<Upgraded<S>>, ConnectionError> {
-    let idle = IdleRegistration::new(Arc::default(), info.id);
+    // Nobody waits for the place of a connection without a listener.
+    let place = Held::admit(Arc::default(), info.id, cfg.transport.clocks.monotonic);
     let whose = Whose {
         events: events.weak(),
         ..info.whose()
@@ -526,6 +519,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let served = bounded(
         clock,
         total,
+        |_| false,
         connection(
             stream,
             app,
@@ -533,7 +527,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             info,
             Host {
                 total,
-                idle: &idle,
+                place: &place,
                 can_upgrade: true,
                 threads: &Threads::shared(),
                 phase: &mut phase,
@@ -724,7 +718,8 @@ impl Server {
         .await
     }
     /// The accept hook runs inside admission and may perform a TLS handshake.
-    /// It must finish within `handshake_timeout`. An error it returns is
+    /// It must finish within `handshake_timeout`, and once `head_grace` is over
+    /// its future can be dropped to make room for another peer. An error it returns is
     /// reported as [`Application`](crate::FailureCause::Application), unless its
     /// payload is a [`Cancelled`] or it is directly that of a TLS stream of
     /// straumr-tls. That is taken for the stream it makes of this socket, so
@@ -858,12 +853,13 @@ impl Server {
         }
         let mut tasks = JoinSet::new();
         let cut = Arc::new(OnceLock::new());
-        let slots = Arc::new(Semaphore::new(
-            self.admission.max_connections.min(Semaphore::MAX_PERMITS),
-        ));
+        let limit = self.admission.max_connections;
         let (stop, _) = watch::channel(false);
         let signal = StopOnDrop(&stop);
-        let evict = Arc::new(Pressure::default());
+        let pressure = Arc::new(Pressure::default());
+        pressure.lock().grace = self.admission.head_grace;
+        // This loop alone gives places away. Others only make room.
+        let free = || pressure.lock().free(limit);
         let hooks = Arc::new((accept, upgrade));
         let threads = Threads::new(self.worker_idle_timeout);
         let mut id = 0u64;
@@ -876,10 +872,11 @@ impl Server {
         let reject = |(_, peer, listener, id, _)| self.reject(id, peer, listener);
         let result = loop {
             let now = pending.expire(clock, reject);
-            let wait = pending.next_deadline(now);
-            evict.evict(pending.evict_wanted(slots.available_permits()));
+            let next = pressure.evict(pending.demand(), limit, now);
+            let next = next.instant().map(|_| next.left(clock()).min(MAX_WAIT));
+            let wait = pending.next_deadline(now).into_iter().chain(next).min();
             let backoff = retries.iter().filter_map(|r| r.remaining(now)).min();
-            let (stream, peer, listener, id, start, permit) = tokio::select! {
+            let (stream, peer, listener, id, start) = tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
                 joined = tasks.join_next(), if !tasks.is_empty() => {
@@ -889,13 +886,13 @@ impl Server {
                     continue;
                 },
                 _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
-                _ = std::future::ready(()), if !pending.is_empty() && slots.available_permits() != 0 => {
-                    let Some((stream, peer, listener, id, start)) = pending.admit(slots.available_permits(), clock, reject) else {
+                _ = std::future::ready(()), if !pending.is_empty() && free() != 0 => {
+                    let Some((stream, peer, listener, id, start)) = pending.admit(free(), clock, reject) else {
                         continue;
                     };
-                    (stream, peer, listener, id, start, Arc::clone(&slots).try_acquire_owned().expect("sole admission loop"))
+                    (stream, peer, listener, id, start)
                 }
-                _ = evict.changed.notified() => continue,
+                _ = pressure.changed.notified() => continue,
                 _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => continue,
                 (index, next) = next_accept(&listeners, &retries, &mut cursor, now) => match next {
                     Ok((stream, peer)) => {
@@ -903,8 +900,8 @@ impl Server {
                         let listener = self.listener + index;
                         let start = (self.config.transport.clocks.monotonic)();
                         id = id.wrapping_add(1);
-                        if pending.is_empty() && let Ok(permit) = Arc::clone(&slots).try_acquire_owned() {
-                            (stream, peer, listener, id, start, permit)
+                        if pending.is_empty() && free() != 0 {
+                            (stream, peer, listener, id, start)
                         } else {
                             if pending.push(start, (stream, peer, listener, id, start)).is_err() {
                                 self.reject(id, peer, listener);
@@ -942,14 +939,14 @@ impl Server {
                 clock: cfg.transport.clocks.monotonic,
                 budget: self.admission.handshake_timeout,
             };
-            let evict = std::sync::Arc::<_>::clone(&evict);
+            // Before the task, which may be dropped without ever running.
+            let place = Held::admit(Arc::clone(&pressure), id, clock);
             let hooks = std::sync::Arc::<_>::clone(&hooks);
             let threads = Threads::clone(&threads);
             let cut = Arc::clone(&cut);
             let tcp = self.config.transport.tcp;
             tasks.spawn(async move {
-                let idle = IdleRegistration::new(evict, id);
-                let _permit = permit;
+                let place = place;
                 // For as long as there may be something to report.
                 let _events = events;
                 let mut running = Running {
@@ -963,46 +960,56 @@ impl Server {
                     start,
                     cfg.transport.connection_timeout.unwrap_or(Duration::MAX),
                 );
-                let result = std::panic::AssertUnwindSafe(bounded(clock, total, async {
-                    let setup = stream.setup(tcp, cfg.transport.write_timeout);
-                    setup.map_err(Failed::wire)?;
-                    *phase = Phase::Handshake;
-                    let ready = tokio::select! {
-                        _ = stopped(&mut rx) => return Ok(()),
-                        r = (hooks.0)(stream, handshake) => r?,
-                    };
-                    // The handshake has a budget of its own, which may outlast
-                    // the connection's. No request is served then.
-                    connected(total, clock())?;
-                    #[cfg(feature = "tls")]
-                    let info = ContextInfo {
-                        tls: ready.tls,
-                        ..info
-                    };
-                    let host = Host {
-                        total,
-                        idle: &idle,
-                        can_upgrade: hooks.1.is_some(),
-                        threads: &threads,
-                        phase: &mut *phase,
-                        whose: whose.clone(),
-                    };
-                    if let Some(up) = connection(ready.stream, &app, cfg, info, host).await? {
+                let result = std::panic::AssertUnwindSafe(bounded(
+                    clock,
+                    total,
+                    |ended| *ended == Ended::Cut,
+                    async {
+                        let setup = stream.setup(tcp, cfg.transport.write_timeout);
+                        setup.map_err(Failed::wire)?;
+                        *phase = Phase::Handshake;
+                        // The hook goes no further once it is not wanted any more.
+                        let ready = tokio::select! {
+                            biased;
+                            _ = stopped(&mut rx) => return Ok(Ended::Cut),
+                            _ = place.wake.notified() => return Ok(Ended::Cut),
+                            r = (hooks.0)(stream, handshake) => r?,
+                        };
+                        // The handshake has a budget of its own, which may outlast
+                        // the connection's. No request is served then.
                         connected(total, clock())?;
-                        *phase = Phase::Upgrade;
-                        // No handoff is taken without it.
-                        if let Some(callback) = &hooks.1 {
-                            let done = callback(up).await;
-                            done.map_err(|e| Failed::callback(e).during(Phase::Upgrade))?;
+                        #[cfg(feature = "tls")]
+                        let info = ContextInfo {
+                            tls: ready.tls,
+                            ..info
+                        };
+                        let host = Host {
+                            total,
+                            place: &place,
+                            can_upgrade: hooks.1.is_some(),
+                            threads: &threads,
+                            phase: &mut *phase,
+                            whose: whose.clone(),
+                        };
+                        if let Some(up) = connection(ready.stream, &app, cfg, info, host).await? {
+                            connected(total, clock())?;
+                            *phase = Phase::Upgrade;
+                            // No handoff is taken without it.
+                            if let Some(callback) = &hooks.1 {
+                                let done = callback(up).await;
+                                done.map_err(|e| Failed::callback(e).during(Phase::Upgrade))?;
+                            }
+                        } else if place.evicted() {
+                            return Ok(Ended::Cut);
                         }
-                    }
-                    Ok(())
-                }))
+                        Ok(Ended::Served)
+                    },
+                ))
                 .catch_unwind()
                 .await;
                 running.done = true;
                 match result {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(_)) => {}
                     Ok(Err(failed)) => running.whose.failure(running.phase, failed),
                     Err(_) => running.whose.panicked(running.phase),
                 }

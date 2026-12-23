@@ -200,7 +200,9 @@ pub struct Admission {
     /// Concurrent connections including handshakes and upgrades.
     /// Zero rejects all new connections.
     pub max_connections: usize,
-    /// Accepted peers that may wait for a connection slot. Zero disables queuing.
+    /// Accepted peers that may wait for a connection slot. Zero disables
+    /// queuing, and with it that others make room, see
+    /// [`head_grace`](Self::head_grace).
     pub max_pending: usize,
     /// Time an accepted peer may wait for a slot, if `connection_timeout` is
     /// not shorter.
@@ -210,6 +212,17 @@ pub struct Admission {
     /// there, so waiting for one costs nothing of it. Plain connections have
     /// no handshake and ignore it.
     pub handshake_timeout: Duration,
+    /// How long a peer may take for a request head before it can lose its
+    /// place to one that waits. For the first head it starts once the
+    /// connection has its slot, a handshake included, and for a later one with
+    /// its first byte. A connection between two requests makes room at once,
+    /// and before any of these. One that has to go gets no answer, and none
+    /// goes whose request the application has.
+    ///
+    /// Without a queue ([`max_pending`](Self::max_pending) or
+    /// [`admission_timeout`](Self::admission_timeout) of zero) nobody waits,
+    /// and so nobody makes room. `Duration::MAX` lets only idle connections go.
+    pub head_grace: Duration,
     /// Backoff after a recoverable accept failure.
     pub accept_retry: Duration,
     /// Time between accept attempts on drivers without a readiness poller.
@@ -224,6 +237,7 @@ impl Default for Admission {
             max_pending: 16,
             admission_timeout: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(10),
+            head_grace: Duration::from_secs(2),
             accept_retry: ACCEPT_RETRY,
             accept_poll_interval: NonZeroDuration::new(Duration::from_millis(5)).unwrap(),
             drain_timeout: Duration::from_secs(30),

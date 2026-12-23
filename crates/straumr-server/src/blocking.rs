@@ -160,10 +160,7 @@ impl Default for Config {
         Self {
             transport: crate::TransportConfig::default(),
             exchange: crate::ExchangeConfig::default(),
-            admission: crate::Admission {
-                max_pending: 0,
-                ..crate::Admission::default()
-            },
+            admission: crate::Admission::default(),
             collection_limit: crate::Limits::new().max_body(),
             body_timeout: crate::DEFAULT_UPLOAD_TIMEOUT,
             cancel_on_disconnect: false,
@@ -414,6 +411,10 @@ impl Driver {
         error: HeadFailure,
     ) -> Result<(), Failed> {
         if self.io.slot().is_some_and(|s| !s.transition(false)) {
+            // There is no answer, but it did fail.
+            if error.stands() {
+                self.io.failure(Phase::Head, error.failed());
+            }
             return self.close(stream, false);
         }
         self.io.remaining()?;
@@ -523,19 +524,27 @@ impl Driver {
                     Head::Read(head_deadline) => {
                         let cap = exchange.capacity(&conn);
                         let idle = exchange.idle_since(&conn);
-                        if idle.is_some()
-                            && let Some(slot) = self.io.slot()
-                        {
-                            slot.idle(idle);
+                        let slot = self.io.slot().zip(idle);
+                        if slot.is_some_and(|(slot, since)| !slot.idle(since)) {
+                            return self.close(stream, false);
                         }
                         let received = self.receive(stream, &mut conn, head_deadline, cap);
-                        if idle.is_some()
-                            && let Some(slot) = self.io.slot()
+                        // Another peer may have the place, whatever has come.
+                        // Empty lines are nothing, and leave it as idle as before.
+                        if received.is_ok()
+                            && conn.progress() != crate::Progress::Idle
+                            && slot.is_some_and(|(slot, _)| !slot.resume())
                         {
-                            slot.idle(None);
+                            return self.close(stream, false);
                         }
                         if let Err(e) = received {
-                            if !self.waits()? {
+                            // What failed by itself is told, although the
+                            // connection may have to go by now.
+                            let left = self.io.remaining();
+                            let stopping = self.io.slot().is_some_and(Slot::stopping);
+                            if !stopping && !e.cut_short() {
+                                left?;
+                            } else {
                                 return self.close(stream, false);
                             }
                             if !crate::exchange::phase_timeout(&e.error) {

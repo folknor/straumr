@@ -2,6 +2,7 @@
 use super::Info;
 use crate::{
     blocking::{self, endpoint, listener::Slot},
+    failure::CutShort,
     time::{Deadline, MAX_WAIT, expired, for_application, left, retry},
 };
 use rustix::event::PollFlags;
@@ -114,7 +115,7 @@ impl Wire {
         retry(budget, |left| match op() {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 if stop(self) {
-                    return Err(ErrorKind::ConnectionAborted.into());
+                    return Err(CutShort.into());
                 }
                 if endpoint::wait(&*self.socket, flags, left.min(step))? {
                     budget()?;
@@ -154,7 +155,7 @@ impl Read for Wire {
             }
             self.remaining()?;
             if self.called_back() {
-                return Err(ErrorKind::ConnectionAborted.into());
+                return Err(CutShort.into());
             }
         }
         Ok(n)

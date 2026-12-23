@@ -67,7 +67,17 @@ All three drivers use `HeadErrors::Detailed` by default. Set `exchange.head_erro
 timeout, incomplete EOF or HTTP/2 preface.
 
 The listener drivers share `Admission`, with a default of 256 active
-connections. The small blocking server disables queuing by default.
+connections and 16 more that wait up to 5 seconds for a place. While somebody waits,
+others make room: first a connection between two requests, whichever has been idle for longest, and
+if there is none, a peer that has taken longer than `head_grace`, 2 seconds, over a
+handshake or a request head. It is closed without an answer, and nothing of its request was
+acted on. A request that the application has is never given up. A client that sends slowly
+is safe as long as nobody waits. So a few hundred silent peers no longer keep others
+out, but enough new ones every second still do: limit those in front of the server.
+With `max_pending` or `admission_timeout` at zero nobody waits, so whoever comes to a
+full server is turned away at once and nobody makes room. `tcp_with` runs its accept hook
+within the same grace: making room drops its future at an `await`, as `handshake_timeout`
+does.
 `HeadTimeouts` supports either one budget for the entire head or a
 separate keep-alive wait for the first byte. Empty lines before a request,
 which old clients send, are none of it and extend no budget. On every driver the time for the
@@ -158,8 +168,7 @@ either. An `io::Error` of the application's own is always a 500, whatever its ki
 `tcp`, `tls`, `unix` and `bind_unix` each add a listener, as many as you want.
 They share the connection limit and the shutdown. A request's `info.listener`
 says which one it came in on, counting from zero in the order they were added,
-so that each listener can trust its own forwarding header. When the limit is reached,
-idle keep-alive connections make room for new peers. `shutdown()` lets requests
+so that each listener can trust its own forwarding header. `shutdown()` lets requests
 in progress finish within `drain_timeout`, `abort()` does not wait.
 
 `bind_unix` and Tokio's `runtime::Local::bind` replace a socket file that a crash

@@ -354,6 +354,12 @@ pub(crate) fn expectation_refusal(head: &RequestHead<'_>, route_unknown: bool) -
 }
 
 impl HeadFailure {
+    /// Whether this is a failure even if the connection has lost its place by
+    /// the time somebody asks. An end in the middle of a head can be this
+    /// server's doing then.
+    pub fn stands(&self) -> bool {
+        !matches!(self, Self::Parse(PeerError::UnexpectedEof))
+    }
     pub fn failed(&self) -> Failed {
         use crate::FailureCause;
         match self {

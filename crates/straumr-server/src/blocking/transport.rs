@@ -120,12 +120,18 @@ impl Conn {
         )
     }
 
-    /// A failure of the stream, or the end of the connection behind it.
+    /// A failure of the stream, or the end of the connection behind it. Not if
+    /// the server had ended the wait already.
     /// Whatever can be tried again stays as it is.
     pub(crate) fn blame(&self, error: io::Error) -> io::Error {
         use io::ErrorKind::{Interrupted, WouldBlock};
         match self.remaining() {
-            Err(reason) if !matches!(error.kind(), WouldBlock | Interrupted) => reason.into(),
+            Err(reason)
+                if !matches!(error.kind(), WouldBlock | Interrupted)
+                    && !crate::failure::cut_short(&error) =>
+            {
+                reason.into()
+            }
             _ => error,
         }
     }
@@ -138,11 +144,9 @@ impl Conn {
     ) -> io::Result<usize> {
         match self.slot().filter(|slot| slot.reading_head()) {
             Some(slot) => {
-                let woken = || {
-                    slot.woken()
-                        .then(|| io::ErrorKind::ConnectionAborted.into())
-                };
-                self.read_unless(stream, deadline, Some(&woken), buf)
+                let woken = || slot.woken().then(|| crate::failure::CutShort.into());
+                let read = self.read_unless(stream, deadline, Some(&woken), buf);
+                read.map_err(|error| crate::failure::unless_shut(error, || slot.woken()))
             }
             None => self.read_unless(stream, deadline, None, buf),
         }
@@ -379,9 +383,13 @@ impl Transport {
                 end.min(conn.total),
                 conn.config.clocks.monotonic,
             );
-            // Name the connection's own budget if that is what ran out.
-            conn.remaining()?;
-            let stream = stream.map_err(Failed::wire)?;
+            let stream = stream.map_err(Failed::wire);
+            // Name the connection's own budget if that is what ran out, but not
+            // if the server had ended the handshake before.
+            if !stream.as_ref().is_err_and(Failed::cut_short) {
+                conn.remaining()?;
+            }
+            let stream = stream?;
             // The last flight can be done just too late.
             conn.left(end).map_err(Failed::wire)?;
             let info = Arc::clone(stream.info());
@@ -495,7 +503,9 @@ impl Socket<Transport> {
         let mut reads = crate::PROBE_READS;
         let left = self.io.left(end)?.min(write);
         let result = self.stream.try_read(buf, left, &mut reads);
-        self.remaining()?;
+        if !result.as_ref().is_err_and(crate::failure::cut_short) {
+            self.remaining()?;
+        }
         result
     }
     pub fn read(&self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {

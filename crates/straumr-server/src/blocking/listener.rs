@@ -5,10 +5,9 @@ use super::endpoint::{Endpoint, Security, Source};
 use super::*;
 use crate::{
     ListenerEvent, Peer,
-    admission::{AdmissionQueue, idle_victims},
+    admission::{AdmissionQueue, Demand, Places, Stage},
     time::MAX_WAIT,
 };
-use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -17,7 +16,7 @@ use std::sync::{
 
 #[derive(Default)]
 struct Registry {
-    active: HashMap<u64, Entry>,
+    places: Places<Entry>,
     stopped: Option<Instant>,
     forced: bool,
 }
@@ -25,9 +24,6 @@ struct Registry {
 struct Entry {
     socket: Endpoint,
     reading_head: bool,
-    /// Between two requests since then, so it may make room for another peer.
-    idle: Option<Instant>,
-    evicted: bool,
     /// This server has shut both sides of the socket.
     shut: bool,
 }
@@ -131,7 +127,7 @@ impl ShutdownHandle {
         }
         let start = *state.stopped.get_or_insert(now);
         state.forced = force;
-        for entry in state.active.values_mut() {
+        for entry in state.places.holders_mut() {
             if force || entry.reading_head {
                 entry.wake(force);
             }
@@ -177,20 +173,17 @@ impl ShutdownHandle {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
-    fn evict(&self, waiting: &AdmissionQueue<Waiting>, limit: usize) -> usize {
+    /// Have connections make room for whoever waits at `now`. How many, and
+    /// when to ask again if those are not enough.
+    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (usize, Deadline) {
         let mut state = self.lock();
-        let wanted = waiting.evict_wanted(limit.saturating_sub(state.active.len()));
-        let evicted = idle_victims(
-            state.active.iter().map(|(&id, e)| (id, e.idle, e.evicted)),
-            wanted,
-        );
-        for id in &evicted {
-            let entry = state
-                .active
-                .get_mut(id)
-                .expect("selected under registry lock");
-            entry.evicted = true;
-            entry.wake(false);
+        if state.stopped.is_some() {
+            return (0, Deadline::NEVER);
+        }
+        let (evicted, next) = state.places.evict(demand, limit, now);
+        for &id in &evicted {
+            let entry = state.places.holder_mut(id);
+            entry.expect("selected under registry lock").wake(false);
         }
         drop(state);
         #[cfg(feature = "web")]
@@ -207,7 +200,7 @@ impl ShutdownHandle {
                 }
             }
         }
-        evicted.len()
+        (evicted.len(), next)
     }
 
     /// When a stop ends the connections that are left `drain` for the rest of
@@ -226,11 +219,11 @@ impl ShutdownHandle {
     /// A connection that reads a head has been woken for that.
     pub(crate) fn woken(&self, id: u64) -> bool {
         let state = self.lock();
-        state.stopped.is_some() || state.active.get(&id).is_some_and(|e| e.evicted)
+        state.stopped.is_some() || state.places.evicted(id)
     }
 
     pub fn active(&self) -> usize {
-        self.lock().active.len()
+        self.lock().places.len()
     }
     pub fn rejected(&self) -> u64 {
         self.0.rejected.load(Ordering::Relaxed)
@@ -252,8 +245,8 @@ impl ShutdownHandle {
         loop {
             let left = deadline.left(self.now());
             let state = self.lock();
-            if state.active.is_empty() || (draining && state.forced) || left.is_zero() {
-                return state.active.len();
+            if state.places.len() == 0 || (draining && state.forced) || left.is_zero() {
+                return state.places.len();
             }
             // Test and sleep under one lock, then release it before sampling
             // the clock again.
@@ -370,19 +363,41 @@ impl Slot {
     // Called both before reading the next head and at dispatch, including
     // protocol refusals. Stop cannot miss the transition back to idle.
     pub fn transition(&self, reading_head: bool) -> bool {
-        let mut state = self.stop().lock();
+        // The application's clock can itself ask how many slots are taken.
+        let now = self.stop().now();
+        let state = self.stop().lock();
         if state.stopped.is_some() {
             return false;
         }
-        let Some(entry) = state.active.get_mut(&self.whose.id) else {
-            return false;
+        let stage = if reading_head {
+            state.places.head(now)
+        } else {
+            Stage::Busy
         };
-        if entry.evicted {
-            return false;
+        self.enter(state, stage, Some(reading_head))
+    }
+
+    /// False if the place is another's: the connection has to close.
+    fn enter(
+        &self,
+        mut state: MutexGuard<'_, Registry>,
+        stage: Stage,
+        reading_head: Option<bool>,
+    ) -> bool {
+        let id = self.whose.id;
+        let entered = state.places.enter(id, stage);
+        if entered.kept
+            && let Some(reading_head) = reading_head
+            && let Some(entry) = state.places.holder_mut(id)
+        {
+            entry.reading_head = reading_head;
         }
-        entry.reading_head = reading_head;
-        entry.idle = None;
-        true
+        drop(state);
+        #[cfg(any(unix, windows))]
+        if entered.wake {
+            self.stop().wake_accept();
+        }
+        entered.kept
     }
 
     /// The connection is about to close by itself, so from here on nobody
@@ -390,39 +405,40 @@ impl Slot {
     /// is nothing left to shut then, and macOS makes an error of trying.
     pub fn closing(&self) -> bool {
         let mut state = self.stop().lock();
-        state.active.get_mut(&self.whose.id).is_some_and(|entry| {
+        state.places.close(self.whose.id);
+        state.places.holder_mut(self.whose.id).is_some_and(|entry| {
             entry.reading_head = false;
-            entry.idle = None;
             entry.shut
         })
     }
 
-    /// Between requests, `since` then, a connection can be evicted.
-    pub fn idle(&self, since: Option<Instant>) {
-        let mut state = self.stop().lock();
-        if let Some(entry) = state.active.get_mut(&self.whose.id) {
-            entry.idle = since;
-        }
-        drop(state);
-        #[cfg(any(unix, windows))]
-        if since.is_some() {
-            self.stop().wake_accept();
-        }
+    /// Between requests, `since` then, anybody may have the place. False if
+    /// somebody has it.
+    pub fn idle(&self, since: Instant) -> bool {
+        self.enter(self.stop().lock(), Stage::Idle(since), None)
+    }
+
+    /// Something has come, after which the connection is idle no more. False
+    /// if that was too late.
+    pub fn resume(&self) -> bool {
+        let now = self.stop().now();
+        let state = self.stop().lock();
+        let stage = state.places.head(now);
+        self.enter(state, stage, None)
     }
 
     pub fn reading_head(&self) -> bool {
         self.stop()
             .lock()
-            .active
-            .get(&self.whose.id)
+            .places
+            .holder(self.whose.id)
             .is_some_and(|entry| entry.reading_head)
     }
 
     /// Whether another peer is to have the place. That peer waits for it.
     #[cfg(feature = "tls")]
     pub fn evicted(&self) -> bool {
-        let state = self.stop().lock();
-        state.active.get(&self.whose.id).is_some_and(|e| e.evicted)
+        self.stop().lock().places.evicted(self.whose.id)
     }
 
     /// Whether the server stops or wants the place for another peer. If it
@@ -468,11 +484,9 @@ impl Slot {
         let entry = Entry {
             socket: socket.clone(),
             reading_head,
-            idle: None,
-            evicted: false,
             shut: false,
         };
-        events.stop.lock().active.insert(1, entry);
+        events.stop.lock().places.admit(1, Instant::now(), entry);
         Self {
             whose: Whose {
                 id: 1,
@@ -493,10 +507,14 @@ impl Slot {
             Fate::Stopped => self.stop().shutdown(),
             Fate::Forced => self.stop().abort(),
             Fate::Evicted => {
-                let mut state = self.stop().lock();
-                let entry = state.active.get_mut(&self.whose.id).unwrap();
-                entry.evicted = true;
-                entry.wake(false);
+                let id = self.whose.id;
+                assert!(self.stop().lock().places.evict_now(id));
+                self.stop()
+                    .lock()
+                    .places
+                    .holder_mut(id)
+                    .unwrap()
+                    .wake(false);
             }
         }
     }
@@ -519,7 +537,7 @@ struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         // Closing the socket is none of the registry's business.
-        let entry = self.stop.lock().active.remove(&self.id);
+        let entry = self.stop.lock().places.remove(self.id);
         drop(entry);
         self.stop.0.changed.notify_all();
         #[cfg(any(unix, windows))]
@@ -622,8 +640,10 @@ impl Server {
                         slot.failure(failed);
                     }
                 }
-                Err(failed) if !slot.stopping() => slot.failure(failed),
-                Err(_) => {}
+                // Cutting a handshake short is part of stopping, and of making
+                // room.
+                Err(failed) if slot.stopping() || failed.cut_short() => {}
+                Err(failed) => slot.failure(failed),
             }
             || {}
         })
@@ -699,6 +719,7 @@ impl Listen {
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<()> {
         let mut waiting = AdmissionQueue::new(self.admission, self.transport.connection_timeout);
+        self.events.stop.lock().places.grace = self.admission.head_grace;
         let result = self.accept_loop(&Arc::new(run), &mut waiting);
         for peer in waiting.drain() {
             self.reject(peer.id, &peer.origin);
@@ -748,11 +769,12 @@ impl Listen {
                 let blocked = self.admit(peer, run, waiting);
                 debug_assert!(blocked.is_none());
             }
-            let count = stop.evict(waiting, self.admission.max_connections);
+            // Nobody goes for a peer whose time is up by the same clock.
+            let now = waiting.expire(|| stop.now(), |peer| self.reject(peer.id, &peer.origin));
+            let limit = self.admission.max_connections;
+            let (count, next) = stop.evict(waiting.demand(), limit, now);
             if count != 0 {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted {
-                    count
-                });
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEvicted { count });
             }
             let mut quiet = true;
             // One peer from each listener in turn, so none starves another.
@@ -794,16 +816,21 @@ impl Listen {
             }
             if quiet {
                 #[cfg(not(any(unix, windows)))]
-                self.pause(self.admission.accept_poll_interval.get(), waiting);
+                {
+                    let _next = next;
+                    self.pause(self.admission.accept_poll_interval.get(), waiting);
+                }
                 #[cfg(any(unix, windows))]
                 {
                     let now = stop.now();
                     let wait = waiting.next_deadline(now);
+                    // It may have passed since, which is no wait at all.
+                    let next = next.instant().map(|_| next.left(now).min(MAX_WAIT));
                     let backoff = retries
                         .iter()
                         .filter_map(|retry| retry.remaining(now))
                         .min();
-                    let timeout = wait.into_iter().chain(backoff).min();
+                    let timeout = wait.into_iter().chain(next).chain(backoff).min();
                     let ready_sources = self
                         .sources
                         .iter()
@@ -872,25 +899,22 @@ impl Listen {
         waiting: &AdmissionQueue<Waiting>,
     ) -> Option<Waiting> {
         {
+            let now = self.events.stop.now();
             let mut state = self.events.stop.lock();
             if state.stopped.is_some() {
                 drop(state);
                 self.reject(peer.id, &peer.origin);
                 return None;
             }
-            if state.active.len() >= self.admission.max_connections {
+            if state.places.free(self.admission.max_connections) == 0 {
                 return Some(peer);
             }
-            state.active.insert(
-                peer.id,
-                Entry {
-                    socket: peer.socket.clone(),
-                    reading_head: true,
-                    idle: None,
-                    evicted: false,
-                    shut: false,
-                },
-            );
+            let entry = Entry {
+                socket: peer.socket.clone(),
+                reading_head: true,
+                shut: false,
+            };
+            state.places.admit(peer.id, now, entry);
         }
         let Waiting { id, socket, origin } = peer;
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerAccepted {
@@ -1029,16 +1053,12 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     HANDLE.with(|handle| assert!(handle.set(stop.clone()).is_ok()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    stop.lock().active.insert(
-        1,
-        Entry {
-            socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
-            reading_head: false,
-            idle: None,
-            evicted: false,
-            shut: false,
-        },
-    );
+    let entry = Entry {
+        socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
+        reading_head: false,
+        shut: false,
+    };
+    stop.lock().places.admit(1, Instant::now(), entry);
     stop.shutdown();
     assert_eq!(stop.wait(Duration::ZERO), 1);
 }

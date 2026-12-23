@@ -276,8 +276,10 @@ impl Worker {
         let future = Box::pin(async move {
             if let Err(failed) = worker.run(&owned, origin, &inner).await {
                 let phase = failed.phase.unwrap_or_else(|| owned.current());
-                // Cutting a handshake short is part of stopping.
-                if phase != Phase::Handshake || !owned.woken() {
+                // Cutting a handshake short is part of stopping, and of making
+                // room.
+                let cut = owned.stopping() || failed.cut_short();
+                if phase != Phase::Handshake || !cut {
                     owned.failure(failed.at(phase));
                 }
             }
@@ -735,14 +737,25 @@ impl Direct<'_> {
     fn slot(&self) -> &Slot {
         self.link.as_ref().expect("returned by the exchange").slot()
     }
+    /// A read of a head ends like the input when the server has ended it. One
+    /// that failed by itself says so, although the connection may have to go
+    /// by now.
+    fn unless_cut(&self, result: io::Result<usize>) -> io::Result<usize> {
+        let result = result.map_err(|error| {
+            crate::failure::unless_shut(error, || self.head && self.slot().woken())
+        });
+        let cut = self.head
+            && match &result {
+                Ok(_) => self.slot().woken(),
+                Err(error) => self.slot().stopping() || crate::failure::cut_short(error),
+            };
+        if cut { Ok(0) } else { result }
+    }
 }
 impl Wire for Direct<'_> {
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
         let result = self.link().read(b, d);
-        if self.head && self.slot().woken() {
-            return Ok(0);
-        }
-        result
+        self.unless_cut(result)
     }
     async fn idle_read(
         &mut self,
@@ -752,14 +765,17 @@ impl Wire for Direct<'_> {
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
         loop {
-            let write = self.link().write_timeout();
-            let result = self.link().try_read(b, d, write);
             if self.head && self.slot().woken() {
                 return Ok(0);
             }
+            let write = self.link().write_timeout();
             // An error comes before the time: a connection that is over is
             // not to be answered.
-            let result = result?;
+            let result = match self.link().try_read(b, d, write) {
+                Ok(None) => None,
+                Ok(Some(n)) => Some(self.unless_cut(Ok(n))?),
+                Err(error) => Some(self.unless_cut(Err(error))?),
+            };
             let now = self.link().now();
             crate::time::left(d, now)?;
             if let Some(n) = result {
@@ -855,8 +871,11 @@ impl Wire for Direct<'_> {
         self.head = head;
         self.slot().transition(head)
     }
-    fn idle(&mut self, since: Option<Instant>) {
-        self.slot().idle(since);
+    fn idle(&mut self, since: Instant) -> bool {
+        self.slot().idle(since)
+    }
+    fn resume(&mut self) -> bool {
+        self.slot().resume()
     }
 }
 

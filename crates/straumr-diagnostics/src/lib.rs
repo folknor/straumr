@@ -65,7 +65,8 @@ pub enum Event {
         phase: ServerPhase,
         kind: std::io::ErrorKind,
     },
-    ServerIdleEvicted {
+    /// So many connections were told to make room for peers that wait.
+    ServerEvicted {
         count: usize,
     },
     ServerPollRegistrationFailed {
