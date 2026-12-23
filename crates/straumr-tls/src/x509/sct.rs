@@ -115,6 +115,8 @@ pub enum SctVerification {
     /// verification time (a log must not issue an SCT dated after the moment
     /// it was created; a future timestamp is rejected, RFC 6962 §5.2).
     FutureTimestamp,
+    /// The signed entry or its extensions cannot be encoded at their wire lengths.
+    Malformed,
     /// An earlier SCT in the same list already verified for this `LogID`.
     /// The signature was not checked: a second SCT from a log that has
     /// already spoken cannot raise the distinct-log count, so verifying it
@@ -180,11 +182,12 @@ impl<'a> TlsReader<'a> {
 /// `body` is the inner bytes of the list (the value after any DER `OCTET
 /// STRING` wrapper has been stripped - see [`sct_list_from_extension`] for the
 /// embedded-cert case). The list is `opaque SerializedSCT<1..2^16-1>` repeated
-/// under a single 2-byte total-length prefix.
+/// under a single 2-byte total-length prefix. A list must have one to
+/// [`MAX_SCTS`] entries.
 pub fn parse_sct_list(body: &[u8]) -> Result<Vec<Sct>, Error> {
     let mut r = TlsReader::new(body);
     let total = r.u16()? as usize;
-    if r.remaining() != total {
+    if total == 0 || r.remaining() != total {
         // The declared list length must consume the whole body exactly.
         return Err(Error::Malformed);
     }
@@ -257,17 +260,14 @@ impl Sct {
     ///   opaque ct_extensions<0..2^16-1>             // echo of self.extensions
     /// }
     /// ```
-    pub fn signed_data_for_precert(&self, issuer_spki_der: &[u8], tbs_der: &[u8]) -> Vec<u8> {
-        let issuer_key_hash = Sha256::digest(issuer_spki_der);
-        let mut out = Vec::with_capacity(64 + tbs_der.len());
-        out.push(0); // version v1
-        out.push(0); // signature_type = certificate_timestamp
-        out.extend_from_slice(&self.timestamp.to_be_bytes());
-        out.extend_from_slice(&[0x00, 0x01]); // entry_type = precert_entry (1)
-        out.extend_from_slice(&issuer_key_hash);
-        push_u24_vec(&mut out, tbs_der);
-        push_u16_vec(&mut out, &self.extensions);
-        out
+    ///
+    /// Returns [`Error::Malformed`] for an empty TBS or an out-of-range length.
+    pub fn signed_data_for_precert(
+        &self,
+        issuer_spki_der: &[u8],
+        tbs_der: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        self.signed_data(Some(issuer_spki_der), tbs_der)
     }
 
     /// Reconstructs the bytes a log signs for an **X.509-cert** SCT (the
@@ -284,15 +284,31 @@ impl Sct {
     ///   opaque ct_extensions<0..2^16-1>
     /// }
     /// ```
-    pub fn signed_data_for_x509(&self, cert_der: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + cert_der.len());
-        out.push(0);
-        out.push(0);
+    ///
+    /// Returns [`Error::Malformed`] for an empty certificate or an out-of-range length.
+    pub fn signed_data_for_x509(&self, cert_der: &[u8]) -> Result<Vec<u8>, Error> {
+        self.signed_data(None, cert_der)
+    }
+
+    fn signed_data(&self, issuer_spki: Option<&[u8]>, entry: &[u8]) -> Result<Vec<u8>, Error> {
+        let len = u32::try_from(entry.len()).map_err(|_| Error::Malformed)?;
+        if !(1..=0xff_ffff).contains(&len) {
+            return Err(Error::Malformed);
+        }
+        let extensions_len = wire_len(self.extensions.len())?;
+        let mut out = Vec::with_capacity(49 + entry.len() + self.extensions.len());
+        out.push(0); // version v1
+        out.push(0); // signature_type = certificate_timestamp
         out.extend_from_slice(&self.timestamp.to_be_bytes());
-        out.extend_from_slice(&[0x00, 0x00]); // entry_type = x509_entry (0)
-        push_u24_vec(&mut out, cert_der);
-        push_u16_vec(&mut out, &self.extensions);
-        out
+        out.extend_from_slice(&u16::from(issuer_spki.is_some()).to_be_bytes());
+        if let Some(spki) = issuer_spki {
+            out.extend_from_slice(&Sha256::digest(spki));
+        }
+        out.extend_from_slice(&len.to_be_bytes()[1..]);
+        out.extend_from_slice(entry);
+        out.extend_from_slice(&extensions_len);
+        out.extend_from_slice(&self.extensions);
+        Ok(out)
     }
 
     /// Verifies this SCT's signature over `signed_data` against `log`'s public
@@ -326,63 +342,54 @@ impl Sct {
     /// `version ‖ log_id ‖ timestamp ‖ ext-len ‖ ext ‖ hash ‖ sig ‖ sig-len ‖
     /// sig`. The inverse of the per-SCT parser; used to assemble a
     /// `SignedCertificateTimestampList` and in round-trip tests.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    ///
+    /// Returns [`Error::Malformed`] if the serialized SCT exceeds 65535 bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Result<[u8; 2], Error> {
+        let start = out.len();
+        let extensions_len = wire_len(self.extensions.len())?;
+        let signature_len = wire_len(self.signature.len())?;
         out.push(match self.version {
             SctVersion::V1 => 0,
         });
         out.extend_from_slice(&self.log_id);
         out.extend_from_slice(&self.timestamp.to_be_bytes());
-        push_u16_vec(&mut out, &self.extensions);
+        out.extend_from_slice(&extensions_len);
+        out.extend_from_slice(&self.extensions);
         out.push(self.sig_hash);
         out.push(self.sig_alg);
-        push_u16_vec(&mut out, &self.signature);
-        out
+        out.extend_from_slice(&signature_len);
+        out.extend_from_slice(&self.signature);
+        wire_len(out.len() - start)
     }
 }
 
-/// Serializes a list of SCTs into a `SignedCertificateTimestampList` (RFC 6962
-/// §3.3): a 2-byte total length over the concatenation of each SCT framed by
-/// its own 2-byte length prefix. The inverse of [`parse_sct_list`].
-pub fn serialize_sct_list(scts: &[Sct]) -> Vec<u8> {
-    let mut inner = Vec::new();
-    for s in scts {
-        push_u16_vec(&mut inner, &s.to_bytes());
+/// Serializes one to [`MAX_SCTS`] entries into a `SignedCertificateTimestampList`
+/// (RFC 6962 §3.3). Returns [`Error::Malformed`] for other counts or if the
+/// framed entries together exceed 65535 bytes.
+pub fn serialize_sct_list(scts: &[Sct]) -> Result<Vec<u8>, Error> {
+    if !(1..=MAX_SCTS).contains(&scts.len()) {
+        return Err(Error::Malformed);
     }
-    let mut out = Vec::new();
-    push_u16_vec(&mut out, &inner);
-    out
+    let mut out = alloc::vec![0, 0];
+    for sct in scts {
+        let start = out.len();
+        out.extend_from_slice(&[0, 0]);
+        let len = sct.encode(&mut out)?;
+        out[start..start + 2].copy_from_slice(&len);
+        let total = wire_len(out.len() - 2)?;
+        out[..2].copy_from_slice(&total);
+    }
+    Ok(out)
 }
 
-/// Appends `data` to `out` with a 3-byte big-endian length prefix
-/// (`opaque<1..2^24-1>`).
-///
-/// `data.len()` must fit in 24 bits. A longer slice would have its length
-/// silently reduced modulo 2^24 while the full body is still appended,
-/// producing a corrupt (but internally length-mismatched, hence
-/// verification-failing) encoding. Every caller feeds a DER certificate or
-/// TBS body, so the bound is structural rather than checked at runtime; the
-/// `debug_assert!` documents and tests it.
-fn push_u24_vec(out: &mut Vec<u8>, data: &[u8]) {
-    let n = data.len();
-    debug_assert!(n < (1 << 24), "opaque<1..2^24-1> body too long: {n}");
-    out.push(n.to_le_bytes()[2]);
-    out.push(n.to_le_bytes()[1]);
-    out.push(n.to_le_bytes()[0]);
-    out.extend_from_slice(data);
-}
-
-/// Appends `data` to `out` with a 2-byte big-endian length prefix.
-///
-/// `data.len()` must fit in 16 bits, for the same reason as
-/// [`push_u24_vec`]: an oversized slice would be written with a
-/// length-prefix reduced modulo 2^16.
-fn push_u16_vec(out: &mut Vec<u8>, data: &[u8]) {
-    let n = data.len();
-    debug_assert!(n < (1 << 16), "opaque<..2^16-1> body too long: {n}");
-    out.push(n.to_le_bytes()[1]);
-    out.push(n.to_le_bytes()[0]);
-    out.extend_from_slice(data);
+fn wire_len(len: usize) -> Result<[u8; 2], Error> {
+    Ok(u16::try_from(len).map_err(|_| Error::Malformed)?.to_be_bytes())
 }
 
 /// Reconstructs a precertificate's `TBSCertificate` per RFC 6962 §3.2: the
@@ -547,7 +554,9 @@ fn verify_one(
     let Some(log) = find_trusted_log(logs, &sct.log_id) else {
         return SctVerification::UnknownLog;
     };
-    let signed = sct.signed_data_for_precert(issuer_spki, tbs);
+    let Ok(signed) = sct.signed_data_for_precert(issuer_spki, tbs) else {
+        return SctVerification::Malformed;
+    };
     if sct.verify_signature(log, &signed) {
         SctVerification::Valid
     } else {
@@ -574,7 +583,9 @@ pub fn verify_standalone_sct(
     let Some(log) = find_trusted_log(logs, &sct.log_id) else {
         return SctVerification::UnknownLog;
     };
-    let signed = sct.signed_data_for_x509(leaf_cert_der);
+    let Ok(signed) = sct.signed_data_for_x509(leaf_cert_der) else {
+        return SctVerification::Malformed;
+    };
     if sct.verify_signature(log, &signed) {
         SctVerification::Valid
     } else {
@@ -661,7 +672,7 @@ mod tests {
     fn sct_list_round_trip() {
         let log = make_test_log(b"rt");
         let sct = sign_sct(&log, 1_700_000_000_000, b"data");
-        let list = serialize_sct_list(core::slice::from_ref(&sct));
+        let list = serialize_sct_list(core::slice::from_ref(&sct)).unwrap();
         let parsed = parse_sct_list(&list).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].log_id, sct.log_id);
@@ -679,14 +690,63 @@ mod tests {
         let log = make_test_log(b"many");
         let sct = sign_sct(&log, 1_700_000_000_000, b"data");
         let full = vec![sct.clone(); MAX_SCTS];
+        let mut encoded = serialize_sct_list(&full).unwrap();
+        assert_eq!(parse_sct_list(&encoded).unwrap().len(), MAX_SCTS);
         assert_eq!(
-            parse_sct_list(&serialize_sct_list(&full)).unwrap().len(),
-            MAX_SCTS
+            serialize_sct_list(&vec![sct.clone(); MAX_SCTS + 1]),
+            Err(Error::Malformed)
         );
-        let over = vec![sct; MAX_SCTS + 1];
+        // Append a framed entry independently of the encoder's count limit.
+        let extra = serialize_sct_list(&[sct]).unwrap();
+        encoded.extend_from_slice(&extra[2..]);
+        let len = u16::try_from(encoded.len() - 2).unwrap();
+        encoded[..2].copy_from_slice(&len.to_be_bytes());
+        assert_eq!(parse_sct_list(&encoded).unwrap_err(), Error::Malformed);
+        assert_eq!(serialize_sct_list(&[]), Err(Error::Malformed));
+        assert_eq!(parse_sct_list(&[0, 0]).unwrap_err(), Error::Malformed);
+    }
+
+    #[test]
+    fn sct_wire_lengths_include_the_framing() {
+        let log = make_test_log(b"framing");
+        let mut sct = sign_sct(&log, 1, b"data");
+        let max = usize::from(u16::MAX);
+        let fixed = sct.to_bytes().unwrap().len();
+        sct.extensions.resize(max - 2 - fixed, 42);
+        let list = serialize_sct_list(core::slice::from_ref(&sct)).unwrap();
+        assert_eq!(list.len(), max + 2);
+        assert_eq!(&list[..4], &[0xff, 0xff, 0xff, 0xfd]);
+        assert_eq!(parse_sct_list(&list).unwrap()[0].extensions, sct.extensions);
+        sct.extensions.push(42);
         assert_eq!(
-            parse_sct_list(&serialize_sct_list(&over)).unwrap_err(),
-            Error::Malformed
+            serialize_sct_list(core::slice::from_ref(&sct)),
+            Err(Error::Malformed)
+        );
+        sct.extensions.push(42);
+        assert_eq!(sct.to_bytes().unwrap().len(), max);
+        sct.signature.push(42);
+        assert_eq!(sct.to_bytes(), Err(Error::Malformed));
+        sct.signature.resize(max + 1, 42);
+        assert_eq!(sct.to_bytes(), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn signed_entries_check_their_wire_lengths() {
+        let log = make_test_log(b"lengths");
+        let mut sct = sign_sct(&log, 1, b"data");
+        assert_eq!(sct.signed_data_for_x509(&[]), Err(Error::Malformed));
+        let entry = vec![0; 1 << 24];
+        assert_eq!(
+            sct.signed_data_for_precert(b"issuer", &entry),
+            Err(Error::Malformed)
+        );
+        let signed = sct.signed_data_for_x509(&entry[..0x01_0203]).unwrap();
+        assert_eq!(&signed[12..15], &[1, 2, 3]);
+        sct.extensions.resize(1 << 16, 0);
+        assert_eq!(sct.signed_data_for_x509(b"cert"), Err(Error::Malformed));
+        assert_eq!(
+            verify_standalone_sct(&sct, b"cert", &[log.log], 1),
+            SctVerification::Malformed
         );
     }
 
@@ -708,7 +768,7 @@ mod tests {
             sig_alg: 3,
             signature: Vec::new(),
         };
-        let signed = proto.signed_data_for_x509(&leaf_der);
+        let signed = proto.signed_data_for_x509(&leaf_der).unwrap();
         let sct = sign_sct(&log, ts, &signed);
 
         // Accepts against the right log.
@@ -789,12 +849,12 @@ mod tests {
                 sig_alg: 3,
                 signature: Vec::new(),
             };
-            let signed = proto.signed_data_for_precert(&issuer_spki, &tbs);
+            let signed = proto.signed_data_for_precert(&issuer_spki, &tbs).unwrap();
             sign_sct(log, timestamp, &signed)
         };
 
         let embed = |scts: &[Sct]| {
-            let list = serialize_sct_list(scts);
+            let list = serialize_sct_list(scts).unwrap();
             let mut exts = vec![
                 extension::basic_constraints(false, None),
                 extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]),
@@ -873,7 +933,7 @@ mod tests {
             sig_alg: 3,
             signature: Vec::new(),
         };
-        let signed = proto.signed_data_for_x509(&leaf_der);
+        let signed = proto.signed_data_for_x509(&leaf_der).unwrap();
         let sct = sign_sct(&real, ts, &signed);
 
         // The honest entry verifies.
@@ -897,6 +957,7 @@ mod tests {
     #[test]
     fn embedded_precert_sct_accepts_and_rejects() {
         let (issuer, leaf) = issue_issuer_and_leaf();
+        assert_eq!(verify_embedded_scts(&leaf, &issuer, &[], 0), Ok((vec![], 0)));
         let issuer_spki = issuer.spki_der().unwrap().to_vec();
         // The reconstructed precert TBS is the leaf's TBS with poison + SCT
         // removed. The leaf has neither yet, so reconstruction returns its TBS.
@@ -916,12 +977,12 @@ mod tests {
             sig_alg: 3,
             signature: Vec::new(),
         };
-        let signed = proto.signed_data_for_precert(&issuer_spki, &tbs);
+        let signed = proto.signed_data_for_precert(&issuer_spki, &tbs).unwrap();
         let sct = sign_sct(&log, ts, &signed);
 
         // Re-issue the leaf WITH the embedded SCT extension. Reconstruction of
         // THIS cert removes the SCT extension, recovering the same `tbs`.
-        let list = serialize_sct_list(core::slice::from_ref(&sct));
+        let list = serialize_sct_list(core::slice::from_ref(&sct)).unwrap();
         let ca_key = rsa_test_key_a();
         let ca_b = BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap();
         let leaf_with_sct = Certificate::issue_with_extensions(

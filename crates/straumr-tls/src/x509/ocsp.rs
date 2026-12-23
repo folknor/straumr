@@ -81,7 +81,7 @@ use crate::der::{
     encode_sequence, encode_tlv, oid_tlv, parse_oid, pem_decode, pem_encode, tag,
 };
 use crate::hash::{sha1, sha256, sha384, sha512};
-use crate::rng::RngCore;
+use crate::rng::{CryptoRng, RngCore};
 use crate::signature_registry::SignaturePolicy;
 
 const PEM_LABEL: &str = "OCSP RESPONSE";
@@ -505,12 +505,10 @@ impl OcspResponse {
     /// `signatureAlgorithm` field with no inner counterpart, so there is no
     /// RFC 5280 §4.1.1.2-style inner/outer consistency requirement to enforce.
     ///
-    /// SECURITY: this performs **no** signature-algorithm-strength or key-size
-    /// policy. A SHA-1- or MD5-based signature, or an undersized RSA key, will
-    /// verify **successfully** here. Callers MUST apply their own policy (e.g.
-    /// a chain signature policy) before trusting the result or use
-    /// [`verify_signature_with_policy`](Self::verify_signature_with_policy),
-    /// which folds that gate in.
+    /// This checks the signature without a strength policy. The registry
+    /// includes RSA with SHA-1. Use
+    /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
+    /// or apply your own algorithm and key-size rules.
     pub fn verify_signature_with(&self, key: &AnyPublicKey) -> Result<(), Error> {
         let p = self.basic_parts()?;
         let alg = SignatureAlgorithmIdentifier::from_der(p.sig_algid)?;
@@ -1125,8 +1123,8 @@ impl OcspResponseBuilder {
         self
     }
 
-    /// Switches the responder hash algorithm. Accepted: `id-sha1`, `id-sha256`,
-    /// `id-sha384`, `id-sha512`. Unknown OIDs are rejected at sign time.
+    /// Selects SHA-1, SHA-256, SHA-384 or SHA-512 for the two CertID hashes.
+    /// A byKey ResponderID always uses SHA-1. Unknown OIDs fail at sign time.
     pub fn hash_algorithm(mut self, arcs: &'static [u64]) -> Self {
         self.hash_alg_oid = arcs;
         self
@@ -1436,13 +1434,13 @@ impl OcspRequestBuilder {
         self
     }
 
-    /// Generates a 16-byte nonce from `rng` and installs it. Convenience for
-    /// callers that already have a CSPRNG handy.
-    pub fn random_nonce<R: RngCore>(mut self, rng: &mut R) -> Self {
+    /// Generates a 16-byte nonce from `rng`. A failed draw returns
+    /// [`Error::Entropy`] and discards any partially written bytes.
+    pub fn random_nonce<R: RngCore + CryptoRng>(mut self, rng: &mut R) -> Result<Self, Error> {
         let mut buf = [0u8; 16];
-        rng.fill_bytes(&mut buf);
+        rng.try_fill_bytes(&mut buf).map_err(Error::Entropy)?;
         self.nonce = Some(buf.to_vec());
-        self
+        Ok(self)
     }
 
     /// Encodes the `OCSPRequest` DER. Performs no signature - the request
@@ -2755,10 +2753,36 @@ mod tests {
         let req = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
             .random_nonce(&mut rng)
+            .unwrap()
             .build()
             .unwrap();
         let n = req.nonce().unwrap();
         assert_eq!(n.len(), 16);
+    }
+
+    #[test]
+    fn random_nonce_reports_a_partial_draw() {
+        use crate::rng::RngError;
+
+        struct Interrupted;
+        impl CryptoRng for Interrupted {}
+        impl RngCore for Interrupted {
+            fn fill_bytes(&mut self, _: &mut [u8]) {
+                panic!("infallible draw");
+            }
+
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+                dest[0] = 42;
+                Err(RngError::Unavailable)
+            }
+        }
+
+        let (issuer, leaf, _) = issuer_and_leaf();
+        let builder = OcspRequestBuilder::new(&leaf, &issuer).unwrap();
+        assert_eq!(
+            builder.random_nonce(&mut Interrupted).unwrap_err(),
+            Error::Entropy(RngError::Unavailable)
+        );
     }
 
     #[test]

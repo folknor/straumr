@@ -106,7 +106,8 @@ pub enum CrlReason {
     CessationOfOperation = 5,
     /// `certificateHold` (6).
     CertificateHold = 6,
-    /// `removeFromCRL` (8). Only meaningful in delta-CRLs.
+    /// `removeFromCRL` (8). Only allowed in delta CRLs. Both [`CrlBuilder`]
+    /// and [`CertificateRevocationList`] handle complete CRLs and refuse it.
     RemoveFromCRL = 8,
     /// `privilegeWithdrawn` (9).
     PrivilegeWithdrawn = 9,
@@ -115,6 +116,14 @@ pub enum CrlReason {
 }
 
 impl CrlReason {
+    /// RFC 5280 §5.3.1 reserves removeFromCRL for a change to a base CRL.
+    fn in_complete_crl(self) -> Result<Self, Error> {
+        match self {
+            Self::RemoveFromCRL => Err(Error::Malformed),
+            reason => Ok(reason),
+        }
+    }
+
     /// Parses a single-byte ENUMERATED value into a `CrlReason`. Returns
     /// `Err(Error::Malformed)` for values outside the set defined in
     /// RFC 5280 §5.3.1 (value 7 is reserved; values ≥ 11 are unassigned).
@@ -252,7 +261,8 @@ impl CrlBuilder {
 
     /// Adds a revoked entry. `serial_be` is the raw big-endian serial number
     /// (the integer magnitude); it is canonicalized into a strict-DER INTEGER
-    /// body at sign time.
+    /// body at sign time. Signing and preparation reject [`CrlReason::RemoveFromCRL`]
+    /// because the builder produces complete CRLs.
     pub fn revoke(
         &mut self,
         serial_be: &[u8],
@@ -355,7 +365,7 @@ fn encode_revoked(entry: &RevokedCertificate) -> Result<Vec<u8>, Error> {
         && reason != CrlReason::Unspecified
     {
         // `crlEntryExtensions ::= Extensions ::= SEQUENCE OF Extension`.
-        let ext = crl_reason_extension(reason);
+        let ext = crl_reason_extension(reason.in_complete_crl()?);
         body.extend_from_slice(&encode_sequence(&ext));
     }
     Ok(encode_sequence(&body))
@@ -605,12 +615,9 @@ impl CertificateRevocationList {
     /// [`Error::Malformed`] otherwise), closing the signature-algorithm-
     /// confusion gap. The check is idempotent.
     ///
-    /// SECURITY: this method applies **no** signature-algorithm-strength or
-    /// key-size policy. A SHA-1- or MD5-based signature, or an undersized RSA
-    /// key, will verify **successfully** here. Callers MUST enforce their own
-    /// policy (e.g. via `SignaturePolicy::permits`, as the TLS path does in
-    /// `tls::pki::verify`). Do not treat a successful return as
-    /// evidence the algorithm is acceptable.
+    /// This checks the signature without a strength policy. The registry
+    /// includes RSA with SHA-1. Callers must apply their own algorithm and
+    /// key-size rules, as the TLS path does before checking the signature.
     pub fn verify_signature_with(&self, issuer_key: &AnyPublicKey) -> Result<(), Error> {
         self.check_signature_algid_consistent()?;
         let parts = self.parts()?;
@@ -855,7 +862,8 @@ impl CertificateRevocationList {
                             if enum_body.len() != 1 {
                                 return Err(Error::Malformed.into());
                             }
-                            reason = Some(CrlReason::from_u8(enum_body[0])?);
+                            let code = CrlReason::from_u8(enum_body[0])?;
+                            reason = Some(code.in_complete_crl()?);
                         } else if id == OID_CERTIFICATE_ISSUER {
                             // Indirect CRLs are not supported; refuse the entry
                             // rather than mis-attribute it to the CRL issuer.
@@ -1576,31 +1584,52 @@ mod tests {
         );
     }
 
+    fn with_entry_extension(ext: &[u8]) -> Result<CertificateRevocationList, CrlError> {
+        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let date = |month| Time::utc(2026, month, 1, 0, 0, 0).to_der_choice().unwrap();
+        let entry = [encode_integer(&[7]), date(2), encode_sequence(ext)].concat();
+        let tbs = [
+            encode_integer(&[1]),
+            algid.clone(),
+            issuer_dn().to_der(),
+            date(1),
+            encode_sequence(&encode_sequence(&entry)),
+        ]
+        .concat();
+        let crl = [encode_sequence(&tbs), algid, encode_bit_string(&[0])].concat();
+        CertificateRevocationList::from_der(encode_sequence(&crl))
+    }
+
+    #[test]
+    fn removal_belongs_only_in_a_delta_crl() {
+        let removal = CrlReason::RemoveFromCRL;
+        assert_eq!(
+            with_entry_extension(&crl_reason_extension(removal)),
+            Err(CrlError::Invalid(Error::Malformed))
+        );
+        let hold = CrlReason::CertificateHold;
+        let crl = with_entry_extension(&crl_reason_extension(hold)).unwrap();
+        assert_eq!(crl.entries().unwrap()[0].reason, Some(hold));
+
+        let at = Time::utc(2026, 1, 1, 0, 0, 0);
+        let mut builder = CrlBuilder::new(&issuer_dn(), at.clone(), None);
+        builder.revoke(&[7], at, Some(removal));
+        assert!(matches!(
+            builder.prepare(SignatureAlgId::RsaPkcs1Sha256),
+            Err(Error::Malformed)
+        ));
+    }
+
     /// An entry's extension is refused as an entry's, with its identifier,
     /// and the reason never speaks of an algorithm.
     #[test]
     fn unsupported_entry_extensions_say_where_and_which() {
-        let crl = |ext: &[u8]| {
-            let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
-            let date = |month| Time::utc(2026, month, 1, 0, 0, 0).to_der_choice().unwrap();
-            let entry = [encode_integer(&[7]), date(2), encode_sequence(ext)].concat();
-            let tbs = [
-                encode_integer(&[1]),
-                algid.clone(),
-                issuer_dn().to_der(),
-                date(1),
-                encode_sequence(&encode_sequence(&entry)),
-            ]
-            .concat();
-            let crl = [encode_sequence(&tbs), algid, encode_bit_string(&[0])].concat();
-            CertificateRevocationList::from_der(encode_sequence(&crl))
-        };
         for (arcs, critical) in [
             (&[2, 5, 29, 99][..], true),
             (OID_CERTIFICATE_ISSUER, true),
             (OID_CERTIFICATE_ISSUER, false),
         ] {
-            let error = crl(&ext(arcs, critical, &[0x05, 0x00])).unwrap_err();
+            let error = with_entry_extension(&ext(arcs, critical, &[0x05, 0x00])).unwrap_err();
             let CrlError::UnsupportedEntryExtension(extension) = &error else {
                 panic!("{error:?}");
             };
@@ -1608,7 +1637,7 @@ mod tests {
             assert_eq!(alloc::format!("{error}"), "unsupported CRL entry extension");
         }
         for ignored in [&[2, 5, 29, 99][..], OID_INVALIDITY_DATE] {
-            crl(&ext(ignored, false, &[0x05, 0x00])).unwrap();
+            with_entry_extension(&ext(ignored, false, &[0x05, 0x00])).unwrap();
         }
     }
 

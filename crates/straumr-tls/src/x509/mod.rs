@@ -236,7 +236,8 @@ pub enum Error {
     Rsa(crate::rsa::Error),
     /// Elliptic curve encoding or key validation failed.
     Ec(crate::ec::Error),
-    /// Key generation or signing failed to obtain randomness or exhausted its retries.
+    /// Key generation, nonce generation or signing failed to obtain randomness
+    /// or exhausted its retries.
     Entropy(crate::rng::RngError),
     /// The certificate uses an algorithm this implementation does not support.
     UnsupportedAlgorithm,
