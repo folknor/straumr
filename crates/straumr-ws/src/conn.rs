@@ -8,7 +8,7 @@ mod send;
 mod timers;
 
 use crate::frame::ControlPayload;
-use crate::{CloseFrame, Limits, Message, Stats, WsError, keys::MaskGen};
+use crate::{CloseFrame, Limits, Message, Stats, WsError, keys::MaskGen, message::Hidden};
 use core::fmt;
 use lifecycle::ClosedBy;
 pub(crate) use lifecycle::{Drain, GiveUp};
@@ -73,7 +73,6 @@ pub enum State {
 /// assert!(matches!(conn.poll().unwrap(), Event::NeedInput));
 /// ```
 #[non_exhaustive]
-#[derive(Debug)]
 pub enum Event<'a> {
     /// A complete text message, validated as UTF-8.
     Text(&'a str),
@@ -92,6 +91,23 @@ pub enum Event<'a> {
     NeedInput,
     /// The connection is finished; nothing more will be read.
     Closed,
+}
+
+impl fmt::Debug for Event<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => f
+                .debug_tuple("Text")
+                .field(&Hidden(text.as_bytes()))
+                .finish(),
+            Self::Binary(data) => f.debug_tuple("Binary").field(&Hidden(data)).finish(),
+            Self::Ping(data) => f.debug_tuple("Ping").field(&Hidden(data)).finish(),
+            Self::Pong(data) => f.debug_tuple("Pong").field(&Hidden(data)).finish(),
+            Self::Close(frame) => f.debug_tuple("Close").field(frame).finish(),
+            Self::NeedInput => f.write_str("NeedInput"),
+            Self::Closed => f.write_str("Closed"),
+        }
+    }
 }
 
 impl Event<'_> {

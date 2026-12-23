@@ -26,7 +26,7 @@
 //! let (mut ws, _protocol) =
 //!     blocking::connect_with(stream, url.authority(), url.target(), &handshake)?;
 //! ws.send_text(r#"{"id":1,"method":"Page.enable"}"#)?;
-//! println!("{:?}", ws.read()?);
+//! println!("{:?}", ws.read()?.as_text());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!

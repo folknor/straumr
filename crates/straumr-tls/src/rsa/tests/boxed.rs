@@ -339,12 +339,18 @@ fn crt_path_matches_full_width_result() {
 fn private_key_debug_redacts_secrets() {
     let key = rsa_test_key_a();
     let s = alloc::format!("{key:?}");
-    for (name, secret) in [
-        ("d", alloc::format!("{:?}", key.d)),
-        ("p", alloc::format!("{:?}", key.p)),
-        ("q", alloc::format!("{:?}", key.q)),
-    ] {
-        assert!(!s.contains(&secret), "Debug output leaks `{name}`");
+    // The number that `private_exponent` hands out does not show itself either.
+    let d = alloc::format!("{:?}", key.private_exponent());
+    for (name, secret) in [("d", &key.d), ("p", &key.p), ("q", &key.q)] {
+        assert!(
+            !s.contains(&alloc::format!(" {name}: ")),
+            "Debug output names `{name}`"
+        );
+        for limb in secret.as_limbs().iter().filter(|limb| **limb > 0xFFFF) {
+            let limb = alloc::format!("{limb}");
+            assert!(!s.contains(&limb), "Debug output leaks `{name}`");
+            assert!(!d.contains(&limb), "Debug output leaks `{name}`");
+        }
     }
     assert!(s.contains("BoxedRsaPrivateKey"));
     assert!(s.ends_with(".. }"), "expected finish_non_exhaustive: {s}");

@@ -378,7 +378,7 @@ mod tests {
                 let phi = random_uint::<8>(&mut state);
                 let expect = inv_mod(&e, &phi);
                 let got = inv_mod_ct(&e, &phi).into_option();
-                assert_eq!(got, expect, "e={e:?}");
+                assert_eq!(got, expect, "e={:?}", e.as_limbs());
                 if let Some(d) = got {
                     // e·d ≡ 1 (mod φ)
                     let (lo, hi) = e.mul_wide(&d);
@@ -446,7 +446,9 @@ mod tests {
                     assert_eq!(
                         got.as_ref().map(|v| v.to_be_bytes(limbs * 8 + 16)),
                         want.as_ref().map(|v| v.to_be_bytes(limbs * 8 + 16)),
-                        "a={a:?} m={m:?}"
+                        "a={:x?} m={:x?}",
+                        a.as_limbs(),
+                        m.as_limbs()
                     );
                 }
             }

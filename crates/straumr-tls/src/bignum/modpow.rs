@@ -382,7 +382,8 @@ mod tests {
                     assert_eq!(
                         m.pow_public(&b, PublicExponent(&e)),
                         m.pow(&b, SecretExponent(&e)),
-                        "{base}^{e:?} mod {n}"
+                        "{base}^{:?} mod {n}",
+                        e.as_limbs()
                     );
                 }
             }

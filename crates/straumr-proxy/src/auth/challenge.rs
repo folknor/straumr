@@ -74,8 +74,9 @@ impl Challenges {
     }
 }
 
-/// One challenge of a `Proxy-Authenticate` field.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One challenge of a `Proxy-Authenticate` field. It holds nonces and tokens of a
+/// login, so it has no `Debug`.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Challenge {
     /// Lowercase.
     pub(super) scheme: String,

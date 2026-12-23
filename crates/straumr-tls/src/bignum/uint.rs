@@ -22,10 +22,21 @@ pub const LIMB_BITS: usize = 64;
 /// `==` and the derived comparisons are **not** constant time; use the
 /// [`ConstantTimeEq`] / [`ConstantTimeGreater`] / [`ConstantTimeLess`] methods
 /// when comparing secret values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Its `Debug` shows only the width: the value may be a private key or a nonce.
+/// Format [`as_limbs`](Self::as_limbs) to see it.
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Uint<const LIMBS: usize> {
     limbs: [Limb; LIMBS],
+}
+
+impl<const LIMBS: usize> core::fmt::Debug for Uint<LIMBS> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Uint")
+            .field("limbs", &LIMBS)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A fixed-width big integer is a plain array of limbs whose `Default` is
@@ -533,13 +544,20 @@ mod tests {
                 Uint::from_limbs([u64::MAX; 4]),
             ];
             for v in &edges {
-                assert_eq!(v.reduce_once(n), v.reduce(n), "edge {v:?}");
+                assert_eq!(v.reduce_once(n), v.reduce(n), "edge {:x?}", v.as_limbs());
             }
             for _ in 0..10_000 {
                 let v = Uint::from_limbs([next(), next(), next(), next()]);
-                assert_eq!(v.reduce_once(n), v.reduce(n), "input {v:?}");
+                assert_eq!(v.reduce_once(n), v.reduce(n), "input {:x?}", v.as_limbs());
             }
         }
+    }
+
+    #[test]
+    fn debug_does_not_print_the_value() {
+        let secret = Uint::from_limbs([0xC005_0001_2345_6789, 0x1234_5678_9ABC_DEF0]);
+        assert_eq!(alloc::format!("{secret:?}"), "Uint { limbs: 2, .. }");
+        assert_eq!(alloc::format!("{secret:x?}"), "Uint { limbs: 2, .. }");
     }
 
     type U128 = Uint<2>;

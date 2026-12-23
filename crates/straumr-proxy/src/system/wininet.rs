@@ -2,7 +2,8 @@
 use super::{Origin, PacSource, SystemSettings};
 use crate::{Bypass, Dialect, Proxy, ProxySlot, Scheme, proxy::Vocabulary};
 
-#[derive(Debug, Default)]
+// No Debug: any of these can hold a login.
+#[derive(Default)]
 pub(crate) struct InternetOptions {
     pub auto_detect: bool,
     pub pac_url: Option<String>,

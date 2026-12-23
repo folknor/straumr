@@ -24,7 +24,7 @@ use super::field::{Fe, eq_mask, mask_from_bit};
 use crate::zeroize::Zeroize;
 
 /// A curve point in extended homogeneous coordinates `(X:Y:Z:T)`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct Point {
     pub(crate) x: Fe,
     pub(crate) y: Fe,

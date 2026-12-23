@@ -103,9 +103,20 @@ fn long_divide(
 
 /// An unsigned integer of runtime-chosen width, stored as little-endian 64-bit
 /// limbs (limb 0 is least significant).
-#[derive(Clone, Debug)]
+///
+/// Its `Debug` shows only the width: the value may be a private exponent or a
+/// prime. Format [`as_limbs`](Self::as_limbs) to see it.
+#[derive(Clone)]
 pub struct BoxedUint {
     pub(super) limbs: Vec<Limb>,
+}
+
+impl core::fmt::Debug for BoxedUint {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BoxedUint")
+            .field("limbs", &self.limbs.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl BoxedUint {
@@ -662,9 +673,17 @@ mod tests {
         cases.push((ones, BoxedUint::from_limbs(vec![0, 0, 1])));
         for (x, n) in &cases {
             let (q, r) = divrem_oracle(x, n);
-            assert_eq!(x.divrem(n), (q, r.clone()), "x={x:?} n={n:?}");
-            assert_eq!(x.reduce(n), r, "x={x:?} n={n:?}");
+            let input = (x.as_limbs(), n.as_limbs());
+            assert_eq!(x.divrem(n), (q, r.clone()), "x, n = {input:x?}");
+            assert_eq!(x.reduce(n), r, "x, n = {input:x?}");
         }
+    }
+
+    #[test]
+    fn debug_does_not_print_the_value() {
+        let secret = BoxedUint::from_limbs(vec![0xC005_0001_2345_6789, 0x1234_5678_9ABC_DEF0]);
+        assert_eq!(alloc::format!("{secret:?}"), "BoxedUint { limbs: 2, .. }");
+        assert_eq!(alloc::format!("{secret:x?}"), "BoxedUint { limbs: 2, .. }");
     }
 
     #[test]

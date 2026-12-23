@@ -58,7 +58,8 @@ const TWO_P: [u64; 5] = [
 ];
 
 /// A field element of GF(2²⁵⁵−19) in unsaturated 5×51-bit limb form.
-#[derive(Clone, Copy, Debug)]
+// No Debug: it can hold the state of a secret ladder.
+#[derive(Clone, Copy)]
 pub(crate) struct Fe(pub(crate) [u64; 5]);
 
 /// `p = 2²⁵⁵ − 19` as a saturated integer.

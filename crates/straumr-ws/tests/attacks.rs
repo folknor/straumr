@@ -579,3 +579,30 @@ fn test_attack_debug_and_display_leak_no_payload() {
     let message = straumr_ws::PreparedMessage::text("secret");
     assert!(format!("{message:?}").len() < 200);
 }
+
+/// A `panic!("{other:?}")` or an `expect_err` prints what was received.
+#[test]
+fn test_attack_debug_of_a_message_shows_no_payload() {
+    let payloads: [(u8, &[u8], &str); 5] = [
+        (0x1, b"secret", "Text(<6 bytes>)"),
+        (0x2, b"secret", "Binary(<6 bytes>)"),
+        (0x9, b"secret", "Ping(<6 bytes>)"),
+        (0xA, b"secret", "Pong(<6 bytes>)"),
+        (
+            0x8,
+            b"\x03\xE8secret",
+            "{ code: CloseCode(1000), reason: <6 bytes> }))",
+        ),
+    ];
+    for (opcode, payload, shown) in payloads {
+        let mut conn = Connection::server();
+        let _feed_result = conn.feed(&client_frame(opcode, true, payload));
+        let event = conn.poll().unwrap();
+        for debug in [
+            format!("{event:?}"),
+            format!("{:?}", event.to_message().unwrap()),
+        ] {
+            assert!(debug.ends_with(shown), "{debug}");
+        }
+    }
+}

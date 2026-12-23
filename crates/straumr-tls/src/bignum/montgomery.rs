@@ -351,8 +351,8 @@ const fn sub_mod<const LIMBS: usize>(
 /// the full-width multiply. `R = 2^(64·s)` accordingly, so Montgomery-form
 /// values are only meaningful within one context; the plain-residue API
 /// (`pow`, `mul_mod`, `to_mont` ∘ `from_mont`) is unaffected. The width is
-/// public by convention (see [`new`](Self::new)).
-#[derive(Clone, Debug)]
+/// public by convention (see [`new`](Self::new)), and all that `Debug` shows.
+#[derive(Clone)]
 pub struct MontModulus<const LIMBS: usize> {
     modulus: Uint<LIMBS>,
     /// `-N^-1 mod 2^64`.
@@ -361,6 +361,15 @@ pub struct MontModulus<const LIMBS: usize> {
     r2: Uint<LIMBS>,
     /// Significant limbs of the modulus: the width every kernel runs at.
     limbs: usize,
+}
+
+// `n_prime` gives away the low limb of the modulus as surely as the modulus does.
+impl<const LIMBS: usize> core::fmt::Debug for MontModulus<LIMBS> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MontModulus")
+            .field("limbs", &self.limbs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<const LIMBS: usize> MontModulus<LIMBS> {
@@ -699,7 +708,8 @@ mod tests {
                 values[4 + k] = reduce(&Uint::from_limbs(v), &n);
             }
             for a in &values {
-                assert_eq!(m.mont_sqr(a), m.mont_mul(a, a), "L={L} a={a:?}");
+                let limbs = a.as_limbs();
+                assert_eq!(m.mont_sqr(a), m.mont_mul(a, a), "L={L} {limbs:x?}");
             }
         }
     }
@@ -767,8 +777,18 @@ mod tests {
                 v[0] = 3;
             }
             let n = Uint::<L>::from_limbs(v);
-            assert_eq!(MontModulus::new(n).r2, r2_by_doubling(&n), "L={L} n={n:?}");
+            assert_eq!(MontModulus::new(n).r2, r2_by_doubling(&n), "L={L} {v:x?}");
         }
+    }
+
+    #[test]
+    fn debug_does_not_print_the_modulus() {
+        let m = MontModulus::new(Uint::<3>::from_limbs([
+            0xC005_0001_2345_6789,
+            0x1234_5678_9ABC_DEF0,
+            0,
+        ]));
+        assert_eq!(alloc::format!("{m:?}"), "MontModulus { limbs: 2, .. }");
     }
 
     #[test]

@@ -135,8 +135,14 @@ pub const MAX_CONTROL_PAYLOAD: usize = 125;
 /// assert!(ControlPayload::new(&[0; 126]).is_err());
 /// # Ok::<(), straumr_ws::WsError>(())
 /// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ControlPayload(Box<[u8]>);
+
+impl core::fmt::Debug for ControlPayload {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&crate::message::Hidden(&self.0), f)
+    }
+}
 
 impl ControlPayload {
     /// Copies a payload after checking its wire length.

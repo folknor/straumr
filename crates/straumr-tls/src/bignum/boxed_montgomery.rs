@@ -1226,7 +1226,8 @@ mod tests {
                 for x in &xs {
                     let got = m.reduce(x);
                     assert_eq!(got.limbs(), m.limbs());
-                    assert_eq!(got, x.reduce(&n), "n={n:?} x={x:?}");
+                    let input = (x.as_limbs(), n.as_limbs());
+                    assert_eq!(got, x.reduce(&n), "x, n = {input:x?}");
                 }
             }
         }
@@ -1283,12 +1284,13 @@ mod tests {
             ];
             for base in &bases {
                 for e in &exps {
+                    let limbs = e.as_limbs();
                     let want = pow_reference(&m, base, e);
-                    assert_eq!(m.pow(base, SecretExponent(e)), want, "pow nl={nl} e={e:?}");
+                    assert_eq!(m.pow(base, SecretExponent(e)), want, "pow {nl} {limbs:x?}");
                     assert_eq!(
                         m.pow_public(base, PublicExponent(e)),
                         want,
-                        "pow_public nl={nl} e={e:?}"
+                        "pow_public {nl} {limbs:x?}"
                     );
                     // Tightest public bound and a looser, odd one.
                     let bits = e.bit_len();

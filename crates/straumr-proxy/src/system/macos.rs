@@ -4,8 +4,9 @@ use crate::target::RouteSlot;
 use crate::{Bypass, Dialect, proxy::Vocabulary};
 use std::collections::BTreeMap;
 
-/// Plain values, and the items of the arrays at the top level.
-#[derive(Debug, Default)]
+/// Plain values, and the items of the arrays at the top level. No Debug: a
+/// value can hold a login.
+#[derive(Default)]
 struct Dump {
     values: BTreeMap<String, String>,
     arrays: BTreeMap<String, Vec<String>>,

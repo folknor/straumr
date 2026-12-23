@@ -78,11 +78,22 @@ fn parse_entry(entry: &str) -> Option<Route> {
 }
 
 /// A place to get a script from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
     Detect,
     Location(String),
     Text(String),
+}
+
+/// As [`PacSource`](crate::PacSource) has it: a location can hold a login.
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Detect => "Detect",
+            Self::Location(_) => "Location(..)",
+            Self::Text(_) => "Text(..)",
+        })
+    }
 }
 
 impl Source {

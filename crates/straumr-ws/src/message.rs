@@ -1,12 +1,24 @@
 //! Owned messages ([`Message`]), the kind of a data message
 //! ([`MessageKind`]), and the connection's counters ([`Stats`]).
 
-use std::{string::String, vec::Vec};
+use std::{fmt, string::String, vec::Vec};
 
 use crate::{close::OwnedCloseFrame, frame::ControlPayload};
 
+/// Shows the length of what the peers tell each other. It is not for a log.
+pub(crate) struct Hidden<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
+}
+
 /// An owned message, as the drivers send and receive it.
 /// [`Event`](crate::Event) is the borrowed, zero-copy form.
+///
+/// `Debug` of either shows the length of a payload or a close reason, not what
+/// it says.
 ///
 /// # Examples
 ///
@@ -19,7 +31,7 @@ use crate::{close::OwnedCloseFrame, frame::ControlPayload};
 /// assert!(bye.is_close());
 /// ```
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Message {
     /// A text message.
     Text(String),
@@ -31,6 +43,21 @@ pub enum Message {
     Pong(ControlPayload),
     /// A Close, with its status code and reason (`None`: no status code).
     Close(Option<OwnedCloseFrame>),
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => f
+                .debug_tuple("Text")
+                .field(&Hidden(text.as_bytes()))
+                .finish(),
+            Self::Binary(data) => f.debug_tuple("Binary").field(&Hidden(data)).finish(),
+            Self::Ping(data) => f.debug_tuple("Ping").field(data).finish(),
+            Self::Pong(data) => f.debug_tuple("Pong").field(data).finish(),
+            Self::Close(frame) => f.debug_tuple("Close").field(frame).finish(),
+        }
+    }
 }
 
 impl Message {

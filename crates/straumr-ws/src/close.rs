@@ -1,5 +1,6 @@
 //! Close status codes (RFC 6455 section 7.4 and the IANA registry).
 
+use crate::message::Hidden;
 use core::fmt;
 
 /// A Close frame status code.
@@ -164,7 +165,7 @@ impl From<CloseCode> for u16 {
 ///     other => panic!("{other:?}"),
 /// }
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CloseFrame<'a> {
     /// The status code (always sendable: invalid codes fail the connection).
     pub code: CloseCode,
@@ -174,12 +175,31 @@ pub struct CloseFrame<'a> {
 
 /// The owned status and reason of a [`Message::Close`](crate::Message::Close).
 /// Sending checks that the code is sendable and the reason fits in 123 bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OwnedCloseFrame {
     /// WebSocket close status.
     pub code: CloseCode,
     /// UTF-8 reason following the status.
     pub reason: String,
+}
+
+fn debug(name: &str, code: CloseCode, reason: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct(name)
+        .field("code", &code)
+        .field("reason", &Hidden(reason.as_bytes()))
+        .finish()
+}
+
+impl fmt::Debug for CloseFrame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug("CloseFrame", self.code, self.reason, f)
+    }
+}
+
+impl fmt::Debug for OwnedCloseFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug("OwnedCloseFrame", self.code, &self.reason, f)
+    }
 }
 
 impl From<CloseFrame<'_>> for OwnedCloseFrame {
