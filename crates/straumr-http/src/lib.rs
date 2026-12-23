@@ -97,8 +97,9 @@ pub use transport::Unix;
     any(feature = "blocking", feature = "tokio")
 ))]
 pub use transport::{
-    Connect, ConnectUntil, Connector, Direct, Duplex, ForwardProxy, OriginHost, OriginSession,
-    Protocol, Resolve, Resolver, RouteRequirement, Target, Tcp, Transport,
+    Connect, ConnectUntil, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, OriginHost,
+    OriginSession, PreparedForward, Protocol, Resolve, Resolver, RouteRequirement, Target, Tcp,
+    Transport,
 };
 #[cfg(all(
     feature = "high-level-client",

@@ -3623,14 +3623,19 @@ mod tests {
         /// Looks at what the caller could see while it runs.
         struct Hook(Arc<std::sync::OnceLock<Arc<Pipe>>>);
         impl ForwardProxy for Hook {
-            fn authorization(&self, _: &http::Method, _: &str) -> Option<HeaderValue> {
-                None
+            fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+                Ok(PreparedForward {
+                    header: None,
+                    exchange: self,
+                })
             }
+        }
+        impl ForwardExchange for Hook {
             fn before_write(&mut self) -> Result<()> {
                 Ok(())
             }
             fn response(
-                &mut self,
+                self: Box<Self>,
                 _: straumr_http_core::Status,
                 _: &[&[u8]],
                 _: Dispatch,

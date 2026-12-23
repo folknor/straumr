@@ -2,13 +2,14 @@
 use crate::{
     ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TargetScheme, TimeLimit,
     connector::Plan,
-    forward::{Forward, Mode},
+    forward::{Forward, Forwarded, Mode},
     network::Means,
     route::Way,
 };
 use straumr_http::{
     ClientLimits, Connect, ConnectStage, ConnectUntil, Connector, Cutoff, Deadline, Dispatch,
-    Error as HttpError, ErrorKind, ForwardProxy, LocalKind, Protocol, TlsPeer, Transport,
+    Error as HttpError, ErrorKind, ForwardExchange, ForwardProxy, LocalKind, PreparedForward,
+    Protocol, TlsPeer, Transport,
 };
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
@@ -106,12 +107,14 @@ impl HttpConnector {
                 protocol: Protocol::Http1,
                 tls_peer,
                 origin_handshake: None,
-                forward: Some(Box::new(Exchange {
+                forward: Some(Box::new(Ready {
                     login,
-                    routes: self.routes.clone(),
-                    target: target.clone(),
-                    way,
-                    refusals: self.refusals,
+                    call: Call {
+                        routes: self.routes.clone(),
+                        target: target.clone(),
+                        way,
+                        refusals: self.refusals,
+                    },
                 })),
             });
         }
@@ -129,45 +132,58 @@ impl HttpConnector {
         })
     }
 }
-struct Exchange {
-    login: Forward,
+/// What a forwarded request is reported with.
+struct Call {
     routes: ProxyConnector,
     target: Target,
     way: Way,
     refusals: bool,
 }
-impl Exchange {
+impl Call {
     fn failed(&self, error: Error) -> ConnectError {
         self.way.clone().failed(error)
     }
 }
-impl ForwardProxy for Exchange {
-    fn authorization(&self, method: &http::Method, uri: &str) -> Option<http::HeaderValue> {
-        self.try_authorization(method, uri).ok().flatten()
-    }
-    fn try_authorization(
-        &self,
+struct Ready {
+    login: Forward,
+    call: Call,
+}
+struct Prepared {
+    login: Forwarded,
+    call: Call,
+}
+impl ForwardProxy for Ready {
+    fn authorize(
+        self: Box<Self>,
         method: &http::Method,
         uri: &str,
-    ) -> straumr_http::Result<Option<http::HeaderValue>> {
-        self.login
-            .authorization(method, uri, self.routes.entropy.as_ref())
-            .map_err(|e| http_error(self.failed(e)))
+    ) -> straumr_http::Result<PreparedForward> {
+        let Self { login, call } = *self;
+        let authorized = login.authorize(method, uri, call.routes.entropy.as_ref());
+        let (header, login) = authorized.map_err(|e| http_error(call.failed(e)))?;
+        Ok(PreparedForward {
+            header,
+            exchange: Box::new(Prepared { login, call }),
+        })
     }
+}
+impl ForwardExchange for Prepared {
     fn before_write(&mut self) -> straumr_http::Result<()> {
         let ready = self.login.before_write();
-        ready.map_err(|e| http_error(self.failed(e)))
+        ready.map_err(|e| http_error(self.call.failed(e)))
     }
     fn response(
-        &mut self,
+        self: Box<Self>,
         status: straumr_http_core::Status,
         challenges: &[&[u8]],
         asked: Dispatch,
     ) -> straumr_http::Result<()> {
-        let verdict = self.login.response(status, challenges, asked);
-        let verdict = verdict.map_err(|e| self.failed(e));
-        match self.routes.report(&self.target, verdict) {
-            Err(_) if self.refusals && status == 407 => Ok(()),
+        let Self { login, call } = *self;
+        // The turn is over before the observer is called.
+        let verdict = login.response(status, challenges, asked);
+        let verdict = verdict.map_err(|e| call.failed(e));
+        match call.routes.report(&call.target, verdict) {
+            Err(_) if call.refusals && status == 407 => Ok(()),
             verdict => verdict.map_err(http_error),
         }
     }

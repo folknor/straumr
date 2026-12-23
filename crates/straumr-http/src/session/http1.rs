@@ -25,10 +25,24 @@ impl Output {
     }
 }
 
+/// Where the connection leads, and how far the one exchange is that a forward
+/// proxy takes.
+enum Forward {
+    /// To the origin, or through a tunnel to it.
+    Direct,
+    Ready(Box<dyn ForwardProxy>),
+    /// The request has its head, and any part of that can have gone out.
+    Prepared(Box<dyn ForwardExchange>),
+    /// The proxy hears no more: the request could not be made, or its final response
+    /// has begun. Its body can still be on the way. Nothing else may begin here, as
+    /// it would be sent as if to the origin.
+    Over,
+}
+
 pub(super) struct H1Engine {
     conn: h1::ClientConn,
     out: Output,
-    forward: Option<Box<dyn ForwardProxy>>,
+    forward: Forward,
     /// Bytes of the request head that wait in `out`.
     head_left: usize,
     /// How much of that head was handed to the transport.
@@ -53,7 +67,7 @@ impl H1Engine {
         conn.set_report_informational(true);
         Self {
             conn,
-            forward,
+            forward: forward.map_or(Forward::Direct, Forward::Ready),
             out: Output::default(),
             head_left: 0,
             head: Dispatch::NotSent,
@@ -148,7 +162,7 @@ impl Engine for H1Engine {
 
     fn before_write(&mut self) -> Result<()> {
         if self.head_left > 0
-            && let Some(proxy) = &mut self.forward
+            && let Forward::Prepared(proxy) = &mut self.forward
         {
             proxy.before_write().map_err(Error::connected)?;
         }
@@ -190,15 +204,31 @@ impl Engine for H1Engine {
         r: &Request,
         host: straumr_http_core::Authority<'_>,
     ) -> Result<((), Option<h1::BodyToken>)> {
-        if self.forward.is_some() && r.url.scheme() != "http" {
+        let forward = !matches!(self.forward, Forward::Direct);
+        if forward && r.url.scheme() != "http" {
             return Err(Error::invalid(InvalidRequest::Route));
         }
-        let path = request_path(&r.url);
         let empty = r.body.is_empty();
-        let target = if self.forward.is_some() {
+        let target = if forward {
             r.url.as_str()
         } else {
-            path
+            request_path(&r.url)
+        };
+        // Whatever fails from here on lets go of the proxy.
+        let prepared = match std::mem::replace(&mut self.forward, Forward::Over) {
+            Forward::Direct => {
+                self.forward = Forward::Direct;
+                None
+            }
+            Forward::Ready(proxy) => {
+                let prepared = proxy.authorize(&r.method, target);
+                Some(prepared.map_err(Error::connected)?)
+            }
+            Forward::Prepared(exchange) => {
+                self.forward = Forward::Prepared(exchange);
+                return Err(Error::invariant());
+            }
+            Forward::Over => return Err(Error::invariant()),
         };
         // The builder checks each field and keeps the lines, which are then
         // copied to the output. Repeated in place on an x86-64 desktop, the
@@ -207,12 +237,9 @@ impl Engine for H1Engine {
         // Saving the rest takes a second, borrowed input to the core's writer
         // that can undo a partly written head; it was not judged worth that.
         let mut head = h1::Request::new(r.method.clone(), target).header("host", host.as_str());
-        if let Some(proxy) = &self.forward {
+        if let Some(prepared) = &prepared {
             head = head.close();
-            let value = proxy
-                .try_authorization(&r.method, target)
-                .map_err(Error::connected)?;
-            if let Some(value) = value {
+            if let Some(value) = &prepared.header {
                 head = head.header("proxy-authorization", value.as_bytes());
             }
         }
@@ -233,6 +260,9 @@ impl Engine for H1Engine {
             .conn
             .send_request(&head, &mut self.out.bytes)
             .map_err(not_begun)?;
+        if let Some(prepared) = prepared {
+            self.forward = Forward::Prepared(prepared.exchange);
+        }
 
         self.head_left = self.output().len();
         self.head = Dispatch::NotSent;
@@ -295,7 +325,10 @@ impl Engine for H1Engine {
                 ExchangeEvent::Interim(r.status())
             }
             h1::ClientEvent::Response(r) => {
-                if let Some(mut proxy) = self.forward.take() {
+                if matches!(self.forward, Forward::Prepared(_))
+                    && let Forward::Prepared(proxy) =
+                        std::mem::replace(&mut self.forward, Forward::Over)
+                {
                     let challenges: Vec<&[u8]> = r
                         .headers()
                         .filter(|(k, _)| k.eq_ignore_ascii_case("proxy-authenticate"))
@@ -379,13 +412,23 @@ mod tests {
         type Asked = Arc<std::sync::OnceLock<Dispatch>>;
         struct Hook(Asked);
         impl ForwardProxy for Hook {
-            fn authorization(&self, _: &http::Method, _: &str) -> Option<HeaderValue> {
-                None
+            fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+                Ok(PreparedForward {
+                    header: None,
+                    exchange: self,
+                })
             }
+        }
+        impl ForwardExchange for Hook {
             fn before_write(&mut self) -> Result<()> {
                 Ok(())
             }
-            fn response(&mut self, _: h1::Status, _: &[&[u8]], asked: Dispatch) -> Result<()> {
+            fn response(
+                self: Box<Self>,
+                _: h1::Status,
+                _: &[&[u8]],
+                asked: Dispatch,
+            ) -> Result<()> {
                 self.0.get_or_init(|| asked);
                 Ok(())
             }
@@ -453,6 +496,99 @@ mod tests {
                 }
             }
             assert_eq!(asked.get(), Some(&expected));
+        }
+    }
+
+    /// Whatever became of the first request, another would not be known to the
+    /// proxy's login. And what the login holds is let go of with the request.
+    #[test]
+    fn a_forward_proxy_takes_one_request_and_is_dropped_with_it() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum End {
+            NoCredentials,
+            NoHead,
+            Waits,
+            Answered,
+        }
+        struct Hook {
+            end: End,
+            _held: Arc<()>,
+        }
+        impl ForwardProxy for Hook {
+            fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+                if self.end == End::NoCredentials {
+                    return Err(Error::new(ErrorKind::Local(LocalKind::Random)));
+                }
+                Ok(PreparedForward {
+                    header: Some(HeaderValue::from_static("Basic dTpw")),
+                    exchange: self,
+                })
+            }
+        }
+        impl ForwardExchange for Hook {
+            fn before_write(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn response(self: Box<Self>, _: h1::Status, _: &[&[u8]], _: Dispatch) -> Result<()> {
+                Ok(())
+            }
+        }
+        let now = Instant::now();
+        let invariant = ErrorKind::Local(LocalKind::Invariant);
+        for (end, method, failure) in [
+            (
+                End::NoCredentials,
+                Method::GET,
+                Some(ErrorKind::Local(LocalKind::Random)),
+            ),
+            // The core lets no credentials into a TRACE, which echoes them.
+            (End::NoHead, Method::TRACE, Some(ErrorKind::Invalid)),
+            (End::Waits, Method::GET, None),
+            (End::Answered, Method::GET, None),
+        ] {
+            let held = Arc::new(());
+            let hook = Box::new(Hook {
+                end,
+                _held: Arc::clone(&held),
+            });
+            let settings = Settings::new(Config::default()).unwrap();
+            let mut wire = H1Engine::new(&settings, Some(hook));
+            let mut request = Request::get("http://example.com/").unwrap();
+            request.method = method;
+            let host = OriginHost::from_url(request.url.clone()).unwrap();
+            let begun = wire.begin(&request, host.authority()).err();
+            assert_eq!(begun.as_ref().map(Error::kind), failure, "{end:?}");
+            if end == End::NoHead {
+                let error = begun.unwrap();
+                let source = std::error::Error::source(&error).unwrap();
+                let source = source.downcast_ref::<h1::UsageError>();
+                assert_eq!(source, Some(&h1::UsageError::TraceCredential));
+            }
+            assert_eq!(wire.output().is_empty(), failure.is_some(), "{end:?}");
+            if end == End::Answered {
+                wire.consume(wire.output().len(), now);
+                let answer = b"HTTP/1.1 204 No Content\r\n\r\n";
+                assert_eq!(wire.feed(answer, false, now).unwrap(), answer.len());
+                assert!(matches!(
+                    wire.poll(false, &mut |()| {}).unwrap(),
+                    Step::Exchange((), ExchangeEvent::Head { end: true, .. })
+                ));
+            }
+            let holders = 1 + usize::from(end == End::Waits);
+            assert_eq!(Arc::strong_count(&held), holders, "{end:?}");
+
+            let queued = wire.output().to_vec();
+            request.method = Method::GET;
+            let again = wire.begin(&request, host.authority()).err().unwrap();
+            assert_eq!(again.kind(), invariant, "{end:?}");
+            // The core may refuse it as well, and would be the source then.
+            assert!(std::error::Error::source(&again).is_none(), "{end:?}");
+            let kept = matches!(wire.forward, Forward::Prepared(_));
+            let over = matches!(wire.forward, Forward::Over);
+            assert_eq!((kept, over), (end == End::Waits, end != End::Waits));
+            assert_eq!(wire.output(), queued, "{end:?}");
+            // The refusal took nothing from the request under way.
+            assert_eq!(Arc::strong_count(&held), holders, "{end:?}");
         }
     }
 

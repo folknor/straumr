@@ -217,6 +217,65 @@ fn a_forwarded_refusal_without_a_socket() {
     assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRejected);
 }
 
+/// For a driver of somebody else's. Whoever waits to try the same password goes on as
+/// soon as the login fails, though the connection is still held.
+#[test]
+fn a_login_that_cannot_be_made_gives_up_its_turn() {
+    use straumr_http::{Connector, Cutoff, Driver, LocalKind, OriginHost, Protocol, Transport};
+    use straumr_proxy::straumr_tls::tls::EntropySource;
+    let (fake, _) =
+        Fake::peers(|| Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes()));
+    let source = Arc::new(support::Halting::default());
+    // One clock for the login's backoff and the deadlines, which stands still.
+    let clock = HandClock::new();
+    let route = Route::Proxy(Proxy::parse("http://u:p@proxy.test").unwrap());
+    let network: Arc<dyn Network> = Arc::<Fake>::clone(&fake);
+    let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
+        .with_network(network)
+        .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>);
+    let connector = HttpConnector::new(routes).forward_http();
+    let error = client(connector.clone()).send(get("http://o.test/"));
+    let error = error.err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
+    assert_eq!(fake.dialled().len(), 1);
+
+    let connect = || {
+        connector.connect(straumr_http::Target {
+            origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
+            address: None,
+            protocol: Protocol::Http1,
+            keepalive: None,
+            driver: Driver::Blocking,
+            deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
+            requirement: straumr_http::RouteRequirement::Any,
+        })
+    };
+    let Transport { forward, io, .. } = block_on(poll_once(connect()))
+        .expect("it waits for nobody")
+        .unwrap();
+    assert_eq!(fake.dialled().len(), 1);
+    let mut waiting = connect();
+    assert!(block_on(poll_once(&mut waiting)).is_none());
+    assert!(fake.dialled().is_empty());
+
+    let authorize = |forward: Option<Box<dyn straumr_http::ForwardProxy>>| {
+        forward
+            .unwrap()
+            .authorize(&straumr_http::Method::GET, "http://o.test/")
+    };
+    let error = authorize(forward).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
+    assert!(matches!(own(&error), Error::Entropy(_)));
+    let next = block_on(poll_once(&mut waiting)).expect("still waits");
+    assert_eq!(fake.dialled().len(), 1);
+    drop(io);
+
+    source.0.store(true, SeqCst);
+    let header = authorize(next.unwrap().forward).unwrap().header.unwrap();
+    let header = header.to_str().unwrap();
+    assert!(header.starts_with("Digest ") && header.contains("nc=00000001"));
+}
+
 /// A proxy that did not wait for the login has not refused it.
 #[test]
 fn an_early_refusal_is_not_remembered() {

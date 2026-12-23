@@ -6,6 +6,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -15,8 +16,11 @@ use straumr_proxy::{
     straumr_tls::{
         TlsStream,
         ec::{BoxedEcdsaPrivateKey, CurveId},
-        rng::OsRng,
-        tls::{Connection, Identity, RootCertStore, ServerConfig, ServerPolicy, SigningKey},
+        rng::{OsRng, RngError},
+        tls::{
+            Connection, EntropySource, Identity, RootCertStore, ServerConfig, ServerPolicy,
+            SigningKey,
+        },
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     },
 };
@@ -76,6 +80,51 @@ pub fn head(io: &mut impl Read) -> Vec<u8> {
         head.push(byte[0]);
     }
     head
+}
+
+/// Stops halfway through the buffer until it is repaired.
+#[derive(Default)]
+pub struct Halting(pub AtomicBool);
+impl EntropySource for Halting {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+        if self.0.load(SeqCst) {
+            return OsRng.try_fill(dest);
+        }
+        let half = dest.len() / 2;
+        dest[..half].fill(7);
+        Err(RngError::Os(5))
+    }
+}
+/// Answers each head with what `reply` makes of it. When the client has gone, it
+/// hands over the heads of that connection, so nothing can follow them. A part of a
+/// head counts as one, and a connection that breaks is never handed over.
+pub fn until_gone(
+    reply: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> (SocketAddr, mpsc::Receiver<Vec<String>>) {
+    let (gone, heads) = mpsc::channel();
+    let addr = serve(move |mut s| {
+        // Only the client ends it, not the time.
+        s.set_read_timeout(None).unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            if head.is_empty() {
+                break;
+            }
+            let head = String::from_utf8(head).unwrap();
+            drop(s.write_all(reply(&head).as_bytes()));
+            seen.push(head);
+        }
+        drop(gone.send(seen));
+    });
+    (addr, heads)
+}
+pub fn asks(challenge: &str) -> String {
+    format!("HTTP/1.1 407 Login\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n")
 }
 
 /// Says hello first, then echoes, as mail servers speak before the client.

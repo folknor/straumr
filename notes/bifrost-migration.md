@@ -37,8 +37,11 @@ has already moved to an earlier state of this tree finds the old names under
     case kept through `redact`.
   - `Forward` goes, for `HttpConnector::refusals_as_responses`, and
     `forward_refusal_keeps_the_response_head` tests that option and the verdict. CONNECT
-    stays separate. `RejectingProxy` in the tests implements `ForwardProxy`, whose
-    `response` has a third parameter, the `Dispatch` of the request's head.
+    stays separate. `RejectingProxy` in the tests implements `ForwardProxy` and now needs
+    two traits: its `authorize(self: Box<Self>, ..)` returns `Ok(PreparedForward { header,
+    exchange: self })` with the header that `authorization` gave, and `before_write` and
+    `response` go to an `impl ForwardExchange`. `response` takes `self: Box<Self>` and has a
+    third parameter, the `Dispatch` of the request's head.
   - The source of an HTTP error that `HttpConnector` gives is a
     `straumr_proxy::ConnectError`, and the `straumr_proxy::Error` is its `error()`. Nobody
     outside can make a `ConnectError`, so the test that wraps an `Error::OriginTls` has to
@@ -235,7 +238,7 @@ and was not held against rustdoc, so something can be missing there.
 
 ### Since `6e395cf`
 
-bifrost needs none of these to compile.
+bifrost needs none of these to compile, but for what changed around `ForwardProxy`, in its tests.
 
 - straumr-tls
   - `x509`, `ec` and `rsa` have `Error::Decryption(pbes2::Error)` for an encrypted key that was not
@@ -286,6 +289,9 @@ bifrost needs none of these to compile.
   `Content-Encoding` is an empty body and no longer an error. An error of making a request, from
   `Request`, `Multipart` or `resume`, has `dispatch()` `NotSent` and is `unprocessed()`.
   `From<io::Error>` gives an `Error` that is `unprocessed()` back only as the source of an `Io`.
+  `ForwardProxy`* has one method, `authorize`, in place of `authorization` and
+  `try_authorization`. It consumes the proxy and returns a `Result` with a `PreparedForward`: the
+  header and a `ForwardExchange`*, which has `before_write` and `response`.
 - straumr-http-core: `PeerError::ConnectBody`, `UsageError::TraceCredential`,
   `ServerConn::progress_with`, `PreparedResponse::close`,
   `Response::upgrade_required`, `fields::trace_credential`, and `InvalidState::UpgradeNeeds101Or426`
@@ -512,8 +518,8 @@ What changed since, by the old name. The entries themselves are below.
   and no longer on `SocksReply`.
 - `RedirectRefusal` gains `TooManyRedirects`, `Downgrade`, `InvalidLocation`, `Inadmissible`.
 - Connectors: `Transport` gains `tls_peer` and `origin_handshake`; `Target::origin_session` and
-  `OriginSession::open` in place of `Target::origin`; `ForwardProxy::response` takes a
-  `Dispatch`*; `Resolve` yields `DialError`.
+  `OriginSession::open` in place of `Target::origin`; `ForwardProxy::response`, since moved to
+  `ForwardExchange`, takes a `Dispatch`*; `Resolve` yields `DialError`.
 - `SocksReply` is `V4(Socks4Reply)` or `V5(Socks5Reply)`, and its former variants are in those
   two, `RequestRejected` as `Socks4Reply::Rejected`. It has `version()` and `code()`.
 - `socket::Socket::AsyncIo`, with `blocking`, holds a `socket::AsyncIoStream` and no

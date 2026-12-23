@@ -1031,6 +1031,49 @@ fn forward_waits_for_digest_if_basic_cannot_carry_the_user() {
     assert!(contains(&log, "proxy-authorization: Digest "));
 }
 
+/// A request that cannot have its login is not sent without one either.
+#[test]
+fn a_forwarded_request_without_random_numbers_is_not_sent() {
+    use straumr_http::{Dispatch, ErrorKind, LocalKind};
+    use straumr_tls::{rng::RngError, tls::EntropySource};
+    let (addr, heads) = until_gone(|head| {
+        if head.contains("proxy-authorization: Digest ") {
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned()
+        } else {
+            asks("Digest realm=r, nonce=n, qop=auth")
+        }
+    });
+    let source = Arc::new(Halting::default());
+    let c = forward(
+        ProxyConnector::new(explicit(&format!("http://u:p@{addr}")))
+            .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>),
+    );
+    let send = || c.send(Request::get("http://example.invalid/").unwrap());
+    // That the proxy wants Digest is learned first.
+    let error = send().err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
+    assert_eq!(heads.recv_timeout(LIMIT).unwrap().len(), 1);
+
+    let error = send().err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
+    assert!(matches!(
+        own(&error),
+        Some(straumr_proxy::Error::Entropy(RngError::Os(5)))
+    ));
+    assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
+    assert!(error.unprocessed());
+    assert_eq!(error.connect_stage(), None);
+    assert_eq!(error.connection_reused(), None);
+    let silent = heads.recv_timeout(LIMIT).unwrap();
+    assert!(silent.is_empty(), "{silent:?}");
+
+    source.0.store(true, SeqCst);
+    assert_eq!(send().unwrap().status, 200);
+    let answer = heads.recv_timeout(LIMIT).unwrap();
+    assert_eq!(answer.len(), 1, "{answer:?}");
+    assert!(answer[0].contains("nonce=\"n\", nc=00000001"));
+}
+
 #[test]
 fn success_restores_the_digest_renewal_allowance() {
     use straumr_http::{ErrorKind, StatusCode};

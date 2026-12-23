@@ -351,7 +351,16 @@ own, `Limit::Added`, it marks the timeout with `Error::of_own_limit`, and then t
 for the other requests too that wait for the same dial. One that used up all the time
 until the target's deadline is marked with `Error::of_deadline`.
 
-A `ForwardProxy` hears of the final response with how much of the request's head had gone
+A connection to a proxy that forwards has a `ForwardProxy` in `Transport::forward` and
+carries one request in absolute form. `authorize` consumes it and gives the
+`Proxy-Authorization` value, if any, and a `ForwardExchange`. If it fails, nothing may be
+sent: `None` for the value is a request that is meant to go without a login, never a
+failure. The exchange is asked before each write of the head, and what is left of that is not
+sent once the final response has come. A driver of your own
+drops either one as soon as it gives up the request, since other connections can wait for
+the same login, and uses the connection for nothing else.
+
+The exchange hears of the final response with how much of the request's head had gone
 out when that began. Only an answer to all of it says anything about the credentials
 that were in it.
 

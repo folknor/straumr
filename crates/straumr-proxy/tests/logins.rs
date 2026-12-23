@@ -6,8 +6,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        mpsc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -15,7 +14,7 @@ use straumr_proxy::{
     Error, LoginPolicy, Ntlm, Proxy, ProxyConnector, Resolver, Route, Target,
     straumr_tls::{
         hash::{Digest, Sha256},
-        rng::{OsRng, RngError},
+        rng::RngError,
         tls::EntropySource,
     },
 };
@@ -350,44 +349,6 @@ fn ntlm_on_one_connection() {
     assert_eq!(connections.load(SeqCst), 1);
 }
 
-/// Stops halfway through the buffer until it is repaired.
-#[derive(Default)]
-struct Halting(AtomicBool);
-impl EntropySource for Halting {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
-        if self.0.load(SeqCst) {
-            return OsRng.try_fill(dest);
-        }
-        let half = dest.len() / 2;
-        dest[..half].fill(7);
-        Err(RngError::Os(5))
-    }
-}
-/// Answers each head with what `reply` makes of it. When the client has gone, it
-/// hands over the heads of that connection, so nothing can follow them.
-fn until_gone(
-    reply: impl Fn(&str) -> String + Send + Sync + 'static,
-) -> (SocketAddr, mpsc::Receiver<Vec<String>>) {
-    let (gone, heads) = mpsc::channel();
-    let addr = serve(move |mut s| {
-        // Only the client ends it, not the time.
-        s.set_read_timeout(None).unwrap();
-        let mut seen = Vec::new();
-        loop {
-            let head = String::from_utf8(head(&mut s)).unwrap();
-            if head.is_empty() {
-                break;
-            }
-            drop(s.write_all(reply(&head).as_bytes()));
-            seen.push(head);
-        }
-        drop(gone.send(seen));
-    });
-    (addr, heads)
-}
-fn asks(challenge: &str) -> String {
-    format!("HTTP/1.1 407 Login\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n")
-}
 const OPEN: &str = "HTTP/1.1 200 Connection established\r\n\r\n";
 /// The error of the source comes out as it is.
 fn halts(c: &ProxyConnector) {

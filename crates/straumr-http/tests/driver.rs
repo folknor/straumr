@@ -1955,9 +1955,14 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
     }
     struct Foreign(Error, At);
     impl ForwardProxy for Foreign {
-        fn authorization(&self, _: &http::Method, _: &str) -> Option<http::HeaderValue> {
-            None
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+            Ok(PreparedForward {
+                header: None,
+                exchange: self,
+            })
         }
+    }
+    impl ForwardExchange for Foreign {
         fn before_write(&mut self) -> Result<()> {
             if self.1 == At::Write {
                 Err(self.0.clone())
@@ -1966,7 +1971,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
             }
         }
         fn response(
-            &mut self,
+            self: Box<Self>,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
@@ -2218,19 +2223,17 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         DuringWrite,
     }
     impl ForwardProxy for Fail {
-        fn authorization(&self, _: &http::Method, _: &str) -> Option<http::HeaderValue> {
-            None
-        }
-        fn try_authorization(
-            &self,
-            _: &http::Method,
-            _: &str,
-        ) -> Result<Option<http::HeaderValue>> {
-            if matches!(self, Self::Authorization) {
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+            if matches!(*self, Self::Authorization) {
                 return Err(Error::new(ErrorKind::Local(LocalKind::Random)));
             }
-            Ok(None)
+            Ok(PreparedForward {
+                header: None,
+                exchange: self,
+            })
         }
+    }
+    impl ForwardExchange for Fail {
         fn before_write(&mut self) -> Result<()> {
             if matches!(self, Self::DuringWrite) {
                 return Ok(());
@@ -2242,7 +2245,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             Err(Error::new(ErrorKind::ProxyAuthenticationRejected))
         }
         fn response(
-            &mut self,
+            self: Box<Self>,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
@@ -2611,9 +2614,14 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
 fn forwarding_checks_credentials_only_while_writing_the_head() {
     struct Route(Arc<std::sync::atomic::AtomicBool>);
     impl ForwardProxy for Route {
-        fn authorization(&self, _: &http::Method, _: &str) -> Option<http::HeaderValue> {
-            None
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+            Ok(PreparedForward {
+                header: None,
+                exchange: self,
+            })
         }
+    }
+    impl ForwardExchange for Route {
         fn before_write(&mut self) -> Result<()> {
             if self.0.load(Ordering::SeqCst) {
                 Err(Error::new(ErrorKind::ProxyAuthenticationRejected))
@@ -2622,7 +2630,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
             }
         }
         fn response(
-            &mut self,
+            self: Box<Self>,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,

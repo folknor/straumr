@@ -115,19 +115,43 @@ impl OriginHost {
 
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
-/// A single forward exchange. Credentials stay outside the origin request.
+/// The proxy of a connection that carries one request in absolute form, before
+/// the head of that request is made. Credentials stay outside the origin request.
+///
+/// It can hold what other connections wait for, such as the turn to try a
+/// password. A driver that does not go on drops it at once, and likewise the
+/// [`ForwardExchange`] that comes of it.
 pub trait ForwardProxy: Send {
-    /// The `Proxy-Authorization` value for a request with this method and
-    /// absolute-form target. Digest answers each request on its own.
-    fn authorization(&self, method: &http::Method, uri: &str) -> Option<HeaderValue>;
-
-    /// Builds credentials or reports a local failure before sending the request.
-    fn try_authorization(&self, method: &http::Method, uri: &str) -> Result<Option<HeaderValue>> {
-        Ok(self.authorization(method, uri))
-    }
+    /// Settles the credentials of the request with this method and absolute-form
+    /// target. Digest answers each request on its own.
+    ///
+    /// If it fails, nothing may be sent on the connection, which is of no more use.
+    /// An implementation that cannot make the credentials it should send says so
+    /// with an error: a [`header`](PreparedForward::header) of `None` lets the
+    /// request go out without any.
+    fn authorize(self: Box<Self>, method: &http::Method, uri: &str) -> Result<PreparedForward>;
+}
+/// From [`ForwardProxy::authorize`]. Nothing of the request has been sent yet, nor is its
+/// head made.
+#[must_use = "the request needs this header, and its exchange hears what becomes of it"]
+pub struct PreparedForward {
+    /// The `Proxy-Authorization` value. `None` if the request is meant to go
+    /// without one.
+    pub header: Option<HeaderValue>,
+    pub exchange: Box<dyn ForwardExchange>,
+}
+/// The one exchange over a forward proxy, from the choice of its credentials to the
+/// head of the final response. If the request is given up before that, also because
+/// its head cannot be made, it is dropped.
+pub trait ForwardExchange: Send {
+    /// Whether the head may still go out. Asked before each attempt to write a part
+    /// of it, also with no credentials in it and after an attempt that took
+    /// nothing. After an error nothing more may be written, though a part can have
+    /// gone before.
     fn before_write(&mut self) -> Result<()>;
     /// The head of the final response, with its `Proxy-Authenticate` values in
-    /// `challenges`. After an error the caller gets that and not the response.
+    /// `challenges`. What is left of the request's head by then may not be sent any
+    /// more. After an error the caller does not get the response.
     ///
     /// `asked` says what of the request's head the response can be an answer to.
     /// [`Dispatch::Sent`]: all of it had gone before the first byte of this response
@@ -135,13 +159,19 @@ pub trait ForwardProxy: Send {
     /// [`Dispatch::MaybeSent`]: anything else. A response to a request that was not
     /// all there says nothing about the credentials in it.
     fn response(
-        &mut self,
+        self: Box<Self>,
         status: straumr_http_core::Status,
         challenges: &[&[u8]],
         asked: Dispatch,
     ) -> Result<()>;
 }
 pub struct Transport {
+    /// Set if `io` leads to a proxy that forwards, and not to the origin. Then the
+    /// connection is for a single request in absolute form, prepared with this.
+    /// Whoever takes it out has to see that `io` is not used for anything else
+    /// afterwards, whether or not that request is ever sent: with `None` here it
+    /// looks like a connection to the origin. Taking the `Transport` apart by value
+    /// is the safe way.
     pub forward: Option<Box<dyn ForwardProxy>>,
     pub io: Box<dyn Duplex>,
     pub protocol: Protocol,
