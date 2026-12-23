@@ -10,21 +10,9 @@ use crate::ct::ConstantTimeEq;
 use crate::rng::{CryptoRng, RngCore};
 use alloc::{vec, vec::Vec};
 
-/// Smallest modulus [`try_generate`] produces and
-/// [`from_crt_components`] accepts:
+/// Smallest modulus [`try_generate`] produces and [`from_crt_components`] accepts:
 /// [`RsaPolicy::LEGACY`]'s floor, so every generated key reads back under it.
-///
-/// Far below anything secure - a 256-bit modulus factors in minutes - and
-/// below the default parse floor; it exists for interop with
-/// stacks that still create toy keys (PHP's `openssl_pkey_new` allows 384
-/// bits, OpenSSL's `genrsa` historically 512). 256 is the smallest size at
-/// which everything the key is built from still holds with margin: both
-/// primes are ≥ 128 bits, so far above the trial-division table and the
-/// usual exponents (`e = 65537` is 17 bits, so `gcd(e, p − 1) = 1` redraws
-/// stay rare), the Miller-Rabin floor for 128-bit candidates is 24 rounds,
-/// `k ≥ 32` octets leaves room for PKCS#1 v1.5 encryption padding
-/// (`k ≥ 11`), and the "`e` below `n`" invariant the public-exponent check
-/// enforces is still satisfiable (keygen requires `e < 2^(bits − 1) ≤ n`).
+/// Both primes have 128 bits or more, far above the trial-division table.
 pub(super) const MIN_RSA_KEYGEN_BITS: usize = RsaPolicy::LEGACY.min_bits;
 
 /// Whether `e` is a public exponent key generation can use for a `bits`-bit
@@ -69,7 +57,7 @@ pub(super) fn raw_input_be(k: usize, n: &BoxedUint, input: &[u8]) -> Result<Vec<
 ///   1024-bit parse floor - so any key [`try_generate`]
 ///   makes can be rebuilt here);
 /// * `e` odd, `3 ≤ e < n`, `e < 2^256`; `1 ≤ d < n`;
-/// * `p`, `q` odd, `> 1`, distinct, and `p · q = n`;
+/// * `p`, `q` odd, `≥ 5`, distinct, and `p · q = n`;
 /// * `e · d ≡ 1 (mod p − 1)` and `(mod q − 1)`, i.e. `d` inverts `e`
 ///   modulo `λ(n) = lcm(p − 1, q − 1)` (a `d` reduced mod `λ(n)` and the
 ///   textbook one mod `φ(n)` are both accepted);
@@ -88,7 +76,7 @@ pub(super) fn raw_input_be(k: usize, n: &BoxedUint, input: &[u8]) -> Result<Vec<
 #[allow(clippy::too_many_arguments)] // the eight RFC 8017 components
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "The public constructor takes ownership of the supplied private key components"
+    reason = "takes the components as the constructors of the key do"
 )]
 pub(super) fn from_crt_components(
     n: BoxedUint,
@@ -188,20 +176,22 @@ pub(super) fn from_pkcs8_pem_encrypted(
     BoxedRsaPrivateKey::from_pkcs8_der(&inner)
 }
 
-/// Generate a test key with any modulus size in
-/// `256..=16384` (odd sizes included), returning an error instead of
-/// panicking on out-of-range parameters.
+/// A test key with a modulus of 256 to 16384 bits and any public exponent, where
+/// [`BoxedRsaPrivateKey::try_generate`] makes only what is fit for use.
 ///
 /// # Errors
-/// * [`Error::InvalidLength`] - `bits` below 256 or above 16384 (the
-///   largest modulus the parsers accept back).
+/// * [`Error::InvalidLength`] - another size.
 /// * [`Error::InvalidKey`] - `e < 3`, `e` even, `e ≥ 2^256`, or
 ///   `e ≥ 2^(bits − 1)`.
+/// * [`Error::Entropy`] - as for a key for use.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the callers make the exponent on the spot"
+)]
 pub(crate) fn try_generate<R: RngCore + CryptoRng>(
     bits: usize,
     e: BoxedUint,
     rng: &mut R,
-    rounds: usize,
 ) -> Result<BoxedRsaPrivateKey, Error> {
     if !(MIN_RSA_KEYGEN_BITS..=RsaPolicy::LEGACY.max_bits).contains(&bits) {
         return Err(Error::InvalidLength);
@@ -209,63 +199,5 @@ pub(crate) fn try_generate<R: RngCore + CryptoRng>(
     if !keygen_exponent_ok(bits, &e) {
         return Err(Error::InvalidKey);
     }
-    Ok(generate_unchecked(bits, e, rng, rounds))
-}
-
-/// Key-generation loop after parameter checks.
-fn generate_unchecked<R: RngCore + CryptoRng>(
-    bits: usize,
-    e: BoxedUint,
-    rng: &mut R,
-    rounds: usize,
-) -> BoxedRsaPrivateKey {
-    use crate::bignum::test_support::ct_inverse::inv_mod_ct_boxed;
-    let one = BoxedUint::from_u64(1);
-    // An odd size splits as ⌈bits/2⌉ + ⌊bits/2⌋. With the top two bits of
-    // each prime forced, p·q ≥ (3/4)·2^p_bits · (3/4)·2^q_bits
-    // = (9/16)·2^bits ≥ 2^(bits−1), so `n` still has exactly `bits` bits.
-    // For an even size both are `bits/2`: the FIPS 186-5 construction,
-    // drawing exactly as before.
-    let p_bits = bits.div_ceil(2);
-    let q_bits = bits / 2;
-    loop {
-        let p = super::prime::random_prime_boxed(rng, p_bits, rounds);
-        let q = super::prime::random_prime_boxed(rng, q_bits, rounds);
-        // Redraw decisions are public (only their count is observable).
-        if p.ct_eq(&q).declassify() {
-            continue;
-        }
-        // FIPS 186-5 B.3.1: redraw if |p − q| < 2^(bits/2 − 100), which would
-        // expose the modulus to Fermat factorization. `|p − q| < 2^k` iff its
-        // bit length is ≤ k, so compare bit lengths without materializing the
-        // power. `saturating_sub` keeps the bound total for sub-200-bit toy
-        // sizes (where the threshold collapses to 0 and the check is a no-op
-        // since `p ≠ q`). For an odd size `⌊bits/2⌋` is the bound; there
-        // `p` is a bit longer than `q` with both top bits set, so
-        // `p − q > 2^(q_bits − 1)` and the check always passes.
-        //
-        // Both differences are computed and one is selected, so which
-        // prime is larger never steers a branch or a load, and the bound
-        // is tested as `|p − q| >> k == 0` rather than by scanning the
-        // secret difference for its length.
-        let p_lt_q = crate::ct::Choice::from(p.lt(&q) as u8);
-        let diff = BoxedUint::conditional_select(&q.sub(&p), &p.sub(&q), p_lt_q);
-        if diff
-            .shr_bits(q_bits.saturating_sub(100))
-            .ct_is_zero()
-            .declassify()
-        {
-            continue;
-        }
-        let n = p.mul(&q);
-        // `n` is the public modulus.
-        crate::ct::declassify_val(n.as_limbs());
-        let phi = p.sub(&one).mul(&q.sub(&one));
-        // d = e^-1 mod φ(n), computed without a data-dependent trip
-        // count (`inv_mod_ct_boxed`); retry if e is not coprime to φ -
-        // that outcome is public by nature.
-        if let Some(d) = inv_mod_ct_boxed(&e, &phi).into_public_option() {
-            return BoxedRsaPrivateKey::from_components_with_primes(n, e, d, p, q);
-        }
-    }
+    super::keygen::generate(bits, &e, rng)
 }

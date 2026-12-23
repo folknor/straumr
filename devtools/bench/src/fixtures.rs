@@ -27,9 +27,8 @@
 //!   PKCS#8 DER private key), valid from 2020 to 2100, since a TLS
 //!   handshake checks validity against the system clock.
 //! * `rsa/`: `rsa2048.pem`, a copy of the crate's test key A, and
-//!   `rsa3072.pem` and `rsa4096.pem`, which this generator does not make
-//!   (the crate has no public RSA key generation). Create them once, before
-//!   running the generator, with
+//!   `rsa3072.pem` and `rsa4096.pem`, which come from OpenSSL and not from
+//!   this generator. Create them once, before running the generator, with
 //!
 //!   ```sh
 //!   openssl genrsa -traditional -out devtools/bench/fixtures/rsa/rsa3072.pem 3072

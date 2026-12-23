@@ -1,7 +1,7 @@
 //! Parameterized RSA-PSS signatures.
 use super::private_op::{ambient_salt, salt_from};
 use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, PssHasher, emsa};
-use crate::rng::RngCore;
+use crate::rng::{CryptoRng, RngCore};
 use crate::zeroize::Zeroizing;
 use alloc::{vec, vec::Vec};
 use core::marker::PhantomData;
@@ -43,12 +43,19 @@ impl<S: PssHasher> PssSpec<S> {
 
     /// Sign with a fresh salt. Any-length recovery is verification-only.
     ///
-    /// `rng` also blinds the private operation, so it has to be unpredictable.
+    /// `rng` also blinds the private operation, so it has to be unpredictable:
+    ///
+    /// ```compile_fail,E0277
+    /// use straumr_tls::{hash::Sha256, rng::RngCore, rsa::*};
+    /// fn sign(key: &BoxedRsaPrivateKey, unmarked: &mut impl RngCore) {
+    ///     let _ = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(key, b"m", unmarked);
+    /// }
+    /// ```
     pub fn sign(
         &self,
         key: &BoxedRsaPrivateKey,
         msg: &[u8],
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Vec<u8>, Error> {
         self.sign_blinded(key, msg, rng, |rng| salt_from(rng).map_err(Error::Entropy))
     }
@@ -376,7 +383,7 @@ mod tests {
     /// `usize::MAX` - the sign path then panicked slicing
     /// `em[db_len - s_len..]` and the verify path indexed `db[ps_len]` out of
     /// bounds. Both are reachable from caller-supplied parameters
-    /// (`SaltLen::Fixed`, X.509 `RSASSA-PSS-params`).
+    /// (`PssSalt::Exact`, X.509 `RSASSA-PSS-params`).
     #[test]
     fn oversized_salt_len_errors_instead_of_panicking() {
         let key = rsa_test_key_a();

@@ -4,12 +4,13 @@ use straumr_tls::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use straumr_tls::tls::{ClientConfig, ClientPolicy};
 use straumr_tls::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
+    hash::HashId,
     rng::{OsRng, RngCore},
-    rsa::Ps256Signer,
+    rsa::{Ps256Signer, Ps256Verifier},
     tls::{CertificatePolicy, Identity, ReferenceName, RootCertStore, ServerConfig, ServerPolicy},
     x509::{
-        CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
-        KeyUsageBits as Ku, Time, Validity, extension::*, oid,
+        AnyPublicKey, CertSigner, Certificate, DistinguishedName as Name, Extension,
+        GeneralName as San, KeyUsageBits as Ku, Time, Validity, extension::*, oid,
     },
 };
 
@@ -101,11 +102,61 @@ fn pki_ps256_and_thumbprints() {
                 .is_err()
         );
     }
+    // A JWT client assertion: the key has to be the certificate's, and what it
+    // signed has to verify under that certificate.
+    let signer = Ps256Signer::new(rsa).unwrap();
+    let certify = |key: &CertSigner<'_>| {
+        let name = Name::common_name("client");
+        Certificate::self_signed_general(key, &name, &validity(), 1, false, &[]).unwrap()
+    };
+    let public = AnyPublicKey::Rsa(signer.public_key());
+    let (own, own_pss) = (
+        certify(&CertSigner::Rsa(
+            &BoxedRsaPrivateKey::from_pkcs1_pem(pem).unwrap(),
+        )),
+        certify(&CertSigner::RsaPss(
+            &BoxedRsaPrivateKey::from_pkcs1_pem(pem).unwrap(),
+            HashId::Sha256,
+        )),
+    );
+    let signature = signer.sign(b"header.assertion").unwrap();
+    for cert in [own, own_pss] {
+        assert!(cert.subject_public_key_matches(&public).unwrap());
+        let verifier = Ps256Verifier::new(cert.subject_public_key().unwrap()).unwrap();
+        verifier.verify(b"header.assertion", &signature).unwrap();
+        assert!(verifier.verify(b"other", &signature).is_err());
+    }
     let (cert, _) = Certificate::loopback_server(&validity(), &[]).unwrap();
+    assert!(!cert.subject_public_key_matches(&public).unwrap());
+    assert!(Ps256Verifier::new(cert.subject_public_key().unwrap()).is_err());
     let parsed = Certificate::parse_der(cert.to_der()).unwrap();
     assert_eq!(parsed.sha1_thumbprint(), sha1(cert.to_der()));
     assert_eq!(parsed.sha256_thumbprint(), sha256(cert.to_der()));
     assert!(Certificate::parse_der(&[0x30, 0]).is_err());
+}
+
+/// OpenSSL tests the primes and every component of the keys we generate, the CRT
+/// values included, which our own reader computes anew.
+#[test]
+fn pki_openssl_accepts_generated_rsa_keys() {
+    use straumr_tls::rsa::BoxedRsaPrivateKey;
+    let scratch = straumr_test_support::Scratch::new("rsa-keygen");
+    for bits in [2048, 2049, 3072] {
+        let key = BoxedRsaPrivateKey::try_generate(bits, &mut OsRng).unwrap();
+        assert_eq!(key.modulus().bit_len(), bits);
+        fs::write(scratch.path().join("key.pem"), key.to_pkcs8_pem()).unwrap();
+        let output = straumr_test_support::require_peer("openssl")
+            .current_dir(scratch.path())
+            .args(["rsa", "-in", "key.pem", "-check", "-noout"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("RSA key ok"),
+            "{bits}: {said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 struct Graph {

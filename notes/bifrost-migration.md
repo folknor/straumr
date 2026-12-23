@@ -246,14 +246,21 @@ bifrost needs none of these to compile.
     `serialize_sct_list` and `Sct::{to_bytes, signed_data_for_x509, signed_data_for_precert}`.
     `SctVerification::Malformed`, `DnsSubtree::Invalid`, `HostSubtree::Invalid` and
     `pbkdf2::Error::EmptyOutput` are new.
+  - `PssSpec::sign`, `sign_pkcs1v15_with_rng`, `pbes2::{encrypt, encrypt_pem}` and
+    `to_pkcs8_{der, pem}_encrypted` of the RSA and EC keys need a `CryptoRng`.
+  - `rsa::Ps256Verifier`, `Ps256Signer::{new, public_key}` and its `Debug`, and
+    `BoxedRsaPrivateKey::try_generate`.
   - `HandshakeSigner::is_local`, false unless a signer says otherwise. `Identity::is_external` is
     false for a signer that is local.
   - An empty entry in a chain is `ConfigError::IdentityCertificate` with its index, and no longer
     `IdentityChainEmpty`. `ClientConfig::server_name`. The exporter of TLS 1.3 refuses an empty label.
 - straumr-http: `tls::WrongServerName`, `InvalidRequest::{TraceBody, TraceCredentials}`. A key of
   `Config::addresses` that no URL can have is an invalid setting. An empty body with a
-  `Content-Encoding` is an empty body and no longer an error.
+  `Content-Encoding` is an empty body and no longer an error. An error of making a request, from
+  `Request`, `Multipart` or `resume`, has `dispatch()` `NotSent` and is `unprocessed()`.
+  `From<io::Error>` gives an `Error` that is `unprocessed()` back only as the source of an `Io`.
 - straumr-http-core: `PeerError::ConnectBody`, `UsageError::TraceCredential`,
+  `ServerConn::progress_with`, `PreparedResponse::close`,
   `Response::upgrade_required`, `fields::trace_credential`, and `InvalidState::UpgradeNeeds101Or426`
   in place of `UpgradeNeeds101`. `ClientConn::send_request` refuses a CONNECT with a body.
 - straumr-proxy: `Error::DigestCountExhausted`, `SocksViolation::Reserved`, and
@@ -511,6 +518,10 @@ What changed since, by the old name. The entries themselves are below.
   `ScriptFailure::{Engine, Limit, WorkerStart}`, `Invariant::LoginPlan`.
 - `LoginScheme` is non-exhaustive.
 - `HttpConnector::refusals_as_responses`.
+- `ProxyConnector::with_network`, with `Network`, `Lookup`, `Dial`, `Found`, `NetworkStream` and
+  `SystemNetwork`. A `Network` whose `lookup` says `Found::ByName` and whose `connect` hands out
+  one end of a duplex stream runs the connector of `proxied` as it is, without a socket, in
+  place of the test that reads its `Debug`. `UnsupportedFeature::BlockingStream`.
 - `ResolverBuilder::settings_reader` and `SystemSettings::read` have a `&Cutoff` where they had a
   `Duration`.
 - `Clock`, `Cutoff`, `Sleep`, `SystemClock`, `DialError`, `TlsPeer` and the three SOCKS replies
@@ -561,6 +572,9 @@ What changed since, by the old name. The entries themselves are below.
   exchange are refused.
 - `tls::Identity::{from_pem, from_der}` refuse a chain with a certificate that cannot be read, or
   that is signed with SHA-1 and not self-signed. `IdentityError::field` has its position.
+- `web::Config::on_disconnect` with `web::OnDisconnect::{Ignore, EndReply, EndRequest}`: a quiet
+  source of a reply, and on Tokio a pending handler, can end when the client leaves. `Ignore`,
+  the default, is what was before.
 
 ### straumr-sftp, not used by bifrost
 
@@ -581,3 +595,6 @@ What changed since, by the old name. The entries themselves are below.
 - `SessionOptions::clock` is an `Option<Arc<dyn Clock>>`, and `set_deadline` takes a
   `Duration` where it had an `Option<Instant>`. `Clock` and `Sleep` can be had from here, and
   `tokio::TokioClock`. New `Capability::OpenFileTimes`.
+- `UploadOptions::mode` is an `UploadMode`: `ServerDefault`, `OnCreate(Mode)` or `Exact(Mode)`
+  in place of `None` and `Some(mode)`, which was `Exact`. A new file has `0600` until `Exact` sets
+  its bits, now also in a direct upload.

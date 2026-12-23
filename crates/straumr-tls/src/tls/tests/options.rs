@@ -44,7 +44,7 @@ pub(super) fn ecdsa_key(seed: &[u8]) -> BoxedEcdsaPrivateKey {
 /// A deterministic RSA key of `bits`.
 fn rsa_key(seed: &[u8], bits: usize) -> BoxedRsaPrivateKey {
     let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
-    crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng, 16).unwrap()
+    crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng).unwrap()
 }
 
 /// Self-signed leaf for [`HOST`] over `signer`, as DER.

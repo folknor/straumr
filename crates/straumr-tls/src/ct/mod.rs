@@ -192,11 +192,7 @@ impl ConditionallySelectable for Choice {
 }
 
 #[cfg(test)]
-pub(crate) mod fixtures;
-
-#[cfg(test)]
 mod tests {
-    use super::fixtures::CtOption;
     use super::*;
 
     #[test]
@@ -263,65 +259,5 @@ mod tests {
         let b = Choice::from(0);
         assert!(truthy(Choice::conditional_select(&a, &b, Choice::from(1))));
         assert!(!truthy(Choice::conditional_select(&a, &b, Choice::from(0))));
-    }
-
-    #[test]
-    fn ct_option_basics() {
-        let some = CtOption::new(7u32, Choice::from(1));
-        let none = CtOption::new(7u32, Choice::from(0));
-        assert!(truthy(some.is_some()) && !truthy(some.is_none()));
-        assert!(!truthy(none.is_some()) && truthy(none.is_none()));
-        assert_eq!(some.unwrap_or(99), 7);
-        assert_eq!(none.unwrap_or(99), 99);
-    }
-
-    #[test]
-    fn ct_option_unwrap_and_expect() {
-        let some = CtOption::new(7u32, Choice::from(1));
-        assert_eq!(some.unwrap(), 7);
-        assert_eq!(some.expect("present"), 7);
-    }
-
-    #[test]
-    #[should_panic(expected = "called `CtOption::unwrap` on a `None` value")]
-    fn ct_option_unwrap_none_panics() {
-        let none = CtOption::new(7u32, Choice::from(0));
-        let _ = none.unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "custom message")]
-    fn ct_option_expect_none_panics() {
-        let none = CtOption::new(7u32, Choice::from(0));
-        let _ = none.expect("custom message");
-    }
-
-    #[test]
-    fn ct_option_unwrap_or_else() {
-        let some = CtOption::new(7u32, Choice::from(1));
-        let none = CtOption::new(7u32, Choice::from(0));
-        let mut calls = 0;
-        assert_eq!(
-            some.unwrap_or_else(|| {
-                calls += 1;
-                99
-            }),
-            7
-        );
-        assert_eq!(
-            none.unwrap_or_else(|| {
-                calls += 1;
-                99
-            }),
-            99
-        );
-        // The fallback closure runs in both cases (timing independence).
-        assert_eq!(calls, 2);
-    }
-
-    #[test]
-    fn ct_option_into_option() {
-        assert_eq!(CtOption::new(7u32, Choice::from(1)).into_option(), Some(7));
-        assert_eq!(CtOption::new(7u32, Choice::from(0)).into_option(), None);
     }
 }

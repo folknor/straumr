@@ -1,14 +1,13 @@
-//! RSA keys and PKCS#1 v1.5 and PSS signatures. Key generation is for fixtures.
-#[cfg(test)]
-mod prime;
+//! RSA keys, their generation, and PKCS#1 v1.5 and PSS signatures.
 
 mod codec;
 mod jose;
-pub use jose::Ps256Signer;
+pub use jose::{Ps256Signer, Ps256Verifier};
 mod digest_info;
 #[cfg(test)]
 pub(crate) mod fixtures;
 mod key;
+mod keygen;
 mod private_op;
 // Allocation-free: works entirely in caller-supplied buffers.
 mod emsa;
@@ -67,8 +66,7 @@ impl RsaPolicy {
     };
 
     /// **Insecure.** [`DEFAULT`](Self::DEFAULT) with the modulus floor at
-    /// 256 bits, the smallest size key generation produces, so every key
-    /// this crate can generate can be read back. For interop with legacy
+    /// 256 bits. For interop with legacy
     /// stacks and test suites (PHP's ext/openssl tests use 512-bit keys):
     /// a key this small factors in hours or less.
     pub const LEGACY: Self = Self {
@@ -99,7 +97,7 @@ pub enum Error {
     PrimeCount,
     /// Signing requires a definite PSS salt length.
     InvalidSaltPolicy,
-    /// The signing salt could not be obtained.
+    /// The random source failed, or what it gave was no use.
     Entropy(crate::rng::RngError),
     /// The message (or encoded digest) is too long for the modulus.
     MessageTooLong,
@@ -109,7 +107,8 @@ pub enum Error {
     Verification,
     /// The components of a private key do not fit together. From signing: the
     /// result failed the check with the public exponent, because of that or
-    /// of a fault in the computation, and was not released.
+    /// of a fault in the computation, and was not released. From generating a
+    /// key: the new key did not pass its check.
     InvalidKey,
     /// An encrypted PKCS#8 key was not decrypted, for the reason given.
     Decryption(crate::der::pkcs8::pbes2::Error),
@@ -120,7 +119,7 @@ impl core::fmt::Display for Error {
         let msg = match self {
             Error::Der(_) => "the encoding of the RSA key is invalid",
             Error::InvalidSaltPolicy => "PSS salt recovery is verification-only",
-            Error::Entropy(_) => "no entropy for the RSA signature",
+            Error::Entropy(_) => "no usable randomness for the RSA operation",
             Error::MessageTooLong => "message too long for RSA modulus",
             Error::InvalidLength => "signature length mismatch",
             Error::Verification => "RSA signature verification failed",

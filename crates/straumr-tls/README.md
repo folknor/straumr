@@ -536,9 +536,37 @@ number of zero or a control character in a name.
 Use `Certificate::parse_der` to check structure before reading the issuer,
 subject, SANs, validity, SPKI or SHA-256 and legacy SHA-1 thumbprints.
 `from_der` and `from_pem` only check the outer envelope. Parsing alone
-does not establish trust. For PS256, `x509::Ps256Signer::from_pem` accepts
-unencrypted RSA PKCS#1 or PKCS#8 keys. `from_pkcs8_der` accepts binary
-PKCS#8. Call `sign` on the original message bytes.
+does not establish trust.
+
+For PS256, as in a JWT client assertion, `rsa::Ps256Signer::from_pem` accepts
+unencrypted RSA PKCS#1 or PKCS#8 keys, `from_pkcs8_der` binary PKCS#8, and `new`
+any `rsa::BoxedRsaPrivateKey` of 2048 to 16384 bits with a sound public exponent. `sign` takes the original message bytes.
+`rsa::Ps256Verifier` checks them under the key of a certificate:
+
+```rust
+use straumr_tls::{rsa::{Ps256Signer, Ps256Verifier}, x509::{AnyPublicKey, Certificate}};
+
+fn assertion(
+    key: &str,
+    certificate: &str,
+    input: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let signer = Ps256Signer::from_pem(key)?;
+    let certificate = Certificate::from_pem(certificate)?;
+    let verifier = Ps256Verifier::new(certificate.subject_public_key()?)?;
+    if !certificate.subject_public_key_matches(&AnyPublicKey::Rsa(signer.public_key()))? {
+        return Err("this is the certificate of another key".into());
+    }
+    let signature = signer.sign(input)?;
+    verifier.verify(input, &signature)?;
+    Ok(signature)
+}
+```
+
+`rsa::BoxedRsaPrivateKey::try_generate(bits, &mut OsRng)` makes a new key of 2048 to 8192
+bits. That is slow, and many times slower without optimization. If your tests generate
+keys, have Cargo optimize this crate in the dev profile too, with `opt-level = 2` under
+`[profile.dev.package.straumr-tls]`.
 
 ## Memory allocator
 

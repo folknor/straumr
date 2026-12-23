@@ -1,45 +1,226 @@
 //! JSON Web Signature support.
-use super::{BoxedRsaPrivateKey, Error};
+use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, RsaPolicy, key};
+use super::{Mgf1Scheme, PssSalt, PssSpec};
+use crate::hash::{HashId, Sha256};
 use crate::rng::{CryptoRng, OsRng, RngCore};
-use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
+use crate::x509::{AnyPublicKey, Error as X509Error};
 use alloc::vec::Vec;
 
+/// JOSE PS256: SHA-256, MGF1-SHA256 and a 32-byte salt.
+const PS256: PssSpec<Mgf1Scheme<Sha256>> = PssSpec::new(PssSalt::Digest);
+
+/// The keys for it, on both sides: RFC 7518 §3.5 demands 2048 bits.
+const POLICY: RsaPolicy = RsaPolicy {
+    min_bits: crate::signature_registry::DEFAULT_MIN_RSA_BITS as usize,
+    ..RsaPolicy::DEFAULT
+};
+
 /// JOSE PS256 signing with SHA-256, MGF1-SHA256 and a fresh 32-byte salt.
+///
+/// [`Ps256Verifier`] is the other side. The modulus has 2048 to 16384 bits. For
+/// stricter limits read the key under an [`RsaPolicy`] of your own and pass it to
+/// [`new`](Self::new).
+#[derive(Debug)]
 pub struct Ps256Signer(BoxedRsaPrivateKey);
 
 impl Ps256Signer {
-    const POLICY: super::RsaPolicy = super::RsaPolicy {
-        min_bits: crate::signature_registry::DEFAULT_MIN_RSA_BITS as usize,
-        ..super::RsaPolicy::DEFAULT
-    };
+    /// Signs with `key`, however it was read or made.
+    ///
+    /// Checks the size of the modulus and the public exponent, and not the private
+    /// parts, which the component constructors of [`BoxedRsaPrivateKey`] do not check
+    /// either. A signature that comes out wrong because of them is not returned:
+    /// signing fails with [`Error::InvalidKey`].
+    pub fn new(key: BoxedRsaPrivateKey) -> Result<Self, Error> {
+        key::validate_public_params(key.modulus(), key.exponent(), &POLICY)?;
+        Ok(Self(key))
+    }
 
-    /// Load an unencrypted PKCS#8 or PKCS#1 PEM key.
+    /// Load an unencrypted PKCS#8 or PKCS#1 PEM key. PKCS#8 has to call it
+    /// `rsaEncryption`, also for a certificate that names it `id-RSASSA-PSS`.
     pub fn from_pem(pem: &str) -> Result<Self, Error> {
         let key = if pem
             .trim_start()
             .starts_with("-----BEGIN RSA PRIVATE KEY-----")
         {
-            BoxedRsaPrivateKey::from_pkcs1_pem_with_policy(pem, &Self::POLICY)?
+            BoxedRsaPrivateKey::from_pkcs1_pem_with_policy(pem, &POLICY)?
         } else {
-            BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(pem, &Self::POLICY)?
+            BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(pem, &POLICY)?
         };
         Ok(Self(key))
     }
-    /// Load unencrypted PKCS#8 DER.
+
+    /// Load unencrypted PKCS#8 DER, as [`from_pem`](Self::from_pem).
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        BoxedRsaPrivateKey::from_pkcs8_der_with_policy(der, &Self::POLICY).map(Self)
+        BoxedRsaPrivateKey::from_pkcs8_der_with_policy(der, &POLICY).map(Self)
     }
+
+    /// The public half. As an [`AnyPublicKey::Rsa`] it goes into
+    /// [`Certificate::subject_public_key_matches`](crate::x509::Certificate::subject_public_key_matches),
+    /// which tells whether this is the key of a certificate.
+    pub fn public_key(&self) -> BoxedRsaPublicKey {
+        self.0.public_key()
+    }
+
     /// Sign the original message bytes, e.g. the ASCII JWT signing input.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
         self.sign_with_rng(message, &mut OsRng)
     }
 
-    /// Signs with a caller-supplied cryptographic source for the PSS salt.
+    /// Signs with a caller-supplied cryptographic source for the PSS salt and the
+    /// blinding of the private operation.
     pub fn sign_with_rng(
         &self,
         message: &[u8],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Vec<u8>, Error> {
-        PssSpec::<Mgf1Scheme<crate::hash::Sha256>>::new(PssSalt::Digest).sign(&self.0, message, rng)
+        PS256.sign(&self.0, message, rng)
+    }
+}
+
+/// Verifies JOSE PS256 signatures, as [`Ps256Signer`] makes them, under one key.
+#[derive(Clone, Debug)]
+pub struct Ps256Verifier(BoxedRsaPublicKey);
+
+impl Ps256Verifier {
+    /// Verifies under `key`, such as the
+    /// [`subject_public_key`](crate::x509::Certificate::subject_public_key) of a
+    /// certificate. Whether to trust that certificate, and for this use, is not
+    /// looked at.
+    ///
+    /// # Errors
+    /// * [`X509Error::UnsupportedAlgorithm`] if it is no RSA key, or an
+    ///   `id-RSASSA-PSS` key that is restricted to something other than PS256.
+    /// * [`X509Error::Rsa`] for a modulus outside 2048 to 16384 bits, or a public
+    ///   exponent that is no good.
+    pub fn new(key: AnyPublicKey) -> Result<Self, X509Error> {
+        let key = match key {
+            AnyPublicKey::Rsa(key) => key,
+            AnyPublicKey::RsaPss(key, restriction) if restriction.permits(HashId::Sha256) => key,
+            _ => return Err(X509Error::UnsupportedAlgorithm),
+        };
+        key::validate_public_params(key.modulus(), key.exponent(), &POLICY)?;
+        Ok(Self(key))
+    }
+
+    /// Checks `signature` over the original message bytes. The salt has to have
+    /// exactly 32 bytes (RFC 7518 §3.5).
+    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+        PS256.verify(&self.0, message, signature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bignum::BoxedUint;
+    use crate::hash::Sha384;
+    use crate::test_util::{p384_key, rsa_test_key_a, rsa_test_key_b};
+    use crate::x509::{PssParams, PssRestriction};
+
+    fn small() -> BoxedRsaPrivateKey {
+        let pem = include_str!("../../testdata/rsa512_selfsigned_key.pem");
+        BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(pem, &RsaPolicy::LEGACY).unwrap()
+    }
+
+    #[test]
+    fn a_key_that_is_unfit_makes_no_signer() {
+        let good = rsa_test_key_a();
+        let expected = Error::ModulusBits {
+            bits: 512,
+            policy: POLICY,
+        };
+        assert_eq!(Ps256Signer::new(small()).err(), Some(expected));
+        // Anybody can sign for e = 1.
+        let one = BoxedUint::from_u64(1);
+        let open =
+            BoxedRsaPrivateKey::from_components(good.modulus().clone(), one.clone(), one.clone());
+        assert_eq!(Ps256Signer::new(open).err(), Some(Error::Exponent));
+        // The private half of another key is found out by signing.
+        let mixed = BoxedRsaPrivateKey::from_components(
+            good.modulus().clone(),
+            good.exponent().clone(),
+            rsa_test_key_b().private_exponent().clone(),
+        );
+        let mixed = Ps256Signer::new(mixed).unwrap();
+        assert_eq!(mixed.sign(b"m"), Err(Error::InvalidKey));
+        assert_eq!(
+            Ps256Signer::new(good.clone())
+                .unwrap()
+                .public_key()
+                .modulus(),
+            good.modulus()
+        );
+    }
+
+    #[test]
+    fn a_key_that_is_unfit_makes_no_verifier() {
+        let key = rsa_test_key_a().public_key();
+        let refused = |key| Ps256Verifier::new(key).err();
+        let size = Error::ModulusBits {
+            bits: 512,
+            policy: POLICY,
+        };
+        assert_eq!(
+            refused(AnyPublicKey::Rsa(small().public_key())),
+            Some(X509Error::Rsa(size))
+        );
+        let ec = p384_key(b"ps256").public_key();
+        let unsupported = Some(X509Error::UnsupportedAlgorithm);
+        assert_eq!(refused(AnyPublicKey::Ecdsa(ec)), unsupported);
+
+        let restricted = |salt_len, hash, mgf1_hash| {
+            let mut params = PssParams::for_hash(hash);
+            params.salt_len = salt_len;
+            params.mgf1_hash = mgf1_hash;
+            refused(AnyPublicKey::RsaPss(
+                key.clone(),
+                PssRestriction::Restricted(params),
+            ))
+        };
+        let (sha256, sha384) = (HashId::Sha256, HashId::Sha384);
+        // The restriction names the shortest salt.
+        assert_eq!(restricted(20, sha256, sha256), None);
+        assert_eq!(restricted(32, sha256, sha256), None);
+        assert_eq!(restricted(33, sha256, sha256), unsupported);
+        assert_eq!(restricted(32, sha256, sha384), unsupported);
+        assert_eq!(restricted(32, sha384, sha256), unsupported);
+        let any = AnyPublicKey::RsaPss(key, PssRestriction::Unrestricted);
+        assert_eq!(refused(any), None);
+    }
+
+    #[test]
+    fn only_ps256_verifies() {
+        let key = rsa_test_key_a();
+        let verifier = Ps256Verifier::new(AnyPublicKey::Rsa(key.public_key())).unwrap();
+        let good = Ps256Signer::new(key.clone()).unwrap().sign(b"m").unwrap();
+        assert_eq!(verifier.verify(b"m", &good), Ok(()));
+        assert_eq!(verifier.verify(b"n", &good), Err(Error::Verification));
+        assert_eq!(verifier.verify(b"m", &good[1..]), Err(Error::InvalidLength));
+        let short = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20));
+        let mask = PssSpec::<Mgf1Scheme<Sha256, Sha384>>::new(PssSalt::Digest);
+        for other in [
+            short.sign(&key, b"m", &mut OsRng).unwrap(),
+            mask.sign(&key, b"m", &mut OsRng).unwrap(),
+            key.sign_pkcs1v15::<Sha256>(b"m").unwrap(),
+            Ps256Signer::new(rsa_test_key_b())
+                .unwrap()
+                .sign(b"m")
+                .unwrap(),
+        ] {
+            assert_eq!(verifier.verify(b"m", &other), Err(Error::Verification));
+        }
+    }
+
+    #[test]
+    fn debug_shows_no_key() {
+        let signer = Ps256Signer::new(rsa_test_key_a()).unwrap();
+        let shown = alloc::format!("{signer:?}");
+        assert!(
+            shown.starts_with("Ps256Signer(BoxedRsaPrivateKey {"),
+            "{shown}"
+        );
+        for limb in signer.0.private_exponent().as_limbs() {
+            assert!(!shown.contains(&alloc::format!("{limb}")), "{shown}");
+        }
     }
 }

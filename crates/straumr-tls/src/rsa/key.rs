@@ -18,7 +18,7 @@ use super::private_op::{
 use super::{Error, Pkcs1Digest};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
 use crate::ct::ConstantTimeEq;
-use crate::rng::RngCore;
+use crate::rng::{CryptoRng, RngCore};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// A runtime-sized RSA public key.
@@ -507,7 +507,7 @@ impl BoxedRsaPrivateKey {
     /// [`sign_pkcs1v15`](Self::sign_pkcs1v15) with the blinding salt drawn
     /// from `rng`. The signature is the same; a failing source is
     /// [`Error::Entropy`].
-    pub fn sign_pkcs1v15_with_rng<D: Pkcs1Digest, R: RngCore>(
+    pub fn sign_pkcs1v15_with_rng<D: Pkcs1Digest, R: RngCore + CryptoRng>(
         &self,
         msg: &[u8],
         rng: &mut R,

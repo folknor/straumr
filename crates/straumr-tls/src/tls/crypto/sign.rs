@@ -67,7 +67,7 @@ fn rsa_pss_digest(scheme: SignatureScheme) -> Option<HashId> {
 /// RSA-PSS schemes; the RSAE and PSS families differ only in the SPKI form
 /// the peer requires, not in the signature). [`Error::UnsupportedKeyType`]
 /// for a non-RSA-PSS scheme.
-fn sign_rsa_pss<R: RngCore>(
+fn sign_rsa_pss<R: RngCore + CryptoRng>(
     key: &BoxedRsaPrivateKey,
     scheme: SignatureScheme,
     content: &[u8],
@@ -112,7 +112,7 @@ const RSA_SCHEMES: [SignatureScheme; 9] = [
 /// with a DigestInfo over that hash, RFC 5246 §4.7). PKCS#1 v1.5 signatures
 /// are deterministic; `rng` salts PSS and blinds the private operation of
 /// both. [`Error::UnsupportedKeyType`] for a non-RSA scheme.
-fn sign_rsa_tls12<R: RngCore>(
+fn sign_rsa_tls12<R: RngCore + CryptoRng>(
     key: &BoxedRsaPrivateKey,
     scheme: SignatureScheme,
     content: &[u8],

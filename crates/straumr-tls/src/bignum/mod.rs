@@ -14,9 +14,11 @@ mod boxed;
 mod boxed_montgomery;
 #[cfg(target_arch = "x86_64")]
 mod ifma;
+pub(crate) mod inverse;
 mod modpow;
 mod montgomery;
 mod mul;
+pub(crate) mod prime;
 pub(crate) mod safegcd;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -26,11 +28,6 @@ pub use boxed::BoxedUint;
 pub use boxed_montgomery::BoxedMontModulus;
 pub use montgomery::MontModulus;
 pub use uint::{LIMB_BITS, Limb, Uint};
-#[cfg(test)]
-pub(crate) use uint::{mod_small_limbs, mod_u32_with_recip, recip_u32, trailing_zeros_step};
-// The incremental-sieve window is RSA key generation's alone.
-#[cfg(test)]
-pub(crate) use uint::{SIEVE_MIN_BITS, SIEVE_WINDOW};
 
 /// A borrowed exponent for fixed-window, constant-time exponentiation.
 /// Its storage width and any supplied bit bound must be public.

@@ -48,7 +48,7 @@ use crate::der::{
 };
 use crate::hash::{Sha256, Sha512};
 use crate::kdf::pbkdf2;
-use crate::rng::{RngCore, RngError};
+use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::zeroize::Zeroizing;
 
 /// PBKDF2 pseudorandom function and iteration count for the outer envelope.
@@ -273,7 +273,7 @@ pub fn encrypt(
     pkcs8_der: &[u8],
     password: &[u8],
     params: &Pbes2Params,
-    rng: &mut impl RngCore,
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Vec<u8>, Error> {
     let limits = Pbes2Limits {
         min_iterations: Pbes2Params::MIN_ITERATIONS,
@@ -434,7 +434,7 @@ pub fn encrypt_pem(
     pkcs8_der: &[u8],
     password: &[u8],
     params: &Pbes2Params,
-    rng: &mut impl RngCore,
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<String, Error> {
     Ok(pem_encode(
         PEM_LABEL,
@@ -666,6 +666,7 @@ mod tests {
     #[test]
     fn encrypt_reports_partial_entropy_failure() {
         struct FailsAfter(usize);
+        impl CryptoRng for FailsAfter {}
         impl RngCore for FailsAfter {
             fn fill_bytes(&mut self, _: &mut [u8]) {
                 panic!("encryption must use the fallible interface");

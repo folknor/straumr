@@ -570,7 +570,7 @@ impl BoxedEcdsaPrivateKey {
         &self,
         password: &[u8],
         params: &crate::der::pkcs8::pbes2::Pbes2Params,
-        rng: &mut impl crate::rng::RngCore,
+        rng: &mut (impl crate::rng::RngCore + crate::rng::CryptoRng),
     ) -> Result<Vec<u8>, crate::der::pkcs8::pbes2::Error> {
         let der = Zeroizing::new(self.to_pkcs8_der());
         crate::der::pkcs8::pbes2::encrypt(&der, password, params, rng)
@@ -582,7 +582,7 @@ impl BoxedEcdsaPrivateKey {
         &self,
         password: &[u8],
         params: &crate::der::pkcs8::pbes2::Pbes2Params,
-        rng: &mut impl crate::rng::RngCore,
+        rng: &mut (impl crate::rng::RngCore + crate::rng::CryptoRng),
     ) -> Result<alloc::string::String, crate::der::pkcs8::pbes2::Error> {
         let der = Zeroizing::new(self.to_pkcs8_der());
         crate::der::pkcs8::pbes2::encrypt_pem(&der, password, params, rng)

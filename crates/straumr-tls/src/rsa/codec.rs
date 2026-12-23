@@ -371,7 +371,7 @@ impl BoxedRsaPrivateKey {
         &self,
         password: &[u8],
         params: &crate::der::pkcs8::pbes2::Pbes2Params,
-        rng: &mut impl crate::rng::RngCore,
+        rng: &mut (impl crate::rng::RngCore + crate::rng::CryptoRng),
     ) -> Result<Vec<u8>, crate::der::pkcs8::pbes2::Error> {
         crate::der::pkcs8::pbes2::encrypt(
             &Zeroizing::new(self.to_pkcs8_der()),
@@ -387,7 +387,7 @@ impl BoxedRsaPrivateKey {
         &self,
         password: &[u8],
         params: &crate::der::pkcs8::pbes2::Pbes2Params,
-        rng: &mut impl crate::rng::RngCore,
+        rng: &mut (impl crate::rng::RngCore + crate::rng::CryptoRng),
     ) -> Result<alloc::string::String, crate::der::pkcs8::pbes2::Error> {
         crate::der::pkcs8::pbes2::encrypt_pem(
             &Zeroizing::new(self.to_pkcs8_der()),
