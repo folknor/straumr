@@ -283,17 +283,21 @@ present, permission to sign certificates. A non-issuing anchor pins the
 exact certificate. An explicit pin on a CA-issued leaf bypasses issuer
 discovery and its CRLs. The leaf still needs valid dates, usage and SAN.
 The issuing anchor's own dates are outside the path. CRLs are opt-in per
-issuer. An issuer no configured or stapled CRL names is not checked. Once one
-names it, a usable CRL must decide: signed by the issuer under the policy,
+issuer. An issuer no configured or stapled CRL names is not checked. A CRL names it
+whatever string type, case and spacing the two use, unlike in the path. Once one
+does, a usable CRL must decide: signed by the issuer under the policy,
 current, with a CRL number, from an issuer whose key usage allows CRL
-signing. If none is usable the path fails. An OCSP response has to vouch for
+signing. If none is usable the path fails. A CRL without a `nextUpdate` never stops
+being current, so replace such a list yourself. An OCSP response has to vouch for
 the certificate it is stapled on: signed by its issuer or a responder the
 issuer authorized, whichever the response names as its signer, current, and
 `good`. One without a `nextUpdate` counts for a day. That holds for the leaf and, in TLS 1.3,
 for every intermediate of the path. A path with a response that does not is
 passed over, like one a CRL revokes a certificate of, and the server is refused
 if no other holds. A response counts only on a path that is complete but for it,
-so one on a certificate of no such path decides nothing.
+so one on a certificate of no such path decides nothing. A server that sends none is
+accepted, also if its certificate asks for one with the TLS feature extension
+("must-staple", RFC 7633), which is not evaluated and is refused if critical.
 Pinning a CA-issued leaf leaves nobody to judge its response by. A client whose
 store holds nobody who may issue certificates therefore asks for no responses. With
 others beside the pin it asks, and a response on the pinned leaf then refuses the

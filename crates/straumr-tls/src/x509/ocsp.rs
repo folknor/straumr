@@ -531,14 +531,24 @@ impl OcspResponse {
             .map_err(|_| OcspCheckError::InvalidSignature)
     }
 
+    /// The fields of the `ResponseData` from the `responderID` on. Nobody knows
+    /// what a version other than v1 would mean by them, so that is refused, as
+    /// it is in a certificate and a CRL. DER leaves v1 out, and some spell it.
+    fn response_data(&self) -> Result<Reader<'_>, Error> {
+        let mut data = Reader::new(self.basic_parts()?.tbs).read_sequence()?;
+        if data.peek_tag() == Some(tag::context(0)) {
+            let mut version = Reader::new(data.read_tlv(tag::context(0))?);
+            if version.read_integer_bytes()? != [0] {
+                return Err(Error::Malformed);
+            }
+            version.finish()?;
+        }
+        Ok(data)
+    }
+
     /// Whom the response says signed it.
     fn responder_id(&self) -> Result<ResponderId<'_>, Error> {
-        let p = self.basic_parts()?;
-        let mut outer = Reader::new(p.tbs);
-        let mut td = outer.read_sequence()?;
-        if td.peek_tag() == Some(tag::context(0)) {
-            let _ = td.read_tlv(tag::context(0))?; // version
-        }
+        let mut td = self.response_data()?;
         let (choice, value) = td.read_any()?;
         let mut value = Reader::new(value);
         let id = if choice == tag::context(1) {
@@ -554,13 +564,7 @@ impl OcspResponse {
 
     /// `producedAt` - when the responder generated the response.
     pub fn produced_at(&self) -> Result<Time, Error> {
-        let p = self.basic_parts()?;
-        let mut outer = Reader::new(p.tbs);
-        let mut td = outer.read_sequence()?;
-        // Optional `version [0] EXPLICIT Version DEFAULT v1`.
-        if td.peek_tag() == Some(tag::context(0)) {
-            let _ = td.read_tlv(tag::context(0))?;
-        }
+        let mut td = self.response_data()?;
         // responderID - opaque to producedAt.
         td.read_any()?;
         read_generalized_time(&mut td)
@@ -632,13 +636,8 @@ impl OcspResponse {
 
     /// Iterates the `responses` SEQUENCE OF SingleResponse.
     pub fn responses(&self) -> Result<Vec<OcspSingleResponse>, Error> {
-        let p = self.basic_parts()?;
         let mut out = Vec::new();
-        let mut outer = Reader::new(p.tbs);
-        let mut td = outer.read_sequence()?;
-        if td.peek_tag() == Some(tag::context(0)) {
-            let _ = td.read_tlv(tag::context(0))?;
-        }
+        let mut td = self.response_data()?;
         // responderID
         td.read_any()?;
         // producedAt
@@ -676,12 +675,7 @@ impl OcspResponse {
     /// requested a nonce in their `OCSPRequest` MUST refuse such a response
     /// - see [`Self::check_for_cert_with_nonce`].
     pub fn nonce(&self) -> Result<Option<Vec<u8>>, Error> {
-        let p = self.basic_parts()?;
-        let mut outer = Reader::new(p.tbs);
-        let mut td = outer.read_sequence()?;
-        if td.peek_tag() == Some(tag::context(0)) {
-            let _ = td.read_tlv(tag::context(0))?; // version
-        }
+        let mut td = self.response_data()?;
         td.read_any()?; // responderID
         read_generalized_time(&mut td)?; // producedAt
         td.read_sequence()?; // responses
@@ -2370,6 +2364,46 @@ mod tests {
                     .unwrap_or(OcspCheckError::NonceMissing);
                 assert_eq!(bound.err(), Some(expected));
             }
+        }
+    }
+
+    /// A response of an unknown version says nothing, in whichever part it is
+    /// read. Version 1 may be left out or spelled out.
+    #[test]
+    fn only_version_1_of_a_response_is_read() {
+        let (issuer, leaf, key) = issuer_and_leaf();
+        let at = Time::utc(2026, 1, 1, 0, 0, 0);
+        let plain = OcspResponseBuilder::good(&leaf, &issuer, at.clone(), None)
+            .unwrap()
+            .build_tbs_response_data()
+            .unwrap();
+        let fields = Reader::new(&plain).read_tlv(tag::SEQUENCE).unwrap();
+        let signer = CertSigner::Rsa(&key);
+        let with_version = |version: &[u8]| {
+            let tbs = encode_sequence(&[&encode_context(0, version)[..], fields].concat());
+            let signature = signer.sign(&tbs).unwrap();
+            PreparedOcsp {
+                tbs,
+                algid: signer.algorithm_identifier(),
+                certs: Vec::new(),
+            }
+            .finish(&signature)
+        };
+        let v1 = encode_integer(&[0]);
+        assert_eq!(
+            with_version(&v1).check_for_cert(&leaf, &issuer, &at),
+            Ok(OcspCertStatus::Good)
+        );
+        for version in [encode_integer(&[1]), [&v1[..], &v1].concat(), Vec::new()] {
+            let response = with_version(&version);
+            assert!(matches!(
+                response.check_for_cert(&leaf, &issuer, &at),
+                Err(OcspCheckError::X509(_))
+            ));
+            assert!(response.responses().is_err());
+            assert!(response.produced_at().is_err());
+            assert!(response.nonce().is_err());
+            assert!(response.delegated_responder_cert().is_err());
         }
     }
 

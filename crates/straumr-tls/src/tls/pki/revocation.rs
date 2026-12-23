@@ -1290,6 +1290,63 @@ mod tests {
         .unwrap();
     }
 
+    /// A CRL counts for the certificates of its issuer however it spells that
+    /// name (RFC 5280 §7.1), and has to be signed by it all the same.
+    #[test]
+    fn a_crl_counts_however_it_spells_its_issuer() {
+        use crate::tls::pki::CrlStore;
+        use crate::x509::{CertSigner, CrlBuilder};
+        let (ca_key, other_key) = (rsa_test_key_a(), rsa_test_key_b());
+        let ca_name = DistinguishedName::common_name("CRL Test CA");
+        let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+        let leaf = Certificate::issue(
+            &ca_key,
+            &ca_name,
+            &DistinguishedName::common_name("leaf.example"),
+            &other_key.public_key(),
+            &validity(),
+            42,
+            false,
+        )
+        .unwrap();
+        let mut store = RootCertStore::new();
+        store.add_der(root.to_der().to_vec()).unwrap();
+        let chain = [leaf.to_der().to_vec()];
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let policy = policy();
+        let (ca, other) = (CertSigner::Rsa(&ca_key), CertSigner::Rsa(&other_key));
+        let at_leaf = |reason| Some(Fault::at(reason, 0));
+        for (issuer, signer, serial, expected) in [
+            ("CRL Test CA", &ca, 42, at_leaf(Reason::Revoked)),
+            ("crl  test ca", &ca, 42, at_leaf(Reason::Revoked)),
+            ("crl  test ca", &ca, 43, None),
+            (
+                "crl  test ca",
+                &other,
+                43,
+                at_leaf(Reason::RevocationUndetermined),
+            ),
+            // Another name asks for nothing.
+            ("CRL Test CB", &ca, 42, None),
+        ] {
+            let issuer_name = DistinguishedName::common_name(issuer);
+            let mut list = CrlBuilder::new(&issuer_name, now.clone(), None);
+            list.revoke(&[serial], now.clone(), None);
+            let mut crls = CrlStore::new();
+            crls.add(list.sign(signer).unwrap()).unwrap();
+            let verdict = Verifier::new(
+                &store,
+                &crls,
+                CheckTime::At(&now),
+                &policy,
+                ChainPurpose::Server,
+            )
+            .verify(&chain);
+            let refusal = verdict.err().map(why_err);
+            assert_eq!(refusal, expected, "{issuer} {serial}");
+        }
+    }
+
     /// A CRL outside its `thisUpdate..=nextUpdate` window cannot say whether
     /// the leaf is revoked now, and it is the only CRL for the issuer: the
     /// status is undetermined and the chain fails closed.

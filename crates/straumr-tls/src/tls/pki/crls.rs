@@ -2,7 +2,11 @@
 //!
 //! `CrlStore` is the counterpart to [`super::store::RootCertStore`]: it
 //! holds CRLs as parsed [`CertificateRevocationList`] objects, indexed by
-//! their issuer name (raw DER, RFC 5280 §7.1 byte-exact comparison).
+//! their issuer name. Certificates are linked to their issuers by the exact
+//! encoding of the name, where a difference refuses the path. Here it would
+//! pass over a list and accept what that revokes, so names are compared by
+//! what they say (RFC 5280 §7.1): a CA that was reissued can write its name
+//! with another string type than its older certificates have it.
 //!
 //! Revocation checking is **opt-in per issuer**:
 //!   * If the store has no CRL naming a cert's issuer, nothing asked for
@@ -11,6 +15,8 @@
 //!     signed by an issuer permitted to sign CRLs under the key usage and
 //!     signature policy, current, and carrying a `cRLNumber`. Any usable
 //!     list can establish revocation ([`CertificateRevocationList::is_revoked`]).
+//!     RFC 5280 §5.1.2.5 has every CA state a `nextUpdate` and does not say
+//!     what to make of a list without one. Here it stays current for good.
 //!   * If none of them is usable, the status is undetermined and the path
 //!     fails closed. Only the party that configured or stapled the CRLs can
 //!     cause that, and it already decides whom it trusts.
@@ -22,6 +28,7 @@
 //! (`tls::pki::revocation::check_revocation`).
 
 use super::error::{CertificateReason, StoreError};
+use super::name_constraints::name_key;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -40,14 +47,15 @@ use crate::x509::{CertificateRevocationList, KeyUsage, KeyUsageBit};
 #[derive(Clone, Default)]
 pub struct CrlStore {
     crls: Arc<Vec<StoredCrl>>,
-    /// Indices into `crls` by issuer `Name` DER, in insertion order.
+    /// Indices into `crls` by the [`name_key`] of the issuer, in insertion order.
     by_issuer: Arc<BTreeMap<Vec<u8>, Vec<usize>>>,
 }
 
 #[derive(Clone)]
 struct StoredCrl {
     crl: CertificateRevocationList,
-    issuer_der: Vec<u8>,
+    /// The [`name_key`] of its issuer.
+    issuer: Vec<u8>,
 }
 
 /// The index of an entry within the one store a search uses.
@@ -92,14 +100,14 @@ impl CrlStore {
         crl.check_signature_algid_consistent()
             .map_err(StoreError::CrlAlgorithm)?;
         crl.issuer().map_err(StoreError::CrlIssuer)?;
-        let issuer_der = crl.issuer_der().map_err(StoreError::CrlIssuer)?.to_vec();
-        self.push(StoredCrl { crl, issuer_der });
+        let issuer = name_key(crl.issuer_der().map_err(StoreError::CrlIssuer)?);
+        self.push(StoredCrl { crl, issuer });
         Ok(())
     }
 
     fn push(&mut self, stored: StoredCrl) {
         Arc::make_mut(&mut self.by_issuer)
-            .entry(stored.issuer_der.clone())
+            .entry(stored.issuer.clone())
             .or_default()
             .push(self.crls.len());
         Arc::make_mut(&mut self.crls).push(stored);
@@ -122,14 +130,20 @@ impl CrlStore {
 
     /// Only complete CRLs can enter the store (the parser rejects
     /// delta and issuingDistributionPoint CRLs). A matching issuer name
-    /// therefore requests coverage for every certificate it signed. If
+    /// therefore requests coverage for every certificate it signed, however
+    /// either side spells it. A namesake's list counts for nothing, since the
+    /// key of the issuer has to have signed it. If
     /// keyUsage forbids cRLSign the requested status is undetermined.
     pub(super) fn coverage(
         &self,
         name_der: &[u8],
         usage: KeyUsage,
     ) -> Result<Coverage<impl Iterator<Item = IndexedCrl<'_>>>, CertificateReason> {
-        let Some(indices) = self.by_issuer.get(name_der) else {
+        // Most stores are empty, and then no name needs preparing.
+        if self.is_empty() {
+            return Ok(Coverage::NotRequested);
+        }
+        let Some(indices) = self.by_issuer.get(&name_key(name_der)) else {
             return Ok(Coverage::NotRequested);
         };
         if !usage.permits(KeyUsageBit::CrlSign) {
@@ -211,6 +225,35 @@ mod tests {
             store.coverage(&other, forbidden),
             Ok(Coverage::NotRequested)
         ));
+    }
+
+    /// A list is found under every spelling of its issuer's name, and under no
+    /// other name.
+    #[test]
+    fn lookup_does_not_depend_on_the_spelling_of_a_name() {
+        use crate::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
+        let key = rsa_a();
+        let dn = DistinguishedName::common_name("crl-store-test");
+        let crl = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None)
+            .sign(&CertSigner::Rsa(&key))
+            .unwrap();
+        let mut store = CrlStore::new();
+        store.add(crl).unwrap();
+        for (string, cn, known) in [
+            (tag::UTF8_STRING, "crl-store-test", true),
+            (tag::PRINTABLE_STRING, "crl-store-test", true),
+            (tag::UTF8_STRING, "CRL-Store-Test ", true),
+            (tag::UTF8_STRING, "crl-store-tests", false),
+        ] {
+            let attribute = [
+                oid_tlv(crate::x509::oid::COMMON_NAME),
+                encode_string(string, cn),
+            ];
+            let rdn = encode_tlv(tag::SET, &encode_sequence(&attribute.concat()));
+            let name = encode_sequence(&rdn);
+            let found = store.coverage(&name, KeyUsage::Absent).unwrap();
+            assert_eq!(matches!(found, Coverage::Lists(_)), known, "{cn:?}");
+        }
     }
 
     #[test]

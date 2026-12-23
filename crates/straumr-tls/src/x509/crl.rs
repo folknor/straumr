@@ -235,6 +235,10 @@ impl CrlBuilder {
     /// `cRLNumber` extension, and the chain validator refuses a CRL without
     /// one, so the builder starts at `cRLNumber` 1. Pass the issuer's
     /// persisted counter to [`crl_number`](Self::crl_number) instead.
+    ///
+    /// §5.1.2.5 requires a `nextUpdate` as well. The chain validator takes a
+    /// CRL without one as current for good, so whoever holds an old copy goes
+    /// on accepting what was revoked since. Leave it out for tests only.
     pub fn new(issuer: &DistinguishedName, this_update: Time, next_update: Option<Time>) -> Self {
         CrlBuilder {
             issuer_der: issuer.to_der(),

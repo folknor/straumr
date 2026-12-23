@@ -389,7 +389,9 @@ pub fn serialize_sct_list(scts: &[Sct]) -> Result<Vec<u8>, Error> {
 }
 
 fn wire_len(len: usize) -> Result<[u8; 2], Error> {
-    Ok(u16::try_from(len).map_err(|_| Error::Malformed)?.to_be_bytes())
+    Ok(u16::try_from(len)
+        .map_err(|_| Error::Malformed)?
+        .to_be_bytes())
 }
 
 /// Reconstructs a precertificate's `TBSCertificate` per RFC 6962 §3.2: the
@@ -957,7 +959,10 @@ mod tests {
     #[test]
     fn embedded_precert_sct_accepts_and_rejects() {
         let (issuer, leaf) = issue_issuer_and_leaf();
-        assert_eq!(verify_embedded_scts(&leaf, &issuer, &[], 0), Ok((vec![], 0)));
+        assert_eq!(
+            verify_embedded_scts(&leaf, &issuer, &[], 0),
+            Ok((vec![], 0))
+        );
         let issuer_spki = issuer.spki_der().unwrap().to_vec();
         // The reconstructed precert TBS is the leaf's TBS with poison + SCT
         // removed. The leaf has neither yet, so reconstruction returns its TBS.

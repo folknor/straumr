@@ -444,6 +444,8 @@ fn uri_excluded_hit(uri: &str, base: &HostSubtree) -> bool {
 /// A prepared attribute. An undefined comparison still requires equal OIDs.
 struct Attribute<'a> {
     oid: &'a [u8],
+    /// The value as encoded, the whole element.
+    der: &'a [u8],
     value: Option<String>,
 }
 
@@ -463,10 +465,12 @@ fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
         while !set.is_empty() {
             let mut atv = set.read_sequence().ok()?;
             let ty = atv.read_oid().ok()?;
-            let (t, v) = atv.read_any().ok()?;
+            let der = atv.read_element().ok()?;
             atv.finish().ok()?;
+            let (t, v) = crate::der::Reader::new(der).read_any().ok()?;
             atvs.push(Attribute {
                 oid: ty,
+                der,
                 value: crate::x509::decode_directory_string(t, v)
                     .ok()
                     .and_then(|s| normalize_dir_string(&s)),
@@ -478,6 +482,34 @@ fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
         out.push(atvs);
     }
     Some(out)
+}
+
+/// The same bytes for two DER `Name`s exactly if RFC 5280 §7.1 makes them one
+/// name: the same RDNs in the same order, each with the same attributes in any
+/// order, whatever string type, case and spacing their values are written in.
+/// A value that cannot be compared stands for its own encoding alone, and so do
+/// bytes that are no `Name`.
+pub(super) fn name_key(name_der: &[u8]) -> Vec<u8> {
+    use crate::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
+    let Some(rdns) = dn_rdns(name_der) else {
+        return name_der.to_vec();
+    };
+    let mut key = Vec::with_capacity(name_der.len());
+    for rdn in &rdns {
+        let mut attributes: Vec<Vec<u8>> = rdn
+            .iter()
+            .map(|attribute| {
+                let value = match &attribute.value {
+                    Some(text) => encode_string(tag::UTF8_STRING, text),
+                    None => attribute.der.to_vec(),
+                };
+                encode_sequence(&[encode_oid(attribute.oid), value].concat())
+            })
+            .collect();
+        attributes.sort_unstable();
+        key.extend_from_slice(&encode_tlv(tag::SET, &attributes.concat()));
+    }
+    encode_sequence(&key)
 }
 
 /// The form in which two spellings of one value are the same string: RFC 5280
@@ -2627,6 +2659,60 @@ mod tests {
         }
     }
 
+    /// Two names have one key if they are one name, however they are written, and
+    /// a value that nobody can compare is only ever itself.
+    #[test]
+    fn one_name_has_one_key() {
+        use crate::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
+        let name = |country: &str, t: u8, org: &str| {
+            raw_name(&[
+                (oid::COUNTRY, tag::PRINTABLE_STRING, country),
+                (oid::ORGANIZATION, t, org),
+            ])
+        };
+        let corp = name("US", tag::UTF8_STRING, "Corp CA");
+        for same in [
+            name("US", tag::PRINTABLE_STRING, "Corp CA"),
+            name("us", tag::UTF8_STRING, "CORP CA"),
+            name("US", tag::IA5_STRING, " corp   ca "),
+        ] {
+            assert_ne!(same, corp);
+            assert_eq!(name_key(&same), name_key(&corp));
+        }
+        for other in [
+            name("US", tag::UTF8_STRING, "Corp CB"),
+            name("US", tag::UTF8_STRING, "CorpCA"),
+            name("SE", tag::UTF8_STRING, "Corp CA"),
+            raw_name(&[(oid::ORGANIZATION, tag::UTF8_STRING, "Corp CA")]),
+            // The order of the RDNs is part of a name.
+            raw_name(&[
+                (oid::ORGANIZATION, tag::UTF8_STRING, "Corp CA"),
+                (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
+            ]),
+            raw_name(&[]),
+        ] {
+            assert_ne!(name_key(&other), name_key(&corp));
+        }
+
+        // The order within an RDN is not, and follows the encoding.
+        let pair = |values: [(&[u64], &str); 2]| {
+            let set = values.map(|(o, v)| {
+                encode_sequence(&[oid_tlv(o), encode_string(tag::UTF8_STRING, v)].concat())
+            });
+            encode_sequence(&encode_tlv(tag::SET, &set.concat()))
+        };
+        let (cn, org) = ((oid::COMMON_NAME, "Corp"), (oid::ORGANIZATION, "CA"));
+        assert_eq!(name_key(&pair([cn, org])), name_key(&pair([org, cn])));
+        let swapped = [(oid::COMMON_NAME, "CA"), (oid::ORGANIZATION, "Corp")];
+        assert_ne!(name_key(&pair([cn, org])), name_key(&pair(swapped)));
+
+        let lost = |s| name("US", tag::UTF8_STRING, s);
+        assert_eq!(name_key(&lost("\u{e000}")), name_key(&lost("\u{e000}")));
+        assert_ne!(name_key(&lost("\u{e000}")), name_key(&lost("\u{e001}")));
+        assert_ne!(name_key(&lost("\u{e000}")), name_key(&lost("")));
+        assert_eq!(name_key(&[1, 2, 3]), [1, 2, 3]);
+    }
+
     /// One attribute that cannot be compared stands for one other, and not for
     /// two. What a CA can put into an RDN costs no search through all orders.
     #[test]
@@ -2636,6 +2722,7 @@ mod tests {
                 let (oid, value) = v.split_at(1);
                 Attribute {
                     oid: oid.as_bytes(),
+                    der: &[],
                     value: (value != "?").then(|| value.into()),
                 }
             };
