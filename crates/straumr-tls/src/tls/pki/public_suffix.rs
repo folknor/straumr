@@ -47,6 +47,22 @@ pub fn is_public_suffix(name: &str) -> bool {
     }
 }
 
+/// Whether an exception rule names `name` (ASCII, any case, no trailing dot).
+/// Its public suffix is then its parent (`kawasaki.jp` for
+/// `city.kawasaki.jp`), which [`is_public_suffix`] cannot tell when it is asked
+/// about the parent alone: only a wildcard below that is on the list.
+#[cfg(feature = "public-suffix")]
+pub(super) fn is_exception(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    list::EXCEPTION.binary_search(&name.as_str()).is_ok()
+}
+
+/// Without the list there are no exceptions to know of.
+#[cfg(not(feature = "public-suffix"))]
+pub(super) fn is_exception(_name: &str) -> bool {
+    false
+}
+
 /// Without the list, only the implicit `*` rule: a single label is a public
 /// suffix, any longer name is not. See the module docs for what this loses.
 #[cfg(not(feature = "public-suffix"))]

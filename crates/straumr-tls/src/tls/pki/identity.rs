@@ -78,7 +78,9 @@ pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
         // Refuse a wildcard over a public suffix (CA/B Forum BR §3.2.2.6),
         // as browsers do: `*.com` and `*.co.uk` cover nothing. The host
         // must not be a public suffix either, which catches the children
-        // of a PSL wildcard rule (`*.kawasaki.jp` over `foo.kawasaki.jp`).
+        // of a PSL wildcard rule (`*.kawasaki.jp` over `foo.kawasaki.jp`),
+        // and not an exception to one: the public suffix of
+        // `city.kawasaki.jp` is `kawasaki.jp`, the wildcard's remainder.
         // Together these are Chromium's rule: the host's registry, ICANN
         // section only, must be shorter than the wildcard's remainder.
         match host.split_once('.') {
@@ -88,6 +90,7 @@ pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
                     && rest.eq_ignore_ascii_case(suffix)
                     && !is_public_suffix(suffix)
                     && !is_public_suffix(host)
+                    && !public_suffix::is_exception(host)
             }
             None => false,
         }
@@ -282,6 +285,7 @@ mod tests {
             ("*.co.uk", "example.co.uk"),
             ("*.CO.UK", "Example.co.uk"),
             ("*.kawasaki.jp", "foo.kawasaki.jp"),
+            ("*.kawasaki.jp", "City.kawasaki.jp"),
         ] {
             assert_eq!(
                 dns_name_matches(pattern, host),
@@ -293,6 +297,7 @@ mod tests {
             ("*.example.co.uk", "www.example.co.uk"),
             ("*.example.com", "www.example.com"),
             ("*.city.kawasaki.jp", "www.city.kawasaki.jp"),
+            ("city.kawasaki.jp", "city.kawasaki.jp"),
             ("*.github.io", "user.github.io"),
             ("example.co.uk", "example.co.uk"),
         ] {

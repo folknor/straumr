@@ -112,7 +112,9 @@ impl RootCertStore {
     /// directoryName) and, for the forms it cannot (otherName, x400Address,
     /// ediPartyName, registeredID), the same fail-closed rule as for an
     /// in-chain CA: a subordinate certificate presenting a name of such a
-    /// form is refused. Because an admin installing a constrained root does
+    /// form is refused. A subtree of a form it does evaluate that is no domain,
+    /// host or mailbox (`*.example.com`, `@example.com`) permits no name of that
+    /// form, or excludes them all. Because an admin installing a constrained root does
     /// so deliberately, a root whose `nameConstraints` extension does not
     /// parse is rejected rather than added with its constraints silently
     /// ignored.

@@ -1,7 +1,6 @@
 //! RFC 5280 name constraint evaluation on the selected path.
 use super::error::{CertificateReason, NameForm, PathLimit};
-use crate::ident::looks_like_ip_literal;
-use crate::ident::{ReferenceName, strip_trailing_dot};
+use crate::ident::{ReferenceName, is_plain_host, looks_like_ip_literal, strip_trailing_dot};
 #[cfg(test)]
 use crate::tls::Error;
 use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, IpSubtree, SanIp, cert::CertFields};
@@ -55,9 +54,13 @@ pub(super) fn check_names(
 ///     a path. Hostname authentication always requires a SAN.
 ///   * iPAddress - the SAN iPAddress entries.
 ///   * rfc822Name - the SAN rfc822Name entries, or, when there are none, the
-///     PKCS#9 `emailAddress` attributes of the subject DN (§4.2.1.10).
+///     PKCS#9 `emailAddress` attributes of the subject DN (§4.2.1.10). Under
+///     any constraint of this form, permitted or excluded, an address whose
+///     host is not one in ASCII is refused.
 ///   * uniformResourceIdentifier - the SAN URI entries; the constraint
-///     applies to each URI's host component ([`uri_in_subtree`]).
+///     applies to each URI's host component ([`uri_in_subtree`]). Under any
+///     constraint of this form, permitted or excluded, a URI without a host
+///     name must be refused (§4.2.1.10, [`uri_names_host`]).
 ///   * directoryName - the subject DN (unless empty) plus every SAN
 ///     directoryName entry, matched by RDN prefix ([`dn_in_subtree`]).
 ///   * otherName / x400Address / ediPartyName / registeredID - forms this
@@ -70,6 +73,10 @@ pub(super) fn check_names(
 /// A dNSName wildcard SAN is treated as the subtree it spans when tested
 /// against excluded subtrees (see the body); the permitted direction needs
 /// no such treatment.
+///
+/// A constraint that is no domain, host or mailbox ([`DnsSubtree::Invalid`],
+/// [`HostSubtree::Invalid`]) says nothing about which names were meant. It
+/// excludes every name of its form, or permits none.
 ///
 /// Beyond the RFC, a *leaf* with no subjectAltName extension and no
 /// DNS-plausible CN - nothing `verify_hostname` could ever match - is
@@ -141,9 +148,10 @@ fn enforce_constraints_on_cert(
     // wildcard is permitted only when its literal suffix already sits inside
     // a permitted base, which is the conservative answer.
     let excluded_dns_hit = |name: &str, base: &DnsSubtree| {
-        dns_in_subtree(name, base)
+        matches!(base, DnsSubtree::Invalid)
+            || dns_in_subtree(name, base)
             || name.strip_prefix("*.").is_some_and(|apex| match base {
-                DnsSubtree::Any => true,
+                DnsSubtree::Any | DnsSubtree::Invalid => true,
                 DnsSubtree::Domain(domain) | DnsSubtree::Subdomains(domain) => {
                     domain_or_below(domain, strip_trailing_dot(apex))
                 }
@@ -157,14 +165,25 @@ fn enforce_constraints_on_cert(
             return Err(CertificateReason::NameConstraint(NameForm::Unsupported));
         }
 
+        // A subject attribute can hold any character. `ReferenceName` maps some
+        // to ASCII, and the comparison below would not: the mailbox of an
+        // excluded host could be spelled so that it is not found.
         if (!nc.permitted.email.is_empty() || !nc.excluded.email.is_empty())
             && emails.clone().any(|e| {
                 e.split_once('@').is_none_or(|(user, host)| {
-                    user.is_empty() || host.contains('@') || ReferenceName::parse(host).is_none()
+                    user.is_empty()
+                        || host.contains('@')
+                        || !host.is_ascii()
+                        || ReferenceName::parse(host).is_none()
                 })
             })
         {
             return Err(CertificateReason::NameConstraint(NameForm::Email));
+        }
+        if (!nc.permitted.uri.is_empty() || !nc.excluded.uri.is_empty())
+            && !uris.iter().all(|uri| uri_names_host(uri))
+        {
+            return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
 
         // Excluded subtrees: any match in any in-scope CA is fatal.
@@ -183,7 +202,7 @@ fn enforce_constraints_on_cert(
         }
         if emails
             .clone()
-            .any(|n| ex.email.iter().any(|b| email_in_subtree(n, b)))
+            .any(|n| ex.email.iter().any(|b| email_excluded_hit(n, b)))
         {
             return Err(CertificateReason::NameConstraint(NameForm::Email));
         }
@@ -260,6 +279,7 @@ fn dns_in_subtree(name: &str, base: &DnsSubtree) -> bool {
         DnsSubtree::Any => true,
         DnsSubtree::Domain(domain) => domain_or_below(name, domain),
         DnsSubtree::Subdomains(suffix) => ends_with_ascii(name, suffix),
+        DnsSubtree::Invalid => false,
     }
 }
 
@@ -302,6 +322,7 @@ fn host_in_subtree(host: &str, base: &HostSubtree) -> bool {
         HostSubtree::Subdomains(suffix) => {
             host.len() > suffix.len() && ends_with_ascii(host, suffix)
         }
+        HostSubtree::Invalid => false,
     }
 }
 
@@ -324,6 +345,12 @@ fn email_in_subtree(mailbox: &str, base: &EmailSubtree) -> bool {
         } => local == user && strip_trailing_dot(domain).eq_ignore_ascii_case(host),
         EmailSubtree::Host(base) => host_in_subtree(domain, base),
     }
+}
+
+/// Whether `mailbox` falls within the `excluded` rfc822Name subtree `base`,
+/// which excludes every mailbox if it cannot be read.
+fn email_excluded_hit(mailbox: &str, base: &EmailSubtree) -> bool {
+    matches!(base, EmailSubtree::Host(HostSubtree::Invalid)) || email_in_subtree(mailbox, base)
 }
 
 /// The host component of `uri` (`scheme://[userinfo@]host[:port]/...`), or
@@ -368,6 +395,19 @@ fn uri_host(uri: &str, backslash_ends_authority: bool) -> Option<&str> {
     Some(host)
 }
 
+/// Whether `uri` has a host name that a URI subtree can be compared with, in
+/// both readings of [`uri_host`]. RFC 5280 §4.2.1.10: under a URI constraint a
+/// URI without an authority, or with an IP address in it, MUST be refused. A
+/// host in another spelling (`victim%2eexample`) would escape an excluded
+/// subtree just the same. A single label counts as a name, as in the trust
+/// domains of SPIFFE.
+fn uri_names_host(uri: &str) -> bool {
+    [true, false].into_iter().all(|backslash_ends_authority| {
+        uri_host(uri, backslash_ends_authority)
+            .is_some_and(|host| is_plain_host(strip_trailing_dot(host)))
+    })
+}
+
 /// True if the host component of `uri` falls within the URI subtree `base`
 /// (a host or leading-dot domain, [`host_in_subtree`]). A URI with no host
 /// name component ([`uri_host`]) matches no subtree. Used for `permitted`
@@ -381,9 +421,11 @@ fn uri_in_subtree(uri: &str, base: &HostSubtree) -> bool {
 /// Whether `uri` falls within the `excluded` URI subtree `base`. Fails
 /// closed: it is a hit when *either* reading of an ambiguous (`\`-bearing)
 /// authority falls within `base` (see [`uri_host`]); without a backslash the
-/// two readings coincide and this is [`uri_in_subtree`].
+/// two readings coincide and this is [`uri_in_subtree`]. A `base` that cannot
+/// be read excludes every URI.
 fn uri_excluded_hit(uri: &str, base: &HostSubtree) -> bool {
-    uri_host(uri, true).is_some_and(|host| host_in_subtree(host, base))
+    matches!(base, HostSubtree::Invalid)
+        || uri_host(uri, true).is_some_and(|host| host_in_subtree(host, base))
         || uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
 }
 
@@ -2082,12 +2124,13 @@ mod tests {
         );
     }
 
-    /// A URI whose host is an IP address, or which has no host at all,
-    /// falls within no host-name subtree: refused under a permitted list,
-    /// untouched by an excluded one.
+    /// RFC 5280 §4.2.1.10: under a URI constraint, permitted or excluded, a URI
+    /// whose host is an IP address, or which has no host at all, MUST be
+    /// refused. So is one whose host is spelled in a way that the comparison
+    /// cannot see through. Without a URI constraint nothing is asked of it.
     #[test]
-    fn nc_uri_without_host_name_matches_no_subtree() {
-        use crate::x509::GeneralName::Uri;
+    fn nc_uri_without_host_name_is_refused_under_any_uri_constraint() {
+        use crate::x509::GeneralName::{Dns, Uri};
         let cn = DistinguishedName::common_name("svc");
         for uri in [
             "https://10.0.0.1/",
@@ -2096,6 +2139,12 @@ mod tests {
             "urn:example:foo",
             "https:///nohost",
             "//example.com/no-scheme",
+            "https:example.com/",
+            "https:/example.com/",
+            "https:\\\\example.com/",
+            "https://example%2ecom/",
+            "https://example.com../",
+            "https://other.example\\x/",
         ] {
             let pm = nc_ext(&[Uri("example.com".into())], &[], true);
             assert_eq!(
@@ -2104,8 +2153,121 @@ mod tests {
                 "permitted: {uri}"
             );
             let ex = nc_ext(&[], &[Uri("example.com".into())], true);
-            leaf_under(ex, &cn, &[Uri(uri.into())])
-                .unwrap_or_else(|e| panic!("excluded: {uri}: {e:?}"));
+            assert_eq!(
+                why(leaf_under(ex, &cn, &[Uri(uri.into())])),
+                Fault::at(Reason::NameConstraint(NameForm::Uri), 0),
+                "excluded: {uri}"
+            );
+            let other = nc_ext(&[], &[Dns("example.com".into())], true);
+            leaf_under(other, &cn, &[Uri(uri.into())])
+                .unwrap_or_else(|e| panic!("unconstrained: {uri}: {e:?}"));
+        }
+        // A single label, and one that no host on the Internet has.
+        for uri in ["spiffe://prod/ns/a", "spiffe://trust_domain.example/a"] {
+            let ex = nc_ext(&[], &[Uri("example.com".into())], true);
+            leaf_under(ex, &cn, &[Uri(uri.into())]).unwrap();
+        }
+    }
+
+    /// Regression: an excluded subtree that is no domain, host or mailbox was
+    /// compared as text, matched nothing and so excluded nothing.
+    #[test]
+    fn nc_invalid_constraint_excludes_all_names_of_its_form_and_permits_none() {
+        use crate::x509::GeneralName::{Dns, Email, Uri};
+        let cn = DistinguishedName::common_name("leaf");
+        let dns = Dns("host.victim.example".into());
+        let email = Email("a@host.victim.example".into());
+        let uri = Uri("https://host.victim.example/".into());
+        let cases = [
+            (Dns("*.victim.example".into()), &dns, &email, NameForm::Dns),
+            (Dns(".".into()), &dns, &email, NameForm::Dns),
+            (Dns("..victim.example".into()), &dns, &email, NameForm::Dns),
+            (Dns("victim.example..".into()), &dns, &email, NameForm::Dns),
+            (Dns("victim.example ".into()), &dns, &email, NameForm::Dns),
+            (Email(String::new()), &email, &dns, NameForm::Email),
+            (
+                Email("@victim.example".into()),
+                &email,
+                &dns,
+                NameForm::Email,
+            ),
+            (
+                Email("*.victim.example".into()),
+                &email,
+                &dns,
+                NameForm::Email,
+            ),
+            (
+                Email("a@.victim.example".into()),
+                &email,
+                &dns,
+                NameForm::Email,
+            ),
+            (
+                Email("a@b@victim.example".into()),
+                &email,
+                &dns,
+                NameForm::Email,
+            ),
+            (Uri(String::new()), &uri, &dns, NameForm::Uri),
+            (
+                Uri("https://victim.example".into()),
+                &uri,
+                &dns,
+                NameForm::Uri,
+            ),
+            (Uri("*.victim.example".into()), &uri, &dns, NameForm::Uri),
+        ];
+        let none: &[crate::x509::GeneralName] = &[];
+        for (base, name, other, form) in cases {
+            let one = core::slice::from_ref(&base);
+            for (permitted, excluded) in [(none, one), (one, none)] {
+                assert_eq!(
+                    why(leaf_under(
+                        nc_ext(permitted, excluded, true),
+                        &cn,
+                        core::slice::from_ref(name)
+                    )),
+                    Fault::at(Reason::NameConstraint(form), 0),
+                    "{base:?}"
+                );
+                // Names of another form are none of its business.
+                leaf_under(
+                    nc_ext(permitted, excluded, true),
+                    &cn,
+                    core::slice::from_ref(other),
+                )
+                .unwrap_or_else(|e| panic!("{base:?}: {e:?}"));
+            }
+        }
+    }
+
+    /// Regression: the host of an `emailAddress` in the subject was checked in
+    /// its ASCII form and compared as it was, so other characters for the same
+    /// host escaped an excluded subtree.
+    #[test]
+    fn nc_non_ascii_mail_host_cannot_escape_excluded_subtree() {
+        use crate::x509::GeneralName::{Dns, Email};
+        for (excluded, host) in [
+            ("victim.example", "\u{ff56}ictim.example"),
+            ("xn--bcher-kva.example", "b\u{fc}cher.example"),
+        ] {
+            assert_eq!(
+                ReferenceName::parse(host),
+                ReferenceName::parse(excluded),
+                "{host}"
+            );
+            let subject = DistinguishedName::common_name("leaf")
+                .with_email_address(&alloc::format!("a@{host}"));
+            assert_eq!(
+                why(leaf_under(
+                    nc_ext(&[], &[Email(excluded.into())], true),
+                    &subject,
+                    &[Dns("host.example".into())]
+                )),
+                Fault::at(Reason::NameConstraint(NameForm::Email), 0),
+                "{host}"
+            );
         }
     }
 

@@ -580,7 +580,9 @@ impl Certificate {
         let mut out: Option<Vec<PolicyOid>> = None;
         self.walk_extensions(|id, _, value| {
             if id == oid::CERTIFICATE_POLICIES {
-                out = Some(parse_certificate_policies(value)?);
+                // Whoever only reads the policies does not act on the
+                // extension. Path validation refuses what it cannot process.
+                out = Some(parse_certificate_policies(value, false)?);
             }
             Ok(())
         })?;
@@ -920,7 +922,13 @@ fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
     })
 }
 
-fn parse_certificate_policies(value: &[u8]) -> Result<Vec<PolicyOid>, Error> {
+/// RFC 5280 §4.2.1.4: whoever cannot interpret a `critical` extension,
+/// qualifiers included, MUST reject the certificate. The RFC defines two
+/// qualifiers, which ask nothing of path validation: a pointer to a practice
+/// statement and a notice to display. Any other is refused then.
+fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<PolicyOid>, Error> {
+    // id-qt-cps and id-qt-unotice.
+    const QUALIFIERS: [&[u64]; 2] = [&[1, 3, 6, 1, 5, 5, 7, 2, 1], &[1, 3, 6, 1, 5, 5, 7, 2, 2]];
     let mut oids = Vec::new();
     let mut r = Reader::new(value);
     let mut seq = r.read_sequence()?;
@@ -954,7 +962,10 @@ fn parse_certificate_policies(value: &[u8]) -> Result<Vec<PolicyOid>, Error> {
             }
             while !qualifiers.is_empty() {
                 let mut qualifier = qualifiers.read_sequence()?;
-                parse_oid(qualifier.read_oid()?)?;
+                let id = parse_oid(qualifier.read_oid()?)?;
+                if critical && !QUALIFIERS.contains(&id.as_slice()) {
+                    return Err(Error::Malformed);
+                }
                 qualifier.read_element()?;
                 qualifier.finish()?;
             }

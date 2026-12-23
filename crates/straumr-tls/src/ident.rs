@@ -118,3 +118,16 @@ pub(crate) fn has_empty_dns_label(s: &str) -> bool {
     let s = s.strip_suffix('.').unwrap_or(s);
     s.split('.').any(str::is_empty)
 }
+
+/// True if `s` can be compared with a host name as it stands: labels of ASCII
+/// letters, digits, `-` and `_`, none of them empty. Anything else (`%2e`, a
+/// wildcard, a URL, a letter outside ASCII) may denote a host that a comparison
+/// of the text does not find. A trailing dot is for the caller to strip.
+pub(crate) fn is_plain_host(s: &str) -> bool {
+    s.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
+}

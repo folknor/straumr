@@ -71,10 +71,20 @@ impl FromIterator<GeneralNameForm> for GeneralNameForms {
 /// A dNSName constraint includes the apex unless it starts with a dot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DnsSubtree {
+    /// The empty constraint, which every DNS name is within.
     Any,
     Domain(String),
     /// The suffix includes its leading label separator.
     Subdomains(String),
+    /// It is no domain, such as `*.example.com`, so what the CA meant is not
+    /// known. As a permitted subtree it admits no DNS name, as an excluded one
+    /// it refuses them all.
+    Invalid,
+}
+
+/// Whether a constraint, its trailing dot stripped, is a host or a domain.
+fn is_domain(value: &str) -> bool {
+    crate::ident::is_plain_host(value.strip_prefix('.').unwrap_or(value))
 }
 
 impl From<&str> for DnsSubtree {
@@ -82,6 +92,8 @@ impl From<&str> for DnsSubtree {
         let value = crate::ident::strip_trailing_dot(value);
         if value.is_empty() {
             Self::Any
+        } else if !is_domain(value) {
+            Self::Invalid
         } else if value.starts_with('.') {
             Self::Subdomains(value.into())
         } else {
@@ -96,12 +108,18 @@ pub enum HostSubtree {
     Exact(String),
     /// The suffix includes its leading label separator.
     Subdomains(String),
+    /// It is neither a host nor a domain, such as a whole URL or nothing at all,
+    /// so what the CA meant is not known. As a permitted subtree it admits no
+    /// name of its form, as an excluded one it refuses them all.
+    Invalid,
 }
 
 impl From<&str> for HostSubtree {
     fn from(value: &str) -> Self {
         let value = crate::ident::strip_trailing_dot(value);
-        if value.starts_with('.') {
+        if !is_domain(value) {
+            Self::Invalid
+        } else if value.starts_with('.') {
             Self::Subdomains(value.into())
         } else {
             Self::Exact(value.into())
@@ -109,6 +127,8 @@ impl From<&str> for HostSubtree {
     }
 }
 
+/// What is neither a mailbox nor a host or domain, such as `@example.com`, is
+/// `Host(HostSubtree::Invalid)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmailSubtree {
     Mailbox { local: String, domain: String },
@@ -117,12 +137,16 @@ pub enum EmailSubtree {
 
 impl From<&str> for EmailSubtree {
     fn from(value: &str) -> Self {
-        match value.rsplit_once('@') {
-            Some((local, domain)) => Self::Mailbox {
-                local: local.into(),
-                domain: crate::ident::strip_trailing_dot(domain).into(),
-            },
-            None => Self::Host(value.into()),
+        let Some((local, domain)) = value.rsplit_once('@') else {
+            return Self::Host(value.into());
+        };
+        let domain = crate::ident::strip_trailing_dot(domain);
+        if local.is_empty() || local.contains('@') || !crate::ident::is_plain_host(domain) {
+            return Self::Host(HostSubtree::Invalid);
+        }
+        Self::Mailbox {
+            local: local.into(),
+            domain: domain.into(),
         }
     }
 }
@@ -174,9 +198,10 @@ pub struct NameSubtrees {
     pub email: Vec<EmailSubtree>,
     pub uri: Vec<HostSubtree>,
     /// directoryName subtrees as the raw DER `Name` TLV. A subtree matches
-    /// a distinguished name when its RDN sequence is a prefix of the name's
-    /// (RFC 5280 §7.1, each RDN compared byte-for-byte, as the crate does
-    /// for issuer/subject chaining). An empty `Name` is a prefix of every
+    /// a distinguished name when its RDN sequence is a prefix of the name's.
+    /// Values are compared without regard to string type, case and runs of
+    /// whitespace (RFC 5280 §7.1), unlike issuer and subject in chaining,
+    /// which have to be the same bytes. An empty `Name` is a prefix of every
     /// name.
     pub directory: Vec<Vec<u8>>,
     /// Forms whose presence in a subordinate certificate causes refusal.

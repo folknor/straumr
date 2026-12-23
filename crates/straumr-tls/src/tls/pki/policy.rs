@@ -10,7 +10,8 @@
 //! tree without duplicating certificate or OID contents.
 //!
 //! Scope / simplifications relative to the full RFC algorithm:
-//!   * Policy qualifiers are not surfaced (the parser discards them); the tree
+//!   * Policy qualifiers are not surfaced (the parser discards them, and refuses
+//!     one that RFC 5280 does not define in a critical extension); the tree
 //!     carries policy OIDs and their expected-policy sets, which is all that
 //!     the "is the tree non-empty for the required policies" decision needs.
 //!   * `anyPolicy` qualifiers and the special qualifier-propagation rules are
@@ -722,6 +723,51 @@ mod tests {
     fn default_options_allow_absent_policies() {
         let (store, chain) = build_chain(&[], &[]);
         verify(&store, &chain, &PolicyOptions::none()).unwrap();
+    }
+
+    /// RFC 5280 §4.2.1.4: a critical extension with a qualifier that cannot be
+    /// interpreted MUST be rejected, on an issuer as on the leaf.
+    #[test]
+    fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
+        use crate::der::{encode_sequence, encode_string, oid_tlv, tag};
+        let policies = |qualifier: &[u64], critical| {
+            let value = encode_string(tag::IA5_STRING, "https://cps.example/");
+            let qualifier = encode_sequence(&[oid_tlv(qualifier), value].concat());
+            let policy = [oid_tlv(POLICY_A.arcs()), encode_sequence(&qualifier)].concat();
+            Extension {
+                oid: crate::x509::oid::CERTIFICATE_POLICIES.to_vec(),
+                critical,
+                value: encode_sequence(&encode_sequence(&policy)),
+            }
+        };
+        let plain = extension::certificate_policies(&[POLICY_A]);
+        let cps: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 2, 1];
+        let unknown: &[u64] = &[1, 2, 3, 4];
+        let malformed = || Reason::Malformed(Some(crate::x509::Error::Malformed));
+        for (qualifier, critical, accepted) in [
+            (cps, true, true),
+            (unknown, false, true),
+            (unknown, true, false),
+        ] {
+            let odd = policies(qualifier, critical);
+            for (issuer, leaf, fault) in [
+                (&plain, &odd, Fault::at(malformed(), 0)),
+                (
+                    &odd,
+                    &plain,
+                    Fault::at(Reason::RejectedIssuerCandidate(malformed().into()), 1),
+                ),
+            ] {
+                let (store, chain) =
+                    build_chain(core::slice::from_ref(issuer), core::slice::from_ref(leaf));
+                let verdict = verify(&store, &chain, &PolicyOptions::require(&[POLICY_A]));
+                if accepted {
+                    assert_eq!(verdict, Ok(()));
+                } else {
+                    assert_eq!(why(verdict), fault);
+                }
+            }
+        }
     }
 
     #[test]

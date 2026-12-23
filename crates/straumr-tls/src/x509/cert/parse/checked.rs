@@ -107,7 +107,9 @@ impl<'a> CertFields<'a> {
             oid::KEY_USAGE => self.usage = parse_key_usage(value)?,
             oid::EXT_KEY_USAGE => self.constraints.eku = parse_extended_key_usages(value)?,
             oid::NAME_CONSTRAINTS => self.constraints.names = Some(parse_name_constraints(value)?),
-            oid::CERTIFICATE_POLICIES => self.policies.oids = parse_certificate_policies(value)?,
+            oid::CERTIFICATE_POLICIES => {
+                self.policies.oids = parse_certificate_policies(value, critical)?;
+            }
             oid::POLICY_MAPPINGS => self.policies.mappings = parse_policy_mappings(value)?,
             oid::POLICY_CONSTRAINTS => {
                 (self.policies.limits.explicit, self.policies.limits.mapping) =

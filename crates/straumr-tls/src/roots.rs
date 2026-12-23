@@ -908,7 +908,10 @@ mod native {
             };
             let system = std::fs::read_dir(&bundle).unwrap_err();
             let report = load(&mut RootCertStore::new(), &sources);
-            assert!(matches!(report.skipped[0].reason, SkipReason::NoCertificate));
+            assert!(matches!(
+                report.skipped[0].reason,
+                SkipReason::NoCertificate
+            ));
             let error = report.into_result().unwrap_err();
             assert_eq!(error.kind(), system.kind());
             let RootsError::Unusable(Some(SkipReason::Io(source))) = cause(&error) else {
