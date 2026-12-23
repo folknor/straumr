@@ -96,11 +96,11 @@ impl ShutdownHandle {
         {
             // A full queue already has a readable wakeup.
             #[cfg(unix)]
-            drop(socket.send(&[0]));
+            super::endpoint::send_wakeup(|| socket.send(&[0]));
             #[cfg(windows)]
             {
                 let mut writer = socket;
-                drop(writer.write(&[0]));
+                super::endpoint::send_wakeup(|| writer.write(&[0]));
             }
         }
     }

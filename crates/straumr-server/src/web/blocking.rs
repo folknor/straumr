@@ -158,12 +158,14 @@ impl Server {
         self
     }
 
-    /// Bind a Unix socket in an operator-controlled path and remove it on
-    /// shutdown. The parent must be owned by the server user or root and
-    /// permit writes only by its owner. A socket file no listener serves
-    /// (left by a crash) is replaced; a live listener's path is `AddrInUse`,
-    /// and any other file is `AlreadyExists` and left alone. A path that
-    /// somebody has replaced since binding is not removed at the end.
+    /// Bind a Unix socket and remove it at shutdown.
+    /// Use an operator-controlled path. Its parent must be readable, owned by
+    /// the server user or root and writable only by its owner. Bind and cleanup
+    /// take an exclusive advisory lock on the directory. Coordinate any other
+    /// changes to the path with the same lock.
+    /// Binding replaces a stale socket file left by a crash. A live listener
+    /// gives `AddrInUse` and any other file `AlreadyExists`. Shutdown leaves a
+    /// replacement alone.
     #[cfg(unix)]
     pub fn bind_unix(mut self, path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
         let (listener, file) = super::local::bind(path.into())?;
@@ -196,8 +198,6 @@ impl Server {
                 "the server needs at least one listener",
             ));
         }
-        #[cfg(unix)]
-        let _files = self.files;
         self.events
             .stop
             .initialize_clock(self.config.transport.clocks.monotonic);
@@ -230,6 +230,10 @@ impl Server {
             session_output: self.session_output,
             stop: StopToken::new(self.events.stop.clone()),
         });
+        // Keep the guards in self until setup succeeds. On error the
+        // listeners must close before their paths are tested for cleanup.
+        #[cfg(unix)]
+        let _files = self.files;
         let result = Listen {
             sources: self.places,
             events: self.events,

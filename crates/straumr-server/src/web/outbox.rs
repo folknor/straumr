@@ -505,20 +505,28 @@ impl Failure {
         // An error of the application's may have no end of causes.
         const DEEPEST: usize = 64;
         let reason = cancelled(&self.0);
-        let mut next: Option<&(dyn Error + 'static)> = Some(error);
-        for _ in 0..DEEPEST {
-            let Some(error) = next else { break };
-            if error
+        let matches = |error: &(dyn Error + 'static)| {
+            error
                 .downcast_ref::<Self>()
                 .is_some_and(|failure| Arc::ptr_eq(&failure.0, &self.0))
                 || reason.is_some() && error.downcast_ref() == reason.as_ref()
-            {
+        };
+        let mut next: Option<&(dyn Error + 'static)> = Some(error);
+        // The session's error is at depth zero. Its stream error is
+        // identified by its payload, even at the last allowed depth.
+        for depth in 0..=DEEPEST {
+            let Some(error) = next else { break };
+            let payload = error.downcast_ref().and_then(io::Error::get_ref);
+            if matches(error) || payload.is_some_and(|inner| matches(inner)) {
                 return true;
+            }
+            if depth == DEEPEST {
+                break;
             }
             // Neither of these names what it holds as its source.
             next = if let Some(held) = error.downcast_ref::<Arc<io::Error>>() {
                 Some(&**held)
-            } else if let Some(held) = error.downcast_ref().and_then(io::Error::get_ref) {
+            } else if let Some(held) = payload {
                 Some(held)
             } else {
                 error.source()
@@ -1204,5 +1212,17 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn web_driver_the_sixty_fourth_cause_still_names_the_stream() {
+        let rig = Rig::new(usize::MAX, SOON);
+        let mut error = rig.outbox.fail(ErrorKind::BrokenPipe.into());
+        for _ in 0..64 {
+            error = io::Error::other(error);
+        }
+        assert!(rig.outbox.is_behind(&error));
+        assert!(!rig.outbox.is_behind(&io::Error::other(error)));
+        rig.finish();
     }
 }

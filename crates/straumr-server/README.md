@@ -161,6 +161,12 @@ so that each listener can trust its own forwarding header. When the limit is rea
 idle keep-alive connections make room for new peers. `shutdown()` lets requests
 in progress finish within `drain_timeout`, `abort()` does not wait.
 
+For `bind_unix` and Tokio's `runtime::Local::bind`, use a readable directory
+owned by the server user or root with no group or world write access. Binding
+and cleanup take an exclusive advisory lock on the directory so concurrent
+restarts can safely replace stale sockets. Use the same lock for other changes
+to the socket path.
+
 If an upload has failed by the time a reply is there, middleware sees the status
 that the client gets for it. A layer further out can still change that, or was given another upload that has failed
 itself and then counts, and a reply

@@ -1,6 +1,7 @@
 //! Unix socket path handling. The identity check is adapted from net-io
 //! local.rs and the stale-socket probe from rama-unix, both under MIT. See NOTICE.
 use std::{
+    fs::File,
     io,
     path::{Path, PathBuf},
 };
@@ -11,17 +12,19 @@ pub(super) struct SocketFile {
 }
 impl SocketFile {
     /// `path` is absolute and just bound.
-    pub fn new(path: PathBuf) -> io::Result<Self> {
+    fn new(path: PathBuf) -> io::Result<Self> {
         // If metadata lookup fails, ownership of the pathname cannot be
         // established. Unlinking here could remove a replacement.
         let id = identity(&path)?;
         Ok(Self { path, id })
     }
 }
-pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
+/// Serialize the check and unlink with other binders and retiring
+/// listeners, including those in another process. The socket itself is
+/// replaced, so use the containing directory as the stable lock object.
+fn lock_parent(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::MetadataExt;
 
-    let path = std::path::absolute(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no parent"))?;
@@ -36,6 +39,18 @@ pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListene
             "Unix socket parent must be owned by the server user or root and have no group or world write access",
         ));
     }
+    let file = File::open(parent)?;
+    file.lock()?;
+    let locked = file.metadata()?;
+    if (locked.dev(), locked.ino()) != (directory.dev(), directory.ino()) {
+        return Err(io::Error::other("Unix socket parent changed while binding"));
+    }
+    Ok(file)
+}
+
+pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
+    let path = std::path::absolute(path)?;
+    let _guard = lock_parent(&path)?;
     prepare(&path)?;
     let listener = std::os::unix::net::UnixListener::bind(&path)?;
     let file = SocketFile::new(path)?;
@@ -55,9 +70,12 @@ fn identity(path: &Path) -> io::Result<(u64, u64)> {
 }
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        // Someone else may have bound the path since.
-        if identity(&self.path).ok() == Some(self.id) {
-            drop(std::fs::remove_file(&self.path));
+        // The listener is closed first. A later bind can even reuse
+        // its inode, so check for a live socket under the lock too.
+        if let Ok(_guard) = lock_parent(&self.path)
+            && identity(&self.path).ok() == Some(self.id)
+        {
+            drop(prepare(&self.path));
         }
     }
 }
@@ -66,7 +84,7 @@ impl Drop for SocketFile {
 /// a SIGKILL, OOM kill or abort leaves behind. A missing path is fine. Anything
 /// that is not a socket, a symlink included, is `AlreadyExists` and is never
 /// removed; a live listener is `AddrInUse`.
-pub(super) fn prepare(path: &Path) -> io::Result<()> {
+fn prepare(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::FileTypeExt;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -190,5 +208,34 @@ mod tests {
                 .is_symlink()
         );
         assert!(stale.exists());
+    }
+
+    #[test]
+    fn web_driver_a_restart_serializes_stale_removal_and_cleanup() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let scratch = straumr_test_support::Scratch::new("restart");
+        let path = scratch.path().join("s.sock");
+        let (listener, file) = bind(path.clone()).unwrap();
+        drop(listener);
+        // Suspend a restart between finding the stale socket and unlinking it.
+        // The old owner's cleanup must wait for the restart to finish.
+        let directory = std::fs::File::open(scratch.path()).unwrap();
+        directory.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cleanup = thread::spawn(move || {
+            tx.send(()).unwrap();
+            drop(file);
+            tx.send(()).unwrap();
+        });
+        rx.recv().unwrap();
+        let waited = rx.recv_timeout(Duration::from_millis(100));
+        assert_eq!(waited, Err(mpsc::RecvTimeoutError::Timeout));
+        prepare(&path).unwrap();
+        let replacement = UnixListener::bind(&path).unwrap();
+        drop(directory);
+        cleanup.join().unwrap();
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+        replacement.accept().unwrap();
     }
 }

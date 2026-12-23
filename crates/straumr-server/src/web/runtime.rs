@@ -150,6 +150,7 @@ impl Drop for IdleRegistration {
 struct Socket<'a, S> {
     stream: S,
     cfg: Config,
+    total: Deadline,
     stop: watch::Receiver<bool>,
     idle_registration: &'a IdleRegistration,
     can_upgrade: bool,
@@ -173,9 +174,10 @@ impl<S> Socket<'_, S> {
         result
     }
 }
-/// Run `task` until `end`, None if that came first. The task gets one turn
-/// even if it has passed. Tokio cannot arm a timer for the last instants of
-/// the clock, so a distant end is waited for in steps. A timer that covered
+/// Run `task` until `end`, None if that came first. Check the configured
+/// clock on every poll, including when both the task and timer wake up.
+/// Tokio cannot arm a timer for the last instants of the clock, so a
+/// distant end is waited for in steps. A timer that covered
 /// all the time left is the end, whatever an injected clock says by then.
 async fn within<T>(
     clock: fn() -> Instant,
@@ -186,23 +188,44 @@ async fn within<T>(
         return Some(task.await);
     }
     let mut task = std::pin::pin!(task);
+    let mut guarded = std::future::poll_fn(|cx| {
+        if end.passed(clock()) {
+            return std::task::Poll::Ready(None);
+        }
+        task.as_mut().poll(cx).map(Some)
+    });
     loop {
         let left = end.left(clock());
-        match timeout(left.min(MAX_WAIT), task.as_mut()).await {
-            Ok(done) => return Some(done),
+        match timeout(left.min(MAX_WAIT), &mut guarded).await {
+            Ok(done) => return done,
             Err(_) if left <= MAX_WAIT => return None,
             Err(_) => {}
         }
     }
 }
+fn connected(total: Deadline, now: Instant) -> Result<(), Cancelled> {
+    if total.passed(now) {
+        return Err(Cancelled::ConnectionDeadline);
+    }
+    Ok(())
+}
+
 async fn timed<T>(
     clock: fn() -> Instant,
+    total: Deadline,
     d: Deadline,
     task: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
-    left(d, clock())?;
-    let result = within(clock, d, task).await.ok_or_else(expired)??;
-    left(d, clock())?;
+    // One poll of the connection can run the handler and any number
+    // of immediately ready operations before the outer timer runs again.
+    let now = clock();
+    connected(total, now)?;
+    left(d, now)?;
+    let result = within(clock, d, task).await;
+    let now = clock();
+    connected(total, now)?;
+    let result = result.ok_or_else(expired)??;
+    left(d, now)?;
     Ok(result)
 }
 /// The time a transport may take to become a stream of requests. Only one
@@ -230,21 +253,21 @@ impl Handshake {
 // One outer timer includes queueing, handshake, exchanges and any upgrade.
 // A connection timeout aborts the operation even while a handler is pending.
 async fn bounded<T>(
-    cfg: crate::TransportConfig,
-    start: Instant,
+    clock: fn() -> Instant,
+    end: Deadline,
     task: impl Future<Output = Result<T, Failed>>,
 ) -> Result<T, Failed> {
     let over = || Failed::from(Cancelled::ConnectionDeadline).at(Phase::Connection);
-    let clock = cfg.clocks.monotonic;
-    let end = Deadline::after(start, cfg.connection_timeout.unwrap_or(Duration::MAX));
-    if end.passed(clock()) {
-        return Err(over());
+    let done = within(clock, end, task).await.ok_or_else(over)?;
+    match done {
+        Err(failed)
+            if failed.cause == crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline) =>
+        {
+            Err(failed.at(Phase::Connection))
+        }
+        Ok(_) if end.passed(clock()) => Err(over()),
+        result => result,
     }
-    let done = within(clock, end, task).await.ok_or_else(over)??;
-    if end.passed(clock()) {
-        return Err(over());
-    }
-    Ok(done)
 }
 
 /// Wait for a stop. Once the sender is gone there is nobody left to ask for
@@ -273,7 +296,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, d, input(&mut self.stream, b, &mut self.eof)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, input(&mut self.stream, b, &mut self.eof)) => r,
         };
         self.finish_read(result)
     }
@@ -298,7 +321,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, d, input(&mut self.stream, b, &mut self.eof)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, input(&mut self.stream, b, &mut self.eof)) => r,
             _ = release => {
                 shrink();
                 return self.read(b, d).await;
@@ -306,14 +329,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         };
         self.finish_read(result)
     }
-    async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
-        timed(self.cfg.transport.clocks.monotonic, d, async {
-            for part in b.chunks(crate::blocking::endpoint::MOST) {
-                self.stream.write_all(part).await?;
+    async fn write(&mut self, mut b: &[u8], d: Deadline) -> io::Result<()> {
+        let clock = self.cfg.transport.clocks.monotonic;
+        // A sequence of ready partial writes can span the whole budget
+        // without once returning Pending to the timer.
+        while !b.is_empty() {
+            let part = crate::blocking::endpoint::first(b);
+            let n = timed(clock, self.total, d, self.stream.write(part)).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
             }
-            self.stream.flush().await
-        })
-        .await
+            b = &b[n..];
+        }
+        timed(clock, self.total, d, self.stream.flush()).await
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         *self.phase = Phase::Linger;
@@ -331,6 +359,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         );
         timed(
             self.cfg.transport.clocks.monotonic,
+            self.total,
             policy.end,
             self.stream.shutdown(),
         )
@@ -343,6 +372,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             let n = left.min(buf.len());
             match timed(
                 self.cfg.transport.clocks.monotonic,
+                self.total,
                 deadline,
                 self.stream.read(&mut buf[..n]),
             )
@@ -351,6 +381,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
                 Ok(0) => return Ok(()),
                 Ok(n) => left -= n,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) if crate::time::cancelled(&error).is_some() => return Err(error),
                 Err(error) => {
                     self.whose.failure(Phase::Linger, Failed::wire(error));
                     return Ok(());
@@ -376,6 +407,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         }
         Ok(n)
     }
+    fn alive(&self) -> Result<(), Cancelled> {
+        connected(self.total, (self.cfg.transport.clocks.monotonic)())
+    }
     fn takes(&self, upgrade: &Upgrade) -> bool {
         self.can_upgrade && matches!(upgrade, Upgrade::State(_))
     }
@@ -398,6 +432,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
 }
 /// What a connection borrows from whoever accepted it.
 struct Host<'a> {
+    total: Deadline,
     idle: &'a IdleRegistration,
     can_upgrade: bool,
     threads: &'a Threads,
@@ -415,6 +450,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut wire = Socket {
         stream,
         cfg,
+        total: host.total,
         stop: info.shutdown.clone().unwrap_or(rx),
         idle_registration: host.idle,
         can_upgrade: host.can_upgrade,
@@ -451,15 +487,21 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         ..info.whose()
     };
     let mut phase = Phase::Setup;
+    let clock = cfg.transport.clocks.monotonic;
+    let total = Deadline::after(
+        clock(),
+        cfg.transport.connection_timeout.unwrap_or(Duration::MAX),
+    );
     let served = bounded(
-        cfg.transport,
-        (cfg.transport.clocks.monotonic)(),
+        clock,
+        total,
         connection(
             stream,
             app,
             cfg,
             info,
             Host {
+                total,
                 idle: &idle,
                 can_upgrade: true,
                 threads: &Threads::shared(),
@@ -500,6 +542,16 @@ impl App {
             reply.trouble().timed_out = true;
             reply
         });
+    }
+}
+
+/// A cancelled listener drops its JoinSet. Synchronous work can outlive
+/// those tasks and still needs the same stop signal as on normal shutdown.
+struct StopOnDrop<'a>(&'a watch::Sender<bool>);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
     }
 }
 
@@ -755,6 +807,7 @@ impl Server {
             self.admission.max_connections.min(Semaphore::MAX_PERMITS),
         ));
         let (stop, _) = watch::channel(false);
+        let signal = StopOnDrop(&stop);
         let evict = Arc::new(Pressure::default());
         let hooks = Arc::new((accept, upgrade));
         let threads = Threads::new(self.worker_idle_timeout);
@@ -844,7 +897,11 @@ impl Server {
                 // For as long as there may be something to report.
                 let _events = events;
                 let mut phase = Phase::Setup;
-                let result = std::panic::AssertUnwindSafe(bounded(cfg.transport, start, async {
+                let total = Deadline::after(
+                    start,
+                    cfg.transport.connection_timeout.unwrap_or(Duration::MAX),
+                );
+                let result = std::panic::AssertUnwindSafe(bounded(clock, total, async {
                     let setup = stream.setup(tcp, cfg.transport.write_timeout);
                     setup.map_err(Failed::wire)?;
                     phase = Phase::Handshake;
@@ -854,17 +911,14 @@ impl Server {
                     };
                     // The handshake has a budget of its own, which may outlast
                     // the connection's. No request is served then.
-                    let total = cfg.transport.connection_timeout.unwrap_or(Duration::MAX);
-                    if Deadline::after(start, total).passed((cfg.transport.clocks.monotonic)()) {
-                        phase = Phase::Connection;
-                        return Err(Cancelled::ConnectionDeadline.into());
-                    }
+                    connected(total, clock())?;
                     #[cfg(feature = "tls")]
                     let info = ContextInfo {
                         tls: ready.tls,
                         ..info
                     };
                     let host = Host {
+                        total,
                         idle: &idle,
                         can_upgrade: hooks.1.is_some(),
                         threads: &threads,
@@ -872,6 +926,7 @@ impl Server {
                         whose: whose.clone(),
                     };
                     if let Some(up) = connection(ready.stream, &app, cfg, info, host).await? {
+                        connected(total, clock())?;
                         phase = Phase::Upgrade;
                         // No handoff is taken without it.
                         if let Some(callback) = &hooks.1 {
@@ -893,7 +948,7 @@ impl Server {
         for (_, peer, listener, id, _) in pending.drain() {
             self.reject(id, peer, listener);
         }
-        stop.send_replace(true);
+        drop(signal);
         report!(Diagnostic::ServerStopping { forced: false });
         let drained = Deadline::after(clock(), self.admission.drain_timeout);
         let ended = |result: Result<(), tokio::task::JoinError>| {
@@ -958,12 +1013,14 @@ pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
     (tx, super::Reply::sse(rx.compat()))
 }
 
-/// Bound Unix socket in an operator-controlled path. The parent must be
-/// owned by the server user or root and permit writes only by its owner.
-/// At bind a socket
-/// file no listener serves (left by a crash) is replaced; a live listener's
-/// path is `AddrInUse` and any other file `AlreadyExists`. A replacement is
-/// never unlinked at shutdown.
+/// A Unix socket removed at shutdown.
+/// Use an operator-controlled path. Its parent must be readable, owned by
+/// the server user or root and writable only by its owner. Bind and cleanup
+/// take an exclusive advisory lock on the directory. Coordinate any other
+/// changes to the path with the same lock.
+/// Binding replaces a stale socket file left by a crash. A live listener
+/// gives `AddrInUse` and any other file `AlreadyExists`. Shutdown leaves a
+/// replacement alone.
 #[cfg(unix)]
 pub struct Local {
     listener: tokio::net::UnixListener,
@@ -973,7 +1030,10 @@ pub struct Local {
 impl Local {
     pub fn bind(path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
         let (listener, file) = super::local::bind(path.into())?;
-        listener.set_nonblocking(true)?;
+        if let Err(error) = listener.set_nonblocking(true) {
+            drop(listener);
+            return Err(error);
+        }
         Ok(Self {
             listener: tokio::net::UnixListener::from_std(listener)?,
             _file: file,
@@ -1057,5 +1117,143 @@ async fn a_shutdown_sender_that_is_gone_is_no_stop() {
         } else {
             assert!(response.starts_with(b"HTTP/1.1 404 "));
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn web_driver_expiry_inside_a_handler_prevents_output() {
+    use crate::{BodyLimit, FailureCause, FinalStatus, Method, Response};
+    thread_local! {
+        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    let mut cfg = Config::default();
+    cfg.transport.clocks.monotonic = || NOW.get();
+    cfg.transport.connection_timeout = Some(Duration::from_secs(1));
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        NOW.set(NOW.get() + Duration::from_secs(1));
+        Response::new(FinalStatus::OK)
+    });
+    let mut output = Vec::new();
+    let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
+    let failed = serve_connection(
+        stream,
+        &app,
+        cfg,
+        ContextInfo::default(),
+        EventSink::default(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(failed.phase, Phase::Connection);
+    assert_eq!(
+        failed.cause,
+        FailureCause::Cancelled(Cancelled::ConnectionDeadline)
+    );
+    assert!(output.is_empty());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn web_driver_expiry_while_pending_prevents_another_poll() {
+    thread_local! {
+        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    let end = Deadline::after(NOW.get(), Duration::from_secs(1));
+    let task = async {
+        NOW.set(NOW.get() + Duration::from_secs(1));
+        tokio::task::yield_now().await;
+        panic!("continued after deadline");
+    };
+    assert!(within(|| NOW.get(), end, task).await.is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn web_driver_cancelling_the_listener_signals_its_workers() {
+    use crate::{BodyLimit, FinalStatus, Method, Response};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut app = App::default();
+    app.blocking_route(Method::GET, "/", BodyLimit(0), move |req| {
+        tx.try_send(req.info).unwrap();
+        Response::new(FinalStatus::OK)
+    });
+    let serving = tokio::spawn(Server::new(app).tcp(listener, std::future::pending()));
+    let mut peer = TcpStream::connect(addr).await.unwrap();
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .await
+        .unwrap();
+    let info = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!info.stopping());
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+    assert!(info.stopping());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn web_driver_each_partial_write_spends_the_same_time() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    thread_local! {
+        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    struct Partial(usize);
+    impl AsyncWrite for Partial {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0 += 1;
+            NOW.set(NOW.get() + Duration::from_secs(1));
+            Poll::Ready(Ok(1))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    for total in [true, false] {
+        let mut cfg = Config::default();
+        cfg.transport.clocks.monotonic = || NOW.get();
+        let budget = Duration::from_secs(1);
+        if total {
+            cfg.transport.connection_timeout = Some(budget);
+        } else {
+            cfg.transport.write_timeout = budget;
+        }
+        let mut output = Partial(0);
+        let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
+        let failed = serve_connection(
+            stream,
+            &App::default(),
+            cfg,
+            ContextInfo::default(),
+            EventSink::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(output.0, 1);
+        assert_eq!(
+            failed.phase,
+            if total {
+                Phase::Connection
+            } else {
+                Phase::Response
+            }
+        );
     }
 }

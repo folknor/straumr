@@ -215,7 +215,9 @@ impl<S> Socket<S> {
         loop {
             left()?;
             if let Poll::Ready(result) = Pin::new(&mut **reader).poll_read(&mut cx, buf) {
-                return result.map_err(Failed::application);
+                let n = result.map_err(Failed::application)?;
+                left()?;
+                return Ok(n);
             }
             if !signal.take() {
                 let left = left()?;
@@ -774,6 +776,7 @@ async fn answer(
     bufs: &mut Out,
 ) -> Result<Option<Upgrade>, Failed> {
     let Site { app, cfg, whose } = *site;
+    w.alive()?;
     w.phase(Phase::Response);
     // CONNECT success depends on the request method. The wire must also
     // be able to deliver the requested handoff before we send its head, and
@@ -1003,6 +1006,7 @@ pub(crate) async fn drive(
                 return Ok(None);
             }
         };
+        w.alive()?;
         let mut req = Request::new(head, vec![]);
         req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
         req.info = info.clone();
@@ -1096,5 +1100,38 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 503 "), "{out}");
         assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 1, "{out}");
         assert!(out.ends_with("\r\n\r\nok"), "{out}");
+    }
+
+    #[test]
+    fn web_driver_a_late_success_is_still_silence() {
+        thread_local! {
+            static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+        }
+        struct Late;
+        impl futures_lite::AsyncRead for Late {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut task::Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                NOW.set(NOW.get() + Duration::from_secs(1));
+                Poll::Ready(Ok(0))
+            }
+        }
+        let cfg = Config {
+            silence: Duration::from_secs(1),
+            ..Config::default()
+        };
+        let mut transport = cfg.transport;
+        transport.clocks.monotonic = || NOW.get();
+        let socket = Socket {
+            stream: (),
+            io: Conn::new(transport, Duration::MAX, NOW.get(), None, Whose::default()),
+            silence: cfg.silence,
+        };
+        let mut source = Source::Async(Box::new(Late));
+        let failed = socket.pull(&mut source, &mut [0]).unwrap_err();
+        assert_eq!(failed.cause, FailureCause::Application);
+        assert_eq!(failed.error.kind(), io::ErrorKind::TimedOut);
     }
 }

@@ -482,16 +482,16 @@ impl Bell {
     }
 
     fn ring(&self) {
-        // A full queue rings already.
+        use crate::blocking::endpoint::send_wakeup;
         #[cfg(unix)]
-        drop(self.1.send(&[0]));
+        send_wakeup(|| self.1.send(&[0]));
         #[cfg(windows)]
         {
             use std::io::Write as _;
-            drop((&self.1).write(&[0]));
+            send_wakeup(|| (&self.1).write(&[0]));
         }
         #[cfg(not(any(unix, windows)))]
-        drop(self.0.send(&[0]));
+        send_wakeup(|| self.0.send(&[0]));
     }
     fn drain(&self) {
         let mut buf = [0; 64];

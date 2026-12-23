@@ -7,10 +7,7 @@ use super::{
     filter::{self, BodySink, Chain},
 };
 use crate::{
-    BodyLimit, Cancelled, Phase, Response,
-    events::Owing,
-    failure::Failed,
-    time::{Deadline, MAX_WAIT},
+    BodyLimit, Cancelled, Phase, Response, events::Owing, failure::Failed, time::Deadline,
 };
 use futures_lite::{AsyncRead, Stream as _, future::block_on, io::Cursor};
 use std::{
@@ -163,12 +160,17 @@ struct Pool {
 /// thread has neither this nor the pool, so it ends when nobody else has.
 struct Worker {
     id: u64,
-    tx: mpsc::Sender<Work>,
+    tx: mpsc::Sender<Message>,
 }
 struct Spare {
     worker: Worker,
     /// When it has been idle for long enough.
     until: Deadline,
+}
+enum Message {
+    Run(Work),
+    /// A reservation was given back without a job.
+    Idle(Deadline),
 }
 struct Work {
     job: Job,
@@ -204,15 +206,29 @@ impl Threads {
         self.0.spare.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// List a thread that is idle from now on.
-    fn rest(&self, worker: Worker) {
+    fn rest(&self, worker: Worker, notify: bool) -> Deadline {
         let mut spare = self.spare();
         let until = Deadline::after(Instant::now(), self.0.idle_timeout);
-        spare.push(Spare { worker, until });
+        // Send before listing it so the timer cannot arrive after its next job.
+        if !self.0.idle_timeout.is_zero()
+            && (!notify || worker.tx.send(Message::Idle(until)).is_ok())
+        {
+            spare.push(Spare { worker, until });
+        }
+        until
     }
     /// Take an idle thread, or start one, without giving it anything to do
     /// yet. Only that can fail.
     pub(crate) fn reserve(&self) -> io::Result<Reserved> {
-        let spare = self.spare().pop();
+        let spare = {
+            let mut spare = self.spare();
+            // A worker can still be waiting for this lock when its time is up.
+            // The newest entry has the latest deadline.
+            if spare.last().is_some_and(|s| s.until.passed(Instant::now())) {
+                spare.clear();
+            }
+            spare.pop()
+        };
         let worker = match spare {
             Some(spare) => spare.worker,
             None => self.start()?,
@@ -229,9 +245,9 @@ impl Threads {
         }
         let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        let (pool, idle_timeout) = (Arc::downgrade(&self.0), self.0.idle_timeout);
+        let pool = Arc::downgrade(&self.0);
         crate::spawn_named("straumr-worker", move || {
-            Self::work(&pool, idle_timeout, id, &rx);
+            Self::work(&pool, id, &rx);
         })?;
         Ok(Worker { id, tx })
     }
@@ -248,27 +264,24 @@ impl Threads {
     }
     /// A thread of the pool: run jobs until none comes for a while. A
     /// panicking job ends its thread, which was in no idle list at the time.
-    fn work(pool: &Weak<Pool>, idle_timeout: Duration, id: u64, jobs: &mpsc::Receiver<Work>) {
-        /// Between looks at whether a reservation was given up. It keeps a
-        /// pool with no idle time at all from spinning.
-        const RESERVED: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
-        // It was started for a reservation.
-        let mut wait = idle_timeout.max(RESERVED);
+    fn work(pool: &Weak<Pool>, id: u64, jobs: &mpsc::Receiver<Message>) {
+        // A reservation lasts until its owner sends a job or gives it back.
+        let mut until = Deadline::NEVER;
         loop {
-            let next = match straumr_time::limit(wait) {
+            let next = match until.wake(Instant::now()) {
                 None => jobs.recv().map_err(Into::into),
-                Some(wait) => jobs.recv_timeout(wait.min(MAX_WAIT)),
+                Some(at) => jobs.recv_timeout(at.saturating_duration_since(Instant::now())),
             };
             match next {
-                Ok(Work {
+                Ok(Message::Run(Work {
                     job,
                     worker,
                     threads,
-                }) => {
+                })) => {
                     job();
-                    threads.rest(worker);
-                    wait = idle_timeout;
+                    until = threads.rest(worker, false);
                 }
+                Ok(Message::Idle(end)) => until = end,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let Some(threads) = pool.upgrade().map(Self) else {
@@ -276,13 +289,11 @@ impl Threads {
                     };
                     let mut spare = threads.spare();
                     let Some(at) = spare.iter().position(|spare| spare.worker.id == id) else {
-                        // Reserved: its job is on the way, or it will be
-                        // listed again.
-                        wait = idle_timeout.max(RESERVED);
+                        until = Deadline::NEVER;
                         continue;
                     };
-                    wait = spare[at].until.left(Instant::now());
-                    if wait.is_zero() {
+                    until = spare[at].until;
+                    if until.passed(Instant::now()) {
                         spare.remove(at);
                         return;
                     }
@@ -292,7 +303,7 @@ impl Threads {
     }
 }
 /// A thread that waits for one job. Dropped without one, it is idle again at
-/// once, and does not even wake up for it.
+/// once, and starts its idle timer.
 pub(crate) struct Reserved {
     threads: Threads,
     worker: Option<Worker>,
@@ -308,14 +319,17 @@ impl Reserved {
             };
             // It ends only while it is listed as idle, or by the panic of a
             // job it has.
-            assert!(tx.send(work).is_ok(), "a reserved thread ended");
+            assert!(
+                tx.send(Message::Run(work)).is_ok(),
+                "a reserved thread ended"
+            );
         }
     }
 }
 impl Drop for Reserved {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            self.threads.rest(worker);
+            self.threads.rest(worker, true);
         }
     }
 }
@@ -748,7 +762,13 @@ impl ContextInfo {
     /// [`stopping`](Self::stopping). For synchronous code only. Async code
     /// awaits `shutdown`.
     pub fn wait_stop(&self, timeout: Duration) -> bool {
-        if let Some(stop) = &self.stop {
+        // A caller can supply both kinds of stop signal. Waiting only
+        // on the blocking one would miss a change to the watch channel.
+        #[cfg(feature = "tokio")]
+        let watch = self.shutdown.is_some();
+        #[cfg(not(feature = "tokio"))]
+        let watch = false;
+        if !watch && let Some(stop) = &self.stop {
             return stop.wait(timeout);
         }
         let clock = self.clocks.monotonic;
@@ -758,10 +778,35 @@ impl ContextInfo {
             if left.is_zero() {
                 return false;
             }
-            std::thread::sleep(left.min(Duration::from_millis(50)));
+            let step = left.min(Duration::from_millis(50));
+            if let Some(stop) = &self.stop {
+                if stop.wait(step) {
+                    return true;
+                }
+            } else {
+                std::thread::sleep(step);
+            }
         }
         true
     }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+#[test]
+fn web_driver_wait_stop_observes_both_signals() {
+    let stop = crate::blocking::ShutdownHandle::default();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let info = ContextInfo {
+        stop: Some(super::StopToken::new(stop.clone())),
+        shutdown: Some(rx),
+        ..ContextInfo::default()
+    };
+    assert!(!info.wait_stop(Duration::ZERO));
+    tx.send_replace(true);
+    assert!(info.stopping() && info.wait_stop(Duration::ZERO));
+    tx.send_replace(false);
+    stop.shutdown();
+    assert!(info.stopping() && info.wait_stop(Duration::ZERO));
 }
 
 /// The worker's side of a pipe. One block at most is on its way to the reader:
@@ -1475,6 +1520,24 @@ mod tests {
             assert_eq!(seen.recv_timeout(Duration::from_secs(5)), Ok(expected));
         }
         assert!(threads.spare().is_empty());
+    }
+
+    #[test]
+    fn web_driver_zero_idle_time_also_applies_to_unused_reservations() {
+        let threads = Threads::new(Duration::ZERO);
+        drop(threads.reserve().unwrap());
+        threads.set_barren(true);
+        assert!(threads.reserve().is_err());
+    }
+
+    #[test]
+    fn web_driver_an_expired_spare_cannot_be_reassigned() {
+        let threads = Threads::new(Duration::from_secs(3600));
+        drop(threads.reserve().unwrap());
+        // Simulate the worker still waiting to take the pool lock at expiry.
+        threads.spare()[0].until = Deadline::at(Instant::now());
+        threads.set_barren(true);
+        assert!(threads.reserve().is_err());
     }
 
     #[test]
