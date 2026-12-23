@@ -361,6 +361,67 @@ mod tests {
         let _ = reader(&mut h, source);
         assert!(!h.contains_key(CONTENT_ENCODING) && !h.contains_key(CONTENT_LENGTH));
     }
+    /// One byte at a time, each only when asked again.
+    struct Steps {
+        bytes: std::vec::IntoIter<u8>,
+        waited: bool,
+        cut: bool,
+    }
+    impl AsyncRead for Steps {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            out: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            self.waited = !self.waited;
+            if self.waited {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            match self.bytes.next() {
+                Some(byte) => {
+                    out[0] = byte;
+                    Poll::Ready(Ok(1))
+                }
+                None if self.cut => Poll::Ready(Err(Error::new(ErrorKind::Truncated).into())),
+                None => Poll::Ready(Ok(0)),
+            }
+        }
+    }
+    /// These streams are complete and have no content, so nothing but the end
+    /// tells them from a body that was cut off.
+    #[test]
+    fn only_a_complete_stream_in_a_complete_body_ends_well() {
+        let gzip = b"\x1f\x8b\x08\0\0\0\0\0\0\x03\x03\0\0\0\0\0\0\0\0\0";
+        let zstd = b"\x28\xb5\x2f\xfd\x20\0\x01\0\0";
+        let read = |coding: &'static str, bytes: &[u8], cut: bool| {
+            let source = Steps {
+                bytes: Vec::from(bytes).into_iter(),
+                waited: false,
+                cut,
+            };
+            let mut out = Vec::new();
+            let mut body = reader(&mut map(&[coding]), Box::new(source));
+            let end = block_on(body.read_to_end(&mut out));
+            assert!(out.is_empty());
+            end.map_err(|e| Error::from(e).kind())
+        };
+        let truncated = Err(ErrorKind::Truncated);
+        let broken = Err(ErrorKind::Decode);
+        for (coding, stream) in [("gzip", &gzip[..]), ("br", b"\x06"), ("zstd", &zstd[..])] {
+            assert_eq!(read(coding, b"", false), Ok(0), "{coding}");
+            assert_eq!(read(coding, b"", true), truncated, "{coding}");
+            assert_eq!(read(coding, stream, false), Ok(0), "{coding}");
+            // The decoder is done, and the message is not.
+            assert_eq!(read(coding, stream, true), truncated, "{coding}");
+            let longer = [stream, b"x"].concat();
+            assert_eq!(read(coding, &longer, false), broken, "{coding}");
+            for n in 1..stream.len() {
+                assert_eq!(read(coding, &stream[..n], false), broken, "{coding} {n}");
+                assert_eq!(read(coding, &stream[..n], true), truncated, "{coding} {n}");
+            }
+        }
+    }
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
         #[test]
