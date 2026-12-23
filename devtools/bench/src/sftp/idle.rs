@@ -4,7 +4,7 @@
 //! `--case idle` opens `--sessions` sessions with
 //! `Sftp::from_command(sftp-server)`, then makes no call for `--seconds`.
 //! `sftp-server` keeps its stderr open while it lives, so each session's
-//! `sftp-stderr` worker stays in its read-or-wait loop the whole window. The
+//! `sftp-process` worker stays in its read-or-wait loop the whole window. The
 //! idle timeout only runs while a call waits, so it never ends an idle
 //! session; it is set past the run anyway. The result is what the window
 //! cost, read from the sidecar's WINDOW_START..WINDOW_END phase
@@ -14,7 +14,7 @@
 //! `--case stop-to-join` starts each server through `sh`, which first
 //! leaves a `sleep --hold` behind holding the stderr pipe's write end, as a
 //! `ProxyCommand` grandchild can. The window closes every session and waits
-//! until no `sftp-stderr` worker is left, or `--hold` has passed. A worker
+//! until no `sftp-process` worker is left, or `--hold` has passed. A worker
 //! that cannot be stopped while stderr is open shows as a window as long as
 //! the hold and `stderr_threads_left` above zero, so a change that strands
 //! the worker cannot pass for one that saves wake-ups.
@@ -28,8 +28,9 @@ use straumr_sftp::{SessionOptions, SessionTimeout, Sftp};
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, threads_named};
 
-/// The blocking driver's name for the stderr worker.
-const WORKER: &str = "sftp-stderr";
+/// The blocking driver's name for the stderr worker, which afterwards waits for a
+/// process that ends late.
+const WORKER: &str = "sftp-process";
 
 /// Where the holders' process ids go, in the instrument's working directory.
 const HOLDERS: &str = "sftp-idle-holders.pid";

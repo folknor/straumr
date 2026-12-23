@@ -713,6 +713,22 @@ fn inherited_stderr_does_not_delay_process_failure() {
     });
 }
 
+/// As the test of the same name in `interop.rs`.
+#[test]
+fn the_file_for_stderr_is_not_kept() {
+    let (scratch, mut stderr, command, file) = common::closes_stderr();
+    let marker = scratch.path("closed");
+    let seen = std::thread::spawn(move || {
+        assert_eq!(io::Read::read(&mut stderr, &mut [0]).unwrap(), 0);
+        fs::write(marker, "").unwrap();
+    });
+    run(async {
+        let sftp = Sftp::from_command_with_stderr(command, file, quick()).await;
+        sftp.unwrap().close().await.unwrap();
+    });
+    seen.join().unwrap();
+}
+
 /// Opens files, and never answers a STAT.
 async fn mute(options: SessionOptions) -> Sftp {
     scripted_with(options, &[], |r| async move {

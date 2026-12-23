@@ -5,16 +5,22 @@
 //! writes, and the caller only ever waits on a condition variable. When time
 //! is up the caller leaves at once; killing the process then frees the
 //! threads. Nobody waits for them. A descendant of the process can keep the pipes
-//! open. On Unix the threads end all the same, and on Windows those on standard
-//! input and output end with it.
+//! open. On Unix the threads end all the same. On Windows those on standard input
+//! and output can last as long as that descendant.
+//!
+//! When the system has no thread to give is the likely moment for a session to
+//! end. So every thread it can need, up to its last cleanup, is started before
+//! there is anything to clean up, and ending it starts none. A thread is given
+//! what it works on afterwards: what a failed start would drop must not be
+//! something whose drop waits for the session to end.
 
-#[cfg(windows)]
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::pin::pin;
 use std::process::{Child, Command};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
@@ -30,7 +36,7 @@ use crate::local::{BlockingFile, open_blocking_upload};
 use crate::process::ProcessFailure;
 use crate::session::Session;
 use crate::ssh::{SshConfig, Startup, ValidatedSshConfig};
-use crate::transport::{Blocking, StepError, Transport, checked_read, checked_write, retry};
+use crate::transport::{Blocking, StepError, Transport, checked_read, checked_write};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
@@ -157,11 +163,30 @@ impl Shared {
         }
     }
 
+    /// Repeat a call as long as it is interrupted. `None` once it is `over`,
+    /// which is asked before each time: what makes a blocked call return at the
+    /// end of the session may do so with an interruption.
+    fn attempt<T>(
+        &self,
+        over: impl Fn(&State) -> bool,
+        mut call: impl FnMut() -> io::Result<T>,
+    ) -> Option<io::Result<T>> {
+        while !over(&self.lock()) {
+            match call() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return Some(result),
+            }
+        }
+        None
+    }
+
     fn read_loop(&self, mut from: impl Read) {
         let mut buf = vec![0; crate::limits::IO_BUFFER];
         loop {
             let mut failure = None;
-            let count = retry(|| from.read(&mut buf))
+            let count = self
+                .attempt(|state| state.stop, || from.read(&mut buf))
+                .unwrap_or(Ok(0))
                 .and_then(|count| checked_read(count, buf.len()))
                 .unwrap_or_else(|error| {
                     failure = Some(PipeFailure::new(PipeOp::ReadOutput, error));
@@ -253,24 +278,50 @@ impl Shared {
                 state.written += count as u64;
             });
         }
-        if self.lock().output_stopped {
-            return Ok(());
-        }
-        retry(|| to.flush()).map_err(|error| PipeFailure::new(PipeOp::FlushInput, error))
+        self.attempt(|state| state.stop || state.output_stopped, || to.flush())
+            .unwrap_or(Ok(()))
+            .map_err(|error| PipeFailure::new(PipeOp::FlushInput, error))
     }
 
     /// Collect the child's stderr into `tail` until it ends or the session stops.
     /// A quiet session costs no wake-ups, however long a `ProxyCommand` descendant
     /// keeps stderr open, and one that goes on writing does not hold up the stop.
     #[cfg(unix)]
-    fn stderr_loop(
-        &self,
-        mut stderr: ChildPipe<std::process::ChildStderr>,
-        tail: &Mutex<ProcessFailure>,
-    ) {
+    fn collect(&self, mut stderr: Stderr, tail: &Mutex<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
-        while !self.lock().stop {
-            let read = retry(|| stderr.read(&mut buf));
+        while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
+            if tail
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record_read(&buf, read)
+            {
+                return;
+            }
+        }
+    }
+
+    /// Collect the child's stderr into `tail` until it ends or the session stops.
+    ///
+    /// An anonymous pipe has no overlapped reads to wait on beside a stop event,
+    /// and a blocking read cannot be cancelled without a race, so this peeks and
+    /// waits a while between tries.
+    #[cfg(windows)]
+    fn collect(&self, mut stderr: Stderr, tail: &Mutex<ProcessFailure>) {
+        let mut buf = [0; crate::limits::STDERR_BUFFER];
+        let mut backoff = crate::process::Backoff::default();
+        while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
+            if read
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+            {
+                let state = self.lock();
+                if state.stop {
+                    return;
+                }
+                drop(self.wait_until(state, Some(Instant::now() + backoff.next())));
+                continue;
+            }
+            backoff = crate::process::Backoff::default();
             if tail
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -370,10 +421,26 @@ impl<T: Write + std::os::fd::AsFd> Write for ChildPipe<T> {
 
 type Interrupt = Box<dyn FnOnce() + Send>;
 
+#[cfg(unix)]
+type Stderr = ChildPipe<std::process::ChildStderr>;
+#[cfg(windows)]
+type Stderr = crate::windows_pipe::ProcessStderr;
+
+/// What the thread that looks after a process is given. Both can be left out, and
+/// then it ends when nothing can come any more.
+enum Chore {
+    /// Comes first.
+    Collect(Stderr),
+    /// Wait for a process that had not ended yet when the session did. The log
+    /// goes after it, since the process can have it open.
+    Reap(Child, Option<Arc<crate::process::HostKeyLog>>),
+}
+
 struct Process {
     child: Child,
     host_key_log: Option<Arc<crate::process::HostKeyLog>>,
     stderr: Arc<Mutex<ProcessFailure>>,
+    keeper: SyncSender<Chore>,
 }
 
 impl Process {
@@ -392,7 +459,8 @@ struct Pipes {
     timer: Option<(Timer, Waker)>,
     shared: Arc<Shared>,
     process: Option<Process>,
-    interrupt: Option<Interrupt>,
+    /// Tells the thread that has the caller's interrupt to call it.
+    interrupt: Option<SyncSender<()>>,
     /// What `State::written` was when `step` last returned.
     written: u64,
     /// The only writer of the pipe behind [`ChildPipe::wake`]. Dropping it in
@@ -402,28 +470,60 @@ struct Pipes {
 }
 
 impl Pipes {
-    /// Without threads yet. Dropping it stops what was started.
-    fn new(process: Option<Process>, interrupt: Option<Interrupt>, timer: Option<Timer>) -> Self {
+    /// Without threads or a process yet. Dropping it stops what was started.
+    fn new(timer: Option<Timer>) -> Self {
         let shared = Arc::new(Shared::default());
         Self {
             timer: timer.map(|timer| (timer, Waker::from(Arc::clone(&shared)))),
             shared,
-            process,
-            interrupt,
+            process: None,
+            interrupt: None,
             written: 0,
             #[cfg(unix)]
             wake: None,
         }
     }
 
-    fn run(
+    /// Start the threads that read and write, and return where they expect the
+    /// reader and the writer.
+    fn start_io<R: Read + Send + 'static, W: Write + Send + 'static>(
         &self,
-        read: impl Read + Send + 'static,
-        write: impl Write + Send + 'static,
-    ) -> Result<()> {
+    ) -> Result<(SyncSender<R>, SyncSender<W>)> {
         let (reader, writer) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
-        spawn("sftp-read", move || reader.read_loop(read))?;
-        spawn("sftp-write", move || writer.write_loop(write))
+        Ok((
+            worker("sftp-read", move |read: R| reader.read_loop(read))?,
+            worker("sftp-write", move |write: W| writer.write_loop(write))?,
+        ))
+    }
+
+    /// Start the thread that looks after a process, before there is one.
+    fn start_keeper(&self, tail: &Arc<Mutex<ProcessFailure>>) -> Result<SyncSender<Chore>> {
+        let mut collector = Some((Arc::clone(&self.shared), Arc::clone(tail)));
+        // Room for all it is ever given, so nobody waits to give it.
+        let (keeper, chores) = mpsc::sync_channel(2);
+        spawn("sftp-process", move || {
+            for chore in chores {
+                // Whatever comes first, no process that cannot be killed keeps
+                // the session's buffers.
+                let collector = collector.take();
+                match chore {
+                    Chore::Collect(stderr) => {
+                        if let Some((shared, tail)) = collector {
+                            shared.collect(stderr, &tail);
+                        }
+                    }
+                    Chore::Reap(mut child, log) => {
+                        drop(collector);
+                        if let Err(error) = child.wait() {
+                            crate::process::report_stop_failure(&error);
+                        }
+                        drop(log);
+                        return;
+                    }
+                }
+            }
+        })?;
+        Ok(keeper)
     }
 
     /// Wait until a thread or the clock has something new, or `cap` of real
@@ -545,25 +645,17 @@ impl Pipes {
         drop(self.wake.take());
         self.shared.changed.notify_all();
         if let Some(interrupt) = self.interrupt.take() {
-            // This is the caller's code and may block.
-            drop(spawn("sftp-interrupt", interrupt));
+            // This is the caller's code and may block, so nobody waits for it.
+            give(&interrupt, ());
         }
         if let Some(mut process) = self.process.take() {
-            let (reap, error) =
-                crate::process::stop(&mut process.child, Child::try_wait, Child::kill);
+            let (reap, error) = crate::process::stop(&mut process.child, look, Child::kill);
             failure = error;
-            if reap
-                && let Err(Error::WorkerSpawn { source, .. }) = spawn("sftp-reap", move || {
-                    if let Err(error) = process.child.wait() {
-                        crate::process::report_stop_failure(&error);
-                    }
-                    drop(process.host_key_log.take());
-                })
-            {
-                failure.get_or_insert(PipeFailure {
-                    operation: PipeOp::StartReaper,
-                    source,
-                });
+            if reap {
+                give(
+                    &process.keeper,
+                    Chore::Reap(process.child, process.host_key_log),
+                );
             }
         }
         failure
@@ -685,20 +777,57 @@ fn begin(options: &SessionOptions) -> (Option<Timer>, Deadline) {
     (timer, Deadline::after(now, options.connect_timeout.get()))
 }
 
+/// Start a thread that waits for what it works on. It ends without calling `body`
+/// if that never comes. A `body` that could not be started is dropped here.
+fn worker<T: Send + 'static>(
+    name: &'static str,
+    body: impl FnOnce(T) + Send + 'static,
+) -> Result<SyncSender<T>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    spawn(name, move || {
+        if let Ok(given) = receiver.recv() {
+            body(given);
+        }
+    })?;
+    Ok(sender)
+}
+
+/// Hand something to a thread that waits for it. There is room, and the thread is
+/// there until it has got all it is to have, or its sender is gone.
+fn give<T>(worker: &SyncSender<T>, given: T) {
+    drop(worker.send(given));
+}
+
+/// Whether the process has ended, as `stop` asks.
+fn look(child: &mut Child) -> io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(test)]
+    if faults::is_slow() {
+        return Ok(None);
+    }
+    child.try_wait()
+}
+
 fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()> {
-    thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(body)
-        .map(drop)
-        .map_err(|error| {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpWorkerStartFailed {
-                kind: error.kind()
-            });
-            Error::WorkerSpawn {
-                name,
-                source: error.into(),
-            }
-        })
+    #[cfg(test)]
+    let refused = faults::refuses(name);
+    #[cfg(not(test))]
+    let refused = false;
+    let started = if refused {
+        // As the system's refusal does.
+        drop(body);
+        Err(io::ErrorKind::WouldBlock.into())
+    } else {
+        thread::Builder::new().name(name.to_owned()).spawn(body)
+    };
+    started.map(drop).map_err(|error| {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpWorkerStartFailed {
+            kind: error.kind()
+        });
+        Error::WorkerSpawn {
+            name,
+            source: error.into(),
+        }
+    })
 }
 
 /// Poll once. The blocking driver does its waiting inside the poll.
@@ -752,6 +881,7 @@ impl Sftp {
         let launch = config.command(options.connect_timeout)?.launch();
         Self::from_process(
             launch.command,
+            None,
             options,
             timer,
             deadline,
@@ -765,6 +895,7 @@ impl Sftp {
         let launch = config.command(options.connect_timeout).launch();
         Self::from_process(
             launch.command,
+            None,
             options,
             timer,
             deadline,
@@ -780,32 +911,67 @@ impl Sftp {
     /// keep a thread of this session for as long as it runs.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        Self::from_process(command, options, timer, deadline, None)
+        Self::from_process(command, None, options, timer, deadline, None)
+    }
+
+    /// As [`Sftp::from_command`], with the standard error of the process going to
+    /// `stderr`, such as a log of your own, and not to this session.
+    ///
+    /// The process writes to the file itself. Nothing of that is held back, cut
+    /// off or kept here, so [`Failure::message`] is empty, and nobody reports a
+    /// write that fails. What the process has started can go on writing after the
+    /// session has ended. To read the file afterwards, open it again, or keep a
+    /// handle of your own, which shares its position with that of the process.
+    ///
+    /// If `stderr` is really a pipe, somebody has to read from it: a process that
+    /// blocks on it answers no more.
+    pub fn from_command_with_stderr(
+        command: Command,
+        stderr: File,
+        options: SessionOptions,
+    ) -> Result<Self> {
+        let (timer, deadline) = begin(&options);
+        Self::from_process(command, Some(stderr), options, timer, deadline, None)
     }
 
     fn from_process(
         mut command: Command,
+        stderr: Option<File>,
         options: SessionOptions,
         timer: Option<Timer>,
         deadline: Deadline,
         startup: Option<&Startup>,
     ) -> Result<Self> {
-        let spawn_error = crate::process::prepare_process(&mut command);
-        let mut child = command.spawn().map_err(&spawn_error)?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
+        let collects = stderr.is_none();
+        let tail = Arc::new(Mutex::new(ProcessFailure::new(collects)));
+        let mut pipes = Pipes::new(timer);
+        let keeper = pipes.start_keeper(&tail)?;
+        let (reader, writer) = pipes.start_io()?;
+        let spawn_error = crate::process::prepare_process(&mut command, stderr);
+        let child = command.spawn().map_err(&spawn_error)?;
+        // From here `pipes` owns the child: an error below stops it.
+        let child = &mut pipes
+            .process
+            .insert(Process {
+                child,
+                host_key_log: startup.and_then(|startup| startup.log.clone()),
+                stderr: tail,
+                keeper,
+            })
+            .child;
+        let (stdin, stdout, stderr) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        if !collects {
+            // It holds the caller's file too. The rest of it stays: dropping what
+            // the caller has put in there can take until the session has begun.
+            command.stderr(std::process::Stdio::null());
+        }
+        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             return Err(spawn_error(io::Error::other("the pipes are missing")));
         };
-        let tail = Arc::new(Mutex::new(ProcessFailure::default()));
-        let process = Process {
-            child,
-            host_key_log: startup.and_then(|startup| startup.log.clone()),
-            stderr: Arc::clone(&tail),
-        };
-        // From here `pipes` owns the child: an error below stops it.
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut pipes = Pipes::new(Some(process), None, timer);
+        if collects != stderr.is_some() {
+            return Err(spawn_error(io::Error::other("the stderr pipe is missing")));
+        }
         #[cfg(unix)]
         let (stdin, stdout, stderr) = {
             // Made after the spawn and close-on-exec, so no child holds it.
@@ -815,60 +981,41 @@ impl Sftp {
             (
                 ChildPipe::new(stdin, &wake).map_err(&spawn_error)?,
                 ChildPipe::new(stdout, &wake).map_err(&spawn_error)?,
-                ChildPipe::new(stderr, &wake).map_err(&spawn_error)?,
+                stderr
+                    .map(|stderr| ChildPipe::new(stderr, &wake))
+                    .transpose()
+                    .map_err(&spawn_error)?,
             )
         };
-        pipes.run(stdout, stdin)?;
-        let shared = Arc::clone(&pipes.shared);
-        #[cfg(unix)]
-        spawn("sftp-stderr", move || shared.stderr_loop(stderr, &tail))?;
         #[cfg(windows)]
-        let mut stderr = crate::windows_pipe::ProcessStderr(File::from(
-            std::os::windows::io::OwnedHandle::from(stderr),
-        ));
-        // An anonymous pipe has no overlapped reads to wait on beside a stop
-        // event, and a blocking read cannot be cancelled without a race, so
-        // this reader peeks and waits a while between tries.
-        #[cfg(windows)]
-        spawn("sftp-stderr", move || {
-            let mut buf = [0; crate::limits::STDERR_BUFFER];
-            let mut backoff = crate::process::Backoff::default();
-            loop {
-                if shared.lock().stop {
-                    return;
-                }
-                let read = retry(|| stderr.read(&mut buf));
-                if read
-                    .as_ref()
-                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-                {
-                    let state = shared.lock();
-                    if state.stop {
-                        return;
-                    }
-                    drop(shared.wait_until(state, Some(Instant::now() + backoff.next())));
-                    continue;
-                }
-                backoff = crate::process::Backoff::default();
-                if tail
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .record_read(&buf, read)
-                {
-                    return;
-                }
-            }
-        })?;
+        let stderr = stderr.map(|stderr| {
+            let stderr = std::os::windows::io::OwnedHandle::from(stderr);
+            crate::windows_pipe::ProcessStderr(File::from(stderr))
+        });
+        if let Some(stderr) = stderr
+            && let Some(process) = &pipes.process
+        {
+            give(&process.keeper, Chore::Collect(stderr));
+        }
+        give(&reader, stdout);
+        give(&writer, stdin);
         Self::start(pipes, options, deadline, startup)
     }
 
     /// Speak SFTP over a reader and a writer that are already connected to a
     /// server, such as two clones of a socket.
     ///
-    /// Each gets its own thread. When the session ends, `interrupt` is called
-    /// to make blocked calls on them return, for example by shutting the socket
-    /// down. Time limits hold without it too, but then a thread whose call
-    /// never returns is left behind, with what it holds.
+    /// Each gets its own thread, and so does `interrupt`. That is called once, when
+    /// the session ends or fails to come about, and nobody waits for it. It has to
+    /// make the calls on the reader and the writer return, the one that is blocked
+    /// as well as any later one, for example by shutting the socket down. Time
+    /// limits hold without it too, but then a thread whose call never returns is
+    /// left behind, with what it holds.
+    ///
+    /// If its thread cannot be started, `interrupt` is not called: that is
+    /// [`Error::WorkerSpawn`], and the reader and the writer have not been used.
+    /// Whenever a thread cannot be started, those two are dropped before this
+    /// returns.
     pub fn from_io(
         read: impl Read + Send + 'static,
         write: impl Write + Send + 'static,
@@ -876,8 +1023,17 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        let pipes = Pipes::new(None, interrupt, timer);
-        pipes.run(read, write)?;
+        let mut pipes = Pipes::new(timer);
+        if let Some(interrupt) = interrupt {
+            pipes.interrupt = Some(worker("sftp-interrupt", move |()| interrupt())?);
+        }
+        let (reader, writer) = pipes.start_io().inspect_err(|_| {
+            // Before `read` and `write` go: dropping them can wait for the
+            // interrupt.
+            drop(pipes.stop());
+        })?;
+        give(&reader, read);
+        give(&writer, write);
         Self::start(pipes, options, deadline, None)
     }
 
@@ -954,9 +1110,301 @@ impl std::fmt::Debug for Sftp {
     }
 }
 
+/// What the tests make the system refuse on their own thread.
+#[cfg(test)]
+mod faults {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// The thread that cannot be started. Empty for any.
+        static REFUSED: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static ASKED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        static SLOW: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn refuse(name: &'static str) {
+        REFUSED.set(Some(name));
+    }
+
+    /// The threads asked for since this was last called.
+    pub(super) fn asked() -> Vec<&'static str> {
+        ASKED.take()
+    }
+
+    pub(super) fn refuses(name: &'static str) -> bool {
+        ASKED.with_borrow_mut(|asked| asked.push(name));
+        REFUSED
+            .get()
+            .is_some_and(|refused| refused.is_empty() || refused == name)
+    }
+
+    /// No process is seen to end as the session does.
+    #[cfg(unix)]
+    pub(super) fn slow() {
+        SLOW.set(true);
+    }
+
+    pub(super) fn is_slow() -> bool {
+        SLOW.get()
+    }
+}
+
+/// Run `test` on a thread of its own, for what [`faults`] keeps there, and so that
+/// it cannot hang the others.
+#[cfg(test)]
+fn watched(test: impl FnOnce() + Send + 'static) {
+    let (done, wait) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        test();
+        done.send(()).unwrap();
+    });
+    let waited = wait.recv_timeout(Duration::from_secs(20));
+    assert_ne!(waited, Err(mpsc::RecvTimeoutError::Timeout), "it hangs");
+    thread.join().unwrap();
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+
+    /// Blocks in every call but a first read, and when it is dropped, until the
+    /// other end of `free` is gone.
+    struct Stuck {
+        first: &'static [u8],
+        blocked: mpsc::Sender<()>,
+        free: mpsc::Receiver<()>,
+    }
+
+    impl Stuck {
+        fn block(&self) {
+            // Nobody may be listening any more.
+            let _heard = self.blocked.send(());
+            assert!(self.free.recv().is_err());
+        }
+    }
+
+    impl Read for Stuck {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.first.is_empty() {
+                self.block();
+            }
+            self.first.read(buf)
+        }
+    }
+
+    impl Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.block();
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            assert!(self.free.recv().is_err());
+        }
+    }
+
+    struct Ends {
+        read: Stuck,
+        write: Stuck,
+        /// Hears of each call that blocks, until both are gone.
+        blocked: mpsc::Receiver<()>,
+        interrupt: Interrupt,
+        called: mpsc::Receiver<()>,
+    }
+
+    /// Only a call of `interrupt` lets go of the two. That it is dropped does not.
+    fn ends() -> Ends {
+        let (one, first) = mpsc::channel::<()>();
+        let (two, second) = mpsc::channel::<()>();
+        let (call, called) = mpsc::channel();
+        let (blocks, blocked) = mpsc::channel();
+        let held = std::mem::ManuallyDrop::new((one, two));
+        let interrupt = move || {
+            call.send(()).unwrap();
+            drop(std::mem::ManuallyDrop::into_inner(held));
+        };
+        Ends {
+            read: Stuck {
+                // The server's opening message.
+                first: &[0, 0, 0, 5, 2, 0, 0, 0, 3],
+                blocked: blocks.clone(),
+                free: first,
+            },
+            write: Stuck {
+                first: &[],
+                blocked: blocks,
+                free: second,
+            },
+            blocked,
+            interrupt: Box::new(interrupt),
+            called,
+        }
+    }
+
+    fn short() -> SessionOptions {
+        SessionOptions {
+            connect_timeout: crate::SessionTimeout::new(Duration::from_millis(50)).unwrap(),
+            ..SessionOptions::default()
+        }
+    }
+
+    #[test]
+    fn the_interrupt_is_called_however_few_threads_there_are_left() {
+        for refused in ["sftp-read", "sftp-write"] {
+            watched(move || {
+                faults::refuse(refused);
+                let ends = ends();
+                let result = Sftp::from_io(ends.read, ends.write, Some(ends.interrupt), short());
+                assert!(
+                    matches!(&result, Err(Error::WorkerSpawn { name, .. }) if *name == refused),
+                    "{result:?}"
+                );
+                ends.called.recv().unwrap();
+                assert!(ends.called.recv().is_err(), "called once");
+                assert!(ends.blocked.recv().is_err(), "never used");
+                assert_eq!(faults::asked()[0], "sftp-interrupt");
+            });
+        }
+        // Both threads are blocked when the session ends.
+        watched(|| {
+            let ends = ends();
+            let options = SessionOptions::default();
+            let sftp = Sftp::from_io(ends.read, ends.write, Some(ends.interrupt), options).unwrap();
+            assert_eq!(
+                faults::asked(),
+                ["sftp-interrupt", "sftp-read", "sftp-write"]
+            );
+            ends.blocked.recv().unwrap();
+            ends.blocked.recv().unwrap();
+            faults::refuse("");
+            drop(sftp);
+            ends.called.recv().unwrap();
+            assert!(ends.blocked.recv().is_err(), "both are gone");
+            assert_eq!(faults::asked(), [""; 0], "the end starts none");
+        });
+    }
+
+    #[test]
+    fn nothing_is_used_if_the_interrupt_has_no_thread() {
+        watched(|| {
+            faults::refuse("sftp-interrupt");
+            let (sender, called) = mpsc::channel::<()>();
+            let interrupt = Box::new(move || sender.send(()).unwrap());
+            let result = Sftp::from_io(io::empty(), io::sink(), Some(interrupt), short());
+            assert!(
+                matches!(&result, Err(Error::WorkerSpawn { name, .. }) if *name == "sftp-interrupt"),
+                "{result:?}"
+            );
+            assert!(called.recv().is_err(), "dropped and not called");
+            assert_eq!(faults::asked(), ["sftp-interrupt"]);
+        });
+    }
+
+    /// The interrupt can hang for ever, and only its own thread does.
+    #[test]
+    fn nobody_waits_for_the_interrupt() {
+        watched(|| {
+            let (_open, never) = mpsc::channel::<()>();
+            let (call, called) = mpsc::channel();
+            let interrupt = Box::new(move || {
+                call.send(()).unwrap();
+                assert!(never.recv().is_err());
+            });
+            let (read, _far) = io::pipe().unwrap();
+            let result = Sftp::from_io(read, io::sink(), Some(interrupt), short());
+            assert!(matches!(result, Err(Error::TimedOut { .. })), "{result:?}");
+            called.recv().unwrap();
+        });
+    }
+
+    /// An interruption is no reason to call again once the session is over.
+    #[test]
+    fn an_interrupted_call_is_not_repeated_after_the_end() {
+        let shared = Shared::default();
+        let mut calls = 0;
+        let read = shared.attempt(
+            |state| state.stop,
+            || {
+                calls += 1;
+                if calls == 3 {
+                    shared.lock().stop = true;
+                }
+                Err::<(), _>(io::ErrorKind::Interrupted.into())
+            },
+        );
+        assert!(read.is_none());
+        assert_eq!(calls, 3);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Without the thread for it the process is not even started, and with it
+    /// one that ends late is reaped, whatever the system refuses by then.
+    #[test]
+    fn a_process_is_reaped_without_another_thread() {
+        watched(reaped_without_another_thread);
+    }
+
+    fn reaped_without_another_thread() {
+        let scratch = straumr_test_support::Scratch::new("sftp-reap");
+        for name in ["sftp-process", "sftp-read", "sftp-write"] {
+            faults::refuse(name);
+            // This program is missing, which nobody finds out.
+            let result =
+                Sftp::from_command(Command::new("/nonexistent"), SessionOptions::default());
+            assert!(
+                matches!(&result, Err(Error::WorkerSpawn { name: refused, .. }) if *refused == name),
+                "{result:?}"
+            );
+        }
+        faults::refuse("none");
+
+        faults::slow();
+        // Collected, left to a file, and stopped before the pipe was handed over.
+        for (piped, given) in [(true, true), (false, false), (true, false)] {
+            let tail = Arc::new(Mutex::new(ProcessFailure::new(piped)));
+            let mut pipes = Pipes::new(None);
+            let keeper = pipes.start_keeper(&tail).unwrap();
+            let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
+            let mut command = straumr_test_support::require_peer("sleep");
+            command.arg("30");
+            let _spawn_error = crate::process::prepare_process(&mut command, file);
+            let child = command.spawn().unwrap();
+            let pid = rustix::process::Pid::from_child(&child);
+            let (wake, writer) = io::pipe().unwrap();
+            pipes.wake = Some(writer);
+            // Open until the process is reaped, as a descendant can hold it.
+            let (stderr, _held) = io::pipe().unwrap();
+            if given {
+                let stderr = std::os::fd::OwnedFd::from(stderr).into();
+                let stderr = ChildPipe::new(stderr, &Arc::new(wake)).unwrap();
+                give(&keeper, Chore::Collect(stderr));
+            }
+            pipes.process = Some(Process {
+                child,
+                host_key_log: None,
+                stderr: tail,
+                keeper,
+            });
+            faults::asked();
+            assert!(pipes.stop().is_none());
+            assert_eq!(faults::asked(), [""; 0]);
+            // A process that has ended can still be asked for until it is reaped.
+            let started = Instant::now();
+            while rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH) {
+                assert!(started.elapsed() < Duration::from_secs(10), "not reaped");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 
     /// The far ends stay open, as a descendant of the process can keep them.
     #[test]

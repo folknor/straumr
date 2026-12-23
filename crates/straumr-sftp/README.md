@@ -71,7 +71,8 @@ differently it gets no answer and sends an empty password, which the server
 refuses unless the account accepts one.
 
 `Sftp::from_io` takes any reader and writer, and `Sftp::from_command` any
-program that speaks SFTP.
+program that speaks SFTP. `Sftp::from_command_with_stderr` leaves the standard error of
+that program to a file of yours, and then a `Failure` has no message.
 
 A setting that the checks before the start refuse is `Error::InvalidConfig`. It
 names the setting and the rule it broke, and never the value, since a password or
@@ -218,7 +219,7 @@ runs on is the application's decision.
 | Blocking queued output | At most 4 MiB in the handoff queue and 4 MiB in the writer's current batch, in addition to the session output bound |
 | Blocking received queue | At most 1 MiB plus one 64 KiB read, less one byte |
 | Driver read/write batch | 64 KiB for both drivers |
-| Process stderr | Last 16 KiB retained, read in 4 KiB batches |
+| Process stderr | Last 16 KiB retained, read in 4 KiB batches. None of it if it goes to a file of yours. |
 | Undecoded input buffered by the session | At most one message: 256 KiB and its four-byte length |
 | Reusable reply buffers | Up to four data buffers of at most 256 KiB capacity each |
 | Transfer defaults and ceiling | 32 KiB chunks and 64 requests by default. Transfer windows are capped at half the ordinary slots. Negotiated server limits and packet framing can reduce chunks. |

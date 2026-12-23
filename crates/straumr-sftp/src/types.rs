@@ -56,7 +56,8 @@ pub struct SessionOptions {
     pub idle_timeout: SessionTimeout,
     /// Time allowed to flush output and wait for the peer during close.
     pub shutdown_timeout: SessionTimeout,
-    /// Time allowed to collect process status and stderr after a pipe closes.
+    /// Time allowed to collect process status and stderr after a pipe closes. Of
+    /// stderr that went to a file of yours there is nothing to collect.
     pub last_words_timeout: SessionTimeout,
     /// Bytes per read and write request.
     /// The server's own limits can lower it.

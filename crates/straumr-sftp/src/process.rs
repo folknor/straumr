@@ -27,6 +27,14 @@ pub(crate) struct ProcessFailure {
 }
 
 impl ProcessFailure {
+    /// Without a pipe there is no end of it to wait for.
+    pub(crate) fn new(collects_stderr: bool) -> Self {
+        Self {
+            ended: !collects_stderr,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn record_read(&mut self, buf: &[u8], result: std::io::Result<usize>) -> bool {
         let count = result.unwrap_or_else(|error| {
             self.read_error = Some(PipeFailure::new(PipeOp::ReadStderr, error));
@@ -153,10 +161,15 @@ pub(crate) fn pipe_stdio(command: &mut std::process::Command) {
         .stderr(std::process::Stdio::piped());
 }
 
+/// Without a file, standard error is a pipe too.
 pub(crate) fn prepare_process(
     command: &mut std::process::Command,
+    stderr: Option<std::fs::File>,
 ) -> impl Fn(std::io::Error) -> crate::Error + use<> {
     pipe_stdio(command);
+    if let Some(stderr) = stderr {
+        command.stderr(stderr);
+    }
     |source| crate::Error::Spawn {
         source: source.into(),
     }

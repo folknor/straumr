@@ -10,13 +10,13 @@
 -- x seconds for the wake-ups per idle session-second (avg_cores and
 -- nonvol_cs_delta beside it). The record checks the workload:
 -- live_sessions must equal sessions, and stderr_threads is how many
--- sftp-stderr workers the window held.
+-- sftp-process workers the window held.
 --
 -- --case stop-to-join starts each server through sh, leaving a sleep that
 -- holds the stderr pipe open for --hold seconds, as a ProxyCommand
 -- grandchild can. The window closes every session and waits for the
 -- workers to go. Read close_ms (the closes) and workers_gone_ms (until no
--- sftp-stderr thread is left). A worker that a held stderr strands shows
+-- sftp-process thread is left). A worker that a held stderr strands shows
 -- as workers_gone_ms near the hold and stderr_threads_left above zero;
 -- holders_alive below sessions means a holder ended early, and the wait
 -- may have been for that. Compare idle wins only with a stop-to-join run

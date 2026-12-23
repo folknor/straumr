@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use straumr_sftp::{Error, RemotePath, SessionOptions, SessionTimeout, Sftp, tokio as driver};
-use straumr_test_support::Scratch;
+use straumr_test_support::{HandClock, Scratch};
 
 fn peer(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sftp_peer"));
@@ -78,6 +78,146 @@ fn a_silent_process_is_given_up_on_time() {
         assert!(matches!(error, Error::TimedOut { .. }), "{error}");
     }
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// Real time ends the test if a session whose clock stands still never does.
+fn watched(test: impl FnOnce() + Send + 'static) {
+    let (done, wait) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        done.send(()).unwrap();
+    });
+    let waited = wait.recv_timeout(Duration::from_secs(40));
+    assert_ne!(
+        waited,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "it hangs"
+    );
+    thread.join().unwrap();
+}
+
+/// Both drivers, with the standard error of the process in the file `log`.
+fn logged(
+    role: &'static str,
+    scratch: &Scratch,
+    options: &SessionOptions,
+    check: impl FnOnce(Result<Sftp, Error>) + Send + 'static,
+    check_async: impl AsyncFnOnce(Result<driver::Sftp, Error>) + Send + 'static,
+) {
+    let start = || {
+        let mut command = peer(&[role]);
+        command.current_dir(scratch.path());
+        let file = std::fs::File::create(scratch.path().join("log")).unwrap();
+        (command, file, options.clone())
+    };
+    let (command, file, still) = start();
+    watched(move || check(Sftp::from_command_with_stderr(command, file, still)));
+    let (command, file, options) = start();
+    watched(move || {
+        run(async move {
+            let result = driver::Sftp::from_command_with_stderr(command, file, options).await;
+            check_async(result).await;
+        });
+    });
+}
+
+fn is_flood(path: &std::path::Path) {
+    let mut whole = vec![b'x'; 500_000];
+    whole.extend_from_slice(b"\r\nfinal\r\n");
+    assert!(std::fs::read(path).unwrap() == whole);
+}
+
+/// Exit code 7 and no message, before any time limit: the clock stands still.
+fn failed_without_words(error: &Error) {
+    let Error::Connect(failure) = error else {
+        panic!("{error}");
+    };
+    assert!(failure.message.is_empty(), "{}", failure.message);
+    assert_eq!(failure.exit_code, Some(7));
+}
+
+fn still() -> SessionOptions {
+    SessionOptions {
+        clock: Some(HandClock::new().handle()),
+        ..patient()
+    }
+}
+
+#[test]
+fn a_file_gets_all_that_a_failing_process_says() {
+    let scratch = Scratch::new("sftp-log");
+    let (log, same) = (scratch.path().join("log"), scratch.path().join("log"));
+    logged(
+        "flood",
+        &scratch,
+        &still(),
+        move |result| {
+            failed_without_words(&result.unwrap_err());
+            is_flood(&log);
+        },
+        async move |result| {
+            failed_without_words(&result.unwrap_err());
+            is_flood(&same);
+        },
+    );
+}
+
+#[test]
+fn a_file_gets_all_that_a_working_process_says() {
+    let scratch = Scratch::new("sftp-log");
+    let (log, same) = (scratch.path().join("log"), scratch.path().join("log"));
+    let missing = || RemotePath::new("/missing").unwrap();
+    logged(
+        "chatty",
+        &scratch,
+        &patient(),
+        move |result| {
+            let mut sftp = result.unwrap();
+            assert!(sftp.stat(missing()).unwrap_err().is_not_found());
+            is_flood(&log);
+            assert!(sftp.is_usable());
+            sftp.close().unwrap();
+            is_flood(&log);
+        },
+        async move |result| {
+            let mut sftp = result.unwrap();
+            assert!(sftp.stat(missing()).await.unwrap_err().is_not_found());
+            is_flood(&same);
+            assert!(sftp.is_usable());
+            sftp.close().await.unwrap();
+            is_flood(&same);
+        },
+    );
+}
+
+/// A descendant that has the file too is not waited for, and can still write.
+///
+/// Not on Windows, where it would get the standard output of the peer as well,
+/// whatever it was told to use, and the session waits for the end of that.
+#[cfg(unix)]
+#[test]
+fn a_file_that_a_descendant_holds_delays_nothing() {
+    fn check(directory: &std::path::Path, result: Result<(), Error>) {
+        failed_without_words(&result.unwrap_err());
+        let log = || std::fs::read_to_string(directory.join("log")).unwrap();
+        assert_eq!(log(), "went wrong\n");
+        std::fs::write(directory.join("go"), "").unwrap();
+        let started = Instant::now();
+        while log() != "went wrong\nlate\n" {
+            assert!(started.elapsed() < Duration::from_secs(15), "{}", log());
+            std::thread::sleep(PAUSE);
+        }
+        std::fs::remove_file(directory.join("go")).unwrap();
+    }
+    let scratch = Scratch::new("sftp-log");
+    let (directory, same) = (scratch.path().to_owned(), scratch.path().to_owned());
+    logged(
+        "bequeath",
+        &scratch,
+        &still(),
+        move |result| check(&directory, result.map(drop)),
+        async move |result| check(&same, result.map(drop)),
+    );
 }
 
 /// A session that is over while a descendant of its process lives on and holds

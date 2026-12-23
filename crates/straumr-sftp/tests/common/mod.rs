@@ -285,6 +285,25 @@ pub fn process(rest: &str, arg: &std::path::Path) -> Command {
     shell(&format!("take 9 >/dev/null; {version}; {rest}"), arg)
 }
 
+/// A command that closes its standard error and speaks SFTP once the scratch
+/// directory holds `closed`, and the two ends of a pipe for that standard error.
+#[cfg(unix)]
+pub fn closes_stderr() -> (Scratch, io::PipeReader, Command, std::fs::File) {
+    let scratch = Scratch::new();
+    let (reader, writer) = io::pipe().unwrap();
+    let mut command = straumr_test_support::require_peer("sh");
+    command
+        .args([
+            "-c",
+            "exec 2>&-; until [ -e \"$1\" ]; do sleep 0.02; done; \
+             printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'; exec cat >/dev/null",
+            "sh",
+        ])
+        .arg(scratch.path("closed"));
+    let file = std::os::fd::OwnedFd::from(writer).into();
+    (scratch, reader, command, file)
+}
+
 /// Says in the file `$1` that its input has ended, and stays.
 pub const STAYS: &str = "cat >/dev/null; : > \"$1\"; exec sleep 30";
 

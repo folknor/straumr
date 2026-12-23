@@ -110,8 +110,6 @@ pub enum PipeOp {
     Kill,
     /// Reaping the SFTP process.
     Reap,
-    /// Starting the SFTP reaper.
-    StartReaper,
 }
 
 impl fmt::Display for PipeOp {
@@ -125,7 +123,6 @@ impl fmt::Display for PipeOp {
             Self::Wait => "waiting for the SFTP process",
             Self::Kill => "killing the SFTP process",
             Self::Reap => "reaping the SFTP process",
-            Self::StartReaper => "starting the SFTP reaper",
         })
     }
 }
@@ -579,7 +576,8 @@ pub struct Failure {
     pub signal: Option<i32>,
     /// The end of what the process wrote to standard error, from the first whole
     /// line of it on, with plain line breaks and no blanks around it. Part of it
-    /// can be text chosen by the server.
+    /// can be text chosen by the server. Empty where standard error went to a file
+    /// of yours.
     pub message: ForeignText,
     /// The first transport I/O failure, when one was observed.
     pub io: Option<PipeFailure>,

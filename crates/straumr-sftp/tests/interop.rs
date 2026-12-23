@@ -565,6 +565,21 @@ fn processes_that_hang_fail_or_talk_are_handled() {
     assert!(matches!(missing, Err(Error::Spawn { .. })));
 }
 
+/// The process has closed its standard error and says nothing until that is
+/// noticed, so a session that comes about shows that we hold no copy either.
+#[test]
+fn the_file_for_stderr_is_not_kept() {
+    let (scratch, mut stderr, command, file) = common::closes_stderr();
+    let marker = scratch.path("closed");
+    let seen = std::thread::spawn(move || {
+        assert_eq!(stderr.read(&mut [0]).unwrap(), 0);
+        fs::write(marker, "").unwrap();
+    });
+    let sftp = Sftp::from_command_with_stderr(command, file, quick()).unwrap();
+    sftp.close().unwrap();
+    seen.join().unwrap();
+}
+
 /// What the descendant in [`common::inherited_pipe_command`] found.
 fn probe(marker: &std::path::Path) -> String {
     let started = Instant::now();

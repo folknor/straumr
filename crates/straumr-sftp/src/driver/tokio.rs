@@ -44,13 +44,22 @@ struct Process {
     child: Child,
     _host_key_log: Option<Arc<crate::process::HostKeyLog>>,
     stderr: Arc<Mutex<ProcessFailure>>,
-    stderr_task: ::tokio::task::JoinHandle<()>,
+    /// Reads standard error, unless that goes to a file of the caller.
+    stderr_task: Option<::tokio::task::JoinHandle<()>>,
     runtime: ::tokio::runtime::Handle,
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.stderr_task.abort();
+        self.stop_collecting();
+    }
+}
+
+impl Process {
+    fn stop_collecting(&self) {
+        if let Some(task) = &self.stderr_task {
+            task.abort();
+        }
     }
 }
 
@@ -311,7 +320,7 @@ impl Pipes {
         self.read = None;
         self.write = None;
         let mut process = self.process.take()?;
-        process.stderr_task.abort();
+        process.stop_collecting();
         let (reap, failure) =
             crate::process::stop(&mut process.child, Child::try_wait, Child::start_kill);
         if reap {
@@ -423,6 +432,7 @@ impl Sftp {
         let launch = config.command(options.connect_timeout)?.launch();
         Self::from_process(
             launch.command,
+            None,
             options,
             timer,
             deadline,
@@ -440,6 +450,7 @@ impl Sftp {
         let launch = config.command(options.connect_timeout).launch();
         Self::from_process(
             launch.command,
+            None,
             options,
             timer,
             deadline,
@@ -452,26 +463,50 @@ impl Sftp {
     /// with a local `sftp-server`.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        Self::from_process(command, options, timer, deadline, None).await
+        Self::from_process(command, None, options, timer, deadline, None).await
+    }
+
+    /// As [`Sftp::from_command`], with the standard error of the process going to
+    /// `stderr`, such as a log of your own, and not to this session.
+    ///
+    /// The process writes to the file itself. Nothing of that is held back, cut
+    /// off or kept here, so [`Failure::message`] is empty, and nobody reports a
+    /// write that fails. What the process has started can go on writing after the
+    /// session has ended. To read the file afterwards, open it again, or keep a
+    /// handle of your own, which shares its position with that of the process.
+    ///
+    /// If `stderr` is really a pipe, somebody has to read from it: a process that
+    /// blocks on it answers no more.
+    pub async fn from_command_with_stderr(
+        command: Command,
+        stderr: std::fs::File,
+        options: SessionOptions,
+    ) -> Result<Self> {
+        let (timer, deadline) = begin(&options);
+        Self::from_process(command, Some(stderr), options, timer, deadline, None).await
     }
 
     async fn from_process(
         mut command: Command,
+        stderr: Option<std::fs::File>,
         options: SessionOptions,
         timer: Timer,
         deadline: Deadline,
         startup: Option<&Startup>,
     ) -> Result<Self> {
-        let spawn_error = crate::process::prepare_process(&mut command);
+        let collects = stderr.is_none();
+        let spawn_error = crate::process::prepare_process(&mut command, stderr);
         #[cfg(windows)]
-        let mut stderr = {
+        let stderr = if collects {
             // Tokio's Windows process stderr uses a blocking thread. Own
             // the parent pipe directly so the reader can be cancelled.
             let (reader, writer) = std::io::pipe().map_err(&spawn_error)?;
             command.stderr(writer);
-            crate::windows_pipe::ProcessStderr(std::fs::File::from(
+            Some(crate::windows_pipe::ProcessStderr(std::fs::File::from(
                 std::os::windows::io::OwnedHandle::from(reader),
-            ))
+            )))
+        } else {
+            None
         };
         let mut child = ::tokio::process::Command::from(command)
             .kill_on_drop(true)
@@ -481,32 +516,35 @@ impl Sftp {
             return Err(spawn_error(io::Error::other("the pipes are missing")));
         };
         #[cfg(not(windows))]
-        let Some(mut stderr) = child.stderr.take() else {
+        let stderr = child.stderr.take();
+        if collects != stderr.is_some() {
             return Err(spawn_error(io::Error::other("the stderr pipe is missing")));
-        };
-        let tail = Arc::new(Mutex::new(ProcessFailure::default()));
-        let reader_tail = Arc::clone(&tail);
-        let stderr_task = ::tokio::spawn(async move {
-            let mut buf = [0; crate::limits::STDERR_BUFFER];
-            loop {
-                #[cfg(not(windows))]
-                let read = ::tokio::io::AsyncReadExt::read(&mut stderr, &mut buf).await;
-                #[cfg(windows)]
-                let read = stderr.read_async(&mut buf).await;
-                if matches!(&read, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
-                    ::tokio::task::yield_now().await;
-                    continue;
-                }
-                let mut tail = reader_tail.lock().unwrap_or_else(PoisonError::into_inner);
-                if tail.record_read(&buf, read) {
-                    let waker = tail.waker.take();
-                    drop(tail);
-                    if let Some(waker) = waker {
-                        waker.wake();
+        }
+        let tail = Arc::new(Mutex::new(ProcessFailure::new(collects)));
+        let stderr_task = stderr.map(|mut stderr| {
+            let tail = Arc::clone(&tail);
+            ::tokio::spawn(async move {
+                let mut buf = [0; crate::limits::STDERR_BUFFER];
+                loop {
+                    #[cfg(not(windows))]
+                    let read = ::tokio::io::AsyncReadExt::read(&mut stderr, &mut buf).await;
+                    #[cfg(windows)]
+                    let read = stderr.read_async(&mut buf).await;
+                    if matches!(&read, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
+                        ::tokio::task::yield_now().await;
+                        continue;
                     }
-                    return;
+                    let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+                    if tail.record_read(&buf, read) {
+                        let waker = tail.waker.take();
+                        drop(tail);
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                        return;
+                    }
                 }
-            }
+            })
         });
         Self::start(
             Box::pin(stdout),
