@@ -22,6 +22,45 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## TLS
 
+## STR-889 - A `LocalSigner` that gets no random bytes reports no event
+
+`ConfigRng` in `straumr-tls/src/tls/connection/mod.rs`, through which the engines draw, reports
+`TlsEntropyUnavailable` when the configured `EntropySource` fails. `Connection::drive_signer` hands
+that source to `HandshakeSigner::start_sign` as it is (`signer_entropy`), and the adapter in
+`LocalSigner::start_sign` (`tls/signer.rs`) only passes the failure on. So the same key reports the event if it is
+installed as a `SigningKey` and not if it is installed with `Identity::with_signer(LocalSigner)`. The caller
+gets the error in both cases, in the second as `Error::SignerFailed` with the other as its cause. It takes an
+RSA or ML-DSA key and a source that fails just at the signature. Move: report at the draw, by giving signers the source in a
+wrapper that does so, such as `ConfigRng` itself. Not by looking at the error: one that a device's own
+signer returns need not be about the configured source. From reading, not run.
+
+## STR-904 - A sound certificate is called malformed for a policy qualifier that is not known
+
+`parse_certificate_policies` in `straumr-tls/src/x509/cert/parse.rs` gives `Error::Malformed` if the `certificatePolicies`
+extension is critical and has a qualifier other than the two of RFC 5280, a practice statement and a notice.
+Refusing is right: section 4.2.1.4 asks it of whoever cannot interpret a critical extension with its qualifiers. But the
+certificate can be sound, and whoever looks into the refused peer is sent after a fault that is not there. The error is also given at
+once, so it hides a real fault later in the extension. For names of unknown forms in a critical
+`subjectAltName` there is `Error::UnsupportedName`, which comes only once the rest of that extension is found in order
+(`walk_general_names`). It takes an authority that marks the policies critical and uses a qualifier of its own. Move: the
+same order here, with an error that says that this crate reads no further. No variant of `x509::Error` fits:
+`UnsupportedName` is about names and `LimitExceeded` about counts. From reading, not run.
+
+## STR-906 - A blocking `TlsStream` goes on after its transport panicked
+
+An asynchronous call whose transport panics ends the stream in both directions (`attend` and `lose_transport` in
+`straumr-tls/src/stream/asynchronous.rs`), and the documentation of `TlsStream` promises that for asynchronous calls only. In
+the blocking driver, `push` and `receive` in `straumr-tls/src/stream.rs` call the transport with nothing around it, so
+no failure is kept. If a `write` passes some bytes on and then panics, the place in the queued ciphertext has not
+moved, and the next call that sends offers the same bytes again. The peer gets part of a record twice and
+ends the connection over a record that does not open. If a `read` panics after it has taken input, that input is
+missing in the same way. The secrets also stay until the stream is dropped, and an exporter still answers. No forged or
+repeated data is accepted. It takes a transport of the caller's that panics, and a caller that catches that and uses the
+stream again. Two places are not affected: a panic in a constructor, the `wait` of `new_awaiting` included, drops the stream, and
+`tell_peer` runs on an open stream only after both directions have failed. Move: end the stream as `lose_transport` does, by a
+guard around those calls or a `catch_unwind`, and say so in the documentation for both kinds of call. From reading, not
+reproduced.
+
 ## HTTP
 
 ## STR-878 - `?` can give a response's caller the error of another request
@@ -127,21 +166,60 @@ stream returns it, in `Conn::read_unless` (`blocking/transport.rs`) and `Inlet::
 (`web/runtime.rs`). The crate's own TLS and outbox streams give marked errors of their own on purpose and
 must keep them. From reading, not reproduced.
 
-## STR-886 - What the drain time cuts off on the blocking servers can be reported as aborted
+## STR-893 - A blocking server waits for a TLS 1.2 client that has left to take our goodbye
 
-At the end of the drain time `Listen::serve` in `straumr-server/src/blocking/listener.rs` calls
-`ShutdownHandle::abort`, which sets `Registry::forced`, and from then on `ShutdownHandle::end` says
-`Cancelled::Forced`, whoever set it. A connection that looks at the clock before that (`Conn::budget` in
-`blocking/transport.rs`, `Slot::remaining`, `web/outbox.rs`) says `Cancelled::DrainExpired`. One that is woken by
-the abort, or looks later, says `Forced`, although nobody has aborted the server. So the reason is
-decided by chance, on `web::blocking::Server` and on the callback server. The Tokio listener always says
-`DrainExpired`. It takes a server with work in progress at the end of `drain_timeout`, and shows in the
-`FailureCause` of the events, in `Context::check`, and in the errors of upgraded sessions and their queued
-output. Move: keep the reason with the forced stop, where the first one stays, and let the end of the
-drain wait set `DrainExpired`. An `abort()` of the application during that wait has to stay `Forced`, and so has
-the guard in `serve` that aborts when it unwinds. The blocking half of the test
-`an_upload_that_is_cut_off_names_what_was_waited_for` in `tests/failures.rs` accepts both reasons, and can
-then ask for the one. From reading: no run has shown both.
+A server on threads looks for a client that has left with a read that is not to wait (`Stream::try_read` in
+`straumr-server/src/tls/stream.rs`). For a TLS 1.2 client that has said goodbye, `read_plain` in
+`straumr-tls/src/stream.rs` sends the answering close_notify before it gives the end, and `Wire::write` waits
+for room, also in a probe, for up to the write timeout. If the client keeps its TCP connection open and
+has stopped reading, so that the send buffer is full, the source of a streamed reply lives on and the thread is held
+for that long. The documentation of `OnDisconnect` says that such a client gets its answer if there is room for it
+at once, and the Tokio listener does it so, through `TlsStream::end_before_answer`, which only asynchronous
+streams have. The same read is behind `Conn::probe` of the callback server and `idle_read` of the
+one in `web/blocking.rs`. `Wire::write` waits on purpose, since half a record is of no use to the peer: that has
+to stay for the answer to a `KeyUpdate`, whose connection goes on. Move: give the end to a probe before the answer, and offer
+the answer once without waiting, or leave it to the close. It takes a client that stops reading just when the last of the reply
+has fitted. From reading, not reproduced.
+
+## STR-900 - A web server on threads whose listener panics leaves its poller behind
+
+`Server::serve` in `straumr-server/src/web/blocking.rs` starts the poller with its thread, and ends them with
+`poller.finish()` and a join after `Listen::serve` has returned. If that panics, neither happens. The thread
+holds the `Arc<Poller>` itself, so it stays for the life of the process, with the epoll descriptor, the
+bell and whatever is parked after that. The guard in `Listen::serve` also runs the stop hook during the unwind,
+which hands every parked connection to a thread through `Poller::submit`, and that asks the application's clock. If the clock
+panics there again, the process aborts. It takes a `transport.clocks.monotonic` that panics on the thread of the
+listener, and an application that catches the panic and goes on. A diagnostics observer that panics does
+it too, but is told not to. Move: a guard in `serve` that finishes the poller on the way out, whatever the way, and no
+question to the clock while it unwinds. From reading, not reproduced.
+
+## STR-901 - A parked session that is cut off can end without an event
+
+A session on `web::blocking::Server` whose output is queued waits in the outbox (`State::after` in
+`straumr-server/src/web/outbox.rs`), and its pump runs it once the queue is sent or has failed. If the pump comes to
+the poller only after `Poller::finish`, `park` drops it, and `Pump::drop` drops the connection with it, without running it. The
+stream names the reason to whoever still holds it, but no `ListenerEvent::Failure` tells of the output that was
+lost. A job in the backlog of the poller, for which no thread could be started, is dropped by `finish` in the same way, and so
+is a connection that comes to wait for input after it (`Exec::advance` in `web/blocking.rs`), which has no output to
+lose. It takes a pump that is between two registrations as the server cuts it off and that comes back only
+after `serve` has gone on to `finish`, or a system out of threads at that moment. Move: let whoever is dropped by a finished
+poller report first, from what is known without running the application's code, for a drop can happen on any thread. From
+reading, not reproduced.
+
+## STR-902 - The server has a socket of its own that does what `TimedSocket` does
+
+`straumr-server/src/blocking/endpoint.rs`, with `retry` in `time.rs`, and `straumr-time/src/socket.rs` each have a
+socket that is non-blocking for as long as it is held, waits with `poll`, turns lingering off and hands Windows 64 KiB at a time.
+The constants and their reasons are there twice, and the two have begun to differ. `TimedSocket` waits for room on a
+`UnixStream` in steps of 100 ms, because Linux does not tell whoever waits there that the write side was shut down, or that the peer
+reads no more. The server waits in one piece for up to its write timeout, although the
+documentation of its `Socket` says that shutting a clone down ends whatever the driver waits for. That takes a Unix
+socket whose peer has stopped reading, and a `shutdown(Write)` through a clone. The server's own stop shuts both sides and is not
+known to have this. The other way round, only the server handles the end of the peer's input on Windows, which ends a wait for
+room at once (`no_room_yet`), where `TimedSocket` pauses instead. An `EAGAIN` of `poll` itself is no fault in the server: `retry` asks
+again. Move: one set of waits and constants in straumr-time, for both. The server needs its own clock, a look at the
+stop between waits, and the registrations of its poller, so the loop itself may have to stay. If they stay apart, take the steps for a Unix socket over. From
+reading, not reproduced.
 
 ## Channels, locks and wakes
 
@@ -175,6 +253,15 @@ release has the fix: require that version in the manifest of straumr-http, for
 at whether a new timer still notifies the reactor.
 
 ## Proxy
+
+## STR-894 - Digest with a `-sess` algorithm draws a client nonce that it throws away
+
+`Session::authorization` in `straumr-proxy/src/auth/digest.rs` draws 16 random bytes first. With a
+`-sess` algorithm it then uses the client nonce that the session already has, if it has one, as every request with the
+same nonce of the proxy must. So each login after the first fails with `Error::Entropy` if the source fails, although it
+needs no random bytes. It takes a proxy whose challenge picked here is a `-sess` one, and a source that fails
+after it has worked. Move: draw only if the session has no client nonce. Two requests can be the first at
+once, so the one that comes second still has to take the nonce of the other, as `get_or_init` does now. From reading.
 
 ## STR-401 - An inline PAC script of macOS is not read
 

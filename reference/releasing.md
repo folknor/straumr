@@ -24,11 +24,13 @@ one that a dependent can get is then the one that was tested. After `cargo updat
 
 ## What a package holds
 
-Sources, examples, README and other Markdown files, `NOTICE` and the licence texts. Tests,
-test data and their tools stay in the repository, see [Lints and conventions](../docs/lints.md). Crates.io takes
-10 MiB for a crate, compressed. `straumr-test-support` is not published and has no
-version under `[workspace.dependencies]`, so that Cargo leaves it out of the packages.
-With a version there, Cargo looks for it in the registry and refuses to make them.
+Sources (including unit tests), examples, README and other Markdown files,
+`NOTICE` and the licence texts, along with Cargo's manifests, lockfile and Git
+information. Integration tests, test data and their tools stay in the repository.
+See [Lints and conventions](../docs/lints.md). Crates.io takes 10 MiB for a
+crate, compressed. Cargo drops local dev-dependencies without a
+version when it rewrites the manifest. That is how `straumr-test-support` stays
+out of the packages. A normal or build dependency cannot use this exception.
 
 ## Procedure
 
@@ -37,9 +39,20 @@ With a version there, Cargo looks for it in the registry and refuses to make the
 2. Run `brokkr check` and commit on `main`. `git status` has to be empty. No
    other work goes into the tree until the last crate is up: Cargo refuses only changes to
    what it packs, and a commit in between would split the family.
-3. Run `brokkr check --script release`. It makes every package, compares it with the
-   tree, builds it from its own contents, and builds the documentation. The packages are
-   in `target/release-check/package`.
+3. Run `brokkr check --script release`. It runs Cargo offline with the lockfile
+   frozen, so have the dependencies cached first. It selects the publishable
+   workspace members and runs `cargo package` twice. Cargo verifies each crate on
+   this host, once with defaults and once with all features, against the other
+   archives from this run. Both passes must produce identical archives. The
+   check compares them with the tree and the locked versions and checksums, and
+   builds the workspace documentation for these crates with all features and
+   warnings denied. It checks the files of the examples and other platforms
+   without compiling those targets.
+
+   The check prints the directory of verified archives under
+   `target/release-check/package-*`. It allows local edits for a rehearsal.
+   A dirty-tree notice means to repeat the check after step 2. A pass says
+   nothing about name availability or registry acceptance.
 4. Push, start the three workflows on that commit, and wait until all have passed:
 
        gh workflow run rust-1.95.yml --ref main
@@ -53,17 +66,18 @@ With a version there, Cargo looks for it in the registry and refuses to make the
    exact names first. Crates.io takes `-` and `_` for the same.
 6. Publish:
 
-       cargo publish --workspace --locked --registry crates-io --target-dir target/publish-1
+       CARGO_BUILD_BUILD_DIR="$PWD/target/publish-1" cargo publish --workspace \
+           --locked --registry crates-io --target-dir target/publish-1
 
-   The directory has to be a new one each time that this is run, with `--dry-run` too.
-   Cargo builds each crate against the packages of the others, unpacks those once for
-   each version and build directory, and does not see that they have changed since. The
-   build directory is in the target directory unless `build.build-dir` says otherwise.
+   Use a fresh directory for both settings on every attempt, even with
+   `--dry-run`. Cargo unpacks siblings in its home and can reuse those copies
+   for the same version and build directory. A configured `build.build-dir`
+   can be independent of `--target-dir`.
    Cargo skips the crates marked `publish = false`, takes the others in the order of
    their dependencies, and waits for the index in between. `--dry-run`
-   builds and checks the same and uploads nothing. It only warns of a version that is
-   already there, and does not show that the upload will be accepted. Both build, and the
-   compiler is refused while a `brokkr` command holds its lock, so let nothing else run.
+   still contacts the registry but uploads nothing. It only warns of a version
+   that is already there. Both commands build. The compiler is refused while
+   a `brokkr` command holds its lock, so let nothing else run.
 7. Tag the commit that was published and make a GitHub release of it:
 
        git tag -a vVERSION -m "straumr VERSION" SHA
@@ -76,22 +90,25 @@ With a version there, Cargo looks for it in the registry and refuses to make the
 
 ## When it stops halfway
 
-Crates.io lets one account publish five new crates at once, and then one more every ten
-minutes. The first release has more than that, so `cargo publish --workspace` will be refused
-partway. Later versions of crates that exist have a limit that the family does not
-reach.
+The default crates.io rate limit per account is five new crates at once, then
+one more every ten minutes. Plan for the first release to stop partway.
+Updates to existing crates have a separate limit.
 
 A version that is up cannot be replaced, and `cargo publish` starts nothing if one of its
 crates is up already. So go on with those that are missing, from the same commit:
 
-    cargo publish --locked --registry crates-io --target-dir target/publish-2 -p straumr-proxy -p straumr-ws -p straumr-server
+    CARGO_BUILD_BUILD_DIR="$PWD/target/publish-2" cargo publish --locked \
+        --registry crates-io --target-dir target/publish-2 \
+        -p straumr-proxy -p straumr-ws -p straumr-server
 
 Take what is missing from crates.io and not from Cargo's message. Its list of what
 "has not been published yet" leaves out the crate that was just refused, and a crate that
 timed out while waiting for the index is up.
 
-`brokkr check --script release` prints the order. The tests and examples count for it:
-`straumr-ws` asks for `straumr-proxy`, and `straumr-server` for `straumr-ws`.
+`brokkr check --script release` prints one valid dependency order. Cargo can
+choose a different order among independent crates. Versioned dev-dependencies
+count even when tests stay behind. `straumr-ws` asks for `straumr-proxy`, and
+`straumr-server` for `straumr-ws`.
 
 If something has to be corrected in between, the family gets a new version, and all of
 it is published again under that.

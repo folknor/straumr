@@ -1,267 +1,260 @@
 #!/usr/bin/env python3
-"""Make every package that would be published, judge its contents, and build it from them.
+"""Verify the packages for crates.io without publishing or fetching anything.
 
-Nothing is uploaded. Each package is built from its unpacked file, with its default
-features and with all, against the unpacked files of the others. That is a build for this
-machine: a source file that only another system or feature needs is found missing by
-comparing the package with the tree. The documentation is built from the tree, with every
-feature and with warnings refused. Brokkr runs this on demand:
+Cargo builds each archive on this host, alone with default features and again
+with all features. Compare the contents with the tree (including sources for
+other targets) and build the workspace documentation with warnings denied.
 
     brokkr check --script release
 
-reference/releasing.md says when.
+See reference/releasing.md for the separate clean-tree and CI requirements.
 """
 
 from graphlib import TopologicalSorter
+import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
+import re
 import sys
 import tarfile
+import tempfile
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
-# Of its own, and emptied first, so that no older package can be judged for this one.
+# Brokkr runs Python isolated. Import only from this script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_package_files import GENERATED, ROOT, cargo, check_files, published, run, workspace
+
 TARGET = ROOT / "target" / "release-check"
-PACKAGES = TARGET / "package"
-FAMILY = TARGET / "family"
-# What crates.io takes, compressed.
 MAX_UPLOAD = 10 * 1024 * 1024
-LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
-# What belongs to the repository and not to a package.
-REPOSITORY_ONLY = {"tests", "testdata", "tools", "autobahn", "proptest-regressions"}
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
 def read(path):
-    return tomllib.loads(path.read_text(encoding="utf-8"))
+    with path.open("rb") as file:
+        return tomllib.load(file)
 
 
-def cargo(*args, cwd=ROOT, **env):
-    # Set for the encoded form, the plain one would count for nothing.
-    env = {**os.environ, **env}
-    env.pop("CARGO_ENCODED_RUSTDOCFLAGS", None)
-    return subprocess.run(["cargo", *args, "--target-dir", str(TARGET)], cwd=cwd, env=env,
-                          capture_output=True, text=True, check=False)
-
-
-def dependencies(manifest):
-    for tables in (manifest, *manifest.get("target", {}).values()):
-        for section in DEPENDENCY_TABLES:
-            for name, spec in tables.get(section, {}).items():
-                yield section, name, spec
-
-
-def sources(name):
-    """The files of a crate that its package has to hold, as they are in the tree."""
-    crate = ROOT / "crates" / name
-    listing = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard", "src", "examples"],
-                             cwd=crate, capture_output=True, text=True, check=True)
-    # A deleted file is listed until its deletion is staged.
-    files = {file for file in listing.stdout.split("\0") if (crate / file).is_file()}
-    files |= {"README.md", *LICENSES, *(file.name for file in crate.glob("*.md"))}
-    if (crate / "NOTICE").is_file():
-        files.add("NOTICE")
-    files |= {f"LICENSES/{file.name}" for file in (crate / "LICENSES").glob("*")}
-    return crate, sorted(files)
-
-
-def check_floors(workspace, lock):
-    """Every requirement on the registry is the version that was locked and tested."""
-    versions = {}
-    by_package = {spec.get("package", name) if isinstance(spec, dict) else name: spec
-                  for name, spec in workspace.items()}
-    for package in lock:
-        versions.setdefault(package["name"], []).append(package["version"])
-    for package in lock:
-        if "source" in package:
-            continue
-        for edge in package.get("dependencies", []):
-            # The version is there only if the lock file has more than one.
-            name, _, version = edge.partition(" ")
-            spec = by_package.get(name)
-            if spec is None or name.startswith("straumr-"):
-                continue
-            floor = spec if isinstance(spec, str) else spec["version"]
-            locked = version or versions[name][0]
-            if floor != locked:
-                yield f"{package['name']}: tested with {name} {locked}, asks for {floor}"
-
-
-def check_siblings(workspace, version, members):
-    """All requirements on the family are on this version, used by a package or not."""
-    for name in members:
-        asked = workspace[name]["version"]
-        if asked != version:
-            yield f"workspace: asks for {name} {asked}, not {version}"
-
-
-def check_metadata(name, package):
-    for field in ("description", "license", "repository", "readme", "rust-version",
-                  "keywords", "categories"):
-        if not package.get(field):
-            yield f"{name}: no {field}"
-    # Whether crates.io knows a category only it can say.
-    if len(package.get("keywords", [])) > 5 or len(package.get("categories", [])) > 5 \
-            or any(len(keyword) > 20 for keyword in package.get("keywords", [])):
-        yield f"{name}: more or longer keywords or categories than crates.io takes"
-    if package.get("metadata", {}).get("docs", {}).get("rs", {}).get("all-features") is not True:
-        yield f"{name}: docs.rs would document the default features only"
-
-
-def check_package(name, version, members, unpublished):
-    """Judge one package by the file that would be uploaded."""
-    path = PACKAGES / f"{name}-{version}.crate"
-    size = path.stat().st_size
-    root = f"{name}-{version}"
-    with tarfile.open(path) as archive:
-        files = {entry.name.removeprefix(f"{root}/"): archive.extractfile(entry).read()
-                 for entry in archive if entry.isfile()}
-    manifest = tomllib.loads(files["Cargo.toml"].decode())
-    vcs = json.loads(files.get(".cargo_vcs_info.json", b"{}")).get("git", {})
-    state = vcs.get("sha1", "no commit")[:12] + (" with changes" if vcs.get("dirty") else "")
-    crate, wanted = sources(name)
-    for file in wanted:
-        if file not in files:
-            yield f"{name}: package omits {file}"
-        elif files[file] != (crate / file).read_bytes():
-            yield f"{name}: {file} is not the one in the tree"
-    for license_name in LICENSES:
-        if files.get(license_name) not in (None, (ROOT / license_name).read_bytes()):
-            yield f"{name}: {license_name} is not the workspace's"
-    for directory in sorted(REPOSITORY_ONLY & {file.split("/")[0] for file in files}):
-        yield f"{name}: package includes {directory}/"
-    print(f"{name} {version}: {len(files)} files, "
-          f"{sum(map(len, files.values())) / 1e6:.2f} MB, {size / 1e6:.2f} MB compressed, {state}")
-    if size > MAX_UPLOAD:
-        yield f"{name}: {size} bytes is more than crates.io takes ({MAX_UPLOAD})"
-    yield from check_metadata(name, manifest["package"])
-    for section, dependency, spec in dependencies(manifest):
-        if dependency in unpublished:
-            yield f"{name}: {section} names {dependency}, which is not published"
-        if dependency in members and spec.get("version") != version:
-            yield f"{name}: {section} wants {dependency} {spec.get('version')}, not {version}"
-
-
-def unpack(members, version):
-    """A workspace of what the packages hold, in which they find each other.
-
-    Cargo's own check would unpack the others into its home, once for each version, and not
-    look again when they have changed since. A package would be judged against the family of
-    an earlier run.
-    """
-    shutil.rmtree(FAMILY, ignore_errors=True)
-    for name in members:
-        with tarfile.open(PACKAGES / f"{name}-{version}.crate") as archive:
-            for entry in archive:
-                if entry.isfile():
-                    # Written now and not with the date in the archive, by which cargo
-                    # would take it for older than the last build. The directory has the
-                    # version in its name, so no path from one crate to another works here
-                    # that works in the repository.
-                    path = FAMILY / entry.name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(archive.extractfile(entry).read())
-    quoted = ", ".join(json.dumps(f"{name}-{version}") for name in members)
-    patches = "".join(f'{name} = {{ path = "{name}-{version}" }}\n' for name in members)
-    (FAMILY / "Cargo.toml").write_text(
-        f'[workspace]\nresolver = "3"\nmembers = [{quoted}]\n\n[patch.crates-io]\n{patches}',
-        encoding="utf-8")
-    shutil.copyfile(ROOT / "Cargo.lock", FAMILY / "Cargo.lock")
-
-
-def resolution(path):
-    """What a lock file has chosen: each package with its checksum, source and dependencies."""
-    lock = read(path)["package"]
-    versions = {package["name"]: package["version"] for package in lock}
-    chosen = {}
-    for package in lock:
+def resolution(lock):
+    """Expand Cargo's abbreviated edges before comparing two different locks."""
+    versions = {p["name"]: p["version"] for p in lock}
+    graph = {}
+    for p in lock:
+        key = p["name"], p["version"]
+        if key in graph:
+            raise ValueError(f"multiple sources for {' '.join(key)} in Cargo.lock")
         edges = set()
-        for edge in package.get("dependencies", []):
-            # The version is there only if the lock file has more than one.
-            name, version = (edge.split(" ") + [versions.get(edge)])[:2]
-            edges.add((name, version))
-        chosen[package["name"], package["version"]] = (
-            package.get("checksum"), package.get("source"), edges)
-    return chosen
+        for edge in p.get("dependencies", []):
+            parts = edge.split()
+            edges.add((parts[0], parts[1] if len(parts) > 1 else versions[parts[0]]))
+        graph[key] = edges
+    return graph
 
 
-def check_resolution(members, version):
-    """The family was built from its packages, and with what their own lock files say."""
-    built = resolution(FAMILY / "Cargo.lock")
-    for name in members:
-        if built.get((name, version), (None, "nothing"))[1] is not None:
-            yield f"{name}: the others were not built with its package"
-        for package, (checksum, _, edges) in resolution(FAMILY / f"{name}-{version}" / "Cargo.lock").items():
-            other, _, others = built.get(package, (None, None, set()))
-            if not edges <= others or (package[0] not in members and checksum != other):
-                yield f"{name}: its Cargo.lock has another {' '.join(package)} than it was built with"
-
-
-def order(manifests, members):
-    """Every crate after those it depends on, tests and examples included."""
-    graph = TopologicalSorter()
-    for manifest in manifests:
-        name = manifest["package"]["name"]
+def check_workspace(config, packages, members, graph):
+    version = config["package"]["version"]
+    # Include even unused and renamed sibling requirements.
+    declared = set()
+    for alias, spec in config["dependencies"].items():
+        spec = {"version": spec} if isinstance(spec, str) else spec
+        name = spec.get("package", alias)
         if name in members:
-            graph.add(name, *sorted({dependency for _, dependency, _ in dependencies(manifest)
-                                     if dependency in members}))
+            declared.add(name)
+            path = ROOT / spec.get("path", "") / "Cargo.toml"
+            if (path.resolve() != Path(members[name]["manifest_path"])
+                    or spec.get("version") not in (version, f"^{version}")):
+                yield f"workspace: {alias} must name the path and version {version} of {name}"
+    for name in sorted(members.keys() - declared):
+        yield f"workspace: no requirement on {name}"
+
+    for name, pkg in packages.items():
+        if name in members and pkg["version"] != version:
+            yield f"{name}: version {pkg['version']}, expected {version}"
+        edges = graph[name, pkg["version"]]
+        # Metadata has the effective requirements for each member, including
+        # optional, target-specific, build and dev dependencies.
+        for dep in pkg["dependencies"]:
+            other, req = dep["name"], dep["req"]
+            if other in members:
+                if not dep.get("path") or req != f"^{version}":
+                    yield f"{name}: expected a path and ^{version} for {other}, got {req}"
+            elif other in packages:
+                if name in members and (dep["kind"] != "dev" or req != "*" or not dep.get("path")):
+                    yield f"{name}: {other} must be a versionless path dev-dependency"
+            elif dep["source"] != CRATES_IO or not req.startswith("^") or (other, req[1:]) not in edges:
+                locked = ", ".join(sorted(v for n, v in edges if n == other))
+                yield f"{name}: asks for {other} {req}, locked {locked or 'nothing'}"
+
+
+def order(members):
+    graph = TopologicalSorter()
+    for name, pkg in sorted(members.items()):
+        graph.add(name, *sorted({d["name"] for d in pkg["dependencies"]
+                                 if d["name"] in members and d["name"] != name}))
     return list(graph.static_order())
 
 
-def main():
-    workspace = read(ROOT / "Cargo.toml")["workspace"]
-    version = workspace["package"]["version"]
-    manifests = [read(path) for path in sorted((ROOT / "crates").glob("*/Cargo.toml"))]
-    unpublished = {manifest["package"]["name"] for manifest in manifests
-                   if manifest["package"].get("publish") is False}
-    members = [name for manifest in manifests
-               if (name := manifest["package"]["name"]) not in unpublished]
-    selection = [argument for name in members for argument in ("-p", name)]
-    print(f"release: order: {', '.join(order(manifests, members))}")
-    errors = list(check_floors(workspace["dependencies"], read(ROOT / "Cargo.lock")["package"]))
-    errors.extend(check_siblings(workspace["dependencies"], version, members))
+def check_metadata(name, package):
+    for field in ("description", "license", "repository", "rust-version"):
+        if not package.get(field, "").strip():
+            yield f"{name}: no {field}"
+    if not package.get("readme") or Path(package["readme"]) != Path("README.md"):
+        yield f"{name}: package readme is not README.md"
+    for field in ("keywords", "categories"):
+        if not package.get(field):
+            yield f"{name}: no {field}"
+        elif len(package[field]) > 5:
+            yield f"{name}: more than five {field}"
+    for keyword in package.get("keywords", []):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_+-]{0,19}", keyword):
+            yield f"{name}: invalid crates.io keyword {keyword!r}"
+    if package.get("metadata", {}).get("docs", {}).get("rs", {}).get("all-features") is not True:
+        yield f"{name}: docs.rs all-features is not true"
 
-    shutil.rmtree(PACKAGES, ignore_errors=True)
-    # A tree with changes in it can be judged as well. A release needs one without.
-    packaged = cargo("package", "--allow-dirty", "--locked", "--offline", "--no-verify",
-                     "--color", "never", *selection)
-    if packaged.returncode != 0:
-        print(packaged.stderr, file=sys.stderr)
-        return 1
-    for line in packaged.stderr.splitlines():
-        # That the tests stay behind is how it should be.
-        if line.startswith("warning:") and "ignoring test " not in line:
-            print(f"release: {line}")
-    sizes = {name: (PACKAGES / f"{name}-{version}.crate").stat().st_size
-             for name in members}
-    largest = max(sizes, key=sizes.get)
-    print(f"release: {len(members)} packages in target/release-check/package, {sum(sizes.values()) / 1e6:.2f} MB, "
-          f"the largest {largest} with {sizes[largest] / 1e6:.2f} MB of {MAX_UPLOAD / 1e6:.2f}")
-    for name in members:
-        errors.extend(check_package(name, version, set(members), unpublished))
-    unpack(members, version)
-    for name in members:
-        for features in ((), ("--all-features",)):
-            built = cargo("build", "--offline", "--color", "never", "-p", name, *features,
-                          cwd=FAMILY)
-            if built.returncode != 0:
-                errors.append(f"{name}: its package does not build\n{built.stderr}")
-    errors.extend(check_resolution(members, version))
 
-    documented = cargo("doc", "--no-deps", "--keep-going", "--locked", "--offline", "--all-features",
-                       "--color", "never", *selection, RUSTDOCFLAGS="-D warnings")
-    if documented.returncode != 0:
-        errors.append(documented.stderr)
+def check_lock(pkg, lock, graph, checksums):
+    # Cargo uses the packaged lock as a starting point. In an ephemeral
+    # workspace, it doesn't write a new one even if resolution changes.
+    name = pkg["name"]
+    root = name, pkg["version"]
+    packaged = resolution(lock)
+    direct = {key for key in graph[root] if key in checksums}
+    if packaged.get(root) != direct:
+        yield f"{name}: direct dependencies in packaged Cargo.lock differ from the workspace"
+    for p in lock:
+        key = p["name"], p["version"]
+        for edge in packaged[key] - packaged.keys():
+            yield f"{name}: missing {' '.join(edge)} in Cargo.lock"
+        if key == root:
+            if "source" in p or "checksum" in p:
+                yield f"{name}: wrong source for the root of packaged Cargo.lock"
+            continue
+        if p.get("source") != CRATES_IO or key not in checksums or p.get("checksum") != checksums[key]:
+            yield f"{name}: unexpected source, version or checksum for {' '.join(key)} in Cargo.lock"
+        # A dependency can have fewer features here than in the whole workspace.
+        elif not packaged[key] <= graph[key]:
+            yield f"{name}: different dependencies of {' '.join(key)} in Cargo.lock"
 
+
+def check_package(pkg, path, packages, graph, checksums, commit):
+    name, version = pkg["name"], pkg["version"]
+    if path.stat().st_size > MAX_UPLOAD:
+        yield f"{name}: {path.stat().st_size} bytes exceeds {MAX_UPLOAD} compressed"
+        return
+    files = {}
+    with tarfile.open(path, "r:gz") as archive:
+        for entry in archive:
+            root, _, file = entry.name.partition("/")
+            if (root != path.stem or not entry.isfile() or file in files
+                    or any(part in ("", ".", "..") for part in file.split("/"))):
+                yield f"{name}: invalid or duplicate archive entry {entry.name!r}"
+                return
+            files[file] = archive.extractfile(entry).read()
+    yield from check_files(pkg, files)
+    if not GENERATED <= files.keys():
+        return
+    vcs = json.loads(files[".cargo_vcs_info.json"])
+    directory = Path(pkg["manifest_path"]).parent.relative_to(ROOT).as_posix()
+    if vcs["git"]["sha1"] != commit or vcs["path_in_vcs"] != directory:
+        yield f"{name}: wrong commit or path in .cargo_vcs_info.json"
+    manifest = tomllib.loads(files["Cargo.toml"].decode())
+    package = manifest["package"]
+    if (package["name"], package["version"]) != (name, version):
+        yield f"{name}: wrong package name or version in Cargo.toml"
+    yield from check_metadata(name, package)
+    for tables in (manifest, *manifest.get("target", {}).values()):
+        for section in DEPENDENCY_TABLES:
+            for alias, spec in tables.get(section, {}).items():
+                if isinstance(spec, str):
+                    spec = {"version": spec}
+                dependency = spec.get("package", alias)
+                if dependency not in packages:
+                    continue
+                if packages[dependency]["publish"] == []:
+                    yield f"{name}: {section} names unpublished {dependency}"
+                elif spec.get("version") not in (version, f"^{version}"):
+                    yield f"{name}: {section} wants {dependency} {spec.get('version')}, expected {version}"
+    yield from check_lock(pkg, tomllib.loads(files["Cargo.lock"].decode())["package"], graph, checksums)
+
+
+def package_all(target, selection, warnings, *features):
+    # Cargo verifies each package in its own ephemeral workspace. Its local
+    # registry is keyed by the build directory, which must be fresh for this run.
+    cargo("package", "--registry", "crates-io", "--allow-dirty", *selection, *features,
+          warnings=warnings)
+    archives = {}
+    for path in (target / "package").glob("*.crate"):
+        with path.open("rb") as file:
+            archives[path] = hashlib.file_digest(file, "sha256").hexdigest()
+    return archives
+
+
+def check(target):
+    commit = run("git", "rev-parse", "HEAD").decode().strip()
+    config = read(ROOT / "Cargo.toml")["workspace"]
+    lock = read(ROOT / "Cargo.lock")["package"]
+    packages = workspace()
+    members = published(packages)
+    graph = resolution(lock)
+    errors = list(check_workspace(config, packages, members, graph))
     if errors:
-        print("\n".join(errors), file=sys.stderr)
-        return 1
+        sys.exit("\n".join(errors))
+    print(f"release: order: {', '.join(order(members))}", flush=True)
+    selection = [arg for name in members for arg in ("-p", name)]
+    warnings = set()
+    archives = package_all(target, selection, warnings)
+    expected = {(p["name"], p["version"]): target / "package" / f"{p['name']}-{p['version']}.crate"
+                for p in members.values()}
+    if archives.keys() != set(expected.values()):
+        sys.exit("cargo package did not produce exactly the selected archives")
+    for path in archives:
+        path.unlink()
+    if package_all(target, selection, warnings, "--all-features") != archives:
+        sys.exit("packages changed between default and all-feature builds")
+
+    os.environ["CARGO_ENCODED_RUSTDOCFLAGS"] = "-D\x1fwarnings"
+    cargo("doc", "--quiet", "--no-deps", "--keep-going", "--all-features", *selection)
+
+    checksums = {(p["name"], p["version"]): p["checksum"] for p in lock
+                 if p.get("source") == CRATES_IO and p["name"] not in packages}
+    checksums.update({key: archives[path] for key, path in expected.items()})
+    for (name, _), path in expected.items():
+        errors.extend(check_package(members[name], path, packages, graph, checksums, commit))
+    if run("git", "rev-parse", "HEAD").decode().strip() != commit:
+        errors.append("HEAD changed during the release check")
+    if config != read(ROOT / "Cargo.toml")["workspace"] or lock != read(ROOT / "Cargo.lock")["package"]:
+        errors.append("workspace manifest or lockfile changed during the release check")
+    if run("git", "--no-optional-locks", "status", "--porcelain"):
+        print("release: dirty tree, repeat on the clean release commit before publishing")
+    for warning in sorted(warnings):
+        print(f"release: {warning}", file=sys.stderr)
+    if errors:
+        sys.exit("\n".join(errors))
+    return archives
+
+
+def main():
+    TARGET.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=TARGET, prefix="") as scratch:
+        target = Path(scratch)
+        os.environ.update(CARGO_TARGET_DIR=scratch, CARGO_BUILD_BUILD_DIR=scratch,
+                          CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0", TMPDIR=scratch)
+        archives = check(target)
+        # Retain only verified archives. Never clean or reuse a previous run.
+        output = TARGET / f"package-{target.name}"
+        output.mkdir()
+        sizes = {path: path.stat().st_size for path in archives}
+        for path in sizes:
+            path.rename(output / path.name)
+        largest = max(sizes, key=sizes.get)
+        print(f"release: {len(archives)} packages in {output.relative_to(ROOT)}, "
+              f"{sum(sizes.values())} bytes, largest {largest.stem} ({sizes[largest]} of {MAX_UPLOAD})")
     print("release ok")
-    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except (OSError, ValueError, KeyError, tarfile.TarError) as error:
+        sys.exit(f"release check failed: {error}")

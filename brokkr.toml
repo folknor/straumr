@@ -503,7 +503,7 @@ expect = "package files ok"
 # for every check, so it runs before a release, with `brokkr check --script release`.
 [[script_check]]
 name = "release"
-command = "python3 -I scripts/check_release.py"
+command = "python3 -IB scripts/check_release.py"
 expect = "release ok"
 note = "release:"
 when = "off"
