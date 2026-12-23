@@ -201,7 +201,8 @@ fn platform_verifier_requires_a_name() {
 }
 
 /// Under the hostname exemption a platform verifier decides without the name
-/// comparison. Choosing the verifier again brings the comparison back.
+/// comparison. Choosing the verifier again brings the comparison back. The name is
+/// sent all the same, with its underscore.
 #[test]
 fn platform_verifier_hostname_exemption() {
     struct Exempt(Result<(), AlertDescription>);
@@ -217,7 +218,7 @@ fn platform_verifier_hostname_exemption() {
             );
             assert_eq!(
                 peer.server_name,
-                crate::tls::ReferenceName::parse("alias.example").as_ref()
+                crate::tls::ReferenceName::parse("mail_internal.example").as_ref()
             );
             Ok(self.0?)
         }
@@ -241,13 +242,13 @@ fn platform_verifier_hostname_exemption() {
         let exempt = |verdict| {
             ClientConfig::builder(ClientPolicy::public())
                 .policy(|p| p.between(version, version))
-                .server_name("alias.example")
+                .server_name("mail_internal.example")
                 .platform_verifier(Arc::new(Exempt(verdict)))
                 .dangerously_accept_invalid_hostnames()
         };
         assert_eq!(
             connect(exempt(Ok(()))),
-            (None, Some("alias.example".into()))
+            (None, Some("mail_internal.example".into()))
         );
         for alert in [
             AlertDescription::BadCertificate,

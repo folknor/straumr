@@ -238,7 +238,11 @@ algorithms and transports outside this TLS profile. See NOTICE for provenance.
 
 A configuration trusts nobody until it is given `roots`, `system_trust` or a
 `platform_verifier`. A `certificate_verifier` can only refuse more.
-`RootCertStore::mozilla()` has the bundled Mozilla roots of the `webpki-roots` feature. To extend a single source,
+`RootCertStore::mozilla()` has the bundled Mozilla roots of the `webpki-roots` feature.
+A root of the bundle that this crate cannot use is left out. `add_webpki_roots` on an empty store
+returns which and why. `straumr-diagnostics`, if you turn it on, reports how many when `mozilla()`
+is first called.
+To extend a single source,
 start with `RootCertStore::mozilla()` or `RootCertStore::native()?` and call
 `add_pem` once per private certificate. The native loader reads the first
 installed CA bundle and the hashed certificate directories, and skips
@@ -261,7 +265,10 @@ lets the machine decide.
 The client configuration normalizes a DNS name with IDNA and drops one
 terminal dot. Supply IP addresses without URL brackets. Only DNS names
 go into SNI. The same `tls::ReferenceName` identifies the peer for certificate
-checks.
+checks. A label can have an underscore, as in `mail_internal.example`, though no
+valid host name has one: internal networks have such servers. The certificate has to name
+the host with it or by a wildcard. Every other character outside letters, digits and
+hyphens is refused.
 
 Server identity requires a SAN. The verifier matches IP SANs by address
 bytes and never falls back to the common name. A wildcard covers one entire leftmost label and
@@ -298,6 +305,10 @@ Unicode, not of version 3.2, so a name may use what was added since. A value
 with unassigned, private or replacement characters, or with an invisible
 Hangul filler, cannot be compared. It cannot establish a permitted match and
 counts as a possible match for exclusion under the same attribute type.
+An `x500UniqueIdentifier` that is a BIT STRING is compared by its bits. A certificate
+with any other value in a name that is no string is refused, and so is a CRL by a store. The cause is
+`x509::Error::UnsupportedName`, or `Malformed` for an attribute that has to be a string, such as the
+common name.
 
 `RootCertStore::distrust_spki_sha256` checks both compressed and uncompressed
 EC point encodings. Other keys match the exact SPKI encoding.
@@ -332,7 +343,7 @@ server unless the store also trusts its CA. So keep pins in a store of their own
 A verifier of yours that judges by a store of pins has the same trouble on a client
 with verification off, which always asks. A stapled CRL
 must be one `CrlStore::add_der` takes, even when the
-leaf is pinned or another CRL is usable: malformed, or with a critical
+leaf is pinned or another CRL is usable: malformed or beyond what this crate reads, or with a critical
 extension the crate does not know, a delta indicator or an issuing distribution
 point, it refuses the server, with `CertificateReason::StapledCrl` if nothing else
 is wrong. A delegated responder certificate is checked for distrust, usage,
@@ -535,8 +546,15 @@ number of zero or a control character in a name.
 
 Use `Certificate::parse_der` to check structure before reading the issuer,
 subject, SANs, validity, SPKI or SHA-256 and legacy SHA-1 thumbprints.
-`from_der` and `from_pem` only check the outer envelope. Parsing alone
+`from_der` and `from_pem` only check the outer envelope. `check_well_formed`, on a
+certificate from either, is in between: it checks what `parse_der` does except for the public
+key itself, the parameters of the signature algorithm and the contents of extensions other than the
+DNS names. So it takes a certificate that is signed with, or for, an algorithm this crate
+does not know, such as your own from an authority that you do not judge. Parsing alone
 does not establish trust.
+
+`x509::Error::LimitExceeded` and `UnsupportedName` say that this crate reads no further, and
+nothing about whether the certificate is sound.
 
 For PS256, as in a JWT client assertion, `rsa::Ps256Signer::from_pem` accepts
 unencrypted RSA PKCS#1 or PKCS#8 keys, `from_pkcs8_der` binary PKCS#8, and `new`

@@ -3,7 +3,9 @@ use super::error::{CertificateReason, NameForm, PathLimit};
 use crate::ident::{ReferenceName, is_plain_host, looks_like_ip_literal, strip_trailing_dot};
 #[cfg(test)]
 use crate::tls::Error;
-use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, IpSubtree, SanIp, cert::CertFields};
+use crate::x509::{
+    DnsSubtree, EmailSubtree, HostSubtree, IpSubtree, NameValue, SanIp, cert::CertFields,
+};
 use alloc::{string::String, vec::Vec};
 
 /// Charge all comparisons on this edge to the shared search budget.
@@ -446,7 +448,7 @@ struct Attribute<'a> {
     oid: &'a [u8],
     /// The value as encoded, the whole element.
     der: &'a [u8],
-    value: Option<String>,
+    value: Option<NameValue<'a>>,
 }
 
 type Directory<'a> = Option<Vec<Vec<Attribute<'a>>>>;
@@ -471,9 +473,10 @@ fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
             atvs.push(Attribute {
                 oid: ty,
                 der,
-                value: crate::x509::decode_directory_string(t, v)
-                    .ok()
-                    .and_then(|s| normalize_dir_string(&s)),
+                value: match NameValue::decode(ty, t, v) {
+                    Ok(NameValue::Text(s)) => normalize_dir_string(&s).map(NameValue::Text),
+                    bits => bits.ok(),
+                },
             });
         }
         if atvs.is_empty() {
@@ -500,8 +503,8 @@ pub(super) fn name_key(name_der: &[u8]) -> Vec<u8> {
             .iter()
             .map(|attribute| {
                 let value = match &attribute.value {
-                    Some(text) => encode_string(tag::UTF8_STRING, text),
-                    None => attribute.der.to_vec(),
+                    Some(NameValue::Text(text)) => encode_string(tag::UTF8_STRING, text),
+                    Some(NameValue::Bits(_)) | None => attribute.der.to_vec(),
                 };
                 encode_sequence(&[encode_oid(attribute.oid), value].concat())
             })
@@ -652,7 +655,8 @@ fn rdn_matches(name: &[Attribute<'_>], base: &[Attribute<'_>], fail_closed: bool
 /// UTF8String, IA5String, TeletexString as Latin-1, BMPString,
 /// UniversalString), case-folded and whitespace-normalized
 /// ([`normalize_dir_string`]), so an encoding or case difference can no
-/// longer slip a name past an `excluded` subtree. A different RDN order is
+/// longer slip a name past an `excluded` subtree. The bits of an
+/// `x500UniqueIdentifier` are compared as they are. A different RDN order is
 /// a non-match. An empty subtree is a prefix of every name.
 ///
 /// `fail_closed` selects how bytes that cannot be decoded are treated:
@@ -2395,6 +2399,7 @@ mod tests {
         for (excluded, host) in [
             ("victim.example", "\u{ff56}ictim.example"),
             ("xn--bcher-kva.example", "b\u{fc}cher.example"),
+            ("a_b.example", "a\u{ff3f}b.example"),
         ] {
             assert_eq!(
                 ReferenceName::parse(host),
@@ -2407,6 +2412,94 @@ mod tests {
                 "{host}"
             );
         }
+    }
+
+    /// An underscore is a character like others, in names and in constraints.
+    #[test]
+    fn nc_names_with_an_underscore() {
+        use crate::x509::GeneralName::{Dns, Email};
+        let cn = DistinguishedName::common_name("leaf");
+        let dns = |name: &str| Dns(name.into());
+        let email = |name: &str| Email(name.into());
+        for (base, name, inside, form) in [
+            (dns("a_b.example"), dns("a_b.example"), true, NameForm::Dns),
+            (
+                dns("a_b.example"),
+                dns("x.a_b.example"),
+                true,
+                NameForm::Dns,
+            ),
+            (dns("a_b.example"), dns("a-b.example"), false, NameForm::Dns),
+            (
+                email("a_b.example"),
+                email("u@a_b.example"),
+                true,
+                NameForm::Email,
+            ),
+            (
+                email("a_b.example"),
+                email("u@a-b.example"),
+                false,
+                NameForm::Email,
+            ),
+        ] {
+            let (base, name) = ([base], [name]);
+            let refused = Fault::at(Reason::NameConstraint(form), 0);
+            let permitted = leaf_under(nc_ext(&base, &[], true), &cn, &name);
+            let excluded = leaf_under(nc_ext(&[], &base, true), &cn, &name);
+            let (accepts, refuses) = if inside {
+                (permitted, excluded)
+            } else {
+                (excluded, permitted)
+            };
+            assert_eq!(accepts, Ok(()), "{base:?} {name:?}");
+            assert_eq!(why(refuses), refused, "{base:?} {name:?}");
+        }
+        // A wildcard covers the excluded host.
+        assert_eq!(
+            why(leaf_under(
+                nc_ext(&[], &[dns("a_b.example.com")], true),
+                &cn,
+                &[dns("*.example.com")]
+            )),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
+    }
+
+    /// The bits of a unique identifier are equal or not. Nothing about them is in
+    /// doubt, and they are not the text of the same bytes.
+    #[test]
+    fn unique_identifiers_are_compared_by_their_bits() {
+        use crate::der::{encode_sequence, encode_tlv, oid_tlv, tag};
+        let name = |tag_byte, value: &[u8]| {
+            let atv = [
+                oid_tlv(oid::X500_UNIQUE_IDENTIFIER),
+                encode_tlv(tag_byte, value),
+            ];
+            encode_sequence(&encode_tlv(tag::SET, &encode_sequence(&atv.concat())))
+        };
+        let names = [
+            name(tag::BIT_STRING, &[0, 0x80]),
+            name(tag::BIT_STRING, &[7, 0x80]),
+            name(tag::BIT_STRING, b"\0AB"),
+            name(tag::UTF8_STRING, b"AB"),
+        ];
+        for (i, a) in names.iter().enumerate() {
+            for (j, b) in names.iter().enumerate() {
+                for fail_closed in [true, false] {
+                    assert_eq!(dn_in_subtree(a, b, fail_closed), i == j, "{i} {j}");
+                }
+                assert_eq!(name_key(a) == name_key(b), i == j, "{i} {j}");
+            }
+        }
+        // Text that cannot be compared could be meant for anything, bits too.
+        let lost = name(tag::UTF8_STRING, "\u{e000}".as_bytes());
+        assert!(dn_in_subtree(&lost, &names[0], true));
+        assert!(!dn_in_subtree(&lost, &names[0], false));
+        // As text the case does not count.
+        let lower = name(tag::PRINTABLE_STRING, b"ab");
+        assert!(dn_in_subtree(&lower, &names[3], false));
+        assert_eq!(name_key(&lower), name_key(&names[3]));
     }
 
     #[test]
@@ -2723,7 +2816,7 @@ mod tests {
                 Attribute {
                     oid: oid.as_bytes(),
                     der: &[],
-                    value: (value != "?").then(|| value.into()),
+                    value: (value != "?").then(|| NameValue::Text(value.into())),
                 }
             };
             values.iter().map(attribute).collect()

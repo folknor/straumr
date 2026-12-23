@@ -651,6 +651,43 @@ fn system_private_root() {
     assert_eq!(ask(&junk, "server.example", &[&pki.root]), Ok(()));
 }
 
+/// A name with an underscore, as internal servers have them, by itself and under a
+/// wildcard. TLS and the platform both have to take it.
+#[test]
+fn system_host_name_with_an_underscore() {
+    let pki = Pki::new();
+    let issue = |san: &str| {
+        Certificate::issue_with_extensions(
+            &CertSigner::Ecdsa(&pki.issuer),
+            &pki.middle.subject().unwrap(),
+            &Name::common_name("leaf"),
+            &CertSigner::Ecdsa(&key()).public_key(),
+            &current(),
+            4,
+            &[
+                basic_constraints(false, None),
+                key_usage(Ku::DIGITAL_SIGNATURE),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+                subject_alt_name(&[San::Dns(san.into())]),
+            ],
+        )
+        .unwrap()
+    };
+    for (san, name, matches) in [
+        ("mail_internal.example", "mail_internal.example", true),
+        ("*.internal.example", "mail_1.internal.example", true),
+        ("mail-internal.example", "mail_internal.example", false),
+    ] {
+        let leaf = issue(san);
+        let host = crate::tls::ReferenceName::parse(name).unwrap();
+        let check = crate::tls::config::NameCheck::Required;
+        let ours = crate::tls::pki::platform_leaf(leaf.to_der(), &host, check, false);
+        assert_eq!(ours.is_ok(), matches, "{san} {name}");
+        let platform = ask(&pki.chain(&leaf), name, &[&pki.root]);
+        assert_eq!(platform.is_ok(), matches, "{san} {name}: {platform:?}");
+    }
+}
+
 /// The exemption lets a certificate for another name pass and no other fault,
 /// on every platform.
 #[test]

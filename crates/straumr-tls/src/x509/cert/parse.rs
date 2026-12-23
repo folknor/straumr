@@ -4,16 +4,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{CaStatus, Certificate, MAX_CERT_EXTENSIONS};
-use crate::der::{Reader, parse_oid, pem_decode, pem_encode, tag};
+use crate::der::{Reader, is_canonical_bit_string, parse_oid, pem_decode, pem_encode, tag};
 use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{ExtendedKeyUsage, Extension, KeyUsage, KeyUsageBits};
 use crate::x509::name_constraints::{directory_name_tlv, ia5_name, parse_name_constraints};
 use crate::x509::{
-    DistinguishedName, Error, KeyPurpose, NameConstraints, PolicyOid, Validity, oid,
+    DistinguishedName, Error, KeyPurpose, NameConstraints, ParseLimit, PolicyOid, Validity, oid,
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 
 mod checked;
+use checked::Frame;
 pub(crate) use checked::{
     CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames,
 };
@@ -35,7 +36,9 @@ impl Certificate {
     /// SEQUENCE with no trailing bytes). Rejecting trailing junk is
     /// important so `to_der()` returns the same bytes a hash of the cert
     /// would commit to - two implementations parsing the same blob agree.
-    /// This checks only the envelope. Use [Self::parse_der] for checked input.
+    /// This checks only the envelope. [`check_well_formed`](Self::check_well_formed) reads
+    /// the rest whatever algorithms it uses, and [`parse_der`](Self::parse_der) looks closer
+    /// still.
     pub fn from_der(der: Vec<u8>) -> Result<Certificate, Error> {
         let mut r = Reader::new(&der);
         r.read_sequence()?;
@@ -43,7 +46,13 @@ impl Certificate {
         Ok(Certificate { der })
     }
 
-    /// Decode certificate fields and supported algorithms before returning.
+    /// Reads the whole certificate before returning: what
+    /// [`check_well_formed`](Self::check_well_formed) does, and besides the subject's key,
+    /// the parameters of the signature algorithm and the contents of the extensions that
+    /// path validation goes by. So it refuses a certificate over the algorithm of its issuer.
+    ///
+    /// That it can be read does not mean that this crate verifies such signatures, nor that
+    /// [`subject_public_key`](Self::subject_public_key) admits an RSA key of that size.
     /// This does not establish trust, check dates against a clock or verify a signature.
     pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
         Self::decode_checked(der)?;
@@ -571,7 +580,7 @@ impl Certificate {
     /// validation).
     ///
     /// At most 256 `PolicyInformation` entries are accepted; a longer list is
-    /// rejected as malformed (it bounds RFC 5280 §6.1 policy-tree fan-out).
+    /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     #[allow(clippy::type_complexity)]
     pub fn certificate_policies(&self) -> Result<Option<Vec<PolicyOid>>, Error> {
         let mut out: Option<Vec<PolicyOid>> = None;
@@ -593,8 +602,8 @@ impl Certificate {
     /// RFC 5280 §4.2.1.5: a CA MUST NOT map to or from `anyPolicy`; such a
     /// mapping is rejected as malformed.
     ///
-    /// At most 256 pairs are accepted; a longer list is rejected as
-    /// malformed (it bounds RFC 5280 §6.1 policy-tree fan-out).
+    /// At most 256 pairs are accepted; a longer list is
+    /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     #[allow(clippy::type_complexity)]
     pub fn policy_mappings(&self) -> Result<Option<Vec<(PolicyOid, PolicyOid)>>, Error> {
         let mut out: Option<Vec<(PolicyOid, PolicyOid)>> = None;
@@ -782,11 +791,7 @@ impl Certificate {
         for tag in [0x81, 0x82] {
             if seq.peek_tag() == Some(tag) {
                 let raw = seq.read_tlv(tag)?;
-                let (&unused, bytes) = raw.split_first().ok_or(Error::Malformed)?;
-                if version == 1
-                    || unused > 7
-                    || (unused != 0 && bytes.last().is_none_or(|b| b & ((1 << unused) - 1) != 0))
-                {
+                if version == 1 || !is_canonical_bit_string(raw) {
                     return Err(Error::Malformed);
                 }
             }
@@ -844,7 +849,7 @@ impl Certificate {
             // Bound the quadratic duplicate scan (see `MAX_CERT_EXTENSIONS`)
             // before it is fed another entry.
             if seen.len() >= MAX_CERT_EXTENSIONS {
-                return Err(Error::Malformed);
+                return Err(Error::LimitExceeded(ParseLimit::Extensions));
             }
             seen.push(id_der);
             let critical = crate::x509::read_default_false_boolean(&mut ext)?;
@@ -856,31 +861,39 @@ impl Certificate {
         Ok(())
     }
 
-    /// Checks that the certificate is structurally well-formed, whatever
-    /// algorithms it uses: the outer SEQUENCE, the two signature
-    /// AlgorithmIdentifiers, which have to be the same, the signature value,
-    /// the version, the serial number, the names, the validity, the framing of
-    /// the public key and of the extensions, and the dNSName entries. Returns
-    /// [`Error::Malformed`] or a DER error on any defect of these.
+    /// Checks all of the certificate that can be judged whatever algorithms it
+    /// uses:
     ///
-    /// [`parse_der`](Self::parse_der) looks closer, at the key itself and at the
-    /// contents of every extension that this crate knows.
+    /// - The two signature AlgorithmIdentifiers are the same and name an
+    ///   algorithm, and there is a signature. Parameters are not looked into.
+    /// - The version, a serial number that is not negative and has a magnitude
+    ///   of at most 20 octets,
+    ///   and `notBefore` no later than `notAfter`.
+    /// - The names can be read, the issuer is not empty, and if the subject is, there is a
+    ///   critical `subjectAltName`.
+    /// - The public key is framed as one, whatever its algorithm.
+    /// - The framing of the extensions, none of them twice, and the dNSName
+    ///   entries.
+    ///
+    /// [`Error::LimitExceeded`] and [`Error::UnsupportedName`] say that this crate reads
+    /// no further, because there are more extensions or another type of value in a name
+    /// than it takes, and nothing about whether the certificate is sound.
+    ///
+    /// Whatever [`parse_der`](Self::parse_der) accepts passes here too. That one looks
+    /// closer, at the key, the parameters of the signature and the contents of the
+    /// extensions that path validation goes by. Neither verifies the signature.
     pub fn check_well_formed(&self) -> Result<(), Error> {
-        self.check_signature_algid_consistent()?;
-        self.serial_number()?;
-        self.issuer()?;
-        self.validity()?;
-        self.subject()?;
-        let mut spki = Reader::new(self.spki_der()?).read_sequence()?;
-        let mut algorithm = spki.read_sequence()?;
-        parse_oid(algorithm.read_oid()?)?;
-        if !algorithm.is_empty() {
-            algorithm.read_element()?;
-        }
-        algorithm.finish()?;
-        spki.read_bit_string()?;
-        spki.finish()?;
-        self.subject_alt_names()?; // walks version + extensions
+        Frame::read(&self.der, |id, _critical, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                walk_general_names(value, |form, name| {
+                    if form == Form::Dns {
+                        dns_san_name(name)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -962,7 +975,7 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
             return Err(Error::Malformed);
         }
         if oids.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
-            return Err(Error::Malformed);
+            return Err(Error::LimitExceeded(ParseLimit::CertificatePolicies));
         }
         oids.push(pid);
         // Validate each PolicyQualifierInfo envelope even when
@@ -1007,7 +1020,7 @@ fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Er
             return Err(Error::Malformed);
         }
         if pairs.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
-            return Err(Error::Malformed);
+            return Err(Error::LimitExceeded(ParseLimit::PolicyMappings));
         }
         pairs.push((issuer.into(), subject.into()));
     }
@@ -1630,47 +1643,201 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         assert_eq!(cert.check_well_formed(), Err(Error::Malformed));
     }
 
-    /// Every field that it names is looked at, for a key of an unknown kind too.
+    /// Every field that it names is looked at, whatever the algorithms are. Each
+    /// case differs from a good certificate in one field.
     #[test]
-    fn well_formed_covers_the_serial_number_and_the_key() {
+    fn well_formed_covers_every_field_for_unknown_algorithms() {
         use crate::der::{encode_context, encode_integer, encode_null, encode_tlv};
-        let name = DistinguishedName::common_name("framing").to_der();
-        let check = |serial: &[u8], spki: &[Vec<u8>]| {
-            let algid = encode_sequence(&oid_tlv(&[1, 2, 3, 4]));
-            let tbs = encode_sequence(
-                &[
-                    encode_context(0, &encode_integer(&[2])),
-                    encode_tlv(tag::INTEGER, serial),
-                    algid.clone(),
-                    name.clone(),
-                    validity().to_der().unwrap(),
-                    name.clone(),
-                    encode_sequence(&spki.concat()),
-                ]
-                .concat(),
-            );
-            let der = encode_sequence(&[tbs, algid, encode_bit_string(&[1])].concat());
-            Certificate::from_der(der).unwrap().check_well_formed()
-        };
+        #[derive(Clone)]
+        struct Fields {
+            serial: Vec<u8>,
+            algorithm: Vec<u8>,
+            issuer: Vec<u8>,
+            validity: Validity,
+            subject: Vec<u8>,
+            spki: Vec<Vec<u8>>,
+            extensions: Vec<Extension>,
+            signature: Vec<u8>,
+        }
+        fn build(f: &Fields) -> Certificate {
+            let mut tbs = [
+                encode_context(0, &encode_integer(&[2])),
+                encode_tlv(tag::INTEGER, &f.serial),
+                f.algorithm.clone(),
+                f.issuer.clone(),
+                f.validity.to_der().unwrap(),
+                f.subject.clone(),
+                encode_sequence(&f.spki.concat()),
+            ]
+            .concat();
+            if !f.extensions.is_empty() {
+                tbs.extend(extension::encode_extensions_field(&f.extensions));
+            }
+            let tbs = encode_sequence(&tbs);
+            let der = encode_sequence(&[tbs, f.algorithm.clone(), f.signature.clone()].concat());
+            Certificate::from_der(der).unwrap()
+        }
         let algorithm = |parameters: &[u8]| {
             encode_sequence(&[oid_tlv(&[1, 2, 3, 5]), parameters.to_vec()].concat())
         };
         let (null, bits) = (encode_null(), encode_bit_string(&[4, 5]));
-        for good in [algorithm(&[]), algorithm(&null)] {
-            assert_eq!(check(&[1], &[good, bits.clone()]), Ok(()));
+        let name = DistinguishedName::common_name("framing").to_der();
+        let empty = encode_sequence(&[]);
+        let base = Fields {
+            serial: vec![1],
+            algorithm: algorithm(&[]),
+            issuer: name.clone(),
+            validity: validity(),
+            subject: name,
+            spki: vec![algorithm(&[]), bits.clone()],
+            extensions: Vec::new(),
+            signature: encode_bit_string(&[1]),
+        };
+        // The same with algorithms that strict decoding reads.
+        let rsa = AnyPublicKey::Rsa(rsa_test_key_a().public_key()).to_spki_der();
+        let mut rsa = Reader::new(&rsa).read_sequence().unwrap();
+        let known = Fields {
+            algorithm: algorithm_identifier(oid::SHA256_WITH_RSA, true),
+            spki: vec![
+                rsa.read_element().unwrap().to_vec(),
+                rsa.read_element().unwrap().to_vec(),
+            ],
+            ..base.clone()
+        };
+        Certificate::parse_der(build(&known).to_der()).unwrap();
+        let check = |change: &dyn Fn(&mut Fields)| {
+            let (mut fields, mut known) = (base.clone(), known.clone());
+            change(&mut fields);
+            change(&mut known);
+            let checked = build(&fields).check_well_formed();
+            if checked.is_err() {
+                // Nothing but this change can be the reason.
+                let strict = Certificate::parse_der(build(&known).to_der());
+                assert_eq!(strict.err(), checked.err());
+            }
+            checked
+        };
+        let mut san = extension::subject_alt_name(&[GeneralName::Dns("a.example".into())]);
+        assert_eq!(check(&|_| {}), Ok(()));
+        for parameters in [&null[..], &encode_sequence(&null)] {
+            let algorithm = algorithm(parameters);
+            assert_eq!(check(&|f| f.algorithm = algorithm.clone()), Ok(()));
+            assert_eq!(check(&|f| f.spki[0] = algorithm.clone()), Ok(()));
         }
-        let good = [algorithm(&[]), bits.clone()];
+        // One moment of validity is one.
+        assert_eq!(
+            check(&|f| f.validity.not_before = f.validity.not_after.clone()),
+            Ok(())
+        );
+
         for serial in [&[][..], &[0x80], &[0, 1], &[1; 21]] {
-            assert!(check(serial, &good).is_err(), "{serial:?}");
+            assert!(
+                check(&|f| f.serial = serial.to_vec()).is_err(),
+                "{serial:?}"
+            );
+        }
+        // Equal in both places, and still no AlgorithmIdentifier.
+        for bad in [
+            empty.clone(),
+            null.clone(),
+            encode_sequence(&null),
+            encode_sequence(&encode_tlv(tag::OID, &[0x80, 1])),
+            algorithm(&[null.clone(), null.clone()].concat()),
+            algorithm(&[5]),
+        ] {
+            assert!(check(&|f| f.algorithm = bad.clone()).is_err(), "{bad:02x?}");
+            assert!(check(&|f| f.spki[0] = bad.clone()).is_err(), "{bad:02x?}");
+        }
+        for (unused, bytes) in [(0, &[][..]), (1, &[2])] {
+            let bad = encode_tlv(tag::BIT_STRING, &[&[unused], bytes].concat());
+            assert!(check(&|f| f.signature = bad.clone()).is_err(), "{bad:?}");
+            assert!(check(&|f| f.spki[1] = bad.clone()).is_err(), "{bad:?}");
         }
         for spki in [
             vec![algorithm(&[])],
             vec![algorithm(&[]), null.clone()],
-            vec![algorithm(&[]), bits.clone(), null.clone()],
-            vec![algorithm(&[null.clone(), null.clone()].concat()), bits],
+            vec![algorithm(&[]), bits, null.clone()],
         ] {
-            assert!(check(&[1], &spki).is_err(), "{spki:02x?}");
+            assert!(check(&|f| f.spki = spki.clone()).is_err(), "{spki:02x?}");
         }
+        assert_eq!(
+            check(&|f| core::mem::swap(&mut f.validity.not_before, &mut f.validity.not_after)),
+            Err(Error::Malformed)
+        );
+        assert_eq!(check(&|f| f.issuer = empty.clone()), Err(Error::Malformed));
+        for critical in [false, true] {
+            san.critical = critical;
+            let expected = if critical {
+                Ok(())
+            } else {
+                Err(Error::Malformed)
+            };
+            let nameless = |f: &mut Fields| {
+                f.subject = empty.clone();
+                f.extensions = vec![san.clone()];
+            };
+            assert_eq!(check(&nameless), expected);
+        }
+        assert_eq!(check(&|f| f.subject = empty.clone()), Err(Error::Malformed));
+        let names = |bad: &str| {
+            let names = ["a.example", bad].map(|name| GeneralName::Dns(name.into()));
+            extension::subject_alt_name(&names)
+        };
+        assert_eq!(
+            check(&|f| f.extensions = vec![names("a_b.example")]),
+            Ok(())
+        );
+        for bad in ["", "a..example", "10.0.0.1", "a\nb.example"] {
+            let expected = Err(Error::Malformed);
+            assert_eq!(
+                check(&|f| f.extensions = vec![names(bad)]),
+                expected,
+                "{bad:?}"
+            );
+        }
+        // The two refusals over what this crate reads.
+        let foreign = |value: Vec<u8>| {
+            let atv = encode_sequence(&[oid_tlv(&[1, 2, 3, 6]), value].concat());
+            encode_sequence(&encode_tlv(tag::SET, &atv))
+        };
+        let foreign = foreign(null);
+        assert_eq!(
+            check(&|f| f.subject = foreign.clone()),
+            Err(Error::UnsupportedName)
+        );
+        assert_eq!(
+            check(&|f| f.extensions = distinct_private_extensions(65)),
+            Err(Error::LimitExceeded(ParseLimit::Extensions))
+        );
+    }
+
+    /// A signature with parameters that this crate does not read says nothing
+    /// against the certificate, unless something else is wrong with it.
+    #[test]
+    fn well_formed_does_not_ask_who_can_verify_it() {
+        let algorithm = encode_sequence(&oid_tlv(oid::ID_RSASSA_PSS));
+        let build = |validity: &Validity| {
+            let key = rsa_test_key_a();
+            let name = DistinguishedName::common_name("pss");
+            let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
+            let tbs =
+                build_tbs_raw(1, &name, &name.to_der(), validity, &spki, &algorithm, &[]).unwrap();
+            let der = [tbs, algorithm.clone(), encode_bit_string(&[1])].concat();
+            Certificate::from_der(encode_sequence(&der)).unwrap()
+        };
+        let cert = build(&validity());
+        assert_eq!(cert.check_well_formed(), Ok(()));
+        assert_eq!(
+            Certificate::parse_der(cert.to_der()),
+            Err(Error::UnsupportedAlgorithm)
+        );
+        let Validity {
+            not_before,
+            not_after,
+        } = validity();
+        let cert = build(&Validity::new(not_after, not_before));
+        assert_eq!(cert.check_well_formed(), Err(Error::Malformed));
+        assert_eq!(Certificate::parse_der(cert.to_der()), Err(Error::Malformed));
     }
 
     /// Assembles `Certificate { tbs, outer_algid, sig }` around a hand-built
@@ -2991,9 +3158,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// is quadratic and re-run by every accessor, so a peer must not be able
     /// to pack thousands of distinct extensions into one cert and turn chain
     /// validation into a CPU sink. Exactly the cap parses; one more is
-    /// Malformed from every accessor, not only from `extensions()`.
+    /// over the limit from every accessor, not only from `extensions()`.
     #[test]
     fn extension_count_is_capped() {
+        const TOO_MANY: Error = Error::LimitExceeded(ParseLimit::Extensions);
         let at_cap = forge_cert_with_version_and_exts(
             2,
             &distinct_private_extensions(super::MAX_CERT_EXTENSIONS),
@@ -3008,10 +3176,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             2,
             &distinct_private_extensions(super::MAX_CERT_EXTENSIONS + 1),
         );
-        assert!(matches!(over.extensions(), Err(Error::Malformed)));
-        assert!(matches!(over.subject_alt_names(), Err(Error::Malformed)));
-        assert!(matches!(over.ca_status(), Err(Error::Malformed)));
-        assert!(matches!(over.check_well_formed(), Err(Error::Malformed)));
+        assert_eq!(over.extensions().err(), Some(TOO_MANY));
+        assert_eq!(over.subject_alt_names().err(), Some(TOO_MANY));
+        assert_eq!(over.ca_status().err(), Some(TOO_MANY));
+        assert_eq!(over.check_well_formed().err(), Some(TOO_MANY));
     }
 
     /// Wraps a dNSName byte string into a single `GeneralSubtree` SEQUENCE

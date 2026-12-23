@@ -229,8 +229,11 @@ impl CertificationRequest {
                 let mut ext = exts.read_sequence()?;
                 let eid_der = ext.read_oid()?;
                 let eid = parse_oid(eid_der)?;
-                if seen.contains(&eid_der) || seen.len() >= super::cert::MAX_CERT_EXTENSIONS {
+                if seen.contains(&eid_der) {
                     return Err(Error::Malformed);
+                }
+                if seen.len() >= super::cert::MAX_CERT_EXTENSIONS {
+                    return Err(Error::LimitExceeded(super::ParseLimit::Extensions));
                 }
                 seen.push(eid_der);
                 let critical = super::read_default_false_boolean(&mut ext)?;
@@ -450,6 +453,37 @@ mod tests {
         assert_eq!(got[3].oid, oid::SUBJECT_ALT_NAME);
         // The expected bytes match the builder output.
         assert_eq!(got[0], ext::basic_constraints(false, None));
+    }
+
+    /// The bound is ours, a duplicate is a defect, wherever it stands.
+    #[test]
+    fn csr_requested_extensions_are_capped() {
+        use crate::x509::ParseLimit;
+        let key = ec_signer_key();
+        let request = |ids: &[u64]| {
+            let exts: Vec<Extension> = ids
+                .iter()
+                .map(|&id| Extension {
+                    oid: alloc::vec![1, 3, 6, 1, 4, 1, 99_999, id],
+                    critical: false,
+                    value: alloc::vec![5, 0],
+                })
+                .collect();
+            let name = DistinguishedName::common_name("many");
+            let signer = CertSigner::Ecdsa(&key);
+            let csr = CertificationRequest::create_with_extensions(&signer, &name, &exts).unwrap();
+            let count = csr.extension_requests().map(|exts| exts.len());
+            assert_eq!(csr.subject_alt_names().err(), count.err());
+            count
+        };
+        let ids: Vec<u64> = (0..65).collect();
+        assert_eq!(request(&ids[..64]), Ok(64));
+        assert_eq!(
+            request(&ids),
+            Err(Error::LimitExceeded(ParseLimit::Extensions))
+        );
+        let repeated = [&ids[..64], &[0]].concat();
+        assert_eq!(request(&repeated), Err(Error::Malformed));
     }
 
     /// F4: a CSR requesting the same extension twice is rejected, as a

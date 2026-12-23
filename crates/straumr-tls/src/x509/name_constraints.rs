@@ -199,8 +199,9 @@ pub struct NameSubtrees {
     pub uri: Vec<HostSubtree>,
     /// directoryName subtrees as the raw DER `Name` TLV. A subtree matches
     /// a distinguished name when its RDN sequence is a prefix of the name's.
-    /// Values are compared without regard to string type, case and runs of
-    /// whitespace (RFC 5280 §7.1), unlike issuer and subject in chaining,
+    /// Strings are compared without regard to string type, case and runs of
+    /// whitespace (RFC 5280 §7.1), and an `x500UniqueIdentifier` that is a BIT
+    /// STRING by its bits, unlike issuer and subject in chaining,
     /// which have to be the same bytes. An empty `Name` is a prefix of every
     /// name.
     pub directory: Vec<Vec<u8>>,

@@ -4,10 +4,18 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{Error, oid};
-use crate::der::{Reader, encode_sequence, encode_string, encode_tlv, oid_tlv, parse_oid, tag};
+use crate::der::{
+    Reader, encode_sequence, encode_string, encode_tlv, is_canonical_bit_string, oid_tlv,
+    parse_oid, tag,
+};
 
 /// A distinguished name with the most common attributes. Encodes/decodes as an
 /// X.501 `RDNSequence` (one single-valued RDN per present attribute).
+///
+/// Read from a certificate, a request or a CRL it is a view that leaves out
+/// every other attribute. Such a name is refused as [`Error::UnsupportedName`]
+/// if an attribute not listed here has a value that is no string, but for an
+/// `x500UniqueIdentifier`, which can be a BIT STRING.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DistinguishedName {
     /// `countryName` (C).
@@ -104,99 +112,142 @@ impl DistinguishedName {
         mut email: impl FnMut(&str),
     ) -> Result<Self, Error> {
         let mut dn = DistinguishedName::default();
-        let mut seq = reader.read_sequence()?;
-        while !seq.is_empty() {
-            // RelativeDistinguishedName ::= SET SIZE (1..MAX) OF
-            // AttributeTypeAndValue. Multi-valued RDNs are rare but legal -
-            // parse every AttributeTypeAndValue in the SET rather than
-            // silently dropping trailing ones (which would make two
-            // differently-named certificates render identically). An empty
-            // SET violates the SIZE (1..MAX) constraint and is rejected.
-            let mut set_reader = seq.read_set_of()?;
-            if set_reader.is_empty() {
-                return Err(Error::Malformed);
+        walk(reader, |oid, tag, value| {
+            let field = match oid {
+                oid::COMMON_NAME => &mut dn.common_name,
+                oid::ORGANIZATION => &mut dn.organization,
+                oid::ORGANIZATIONAL_UNIT => &mut dn.organizational_unit,
+                oid::COUNTRY => &mut dn.country,
+                oid::EMAIL_ADDRESS => &mut dn.email_address,
+                // Not shown.
+                _ => return Ok(()),
+            };
+            let text = decode_directory_string(tag, value)?;
+            if oid == oid::EMAIL_ADDRESS {
+                email(&text);
             }
-            while !set_reader.is_empty() {
-                let mut atv = set_reader.read_sequence()?;
-                let oid_body = atv.read_oid()?;
-                let (value_tag, value) = atv.read_any()?;
-                // Strict DER: an AttributeTypeAndValue is exactly
-                // `SEQUENCE { type, value }` - trailing bytes are rejected.
-                atv.finish()?;
-                // Decode the value according to its ASN.1 string tag rather
-                // than blindly treating the raw bytes as UTF-8. A BMPString or
-                // UniversalString carries multi-byte code units that, read as
-                // UTF-8, would render as a *different* string than the issuer
-                // intended - a display-spoofing vector. Unknown / non-string
-                // tags are rejected outright.
-                let s = decode_directory_string(value_tag, value)?;
-                // Reject embedded NUL and other control characters in
-                // attribute values. They have no legitimate place in a
-                // printable name and enable display spoofing or log injection
-                // when the decoded DN is later rendered. The byte-exact
-                // issuer/subject comparison used for chain building works on
-                // raw TLV bytes elsewhere and is unaffected by this check.
-                if s.chars().any(char::is_control) {
-                    return Err(Error::Malformed);
-                }
-                let arcs = parse_oid(oid_body)?;
-                let arcs = arcs.as_slice();
-                if arcs == oid::COMMON_NAME {
-                    dn.common_name = Some(s);
-                } else if arcs == oid::ORGANIZATION {
-                    dn.organization = Some(s);
-                } else if arcs == oid::ORGANIZATIONAL_UNIT {
-                    dn.organizational_unit = Some(s);
-                } else if arcs == oid::COUNTRY {
-                    dn.country = Some(s);
-                } else if arcs == oid::EMAIL_ADDRESS {
-                    email(&s);
-                    dn.email_address = Some(s);
-                }
-                // Unknown attributes are ignored.
-            }
-            set_reader.finish()?;
-        }
+            *field = Some(text);
+            Ok(())
+        })?;
         Ok(dn)
     }
 
-    /// Reads past one `Name`, applying exactly the checks of
-    /// [`Self::decode`] (RDN shape, strict DER, the directory-string
-    /// decoding and control-character rule, the attribute OID) without
-    /// building the decoded strings. For callers that only need to skip a
-    /// name they must still reject when malformed.
+    /// Reads past one `Name` with the checks of [`Self::decode`], for whoever
+    /// only has to refuse a malformed one.
     pub(crate) fn skip(reader: &mut Reader) -> Result<(), Error> {
-        let mut seq = reader.read_sequence()?;
-        while !seq.is_empty() {
-            let mut set_reader = seq.read_set_of()?;
-            if set_reader.is_empty() {
-                return Err(Error::Malformed);
-            }
-            while !set_reader.is_empty() {
-                let mut atv = set_reader.read_sequence()?;
-                let oid_body = atv.read_oid()?;
-                let (value_tag, value) = atv.read_any()?;
-                atv.finish()?;
-                let mut control = false;
-                if matches!(
-                    value_tag,
-                    tag::UTF8_STRING | tag::PRINTABLE_STRING | tag::IA5_STRING
-                ) && value.is_ascii()
-                {
-                    // ASCII is valid UTF-8, and its control characters
-                    // (`char::is_control`, category Cc) are C0 and DEL.
-                    control = value.iter().any(|&b| b < 0x20 || b == 0x7f);
-                } else {
-                    for_each_directory_char(value_tag, value, |c| control |= c.is_control())?;
-                }
-                if control {
-                    return Err(Error::Malformed);
-                }
-                parse_oid(oid_body)?;
-            }
-            set_reader.finish()?;
+        walk(reader, |_, _, _| Ok(()))
+    }
+}
+
+/// Reads one `Name` and hands the type, tag and contents of each attribute to
+/// `f` once they are checked.
+fn walk(
+    reader: &mut Reader,
+    mut f: impl FnMut(&[u64], u8, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut seq = reader.read_sequence()?;
+    while !seq.is_empty() {
+        // RelativeDistinguishedName ::= SET SIZE (1..MAX) OF
+        // AttributeTypeAndValue. Every one of them counts: dropping some would
+        // make two differently named certificates look the same.
+        let mut set = seq.read_set_of()?;
+        if set.is_empty() {
+            return Err(Error::Malformed);
         }
-        Ok(())
+        while !set.is_empty() {
+            let mut atv = set.read_sequence()?;
+            let oid = parse_oid(atv.read_oid()?)?;
+            let (tag, value) = atv.read_any()?;
+            // Strict DER: exactly `SEQUENCE { type, value }`.
+            atv.finish()?;
+            match ValueKind::of(&oid, tag)? {
+                ValueKind::Text => check_text(tag, value)?,
+                ValueKind::Bits if is_canonical_bit_string(value) => {}
+                ValueKind::Bits => return Err(Error::Malformed),
+            }
+            f(&oid, tag, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Control characters have no place in a name. They allow spoofing and log
+/// injection where it is shown. Issuer and subject are linked by their raw
+/// bytes and do not depend on this.
+fn check_text(tag: u8, value: &[u8]) -> Result<(), Error> {
+    let mut control = false;
+    if matches!(
+        tag,
+        tag::UTF8_STRING | tag::PRINTABLE_STRING | tag::IA5_STRING
+    ) && value.is_ascii()
+    {
+        // ASCII is valid UTF-8, and its control characters
+        // (`char::is_control`, category Cc) are C0 and DEL.
+        control = value.iter().any(|&b| b < 0x20 || b == 0x7f);
+    } else {
+        for_each_directory_char(tag, value, |c| control |= c.is_control())?;
+    }
+    if control {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+/// What an attribute value is by its attribute and its tag.
+///
+/// Names are compared, for constraints and to find the CRLs of an issuer, so a
+/// value is read only if it is known when two are equal. Strings are prepared
+/// as text. An `x500UniqueIdentifier` is a BIT STRING, equal if its bits are,
+/// for which DER has one encoding. Some issuers put a string there, which
+/// is text then. Of any other type it is not known, and passing over the
+/// value could miss a CRL.
+#[derive(Clone, Copy)]
+enum ValueKind {
+    Text,
+    Bits,
+}
+
+impl ValueKind {
+    fn of(oid: &[u64], tag: u8) -> Result<Self, Error> {
+        match (oid, tag) {
+            (
+                _,
+                tag::UTF8_STRING
+                | tag::PRINTABLE_STRING
+                | tag::IA5_STRING
+                | TAG_TELETEX
+                | TAG_BMP
+                | TAG_UNIVERSAL,
+            ) => Ok(Self::Text),
+            (oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING) => Ok(Self::Bits),
+            // These are strings by their definition.
+            (
+                oid::COMMON_NAME
+                | oid::ORGANIZATION
+                | oid::ORGANIZATIONAL_UNIT
+                | oid::COUNTRY
+                | oid::EMAIL_ADDRESS,
+                _,
+            ) => Err(Error::Malformed),
+            _ => Err(Error::UnsupportedName),
+        }
+    }
+}
+
+/// An attribute value to compare with others of its attribute.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NameValue<'a> {
+    Text(String),
+    /// The contents of a BIT STRING, unused bits included.
+    Bits(&'a [u8]),
+}
+
+impl<'a> NameValue<'a> {
+    pub(crate) fn decode(oid: &[u8], tag: u8, value: &'a [u8]) -> Result<Self, Error> {
+        Ok(match ValueKind::of(&parse_oid(oid)?, tag)? {
+            ValueKind::Text => Self::Text(decode_directory_string(tag, value)?),
+            ValueKind::Bits => Self::Bits(value),
+        })
     }
 }
 
@@ -220,7 +271,7 @@ const TAG_UNIVERSAL: u8 = 0x1c;
 /// transcoding the wide string types to `String` rather than reinterpreting
 /// their raw bytes as UTF-8 (which would silently mis-render and enable
 /// display spoofing). Unrecognized / non-string tags are rejected.
-pub(crate) fn decode_directory_string(tag: u8, value: &[u8]) -> Result<String, Error> {
+fn decode_directory_string(tag: u8, value: &[u8]) -> Result<String, Error> {
     let mut s = String::new();
     for_each_directory_char(tag, value, |c| s.push(c))?;
     Ok(s)
@@ -228,8 +279,7 @@ pub(crate) fn decode_directory_string(tag: u8, value: &[u8]) -> Result<String, E
 
 /// The decoding behind [`decode_directory_string`]: feeds each character of
 /// the attribute value to `f`, or fails on a malformed value or an
-/// unaccepted tag. Shared with [`DistinguishedName::skip`], which validates
-/// without building the string.
+/// unaccepted tag. Shared with [`check_text`], which builds no string.
 fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Result<(), Error> {
     match tag {
         // Both are repertoires within ASCII. A byte above it has no meaning
@@ -325,6 +375,8 @@ mod tests {
             atv(TAG_TELETEX, &[0x41, 0xe9, 0x85]),
             atv(TAG_TELETEX, &[0x41, 0xe9]),
             atv(0x04, b"octets"),
+            name_with(oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING, &[4, 0xa0]),
+            name_with(oid::X500_UNIQUE_IDENTIFIER, 0x04, b"octets"),
             encode_sequence(&encode_tlv(tag::SET, &[])),
         ];
         names.push([names[0].clone(), alloc::vec![0x00]].concat());
@@ -363,6 +415,58 @@ mod tests {
                 }
                 agree(&m);
             }
+        }
+    }
+
+    /// A name of one attribute.
+    fn name_with(arcs: &[u64], tag_byte: u8, value: &[u8]) -> Vec<u8> {
+        let atv = encode_sequence(&[oid_tlv(arcs), encode_tlv(tag_byte, value)].concat());
+        encode_sequence(&encode_tlv(tag::SET, &atv))
+    }
+
+    /// Which values are read, and whose fault it is if one is not.
+    #[test]
+    fn values_that_are_no_strings() {
+        const UID: &[u64] = &[2, 5, 4, 45];
+        const PRIVATE: &[u64] = &[1, 3, 6, 1, 4, 1, 99_999, 1];
+        for (arcs, tag_byte, value, expected) in [
+            (UID, tag::BIT_STRING, &[0, 0x80][..], Ok(())),
+            (UID, tag::BIT_STRING, &[7, 0x80], Ok(())),
+            (UID, tag::BIT_STRING, &[0], Ok(())),
+            (UID, tag::BIT_STRING, &[7, 0x81], Err(Error::Malformed)),
+            (UID, tag::BIT_STRING, &[8, 0], Err(Error::Malformed)),
+            (UID, tag::BIT_STRING, &[1], Err(Error::Malformed)),
+            (UID, tag::BIT_STRING, &[], Err(Error::Malformed)),
+            (UID, tag::UTF8_STRING, b"as text", Ok(())),
+            (UID, tag::UTF8_STRING, b"\n", Err(Error::Malformed)),
+            (UID, tag::INTEGER, &[1], Err(Error::UnsupportedName)),
+            (PRIVATE, tag::UTF8_STRING, b"text", Ok(())),
+            (PRIVATE, tag::UTF8_STRING, b"\xff", Err(Error::Malformed)),
+            (
+                PRIVATE,
+                tag::BIT_STRING,
+                &[0, 1],
+                Err(Error::UnsupportedName),
+            ),
+            (PRIVATE, tag::SEQUENCE, &[], Err(Error::UnsupportedName)),
+            (
+                oid::COMMON_NAME,
+                tag::BIT_STRING,
+                &[0, 1],
+                Err(Error::Malformed),
+            ),
+            (
+                oid::EMAIL_ADDRESS,
+                tag::OCTET_STRING,
+                b"a@b",
+                Err(Error::Malformed),
+            ),
+        ] {
+            let der = name_with(arcs, tag_byte, value);
+            let read = DistinguishedName::decode(&mut Reader::new(&der));
+            // None of them is shown.
+            let expected = expected.map(|()| DistinguishedName::default());
+            assert_eq!(read, expected, "{arcs:?} {tag_byte:#x} {value:02x?}");
         }
     }
 

@@ -1253,6 +1253,8 @@ mod tests {
     /// accepted, 257 rejected, for both extensions.
     #[test]
     fn policy_extension_entry_caps() {
+        use crate::x509::{Error, ParseLimit};
+        const TOO_MANY_MAPPINGS: Error = Error::LimitExceeded(ParseLimit::PolicyMappings);
         let policies = policy_set(20);
         let refs: Vec<&PolicyOid> = policies.iter().collect();
         let pairs: Vec<(&PolicyOid, &PolicyOid)> = refs
@@ -1269,9 +1271,7 @@ mod tests {
         assert_eq!(
             why(verify(&store, &chain, &PolicyOptions::require(&[refs[0]]))),
             Fault::at(
-                Reason::RejectedIssuerCandidate(
-                    Reason::Malformed(Some(crate::x509::Error::Malformed)).into()
-                ),
+                Reason::RejectedIssuerCandidate(Reason::Malformed(Some(TOO_MANY_MAPPINGS)).into()),
                 1
             )
         );
@@ -1293,13 +1293,16 @@ mod tests {
         let ok = build(&[extension::certificate_policies(&many_refs[..256])]);
         assert_eq!(ok.certificate_policies().unwrap().unwrap().len(), 256);
         let over = build(&[extension::certificate_policies(&many_refs)]);
-        assert!(over.certificate_policies().is_err());
+        assert_eq!(
+            over.certificate_policies().err(),
+            Some(Error::LimitExceeded(ParseLimit::CertificatePolicies))
+        );
 
         let map_pairs: Vec<(&PolicyOid, &PolicyOid)> =
             many_refs.iter().map(|p| (*p, many_refs[0])).collect();
         let ok = build(&[extension::policy_mappings(&map_pairs[..256])]);
         assert_eq!(ok.policy_mappings().unwrap().unwrap().len(), 256);
         let over = build(&[extension::policy_mappings(&map_pairs)]);
-        assert!(over.policy_mappings().is_err());
+        assert_eq!(over.policy_mappings().err(), Some(TOO_MANY_MAPPINGS));
     }
 }

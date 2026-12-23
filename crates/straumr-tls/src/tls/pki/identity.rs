@@ -275,6 +275,8 @@ mod tests {
             ("w*.example.com", "www.example.com"),
             ("www.*.example.com", "www.a.example.com"),
             ("*.example.com", "a.b.example.com"),
+            ("mail-internal.example", "mail_internal.example"),
+            ("*.my-zone.example", "www.my_zone.example"),
         ] {
             assert!(!dns_name_matches(pattern, host), "{pattern} {host}");
         }
@@ -300,6 +302,9 @@ mod tests {
             ("city.kawasaki.jp", "city.kawasaki.jp"),
             ("*.github.io", "user.github.io"),
             ("example.co.uk", "example.co.uk"),
+            ("mail_internal.example", "Mail_Internal.example"),
+            ("*.example.com", "mail_internal.example.com"),
+            ("*.my_zone.example", "www.my_zone.example"),
         ] {
             assert!(dns_name_matches(pattern, host), "{pattern} {host}");
         }

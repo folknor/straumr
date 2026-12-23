@@ -56,6 +56,8 @@ mod roots;
 pub use connector::{Secured, TlsConnector};
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub use roots::{NativeRoots, RootSetting, RootsError, SkipReason, Skipped};
+#[cfg(feature = "webpki-roots")]
+pub use roots::{SkippedRoot, WebpkiRoots};
 #[cfg(feature = "system-trust")]
 mod system;
 #[cfg(feature = "system-trust")]

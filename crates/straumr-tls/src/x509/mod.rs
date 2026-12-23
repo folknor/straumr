@@ -34,7 +34,7 @@ pub use extension::{
     PolicyOid,
 };
 pub use name::DistinguishedName;
-pub(crate) use name::decode_directory_string;
+pub(crate) use name::NameValue;
 pub use name_constraints::{
     DnsSubtree, EmailSubtree, GeneralNameForm, GeneralNameForms, HostSubtree, IpSubtree,
     NameConstraints, NameSubtrees,
@@ -134,6 +134,8 @@ pub mod oid {
     pub const ORGANIZATION: &[u64] = &[2, 5, 4, 10];
     /// `id-at-organizationalUnitName` (2.5.4.11).
     pub const ORGANIZATIONAL_UNIT: &[u64] = &[2, 5, 4, 11];
+    /// `id-at-x500UniqueIdentifier` (2.5.4.45), a BIT STRING.
+    pub const X500_UNIQUE_IDENTIFIER: &[u64] = &[2, 5, 4, 45];
     /// PKCS#9 `emailAddress` attribute (1.2.840.113549.1.9.1).
     pub const EMAIL_ADDRESS: &[u64] = &[1, 2, 840, 113549, 1, 9, 1];
 
@@ -243,6 +245,12 @@ pub enum Error {
     UnsupportedAlgorithm,
     /// A structural problem in the certificate.
     Malformed,
+    /// It has more entries of a kind than this crate reads, which says nothing
+    /// about whether it is sound.
+    LimitExceeded(ParseLimit),
+    /// A name has an attribute whose value is of a type this crate does not
+    /// read. That says nothing about it either.
+    UnsupportedName,
     /// A signature failed verification.
     Verification,
     /// The certificate is outside its validity period (`notBefore`/`notAfter`).
@@ -256,6 +264,19 @@ pub enum Error {
     /// A PKCS#8 `EncryptedPrivateKeyInfo` was not decrypted. The cause tells a
     /// wrong password or a damaged file from parameters that are not accepted.
     Decryption(crate::der::pkcs8::pbes2::Error),
+}
+
+/// A bound on what this crate reads of one certificate, request or CRL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseLimit {
+    /// Extensions: 64 in a certificate or a request, 32 in a CRL and in each of
+    /// its entries.
+    Extensions,
+    /// Entries of `certificatePolicies`, 256.
+    CertificatePolicies,
+    /// Pairs of `policyMappings`, 256.
+    PolicyMappings,
 }
 
 impl From<crate::der::Error> for Error {
@@ -281,6 +302,14 @@ impl core::fmt::Display for Error {
             Error::Rsa(_) => f.write_str("an RSA key or signature cannot be used"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
             Error::Malformed => f.write_str("malformed X.509 structure"),
+            Error::LimitExceeded(limit) => f.write_str(match limit {
+                ParseLimit::Extensions => "more X.509 extensions than are read",
+                ParseLimit::CertificatePolicies => "more certificate policies than are read",
+                ParseLimit::PolicyMappings => "more policy mappings than are read",
+            }),
+            Error::UnsupportedName => {
+                f.write_str("a name contains an unsupported attribute value type")
+            }
             Error::Verification => f.write_str("X.509 signature verification failed"),
             Error::Expired => f.write_str("X.509 certificate outside its validity period"),
             Error::NameMismatch => f.write_str("X.509 certificate host name mismatch"),

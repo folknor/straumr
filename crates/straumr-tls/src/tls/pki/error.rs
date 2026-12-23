@@ -67,7 +67,10 @@ pub enum PathLimit {
 pub enum CertificateReason {
     /// It is not a certificate this crate can read, or its public key is
     /// mathematically impossible. The cause is what was wrong with it, unless
-    /// only the system knows.
+    /// only the system knows. With
+    /// [`LimitExceeded`](crate::x509::Error::LimitExceeded) or
+    /// [`UnsupportedName`](crate::x509::Error::UnsupportedName) that is a limit of this
+    /// crate and need not be a defect.
     Malformed(Option<crate::x509::Error>),
     /// Its serial number is zero. With a negative one it is
     /// [`Malformed`](Self::Malformed).
@@ -150,7 +153,8 @@ pub enum CertificateReason {
     NameMismatch,
     /// The peer sent no certificate where it has to have one.
     Missing,
-    /// The CRL the server stapled cannot be read: it is malformed, or has an
+    /// The CRL the server stapled cannot be read: it is malformed, has more or
+    /// another kind of name than this crate reads, or has an
     /// extension that this crate would have to act on and cannot. Any other
     /// fault is reported instead of this one.
     StapledCrl(StoreError),
@@ -203,7 +207,7 @@ impl core::error::Error for OcspRefusal {
 impl core::fmt::Display for CertificateReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::Malformed(_) => "the certificate is malformed",
+            Self::Malformed(_) => "the certificate cannot be read",
             Self::InvalidSerial => "the serial number is not positive",
             Self::DisallowedKey => "the public key is of a kind or size that is not allowed",
             Self::P256Issuer => {
@@ -468,7 +472,7 @@ impl core::fmt::Display for StoreError {
             }
             Self::Crl(_) => "the CRL cannot be used",
             Self::CrlAlgorithm(_) => "the signature algorithm of the CRL is invalid",
-            Self::CrlIssuer(_) => "the issuer of the CRL is invalid",
+            Self::CrlIssuer(_) => "the issuer of the CRL cannot be read",
         })
     }
 }

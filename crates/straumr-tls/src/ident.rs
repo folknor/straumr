@@ -40,15 +40,22 @@ impl core::fmt::Display for ReferenceName {
 impl ReferenceName {
     /// Parse a DNS name or unbracketed IP address. Ambiguous numeric
     /// spellings cannot fall back to DNS.
+    ///
+    /// A DNS name is mapped by UTS 46 to labels of ASCII letters, digits, `-` and
+    /// `_`. The underscore is in no valid host name (RFC 1123), but
+    /// internal networks have such servers. It is compared like any other character, and
+    /// a wildcard covers it.
     pub fn parse(host: &str) -> Option<Self> {
         use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
+        /// `AsciiDenyList::STD3` without the underscore.
+        const DENIED: AsciiDenyList = AsciiDenyList::new(true, "!\"#$%&'()*+,/:;<=>?@[\\]^`{|}~");
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Some(Self::Ip(ip));
         }
         let ascii = Uts46::new()
             .to_ascii(
                 host.as_bytes(),
-                AsciiDenyList::STD3,
+                DENIED,
                 Hyphens::CheckFirstLast,
                 DnsLength::VerifyAllowRootDot,
             )
@@ -130,4 +137,38 @@ pub(crate) fn is_plain_host(s: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    #[test]
+    fn a_label_has_letters_digits_hyphens_and_underscores() {
+        for byte in 0..=0x7f_u8 {
+            let c = char::from(byte);
+            let parsed = ReferenceName::parse(&alloc::format!("a{c}b.example"));
+            let expected = (c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .then(|| alloc::format!("a{}b.example", c.to_ascii_lowercase()));
+            assert_eq!(parsed.map(|name| name.to_string()), expected, "{c:?}");
+        }
+        for (host, expected) in [
+            ("_a.example", Some("_a.example")),
+            ("a_.example", Some("a_.example")),
+            ("_.example", Some("_.example")),
+            ("Mail_Internal", Some("mail_internal")),
+            ("a_b.example.", Some("a_b.example")),
+            // As other fullwidth characters, a fullwidth low line is mapped.
+            ("a\u{ff3f}b.example", Some("a_b.example")),
+            ("-a.example", None),
+            ("a-.example", None),
+            ("a_b..example", None),
+            ("a_b.127.1", None),
+            ("a_b.0x7f", None),
+        ] {
+            let parsed = ReferenceName::parse(host).map(|name| name.to_string());
+            assert_eq!(parsed.as_deref(), expected, "{host}");
+        }
+    }
 }

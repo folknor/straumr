@@ -124,6 +124,10 @@ pub enum Event {
         kind: std::io::ErrorKind,
     },
     TlsBlindingCacheBusy,
+    /// So many of the compiled-in roots cannot be used and are not trusted.
+    TlsBundledRootsSkipped {
+        count: usize,
+    },
     TlsCertificateRejected {
         index: usize,
         cause: CertificateRejection,
@@ -216,6 +220,7 @@ impl Event {
             | Self::SftpReadFailed { .. }
             | Self::SftpProcessStopFailed { .. }
             | Self::ServerStubFailed { .. }
+            | Self::TlsBundledRootsSkipped { .. }
             | Self::TlsKeyLogFailed { .. }
             | Self::TlsKeyLogUnavailable
             | Self::WsRefusalWriteFailed { .. } => Level::Warn,

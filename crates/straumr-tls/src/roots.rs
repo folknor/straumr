@@ -34,16 +34,30 @@ impl ClientConfigBuilder {
 }
 impl RootCertStore {
     /// The bundled Mozilla server roots alone.
+    ///
+    /// The bundle comes from `webpki-root-certs`, whose version is up to your lock
+    /// file. A root in it that this crate cannot use is left out.
+    /// [`add_webpki_roots`](Self::add_webpki_roots) says which and why. The first call
+    /// here also reports how many as an event of `straumr-diagnostics`, if the
+    /// application has turned that on.
     #[cfg(feature = "webpki-roots")]
     pub fn mozilla() -> Self {
         static MOZILLA: std::sync::OnceLock<RootCertStore> = std::sync::OnceLock::new();
-        MOZILLA
+        let mut skipped = 0;
+        let store = MOZILLA
             .get_or_init(|| {
                 let mut roots = Self::new();
-                roots.add_webpki_roots();
+                skipped = roots.add_webpki_roots().skipped.len();
                 roots
             })
-            .clone()
+            .clone();
+        // Not in there: a logger of the application may want these roots itself.
+        if skipped != 0 {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsBundledRootsSkipped {
+                count: skipped
+            });
+        }
+        store
     }
 
     /// The installed root bundle, without the compiled-in roots. Fails where
@@ -87,15 +101,32 @@ impl RootCertStore {
         Ok(roots)
     }
 
-    /// Add all parseable Mozilla trust anchors and return the number newly added.
+    /// Adds the bundled Mozilla server roots, and says which of them this crate
+    /// cannot use and left out.
     #[cfg(feature = "webpki-roots")]
-    pub fn add_webpki_roots(&mut self) -> usize {
-        let before = self.len();
-        for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-            drop(self.add_der(der.as_ref().to_vec()));
-        }
-        self.len() - before
+    pub fn add_webpki_roots(&mut self) -> WebpkiRoots {
+        self.add_bundle(
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .map(AsRef::as_ref),
+        )
     }
+
+    #[cfg(feature = "webpki-roots")]
+    fn add_bundle(&mut self, bundle: impl Iterator<Item = &'static [u8]>) -> WebpkiRoots {
+        let before = self.len();
+        let mut skipped = alloc::vec::Vec::new();
+        for der in bundle {
+            if let Err(reason) = self.add_der(der.to_vec()) {
+                skipped.push(SkippedRoot { der, reason });
+            }
+        }
+        WebpkiRoots {
+            loaded: self.len() - before,
+            skipped,
+        }
+    }
+
     /// Load the installed roots, see
     /// [`add_native_roots_reporting`](Self::add_native_roots_reporting), and return how
     /// many were added. Returns zero if every usable root was already present.
@@ -155,6 +186,39 @@ impl RootCertStore {
         dirs: Option<&[std::path::PathBuf]>,
     ) -> NativeRoots {
         native::load(self, &native::Sources::with_overrides(file, dirs))
+    }
+}
+
+/// What [`RootCertStore::add_webpki_roots`] did.
+#[cfg(feature = "webpki-roots")]
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct WebpkiRoots {
+    /// Roots newly added to the store.
+    pub loaded: usize,
+    /// Roots of the bundle that were left out. One that was in the store already
+    /// is not among them.
+    pub skipped: alloc::vec::Vec<SkippedRoot>,
+}
+
+/// A root of the bundle that this crate cannot use. It prints as the SHA-256
+/// fingerprint of the certificate, by which it can be looked up, and the reason.
+#[cfg(feature = "webpki-roots")]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SkippedRoot {
+    /// The certificate as it is in the bundle.
+    pub der: &'static [u8],
+    pub reason: crate::tls::StoreError,
+}
+
+#[cfg(feature = "webpki-roots")]
+impl core::fmt::Display for SkippedRoot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for byte in crate::hash::sha256(self.der) {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, ": {}", self.reason)
     }
 }
 
@@ -1097,18 +1161,76 @@ mod native {
 
 #[cfg(test)]
 mod tests {
+    /// Every root of the bundle is accounted for by name. A new version of
+    /// `webpki-root-certs` with a root that this crate cannot use fails here. Mend the
+    /// parser, or add the fingerprint and the reason to `REFUSED` if it is refused
+    /// on purpose.
     #[cfg(feature = "webpki-roots")]
     #[test]
     fn mozilla_bundle() {
+        use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
+        /// By SHA-256 fingerprint, with the reason as `why` puts it.
+        const REFUSED: &[(&str, &str)] = &[];
+        let why = |reason: &crate::tls::StoreError| match reason {
+            // Its `Debug` leaves the identifier out.
+            crate::tls::StoreError::UnsupportedCritical(extension) => {
+                format!("critical {:?}", extension.arcs())
+            }
+            reason => format!("{reason:?}"),
+        };
+        let bundle = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
         let mut store = super::RootCertStore::new();
-        let loaded = store.add_webpki_roots();
-        assert_eq!(loaded, store.len());
-        assert!(loaded > 100);
-        assert_eq!(store.add_webpki_roots(), 0);
-        assert_eq!(store.len(), loaded);
-        std::eprintln!(
-            "loaded {loaded} of {} Mozilla certificates",
-            webpki_root_certs::TLS_SERVER_ROOT_CERTS.len()
+        let report = store.add_webpki_roots();
+        let mut unexpected: Vec<String> = Vec::new();
+        let mut expected = REFUSED.to_vec();
+        for root in &report.skipped {
+            let why = why(&root.reason);
+            let print: String = crate::hash::sha256(root.der)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let known = expected
+                .iter()
+                .position(|expected| *expected == (print.as_str(), why.as_str()));
+            if let Some(known) = known {
+                expected.remove(known);
+                continue;
+            }
+            // Its name can be the very thing that is not understood.
+            let name = crate::x509::Certificate::from_der(root.der.to_vec())
+                .and_then(|cert| cert.subject());
+            unexpected.push(format!("{name:?} {print}: {why}"));
+        }
+        assert!(unexpected.is_empty(), "not loaded: {unexpected:#?}");
+        assert!(expected.is_empty(), "no longer refused: {expected:#?}");
+        let distinct: BTreeSet<_> = bundle.iter().map(AsRef::<[u8]>::as_ref).collect();
+        assert_eq!(report.loaded + REFUSED.len(), distinct.len());
+        assert_eq!(report.loaded, store.len());
+        assert!(report.loaded > 100, "{} roots", report.loaded);
+        assert_eq!(super::RootCertStore::mozilla().len(), report.loaded);
+
+        let again = store.add_webpki_roots();
+        assert_eq!((again.loaded, again.skipped.len()), (0, REFUSED.len()));
+        assert_eq!(store.len(), report.loaded);
+    }
+
+    /// A root that cannot be used costs none of the others and is named.
+    #[cfg(feature = "webpki-roots")]
+    #[test]
+    fn a_bundled_root_that_is_left_out_is_reported() {
+        let good = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref();
+        let bad: &'static [u8] = &[0x30, 0];
+        let mut store = super::RootCertStore::new();
+        let report = store.add_bundle([bad, good, good].into_iter());
+        assert_eq!((report.loaded, store.len()), (1, 1));
+        let [skipped] = &report.skipped[..] else {
+            panic!("{report:?}");
+        };
+        assert_eq!(skipped.der, bad);
+        assert_eq!(
+            alloc::format!("{skipped}"),
+            "e4f60d0aa6d7f3d3b6a6494b1c861b99f649c6f9ec51abaf201b20f297327c95: \
+             the trust anchor is not a usable certificate"
         );
     }
 

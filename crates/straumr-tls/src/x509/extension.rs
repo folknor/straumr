@@ -112,9 +112,10 @@ pub enum KeyUsageBit {
 }
 
 /// The presence and contents of an X.509 keyUsage extension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum KeyUsage {
     /// The certificate carries no keyUsage restriction.
+    #[default]
     Absent,
     /// The certificate declares these usages.
     Present(KeyUsageBits),
@@ -176,8 +177,9 @@ impl From<Vec<u64>> for PolicyOid {
 }
 
 /// The presence and purpose OIDs of an X.509 extended key usage extension.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum ExtendedKeyUsage {
+    #[default]
     Absent,
     Present(Vec<KeyPurpose>),
 }

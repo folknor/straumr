@@ -58,7 +58,8 @@ fn x509(data: &[u8]) {
     let Ok(c) = Certificate::parse_der(data) else {
         return;
     };
-    let _outcome = c.check_well_formed();
+    // It checks less, by the same rules.
+    assert_eq!(c.check_well_formed(), Ok(()));
     drop((c.issuer(), c.subject(), c.validity(), c.spki_der()));
     drop((
         c.subject_alt_names(),

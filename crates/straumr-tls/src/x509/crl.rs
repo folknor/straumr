@@ -41,8 +41,8 @@ use super::SerialNumber;
 
 use super::time::read_time;
 use super::{
-    AnyPublicKey, CertSigner, DistinguishedName, Error, SignatureAlgId, Time, UnsupportedExtension,
-    oid,
+    AnyPublicKey, CertSigner, DistinguishedName, Error, ParseLimit, SignatureAlgId, Time,
+    UnsupportedExtension, oid,
 };
 use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_octet_string,
@@ -150,7 +150,7 @@ impl CrlReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CrlError {
-    /// It is malformed, or could not be signed.
+    /// It is malformed, has more than this crate reads, or could not be signed.
     Invalid(Error),
     /// The list has an extension this crate cannot act on: any critical one
     /// it does not know, a `deltaCRLIndicator`, or an
@@ -177,7 +177,7 @@ impl core::fmt::Display for CrlError {
     /// The identifier is the CRL's own choice, so it is left out here.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Invalid(_) => f.write_str("the CRL is invalid"),
+            Self::Invalid(_) => f.write_str("the CRL cannot be read or made"),
             Self::UnsupportedExtension(_) => f.write_str("unsupported CRL extension"),
             Self::UnsupportedEntryExtension(_) => f.write_str("unsupported CRL entry extension"),
         }
@@ -715,7 +715,7 @@ impl CertificateRevocationList {
                 return Err(Error::Malformed.into());
             }
             if seen.len() >= MAX_CRL_EXTENSIONS {
-                return Err(Error::Malformed.into());
+                return Err(Error::LimitExceeded(ParseLimit::Extensions).into());
             }
             seen.push(id.clone());
             let critical = super::read_default_false_boolean(&mut ext)?;
@@ -857,7 +857,7 @@ impl CertificateRevocationList {
                             return Err(Error::Malformed.into());
                         }
                         if seen.len() >= MAX_CRL_EXTENSIONS {
-                            return Err(Error::Malformed.into());
+                            return Err(Error::LimitExceeded(ParseLimit::Extensions).into());
                         }
                         seen.push(id.clone());
                         let critical = super::read_default_false_boolean(&mut ext)?;
@@ -1683,11 +1683,13 @@ mod tests {
         for i in 0..(MAX_CRL_EXTENSIONS as u64 + 1) {
             exts.extend_from_slice(&ext(&[1, 3, 6, 1, 4, 1, 99999, i], false, &[0x05, 0x00]));
         }
+        let too_many = CrlError::Invalid(Error::LimitExceeded(ParseLimit::Extensions));
         let der = crl_der_with_extensions(&exts);
-        assert!(matches!(
-            CertificateRevocationList::from_der(der),
-            Err(CrlError::Invalid(Error::Malformed))
-        ));
+        assert_eq!(
+            CertificateRevocationList::from_der(der).err(),
+            Some(too_many.clone())
+        );
+        assert_eq!(with_entry_extension(&exts).err(), Some(too_many));
     }
 
     #[test]

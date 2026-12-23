@@ -211,14 +211,11 @@ fn leaf_key(
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, Error> {
     let at_leaf = |reason| Error::from(Fault::at(reason, 0));
-    let leaf = decode_peer(chain.leaf()).map_err(at_leaf)?.fields;
-    let spki = leaf.spki;
-    leaf.into_certificate()
-        .check_well_formed()
-        .map_err(|error| at_leaf(CertificateReason::of_fields(error)))?;
+    let key = decode_peer(chain.leaf()).map_err(at_leaf)?.key;
     policy
-        .key_from_spki(Use::Handshake, spki)
-        .map_err(|error| at_leaf(CertificateReason::of_key(error)))
+        .admit_key(Use::Handshake, &key)
+        .map_err(|error| at_leaf(CertificateReason::of_key(error)))?;
+    Ok(key)
 }
 
 /// What a (D)TLS 1.3 client takes from a `CertificateRequest` (RFC 8446

@@ -32,6 +32,112 @@ pub(crate) struct CertFields<'a> {
     pub ocsp_nocheck: bool,
 }
 
+/// What a certificate says whatever algorithms it uses. [`Frame::read`] is the one
+/// place for the rules about that, for [`Certificate::check_well_formed`] and for
+/// strict decoding.
+pub(super) struct Frame<'a> {
+    tbs: &'a [u8],
+    sig_algid: &'a [u8],
+    signature: &'a [u8],
+    version: u8,
+    serial: SerialNumber,
+    issuer: &'a [u8],
+    validity: Validity,
+    subject: &'a [u8],
+    common_name: Option<String>,
+    subject_emails: Vec<String>,
+    spki: &'a [u8],
+}
+
+impl<'a> Frame<'a> {
+    /// Reads the whole certificate and hands the identifier, critical flag and
+    /// value of each extension to `extension`.
+    pub(super) fn read(
+        der: &'a [u8],
+        mut extension: impl FnMut(&[u64], bool, &'a [u8]) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        const EMPTY_NAME: [u8; 2] = [0x30, 0];
+        let Parts {
+            tbs,
+            sig_algid,
+            signature,
+        } = Certificate::read_parts(der)?;
+        let mut seq = Reader::new(tbs).read_sequence()?;
+        let version = Certificate::read_version(&mut seq)?;
+        let serial = Certificate::read_serial(&mut seq)?;
+        if seq.read_element()? != sig_algid || signature.is_empty() {
+            return Err(Error::Malformed);
+        }
+        let mut algorithm = Reader::new(sig_algid);
+        read_opaque_algorithm(&mut algorithm)?;
+        algorithm.finish()?;
+        let issuer = seq.read_element()?;
+        DistinguishedName::skip(&mut Reader::new(issuer))?;
+        let validity = Validity::decode(&mut seq)?;
+        if issuer == EMPTY_NAME || !validity.is_ordered() {
+            return Err(Error::Malformed);
+        }
+        let subject = seq.read_element()?;
+        let mut subject_emails = Vec::new();
+        let name = DistinguishedName::decode_with_emails(&mut Reader::new(subject), |s| {
+            subject_emails.push(String::from(s));
+        })?;
+        let spki = seq.read_element()?;
+        let mut key = Reader::new(spki).read_sequence()?;
+        read_opaque_algorithm(&mut key)?;
+        if key.read_bit_string()?.is_empty() {
+            return Err(Error::Malformed);
+        }
+        key.finish()?;
+        let mut critical_san = false;
+        Certificate::read_extensions(seq, version, |id, critical, value| {
+            critical_san |= critical && id == oid::SUBJECT_ALT_NAME;
+            extension(id, critical, value)
+        })?;
+        if subject == EMPTY_NAME && !critical_san {
+            return Err(Error::Malformed);
+        }
+        Ok(Self {
+            tbs,
+            sig_algid,
+            signature,
+            version,
+            serial,
+            issuer,
+            validity,
+            subject,
+            common_name: name.common_name,
+            subject_emails,
+            spki,
+        })
+    }
+}
+
+/// Reads past an `AlgorithmIdentifier`, whatever it names. Its parameters are
+/// one element that nobody looks into.
+fn read_opaque_algorithm(reader: &mut Reader<'_>) -> Result<(), Error> {
+    let mut algorithm = reader.read_sequence()?;
+    parse_oid(algorithm.read_oid()?)?;
+    if !algorithm.is_empty() {
+        algorithm.read_element()?;
+    }
+    Ok(algorithm.finish()?)
+}
+
+/// The contents of the extensions this crate knows.
+#[derive(Default)]
+struct Contents<'a> {
+    /// `None` without basicConstraints. What that means depends on the version.
+    status: Option<CaStatus>,
+    usage: KeyUsage,
+    eku: ExtendedKeyUsage,
+    names: Option<NameConstraints>,
+    policies: Policies,
+    san: SubjectAltNames<'a>,
+    critical: Vec<Vec<u64>>,
+    ocsp_nocheck: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CaConstraints {
     pub status: CaStatus,
@@ -97,16 +203,18 @@ impl<'a> CertFields<'a> {
             der: self.der.to_vec(),
         }
     }
+}
 
+impl<'a> Contents<'a> {
     fn extension(&mut self, id: &[u64], critical: bool, value: &'a [u8]) -> Result<(), Error> {
         if critical {
             self.critical.push(id.to_vec());
         }
         match id {
-            oid::BASIC_CONSTRAINTS => self.constraints.status = parse_ca_status(value)?,
+            oid::BASIC_CONSTRAINTS => self.status = Some(parse_ca_status(value)?),
             oid::KEY_USAGE => self.usage = parse_key_usage(value)?,
-            oid::EXT_KEY_USAGE => self.constraints.eku = parse_extended_key_usages(value)?,
-            oid::NAME_CONSTRAINTS => self.constraints.names = Some(parse_name_constraints(value)?),
+            oid::EXT_KEY_USAGE => self.eku = parse_extended_key_usages(value)?,
+            oid::NAME_CONSTRAINTS => self.names = Some(parse_name_constraints(value)?),
             oid::CERTIFICATE_POLICIES => {
                 self.policies.oids = parse_certificate_policies(value, critical)?;
             }
@@ -148,64 +256,39 @@ impl Certificate {
 
     /// Everything but the subject's key, which can fail for other reasons.
     pub(crate) fn decode_fields(der: &[u8]) -> Result<CertFields<'_>, Error> {
-        let Parts {
-            tbs,
-            sig_algid,
-            signature,
-        } = Self::read_parts(der)?;
-        let mut seq = Reader::new(tbs).read_sequence()?;
-        let version = Self::read_version(&mut seq)?;
-        let serial = Self::read_serial(&mut seq)?;
-        if seq.read_element()? != sig_algid || signature.is_empty() {
-            return Err(Error::Malformed);
-        }
-        let algorithm = SignatureAlgorithmIdentifier::from_der(sig_algid)?;
-        let issuer = seq.read_element()?;
-        DistinguishedName::skip(&mut Reader::new(issuer))?;
-        let validity = Validity::decode(&mut seq)?;
-        if issuer == [0x30, 0] || !validity.is_ordered() {
-            return Err(Error::Malformed);
-        }
-        let subject = seq.read_element()?;
-        let mut subject_emails = Vec::new();
-        let name = DistinguishedName::decode_with_emails(&mut Reader::new(subject), |s| {
-            subject_emails.push(String::from(s));
+        let mut contents = Contents::default();
+        let frame = Frame::read(der, |id, critical, value| {
+            contents.extension(id, critical, value)
         })?;
-        let spki = seq.read_element()?;
-        let mut fields = CertFields {
-            der,
-            tbs,
-            algorithm,
-            signature,
-            serial,
-            issuer,
-            validity,
-            subject,
-            self_issued: subject == issuer,
-            common_name: name.common_name,
-            subject_emails,
-            spki,
-            usage: KeyUsage::Absent,
-            constraints: CaConstraints {
-                status: if version < 3 {
-                    CaStatus::LegacyUnstated
-                } else {
-                    CaStatus::EndEntity
-                },
-                names: None,
-                eku: ExtendedKeyUsage::Absent,
-            },
-            policies: Policies::default(),
-            san: SubjectAltNames::default(),
-            critical: Vec::new(),
-            ocsp_nocheck: false,
+        let algorithm = SignatureAlgorithmIdentifier::from_der(frame.sig_algid)?;
+        let unstated = if frame.version < 3 {
+            CaStatus::LegacyUnstated
+        } else {
+            CaStatus::EndEntity
         };
-        Self::read_extensions(seq, version, |id, critical, value| {
-            fields.extension(id, critical, value)
-        })?;
-        if subject == [0x30, 0] && !fields.critical.iter().any(|o| o == oid::SUBJECT_ALT_NAME) {
-            return Err(Error::Malformed);
-        }
-        Ok(fields)
+        Ok(CertFields {
+            der,
+            tbs: frame.tbs,
+            algorithm,
+            signature: frame.signature,
+            serial: frame.serial,
+            self_issued: frame.subject == frame.issuer,
+            issuer: frame.issuer,
+            validity: frame.validity,
+            subject: frame.subject,
+            common_name: frame.common_name,
+            subject_emails: frame.subject_emails,
+            spki: frame.spki,
+            usage: contents.usage,
+            constraints: CaConstraints {
+                status: contents.status.unwrap_or(unstated),
+                names: contents.names,
+                eku: contents.eku,
+            },
+            policies: contents.policies,
+            san: contents.san,
+            critical: contents.critical,
+            ocsp_nocheck: contents.ocsp_nocheck,
+        })
     }
 }

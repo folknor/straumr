@@ -326,6 +326,16 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Whether `body`, the contents of a `BIT STRING` with its count of unused bits,
+/// is the one encoding DER has for these bits.
+pub(crate) fn is_canonical_bit_string(body: &[u8]) -> bool {
+    match body {
+        [0, ..] => true,
+        [unused @ 1..=7, .., last] => last & ((1 << unused) - 1) == 0,
+        _ => false,
+    }
+}
+
 /// Returns the unpadded magnitude and bit length of a public big-endian value.
 pub(crate) fn unsigned_magnitude(bytes: &[u8]) -> (&[u8], usize) {
     let start = bytes

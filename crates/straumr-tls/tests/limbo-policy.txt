@@ -7,6 +7,7 @@ accept rfc5280::aki::cross-signed-root-missing-aki RFC 5280 4.2.1.1 binds issuin
 accept rfc5280::nc::permitted-dns-match-noncritical Constraints are enforced whatever the critical bit, which only ever narrows; the critical bit binds the CA
 accept rfc5280::nc::invalid-dnsname-leading-period A leading-dot dNSName constraint is read as subdomains only, narrower than the bare name, as OpenSSL and Go read it
 accept rfc5280::pc::ica-noncritical-pc Policy constraints are enforced whatever the critical bit; marking them critical binds the CA, not the relying party
+accept rfc5280::san::underscore-dns Internal servers have such names, and OpenSSL, Go and rustls take them; the name syntax of RFC 5280 4.2.1.6 binds the CA, and the SAN is matched literally
 accept rfc5280::ski::root-missing-ski RFC 5280 4.2.1.2 binds issuing CAs; key identifiers play no part in path validation
 accept rfc5280::ski::intermediate-missing-ski RFC 5280 4.2.1.2 binds issuing CAs; key identifiers play no part in path validation
 accept rfc5280::validity::expired-root RFC 5280 6.1.1(d) makes the anchor a name and key without dates; Chromium and rustls-webpki ignore root expiry too
