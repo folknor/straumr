@@ -506,7 +506,9 @@ impl ProxyConnector {
         self.shared.down.order(&mut routes, self.down_ttl);
         match routes.first() {
             Some(route @ Route::Proxy(p))
-                if self.shared.logins.refused(p) && !self.logs_in_as_another(p) =>
+                if self.shared.logins.refused(p)
+                    && crate::auth::provider_for(p, self.provider.clone())
+                        .is_none_or(|selected| selected.configured) =>
             {
                 let error = Error::AuthenticationRejected { remembered: true };
                 Err(ConnectError::new(error, Some(route.into()), Arc::default()))
@@ -680,12 +682,6 @@ impl ProxyConnector {
         }
     }
 
-    /// A provider wants this proxy, and not with the proxy's own credentials.
-    fn logs_in_as_another(&self, proxy: &Proxy) -> bool {
-        let provider = crate::auth::provider_for(proxy, self.provider.clone());
-        provider.is_some_and(|p| !p.uses_credentials(proxy))
-    }
-
     pub(crate) async fn admit(&self, proxy: &Proxy) -> Result<Option<Permit>> {
         self.shared.logins.admit(proxy, self.login_backoff).await
     }
@@ -702,7 +698,7 @@ impl ProxyConnector {
         let attempt = Arc::clone(&seen.attempt);
         attempt.start(ConnectStep::Login)?;
         let provider = crate::auth::provider_for(proxy, self.provider.clone());
-        if let Some(forward) = mode.prepare(self, proxy, provider.as_deref()).await? {
+        if let Some(forward) = mode.prepare(self, proxy, provider.as_ref()).await? {
             let io = self.reach(proxy, reactor, keepalive, seen).await?;
             return Ok((io, Some(forward)));
         }
@@ -731,7 +727,7 @@ impl ProxyConnector {
         };
         // A provider that logs in as somebody else needs none, unless the proxy wants
         // something that only the credentials can answer.
-        let mut permit = if self.logs_in_as_another(proxy) {
+        let mut permit = if provider.as_ref().is_some_and(|s| !s.configured) {
             None
         } else {
             self.admit(proxy).await?
@@ -944,8 +940,14 @@ impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, F> {
         }
         // For the rest of a reply it is the proxy that is waited for again.
         let resumed = matches!(handshake.step(), crate::Step::Receive(_));
-        if resumed && self.attempt.step() == ConnectStep::Login {
-            self.attempt.start_message()?;
+        if resumed {
+            if self.attempt.step() == ConnectStep::Login {
+                self.attempt.start_message()?;
+            } else {
+                // One last poll can finish an outstanding read, but a
+                // continuously readable stream must not outrun the timer.
+                self.attempt.go_on()?;
+            }
         }
         Ok(())
     }
@@ -1324,6 +1326,7 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         },
         Error::ProxyTlsSetup(_) | Error::OriginTlsSetup(_) => Cause::Invalid,
         Error::AuthenticationRequired
+        | Error::DigestCountExhausted
         | Error::AuthenticationRejected { .. }
         | Error::LoginDenied(_)
         | Error::LoginProvider(_) => Cause::Authentication,

@@ -164,7 +164,13 @@ impl Session {
         let cnonce = crate::util::hex(&cnonce);
         // A shared session assigns unique counts, but concurrent requests can
         // arrive out of order. Squid with nonce_strictness enabled rejects them.
-        let nc = self.nc.fetch_add(1, Relaxed).wrapping_add(1);
+        // RFC 7616 gives nc eight hex digits. Once exhausted, no request
+        // with this nonce can be numbered again.
+        let previous = self
+            .nc
+            .try_update(Relaxed, Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::DigestCountExhausted)?;
+        let nc = previous + 1;
         self.answer(login, method, uri, nc, &cnonce)
     }
     fn answer(
@@ -391,6 +397,19 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(c)
             );
+        }
+    }
+
+    #[test]
+    fn nonce_count_never_wraps() {
+        let offers = Challenges::new([&b"Digest realm=r, nonce=n, qop=auth"[..]]);
+        let (session, _) = Session::pick(&offers).unwrap();
+        session.nc.store(u32::MAX - 1, Relaxed);
+        let login = Credentials::new("u", "p");
+        let header = || session.authorization(&login, "GET", "/", &straumr_tls::rng::OsRng);
+        assert!(header().unwrap().to_str().unwrap().contains("nc=ffffffff"));
+        for _ in 0..2 {
+            assert!(matches!(header(), Err(Error::DigestCountExhausted)));
         }
     }
 }

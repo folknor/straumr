@@ -75,7 +75,7 @@ fn advance(handshake: &mut Handshake, line: &mut impl Line) -> Poll<Result<Progr
             Step::Failed => return Poll::Ready(Err(Error::Misuse(crate::Misuse::OutOfOrder))),
             Step::Open => return Poll::Ready(Ok(Progress::Open)),
             Step::Reconnect => return Poll::Ready(Ok(Progress::Reconnect)),
-            Step::Send(bytes) => match ready!(line.write(bytes, handshake.sends_credentials())) {
+            Step::Send(bytes) => match ready!(line.write(bytes, handshake.sends_credentials()?)) {
                 Ok(0) => {
                     return Poll::Ready(Err(Error::Io(io::ErrorKind::WriteZero.into())));
                 }

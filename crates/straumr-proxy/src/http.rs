@@ -276,6 +276,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         | Error::Closed
         | Error::Protocol(_)
         | Error::LoginProvider(_)
+        | Error::DigestCountExhausted
         | Error::LoginCapacity
         | Error::SettingsProgram { .. }
         | Error::KdeSettings(_)

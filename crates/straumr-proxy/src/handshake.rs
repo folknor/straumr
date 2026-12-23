@@ -186,7 +186,7 @@ impl Handshake {
         proxy: &Proxy,
         target: &Target,
         limits: Limits,
-        provider: Option<Arc<dyn LoginProvider>>,
+        provider: Option<crate::auth::Selected>,
         entropy: Arc<dyn EntropySource>,
         nonces: Arc<Nonces>,
     ) -> Result<Self> {
@@ -323,7 +323,7 @@ impl Handshake {
         matches!(self.phase, Phase::Send { .. })
             && match &self.protocol {
                 Protocol::Connect(h) => h.login.carries_secret(),
-                Protocol::Socks4(_) => false,
+                Protocol::Socks4(h) => h.carries_user,
                 Protocol::Socks5(h) => h.login(),
             }
     }
@@ -337,12 +337,17 @@ impl Handshake {
     }
 
     /// The bytes to send next are made of the proxy's credentials.
-    pub(crate) fn sends_credentials(&self) -> bool {
-        self.holds_secret()
+    pub(crate) fn sends_credentials(&self) -> Result<bool> {
+        Ok(self.holds_secret()
             && match &self.protocol {
-                Protocol::Connect(h) => h.login.sends_credentials(),
-                _ => true,
-            }
+                Protocol::Connect(h) => {
+                    h.before_write()?;
+                    h.login.sends_credentials()
+                }
+                // A SOCKS 4 user ID is private but never a password proof.
+                Protocol::Socks4(_) => false,
+                Protocol::Socks5(_) => true,
+            })
     }
 
     /// An HTTP proxy may open a tunnel without examining the credentials,

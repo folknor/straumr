@@ -9,12 +9,23 @@ use std::net::IpAddr;
 use straumr_http::SocksReply;
 use url::Host;
 
-pub(super) struct Socks4(Vec<u8>);
+pub(super) struct Socks4 {
+    reply: Vec<u8>,
+    pub carries_user: bool,
+}
 impl Socks4 {
     pub fn new(proxy: &Proxy, target: &Target) -> Result<(Self, Phase)> {
         let mut out = vec![4, 1];
         out.extend_from_slice(&target.port.to_be_bytes());
         let name = match (target.ip(), &target.host) {
+            // In 4a the marker is never a literal destination. Send even
+            // a numeric host in that range in the trailing name field.
+            (Some(IpAddr::V4(v4)), _)
+                if proxy.scheme == Scheme::Socks4a && matches!(v4.octets(), [0, 0, 0, 1..=255]) =>
+            {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                Some(v4.to_string())
+            }
             (Some(IpAddr::V4(v4)), _) => {
                 out.extend_from_slice(&v4.octets());
                 None
@@ -22,7 +33,7 @@ impl Socks4 {
             (None, Host::Domain(name)) if proxy.scheme == Scheme::Socks4a => {
                 // 0.0.0.x with x set announces a name after the user.
                 out.extend_from_slice(&[0, 0, 0, 1]);
-                Some(name)
+                Some(name.clone())
             }
             (None, _) => return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks4Target)),
             _ => {
@@ -41,19 +52,29 @@ impl Socks4 {
             out.push(0);
         }
 
-        Ok((Self(Vec::with_capacity(8)), Phase::send(out)))
+        let carries_user = proxy
+            .credentials
+            .as_ref()
+            .is_some_and(|c| !c.user.is_empty());
+        Ok((
+            Self {
+                reply: Vec::with_capacity(8),
+                carries_user,
+            },
+            Phase::send(out),
+        ))
     }
     pub fn needed(&self) -> usize {
-        8 - self.0.len()
+        8 - self.reply.len()
     }
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
-        self.0.extend_from_slice(bytes);
-        if self.0[0] != 0 {
+        self.reply.extend_from_slice(bytes);
+        if self.reply[0] != 0 {
             return Err(Error::Protocol(crate::ProxyViolation::Socks(
                 crate::SocksViolation::NotAReply,
             )));
         }
-        if let Some(&code) = self.0.get(1)
+        if let Some(&code) = self.reply.get(1)
             && code != 90
         {
             return Err(Error::Socks(SocksReply::V4(code.into())));
@@ -143,8 +164,9 @@ impl Socks5 {
 
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
         self.buf.extend_from_slice(bytes);
-        // Servers disagree about the version of the login reply.
-        if !self.login() && self.buf[0] != 5 {
+        // The login has its own subnegotiation version (RFC 1929 section 2).
+        let version = if self.login() { 1 } else { 5 };
+        if self.buf[0] != version {
             return Err(Error::Protocol(crate::ProxyViolation::Socks(
                 crate::SocksViolation::NotAReply,
             )));
@@ -191,6 +213,11 @@ impl Socks5 {
             State::Reply => {
                 if code != 0 {
                     return Err(Error::Socks(SocksReply::V5(code.into())));
+                }
+                if self.buf.get(2).is_some_and(|&reserved| reserved != 0) {
+                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
+                        crate::SocksViolation::Reserved,
+                    )));
                 }
                 if self.buf.len() >= 4 && !matches!(self.buf[3], 1 | 3 | 4) {
                     return Err(Error::Protocol(crate::ProxyViolation::Socks(

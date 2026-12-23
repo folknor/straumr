@@ -1,8 +1,8 @@
 //! CONNECT login over the HTTP/1 client. The driver lends us a stream and
 //! must get it back at exactly the first byte of the tunnel.
 use crate::{
-    Error, HttpViolation, Invariant, Limits, LoginProvider, Proxy, ProxyViolation, Result, Target,
-    auth::{Attempt, Challenges, LoginVerdict, News, Nonces, Plan, Seen},
+    Error, HttpViolation, Invariant, Limits, Proxy, ProxyViolation, Result, Target,
+    auth::{Attempt, Challenges, LoginVerdict, News, Nonces, Plan, Seen, Selected},
     handshake::{HANDSHAKE_READ_SIZE, Phase},
 };
 use std::sync::Arc;
@@ -58,7 +58,7 @@ impl Connect {
         proxy: &Proxy,
         target: &Target,
         limits: Limits,
-        provider: Option<Arc<dyn LoginProvider>>,
+        provider: Option<Selected>,
         entropy: Arc<dyn EntropySource>,
         nonces: Arc<Nonces>,
     ) -> Result<(Self, Phase)> {
@@ -223,11 +223,18 @@ impl Connect {
         }
     }
 
+    pub fn before_write(&self) -> Result<()> {
+        if matches!(self.login, Attempt::Basic) {
+            self.nonces.allow_basic()?;
+        }
+        Ok(())
+    }
+
     pub fn needs_credentials(&self) -> bool {
         match &self.due {
-            Some(Due::Answer { plan, .. }) => self.login.needs_credentials(plan, &self.proxy),
+            Some(Due::Answer { plan, .. }) => self.login.needs_credentials(plan),
             // Nothing goes to the proxy any more, but the provider can still use them.
-            Some(Due::Finish { .. }) => self.login.is_configured(&self.proxy),
+            Some(Due::Finish { .. }) => self.login.is_configured(),
             None => false,
         }
     }
@@ -280,7 +287,7 @@ impl Connect {
         result.inspect_err(|error| {
             let refused = match error {
                 Error::AuthenticationRejected { .. } => sent,
-                Error::LoginDenied(_) => self.login.is_configured(&self.proxy),
+                Error::LoginDenied(_) => self.login.is_configured(),
                 _ => false,
             };
             if refused {

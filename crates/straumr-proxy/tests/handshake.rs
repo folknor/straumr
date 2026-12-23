@@ -741,6 +741,7 @@ fn malformed_fields_and_parameters_cannot_start_an_exchange() {
     for field in [
         "NTLM !",
         "NTLM ==",
+        "NTLM abc~~",
         "NTLM, Basic realm=\"open",
         "Other realm=x, NTLM = y",
         "NTLM realm=x",
@@ -1042,4 +1043,57 @@ fn no_step_shows_what_it_sends() {
     );
     handshake.sent(n);
     assert_eq!(format!("{:?}", handshake.step()), "Flush");
+}
+
+#[test]
+fn socks5_invalid_reply_fields_never_open_or_judge_a_login() {
+    for piece in 1..=4 {
+        for (version, status, reserved) in [(9, 0, 0), (0, 1, 0), (1, 0, 1)] {
+            let mut io = Script::new([5, 2, version, status, 5, 0, reserved, 1, 0, 0, 0, 0, 0, 0]);
+            io.piece = piece;
+            let mut login = shake("socks5h://u:p@p", "https://o.x/");
+            assert!(matches!(
+                drive(&mut io, &mut login),
+                Err(Error::Protocol(_))
+            ));
+            assert_eq!(login.accepted(), version == 1);
+            assert_eq!(login.step(), Step::Failed);
+        }
+    }
+}
+
+#[test]
+fn socks4a_marker_addresses_include_the_name_after_the_user() {
+    for ip in ["0.0.0.1", "0.0.0.255"] {
+        let mut login = shake("socks4a://u@p", &format!("http://{ip}/"));
+        let mut io = Script::new([0, 90, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(drive(&mut io, &mut login).unwrap(), Progress::Open);
+        assert_eq!(&io.written[8..], format!("u\0{ip}\0").as_bytes());
+    }
+}
+
+#[test]
+fn socks4_user_is_secret_until_the_request_is_sent() {
+    let mut login = shake("socks4a://alice@p", "https://o.x/");
+    assert!(login.holds_secret());
+    login.sent(8);
+    assert!(login.holds_secret());
+    let Step::Send(rest) = login.step() else {
+        panic!()
+    };
+    login.sent(rest.len());
+    assert!(!login.holds_secret());
+}
+
+#[test]
+fn ambiguous_exchange_tokens_do_not_open_a_tunnel() {
+    let first = "HTTP/1.1 407 Login\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n";
+    let reply = format!(
+        "{first}{CHALLENGE}HTTP/1.1 200 OK\r\nProxy-Authenticate: NTLM\r\nProxy-Authenticate: NTLM abc~~\r\n\r\n"
+    );
+    let (mut login, _) = ntlm("http://u:p@p");
+    assert!(matches!(
+        drive(&mut Script::new(reply), &mut login),
+        Err(Error::Protocol(_))
+    ));
 }

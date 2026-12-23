@@ -33,7 +33,12 @@ impl Challenges {
     }
 
     pub(super) fn offers(&self, scheme: LoginScheme) -> bool {
-        self.find(scheme).is_some_and(|c| c.params.is_empty())
+        self.find(scheme).is_some_and(|c| {
+            c.params.is_empty()
+                && c.token68
+                    .as_ref()
+                    .is_none_or(|token| STANDARD.decode(token).is_ok())
+        })
     }
 
     pub(super) fn token(&self, scheme: LoginScheme) -> Result<Option<Vec<u8>>> {
@@ -47,10 +52,16 @@ impl Challenges {
         if self.malformed {
             return Err(invalid());
         }
-        let Some(offer) = self.find(scheme) else {
+        let mut matches = self
+            .list
+            .iter()
+            .filter(|c| c.scheme.eq_ignore_ascii_case(scheme.name()));
+        let Some(offer) = matches.next() else {
             return Ok(None);
         };
-        if !offer.params.is_empty() {
+        // An exchange has one continuation. A bare challenge must not
+        // hide a second challenge carrying a final token.
+        if matches.next().is_some() || !offer.params.is_empty() {
             return Err(invalid());
         }
         offer
@@ -68,14 +79,17 @@ pub(super) struct Challenge {
     pub(super) scheme: String,
     token68: Option<String>,
     /// Names lowercase, values unquoted.
-    params: Vec<(String, String)>,
+    params: std::collections::BTreeMap<String, String>,
 }
 impl Challenge {
     pub(super) fn param(&self, name: &str) -> Option<&str> {
-        self.params
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
+        self.params.get(name).map(String::as_str)
+    }
+
+    fn add_param(&mut self, member: &[u8]) -> Option<()> {
+        // RFC 9110 section 11.2 requires unique names within a challenge.
+        let (name, value) = parameter(member)?;
+        self.params.insert(name, value).is_none().then_some(())
     }
 }
 
@@ -132,7 +146,7 @@ pub(super) fn parse(value: &[u8]) -> Option<Vec<Challenge>> {
         if rest.starts_with(b"=") {
             // Only a challenge already using auth-param can be continued.
             let previous = out.last_mut().filter(|c| !c.params.is_empty())?;
-            previous.params.push(parameter(member)?);
+            previous.add_param(member)?;
             continue;
         }
         let mut challenge = Challenge {
@@ -140,7 +154,7 @@ pub(super) fn parse(value: &[u8]) -> Option<Vec<Challenge>> {
                 .ok()?
                 .to_ascii_lowercase(),
             token68: None,
-            params: Vec::new(),
+            params: Default::default(),
         };
         if !rest.is_empty() {
             if !tail.starts_with(b" ") {
@@ -149,7 +163,7 @@ pub(super) fn parse(value: &[u8]) -> Option<Vec<Challenge>> {
             if token68(rest) {
                 challenge.token68 = Some(std::str::from_utf8(rest).ok()?.to_owned());
             } else {
-                challenge.params.push(parameter(rest)?);
+                challenge.add_param(rest)?;
             }
         }
         out.push(challenge);
@@ -194,5 +208,16 @@ mod tests {
         assert_eq!(list[3].param("qop"), Some("auth"));
         assert!(parse(b"Basic realm=\"open").is_none());
         assert!(parse(b"=").is_none());
+    }
+
+    #[test]
+    fn duplicate_parameters_invalidate_only_their_field() {
+        let offers = Challenges::new([
+            &b"Digest realm=r, nonce=a, qop=auth, Nonce=b"[..],
+            b"Basic realm=r",
+        ]);
+        assert!(offers.malformed);
+        assert!(offers.basic());
+        assert_eq!(offers.list.len(), 1);
     }
 }

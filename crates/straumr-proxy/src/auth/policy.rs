@@ -37,6 +37,9 @@ impl LoginPolicy {
         self
     }
     pub fn allows(&self, proxy: &Proxy) -> bool {
+        if proxy.scheme.is_socks() {
+            return false;
+        }
         let host = proxy.host();
         let host = host.as_str();
         // A wildcard grants access to subdomains only. List the apex separately.
@@ -71,6 +74,7 @@ mod tests {
             ("https://edge.corp", false),
             ("https://xedge.corp", false),
             ("http://127.0.0.1:1", true),
+            ("socks5://127.0.0.1:1", false),
             ("http://localhost:1", false),
             ("http://name.localhost.:1", false),
             ("http://[::ffff:127.0.0.1]:1", true),

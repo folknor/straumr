@@ -1597,3 +1597,74 @@ fn the_step_goes_back_to_the_proxy_after_a_login() {
         "{e:?}"
     );
 }
+
+#[test]
+fn provider_selection_and_password_admission_use_one_decision() {
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme};
+
+    // A policy update becomes visible on the next lookup.
+    struct Changing(AtomicBool);
+    impl LoginProvider for Changing {
+        fn wants(&self, _: &Proxy) -> bool {
+            self.0.swap(true, SeqCst)
+        }
+        fn uses_credentials(&self, _: &Proxy) -> bool {
+            false
+        }
+        fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
+            panic!("no provider scheme offered");
+        }
+    }
+    let addr = serve(|mut s| {
+        drop(head(&mut s));
+        drop(s.write_all(
+            b"HTTP/1.1 407 No\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n",
+        ));
+    });
+    let target = Target::new("x", "o.x", 1).unwrap();
+    let plain = through(&[&format!("http://u:p@{addr}")]);
+    let changing = plain
+        .clone()
+        .with_login(Arc::new(Changing(AtomicBool::new(false))));
+    assert!(matches!(
+        why(changing.connect_blocking(&target)),
+        Error::AuthenticationRejected { remembered: false }
+    ));
+    assert!(matches!(
+        why(block_on(plain.check(&target))),
+        Error::AuthenticationRejected { remembered: true }
+    ));
+}
+
+#[test]
+fn a_late_read_does_not_start_more_reads_to_finish_a_head() {
+    let clock = HandClock::new();
+    let (go, wait) = mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let asked = Asked::default();
+    let ready = Arc::clone(&asked);
+    let addr = serve(move |mut s| {
+        whole_head(&mut s);
+        ready.fetch_add(1, SeqCst);
+        wait.lock().unwrap().recv().unwrap();
+        // The outstanding read takes only the first four bytes.
+        s.write_all(b"HTTP/1.1 403 Refused\r\n\r\n").unwrap();
+    });
+    let c = through_on(&clock, &[&format!("http://{addr}")]);
+    let target = Target::new("x", "o.x", 1).unwrap();
+    let mut attempt = Attempt::new(c.connect(&target));
+    attempt.waits_after(|| asked.load(SeqCst) == 1);
+    clock.slip(TEN);
+    go.send(()).unwrap();
+    let failure = why(attempt.end());
+    assert!(
+        matches!(
+            failure,
+            Error::Timeout {
+                step: ConnectStep::Handshake,
+                ..
+            }
+        ),
+        "{failure:?}"
+    );
+}

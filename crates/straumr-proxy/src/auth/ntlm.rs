@@ -72,6 +72,7 @@ impl LoginProvider for Ntlm {
     }
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>> {
         match (scheme, &proxy.credentials) {
+            (LoginScheme::Ntlm, _) if !self.wants(proxy) => Err(Error::AuthenticationRequired),
             (LoginScheme::Ntlm, Some(login)) => Ok(Box::new(Client::with_sources(
                 login,
                 std::sync::Arc::clone(&self.entropy),
@@ -230,22 +231,40 @@ fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
             crate::UnsupportedFeature::NtlmWithoutUnicode,
         ));
     }
-    let server = m[24..32].try_into().map_err(|_| {
-        Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge))
-    })?;
-    let (len, offset) = (usize::from(u16_at(40)), u32_at(44) as usize);
-    let info =
-        if flags & TARGET_INFO == 0 || len == 0 {
-            &[][..]
-        } else {
-            m.get(
-                offset
-                    ..offset.checked_add(len).ok_or(Error::Protocol(
-                        crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge),
-                    ))?,
-            )
-            .ok_or(bad)?
-        };
+    let mut server = [0; 8];
+    server.copy_from_slice(&m[24..32]);
+    // The two security buffers refer to the payload, never the header.
+    // Some peers omit the version slot when it was not negotiated.
+    let header = if flags & VERSION == 0 { 48 } else { 56 };
+    let payload = |at| {
+        let len = usize::from(u16_at(at));
+        let offset = u32_at(at + 4) as usize;
+        let invalid =
+            || Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge));
+        if offset < header {
+            return Err(invalid());
+        }
+        let bytes = m
+            .get(offset..)
+            .and_then(|rest| rest.get(..len))
+            .ok_or_else(invalid)?;
+        Ok((offset, bytes))
+    };
+    if flags & TARGET_INFO == 0 || u16_at(40) == 0 {
+        return Err(Error::Protocol(crate::ProxyViolation::Ntlm(
+            crate::NtlmViolation::TargetInfo,
+        )));
+    }
+    let (offset, info) = payload(40)?;
+    if flags & REQUEST_TARGET != 0 && u16_at(12) != 0 {
+        let (start, name) = payload(12)?;
+        if !start.is_multiple_of(2)
+            || !unicode_name(name)
+            || (start < offset + info.len() && offset < start + name.len())
+        {
+            return Err(bad);
+        }
+    }
     Ok(Parsed {
         flags,
         server,
@@ -253,28 +272,46 @@ fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
     })
 }
 
-/// The AV pairs, checked to end in MsvAvEOL.
+fn unicode_name(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<2>();
+    rest.is_empty()
+        && char::decode_utf16(words.iter().copied().map(u16::from_le_bytes))
+            .all(|ch| matches!(ch, Ok(c) if c != '\0'))
+}
+
+/// MS-NLMP 2.2.2.1. Validate the whole list before using or echoing a pair.
 fn pairs(info: &[u8]) -> Result<Vec<(u16, &[u8])>> {
+    use crate::NtlmViolation::{AvPairLength, TargetInfo, Timestamp};
+    let invalid = |why| Error::Protocol(crate::ProxyViolation::Ntlm(why));
     let mut out = Vec::new();
     let mut rest = info;
+    let (mut computer, mut domain) = (false, false);
     loop {
         let [a, b, c, d, tail @ ..] = rest else {
-            return Err(Error::Protocol(crate::ProxyViolation::Ntlm(
-                crate::NtlmViolation::TargetInfo,
-            )));
+            return Err(invalid(TargetInfo));
         };
         let id = u16::from_le_bytes([*a, *b]);
         let len = usize::from(u16::from_le_bytes([*c, *d]));
-        if id == AV_EOL {
-            return Ok(out);
+        let (value, next) = tail
+            .split_at_checked(len)
+            .ok_or_else(|| invalid(TargetInfo))?;
+        match id {
+            AV_EOL => {
+                if len != 0 || !next.is_empty() || !computer || !domain {
+                    return Err(invalid(TargetInfo));
+                }
+                return Ok(out);
+            }
+            1..=5 | 9 if !unicode_name(value) => return Err(invalid(TargetInfo)),
+            1 => computer = true,
+            2 => domain = true,
+            AV_FLAGS if len != 4 => return Err(invalid(AvPairLength)),
+            AV_TIMESTAMP if len != 8 => return Err(invalid(Timestamp)),
+            10 if len != 16 => return Err(invalid(AvPairLength)),
+            _ => {}
         }
-        let value = tail
-            .get(..len)
-            .ok_or(Error::Protocol(crate::ProxyViolation::Ntlm(
-                crate::NtlmViolation::TargetInfo,
-            )))?;
         out.push((id, value));
-        rest = &tail[len..];
+        rest = next;
     }
 }
 
@@ -381,7 +418,11 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
             .to_le_bytes(),
     );
     m.extend_from_slice(&flags.to_le_bytes());
-    m.extend_from_slice(&OS_VERSION);
+    m.extend_from_slice(if flags & VERSION == 0 {
+        &[0; 8]
+    } else {
+        &OS_VERSION
+    });
     m.extend_from_slice(&[0; 16]);
     for p in payload {
         m.extend_from_slice(p);
@@ -501,5 +542,56 @@ mod tests {
         assert_eq!(u32::from_le_bytes(first[12..16].try_into().unwrap()), FLAGS);
         assert!(c.step(Some(&spec_challenge())).unwrap().is_some());
         assert!(c.step(Some(&spec_challenge())).unwrap().is_none());
+    }
+
+    #[test]
+    fn target_info_has_one_exact_terminator_and_fixed_width_flags() {
+        let names = "0100 0200 6100 0200 0200 6200";
+        assert!(pairs(&unhex(&format!("{names} 00000000"))).is_ok());
+        for bytes in [
+            "0000 0100 00",
+            "0000 0000 0000 0000",
+            "0600 0100 01 0000 0000",
+            "0300 0100 01 00000000",
+            "0700 0400 00000000 00000000",
+            "0a00 0100 00 00000000",
+        ] {
+            assert!(
+                pairs(&unhex(&format!("{names} {bytes}"))).is_err(),
+                "{bytes}"
+            );
+        }
+        assert!(pairs(&unhex("0100 0200 6100 00000000")).is_err());
+        assert!(pairs(&unhex("0200 0200 6200 00000000")).is_err());
+    }
+
+    #[test]
+    fn security_buffers_must_fit_in_the_payload() {
+        let mut ch = spec_challenge();
+        ch[20] |= u8::try_from(REQUEST_TARGET).unwrap();
+        assert!(parse_challenge(&ch).is_ok());
+        for (field, value) in [(16, 0), (16, 57), (12, 11), (16, 68), (44, 32), (16, 255)] {
+            let mut changed = ch.clone();
+            changed[field] = value;
+            assert!(parse_challenge(&changed).is_err(), "{field} {value}");
+        }
+    }
+
+    #[test]
+    fn authenticate_omits_the_version_when_not_negotiated() {
+        let mut ch = spec_challenge();
+        ch[23] &= !2;
+        ch[48..56].fill(0);
+        let message = authenticate(&spec_client(), &ch, [0; 8], 0).unwrap();
+        assert_eq!(&message[64..72], &[0; 8]);
+    }
+
+    #[test]
+    fn direct_start_enforces_login_policy() {
+        let client = Ntlm::new(LoginPolicy::new(["listed"]));
+        for url in ["https://u:p@other", "http://u:p@listed"] {
+            let proxy = Proxy::parse(url).unwrap();
+            assert!(client.start(LoginScheme::Ntlm, &proxy).is_err());
+        }
     }
 }

@@ -195,16 +195,28 @@ pub trait LoginProvider: Send + Sync {
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>, LoginError>;
 }
 
+/// One decision per route attempt. Admission and the handshake must agree
+/// even if a provider changes its policy while the connection is opening.
+#[derive(Clone)]
+pub(crate) struct Selected {
+    pub provider: Arc<dyn LoginProvider>,
+    pub configured: bool,
+}
+
 pub(crate) fn provider_for(
     proxy: &Proxy,
     provider: Option<Arc<dyn LoginProvider>>,
-) -> Option<Arc<dyn LoginProvider>> {
+) -> Option<Selected> {
     // SOCKS chooses its own wire login. Keep this guard before wants()
     // so a system-identity provider never evaluates a SOCKS endpoint.
-    if proxy.scheme.is_socks() {
+    if proxy.scheme.is_socks() || proxy.has_custom_authorization() {
         return None;
     }
-    provider.filter(|p| p.wants(proxy))
+    let provider = provider.filter(|p| p.wants(proxy))?;
+    Some(Selected {
+        configured: provider.uses_credentials(proxy),
+        provider,
+    })
 }
 
 /// Whether a token has the first message of NTLM in it, bare or inside of

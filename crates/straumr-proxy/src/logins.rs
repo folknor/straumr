@@ -154,14 +154,14 @@ impl Logins {
             let Some(entry) = self.entry(proxy)? else {
                 return Ok(None);
             };
-            let permit = self.turn(&entry, max_backoff).await?;
+            let permit = self.turn(&entry, max_backoff).await;
             // The refusals can have been cleared meanwhile. What was learned since is
             // in another entry, and another attempt may have its turn there.
             if self
                 .entry(proxy)?
                 .is_some_and(|now| Arc::ptr_eq(&now, &entry))
             {
-                return Ok(Some(permit));
+                return permit.map(Some);
             }
         }
     }
@@ -396,6 +396,21 @@ mod tests {
             assert!(logins.refused(&proxy));
         });
     }
+    #[test]
+    fn cleared_refusals_do_not_reach_waiters_on_the_old_gate() {
+        let logins = system();
+        let proxy = Proxy::parse("http://u:p@p").unwrap();
+        block_on(async {
+            let old = logins.ask(&proxy).await.unwrap().unwrap();
+            let mut waiting = Box::pin(logins.ask(&proxy));
+            assert!(poll_once(&mut waiting).await.is_none());
+            logins.clear();
+            old.refused();
+            drop(old);
+            assert!(waiting.await.unwrap().is_some());
+        });
+    }
+
     #[test]
     fn inconclusive_heads_leave_the_login_serialized_without_backoff() {
         let logins = system();

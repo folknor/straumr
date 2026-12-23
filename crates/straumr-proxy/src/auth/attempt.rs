@@ -1,15 +1,14 @@
 //! A CONNECT request can receive a challenge only after its entire head
 //! has gone out. Its selected scheme therefore also identifies what was sent.
 use super::{
-    Answer, Challenges, Exchange, LoginProvider, LoginScheme, LoginVerdict, Next, Nonces, Proof,
-    Seen, Sent,
+    Answer, Challenges, Exchange, LoginScheme, LoginVerdict, Next, Nonces, Proof, Seen, Selected,
+    Sent,
 };
 use crate::{Error, Proxy, Result};
-use std::sync::Arc;
 use straumr_tls::tls::EntropySource;
 
 pub(crate) enum Attempt {
-    Anonymous(Option<Arc<dyn LoginProvider>>),
+    Anonymous(Option<Selected>),
     Custom,
     Basic,
     Digest(Answer),
@@ -35,7 +34,7 @@ const REFUSED: Error = Error::AuthenticationRejected { remembered: false };
 impl Attempt {
     pub fn initial(
         proxy: &Proxy,
-        provider: Option<Arc<dyn LoginProvider>>,
+        provider: Option<Selected>,
         nonces: &Nonces,
         authority: &str,
         entropy: &dyn EntropySource,
@@ -126,8 +125,8 @@ impl Attempt {
                     None => (unknown, Err(REFUSED)),
                 };
             }
-            Self::Anonymous(Some(provider)) => {
-                let schemes = provider.schemes().iter().copied();
+            Self::Anonymous(Some(selected)) => {
+                let schemes = selected.provider.schemes().iter().copied();
                 if let Some(scheme) = schemes.into_iter().find(|&s| offers.offers(s)) {
                     return (unknown, Ok(Plan::Start(scheme)));
                 }
@@ -165,9 +164,9 @@ impl Attempt {
         entropy: &dyn EntropySource,
     ) -> Result<Option<Vec<u8>>> {
         match (plan, &mut *self) {
-            (Plan::Start(scheme), Self::Anonymous(Some(provider))) => {
-                let exchange = provider.start(scheme, proxy)?;
-                let configured = provider.uses_credentials(proxy);
+            (Plan::Start(scheme), Self::Anonymous(Some(selected))) => {
+                let exchange = selected.provider.start(scheme, proxy)?;
+                let configured = selected.configured;
                 *self = Self::Exchange {
                     scheme,
                     exchange,
@@ -197,8 +196,8 @@ impl Attempt {
                 Ok(Some(value.as_bytes().to_vec()))
             }
             // Once the proxy has asked for Digest, Basic never goes out instead.
-            (Plan::Basic, _) if nonces.wants_digest() => Err(Error::AuthenticationRequired),
             (Plan::Basic, _) => {
+                nonces.allow_basic()?;
                 let value = proxy
                     .basic_authorization()?
                     .ok_or(Error::AuthenticationRequired)?;
@@ -212,18 +211,18 @@ impl Attempt {
     }
 
     /// Whether this plan is one for the proxy's credentials.
-    pub fn needs_credentials(&self, plan: &Plan, proxy: &Proxy) -> bool {
+    pub fn needs_credentials(&self, plan: &Plan) -> bool {
         match plan {
             Plan::Digest(_) | Plan::Basic => true,
-            Plan::Start(_) | Plan::Step(_) => self.is_configured(proxy),
+            Plan::Start(_) | Plan::Step(_) => self.is_configured(),
         }
     }
 
     /// Whether the provider logs in with the proxy's credentials.
-    pub fn is_configured(&self, proxy: &Proxy) -> bool {
+    pub fn is_configured(&self) -> bool {
         match self {
             Self::Exchange { configured, .. } => *configured,
-            Self::Anonymous(Some(provider)) => provider.uses_credentials(proxy),
+            Self::Anonymous(Some(selected)) => selected.configured,
             _ => false,
         }
     }

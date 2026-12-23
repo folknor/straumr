@@ -226,6 +226,8 @@ Credentials in a proxy URL are sent as Basic, Digest or with the SOCKS login.
 Basic goes with the first request; once a proxy asks for Digest (RFC 7616,
 SHA-256 preferred over MD5, `qop=auth` only) its nonce is kept with the login
 and answers later tunnels and forwarded requests directly, counting `nc` up.
+Once that count reaches `ffffffff`, further answers with that nonce fail
+with `DigestCountExhausted`.
 A nonce can be renewed once before the login must succeed, even across
 requests and connections, with or without a `LoginProvider`. A proxy that calls
 the renewed one stale as well has refused the login, unless a Digest answer
@@ -270,12 +272,17 @@ credentials of the proxy, which `LoginProvider::uses_credentials` says.
 `Sspi` is the one for Windows.
 `Ntlm` computes NTLMv2 in Rust on every platform, from the proxy's
 credentials written `DOMAIN\user`; it never sends NTLMv1 or LM. Both log in
-only to the proxies their policy names, and over plain HTTP only if told to.
+only to the proxies their policy names. Plain HTTP needs explicit permission
+except at literal loopback addresses.
 These prove the user to the proxy, while only TLS proves the proxy.
 Negotiate (Kerberos) is Windows only: there is no Kerberos client here, and
 `Ntlm` answers a proxy that offers both with NTLM.
 
 ## Failover
+
+Connector clones share the time of a proxy failure. Each applies its own
+`with_down_ttl` when moving a failed proxy behind others in the same group
+of proxies between direct routes.
 
 The next route is tried when a proxy never sends a byte: it could not be
 reached, or the connection failed or went silent before it answered. A

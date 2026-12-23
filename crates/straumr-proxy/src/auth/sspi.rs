@@ -75,6 +75,9 @@ impl LoginProvider for Sspi {
         proxy.credentials.is_some()
     }
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>> {
+        if !self.wants(proxy) {
+            return Err(Error::AuthenticationRequired);
+        }
         Ok(Box::new(Client::new(
             scheme,
             &proxy.host(),
@@ -271,6 +274,16 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_start_enforces_login_policy() {
+        let client = Sspi::new(LoginPolicy::default());
+        let proxy = Proxy::parse("https://other").unwrap();
+        assert!(matches!(
+            client.start(LoginScheme::Negotiate, &proxy),
+            Err(Error::AuthenticationRequired)
+        ));
+    }
 
     /// Only a denied logon is one. The rest is trouble here, and says nothing about
     /// the credentials.

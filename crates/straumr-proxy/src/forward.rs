@@ -40,7 +40,7 @@ impl Mode {
         self,
         routes: &ProxyConnector,
         proxy: &Proxy,
-        provider: Option<&dyn crate::LoginProvider>,
+        provider: Option<&crate::auth::Selected>,
     ) -> Result<Option<Forward>> {
         if self != Self::Forward
             || proxy.scheme.is_socks()
@@ -111,9 +111,13 @@ impl Forward {
     }
 
     pub fn before_write(&mut self) -> Result<()> {
-        let sends = !matches!(*crate::util::lock(&self.used), Used::Nothing(_));
         if let Some(permit) = &mut self.permit {
-            permit.forwarding(sends)?;
+            let used = crate::util::lock(&self.used);
+            // A custom header has no permit. Here Header can only be Basic.
+            if matches!(*used, Used::Header(_)) {
+                self.nonces.allow_basic()?;
+            }
+            permit.forwarding(!matches!(*used, Used::Nothing(_)))?;
         }
         Ok(())
     }
@@ -250,5 +254,51 @@ mod tests {
                 Err(Error::Invalid(crate::InvalidInput::BasicCredentials))
             ));
         });
+    }
+
+    #[test]
+    fn a_concurrent_digest_challenge_stops_prepared_basic_heads() {
+        use crate::{Handshake, Limits, Target, auth::Challenges};
+        let routes = ProxyConnector::default();
+        let proxy = Proxy::parse("http://u:p@p").unwrap();
+        let mut forward =
+            futures_lite::future::block_on(Mode::Forward.prepare(&routes, &proxy, None))
+                .unwrap()
+                .unwrap();
+        let entropy = Arc::new(straumr_tls::rng::OsRng);
+        let header = forward
+            .authorization(&http::Method::GET, "http://o/", entropy.as_ref())
+            .unwrap()
+            .unwrap();
+        assert!(header.as_bytes().starts_with(b"Basic "));
+        let mut connect = Handshake::selected(
+            &proxy,
+            &Target::parse("http://o/").unwrap(),
+            Limits::default(),
+            None,
+            entropy,
+            Arc::clone(&forward.nonces),
+        )
+        .unwrap();
+
+        // While both wait for their sockets, another reply teaches the login Digest.
+        let challenge = Challenges::new([&b"Digest realm=r, nonce=n, qop=auth"[..]]);
+        crate::auth::LoginVerdict::judge(
+            straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
+            crate::auth::Sent::Anonymous,
+            &challenge,
+            &forward.nonces,
+            &forward.nonces.look(),
+        );
+        assert!(matches!(
+            forward.before_write(),
+            Err(Error::AuthenticationRequired)
+        ));
+        let mut io = std::io::Cursor::new(Vec::new());
+        assert!(matches!(
+            crate::drive(&mut io, &mut connect),
+            Err(Error::AuthenticationRequired)
+        ));
+        assert!(io.into_inner().is_empty());
     }
 }

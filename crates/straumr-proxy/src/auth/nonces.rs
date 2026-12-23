@@ -95,6 +95,15 @@ impl Nonces {
     pub fn wants_digest(&self) -> bool {
         self.lock().current.is_some()
     }
+    /// A Basic head may have been prepared before a concurrent request
+    /// learned that this proxy wants Digest. Check again at the write.
+    pub fn allow_basic(&self) -> Result<()> {
+        if self.wants_digest() {
+            Err(crate::Error::AuthenticationRequired)
+        } else {
+            Ok(())
+        }
+    }
     /// The renewal is used up without a success. Forgetting that would allow another.
     pub fn is_spent(&self) -> bool {
         self.lock().spent

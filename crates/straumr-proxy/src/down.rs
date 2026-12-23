@@ -44,20 +44,47 @@ impl DownList {
         {
             down.remove(&oldest);
         }
-        down.insert(key, now);
+        down.entry(key)
+            .and_modify(|at| *at = (*at).max(now))
+            .or_insert(now);
     }
 
     /// A failure must never move a proxy behind a direct route.
     pub fn order(&self, routes: &mut [Route], ttl: Duration) {
         let now = self.clock.now();
-        let mut down = crate::util::lock(&self.since);
-        down.retain(|_, at| now.saturating_duration_since(*at) < ttl);
-        if !down.is_empty() {
-            for proxies in routes.split_mut(|r| *r == Route::Direct) {
-                proxies.sort_by_cached_key(
-                    |r| matches!(r,Route::Proxy(p) if down.contains_key(&p.address())),
-                );
-            }
+        // Clones share observations but can have different lifetimes. Expiry
+        // only affects this ordering. The capacity bound evicts old entries.
+        let down = crate::util::lock(&self.since);
+        if down.is_empty() || ttl.is_zero() {
+            return;
         }
+        for proxies in routes.split_mut(|r| *r == Route::Direct) {
+            proxies.sort_by_cached_key(|r| match r {
+                Route::Direct => false,
+                Route::Proxy(p) => down
+                    .get(&p.address())
+                    .is_some_and(|at| now.saturating_duration_since(*at) < ttl),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_connectors_ttl_does_not_erase_anothers_history() {
+        let down = DownList::new(Arc::new(straumr_http::SystemClock));
+        let first = Proxy::parse("one").unwrap();
+        down.mark(&first);
+        let mut routes = [
+            Route::Proxy(first.clone()),
+            Route::Proxy(Proxy::parse("two").unwrap()),
+        ];
+        down.order(&mut routes, Duration::ZERO);
+        assert_eq!(routes[0], Route::Proxy(first.clone()));
+        down.order(&mut routes, Duration::MAX);
+        assert_eq!(routes[1], Route::Proxy(first));
     }
 }

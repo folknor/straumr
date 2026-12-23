@@ -108,6 +108,8 @@ pub enum Error {
     /// A `LoginProvider` failed for a reason of its own, as `source()` has it. What
     /// that says of a proxy or of TLS is not about this connection.
     LoginProvider(Box<dyn std::error::Error + Send + Sync>),
+    /// No unused count remains for this Digest nonce.
+    DigestCountExhausted,
     /// All tracked proxy login slots are occupied.
     LoginCapacity,
     /// CONNECT was answered with this status.
@@ -178,6 +180,7 @@ impl Error {
             | Self::Entropy(_)
             | Self::AuthenticationRejected { .. }
             | Self::LoginDenied(_)
+            | Self::DigestCountExhausted
             | Self::LoginCapacity
             | Self::Refused { .. }
             | Self::Socks(_)
@@ -413,6 +416,7 @@ reasons! {
         NotAReply => "not a SOCKS reply",
         UnofferedLogin => "a SOCKS login that was not offered",
         AddressType => "SOCKS address type",
+        Reserved => "nonzero reserved byte in SOCKS reply",
     }
 }
 
@@ -695,6 +699,7 @@ impl fmt::Debug for Error {
                 .finish(),
             Self::LoginDenied(_) => f.write_str("LoginDenied(..)"),
             Self::LoginProvider(_) => f.write_str("LoginProvider(..)"),
+            Self::DigestCountExhausted => f.write_str("DigestCountExhausted"),
             Self::LoginCapacity => f.write_str("LoginCapacity"),
             Self::Refused { status } => f.debug_struct("Refused").field("status", status).finish(),
             Self::Socks(code) => one(f, "Socks", code),
@@ -758,6 +763,7 @@ impl fmt::Display for Error {
             Self::LoginProvider(_) => f.write_str("the login provider failed"),
             Self::Entropy(_) => f.write_str("there are no random numbers for the login"),
             Self::AuthenticationRequired => f.write_str("the proxy requires authentication"),
+            Self::DigestCountExhausted => f.write_str("the Digest nonce count is exhausted"),
             Self::LoginCapacity => f.write_str("proxy login capacity exhausted"),
             Self::AuthenticationRejected { remembered: false } => {
                 f.write_str("the proxy refused the credentials")
@@ -818,6 +824,7 @@ impl std::error::Error for Error {
             | Self::Timeout { .. }
             | Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
+            | Self::DigestCountExhausted
             | Self::LoginCapacity
             | Self::Refused { .. }
             | Self::Socks(_)
@@ -852,7 +859,7 @@ impl Error {
             | Self::AuthenticationRejected { .. }
             | Self::LoginDenied(_) => io::ErrorKind::PermissionDenied,
             Self::Refused { .. } | Self::Socks(_) => io::ErrorKind::ConnectionRefused,
-            Self::LoginCapacity => io::ErrorKind::QuotaExceeded,
+            Self::DigestCountExhausted | Self::LoginCapacity => io::ErrorKind::QuotaExceeded,
             // The detail is in the wrapped error; io has no kind for these.
             Self::SettingsProgram { .. }
             | Self::KdeSettings(_)
