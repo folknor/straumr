@@ -37,6 +37,7 @@ use std::sync::Arc;
 pub(crate) mod ahead;
 mod app;
 mod body;
+mod chunks;
 mod cors;
 mod filter;
 pub mod forwarded;

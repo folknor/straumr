@@ -8,8 +8,9 @@
 //! `config` controls the HTTP read and write budgets. Add an application
 //! deadline with [`App::request_timeout`] where handlers need one. The
 //! deadline ends when a handler returns a reply, so event streams can
-//! stay open. Producers should send heartbeats within [`Config::silence`]
-//! and watch [`ContextInfo::shutdown`] to finish during drain.
+//! stay open. The server sends a heartbeat in a quiet one every
+//! [`Config::heartbeat`]. Producers should watch [`ContextInfo::shutdown`] to
+//! finish during drain.
 //! [`Config::on_disconnect`] drops one, or a handler, whose client has left.
 //!
 //! ```no_run
@@ -31,7 +32,8 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, OnDisconnect, Peer, Source, Threads, Upgrade, Upgraded, Whose,
+    App, Config, ContextInfo, OnDisconnect, Peer, Reader, Source, Threads, Upgrade, Upgraded,
+    Whose,
     ahead::Ahead,
     drive::{self, Wire},
 };
@@ -43,7 +45,7 @@ use crate::{
 };
 use futures_lite::FutureExt as _;
 use std::{
-    future::{Future, poll_fn},
+    future::{Future, pending, poll_fn},
     io,
     pin::Pin,
     sync::{
@@ -471,10 +473,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         }
         let watch = self.cfg.on_disconnect != OnDisconnect::Ignore;
         let reader = r.reader();
-        let read = poll_fn(|cx| {
-            if let Poll::Ready(read) =
-                futures_lite::AsyncRead::poll_read(Pin::new(&mut **reader), cx, b)
-            {
+        let beat = self.cfg.beat().filter(|_| reader.beats());
+        let mut poll = |reader: &mut Reader, cx: &mut Context<'_>| {
+            if let Poll::Ready(read) = futures_lite::AsyncRead::poll_read(Pin::new(reader), cx, b) {
                 return Poll::Ready(read.map_err(Failed::application));
             }
             if !watch {
@@ -483,7 +484,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             // The body of the request is nobody's any more.
             let gone = self.inlet.poll_gone(cx, &mut self.stream, Some(0));
             gone.map(Err)
-        });
+        };
+        let read = async {
+            let Some(every) = beat else {
+                return poll_fn(|cx| poll(reader, cx)).await;
+            };
+            loop {
+                let tick = within(clock, Deadline::after(clock(), every), pending::<()>());
+                let read = async { Some(poll_fn(|cx| poll(reader, cx)).await) };
+                if let Some(read) = read
+                    .or(async {
+                        tick.await;
+                        None
+                    })
+                    .await
+                {
+                    return read;
+                }
+                // However short that was, the source may be silent for too long.
+                futures_lite::future::yield_now().await;
+                reader.beat();
+            }
+        };
         let n = within(clock, end, read).await.ok_or_else(silent)??;
         if end.passed(clock()) {
             return Err(silent());
@@ -1172,8 +1194,9 @@ impl<S> From<S> for Ready<S> {
 }
 #[cfg(feature = "tls")]
 type Never = fn(Upgraded<crate::tls::AsyncStream>) -> std::future::Ready<io::Result<()>>;
-/// A bounded SSE pipe. The producer can select on shutdown and send
-/// [`super::sse::HEARTBEAT`] during quiet periods. Writes wait for downstream capacity.
+/// A bounded pipe for an event stream. The producer can select on shutdown and
+/// may be quiet between two events: heartbeats are looked after, see
+/// [`Reply::sse`](super::Reply::sse). Writes wait for downstream capacity.
 pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
     use tokio_util::compat::TokioAsyncReadCompatExt;
     let (tx, rx) = tokio::io::duplex(super::drive::BLOCK);

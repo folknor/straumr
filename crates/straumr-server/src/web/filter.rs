@@ -121,6 +121,11 @@ impl Chain {
     pub fn output(&self) -> Option<u64> {
         self.output
     }
+    /// Whether anybody has announced a length on the way, also one that a
+    /// later filter has hidden again.
+    fn measured(&self) -> bool {
+        self.left.is_some() || self.stages.iter().any(|stage| stage.left.is_some())
+    }
     /// Whether the source may give `more` after what is `pending`.
     fn check(&self, pending: usize, more: usize) -> io::Result<()> {
         if let Some(mut left) = self.stages[0].left {
@@ -333,7 +338,7 @@ impl BodySink for FilterWriter<'_> {
 
 /// Reads a source through its filters. A failed one lets go of its source,
 /// which may keep a worker.
-pub(super) struct Filtered {
+pub(crate) struct Filtered {
     source: Option<Reader>,
     chain: Box<Chain>,
     output: Cursor<Vec<u8>>,
@@ -341,7 +346,7 @@ pub(super) struct Filtered {
     ended: bool,
 }
 impl Filtered {
-    pub fn new(source: Reader, chain: Box<Chain>) -> Self {
+    pub(super) fn new(source: Reader, chain: Box<Chain>) -> Self {
         Self {
             source: Some(source),
             chain,
@@ -349,8 +354,17 @@ impl Filtered {
             ended: false,
         }
     }
-}
-impl Filtered {
+    /// A heartbeat would count towards a length that was announced without it.
+    pub fn beats(&self) -> bool {
+        !self.chain.measured() && self.source.as_ref().is_some_and(Reader::beats)
+    }
+    pub fn beat(&mut self) {
+        if self.beats()
+            && let Some(source) = &mut self.source
+        {
+            source.beat();
+        }
+    }
     fn poll(
         &mut self,
         source: &mut Option<Reader>,

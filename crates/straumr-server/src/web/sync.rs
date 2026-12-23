@@ -569,7 +569,7 @@ pub(super) fn check(
         perform(tx, permit, owing, Phase::Response, (), job);
     };
     thread.run(Box::new(move || ambient.run(work)));
-    Box::new(Checked::new(rx))
+    Reader::plain(Checked::new(rx))
 }
 
 /// A worker keeps its permit until the call returns, even if nobody waits.
@@ -983,7 +983,7 @@ pub(super) fn pipe(
         );
     };
     thread.run(Box::new(move || ambient.run(job)));
-    Box::new(reader)
+    Reader::plain(reader)
 }
 
 #[cfg(test)]

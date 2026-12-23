@@ -476,6 +476,8 @@ pub(crate) struct Socket<S> {
     pub(crate) io: Conn,
     /// Budget for each read of an asynchronous response source.
     pub(crate) silence: Duration,
+    /// How often to ask a quiet event stream among them for a heartbeat.
+    pub(crate) heartbeat: Option<Duration>,
     /// Whether to look at the peer while such a source has nothing.
     pub(crate) watch: bool,
     /// What those looks have found. It comes before anything the stream has.
@@ -496,20 +498,19 @@ impl<S> Socket<S> {
 impl Socket<Transport> {
     pub(crate) fn open(
         slot: &Arc<Slot>,
-        cfg: TransportConfig,
         admission: crate::Admission,
         start: Instant,
-        silence: Duration,
-        watch: bool,
+        web: &crate::web::Config,
     ) -> Result<Self, Failed> {
         let drain = admission.drain_timeout;
-        let io = Conn::new(cfg, drain, start, Some(slot), Whose::default());
+        let io = Conn::new(web.transport, drain, start, Some(slot), Whose::default());
         let stream = Transport::open(&io, slot, admission.handshake_timeout)?;
         Ok(Self {
             stream,
             io,
-            silence,
-            watch,
+            silence: web.silence,
+            heartbeat: web.beat(),
+            watch: web.on_disconnect.watches(),
             ahead: Default::default(),
         })
     }

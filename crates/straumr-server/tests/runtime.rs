@@ -64,6 +64,7 @@ async fn slow_reader_silence_and_truncation() {
                 ..Default::default()
             },
             silence: SHORT,
+            heartbeat: straumr_server::NonZeroDuration::new(Duration::MAX).unwrap(),
             ..Config::default()
         };
         let result = timeout(

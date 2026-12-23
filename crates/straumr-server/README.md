@@ -193,6 +193,9 @@ Middleware inspects a reply with `reply.response()` and adds fields with
 `reply.header(name, value)`. Unknown-length streams use chunked framing on
 HTTP/1.1 and end at connection close on HTTP/1.0.
 
+`Reply::stream` sends an `AsyncRead`, and `Reply::chunks` a `Stream` of pieces such as
+`Bytes`, `Vec<u8>` or `String`. `Reply::sse` and `Reply::sse_chunks` do the same for
+server-sent events.
 `Reply::reader` streams from any `Read`, `Reply::writer` from a closure, and
 `Reply::events` does the same for server-sent events. When the driver must
 offload these sources, they share the application's `App::max_workers`
@@ -238,8 +241,15 @@ app.blocking_route(straumr_server::Method::GET, "/events", BodyLimit(0), |req| {
 });
 ```
 
+An asynchronous event stream, from `Reply::sse`, `Reply::sse_chunks` or `runtime::sse()`,
+needs no such timer. The server sends the heartbeat itself, and only between two events, when nothing
+has come for 15 seconds or whatever `Config::heartbeat` says, or for half of
+`Config::silence` if that is shorter. Any other asynchronous source that says nothing for `Config::silence` has failed, and
+the reply is cut off. That goes for an event stream too that stops in the
+middle of an event, or if `heartbeat` is `Duration::MAX`.
+
 A server that waits for the application does not notice that the client has
-left: a stream of events that is quiet stays until something is sent.
+left: a reply that is quiet stays until something is sent, if only a heartbeat.
 `Config::on_disconnect` changes that. With `OnDisconnect::EndReply` the source of
 a reply is dropped soon after, which a channel behind it tells the producer. With
 `EndRequest` the Tokio server also drops a handler that is still pending, so work

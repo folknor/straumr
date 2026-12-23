@@ -11,8 +11,9 @@
 //! while its peer is slow to take what it sent, which suits many mostly idle
 //! WebSockets. Finished threads wait a while for
 //! the next connection that has work before they end.
-//! Async response sources have a per-read [`Config::silence`] budget, and
-//! [`Config::on_disconnect`] ends one whose client has left. A
+//! Async response sources have a per-read [`Config::silence`] budget, and an
+//! event stream has heartbeats within that, see [`Config::heartbeat`].
+//! [`Config::on_disconnect`] ends a source whose client has left. A
 //! synchronous one runs on the connection's thread, also behind filters or
 //! compressed, and holds it for as long as it takes.
 //!
@@ -295,14 +296,7 @@ impl Worker {
     }
 
     async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> Result<(), Failed> {
-        let link = Socket::open(
-            slot,
-            self.config.transport,
-            self.admission,
-            origin.start,
-            self.config.silence,
-            self.config.on_disconnect.watches(),
-        )?;
+        let link = Socket::open(slot, self.admission, origin.start, &self.config)?;
         let (total, read_slice) = (link.total(), link.io.read_slice());
         let mut info = ContextInfo {
             peer: origin.peer,

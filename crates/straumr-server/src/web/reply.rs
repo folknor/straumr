@@ -1,23 +1,66 @@
 use super::{
     Threads, Upgraded, blocking,
+    chunks::Chunks,
     filter::{BodyFilter, BodyReader, Chain, Filtered, Work, broken_off},
-    sync,
+    sse, sync,
 };
 use crate::{
     BodyError, Cancelled, FailureCause, OutgoingBody, Response,
     exchange::UploadState,
     failure::{Failed, Kept},
 };
-use futures_lite::{AsyncRead, io::Cursor};
+use futures_lite::{AsyncRead, Stream, io::Cursor};
 use std::{
     any::Any,
     borrow::Cow,
     io,
+    pin::Pin,
     sync::{Arc, Weak},
+    task::{Context, Poll},
 };
 use straumr_http_core::BodyLength;
 
-pub(super) type Reader = Box<dyn AsyncRead + Unpin + Send>;
+/// An asynchronous body, or a synchronous one that runs on a worker.
+pub(crate) enum Reader {
+    Plain(Box<dyn AsyncRead + Unpin + Send>),
+    Events(Box<sse::Events>),
+    Filtered(Box<Filtered>),
+}
+impl Reader {
+    pub(super) fn plain(reader: impl AsyncRead + Unpin + Send + 'static) -> Self {
+        Self::Plain(Box::new(reader))
+    }
+    /// Whether [`beat`](Self::beat) can do anything.
+    pub(super) fn beats(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Events(_) => true,
+            Self::Filtered(filtered) => filtered.beats(),
+        }
+    }
+    /// Have the next poll, and only that, give the heartbeat of an event stream
+    /// if there is nothing else and it is between two events.
+    pub(super) fn beat(&mut self) {
+        match self {
+            Self::Plain(_) => {}
+            Self::Events(events) => events.beat(),
+            Self::Filtered(filtered) => filtered.beat(),
+        }
+    }
+}
+impl AsyncRead for Reader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(reader) => Pin::new(reader).poll_read(cx, out),
+            Self::Events(events) => Pin::new(events).poll_read(cx, out),
+            Self::Filtered(filtered) => Pin::new(filtered).poll_read(cx, out),
+        }
+    }
+}
 pub(super) type SyncReader = Box<dyn io::Read + Send>;
 pub(super) type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
 type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
@@ -100,14 +143,14 @@ impl Streamed {
         let (source, chain) = self.take();
         let source = match source {
             Source::Async(reader) => reader,
-            Source::Held(bytes) => Box::new(Cursor::new(bytes)),
+            Source::Held(bytes) => Reader::plain(Cursor::new(bytes)),
             source => {
                 *self = Self { source, chain };
                 return;
             }
         };
         self.source = Source::Async(match chain {
-            Some(chain) => Box::new(Filtered::new(source, chain)),
+            Some(chain) => Reader::Filtered(Box::new(Filtered::new(source, chain))),
             None => source,
         });
     }
@@ -447,7 +490,39 @@ impl Reply {
         len: Option<u64>,
         reader: impl AsyncRead + Unpin + Send + 'static,
     ) -> Self {
-        Self::body(head, len, Source::Async(Box::new(reader)))
+        Self::reading(head, len, Reader::plain(reader))
+    }
+    pub(super) fn reading(head: Response, len: Option<u64>, reader: Reader) -> Self {
+        Self::body(head, len, Source::Async(reader))
+    }
+    /// The same from a stream of pieces, of whatever has bytes: `Vec<u8>`,
+    /// `String`, `Bytes` and so on. The rules are those of a
+    /// [`stream`](Self::stream), and an error cuts the body off, or gives a 500
+    /// if it was declared empty. The next piece is asked for once the server has
+    /// taken all of the last one, and sent it unless a [`BodyFilter`] keeps it
+    /// or it completes the length. An empty piece is nothing, and not the end.
+    ///
+    /// ```
+    /// use futures_lite::{future::block_on, stream};
+    /// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Config, Reply}};
+    ///
+    /// let mut app = App::default();
+    /// app.route(Method::GET, "/", BodyLimit(0), |_| async {
+    ///     let pieces = stream::unfold(0, |n| async move {
+    ///         // This would fetch it from somewhere.
+    ///         (n < 3).then(|| (Ok(format!("part {n}\n")), n + 1))
+    ///     });
+    ///     Reply::chunks(Response::new(FinalStatus::OK), Some(21), pieces)
+    /// });
+    /// let bytes = block_on(app.exchange(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", Config::default()));
+    /// assert!(bytes.unwrap().ends_with(b"\r\n\r\npart 0\npart 1\npart 2\n"));
+    /// ```
+    pub fn chunks<S, B>(head: Response, len: Option<u64>, stream: S) -> Self
+    where
+        S: Stream<Item = io::Result<B>> + Send + 'static,
+        B: AsRef<[u8]> + Send + 'static,
+    {
+        Self::stream(head, len, Chunks::new(stream))
     }
     /// Stream from a synchronous reader. [`blocking::Server`] reads it on the
     /// connection's thread, other drivers on a thread pool.
@@ -727,7 +802,10 @@ impl Reply {
     /// wants them itself, or has to wait for something in between.
     ///
     /// Read it to the end to check the declared length. After an error the
-    /// reader releases its source and further nonempty reads fail.
+    /// reader releases its source and further nonempty reads fail. Nothing puts
+    /// heartbeats into an event stream that is read here. [`sse`](Self::sse)
+    /// does it again for a body that is sent on as one, from the start of an
+    /// event.
     ///
     /// A synchronous body needs a worker for that, also on
     /// [`blocking::Server`]. It counts against
@@ -766,7 +844,7 @@ impl Reply {
         let mut body = match self.body {
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
                 let bytes = self.response.take_body().unwrap();
-                return Ok(BodyReader::new(Box::new(Cursor::new(bytes)), None));
+                return Ok(BodyReader::new(Reader::plain(Cursor::new(bytes)), None));
             }
             ReplyBody::Stream(body) => body,
         };

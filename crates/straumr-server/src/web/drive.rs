@@ -65,7 +65,7 @@ pub enum OnDisconnect {
     EndRequest,
 }
 impl OnDisconnect {
-    pub(super) fn watches(self) -> bool {
+    pub(crate) fn watches(self) -> bool {
         self != Self::Ignore
     }
 }
@@ -87,8 +87,19 @@ pub struct Config {
     /// Parser events between cooperative yields on the async upload path.
     pub upload_yield_every: NonZeroUsize,
     /// Per-read silence budget for Tokio response sources and asynchronous
-    /// sources on the blocking drivers. Send heartbeats more often than this.
+    /// sources on the blocking drivers. It covers the filters too: what counts is
+    /// that something comes out of them. In an event stream that is quiet
+    /// between two events that can be a [`heartbeat`](Self::heartbeat).
     pub silence: Duration,
+    /// How often the server aims to send a [`HEARTBEAT`](sse::HEARTBEAT) in an
+    /// asynchronous event stream that is quiet between two events: one of
+    /// [`Reply::sse`], [`Reply::sse_chunks`] or `runtime::sse`. One
+    /// that goes out begins the `silence` anew, shows whatever is between the
+    /// server and the client that the connection is in use, and finds out if the
+    /// client is gone. If half of `silence` is
+    /// shorter, that counts. With [`Duration::MAX`] there are none, and
+    /// `silence` ends such a stream as it does any other reply.
+    pub heartbeat: crate::NonZeroDuration,
     /// Whether a client that leaves ends the work on its request.
     pub on_disconnect: OnDisconnect,
 }
@@ -103,6 +114,7 @@ impl Default for Config {
             upload_total: None,
             upload_yield_every: NonZeroUsize::new(128).unwrap(),
             silence: Duration::from_secs(60),
+            heartbeat: crate::NonZeroDuration::new(Duration::from_secs(15)).unwrap(),
             on_disconnect: OnDisconnect::Ignore,
         }
     }
@@ -258,6 +270,7 @@ impl<S: Stream> Socket<S> {
                 whose,
             ),
             silence: cfg.silence,
+            heartbeat: cfg.beat(),
             watch: cfg.on_disconnect.watches(),
             ahead: Ahead::default(),
         }
@@ -287,16 +300,26 @@ impl<S> Socket<S> {
         let waker = Waker::from(Arc::clone(&signal));
         let mut cx = task::Context::from_waker(&waker);
         let reader = source.reader();
+        let beat = self.heartbeat.filter(|_| reader.beats());
+        let next = |io: &Conn| {
+            let after = |every| Deadline::after(io.now(), every);
+            beat.map_or(Deadline::NEVER, after)
+        };
+        let mut tick = next(&self.io);
         loop {
             left(&self.io)?;
-            if let Poll::Ready(result) = Pin::new(&mut **reader).poll_read(&mut cx, buf) {
+            if let Poll::Ready(result) = Pin::new(&mut *reader).poll_read(&mut cx, buf) {
                 let n = result.map_err(Failed::application)?;
                 left(&self.io)?;
                 return Ok(n);
             }
             let more = self.watch && self.look(left, &mut arrived)?;
-            if !more && !signal.take() {
-                let left = left(&self.io)?;
+            let now = self.io.now();
+            if tick.passed(now) {
+                reader.beat();
+                tick = next(&self.io);
+            } else if !more && !signal.take() {
+                let left = left(&self.io)?.min(tick.left(now));
                 thread::park_timeout(left.min(self.io.read_slice()));
             }
         }
@@ -419,7 +442,8 @@ impl Wire for Memory<'_> {
     }
 }
 impl App {
-    /// Exercise the entire HTTP path in memory. Use only with finite replies.
+    /// Exercise the entire HTTP path in memory. Use only with finite replies:
+    /// no source is silent for too long here, and none gets a heartbeat.
     /// Await it in a Tokio runtime if the handlers need one: workers find it
     /// as they do under [`call`](Self::call).
     pub async fn exchange(&self, input: &[u8], config: Config) -> Result<Vec<u8>, ConnectionError> {
@@ -434,6 +458,12 @@ impl App {
 }
 pub(super) use crate::exchange::BLOCK;
 impl Config {
+    /// How long a source may be quiet before it is asked for a heartbeat. The
+    /// silence goes on until there is one, so that has to come well before.
+    pub(crate) fn beat(&self) -> Option<Duration> {
+        let every = self.heartbeat.get();
+        (every != Duration::MAX).then(|| every.min(self.silence / 2))
+    }
     pub(super) fn budget(&self, duration: Duration) -> Deadline {
         Deadline::after((self.transport.clocks.monotonic)(), duration)
     }
@@ -1368,10 +1398,11 @@ mod tests {
             stream: (),
             io: Conn::new(transport, Duration::MAX, NOW.get(), None, Whose::default()),
             silence: cfg.silence,
+            heartbeat: None,
             watch: false,
             ahead: Ahead::default(),
         };
-        let mut source = Source::Async(Box::new(Late));
+        let mut source = Source::Async(Reader::plain(Late));
         let failed = socket
             .pull(&mut source, &mut [0], |_, _, _, _| {
                 unreachable!("it was not asked to")
@@ -1379,5 +1410,53 @@ mod tests {
             .unwrap_err();
         assert_eq!(failed.cause, FailureCause::Application);
         assert_eq!(failed.error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// The clock can pass both times in one go, or with the very poll that
+    /// gives the heartbeat.
+    #[test]
+    fn web_driver_a_late_heartbeat_is_still_silence() {
+        thread_local! {
+            static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+        }
+        const SECOND: Duration = Duration::from_secs(1);
+        /// Has nothing, and takes so long to say so.
+        struct Slow(std::vec::IntoIter<u32>);
+        impl futures_lite::AsyncRead for Slow {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut task::Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                NOW.set(NOW.get() + SECOND * self.0.next().unwrap());
+                Poll::Pending
+            }
+        }
+        for (takes, beats) in [(vec![1, 0], true), (vec![1, 4], false), (vec![5], false)] {
+            let mut transport = Config::default().transport;
+            transport.clocks.monotonic = || NOW.get();
+            let mut socket = Socket {
+                stream: (),
+                io: Conn::new(transport, Duration::MAX, NOW.get(), None, Whose::default()),
+                silence: SECOND * 5,
+                heartbeat: Some(SECOND),
+                watch: false,
+                ahead: Ahead::default(),
+            };
+            let ReplyBody::Stream(mut body) = Reply::sse(Slow(takes.into_iter())).body else {
+                unreachable!("just made")
+            };
+            let mut out = [0; 64];
+            let read = socket.pull(&mut body.source, &mut out, |_, _, _, _| {
+                unreachable!("it was not asked to")
+            });
+            match read {
+                Ok(n) => assert!(beats && out[..n] == *sse::HEARTBEAT),
+                Err(failed) => {
+                    assert!(!beats);
+                    assert_eq!(failed.error.kind(), io::ErrorKind::TimedOut);
+                }
+            }
+        }
     }
 }
