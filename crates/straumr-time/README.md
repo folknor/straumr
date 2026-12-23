@@ -1,32 +1,69 @@
 # straumr-time
 
-What a timeout means in the straumr crates that use it:
+Timeout and deadline rules shared by the straumr networking stack, with no
+`unsafe` code.
 
-- `Duration::MAX` turns a timeout off. Nothing is armed for it.
+- `Duration::MAX` turns a timeout off; nothing is armed for it.
 - Any other duration is finite, however large. A deadline past the end of the
-  clock is the last instant the clock can represent.
+  clock clamps to the last instant the clock can represent.
 - No driver is asked for a longer wait than it can arm. Timers wait for a
-  distant deadline a day at a time. An operating system call that cannot be
-  continued after it timed out gets the longest timeout it takes instead.
+  distant deadline at most `MAX_WAIT` (one day) at a time. An operating system
+  call that cannot be continued after it timed out gets the longest timeout it
+  takes instead.
+
+## Deadlines and clocks
 
 `Deadline` holds the first two rules and `Deadline::wake` the third.
-`NonZeroDuration` is for an interval that would spin if it were zero.
+`NonZeroDuration` represents a non-zero interval for periodic work.
 
-A stream says "go on" with `WouldBlock`, or `TimedOut` from a read. One that a
-timeout has ended must not, and `over` makes the error it gives instead.
-`ended_by` finds the timeout in that again. A stream that is polled waits with
-`Pending` alone, so whatever timeout it returns has ended it: `poll_stream`
-says so, and has an interrupted call polled again.
+```rust
+use std::time::{Duration, Instant};
+use straumr_time::Deadline;
 
-A deadline means something only on the clock it was made with. `Cutoff` is a
-deadline with its `Clock`, and what crosses from one crate or task to another
-is a `Cutoff`. A bare `Deadline` is for a state machine that is given the time,
-always from the same clock, and between parts that are known to share one.
+let now = Instant::now();
+let off = Deadline::after(now, Duration::MAX);
+assert_eq!(off, Deadline::NEVER);
 
-`Clock` is implemented by the drivers, and by applications that want a time of
-their own. The one clock here is `TokioClock`, with the feature `tokio`.
-With the feature `socket` there is `TimedSocket`, a `TcpStream` or `UnixStream` for
-blocking code. Its timeouts hold whatever signals come, and it is still good after one.
-`without_waiting` lets a stream above it, such as a TLS one, look for input although its
-output has no room. `Waits` is for a transport of your own that is to allow that.
-Without these two features the crate has no dependencies.
+let soon = Deadline::after(now, Duration::from_secs(5));
+assert_eq!(soon.left(now), Duration::from_secs(5));
+assert_eq!(soon.min(off), soon);
+```
+
+A deadline means something only on the clock that created it. `Cutoff` pairs a
+`Deadline` with its `Clock` and is what crosses between crates or tasks;
+`Alarm` drives waits for a `Cutoff`. A bare `Deadline` is for state machines
+that are fed timestamps from a single known clock.
+
+`Clock` is implemented by drivers and by applications that want custom or
+virtual time.
+
+## Stream timeouts
+
+A blocking stream signals "try again" with `WouldBlock`, or `TimedOut` from a
+read. A stream that a timeout has ended must not: `over` wraps `TimedOut` and
+`WouldBlock` as `ConnectionAborted` with the original error as its source, and
+`ended_by` recovers that original timeout.
+
+A polled stream waits with `Poll::Pending` alone, so any timeout it returns is
+terminal: `poll_stream` applies `over` and retries `Interrupted` on the next
+poll.
+
+`without_waiting` lets a layered blocking stream (such as TLS) look for input
+without blocking when its output has no room, and `Waits` lets custom blocking
+transports participate in that mechanism.
+
+## Features
+
+With no features enabled, `straumr-time` has no dependencies.
+
+- `tokio` -- adds `TokioClock`, a `Clock` backed by a Tokio runtime.
+- `socket` -- adds `TimedSocket`, a `TcpStream` (or `UnixStream` on Unix) for
+  blocking code whose timeouts hold across signals and leave the socket usable
+  after a timeout.
+
+[Timeouts and errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md)
+lists the timeouts of all the straumr crates.
+
+## License
+
+Dual-licensed under MIT or Apache-2.0, at your option.

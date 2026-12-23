@@ -1,0 +1,521 @@
+# Proxy discovery, routing, and logins
+
+How `straumr-proxy` decides whether a connection goes through a proxy, how it
+reads environment and operating-system settings, how it runs PAC scripts and
+WPAD, when it fails over between routes, and how it handles proxy logins.
+
+For certificate trust on `https://` proxies, origins, and HTTPS PAC fetches,
+see [TLS trust](tls-trust.md). For connect deadlines, clocks, and error types,
+see [timeouts and errors](timeouts-and-errors.md).
+
+## Resolution order
+
+`Resolver::default()` chooses routes for a `Target` in this order:
+
+1. **Environment variables**: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and
+   `NO_PROXY`. If any of the three proxy variables is set, the environment
+   decides alone and system settings are not consulted. If only `NO_PROXY` is
+   set, system settings supply the proxy and `NO_PROXY` still applies.
+2. **System settings**: Internet Options on Windows, System Configuration on
+   macOS, and GNOME, MATE, KDE, or NetworkManager on other Unix systems. Within
+   system settings, automatic discovery (WPAD) runs first, then a configured
+   PAC script, then manual proxies.
+3. **Direct** (`Route::Direct`).
+
+Malformed proxy settings fail closed for the targets they cover instead of
+silently going direct. Call `Resolver::invalid_environment_variables()` at
+startup to detect invalid environment variables before making connections.
+
+Target schemes map to three manual slots:
+
+- `http` and `ws` use the HTTP slot.
+- `https` and `wss` use the HTTPS slot.
+- Every other scheme (including `ftp`, `imap`, and custom schemes), and any
+  unset HTTP or HTTPS slot, uses the fallback slot (`ALL_PROXY` or the system
+  fallback list). There is no separate FTP slot.
+
+To bypass environment and system discovery completely, construct a fixed
+resolver with `Resolver::explicit(&ProxyConfig)`, `Resolver::pac_url`,
+`Resolver::pac_script`, `Resolver::routes`, or `Resolver::direct`. Use
+`Resolver::builder()` to supply a custom environment (`environment`), disable
+system reads (`system(false)`), inject `SystemSettings` (`settings` or
+`settings_reader`), control settings caching (`refresh`, default 60 seconds;
+`settings_failure_ttl`, default 30 seconds), change PAC fallback
+(`pac_failure`), or add default credentials (`login`).
+
+## Environment variables and `NO_PROXY`
+
+Empty and whitespace-only values count as unset. On Unix, uppercase names are
+checked before lowercase (`HTTP_PROXY` before `http_proxy`, after discarding
+empty values). On Windows, environment variable names are case-insensitive.
+
+When `REQUEST_METHOD` is set (as in CGI programs), `HTTP_PROXY` is ignored so
+an incoming HTTP `Proxy` header cannot redirect outbound requests. On Unix,
+lowercase `http_proxy` still counts; on Windows, case-insensitivity means
+neither is used.
+
+A non-UTF-8 or unparseable value marks that slot unreadable and fails every
+target that selects it, even when `ALL_PROXY` is valid.
+
+`NO_PROXY` is a comma- or whitespace-separated list of bypass rules:
+
+- **Domain names**: `example.com`, `.example.com`, and `*.example.com` all
+  match both the domain itself and its subdomains (normalized with IDNA).
+- **Addresses and CIDRs**: IPv4 and IPv6 literals (bracketed or not) and CIDR
+  ranges, including short IPv4 forms such as `169.254/16`. Address rules match
+  address literals only and never perform DNS lookups.
+- **Ports**: any host, IP, or CIDR rule may end with `:port`.
+- **Wildcards and `<local>`**: `*` matches everything; `<local>` matches
+  single-label hostnames without a dot (never IP literals); `*` and `?` globs
+  match hostnames, except numeric-only globs (such as `10.*`) match IP literals
+  only.
+- **Scheme prefixes**: prefixing an entry with a scheme (such as
+  `http://example.com` or `imap://mail.example:143`) restricts it to that
+  scheme. `http` and `ws` match each other; `https` and `wss` match each other.
+- **Loopback**: discovered settings (environment and system) implicitly bypass
+  loopback targets (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, and
+  IPv4-mapped loopback) unless `NO_PROXY` contains `<-loopback>`. `<-loopback>`
+  removes only the implicit exception; explicit bypass rules still apply.
+  `Resolver::explicit` has no implicit loopback exception.
+
+Unparseable bypass entries are skipped (those targets keep using the proxy) and
+can be inspected via `Resolver::skipped_bypass_entries()`.
+
+## Proxy URLs, schemes, and percent-encoding
+
+Proxy URLs follow `[scheme://][user[:password]@]host[:port]`. The scheme
+defaults to `http`. Default ports are `80` for `http`, `443` for `https`, and
+`1080` for SOCKS.
+
+| Scheme | Transport and DNS resolution |
+| --- | --- |
+| `http` | Plain HTTP proxy (`CONNECT` or forwarding) |
+| `https` | TLS to the proxy (`CONNECT` or forwarding) |
+| `socks4` | SOCKS 4; resolves the origin locally (IPv4 only) |
+| `socks4a` | SOCKS 4a; proxy resolves the origin |
+| `socks5` | SOCKS 5; resolves the origin locally |
+| `socks5h` | SOCKS 5; proxy resolves the origin |
+
+Bare `socks://` means `socks4` in environment variables, `Proxy::parse`,
+Windows Internet Options, and PAC scripts, and `socks5h` in macOS, GNOME/MATE,
+and KDE settings. In PAC scripts, `SOCKS5` means `socks5h`.
+
+Credentials in a proxy URL are percent-decoded. In a username or password:
+
+- `/`, `?`, `#`, and `%` must be percent-encoded.
+- A path after an `http://` or `https://` proxy is ignored, **unless** the
+  path, query, or fragment contains `@`, which is rejected-that indicates an
+  unencoded `/`, `?`, or `#` in a password that would otherwise turn the
+  username into the proxy host.
+- A path other than empty or `/` on a SOCKS proxy is rejected
+  (`UnsupportedFeature::SocksPath`).
+- In Windows Internet Options proxy lists, `;` and whitespace end an entry and
+  must also be percent-encoded inside credentials.
+
+## System settings
+
+Desktop helper programs (`scutil`, `gsettings`, `nmcli`) run in the
+application's environment (inheriting `PATH` and desktop session variables,
+with `LC_ALL=C.UTF-8` and `LANGUAGE` removed). `ResolverBuilder::environment`
+controls proxy variables and desktop selection (`XDG_CURRENT_DESKTOP`,
+`XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `HOME`), not helper process environments;
+use `ResolverBuilder::settings_reader` to replace helper reads.
+
+A missing helper or non-zero exit counts as nothing to read (except for `nmcli`
+during WPAD lease discovery; see [WPAD](#wpad)). An unknown proxy mode in
+GNOME, MATE, KDE, or NetworkManager fails every target with
+`Error::InvalidSystemSettings` rather than going direct.
+
+### Windows (Internet Options)
+
+Read from the current Windows account via
+`WinHttpGetIEProxyConfigForCurrentUser`. A Windows service running under an
+account without Internet Options configured sees no system settings and goes
+direct.
+
+Manual proxy lists separate entries with `;` or whitespace. A single protocol
+assignment without `@` may also separate multiple servers with `,`. Each server
+in the selected list becomes a route in order, with no `Route::Direct`
+appended:
+
+- `http=` and `https=` each have their own list (both default to `http://`
+  unless a scheme such as `https://` is written).
+- Bare servers (defaulting to `http://`) and `socks=` (defaulting to
+  `socks4://`) share the fallback list.
+- For example, `http=a;http=b;c;d` uses `a` then `b` for `http`/`ws`, and `c`
+  then `d` for `https`/`wss` and other targets.
+- `ftp=`, `gopher=`, and other unrecognized protocol assignments without `@`
+  are ignored; FTP targets use the fallback list.
+- One unreadable server marks its entire slot unreadable.
+
+`ProxyOverride` (`Dialect::WinInet`) separates entries with `;` or whitespace.
+Unlike `NO_PROXY`, bare `example.com` is an exact host match, and
+`*.example.com` matches subdomains only (not `example.com` itself). `<local>`
+matches hostnames without a dot.
+
+### macOS (System Configuration)
+
+Read by running `scutil --proxy`. Only top-level values and arrays are read;
+per-interface nested dictionaries (`__SCOPED__`) are ignored.
+
+- Manual slots read `HTTPEnable`/`HTTPProxy`/`HTTPPort`,
+  `HTTPSEnable`/`HTTPSProxy`/`HTTPSPort`, and
+  `SOCKSEnable`/`SOCKSProxy`/`SOCKSPort` (fallback, defaulting to `socks5h`).
+- Bypass reads `ExceptionsList`, plus `<local>` when `ExcludeSimpleHostnames`
+  is non-zero (`Dialect::MacOs`: bare names are exact, `*.example.com` includes
+  the apex, and short CIDRs such as `169.254/16` are accepted).
+- While `ProxyAutoDiscoveryEnable` is on, macOS `configd` publishes the
+  discovered URL in `ProxyAutoConfigURLString` with `ProxyAutoConfigEnable`
+  set. `straumr-proxy` treats that as discovery only, not a configured PAC
+  script, so `PacFailure::Error` will not fail on networks that have no script.
+
+### GNOME, MATE, KDE, and NetworkManager
+
+On other Unix systems, `XDG_CURRENT_DESKTOP` (colon-separated,
+case-insensitive) picks which desktop to consult before NetworkManager:
+
+- `KDE` checks KDE, then NetworkManager.
+- `MATE` checks MATE, then NetworkManager.
+- Any other non-empty value checks GNOME, then NetworkManager.
+- If `XDG_CURRENT_DESKTOP` is unset or empty, GNOME, MATE, KDE, and
+  NetworkManager are checked in that order.
+
+The first source with a configured proxy wins.
+
+- **GNOME and MATE** (`gsettings list-recursively org.gnome.system.proxy` or
+  `org.mate.system.proxy`):
+  - Modes: `none`, `auto` (uses `autoconfig-url` if non-empty, otherwise
+    WPAD), and `manual`.
+  - In GNOME, a port of `0` disables a slot even if a host is still stored,
+    and an unset or disabled HTTPS slot inherits the entire HTTP slot
+    (including its credentials or unreadable state). In MATE, port `0` uses the
+    scheme's default port and HTTPS does not inherit HTTP.
+  - When `use-authentication` is `true` on the HTTP slot, `authentication-user`
+    and `authentication-password` are attached to the HTTP proxy (and inherited
+    by HTTPS in GNOME).
+  - `ignore-hosts` (`Dialect::GSettings`) treats bare names as exact matches;
+    `*.example.com` and `.example.com` include the apex.
+- **KDE** (`[Proxy Settings]` in `kioslaverc`):
+  - Reads `kioslaverc` from `XDG_CONFIG_DIRS` (default `/etc/xdg`, least
+    important first) followed by `XDG_CONFIG_HOME` (or `$HOME/.config`).
+  - Administrator locks (`[$i]` on a key, section, or whole file) prevent later
+    files from overriding locked values. A lock on the section or file stops
+    reading further files, so an unreachable home directory behind a lock is
+    ignored.
+  - All `kioslaverc` files combined are capped at 1 MiB; unreadable, non-UTF-8,
+    oversized, or timed-out files fail with `Error::KdeSettings` (wrapped in
+    `Error::SystemRead`).
+  - `ProxyType`: `0` (none), `1` (manual), `2` (PAC URL in
+    `Proxy Config Script`), `3` (WPAD), `4` (environment-variable indirection).
+  - In manual mode (`1`), `httpProxy`, `httpsProxy`, and `socksProxy` accept a
+    port after whitespace (`http://host 3128`). `NoProxyFor` uses `Dialect::Kde`
+    (bare names cover subdomains). `ReversedException` inverts the bypass list
+    when set to anything other than empty, `false`, `no`, `off`, or `0`; in
+    reversed mode, any unparseable bypass entry forces every host to use the
+    proxy.
+  - In system/environment mode (`4`), `httpProxy`, `httpsProxy`, `socksProxy`,
+    and `NoProxyFor` name environment variables (case-sensitive, looked up in
+    the resolver's environment snapshot at construction). Standard proxy
+    variables still take precedence over KDE. An empty field names no variable;
+    a missing, empty, non-UTF-8, or unparseable named proxy variable fails the
+    targets it covers. A missing or empty exceptions variable bypasses nothing.
+    `ReversedException` is ignored in mode `4`. Under CGI (`REQUEST_METHOD`
+    set), variables beginning with `HTTP_` are unavailable to mode `4`.
+- **NetworkManager** (`nmcli` across every active connection, so VPNs are
+  checked):
+  - Supplies automatic proxy settings when `proxy.method` is `auto` (`none`,
+    `--`, and empty are ignored). Its `browser-only` setting is not checked and
+    does not affect this client.
+  - `proxy.pac-url` takes precedence over an inline `proxy.pac-script`; only
+    when both are empty does `auto` enable WPAD.
+
+## PAC scripts
+
+Windows (WinHTTP) and macOS (CFNetwork) fetch and run system PAC scripts and
+`Resolver::pac_url` natively. On other platforms, enable the `pac` feature,
+which embeds the Boa JavaScript engine. **The dependency on Boa is probably
+temporary.** Without `pac` on those platforms, a configured PAC script fails
+with `Error::MissingEngine`, and WPAD discovery counts as having found nothing.
+`Resolver::pac_script` (inline script text) requires `pac` on every platform.
+
+### Security and resource limits in Boa
+
+Boa bounds execution time, loop iterations (20,000,000), recursion depth (400),
+`shExpMatch` glob work, and DNS lookups per call (32), and quarantines
+timed-out script workers (`PacTuning::quarantine`, default 30 seconds). **Boa
+has no memory limit**, and scripts run inside your process. With WPAD enabled,
+anyone who answers DHCP or `http://wpad.<domain>/wpad.dat` (without TLS)
+supplies that script. Leave `pac` or WPAD discovery disabled on untrusted
+networks.
+
+### What scripts see and return
+
+Scripts never receive userinfo, query strings, or fragments. For secure schemes
+(`https`, `wss`) and non-web schemes, scripts receive only the origin
+(`scheme://host[:port]/`); plain `http` and `ws` include the path.
+
+`FindProxyForURL` returns a semicolon-separated list of `DIRECT`, `PROXY`,
+`HTTP`, `HTTPS`, `SOCKS` / `SOCKS4` (`socks4`), and `SOCKS5` (`socks5h`)
+entries. Unusable entries are skipped, except an answer with nothing usable
+left-or where skipping an earlier entry would leave `DIRECT` first-fails with
+`ScriptFailure::UnusableAnswer`.
+
+### How the engines differ
+
+- **Target schemes**: WinHTTP and CFNetwork only accept web URLs. `ws` is shown
+  as `http`, `wss` as `https`, and every other scheme (such as `imap`) as
+  `https` with its own host and port. Boa passes the target's actual scheme,
+  except when `straumr-ws` dials through `HttpConnector`, where `straumr-ws`
+  supplies an `http` or `https` target so even Boa sees the HTTP scheme.
+- **Empty answers and top-level throws**: Boa treats an empty string from
+  `FindProxyForURL` as `DIRECT`. On macOS, a script that throws at top level
+  after declaring `function FindProxyForURL` can still return an answer,
+  whereas Boa rejects it.
+- **Unreachable scripts and fallback**: When a *system-configured* PAC script
+  cannot be reached, `PacFailure::NextSource` (default) falls back to manual
+  proxies and then direct; `PacFailure::Error` forbids fallback. For
+  `Resolver::pac_url`, unreachable is always an error. Script errors, unusable
+  answers, timeouts, and TLS failures never fall back.
+- **macOS error classification**: CFNetwork permits fallback only for specific
+  reachability error codes (`NSURLErrorDomain` / `kCFErrorDomainCFNetwork`
+  codes `-1003`, `-1004`, `-1005`, `-1006`, `-1009`, and CFNetwork host lookup
+  codes `1` and `2`). Other failures return `NativePacFailure::CfNetwork`.
+- **Redirects to unreachable hosts**: Boa follows up to 3 redirects and reports
+  `PacFetchFailure::Redirect` when a reachable PAC server redirects to an
+  unreachable destination. WinHTTP and CFNetwork do not distinguish that from
+  an unreachable PAC server.
+- **Fetching and TLS**: Boa fetches `http://`, `https://`, and `file://`
+  scripts directly (up to 1 MiB, without proxy credentials). HTTPS PAC fetches
+  use the compiled-in root sets; `with_proxy_tls` and `with_origin_tls` do not
+  apply (see [TLS trust](tls-trust.md)).
+- **Windows auto-logon**: `ResolverBuilder::pac_auto_logon(true)` allows
+  WinHTTP to authenticate as the current Windows user when fetching a PAC
+  script (off by default, because whoever answers discovery can prompt for a
+  login; enabling it also disables WinHTTP's PAC cache).
+- **Host functions in Boa**: DNS helpers (`dnsResolve`, `isResolvable`, and
+  their `Ex` variants) use the system resolver; `myIpAddress` queries the local
+  routing table via a UDP socket without sending packets; `shExpMatch` treats
+  only `*` and `?` as wildcards rather than compiling a regular expression.
+
+## WPAD
+
+- **Windows**: WinHTTP performs DHCP and DNS WPAD natively.
+- **macOS**: CFNetwork asks the script URL published by System Configuration
+  (from DHCP, or `http://wpad/wpad.dat`), never a manually configured script.
+- **Portable (`pac` feature on other Unix systems)**:
+  1. Reads DHCP option 252 from NetworkManager via
+     `nmcli -t -f DHCP4,DHCP6 device show`. Only values starting with a URI
+     scheme are treated as locations; a leased URL must be `http://` or
+     `https://` (not `file://`). Missing `nmcli` or exit codes `1` (e.g. no
+     message bus) and `8` (NetworkManager not running) mean no lease, not an
+     error.
+  2. Searches `http://wpad.<domain>/wpad.dat` from the host's nearest parent
+     domain upward, stopping before any public suffix (using the ICANN Public
+     Suffix List when `public-suffix` is enabled, or stopping below three
+     labels without it). The host's FQDN comes from `/proc/sys/kernel/hostname`
+     or `/etc/hostname`, supplemented by the first `search` or `domain` entry in
+     `/etc/resolv.conf` if the hostname has no dot. Each file is capped at
+     1 MiB; unreadable, oversized, or timed-out files fail discovery.
+
+The portable search moves past a candidate only when it is known to have no
+script, and finishes with no script found when no candidates remain:
+
+- **Skipped (search continues)**:
+  - The name does not resolve, nothing listens there, there is no route, or the
+    connection closes before any response byte. (A transient DNS failure cannot
+    be distinguished from a nonexistent name.)
+  - For a **guessed** `wpad.<domain>` host only: HTTP status `404`, `410`, or
+    `421`; or a document that fails to load as JavaScript, does not contain
+    `FindProxyForURL`, and is not served with
+    `Content-Type: application/x-ns-proxy-autoconfig`.
+- **Error (stops immediately; no later candidate, configured PAC, manual proxy,
+  or direct route is used)**:
+  - A candidate that times out or drops packets (for example, an office `wpad`
+    name resolved from home).
+  - Any other HTTP status (such as `400` or `403` from a wildcard DNS server).
+  - A TLS failure, a redirect to an unreachable host, or too many redirects.
+  - A document that fails to load when it declares
+    `application/x-ns-proxy-autoconfig` or contains `FindProxyForURL`.
+  - An unusable DHCP lease URL, or a lease or hostname source that cannot be
+    read (`PacFailureCause::Discovery`).
+
+On networks with blackholed `wpad` hosts or wildcard DNS that returns `400`,
+`403`, or an HTTPS redirect with a mismatched certificate, turn off automatic
+discovery in the machine's settings or set `SystemSettings::auto_detect` to
+`false`.
+
+## Tunnels, HTTP forwarding, and failover
+
+`ProxyConnector::connect`, `connect_tokio`, and `connect_blocking` open a
+tunnel (`CONNECT` or SOCKS) and never speak TLS to the origin.
+
+`HttpConnector` (for `straumr-http`) defaults to `CONNECT` even for plain
+`http://`. Call `HttpConnector::new(proxies).forward_http()` to send
+absolute-form plain HTTP/1.1 requests (one request per connection). HTTPS
+origins, HTTP/2, address overrides, SOCKS proxies, connection-bound
+authentication (`Negotiate` / `NTLM`), and custom `CONNECT` headers
+(`Proxy::with_header`) still use tunnels. `Proxy::with_header` rejects framing,
+hop-by-hop, `Host`, and `Expect` fields; a single `Proxy-Authorization` header
+overrides built-in logins for both `CONNECT` and forwarding. Plain `http://`
+connections are pooled by path in `straumr-http` because PAC scripts can choose
+different routes per path. Call `HttpConnector::refusals_as_responses()` to
+receive a forwarded `407` as an HTTP response instead of an error (the login is
+still judged and `on_failure` is still called).
+
+### Failover between routes
+
+Routes are tried in the order returned by `Resolver`. A direct connection is
+attempted only if the route list contains `Route::Direct`.
+
+Clones of `ProxyConnector` share a bounded memory of down proxies (up to 1,024
+entries). Each clone applies its own `with_down_ttl` (default 300 seconds) to
+move down proxies behind other proxies **within the same contiguous group of
+proxies**-never past a `Route::Direct`. A successful connection clears the
+proxy from the down list.
+
+- **Failover tries the next route** only when the proxy never sent a byte:
+  unreachable dial, silent dial, no route, connection closed or I/O error
+  before the first byte, a proxy-TLS transport error before the proxy sent a
+  byte, or a network timeout before the proxy answered.
+- **Failures that are final (no failover)**:
+  - Any proxy refusal (`407`, non-2xx `CONNECT`, SOCKS refusal), malformed
+    reply, or proxy TLS handshake/certificate failure (or any TLS failure after
+    the proxy sent a byte).
+  - Any local failure: local socket setup error (`DialError::Local`), TLS
+    session setup failure (`Error::ProxyTlsSetup`, `Error::OriginTlsSetup`,
+    before dialing), or a timeout while waiting on local work (a login slot, a
+    `LoginProvider`, or certificate verification).
+- **When a proxy is marked down**:
+  - Only on an unreachable failure while dialing or during proxy TLS before the
+    handshake completes.
+  - **Not** marked down for `DialError::NoRoute` (local host has no route),
+    when a dial timed out before trying all addresses, when a shorter caller
+    deadline (`TimeLimit::Caller`) expired rather than the connector's own
+    timeout (`TimeLimit::Connector`), or after TCP already connected to a
+    non-TLS proxy.
+- **SOCKS local-DNS retries**: for `socks4://` and `socks5://` (which resolve
+  the origin locally), up to `with_socks_addresses` (default 4) origin
+  addresses are tried. On SOCKS 5, origin-unreachable replies
+  (`NetworkUnreachable`, `HostUnreachable`, `ConnectionRefused`, `TtlExpired`)
+  advance to the next resolved origin address; if all fail, the first refusal
+  is returned.
+
+See [timeouts and errors](timeouts-and-errors.md) for how deadlines are split
+across routes and how `ConnectError` reports earlier failed routes.
+
+## Logins
+
+Credentials come from the proxy URL, GNOME HTTP auth settings, or
+`ResolverBuilder::login(Proxy)`. `ResolverBuilder::login` supplies defaults for
+routes without credentials; the first entry matching the exact scheme, host,
+and port wins, and discovered credentials always take precedence. Credentials
+go to the proxy only-never into the tunnel or to the origin-and never appear in
+`Display`, `Debug`, or errors.
+
+### Basic
+
+When credentials are present and no `LoginProvider` claims the proxy (and the
+proxy has not already asked for Digest), Basic is sent preemptively with the
+first request. Credentials that Basic cannot encode (a `:` in the username or
+an ASCII control byte in user or password) are held back until challenged and
+fail with `InvalidInput::BasicCredentials` only if the proxy asks for Basic. On
+a plain `http://` proxy, Basic credentials cross the network in the clear.
+
+### Digest
+
+Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
+`SHA-256-sess` preferred over `MD5` / `MD5-sess`.
+
+- Once a proxy challenges with Digest, its nonce is cached with the login and
+  used preemptively on later tunnels and forwarded requests, incrementing `nc`.
+- When `nc` reaches `ffffffff`, further requests with that nonce fail with
+  `Error::DigestCountExhausted` until `clear_refusals()`.
+- A nonce can be renewed once (on `stale=true`, or after a previously proven
+  nonce is challenged) before a request must succeed, across requests and
+  connections. If the renewed nonce is also called stale, the login is marked
+  exhausted/refused unless an in-flight Digest request still succeeds.
+- Once a proxy has asked for Digest, later requests never fall back to Basic
+  until `clear_refusals()`.
+- If another request learns of Digest while a tunnel is about to send Basic,
+  the tunnel switches to Digest. A forwarded request in that position (or
+  meeting the first Digest challenge) fails with `ProxyAuthenticationRequired`
+  so the caller can retry on the next request.
+
+### Negotiate and NTLM
+
+Configured with `ProxyConnector::with_login(Arc<dyn LoginProvider>)`:
+
+- **`Sspi`** (Windows): Negotiate (Kerberos/NTLM) and NTLM via Windows SSPI.
+  Uses the proxy's credentials if present, otherwise the logged-on Windows
+  user.
+- **`Ntlm`** (all platforms): pure-Rust NTLMv2 from proxy credentials written
+  `DOMAIN\user` or `user@domain`. Never sends NTLMv1 or LM. There is no
+  Kerberos client outside Windows; if a proxy offers both Negotiate and NTLM,
+  `Ntlm` answers with NTLM.
+
+Both authenticate only to proxies permitted by their `LoginPolicy`, which is
+empty by default. `LoginPolicy::new` accepts exact hostnames and `*.suffix`
+(subdomains only, not the apex). Plain `http://` proxies require
+`LoginPolicy::allow_plain_http()`, except at literal loopback IP addresses
+(`127.0.0.1`, `::1`, IPv4-mapped loopback; `localhost` by name does not
+qualify). A proxy disallowed by the policy is skipped by the provider alone:
+credentials in its URL are then handled as without a provider (so Basic can
+still be sent preemptively, over plain HTTP too).
+
+`LoginError::Denied` becomes `Error::LoginDenied` and is remembered as a
+refusal if `LoginProvider::uses_credentials` is true. `LoginError::Other`
+becomes `Error::LoginProvider` and is not remembered. Negotiate and NTLM prove
+the user to the proxy; only TLS proves the proxy.
+
+### SOCKS
+
+SOCKS credentials are validated when the proxy is parsed or constructed, and
+cross the network in the clear:
+
+- **SOCKS 4 / 4a**: username with no NUL byte and no password
+  (`UnsupportedFeature::Socks4Password` if a password is set).
+- **SOCKS 5 / 5h**: non-empty username (1-255 bytes) and password of 0-255
+  bytes.
+
+### Remembered refusals
+
+A refused password is remembered per `(ProxyAddress, Credentials)` across
+connector clones and is not sent again until `ProxyConnector::clear_refusals()`,
+preventing retries from locking accounts.
+
+- `Error::AuthenticationRejected { remembered }` distinguishes a fresh refusal
+  from the proxy (`false`) from a recalled one (`true`). Count fresh refusals
+  in `ProxyConnector::on_failure`.
+- `ProxyConnector::check(&target)` fails early without sending anything if the
+  first route's credentials are remembered as refused (unless a `LoginProvider`
+  logs in as someone else).
+- Up to 1,024 logins are tracked (swept starting at 64 entries). Idle entries
+  are evicted to make room, keeping Digest-preferring proxies longer; refused
+  logins, logins in backoff, active logins, and logins with an exhausted Digest
+  renewal are never evicted. If all 1,024 slots are pinned, new logins fail
+  with `Error::LoginCapacity`.
+- Custom `Proxy-Authorization` headers and SOCKS 4/4a usernames are not tracked
+  in the refusal table.
+
+### The wait while a password is unproven
+
+Until a password is known to work, only one connection at a time tries it for a
+given `(ProxyAddress, Credentials)`; other connections wait for a turn.
+
+- A `2xx` reply after the full credential-bearing message was sent (on either
+  `CONNECT` or a forwarded request), or a successful SOCKS 5 login, marks the
+  password proven and releases waiting connections immediately. Even if the
+  proxy did not check the credentials, `2xx` proves them. Other final statuses
+  apart from `407` leave the verdict unchanged and do not trigger backoff.
+- If an attempt with an unproven password ends without a complete answer after
+  at least one byte of the credential-bearing message was taken by the
+  transport (or a write failed or panicked on a forwarded request, or a
+  forwarded request received an early reply before its entire head went out),
+  the next attempt waits longer: 2 s, 4 s, 8 s, ... up to
+  `ProxyConnector::with_login_backoff` (default 64 seconds).
+- If the attempt was abandoned or failed before any byte of the
+  credential-bearing message left the transport, no backoff is added.
+- Once proven, connections no longer wait on each other and silence does not
+  add backoff. Connections through a SOCKS 5 proxy that chooses no-auth,
+  SOCKS 4/4a users, custom `Proxy-Authorization` headers, and providers that do
+  not use the proxy's credentials do not serialize or back off.

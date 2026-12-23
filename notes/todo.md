@@ -51,6 +51,88 @@ driver of ours that exercises it.
 - Otherwise: remove the server side until something needs it.
 - A server that offers `h2` should select it only on TLS 1.3.
 
+### All unsafe code, for review
+
+Everything that uses `unsafe`, listed on 2026-12-23 at the owner's request, also where
+it looks unavoidable. The remarks on what could replace it are ideas from reading.
+None has been tried or measured. straumr-http, straumr-http-core, straumr-ws,
+straumr-time and straumr-diagnostics forbid it in their sources. The other published
+crates deny it, with exceptions for the places below.
+
+straumr-tls, CPU instructions and constant time:
+
+- [ ] `src/cpu.rs`: entry into functions for CPU features found at run time, some
+  intrinsics, unaligned vector loads and stores, zeroed vectors, wiping. The base of
+  the kernels below. Look for intrinsics and loads that current Rust has as safe ones.
+- [ ] `src/cipher/wide_x86.rs`: loads and stores of 1, 2 or 4 blocks for each vector.
+- [ ] `src/cipher/aes/x86_wide.rs`: AES in ECB and CBC on raw pointers.
+- [ ] `src/cipher/gcm/fused_x86.rs`: AES-CTR and GHASH in one pass, on raw pointers.
+- [ ] `src/cipher/ghash/clmul_x86.rs`: GHASH with carryless multiplication, on raw
+  pointers. For these three: slices or fixed arrays instead of pointers, if the speed
+  holds in the benches.
+- [ ] `src/ct/barrier.rs`: an empty assembly block, so that the compiler makes no
+  branch out of a secret mask. Without it only `black_box` is left, which promises
+  nothing.
+
+straumr-tls, wiping secrets:
+
+- [ ] `src/zeroize.rs`: volatile writes, spare capacity of vectors, strings as bytes.
+- [ ] `src/bignum/uint.rs`: calls the same for its limbs. The `zeroize` crate would
+  move both into a dependency.
+
+straumr-tls, calls into the operating system:
+
+- [ ] `src/rng/linux_getrandom.rs`: the system call in assembly, for each architecture,
+  and two writes in its tests. `rustix` or `getrandom` would move it into a dependency.
+- [ ] `src/rng/mod.rs`: `getentropy` on other Unix systems, `ProcessPrng` on Windows,
+  and `fcntl`. `getrandom` would do for the first two.
+- [ ] `src/rng/wasm.rs`: `random_get` of the host.
+- [ ] `src/tls/signer.rs`: `poll` while waiting for an external signer. `rustix` has a
+  safe one, and other crates here use it already. The easiest to remove.
+- [ ] `src/system/windows.rs`: CryptoAPI, for certificates and the stores of Windows.
+- [ ] `src/system/macos.rs`: Security.framework and CoreFoundation, for the same on
+  macOS. Without these two there is no `SystemTrust` there.
+
+straumr-proxy:
+
+- [ ] `src/system/winhttp.rs`: Internet Options and PAC scripts through WinHTTP, with
+  a callback and `Send` and `Sync` for its handle.
+- [ ] `src/system/cfnetwork.rs`: proxy settings and PAC scripts of macOS, with a
+  callback on a run loop.
+- [ ] `src/auth/sspi.rs`: Negotiate and NTLM through SSPI on Windows, with `Send` for
+  its state. For NTLM there is `Ntlm`, in safe Rust.
+
+straumr-server:
+
+- [ ] `src/web/park.rs`: two calls of `kevent` on macOS and the BSDs. `rustix` marks it
+  unsafe because of the lifetime of descriptors. `poll` is the safe alternative, and
+  costs more with many idle connections.
+- [ ] `src/web/files/disk/windows.rs`: `NtOpenFile`, to open a static file without
+  following symbolic links or junctions.
+
+straumr-sftp:
+
+- [ ] `src/ssh.rs`: wipes a `Secret` when it is dropped. The code in straumr-tls does
+  the same, but straumr-sftp does not depend on that crate.
+- [ ] `src/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
+  Overlapped I/O (straumr#33) may replace it, with unsafe code of its own.
+
+Tests and tools, which are not in the published packages except for the first:
+
+- [ ] `straumr-tls/src/mldsa/memcheck.rs`: requests to Valgrind in assembly, for a test.
+- [ ] Allocators that count or inspect allocations: `tests/alloc.rs` in straumr-tls,
+  straumr-http-core and straumr-sftp, `tests/web_alloc.rs` in straumr-server, and
+  `tests/{connections,memory,read_into,soak,wipe}.rs` in straumr-ws. The trait
+  `GlobalAlloc` is unsafe, so there is no other way to write one.
+- [ ] `tests/keepalive.rs` in straumr-http and straumr-server: a call into Windows, to
+  read a socket option.
+- [ ] `straumr-family-tests/tests/signals.rs`: `signal` and `pthread_kill`.
+- [ ] `devtools/fuzz/engine/src/lib.rs`: the coverage counters that the compiler puts
+  into the binary.
+
+Dependencies such as `rustix`, `socket2`, `tokio`, `windows-sys` and Boa have unsafe
+code of their own, which is not listed here.
+
 ### In `bz`
 
 - straumr#16: proxies for FTP alone in desktop settings, which would be a new feature.

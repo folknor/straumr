@@ -1,23 +1,25 @@
 # straumr-ws
 
-WebSocket (RFC 6455) for clients and servers: a sans-IO engine, `Connection`, a
-blocking driver over any `Read + Write`, and one for Tokio.
+WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
+(`Connection`), a blocking driver over any `Read + Write`, and a Tokio driver.
+
+## Features
 
 | Feature | What it adds |
 | --- | --- |
-| `tokio` | `straumr_ws::tokio`, over any `AsyncRead + AsyncWrite`, with halves for two tasks |
-| `dial` | `blocking::dial` and, with `tokio`, `tokio::dial` for `ws://` and `wss://` URLs, with TLS, proxies and a deadline |
-| `webpki-roots`, `native-roots` | the bundled Mozilla roots and the installed certificate files, respectively, for `dial` |
-| `system-trust` | `TlsPolicy::with_system_trust`, to be given to `Dialer::with_tls` |
-| `public-suffix`, on by default | a wildcard certificate matches no name directly under a public suffix such as `co.uk` |
+| `tokio` | `straumr_ws::tokio`, over any `AsyncRead + AsyncWrite`, with split halves for two tasks |
+| `dial` | `blocking::dial` and, with `tokio`, `tokio::dial` for `ws://` and `wss://` URLs, with TLS, proxies, and a deadline |
+| `webpki-roots`, `native-roots` | Bundled Mozilla roots and installed OS certificate files, respectively, for `dial` |
+| `system-trust` | `TlsPolicy::with_system_trust`, for `Dialer::with_tls` |
+| `public-suffix` (default) | Rejects wildcard certificates matching a name directly under a public suffix such as `co.uk` |
 
-`dial` enables no roots itself. The default policy combines the root sources
-enabled on straumr-tls anywhere in the dependency graph. On non-Unix systems
-`native-roots` needs `SSL_CERT_FILE` or `SSL_CERT_DIR` to supply a source.
-Without usable roots, `wss` fails before dialling with `DialError::TlsSetup`.
-Use `Dialer::with_tls` for a policy of your own.
+`dial` enables no trust roots on its own. By default it uses whichever root
+sources are enabled on `straumr-tls` in your dependency graph (on non-Unix
+systems `native-roots` requires `SSL_CERT_FILE` or `SSL_CERT_DIR`). Without
+usable roots, `wss://` fails before dialling with `DialError::TlsSetup` unless
+you pass a custom policy via `Dialer::with_tls`.
 
-To use the bundled Mozilla roots with the default policy, enable both features.
+To dial `wss://` with the bundled Mozilla roots:
 
 ```toml
 straumr-ws = { version = "0.0.1", features = ["dial", "webpki-roots"] }
@@ -55,22 +57,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The deadline of the dialer ends with the opening. After that the blocking driver waits
-as long as its stream does, and nothing ticks in the meantime. Pings and an idle timeout,
-which `Keepalive` turns on, need a read timeout and another `read` after each, and an idle
-timeout with room for the ping interval, the read timeout and an answer. The Tokio driver has a
-timer of its own.
-
-If writing or flushing the opening request fails with `BrokenPipe`,
-`ConnectionReset` or `ConnectionAborted`, the client still checks for an
-HTTP refusal or a TLS alert. Either can explain why the server closed.
-Otherwise the write error stands, even if the server sent a 101. A reset
-can discard the reply. Pollable streams are read only while ready, on Tokio
-after its reactor had a turn to hear of the reply. On a
-blocking stream supplied to `connect_with`, the stream's own read timeout
-applies to this check too. A blocking `straumr_tls::TlsStream` does not ask
-its transport again after a failed write, so there only what it had already
-decrypted can explain the end.
+The dialer timeout covers only the opening handshake. After that, the blocking
+driver uses the stream's read and write timeouts, and `Keepalive` pings/idle
+checks run around each `read` call. So set both timeouts and loop on `read`, with
+an idle timeout longer than the ping interval plus the read timeout, the write
+timeout and a round trip. The Tokio driver runs its own timer.
 
 ## A server
 
@@ -104,20 +95,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A page of another origin is refused by default. By itself that compares the `Origin` with
-the `Host` of the request and nothing else: a request without an `Origin`, as programs send
-it, is accepted, `http` and `https` are told apart only with `with_endpoint`, and without
-`with_hosts` every `Host` is accepted that is well formed and has no empty port. In a
-server that a browser can reach, set both.
+Cross-origin requests are refused by default: `Origin` is compared against
+`Host`, while requests without an `Origin` header are accepted. Set both
+`with_endpoint` (to distinguish `http` from `https`) and `with_hosts` on any
+server reachable from a browser.
 
-With straumr-server, or behind any other HTTP server, `AcceptPolicy` and
-`ServerHandshake::from_request` judge the upgrade, and the driver takes the stream after
-the `101`.
+To run behind `straumr-server` or another HTTP server, validate the upgrade
+with `AcceptPolicy` and `ServerHandshake::from_request`, then hand the upgraded
+stream and any leftover bytes to `WebSocket::from_upgraded`.
 
 ## Limits
 
-`Limits` bounds what a peer can make this side keep. A frame and a message may each have
-16 MiB. They are separate: `with_max_message` does not permit a larger frame, which
-`with_max_frame` does. A message has 60 seconds to arrive in full, which the blocking
-driver looks at only before and after a read. There are no extensions, so nothing is
-compressed.
+`Limits` bounds per-connection memory. Both the incoming frame and message
+defaults are 16 MiB and are configured separately (`with_max_frame` and
+`with_max_message`). Incomplete messages time out after 60 seconds by default
+(checked around reads on the blocking driver). WebSocket extensions (including
+compression) are not supported.
+
+## Guides
+
+- [Timeouts and errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md):
+  also for what to call after a timeout
+- [TLS trust](https://github.com/folknor/straumr/blob/main/docs/tls-trust.md)
+- [Proxy discovery](https://github.com/folknor/straumr/blob/main/docs/proxy-discovery.md)
+- [Security](https://github.com/folknor/straumr/blob/main/docs/security.md)
+
+## License and borrowed code
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+
+The sans-IO engine and parts of the blocking driver and grammar are adapted
+from `ws-net` and `parse-net` (MIT OR Apache-2.0). See [NOTICE](NOTICE).

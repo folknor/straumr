@@ -1,74 +1,161 @@
 # straumr
 
 Straumr is a pure-Rust networking stack with sans-IO protocol cores and
-blocking and Tokio drivers. Choose the crates and features your application
-needs.
+blocking and Tokio drivers. It has no C/C++ dependencies and no `-sys` crates
+wrapping C. Choose the crates and features your application needs.
+
+All crates in the family share one version and are released together. While on
+`0.0.x`, any release may change the public API, so update all straumr
+dependencies together.
+
+## Getting started
+
+Pick the crate for your task and add it to `Cargo.toml`. Each crate README
+contains compiled code examples, and runnable examples live in each crate's
+`examples/` folder.
+
+**HTTPS client** - use `straumr-http` (HTTP/1.1 and HTTP/2; add
+[straumr-proxy](crates/straumr-proxy/README.md) for proxy discovery and tunnels,
+or [straumr-tls](crates/straumr-tls/README.md) for raw TLS or `ureq`). Default
+features enable `blocking`, `high-level-client`, `webpki-roots`, and
+`public-suffix`:
+
+```toml
+# Blocking client (default features)
+straumr-http = "0.0.1"
+
+# Tokio-only client (keep `public-suffix` when disabling defaults)
+straumr-http = { version = "0.0.1", default-features = false, features = ["high-level-client", "tokio", "webpki-roots", "public-suffix"] }
+```
+
+See the [straumr-http README](crates/straumr-http/README.md),
+[straumr-fetch.rs](crates/straumr-http/examples/straumr-fetch.rs), and
+[pooled_client.rs](crates/straumr-http/examples/pooled_client.rs).
+
+**HTTP/1.1 server** - use `straumr-server`. All features are off by default (the
+default build gives the router and a minimal blocking callback server over plain
+HTTP). Enable `web` for routes, streaming, middleware, SSE, and upgrades; add
+`tls` for HTTPS and `tokio` for Tokio listeners:
+
+```toml
+# Plain HTTP web server on threads
+straumr-server = { version = "0.0.1", features = ["web"] }
+
+# With TLS (add "tokio" for Tokio listeners; "json", "files", "compression", etc. as needed)
+straumr-server = { version = "0.0.1", features = ["web", "tls"] }
+```
+
+See the [straumr-server README](crates/straumr-server/README.md),
+[blocking_server.rs](crates/straumr-server/examples/blocking_server.rs),
+[tls_server.rs](crates/straumr-server/examples/tls_server.rs), and
+[async_server.rs](crates/straumr-server/examples/async_server.rs).
+
+**WebSocket client and server** - use `straumr-ws`. Its only default feature is
+`public-suffix`; `dial` enables URL dialing without adding trust roots, so a
+`wss://` client also needs a root feature:
+
+```toml
+# Blocking client for ws:// and wss:// (add "tokio" for `tokio::dial`)
+straumr-ws = { version = "0.0.1", features = ["dial", "webpki-roots"] }
+
+# Standalone blocking server (add "tokio" for `straumr_ws::tokio::WebSocket`, or pair with `straumr-server`)
+straumr-ws = "0.0.1"
+```
+
+See the [straumr-ws README](crates/straumr-ws/README.md),
+[ws_client.rs](crates/straumr-ws/examples/ws_client.rs), and
+[async_server.rs](crates/straumr-server/examples/async_server.rs).
+
+**SFTP** - use `straumr-sftp` (runs over the system `ssh` binary; requires
+OpenSSH 8.5+, or 8.7+ for SSH config files and classified errors):
+
+```toml
+# Blocking (default)
+straumr-sftp = "0.0.1"
+
+# Tokio
+straumr-sftp = { version = "0.0.1", features = ["tokio"] }
+```
+
+See the [straumr-sftp README](crates/straumr-sftp/README.md) and
+[sftp_upload.rs](crates/straumr-sftp/examples/sftp_upload.rs).
+
+**Diagnostics** - add `straumr-diagnostics` in your application to turn on
+events from all networking crates (`observer` for `set_observer`, or `log` to
+forward to the `log` crate under target `straumr`):
+
+```toml
+straumr-diagnostics = { version = "0.0.1", features = ["observer"] }
+# or features = ["log"]
+```
+
+See the [straumr-diagnostics README](crates/straumr-diagnostics/README.md).
+
+### Trusted roots
+
+A build with no root source refuses every `https://` and `wss://` connection
+before dialing unless you supply roots or a verifier in code. `straumr-http`,
+`straumr-tls`, and `straumr-proxy` enable `webpki-roots` (bundled Mozilla roots)
+and `public-suffix` by default; `straumr-ws` enables only `public-suffix`.
+Alternatively, enable `native-roots` for installed Unix CA bundles (outside
+Unix, only `SSL_CERT_FILE` / `SSL_CERT_DIR`), or `system-trust` to opt into OS
+verification on Windows and macOS via `SystemTrust` /
+`TlsPolicy::with_system_trust`. Using `default-features = false` also drops
+`public-suffix` (which blocks wildcards over multi-label public suffixes such as
+`*.co.uk`). See [docs/tls-trust.md](docs/tls-trust.md).
+
+## Crates
 
 | Crate | Purpose |
 | --- | --- |
-| [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509 and trust roots, with hybrid key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
-| [straumr-server](crates/straumr-server) | HTTP/1.1 server and web layer |
-| [straumr-http-core](crates/straumr-http-core) | HTTP/1.1 and HTTP/2 grammar and sans-IO engines, shared by the client and the server |
+| [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509 and trust roots, with hybrid post-quantum key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
 | [straumr-http](crates/straumr-http) | Pooled HTTP/1.1 and HTTP/2 client |
+| [straumr-server](crates/straumr-server) | HTTP/1.1 server and web layer |
 | [straumr-ws](crates/straumr-ws) | WebSocket framing, handshakes, dialing, and drivers |
 | [straumr-proxy](crates/straumr-proxy) | Proxy discovery, HTTP CONNECT, and SOCKS tunnels |
-| [straumr-sftp](crates/straumr-sftp) | SFTP over an OpenSSH subprocess |
-| [straumr-time](crates/straumr-time) | What a timeout and a deadline mean in all of them |
-| [straumr-diagnostics](crates/straumr-diagnostics) | Events from the networking crates, for an observer or the `log` crate |
+| [straumr-sftp](crates/straumr-sftp) | SFTP client over the system `ssh` binary |
+| [straumr-http-core](crates/straumr-http-core) | HTTP/1.1 and HTTP/2 grammar and sans-IO engines shared by the client and server |
+| [straumr-time](crates/straumr-time) | Timeout and deadline rules shared by the stack, plus a blocking timed socket |
+| [straumr-diagnostics](crates/straumr-diagnostics) | Structured events from the networking crates, for an observer or the `log` crate |
 
-A timeout of `Duration::MAX` is off, in every configuration that takes one.
-`straumr-sftp` is the exception: its sessions always have a limit, and it
-refuses one longer than a day.
+## Guides
 
-## Platforms
+- [Security](docs/security.md) - security model, protocol defaults, and boundaries.
+- [TLS trust](docs/tls-trust.md) - trusted roots, system trust, and certificate verification.
+- [Proxy discovery](docs/proxy-discovery.md) - environment, OS, and PAC proxy discovery and tunneling.
+- [Timeouts and errors](docs/timeouts-and-errors.md) - timeout and deadline rules, and inspecting layered errors.
 
-The tests run on Linux with every change. On Windows, on macOS and with the oldest
-supported Rust version they run in CI before a release. Code for any other platform
-is written but not verified.
+## Shared conventions
 
-## Diagnostics
+**Timeouts.** A timeout of `Duration::MAX` is off in every configuration that
+takes one. `straumr-sftp` is the exception: its sessions always have a limit,
+and it refuses one longer than a day. See [straumr-time](crates/straumr-time).
 
-All networking crates report through `straumr-diagnostics`. The default build
-compiles out dispatch.
-Add `straumr-diagnostics = { version = "0.0.1", features = ["observer"] }`
-to your application to enable `set_observer`. Register one function before
-starting the drivers. It runs synchronously on the emitting thread and may
-be called concurrently. The callback must be quick and must never panic or
-call into straumr.
+**Diagnostics.** All networking crates report through
+[straumr-diagnostics](crates/straumr-diagnostics). By default, dispatch
+compiles away; enable `observer` or `log` in your application as shown above.
+Register an observer once before starting drivers; it runs synchronously on the
+emitting thread, may be called concurrently, and must be quick and never panic
+or call back into straumr. Events carry typed fields (connection IDs, stages,
+counts, error kinds) and no peer-provided text, credentials, URLs, paths, or
+bodies.
 
-Enable `log` on `straumr-diagnostics` to send the same events through the
-application's logger with target `straumr`. Events contain typed fields such
-as connection IDs, stages, counts, and I/O error kinds.
+## Platforms and Rust version
 
-## Memory allocator
+Requires Rust 1.95.
 
-Straumr never sets a `#[global_allocator]`; the allocator is the
-application's choice. The crates keep allocation off the busy paths by
-reusing buffers rather than by needing a particular allocator, so they behave
-the same under glibc, jemalloc, mimalloc, or any other:
-
-- By default the web servers reuse buffers across keep-alive requests and
-  free them after a second of idle time. Each thread caches up to two gzip
-  and two zstd encoders for compressed replies. Synchronous handlers run
-  on a pool of threads.
-- TLS `Connection::pop_into` and `recv_into`, WebSocket `read_into` and
-  `recv_into`, and SFTP `Session::recycle` let a caller hand one buffer back
-  and forth with the engine, so records, messages, and read replies cost no
-  allocation each. The TLS streams and the SFTP client use them themselves.
-
-Some memory still moves between threads: a request handed to a worker
-thread, or a reply built on one Tokio worker and freed on another. Under
-glibc's allocator, a service that frees much memory on threads other than
-the ones that allocated it can contend on the shared arenas. If a profile
-shows `malloc` and `free` high on a busy service, try another allocator in
-the application binary (`tikv-jemallocator` or `mimalloc`), or tune glibc,
-for example with `GLIBC_TUNABLES=glibc.malloc.tcache_count=...`. That choice
-belongs to the application, never to a library.
+Tests run on Linux with every change. On Windows, on macOS, and with Rust 1.95
+they run in CI before a release. Code for any other platform is written but not
+verified.
 
 ## Runnable examples
 
-From the repository root, run an example with
-`brokkr run --no-default-features --features FEATURES EXAMPLE -- [ARGS]`.
+From the repository root, run an example with:
+
+```sh
+cargo run -p CRATE --no-default-features --features FEATURES --example EXAMPLE -- [ARGS]
+```
+
 Omit `--features FEATURES` when the example has no required features.
 
 | Example | Crate | Required features | What it does |
@@ -77,11 +164,18 @@ Omit `--features FEATURES` when the example has no required features.
 | `blocking_server` | `straumr-server` | `web` | Serves GET requests at `http://127.0.0.1:8080/`. |
 | `async_server` | `straumr-server` | `web,tokio` | Echoes WebSocket messages at `ws://127.0.0.1:8081/ws`. |
 | `pooled_client` | `straumr-http` | `high-level-client,tokio,webpki-roots` | Fetches an optional URL twice with one client pool. |
-| `tls_server` | `straumr-server` | `tls` | Binds to 127.0.0.1:8443 and prints its self-signed certificate to stdout. Redirect stdout to `localhost.pem` and use `curl --cacert localhost.pem --resolve localhost:8443:127.0.0.1 https://localhost:8443/`. |
+| `tls_server` | `straumr-server` | `tls` | Binds to `127.0.0.1:8443` and prints its self-signed certificate to stdout. Redirect stdout to `localhost.pem` and run `curl --cacert localhost.pem --resolve localhost:8443:127.0.0.1 https://localhost:8443/`. |
 | `ws_client` | `straumr-ws` | `dial` | Connects to the running `async_server` and reads an echo. |
 | `sftp_upload` | `straumr-sftp` | None | Takes `HOST USER KNOWN_HOSTS LOCAL REMOTE`, checks the host key, and uploads a local file. |
 
-Run the cross-crate loopback suite with `brokkr check -p straumr-family-tests`.
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option.
+
+`straumr-tls` also ships generated data from the Public Suffix List under
+MPL-2.0 (compiled in only when its `public-suffix` feature is enabled), so its
+package license is `(MIT OR Apache-2.0) AND MPL-2.0`.
 
 ## Contributing
 
@@ -90,22 +184,23 @@ Contributions require agreeing to the short [Contributor License Agreement](CLA.
 ## Acknowledgements
 
 Straumr builds on code and data from these projects. Each crate's `NOTICE`
-file says exactly what was taken, from which commit, and what was changed;
-the upstream licence texts are in each crate's `LICENSES/`.
+file says what was taken, from which commit, and what was changed; upstream
+license texts are in each crate's `LICENSES/`.
 
-| Project | Licence | Used in |
+| Project | License | Used in |
 | --- | --- | --- |
-| [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-tls: the crypto, TLS and X.509 base |
+| [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-tls: crypto, TLS, X.509, and ML-DSA base |
 | [PuTTY](https://www.chiark.greenend.org.uk/~sgtatham/putty/), Simon Tatham | MIT | straumr-tls: SHA-512 with AArch64 instructions |
-| [ureq](https://github.com/algesten/ureq), Martin Algesten | MIT | straumr-tls: the ureq connector |
+| [ureq](https://github.com/algesten/ureq), Martin Algesten | MIT | straumr-tls: ureq connector |
 | [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), 1Password | MIT | straumr-tls: Windows certificate verification |
+| [Valgrind](https://sourceware.org/git/valgrind.git) headers, Julian Seward | BSD-style | straumr-tls: constant-time test harness |
 | [http-net](https://github.com/jamesgober/http-net), [parse-net](https://github.com/jamesgober/parse-net), [h2-net](https://github.com/jamesgober/h2-net), [ws-net](https://github.com/jamesgober/ws-net), James Gober | MIT OR Apache-2.0 | straumr-http-core, straumr-http, straumr-ws |
 | [serve-net](https://github.com/jamesgober/serve-net), [web-net](https://github.com/jamesgober/web-net), [net-io](https://github.com/jamesgober/net-io), [compress-lib](https://github.com/jamesgober/compress-lib), James Gober | MIT | straumr-server |
 | [rama](https://github.com/plabayo/rama), Glen Henri J. De Cauwsemaecker (and hyper, Sean McArthur) | MIT | straumr-http-core, straumr-proxy, straumr-server |
 | [coqui-proxy](https://github.com/Boriken-Dev/coqui-proxy), jose-pr | MIT OR Apache-2.0 | straumr-proxy |
 | [plainwire](https://github.com/duh-vcs/plainwire), Dan Habot | MIT OR Apache-2.0 | straumr-sftp: wire protocol |
 
-Test data and embedded data, all in straumr-tls:
+Test data and embedded data, all in `straumr-tls`:
 
 - [Wycheproof](https://github.com/C2SP/wycheproof) test vectors, Google Inc. and
   Wycheproof contributors (Apache-2.0).

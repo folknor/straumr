@@ -19,7 +19,7 @@ with `regex_creation_in_loops`, `needless_pass_by_value` and
 `let_underscore_must_use` that brokkr, mogwai and piners add. The cast lints
 (`cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`) matter
 most here: a length that silently wraps in a parser is a protocol bug.
-`unfulfilled_lint_expectations` is a workspace warning. Brokkr treats it as a gate failure, so a stale `#[expect]` fails.
+`unfulfilled_lint_expectations` is denied for the workspace, so a stale `#[expect]` fails.
 
 Left out, on purpose:
 
@@ -43,10 +43,9 @@ Left out, on purpose:
 table. Crates without unsafe code use `forbid`. Crates with scoped
 exceptions use `deny`. The exceptions
 are `#[allow(unsafe_code)]` on the one module or item that needs it, each with
-its `SAFETY` comments: the CPU-feature dispatch and intrinsics in
-`straumr-tls` (ciphers, hashes, bignum, the RNG and zeroizing), the OS trust
-and proxy APIs, and the kqueue calls in `straumr-server`. A new exception is
-as narrow as those, never crate-wide.
+its `SAFETY` comments: CPU instructions, assembly, wiping memory, and calls into
+the operating system that have no safe wrapper. [Security](security.md) says which
+crate has which. A new exception is as narrow as those, never crate-wide.
 
 ## Writing an exception
 

@@ -1,0 +1,377 @@
+# Timeouts, errors, and diagnostics
+
+Conventions shared across the straumr crates, and where they differ from other
+Rust networking stacks. For the full error contract that binds every crate, see
+[the error model](../reference/error-model.md).
+
+## `Duration::MAX` means off
+
+In `straumr-time`, `straumr-http`, `straumr-server`, `straumr-ws`, and
+`straumr-proxy`, setting a timeout to `Duration::MAX` disables it without arming
+a timer. Any smaller duration is finite: deadlines past the end of the clock
+clamp to the clock's last representable instant, and drivers wait at most
+`straumr_time::MAX_WAIT` (one day) at a time so distant deadlines never overflow
+a timer.
+
+There are two exceptions to keep in mind:
+
+- **`straumr-sftp` session timeouts.** `SessionOptions` takes `SessionTimeout`
+  values, which must be positive and at most one day; `Duration::MAX` is
+  rejected. (`Sftp::set_deadline(Duration::MAX)` does remove a session's overall
+  deadline.)
+- **Retry pauses in `straumr-server`.** A backoff delay such as
+  `Admission::accept_retry` is a pause, not a timeout: it always ends, after one
+  day at most.
+
+## Timeouts by crate
+
+### `straumr-http`
+
+Configured on `Config` (validated with `Config::validate`, `BlockingClient::try_new`,
+or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off;
+`connect_timeout` cannot be zero, and `ping_timeout` cannot be zero while
+`ping_interval` is finite.
+
+| Setting | Default | What it counts |
+| --- | --- | --- |
+| `connect_timeout` | 10 s | Pool wait, DNS lookup, dial, TLS handshake, and proxy handshake (capped by `total_timeout` and any caller `Cutoff`). |
+| `head_timeout` | 120 s | Time from admission on a connection until the final response head arrives. Overridable per request with `Request::head_timeout`. |
+| `idle_timeout` | 30 s | Time without progress on an active exchange (bytes sent, received, or released by the body reader). |
+| `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `Request::timeout`. |
+| `continue_timeout` | 1 s | Wait for `100 Continue` when `Request::expect_continue` is set before sending the request body anyway. |
+| `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 keepalive PING cadence and reply limit (`ErrorKind::PingTimeout`). Set `ping_interval` to `None` or `Duration::MAX` to disable. |
+| `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. Set `idle_pool` to `None` to disable reuse. |
+| `tcp_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (not on `Config::clock`). `None` or `Duration::MAX` keeps the OS default. |
+| `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent direct address attempt. |
+
+To bound a call by an outer deadline, pass a `Cutoff` to
+`BlockingClient::send_within` on blocking clients, or use `Cutoff::race` on
+Tokio.
+
+### `straumr-server`
+
+Every timeout below accepts `Duration::MAX` to disable it.
+
+| Setting | Default | What it counts |
+| --- | --- | --- |
+| `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. |
+| `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each 16 KiB block. |
+| `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. |
+| `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
+| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (blocking) / 60 s, 90 s (Tokio `web`) | OS TCP keepalive idle time and Linux `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
+| `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. |
+| `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. |
+| `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
+| `Admission::handshake_timeout` | 10 s | TLS handshake (or Tokio accept hook), starting once the connection has its slot. |
+| `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Duration::MAX` evicts only idle connections. |
+| `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`. |
+| `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
+| `web::Config::upload_timeout` | 30 s | Wait for each 16 KiB of decoded request body progress. |
+| `web::Config::upload_total` | `None` | Total time to read a request body. |
+| `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
+| `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
+| `web::Config::idle_buffer_timeout` | 1 s | Time to retain connection buffers while idle between keep-alive requests before shrinking them. |
+
+### `straumr-ws`
+
+| Setting | Default | What it counts |
+| --- | --- | --- |
+| `Dialer::with_timeout` (`dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
+| `Dialer::with_keepalive` (`dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
+| `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. |
+| `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
+| `Keepalive::with_close_timeout` | 5 s | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
+| `Keepalive::with_message_timeout` | 60 s | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). |
+
+`Dialer::with_timeout` covers only the opening handshake; for raw blocking
+streams, `blocking::accept_until` and `blocking::connect_until` take an opening
+`Instant` deadline. After opening:
+
+- On the **blocking driver**, per-call waits come from the underlying stream's
+  read and write timeouts (set on `TimedSocket` or on the stream returned by
+  `blocking::dial`). `Keepalive` timers run around each `read` call, not while a
+  read is blocked: give the stream both a read timeout and a write timeout, loop
+  on `read`, and set `idle_timeout` longer than `ping_interval` plus the read
+  timeout, write timeout(s), and a round trip.
+- On the **Tokio driver**, there is no background task: `recv` drives automatic
+  Pongs, Close echoes, and `Keepalive` timers. Split the socket (`split`) so a
+  slow send does not stall `recv`.
+
+### `straumr-proxy`
+
+| Setting | Default | What it counts |
+| --- | --- | --- |
+| `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream. Remaining time is split across candidate routes (`Cutoff::share`), bounded by any shorter HTTP/caller deadline. Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
+| `ProxyConnector::with_down_ttl` | 300 s | How long an unreachable proxy is demoted behind other routes. |
+| `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
+| `ProxyConnector::with_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
+| `ResolverBuilder::pac_timeout` | 3 s | Time to fetch or evaluate a PAC/route lookup. |
+| `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. |
+| `PacTuning` (`pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s, `script_ttl` 300 s, `failure_ttl` 30 s | Timeouts and cache lifetimes for the portable PAC engine; any field may be `Duration::MAX`. |
+
+### `straumr-sftp`
+
+`SessionOptions` uses `SessionTimeout` (positive, at most one day;
+`Duration::MAX` is refused):
+
+| Setting | Default | What it counts |
+| --- | --- | --- |
+| `connect_timeout` | 30 s | From `connect` until the SFTP session is usable (network connect, key exchange, login; also sets `ssh`'s own `ConnectTimeout`). |
+| `idle_timeout` | 60 s | Wait without progress once connected (a complete reply or output accepted by the transport; local file I/O and idle time between calls do not count). |
+| `shutdown_timeout` | 60 s | Flushing output and waiting for the peer during `close`. |
+| `last_words_timeout` | 2 s | Collecting process exit status and stderr after the pipe closes. |
+
+`Sftp::set_deadline(timeout)` bounds all subsequent work on an open session on
+top of `idle_timeout`. Calling it again replaces the previous deadline; passing
+`Duration::MAX` removes it.
+
+## Deadlines and clocks
+
+`straumr-time` provides the shared time types:
+
+- **`Deadline`** is an optional monotonic end (`Deadline::at`, `Deadline::after`,
+  `Deadline::NEVER`). A bare `Deadline` is meaningful only on one known clock.
+  Divide remaining time with `Deadline::share` rather than dividing a duration,
+  so `Deadline::NEVER` stays unlimited.
+- **`Clock`** supplies monotonic timestamps (`now`) and wakeups (`sleep_until`,
+  called at most `MAX_WAIT` ahead). Drivers provide defaults:
+  `straumr_http::SystemClock` (OS clock backed by a timer thread) for blocking
+  code, and `straumr_time::TokioClock` (with the `tokio` feature) for Tokio. A
+  blocking driver needs a clock whose timers advance while its thread is
+  blocked; do not pass a Tokio runtime's clock to a blocking client or session.
+- **`Cutoff`** pairs a `Deadline` with its `Arc<dyn Clock>` so deadlines cross
+  between crates and tasks without mixing clocks (`Cutoff::after`, `within`,
+  `share`, `race`). `BlockingClient::send_within` requires a `Cutoff` built on
+  the client's exact `Arc<dyn Clock>` (`Config::clock`, or
+  `Driver::Blocking.clock()` when unset); a different clock fails with
+  `ErrorKind::Invalid`.
+
+Each crate plugs into clocks at its configuration boundary: `straumr-http` via
+`Config::clock`, `straumr-proxy` via `ResolverBuilder::clock` and
+`ProxyConnector::new_with_clock` (through `HttpConnector`, connections run on
+the HTTP client's or WebSocket dialer's clock), `straumr-ws` via
+`Dialer::with_clock` (and `Millis` for sans-IO `Connection::on_time`),
+`straumr-sftp` via `SessionOptions::clock` (`ssh`'s own connect timeout and
+blocking local readers/writers still keep to real time), and `straumr-server`
+via `TransportConfig::clocks` (`Clocks { monotonic, wall }`, where `wall`
+supplies the HTTP `Date` header).
+
+## Blocking sockets: use `TimedSocket`, not bare `TcpStream` timeouts
+
+Do not rely on `TcpStream::set_read_timeout` or `set_write_timeout` for
+blocking code:
+
+- **Signals reset OS timeouts on Unix.** On Linux, a signal interrupts a timed
+  socket call even with `SA_RESTART`, and stopping/continuing the process does
+  too. Because `read_exact`, `io::copy`, and straumr drivers retry `Interrupted`
+  immediately, signals arriving faster than the timeout postpone it forever.
+- **Windows invalidates the socket after a timeout.** A bare `TcpStream` on
+  Windows reports `TimedOut` and is unusable afterwards.
+- **Layered protocols can deadlock.** A blocking `straumr_tls::TlsStream` may
+  need to write before reading; if the send buffer is full, waiting for a write
+  or read timeout on a bare socket cannot look for incoming bytes at the same
+  time. In `straumr-ws`, a blocking `read()` flushes pending outgoing frames
+  first; without joint wait support, a peer waiting for the rest of an outgoing
+  message before replying stalls both sides.
+
+Wrap the socket in `straumr_time::TimedSocket` (enable `straumr-time` with
+`features = ["socket"]`; also re-exported as `straumr_ws::blocking::TimedSocket`):
+
+- It puts the underlying `TcpStream` (or `UnixStream` on Unix) into
+  non-blocking mode and enforces each call's timeout once across interruptions.
+- When a timeout passes, it returns `WouldBlock` and leaves the socket usable on
+  every OS. On reads, it checks for input after the deadline passes before
+  reporting `WouldBlock`.
+- When the OS itself reports that the connection timed out and died,
+  `TimedSocket` turns it into `ConnectionAborted` (via `straumr_time::over`), so
+  callers do not mistake a dead socket for a recoverable timeout.
+- It participates in `straumr_time::without_waiting` and `exchange`, allowing a
+  blocking `TlsStream` to check for input when writes have no room and a
+  blocking `straumr-ws` `read()` to wait for incoming bytes and send-buffer room
+  together.
+
+Do not change the underlying socket's blocking mode after wrapping it, and do
+not wrap two clones of the same socket in separate `TimedSocket`s.
+
+## Reading errors
+
+All crates follow [the error model](../reference/error-model.md):
+
+- **`Display` describes one layer only.** The underlying cause lives in
+  `std::error::Error::source()`, with no repeated text. Walk `source()` when
+  logging or displaying an error:
+
+```rust
+fn report(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        text.push_str(&format!(": {cause}"));
+        next = cause.source();
+    }
+    text
+}
+```
+
+- **`Debug` stays safe for logs.** Straumr errors omit URLs, header values,
+  credentials, and bodies (with `straumr-sftp` keeping operation paths and
+  escaped server/`ssh` messages). Foreign error payloads inside `io::Error` are
+  shown in `Debug` as their `io::ErrorKind` only; `source()` keeps the original
+  error.
+- **Branch on types and accessors, not strings.**
+  - `straumr-http`: `error.kind()`, `origin()`, `connect_stage()`, `stream()`,
+    `tls()`.
+  - `straumr-tls`: `tls::Error::of(&io_err)` checks only the direct payload of
+    a `TlsStream` error; `straumr_tls::transport_error(&io_err)` unwraps a
+    transport failure beneath TLS (for example, proxy TLS beneath origin TLS).
+  - `straumr-proxy`: `ConnectError` carries the terminal `error`, `route`
+    (`RouteTaken`), and `earlier` `FailedRoute`s.
+  - `straumr-server`: `FailureCause` and `Phase` on `ConnectionError` and
+    `ListenerEvent::Failure`; `BodyError::of(&io_err)` on request body reads.
+
+## Telling a timeout from a lost connection
+
+On a blocking stream, a write, flush, or close can be repeated only after
+`WouldBlock`; a read can be repeated after `WouldBlock` or `TimedOut`. Any
+other error ends that direction. Whenever a timeout ends a stream (for example,
+an OS-reported timeout on a dead connection, a polled stream returning
+`TimedOut`, or a write timeout on `TlsStream`), `straumr_time::over` wraps it as
+`io::ErrorKind::ConnectionAborted` with the original timeout in `source()`
+(`straumr_time::ended_by` recovers it).
+
+How each crate separates its own time limits from a broken connection:
+
+- **`straumr-http`:** `error.is_timeout()` is `true` only when one of the
+  client's own limits fired (`ConnectTimeout`, `HeadTimeout`, `IdleTimeout`,
+  `TotalTimeout`, `PingTimeout`). An OS-timed-out or dropped socket is
+  `Connect`, `Transport`, or `Truncated`, with `is_timeout() == false`. A
+  response body reader never returns `io::ErrorKind::TimedOut`.
+- **`straumr-ws`:** `error.is_timeout()` is `true` for a recoverable blocking
+  stream timeout (`WouldBlock` or `TimedOut`, leaving the open connection
+  intact) and for an opening timeout (`accept_until` / `connect_until`). A dead
+  socket whose timeout ended the stream is `Error::Io` with
+  `ConnectionAborted` (`is_timeout() == false`). Keepalive, close, and message
+  expiries are terminal `Error::Protocol(WsError::IdleTimeout | CloseTimeout |
+  MessageTimeout)`. Dial timeouts are `DialError::Timeout { stage, source }`.
+- **`straumr-server`:** `FailureCause::Timeout` marks a timeout;
+  `FailureCause::Transport` and `FailureCause::Cancelled(Cancelled::PeerDisconnected(_))`
+  mark a lost client; `Cancelled::ConnectionDeadline` marks `connection_timeout`.
+  The server sends `408 Request Timeout` only for its own head and body budgets,
+  never for an OS timeout on a dead socket.
+- **`straumr-proxy`:** `Error::Timeout { step, limit, shared_out }` reports a
+  time limit (distinguishing `TimeLimit::Connector` from `TimeLimit::Caller` and
+  whether only one route's share expired), separate from `Error::Closed`,
+  `Error::Io`, and `Error::Dial`.
+- **`straumr-sftp`:** `Error::TimedOut { limit, failure }` names
+  `Timeout::Connect`, `Timeout::Deadline`, or `Timeout::Idle`, separate from
+  `Error::Closed(failure)`. The first session-ending error is returned once;
+  later calls return `Error::Disconnected`.
+
+## Telling whether a request may be sent again
+
+No crate retries application requests automatically, and no error kind implies
+that retrying is safe.
+
+- **`straumr-http`:** Check `error.unprocessed()`. It is `true` only when it is
+  certain nobody acted on the HTTP request (it could not be built, no byte of
+  it was sent, or an HTTP/2 server confirmed it did not process it). It is
+  always `false` after any response, including interim responses and redirects.
+  `error.dispatch()` reports `Some(Dispatch::NotSent | MaybeSent | Sent)`, or
+  `None` when the error is not about a known request - never treat `None` as
+  `NotSent`. `unprocessed()` covers only the HTTP request, not a proxy
+  `CONNECT`/login before it or reads already taken from a streaming request
+  body.
+- **`straumr-ws`:** On the blocking driver, after `is_timeout()` on `read`,
+  `read_into`, `flush`, or `finish`, call the same method again. After
+  `is_timeout()` on `send`, `send_text`, `send_binary`, `ping`, or `close`, the
+  message was already accepted: call `flush()`, not `send` again (which can send
+  a second message) or `close` again (which returns `Error::Closed`). On Tokio,
+  `feed` either queued the message or left the connection untouched, while a
+  dropped `send` may have queued it already.
+- **`straumr-sftp`:** If the session ends after a mutating request was sent and
+  before its reply arrived, the error is `Error::Unconfirmed` (or
+  `Error::CommitUnknown` if the rename in `upload_atomic` was in flight). Check
+  `interrupted_upload()` for leftover temporary files, and keep
+  `DownloadCheckpoint` / `UploadCheckpoint` to resume transfers. On Tokio,
+  dropping a future does not cancel an in-flight request: call
+  `take_dropped_changes()` to inspect outcomes (`close()` returns
+  `Error::Unsettled` if dropped changes were not settled).
+- **`straumr-proxy`:** `ProxyConnector` fails over to the next route only when a
+  proxy never sent a byte (unreachable, dial failure, or silent before
+  answering). Refused credentials are remembered until `clear_refusals()` so
+  retries do not lock accounts.
+
+## Connecting `straumr-diagnostics` and server events
+
+### Process-wide diagnostics (`straumr-diagnostics`)
+
+Every networking crate depends on `straumr-diagnostics` with no features
+enabled, so event dispatch compiles away by default. Enable a feature in your
+application's `Cargo.toml`:
+
+```toml
+[dependencies]
+straumr-diagnostics = { version = "0.0.1", features = ["observer"] }
+```
+
+- `observer` enables `set_observer(fn(Event))`, installed once before starting
+  drivers. It runs synchronously on the emitting thread, may be called
+  concurrently, and must be quick, never panic, and never call back into
+  straumr:
+
+```rust
+use std::io::Write;
+
+let _ = straumr_diagnostics::set_observer(|event| {
+    let _ = writeln!(std::io::stderr(), "{event:?}");
+});
+```
+
+- `log` (which enables `observer`) forwards every event to the `log` crate with
+  target `straumr`, using `Event::level()` (`Debug`, `Warn`, or `Error`).
+
+`Event` values carry typed fields only (connection IDs, stages, counts, numeric
+protocol codes, `io::ErrorKind`) and no peer-provided text, credentials, URLs,
+paths, message bodies, or raw errors.
+
+### Server events (`straumr-server`)
+
+Every server listener accepts a bounded `mpsc::SyncSender<ListenerEvent>` via
+`with_events(tx)` (single-connection `serve_connection` takes an `EventSink`
+and returns the connection-ending `ConnectionError` directly, never both).
+Sending is non-blocking (`try_send`): a slow or dropped receiver loses events
+without blocking the server, and `dropped_events()` (on `ShutdownHandle`,
+`web::runtime::Server`, or `EventSink`) counts overflows.
+
+```rust,no_run
+use std::{net::TcpListener, sync::mpsc};
+use straumr_server::{FailureCause, ListenerEvent, web::{App, blocking::Server}};
+
+# fn main() -> std::io::Result<()> {
+let (tx, events) = mpsc::sync_channel(64);
+let server = Server::new(App::default())
+    .tcp(TcpListener::bind("127.0.0.1:8080")?)
+    .with_events(tx);
+std::thread::spawn(move || {
+    for event in events {
+        if let ListenerEvent::Failure { id, phase, cause: FailureCause::Application, error, .. } = event {
+            eprintln!("connection {id}, {phase:?}: {error}");
+            let mut cause = std::error::Error::source(&error);
+            while let Some(next) = cause {
+                eprintln!("  because {next}");
+                cause = next.source();
+            }
+        }
+    }
+});
+server.serve()?;
+# Ok(())
+# }
+```
+
+Every `ListenerEvent` emitted by `straumr-server` (`Rejected`, `AcceptRetry`,
+`Failure`, `Panicked`, `LingerLimit`) is also reported in redacted form to
+`straumr-diagnostics` (`ServerRejected`, `ServerAcceptRetry`, `ServerFailed`,
+`ServerPanicked`, `ServerLingerLimit`). Use `straumr-diagnostics` for unified
+stack-wide metrics and logs, and `with_events` when you need the server's
+`Peer`, `FailureCause`, or full `io::Error` cause chain.
