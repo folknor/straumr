@@ -120,7 +120,12 @@ impl SystemSettings {
     /// Windows gives the Internet Options of the user and macOS the output of
     /// `scutil --proxy`. Other Unix systems give those of the running desktop
     /// where `XDG_CURRENT_DESKTOP` names one, then NetworkManager. This may
-    /// run helper programs, which all end at the given cutoff. The query on
+    /// run helper programs and read files. It returns at the given cutoff and
+    /// leaves it to a thread to kill what still runs. What the system itself
+    /// holds up, such as a file or the start of a program on a server that is
+    /// gone, keeps that thread until the system lets go of it, and only then is
+    /// such a program killed. Only so many reads and programs can be under way
+    /// in a process, these included. One more fails at once. The query on
     /// Windows cannot be cut short.
     pub fn read(end: &Cutoff) -> Result<Option<Self>> {
         #[cfg(windows)]

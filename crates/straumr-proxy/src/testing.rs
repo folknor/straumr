@@ -70,3 +70,37 @@ impl Drop for Server {
         }
     }
 }
+
+/// Time that passes only when the test says so, and that wakes whoever waits
+/// for it. It passes once.
+#[cfg(any(unix, feature = "pac"))]
+pub(crate) struct Manual {
+    now: std::sync::Mutex<std::time::Instant>,
+    /// Closed when the time has passed.
+    passed: (async_channel::Sender<()>, async_channel::Receiver<()>),
+}
+#[cfg(any(unix, feature = "pac"))]
+impl Manual {
+    pub(crate) fn new() -> Self {
+        Self {
+            now: std::sync::Mutex::new(crate::tuning::monotonic_now()),
+            passed: async_channel::bounded(1),
+        }
+    }
+    pub(crate) fn pass(&self, time: std::time::Duration) {
+        *self.now.lock().unwrap() += time;
+        self.passed.0.close();
+    }
+}
+#[cfg(any(unix, feature = "pac"))]
+impl straumr_http::Clock for Manual {
+    fn now(&self) -> std::time::Instant {
+        *self.now.lock().unwrap()
+    }
+    fn sleep_until(&self, _: std::time::Instant) -> straumr_http::Sleep {
+        let passed = self.passed.1.clone();
+        Box::pin(async move {
+            let _closed = passed.recv().await;
+        })
+    }
+}

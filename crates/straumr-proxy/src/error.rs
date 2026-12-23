@@ -42,8 +42,8 @@ pub enum Error {
         program: SettingsHelper,
         cause: SettingsProgramFailure,
     },
-    /// Reading KDE's proxy configuration failed.
-    KdeSettings(io::Error),
+    /// The `kioslaverc` files of KDE could not be read.
+    KdeSettings(SettingsFileFailure),
     /// A cached system settings read failure.
     SystemRead(std::sync::Arc<Error>),
     /// WinHTTP could not return the current user's proxy configuration.
@@ -481,9 +481,12 @@ reasons! {
 reasons! {
     /// Why discovery could not find out where this network has its PAC script.
     WpadFailure {
-        Deadline => "the DHCP lease was not read in time",
+        LeaseDeadline => "the DHCP lease was not read in time",
         Lease => "the DHCP lease cannot be read",
+        DomainDeadline => "the domain of this host was not read in time",
         Domain => "the domain of this host cannot be read",
+        /// Too many other reads have not come back yet. This one was not begun.
+        ReaderCapacity => "too many other reads have not come back",
     }
 }
 
@@ -493,6 +496,8 @@ reasons! {
         Deadline => "the fetch deadline expired",
         Location => "script location",
         FileUnreadable => "the script file cannot be read",
+        /// Too many other reads have not come back yet. This one was not begun.
+        ReaderCapacity => "too many other reads have not come back",
         TooLong => "the script is too long",
         Redirect => "the script redirect could not be followed",
         Failed => "the script cannot be fetched",
@@ -599,7 +604,13 @@ impl fmt::Display for SettingsHelper {
 #[non_exhaustive]
 pub enum SettingsProgramFailure {
     Spawn(io::Error),
+    /// There was no thread to run it on or to read its output.
+    WorkerStart(io::Error),
+    /// The thread that ran it is gone.
+    Stopped,
     MissingOutput,
+    /// Too many other programs are not over yet, or their output is not. This
+    /// one was not started.
     ReaderCapacity,
     ReadOutput,
     Wait,
@@ -615,7 +626,11 @@ impl fmt::Debug for SettingsProgramFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Spawn(e) => return f.debug_tuple("Spawn").field(&SafeDebug(e)).finish(),
+            Self::WorkerStart(e) => {
+                return f.debug_tuple("WorkerStart").field(&SafeDebug(e)).finish();
+            }
             Self::Exit(code) => return f.debug_tuple("Exit").field(code).finish(),
+            Self::Stopped => "Stopped",
             Self::MissingOutput => "MissingOutput",
             Self::ReaderCapacity => "ReaderCapacity",
             Self::ReadOutput => "ReadOutput",
@@ -632,7 +647,9 @@ impl fmt::Display for SettingsProgramFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Spawn(_) => "could not start",
-            Self::ReaderCapacity => "settings output reader capacity exhausted",
+            Self::WorkerStart(_) => "there was no thread for it",
+            Self::Stopped => "running it was broken off",
+            Self::ReaderCapacity => "too many other programs or their output are not over",
             Self::MissingOutput => "missing standard output pipe",
             Self::ReadOutput => "could not read output",
             Self::Wait => "could not wait for exit",
@@ -642,6 +659,54 @@ impl fmt::Display for SettingsProgramFailure {
             Self::Exit(Some(code)) => return write!(f, "failed with exit code {code}"),
             Self::Exit(None) => "was ended by a signal",
             Self::Unavailable => "did not return settings",
+        })
+    }
+}
+
+/// Why a file with settings gave none.
+#[non_exhaustive]
+pub enum SettingsFileFailure {
+    /// What the system said. A `TimedOut` in it is the system's as well.
+    Read(io::Error),
+    /// There was no thread to read it on.
+    WorkerStart(io::Error),
+    /// The thread that read it is gone.
+    Stopped,
+    /// Too many other reads have not come back yet. This one was not begun.
+    ReaderCapacity,
+    /// The time for the lookup was over.
+    Deadline,
+    /// The files have more than 1 MiB together.
+    TooLong,
+    InvalidUtf8,
+}
+
+impl fmt::Debug for SettingsFileFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Read(e) => return f.debug_tuple("Read").field(&SafeDebug(e)).finish(),
+            Self::WorkerStart(e) => {
+                return f.debug_tuple("WorkerStart").field(&SafeDebug(e)).finish();
+            }
+            Self::Stopped => "Stopped",
+            Self::ReaderCapacity => "ReaderCapacity",
+            Self::Deadline => "Deadline",
+            Self::TooLong => "TooLong",
+            Self::InvalidUtf8 => "InvalidUtf8",
+        })
+    }
+}
+
+impl fmt::Display for SettingsFileFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Read(_) => "could not be read",
+            Self::WorkerStart(_) => "there was no thread to read it",
+            Self::Stopped => "reading it was broken off",
+            Self::ReaderCapacity => "too many other reads have not come back",
+            Self::Deadline => "was not read within the deadline",
+            Self::TooLong => "is too long",
+            Self::InvalidUtf8 => "is not UTF-8",
         })
     }
 }
@@ -675,7 +740,7 @@ impl fmt::Debug for Error {
                 .field("program", program)
                 .field("cause", cause)
                 .finish(),
-            Self::KdeSettings(e) => one(f, "KdeSettings", &SafeDebug(e)),
+            Self::KdeSettings(e) => one(f, "KdeSettings", e),
             Self::SystemRead(e) => one(f, "SystemRead", e),
             Self::WinHttpSettings(code) => one(f, "WinHttpSettings", code),
             Self::Io(e) => one(f, "Io", &SafeDebug(e)),
@@ -733,7 +798,7 @@ impl fmt::Display for Error {
             Self::SystemRead(_) => {
                 f.write_str("the proxy settings of the system could not be read")
             }
-            Self::KdeSettings(_) => f.write_str("could not read kioslaverc"),
+            Self::KdeSettings(cause) => write!(f, "kioslaverc: {cause}"),
             Self::WinHttpSettings(code) => write!(
                 f,
                 "WinHttpGetIEProxyConfigForCurrentUser failed with code {code}"
@@ -811,10 +876,13 @@ impl std::error::Error for Error {
             Self::LoginProvider(error) | Self::LoginDenied(error) => Some(&**error),
             Self::PacLookup { cause, .. } => Some(cause),
             Self::SettingsProgram {
-                cause: SettingsProgramFailure::Spawn(error),
+                cause:
+                    SettingsProgramFailure::Spawn(error) | SettingsProgramFailure::WorkerStart(error),
                 ..
             }
-            | Self::KdeSettings(error) => Some(error),
+            | Self::KdeSettings(
+                SettingsFileFailure::Read(error) | SettingsFileFailure::WorkerStart(error),
+            ) => Some(error),
             Self::Dial { source, .. } => Some(source),
             Self::Io(e)
             | Self::NotReady(e)
@@ -823,6 +891,7 @@ impl std::error::Error for Error {
             | Self::ProxyTlsSetup(e)
             | Self::ProxyTls { source: e, .. } => Some(e),
             Self::SettingsProgram { .. }
+            | Self::KdeSettings(_)
             | Self::Invalid(_)
             | Self::Unsupported(_)
             | Self::InvalidEnvironment(_)
@@ -994,6 +1063,7 @@ mod tests {
                 program: SettingsHelper::Nmcli,
                 cause: SettingsProgramFailure::Spawn(foreign()),
             })),
+            Error::KdeSettings(SettingsFileFailure::Read(foreign())),
         ] {
             let shown = format!("{error:?} {error:#?} {error}");
             assert!(!shown.contains(MARKER), "{shown}");
@@ -1019,6 +1089,7 @@ mod tests {
             Error::InvalidConnect(UsageError::ReservedHeader),
             Error::Protocol(ProxyViolation::HttpResponse(PeerError::InvalidStatus)),
             Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(5))),
+            Error::KdeSettings(SettingsFileFailure::Read(io::ErrorKind::TimedOut.into())),
             Error::Entropy(straumr_tls::rng::RngError::Unavailable),
             Error::PacLookup {
                 discovery: PacDiscovery::Wpad,

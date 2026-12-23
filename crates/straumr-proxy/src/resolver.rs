@@ -512,6 +512,13 @@ impl ResolverBuilder {
     /// share it, and a resolver can only take a few of the places that all
     /// lookups of the process have. Without a limit, work that hangs keeps
     /// its place, so enough resolvers with one can still stop the others.
+    ///
+    /// A file or a program can be held up by the system for ever, as by a file
+    /// server that is gone. Reading the settings of a desktop, or a script from
+    /// a file, fails in time all the same and leaves a thread behind until that
+    /// ends. There can be only so many in a process: past that, reads fail at
+    /// once with a `ReaderCapacity`. A reader given with
+    /// [`Self::settings_reader`] has to keep to the time itself.
     pub fn pac_timeout(mut self, timeout: Duration) -> Self {
         self.options.pac_timeout = timeout;
         self

@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![deny(unsafe_code, clippy::disallowed_methods)]
 
+#[cfg(any(unix, feature = "pac"))]
+mod aside;
 mod auth;
 mod bypass;
 mod connector;
@@ -39,8 +41,9 @@ pub use crate::drive::{Progress, drive};
 pub use crate::error::{
     ConnectStep, DialStep, DialTarget, Error, HttpViolation, InvalidInput, Invariant, Misuse,
     NativeErrorDomain, NativePacFailure, NtlmViolation, PacDiscovery, PacFailureCause,
-    PacFetchFailure, ProxyTlsFault, ProxyViolation, Result, ScriptFailure, SettingsHelper,
-    SettingsProgramFailure, SocksViolation, TimeLimit, UnsupportedFeature, WpadFailure,
+    PacFetchFailure, ProxyTlsFault, ProxyViolation, Result, ScriptFailure, SettingsFileFailure,
+    SettingsHelper, SettingsProgramFailure, SocksViolation, TimeLimit, UnsupportedFeature,
+    WpadFailure,
 };
 pub use crate::handshake::{Handshake, Limits, Step};
 #[cfg(feature = "http-connector")]

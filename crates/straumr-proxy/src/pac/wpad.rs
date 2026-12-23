@@ -1,9 +1,14 @@
 //! Where WPAD looks: the URL in the DHCP lease, then `wpad` in the domains
 //! this machine is in.
 use crate::{
-    Error, SettingsHelper, SettingsProgramFailure, WpadFailure, system::process::run_unless,
+    Error, SettingsHelper, SettingsProgramFailure, WpadFailure,
+    aside::{Unanswered, Unread, aside, read_within},
+    system::process::run_unless,
+    tuning::{FILE_BYTES, FILE_READERS},
 };
 use std::io;
+
+static HOST_READS: async_lock::Semaphore = async_lock::Semaphore::new(FILE_READERS);
 
 /// Whether the search must stop at `domain`. Anyone could register
 /// `wpad.co.uk` and serve every machine under it a PAC script, so the search
@@ -19,7 +24,7 @@ fn stops_at(domain: &str) -> bool {
 }
 /// Parent domains, nearest first, up to the first public suffix. In ASCII, as
 /// they are asked for and as the list has them. None if there cannot be a host
-/// `wpad` in them.
+/// `wpad` in them, which has to fit in a DNS name with them.
 fn domains(fqdn: &str) -> Vec<String> {
     let Some((_, domain)) = fqdn.trim_matches('.').split_once('.') else {
         return Vec::new();
@@ -27,14 +32,18 @@ fn domains(fqdn: &str) -> Vec<String> {
     let Ok(url::Host::Domain(domain)) = url::Host::parse(domain) else {
         return Vec::new();
     };
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.iter().any(|label| label.is_empty()) {
+    if domain.split('.').any(str::is_empty) {
         return Vec::new();
     }
-    (0..labels.len())
-        .map(|i| labels[i..].join("."))
-        .take_while(|domain| !stops_at(domain))
-        .collect()
+    std::iter::successors(Some(domain.as_str()), |domain| {
+        domain.split_once('.').map(|(_, parent)| parent)
+    })
+    .filter(|domain| {
+        "wpad.".len() + domain.len() <= 253 && domain.split('.').all(|label| label.len() <= 63)
+    })
+    .take_while(|domain| !stops_at(domain))
+    .map(String::from)
+    .collect()
 }
 /// The URI scheme a text begins with.
 fn scheme(text: &str) -> Option<&str> {
@@ -86,44 +95,84 @@ fn leases(end: &straumr_http::Cutoff) -> Result<Vec<String>, WpadFailure> {
         Err(Error::SettingsProgram {
             cause: SettingsProgramFailure::Deadline,
             ..
-        }) => Err(WpadFailure::Deadline),
+        }) => Err(WpadFailure::LeaseDeadline),
+        Err(Error::SettingsProgram {
+            cause: SettingsProgramFailure::ReaderCapacity,
+            ..
+        }) => Err(WpadFailure::ReaderCapacity),
         Err(_) => Err(WpadFailure::Lease),
     }
 }
 
 // These files are the portable backend's hostname sources. If the local
 // hostname lacks a domain, the first configured search domain supplies it.
-fn fqdn(read: impl Fn(&str) -> io::Result<Vec<u8>>) -> io::Result<Option<String>> {
+//
+// `read` gives None for a file that is not there.
+fn fqdn(
+    read: impl Fn(&str) -> Result<Option<Vec<u8>>, WpadFailure>,
+) -> Result<Option<String>, WpadFailure> {
     // Decode only the fields we use. A comment may hold arbitrary
     // bytes, but an unreadable search domain is a failed discovery.
-    let contents = |path| match read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    };
-    let name = match contents("/proc/sys/kernel/hostname")? {
+    let text = |bytes| std::str::from_utf8(bytes).map_err(|_| WpadFailure::Domain);
+    let name = match read("/proc/sys/kernel/hostname")? {
         Some(name) => Some(name),
-        None => contents("/etc/hostname")?,
+        None => read("/etc/hostname")?,
     };
     let Some(name) = name else {
         return Ok(None);
     };
-    let name = std::str::from_utf8(&name).map_err(io::Error::other)?.trim();
+    let name = text(&name)?.trim();
     if name.contains('.') {
         return Ok(Some(name.into()));
     }
-    let resolv = contents("/etc/resolv.conf")?.unwrap_or_default();
+    let resolv = read("/etc/resolv.conf")?.unwrap_or_default();
     let domain = resolv.split(|b| *b == b'\n').find_map(|line| {
         let mut words = line
             .split(u8::is_ascii_whitespace)
             .filter(|word| !word.is_empty());
         matches!(words.next()?, b"search" | b"domain").then(|| words.next())?
     });
-    let domain = domain
-        .map(std::str::from_utf8)
-        .transpose()
-        .map_err(io::Error::other)?;
+    let domain = domain.map(text).transpose()?;
     Ok(domain.map(|domain| format!("{name}.{domain}")))
+}
+fn opened<T>(file: io::Result<T>) -> Result<Option<T>, WpadFailure> {
+    match file {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(WpadFailure::Domain),
+    }
+}
+/// The name of this host from its files, on a thread that may be left behind.
+fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> {
+    if end.expired() {
+        return Err(WpadFailure::DomainDeadline);
+    }
+    let slot = HOST_READS
+        .try_acquire()
+        .ok_or(WpadFailure::ReaderCapacity)?;
+    let until = end.clone();
+    aside(end, move || {
+        let _slot = slot;
+        fqdn(|path| {
+            if until.expired() {
+                return Err(WpadFailure::DomainDeadline);
+            }
+            let Some(file) = opened(std::fs::File::open(path))? else {
+                return Ok(None);
+            };
+            match read_within(file, FILE_BYTES, &until) {
+                Ok(mut bytes) => Ok(Some(std::mem::take(&mut *bytes))),
+                Err(Unread::Expired) => Err(WpadFailure::DomainDeadline),
+                Err(Unread::TooLong | Unread::Failed(_)) => Err(WpadFailure::Domain),
+            }
+        })
+    })
+    .unwrap_or_else(|why| {
+        Err(match why {
+            Unanswered::Expired => WpadFailure::DomainDeadline,
+            Unanswered::Gone | Unanswered::Start(_) => WpadFailure::Domain,
+        })
+    })
 }
 fn guesses(name: Option<&str>) -> Vec<String> {
     domains(name.unwrap_or_default())
@@ -144,11 +193,7 @@ pub(super) type Found = Result<Candidate, WpadFailure>;
 /// Where to look, the nearest first. Nothing is read before the search gets to
 /// it, so that a source that fails does not matter behind a script.
 pub(super) fn discover(end: &straumr_http::Cutoff) -> impl Iterator<Item = Found> {
-    let domain = || {
-        fqdn(|path| std::fs::read(path))
-            .map(|name| guesses(name.as_deref()))
-            .map_err(|_| WpadFailure::Domain)
-    };
+    let domain = || host_name(end).map(|name| guesses(name.as_deref()));
     in_order(|| leases(end), domain)
 }
 fn in_order(
@@ -205,8 +250,8 @@ mod tests {
     fn discovery_unreadable_domain_is_not_an_absent_domain() {
         for name in [b"pc.\xff.example.org".as_slice(), b"pc"] {
             let result = fqdn(|path| match path {
-                "/proc/sys/kernel/hostname" => Ok(name.into()),
-                "/etc/resolv.conf" => Ok(b"search \xff.example.org".to_vec()),
+                "/proc/sys/kernel/hostname" => Ok(Some(name.into())),
+                "/etc/resolv.conf" => Ok(Some(b"search \xff.example.org".to_vec())),
                 _ => unreachable!(),
             });
             assert!(result.is_err());
@@ -245,7 +290,7 @@ mod tests {
             let name = fqdn(|path| {
                 let file = files.iter().find(|(name, _)| *name == path);
                 let content = file.map_or(Err(io::ErrorKind::NotFound), |(_, content)| *content);
-                content.map(<[u8]>::to_vec).map_err(io::Error::from)
+                opened(content.map(<[u8]>::to_vec).map_err(io::Error::from))
             });
             assert_eq!(
                 name.map_err(|_| ()),
@@ -253,6 +298,30 @@ mod tests {
                 "{files:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_host_name_is_not_read_out_of_time() {
+        let clock = std::sync::Arc::new(straumr_http::SystemClock);
+        let none = straumr_http::Cutoff::after(clock, std::time::Duration::ZERO);
+        assert_eq!(host_name(&none), Err(WpadFailure::DomainDeadline));
+    }
+
+    /// `wpad` in the nearest domain would be too long a name, in its parent not.
+    #[test]
+    fn a_domain_that_is_too_long_does_not_hide_its_parent() {
+        let label = "a".repeat(63);
+        let parent = format!("{label}.{label}.{label}.corp.example.com");
+        for (nearest, fits) in [(1, true), (39, true), (40, false)] {
+            let long = format!("{}.{parent}", "b".repeat(nearest));
+            let found = domains(&format!("pc.{long}"));
+            assert_eq!(found[0], if fits { long } else { parent.clone() });
+        }
+        let found = domains(&format!("pc.{label}a.corp.example.com"));
+        assert_eq!(found[0], "corp.example.com");
+        let endless = domains(&format!("pc.{}example.com", "a.".repeat(400_000)));
+        assert!(endless.iter().all(|domain| domain.len() <= 248));
+        assert!(endless.len() > 100);
     }
 
     #[cfg(feature = "public-suffix")]

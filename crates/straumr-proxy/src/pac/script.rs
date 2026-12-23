@@ -26,6 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::aside::{Unanswered, aside};
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+use crate::aside::{Unread, read_within};
 use crate::tuning::{NoAnswer, answer, pac as limits};
 use crate::{PacFailureCause as Cause, ScriptFailure};
 use straumr_http::Cutoff;
@@ -615,21 +618,18 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
             JsError::from_opaque(JsValue::undefined())
         };
         let slot = DNS_LOOKUPS.try_acquire().ok_or_else(unable)?;
-        let (tx, rx) = async_channel::bounded(1);
         let name = host.to_string();
-        thread::Builder::new()
-            .spawn(move || {
-                let _slot = slot;
-                let list = (name.as_str(), 0)
-                    .to_socket_addrs()
-                    .map(|l| l.map(|a| a.ip()).collect());
-                drop(tx.try_send(list));
-            })
-            .map_err(|_| unable())?;
+        let answer = aside(&wait, move || {
+            let _slot = slot;
+            (name.as_str(), 0)
+                .to_socket_addrs()
+                .map(|l| l.map(|a| a.ip()).collect())
+        });
         // To the script, a name that is not found in time does not exist.
-        let list: Vec<_> = match answer(&wait, &rx) {
+        let list: Vec<_> = match answer {
             Ok(Ok(list)) => list,
             Ok(Err(e)) if !lookup_broke(&e) => Vec::new(),
+            Err(Unanswered::Start(_error)) => return Err(unable()),
             _ => {
                 fell_short();
                 Vec::new()
@@ -701,15 +701,22 @@ enum Loaded {
     Unreachable,
     Failed(Cause),
     /// The time was up, and part of it had gone to something else, such as the
-    /// first reading of the settings. Whoever asks next tries again.
+    /// first reading of the settings. Or there was no thread for a read. Neither
+    /// says anything about the script, so whoever asks next tries again.
     Hurried(Cause),
 }
 impl Loaded {
     fn on(self, whole: bool) -> Self {
         match self {
             Self::Failed(
+                why @ (Cause::Fetch(crate::PacFetchFailure::ReaderCapacity)
+                | Cause::Discovery(crate::WpadFailure::ReaderCapacity)),
+            ) => Self::Hurried(why),
+            Self::Failed(
                 why @ (Cause::Fetch(crate::PacFetchFailure::Deadline)
-                | Cause::Discovery(crate::WpadFailure::Deadline)
+                | Cause::Discovery(
+                    crate::WpadFailure::LeaseDeadline | crate::WpadFailure::DomainDeadline,
+                )
                 | Cause::Evaluate(ScriptFailure::LoadTimeout)),
             ) if !whole => Self::Hurried(why),
             loaded => loaded,
@@ -1090,34 +1097,28 @@ fn judge(error: &straumr_http::Error, hung_up: bool) -> FetchFailure {
     failed(crate::PacFetchFailure::Failed)
 }
 
-/// At most one byte more than a script may have. Nothing interrupts the read of
-/// a file whose server is gone, or of a pipe that nobody writes to, so it runs on
-/// a thread that may be left behind.
+/// Nothing interrupts the read of a file whose server is gone, or of a pipe that
+/// nobody writes to, so it runs on a thread that may be left behind.
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 fn read_file(
     path: std::path::PathBuf,
     budget: &Cutoff,
 ) -> std::result::Result<Vec<u8>, crate::PacFetchFailure> {
-    use crate::PacFetchFailure::{Deadline, FileUnreadable};
-    use std::io::Read;
-    let slot = FILE_READS.try_acquire().ok_or(FileUnreadable)?;
-    let (tx, rx) = async_channel::bounded(1);
-    thread::Builder::new()
-        .spawn(move || {
-            let _slot = slot;
-            let read = std::fs::File::open(path).and_then(|file| {
-                let mut bytes = Vec::new();
-                file.take(limits::SCRIPT_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                Ok(bytes)
-            });
-            drop(tx.try_send(read));
-        })
-        .map_err(|_| FileUnreadable)?;
-    match answer(budget, &rx) {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Err(NoAnswer::Expired) => Err(Deadline),
-        Ok(Err(_)) | Err(NoAnswer::Gone) => Err(FileUnreadable),
+    use crate::PacFetchFailure::{Deadline, FileUnreadable, ReaderCapacity, TooLong};
+    let slot = FILE_READS.try_acquire().ok_or(ReaderCapacity)?;
+    let end = budget.clone();
+    let read = aside(budget, move || {
+        let _slot = slot;
+        let file = std::fs::File::open(path).map_err(Unread::Failed)?;
+        read_within(file, limits::SCRIPT_BYTES, &end)
+    });
+    match read {
+        Ok(Ok(mut bytes)) => Ok(std::mem::take(&mut *bytes)),
+        Ok(Err(Unread::TooLong)) => Err(TooLong),
+        Ok(Err(Unread::Expired)) | Err(Unanswered::Expired) => Err(Deadline),
+        Ok(Err(Unread::Failed(_))) | Err(Unanswered::Gone | Unanswered::Start(_)) => {
+            Err(FileUnreadable)
+        }
     }
 }
 
@@ -1137,9 +1138,6 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, Fetch
             .to_file_path()
             .map_err(|()| Failed(crate::PacFetchFailure::Location))?;
         let bytes = read_file(path, budget).map_err(Failed)?;
-        if bytes.len() > limits::SCRIPT_BYTES {
-            return Err(Failed(crate::PacFetchFailure::TooLong));
-        }
         return Ok(Document {
             bytes,
             declared: false,
@@ -1935,6 +1933,21 @@ mod tests {
             let ask = cache.evaluate(&source, &target, &Runner::Caller, &mut time);
             assert_eq!(block_on(ask).is_err(), kept);
             cache.entries.lock().unwrap().clear();
+        }
+        for why in [
+            crate::WpadFailure::LeaseDeadline,
+            crate::WpadFailure::DomainDeadline,
+        ] {
+            let late = || Loaded::Failed(Cause::Discovery(why));
+            assert!(matches!(late().on(false), Loaded::Hurried(_)));
+            assert!(matches!(late().on(true), Loaded::Failed(_)));
+        }
+        // Nobody looked for the script, however much time there was.
+        for why in [
+            Cause::Fetch(crate::PacFetchFailure::ReaderCapacity),
+            Cause::Discovery(crate::WpadFailure::ReaderCapacity),
+        ] {
+            assert!(matches!(Loaded::Failed(why).on(true), Loaded::Hurried(_)));
         }
         // What is no matter of time is kept in any case.
         let broken = Loaded::Failed(Cause::Evaluate(ScriptFailure::DoesNotLoad));

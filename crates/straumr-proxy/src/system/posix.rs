@@ -150,24 +150,31 @@ fn locks(options: &str) -> bool {
 // The file is read again on refresh and can then name different variables.
 // Keep the resolver's snapshot, wiping the values when it is dropped.
 type KdeEnvironment = BTreeMap<String, Zeroizing<Vec<u8>>>;
+/// By key in lower case, each with whether it is locked. One can hold a login.
+type KdeValues = BTreeMap<String, (Zeroizing<String>, bool)>;
 
 /// The `[Proxy Settings]` section of every `kioslaverc`, merged as KConfig
 /// does it. The least important file is the first. Those before the user's
 /// own are the administrator's, who can lock a key, the section or the file.
-fn kde(files: &[impl AsRef<str>], env: &KdeEnvironment) -> Option<SystemSettings> {
+///
+/// None without such a section. No file is asked for once nothing in it could
+/// count, so a home that cannot be read does not matter behind a lock.
+fn merge_kde<E>(
+    files: impl IntoIterator<Item = std::result::Result<Zeroizing<String>, E>>,
+) -> std::result::Result<Option<KdeValues>, E> {
     let mut found = false;
-    let mut section_locked = false;
-    let mut values: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut values = KdeValues::new();
     for file in files {
+        let file = file?;
         let mut inside = false;
         let mut lock_section = false;
         let mut lock_file = false;
-        for line in file.as_ref().lines().map(str::trim) {
+        for line in file.lines().map(str::trim) {
             if line == "[$i]" {
                 lock_file = true;
             } else if let Some(rest) = line.strip_prefix("[Proxy Settings]") {
                 // Options can follow. A name would be a section inside this one.
-                inside = !section_locked && (rest.is_empty() || rest.starts_with("[$"));
+                inside = rest.is_empty() || rest.starts_with("[$");
                 found |= inside;
                 lock_section |= inside && locks(rest);
             } else if line.starts_with('[') {
@@ -177,18 +184,19 @@ fn kde(files: &[impl AsRef<str>], env: &KdeEnvironment) -> Option<SystemSettings
                 let (key, options) = key.split_once('[').unwrap_or((key, ""));
                 let key = key.trim().to_ascii_lowercase();
                 if values.get(&key).is_none_or(|(_, locked)| !locked) {
-                    values.insert(key, (value.trim().to_string(), locks(options)));
+                    let value = Zeroizing::new(value.trim().to_string());
+                    values.insert(key, (value, locks(options)));
                 }
             }
         }
-        section_locked |= lock_section;
-        if lock_file {
+        if lock_section || lock_file {
             break;
         }
     }
-    if !found {
-        return None;
-    }
+    Ok(found.then_some(values))
+}
+
+fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
     let get = |key: &str| values.get(key).map_or("", |(value, _)| value.as_str());
     let mut s = SystemSettings::new(Origin::Kde);
     match get("proxytype") {
@@ -358,6 +366,61 @@ impl DesktopEnvironment {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+static KDE_READS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::FILE_READERS);
+
+/// Every `kioslaverc` in these directories. They are read on a thread that may be
+/// left behind, since nothing interrupts the read of a file whose server is gone.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_kde(
+    dirs: &[std::path::PathBuf],
+    end: &straumr_http::Cutoff,
+) -> std::result::Result<Option<KdeValues>, crate::SettingsFileFailure> {
+    use crate::{
+        SettingsFileFailure as Failure,
+        aside::{Unanswered, Unread, aside, read_within},
+    };
+    if dirs.is_empty() {
+        return Ok(None);
+    }
+    if end.expired() {
+        return Err(Failure::Deadline);
+    }
+    let slot = KDE_READS.try_acquire().ok_or(Failure::ReaderCapacity)?;
+    let (dirs, until) = (dirs.to_vec(), end.clone());
+    aside(end, move || {
+        let _slot = slot;
+        let mut left = crate::tuning::FILE_BYTES;
+        let mut text = |dir: &std::path::PathBuf| {
+            // The file before can have taken any time.
+            if until.expired() {
+                return Err(Failure::Deadline);
+            }
+            let file = match std::fs::File::open(dir.join("kioslaverc")) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(Failure::Read(error)),
+            };
+            let bytes = read_within(file, left, &until).map_err(|why| match why {
+                Unread::Expired => Failure::Deadline,
+                Unread::TooLong => Failure::TooLong,
+                Unread::Failed(error) => Failure::Read(error),
+            })?;
+            left -= bytes.len();
+            let text = std::str::from_utf8(&bytes).map_err(|_| Failure::InvalidUtf8)?;
+            Ok(Some(Zeroizing::new(text.to_owned())))
+        };
+        merge_kde(dirs.iter().filter_map(|dir| text(dir).transpose()))
+    })
+    .unwrap_or_else(|why| {
+        Err(match why {
+            Unanswered::Expired => Failure::Deadline,
+            Unanswered::Gone => Failure::Stopped,
+            Unanswered::Start(error) => Failure::WorkerStart(error),
+        })
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn read(
     end: &straumr_http::Cutoff,
     env: &DesktopEnvironment,
@@ -372,15 +435,8 @@ pub(crate) fn read(
         Ok(output.and_then(|out| gsettings(&parse_gsettings(&out), schema, origin)))
     };
     let kioslaverc = || {
-        let mut files = Vec::new();
-        for dir in &env.config_dirs {
-            match std::fs::read_to_string(dir.join("kioslaverc")) {
-                Ok(text) => files.push(text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(crate::Error::KdeSettings(error)),
-            }
-        }
-        Ok(kde(&files, &env.variables))
+        let values = read_kde(&env.config_dirs, end).map_err(crate::Error::KdeSettings)?;
+        Ok(values.and_then(|values| kde(&values, &env.variables)))
     };
     let network = || {
         let active = ["-g", "UUID", "connection", "show", "--active"];
@@ -450,8 +506,101 @@ mod tests {
     fn gnome(text: &str) -> Option<SystemSettings> {
         gsettings(&parse_gsettings(text), SCHEMA, Origin::Gnome)
     }
+    fn merged(files: &[&str], env: &KdeEnvironment) -> Option<SystemSettings> {
+        let files = files.iter().map(|text| Ok(Zeroizing::new((*text).into())));
+        let values = merge_kde::<std::convert::Infallible>(files).unwrap();
+        values.and_then(|values| super::kde(&values, env))
+    }
     fn kde(text: &str) -> Option<SystemSettings> {
-        super::kde(&[text], &KdeEnvironment::new())
+        merged(&[text], &KdeEnvironment::new())
+    }
+
+    /// Behind a lock nothing is read, and so nothing can fail.
+    #[test]
+    fn a_locked_kde_file_ends_the_reading() {
+        let own = |text: &str| {
+            let first = Ok(Zeroizing::new(text.to_string()));
+            merge_kde([first, Err("the home")]).map(|values| values.is_some())
+        };
+        assert_eq!(own("[$i]\n[Proxy Settings]\nProxyType=0"), Ok(true));
+        assert_eq!(own("[Proxy Settings][$i]\nProxyType=0"), Ok(true));
+        assert_eq!(own("[$i]\n[Other]\nProxyType=0"), Ok(false));
+        assert_eq!(own("[Proxy Settings]\nProxyType[$i]=0"), Err("the home"));
+    }
+
+    /// Nothing interrupts the opening of a pipe that nobody writes to.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
+        use crate::{Error, Resolver, SettingsFileFailure as Failure};
+        use std::time::Duration;
+        let scratch = straumr_test_support::Scratch::new("kde-pipe");
+        let file = scratch.path().join("kioslaverc");
+        assert!(
+            straumr_test_support::require_peer("mkfifo")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Lets go of whoever still waits for a writer. For reading as well, or
+        // it would wait for a reader itself.
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let _released = wait.recv_timeout(Duration::from_secs(10));
+            let both = std::fs::File::options().read(true).write(true).open(file);
+            drop(both.unwrap());
+        });
+        let resolver = Resolver::builder()
+            .environment([
+                ("XDG_CURRENT_DESKTOP".into(), "KDE".into()),
+                ("XDG_CONFIG_DIRS".into(), "relative".into()),
+                (
+                    "XDG_CONFIG_HOME".into(),
+                    scratch.path().as_os_str().to_owned(),
+                ),
+            ] as [(std::ffi::OsString, std::ffi::OsString); 3])
+            .pac_timeout(Duration::from_millis(50))
+            .build();
+        let Err(Error::SystemRead(why)) = resolver.lookup(&Target::parse("http://a.x/").unwrap())
+        else {
+            panic!("a pipe without a writer has no settings");
+        };
+        assert!(
+            matches!(*why, Error::KdeSettings(Failure::Deadline)),
+            "{why:?}"
+        );
+        drop(done);
+        writer.join().unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn kde_files_share_one_limit() {
+        use crate::{SettingsFileFailure as Failure, tuning::FILE_BYTES};
+        let scratch = straumr_test_support::Scratch::new("kde-limit");
+        let dirs = ["a", "b", "missing"].map(|dir| scratch.path().join(dir));
+        let end = straumr_http::Cutoff::after(
+            std::sync::Arc::new(straumr_http::SystemClock),
+            std::time::Duration::from_secs(10),
+        );
+        let write = |dir: usize, bytes: &[u8]| {
+            std::fs::create_dir_all(&dirs[dir]).unwrap();
+            std::fs::write(dirs[dir].join("kioslaverc"), bytes).unwrap();
+        };
+        let mut half = b"[Proxy Settings]\nProxyType=3\n".to_vec();
+        half.resize(FILE_BYTES / 2, b' ');
+        write(0, &half);
+        write(1, &half);
+        assert!(read_kde(&dirs, &end).unwrap().is_some());
+        half.push(b' ');
+        write(1, &half);
+        assert!(matches!(read_kde(&dirs, &end), Err(Failure::TooLong)));
+        write(1, b"\xff");
+        assert!(matches!(read_kde(&dirs, &end), Err(Failure::InvalidUtf8)));
+        std::fs::remove_file(dirs[1].join("kioslaverc")).unwrap();
+        std::fs::create_dir(dirs[1].join("kioslaverc")).unwrap();
+        assert!(matches!(read_kde(&dirs, &end), Err(Failure::Read(_))));
     }
 
     /// Only a mode that says so means that there is nothing here.
@@ -496,7 +645,7 @@ mod tests {
             let user = format!(
                 "[Proxy Settings]\nhttpProxy=changed\nhttpsProxy={name}\nNoProxyFor={name}"
             );
-            super::kde(&[admin, &user], &vars).unwrap()
+            merged(&[admin, &user], &vars).unwrap()
         };
         for name in [
             "office",
@@ -533,7 +682,7 @@ mod tests {
     #[test]
     fn kde_files_are_merged_and_can_be_locked() {
         let proxy = |files: &[&str]| {
-            let s = super::kde(files, &KdeEnvironment::new()).unwrap();
+            let s = merged(files, &KdeEnvironment::new()).unwrap();
             match &s.proxies.http {
                 slot if slot.is_unset() => "Unset".into(),
                 slot @ crate::ProxySlot::Proxies(_) => slot.expect_proxy().to_string(),
@@ -563,7 +712,7 @@ mod tests {
         assert_eq!(proxy(&[&shared, host]), "http://own:1");
         assert_eq!(proxy(&[&shared, "[Other]\nhttpProxy=x"]), "http://shared:1");
         assert!(kde("[Proxy Settings][Inner]\nProxyType=1").is_none());
-        assert!(super::kde(&[] as &[&str], &KdeEnvironment::new()).is_none());
+        assert!(merged(&[], &KdeEnvironment::new()).is_none());
     }
 
     /// The list means the opposite, so nothing else than a no may be one.

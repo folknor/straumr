@@ -22,6 +22,19 @@ pub(crate) const LOOKUP_CAPACITY: usize = 16;
 pub(crate) const LOOKUP_PLACES: usize = 4;
 #[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
 pub(crate) const HELPER_READERS: usize = 16;
+/// Reads of `kioslaverc`, and as many of the host name files. Each holds a
+/// thread, also when it was given up. Well above `LOOKUP_CAPACITY`.
+#[cfg(any(
+    all(unix, not(target_os = "macos")),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
+pub(crate) const FILE_READERS: usize = 64;
+/// For every `kioslaverc` together, and for each of the host name files.
+#[cfg(any(
+    all(unix, not(target_os = "macos")),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
+pub(crate) const FILE_BYTES: usize = 1 << 20;
 #[cfg(target_os = "macos")]
 pub(crate) const CF_RUN_LOOP_SLICE: Duration = Duration::from_millis(50);
 pub(crate) const CONNECT_MARGIN: Duration = Duration::from_secs(1);

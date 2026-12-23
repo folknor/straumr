@@ -175,6 +175,10 @@ NetworkManager's automatic mode select WPAD. KDE's settings are those of
 `kioslaverc` in `XDG_CONFIG_HOME` over those in `XDG_CONFIG_DIRS`, except for
 what an administrator locked there with `[$i]`. A mode that is not known is an
 error for every target, in any of these.
+A lock on the section or the whole file also ends the reading, so a home that
+cannot be read does not matter behind one. One that can matter and is not read in
+time, as from a file server that is gone, is an error (`Error::KdeSettings`, in the
+`Error::SystemRead` of a lookup), and so are files of more than 1 MiB together.
 
 In KDE's system proxy mode (`ProxyType=4`), `httpProxy`, `httpsProxy`,
 `socksProxy` and `NoProxyFor` name environment variables, as
@@ -255,7 +259,8 @@ level can still give an answer on macOS, where Boa refuses it.
 The portable WPAD backend reads DHCP options through NetworkManager. For DNS
 discovery it uses `/proc/sys/kernel/hostname` or `/etc/hostname`, plus the first
 `search` or `domain` value in `/etc/resolv.conf` when needed. On systems without
-those hostname files, only DHCP discovery is available. PAC DNS helpers use
+those hostname files, only DHCP discovery is available. One of these files that is
+over 1 MiB or not read in time is an error. PAC DNS helpers use
 the system resolver and `myIpAddress` uses the local routing table.
 
 It asks the locations in the DHCP lease first, then `wpad` in the domains of
