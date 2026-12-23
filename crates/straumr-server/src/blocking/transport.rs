@@ -167,17 +167,25 @@ impl Conn {
             None => MAX_WAIT,
         };
         self.attempt(deadline, stop, |left| {
-            use io::ErrorKind::{Interrupted, WouldBlock};
             let result = stream.read_within(buf, left.min(slice), left);
-            match &result {
-                Ok(0) if !buf.is_empty() => self.ended.set(true),
-                Err(error) if !matches!(error.kind(), WouldBlock | Interrupted) => {
-                    self.ended.set(true);
-                }
-                _ => {}
+            if !buf.is_empty() || result.is_err() {
+                self.note(&result);
             }
             result
         })
+    }
+
+    /// Remember if that was the last there is to read, before anything else is
+    /// made of it.
+    pub(crate) fn note(&self, read: &io::Result<usize>) {
+        use io::ErrorKind::{Interrupted, WouldBlock};
+        let last = match read {
+            Ok(n) => *n == 0,
+            Err(error) => !matches!(error.kind(), WouldBlock | Interrupted),
+        };
+        if last {
+            self.ended.set(true);
+        }
     }
 
     pub(crate) fn output(
@@ -205,6 +213,17 @@ impl Conn {
 
     pub(crate) fn write_deadline(&self) -> Deadline {
         Deadline::after(self.now(), self.config.write_timeout)
+    }
+
+    /// Whether there is nothing more to read, and nobody may try.
+    #[cfg(feature = "web")]
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.get()
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn write_timeout(&self) -> Duration {
+        self.config.write_timeout
     }
 
     pub(crate) fn date(&self) -> crate::HttpDate {
@@ -457,6 +476,21 @@ pub(crate) struct Socket<S> {
     pub(crate) io: Conn,
     /// Budget for each read of an asynchronous response source.
     pub(crate) silence: Duration,
+    /// Whether to look at the peer while such a source has nothing.
+    pub(crate) watch: bool,
+    /// What those looks have found. It comes before anything the stream has.
+    pub(crate) ahead: crate::web::ahead::Ahead,
+}
+#[cfg(feature = "web")]
+impl<S> Socket<S> {
+    /// Read what is there already, if there is any.
+    pub(crate) fn held(&mut self, buf: &mut [u8], d: Deadline) -> io::Result<Option<usize>> {
+        if self.ahead.rest().is_empty() || buf.is_empty() {
+            return Ok(None);
+        }
+        self.io.left(d)?;
+        Ok(Some(self.ahead.take(buf)))
+    }
 }
 #[cfg(feature = "web")]
 impl Socket<Transport> {
@@ -466,6 +500,7 @@ impl Socket<Transport> {
         admission: crate::Admission,
         start: Instant,
         silence: Duration,
+        watch: bool,
     ) -> Result<Self, Failed> {
         let drain = admission.drain_timeout;
         let io = Conn::new(cfg, drain, start, Some(slot), Whose::default());
@@ -474,6 +509,8 @@ impl Socket<Transport> {
             stream,
             io,
             silence,
+            watch,
+            ahead: Default::default(),
         })
     }
     pub fn slot(&self) -> &Slot {
@@ -486,7 +523,7 @@ impl Socket<Transport> {
         self.io.remaining()
     }
     pub fn write_timeout(&self) -> Duration {
-        self.io.config.write_timeout
+        self.io.write_timeout()
     }
     /// When `connection_timeout` ends the connection.
     pub fn total(&self) -> Deadline {
@@ -495,29 +532,49 @@ impl Socket<Transport> {
     /// Read what has arrived. TLS may have to answer it first, and that has
     /// until `end` and no longer than a `write` may take.
     pub fn try_read(
-        &self,
+        &mut self,
         buf: &mut [u8],
         end: Deadline,
         write: Duration,
     ) -> io::Result<Option<usize>> {
-        let mut reads = crate::PROBE_READS;
-        let left = self.io.left(end)?.min(write);
-        let result = self.stream.try_read(buf, left, &mut reads);
+        match self.held(buf, end)? {
+            None => {
+                let left = self.io.left(end)?.min(write);
+                self.arrived(buf, left, &mut { crate::PROBE_READS })
+            }
+            held => Ok(held),
+        }
+    }
+    /// The same past what a look has found before, in as many `reads` of the
+    /// socket at most.
+    pub fn arrived(
+        &self,
+        buf: &mut [u8],
+        left: Duration,
+        reads: &mut usize,
+    ) -> io::Result<Option<usize>> {
+        let result = self.stream.try_read(buf, left, reads);
         if !result.as_ref().is_err_and(crate::failure::cut_short) {
             self.remaining()?;
         }
         result
     }
-    pub fn read(&self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {
+    pub fn read(&mut self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {
+        if let Some(n) = self.held(buf, d)? {
+            return Ok(n);
+        }
         self.io.read(&mut &self.stream, d, buf)
     }
     /// A read that gives up once `stop` has an error for it.
     pub fn read_unless(
-        &self,
+        &mut self,
         buf: &mut [u8],
         d: Deadline,
         stop: &dyn Fn() -> Option<io::Error>,
     ) -> io::Result<usize> {
+        if let Some(n) = self.held(buf, d)? {
+            return Ok(n);
+        }
         self.io.read_unless(&mut &self.stream, d, Some(stop), buf)
     }
     pub fn write(&self, data: &[u8], d: Deadline) -> io::Result<()> {

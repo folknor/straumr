@@ -34,6 +34,7 @@
 //! ```
 use crate::{OwnedRequestHead, events::Whose};
 use std::sync::Arc;
+pub(crate) mod ahead;
 mod app;
 mod body;
 mod cors;
@@ -58,7 +59,7 @@ pub(crate) mod outbox;
 pub(crate) mod park;
 mod sync;
 pub use crate::blocking::StopToken;
-pub use drive::{Config, Upgraded, serve_connection};
+pub use drive::{Config, OnDisconnect, Upgraded, serve_connection};
 pub use sync::{NoWorker, SyncNext, Threads};
 #[cfg(any(feature = "compression", feature = "files"))]
 pub mod coding;

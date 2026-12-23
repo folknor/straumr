@@ -10,6 +10,7 @@
 //! deadline ends when a handler returns a reply, so event streams can
 //! stay open. Producers should send heartbeats within [`Config::silence`]
 //! and watch [`ContextInfo::shutdown`] to finish during drain.
+//! [`Config::on_disconnect`] drops one, or a handler, whose client has left.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -30,13 +31,14 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, Peer, Source, Threads, Upgrade, Upgraded, Whose,
+    App, Config, ContextInfo, OnDisconnect, Peer, Source, Threads, Upgrade, Upgraded, Whose,
+    ahead::Ahead,
     drive::{self, Wire},
 };
 use crate::{
     Cancelled, ConnectionError, EventSink, ListenerEvent, Phase,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
-    failure::{Failed, silent},
+    failure::{Failed, departed, silent},
     time::{Deadline, MAX_WAIT, expired, left},
 };
 use futures_lite::FutureExt as _;
@@ -155,7 +157,7 @@ struct Socket<'a, S> {
     place: &'a Held,
     can_upgrade: bool,
     head: bool,
-    eof: bool,
+    inlet: Inlet,
     whose: Whose,
     phase: &'a mut Phase,
 }
@@ -171,8 +173,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
             self.cfg.transport,
             start,
             Deadline::NEVER,
-            unread && !self.eof,
+            unread && !self.inlet.eof,
         );
+        // Nobody wants it, and it is out of the peer's way.
+        self.inlet.ahead.clear();
         timed(
             self.cfg.transport.clocks.monotonic,
             self.total,
@@ -190,7 +194,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
                 self.cfg.transport.clocks.monotonic,
                 self.total,
                 deadline,
-                |cx| input(cx, &mut self.stream, &mut buf[..n], &mut self.eof),
+                |cx| self.inlet.poll_read(cx, &mut self.stream, &mut buf[..n]),
             )
             .await
             {
@@ -323,19 +327,74 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
         std::future::pending::<()>().await;
     }
 }
-// Record EOF even if the deadline expires just as the read returns.
-// Closing must not ask the stream for more input then.
-fn input(
-    cx: &mut Context<'_>,
-    stream: &mut (impl AsyncRead + Unpin),
-    buf: &mut [u8],
-    eof: &mut bool,
-) -> Poll<io::Result<usize>> {
-    let mut read = ReadBuf::new(buf);
-    std::task::ready!(Pin::new(stream).poll_read(cx, &mut read))?;
-    let n = read.filled().len();
-    *eof |= n == 0 && !buf.is_empty();
-    Poll::Ready(Ok(n))
+/// The peer's input, all of which goes through here.
+#[derive(Default)]
+struct Inlet {
+    ahead: Ahead,
+    /// Recorded even if the deadline expires just as the read returns. Closing
+    /// must not ask the stream for more input then.
+    eof: bool,
+}
+impl Inlet {
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut (impl AsyncRead + Unpin),
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let held = self.ahead.take(buf);
+        if held > 0 || self.eof {
+            return Poll::Ready(Ok(held));
+        }
+        self.poll_stream(cx, stream, buf)
+    }
+    fn poll_stream(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut (impl AsyncRead + Unpin),
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut read = ReadBuf::new(buf);
+        std::task::ready!(Pin::new(stream).poll_read(cx, &mut read))?;
+        let n = read.filled().len();
+        self.eof |= n == 0 && !buf.is_empty();
+        Poll::Ready(Ok(n))
+    }
+    /// Ready once the peer has left. What it sends until then is kept, or
+    /// dropped if there is too much of it, see [`Ahead::wants`].
+    fn poll_gone(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut (impl AsyncRead + Unpin),
+        owes: Option<u64>,
+    ) -> Poll<Failed> {
+        let mut block = [0; crate::DISCARD_BLOCK];
+        let look = poll_fn(|cx| {
+            for _ in 0..crate::PROBE_READS {
+                if self.eof {
+                    return Poll::Ready(drive::gone());
+                }
+                let n = self.ahead.wants(owes).min(block.len());
+                if n == 0 {
+                    // There is room once the application goes on, or it says
+                    // that it wants no more.
+                    return Poll::Pending;
+                }
+                match std::task::ready!(self.poll_stream(cx, stream, &mut block[..n])) {
+                    // Now, and not at another turn that the application gets first.
+                    Ok(0) => return Poll::Ready(drive::gone()),
+                    Ok(n) => self.ahead.keep(&block[..n]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
+                    Err(error) => return Poll::Ready(departed(error)),
+                }
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        // The application was polled before this, and may have used up the
+        // budget of the task, every time. This has a bound of its own.
+        std::pin::pin!(tokio::task::unconstrained(look)).poll(cx)
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
@@ -344,7 +403,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.place.wake.notified(), if self.head => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| input(cx, &mut self.stream, b, &mut self.eof)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| self.inlet.poll_read(cx, &mut self.stream, b)) => r,
         }
     }
     async fn idle_read(
@@ -367,7 +426,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.place.wake.notified(), if self.head => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| input(cx, &mut self.stream, b, &mut self.eof)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| self.inlet.poll_read(cx, &mut self.stream, b)) => r,
             _ = release => {
                 shrink();
                 self.read(b, d).await
@@ -410,15 +469,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         if end.passed(clock()) {
             return Err(silent());
         }
-        let read = within(clock, end, futures_lite::AsyncReadExt::read(r.reader(), b));
-        let n = read
-            .await
-            .ok_or_else(silent)?
-            .map_err(Failed::application)?;
+        let watch = self.cfg.on_disconnect != OnDisconnect::Ignore;
+        let reader = r.reader();
+        let read = poll_fn(|cx| {
+            if let Poll::Ready(read) =
+                futures_lite::AsyncRead::poll_read(Pin::new(&mut **reader), cx, b)
+            {
+                return Poll::Ready(read.map_err(Failed::application));
+            }
+            if !watch {
+                return Poll::Pending;
+            }
+            // The body of the request is nobody's any more.
+            let gone = self.inlet.poll_gone(cx, &mut self.stream, Some(0));
+            gone.map(Err)
+        });
+        let n = within(clock, end, read).await.ok_or_else(silent)??;
         if end.passed(clock()) {
             return Err(silent());
         }
         Ok(n)
+    }
+    async fn handle<T>(
+        &mut self,
+        mut owes: impl FnMut(&Context<'_>) -> Option<u64>,
+        work: impl Future<Output = T>,
+    ) -> Result<T, Failed> {
+        if self.cfg.on_disconnect != OnDisconnect::EndRequest {
+            return Ok(work.await);
+        }
+        let mut work = std::pin::pin!(work);
+        poll_fn(|cx| {
+            if let Poll::Ready(done) = work.as_mut().poll(cx) {
+                return Poll::Ready(Ok(done));
+            }
+            let owes = owes(cx);
+            let gone = self.inlet.poll_gone(cx, &mut self.stream, owes);
+            gone.map(Err)
+        })
+        .await
+    }
+    fn ahead(&mut self) -> Option<&mut Ahead> {
+        Some(&mut self.inlet.ahead)
     }
     fn alive(&self) -> Result<(), Cancelled> {
         connected(self.total, (self.cfg.transport.clocks.monotonic)())
@@ -480,7 +572,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         place: host.place,
         can_upgrade: host.can_upgrade,
         head: true,
-        eof: false,
+        inlet: Inlet::default(),
         whose: host.whose.clone(),
         phase: host.phase,
     };

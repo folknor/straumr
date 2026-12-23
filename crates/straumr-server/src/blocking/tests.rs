@@ -283,7 +283,7 @@ fn a_budget_that_is_off_stays_off() {
         conn.prepare_response(&response)
             .unwrap()
             .commit(None, &mut out);
-        assert_eq!(exchange.finish(&conn, false, || true), None);
+        assert_eq!(exchange.finish(&conn, false, false, || true), None);
         while let Ok(Head::Again) = exchange.poll(&mut conn) {}
         let Ok(Head::Read(end)) = exchange.poll(&mut conn) else {
             panic!("the next head")
@@ -294,6 +294,31 @@ fn a_budget_that_is_off_stays_off() {
             panic!("the next head")
         };
         assert_eq!(end, Deadline::after(clock(), ms(10)));
+    }
+}
+
+/// The engine may not have room for it before it is polled.
+#[test]
+fn a_request_that_a_driver_still_holds_has_the_time_of_a_head() {
+    use crate::exchange::{Exchange, Head};
+    CLOCK.set(Instant::now());
+    let config = crate::ExchangeConfig {
+        head_timeouts: crate::HeadTimeouts {
+            head: ms(10),
+            idle: Some(Duration::ZERO),
+        },
+        keep_alive: true,
+        ..Default::default()
+    };
+    for begun in [true, false] {
+        let (mut exchange, mut conn) = Exchange::new(config, clock);
+        assert_eq!(conn.feed(GET), GET.len());
+        assert!(matches!(exchange.poll(&mut conn), Ok(Head::Call(_))));
+        let response = Response::new(crate::FinalStatus::NO_CONTENT);
+        conn.respond(&response, &mut Vec::new()).unwrap();
+        assert_eq!(exchange.finish(&conn, false, begun, || true), None);
+        let expired = matches!(exchange.poll(&mut conn), Ok(Head::Failed(_)));
+        assert_eq!(expired, !begun);
     }
 }
 
@@ -328,7 +353,7 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
         )
         .unwrap();
         let end = clock();
-        assert_eq!(exchange.finish(&conn, false, || true), None);
+        assert_eq!(exchange.finish(&conn, false, false, || true), None);
         // The time until it is polled again is the peer's as well.
         CLOCK.set(end + ms(1));
         let mut read = |more: &[u8]| {

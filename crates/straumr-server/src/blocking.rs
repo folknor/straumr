@@ -576,7 +576,7 @@ impl Driver {
             if response.send(self, stream, &mut conn)?.is_break() {
                 return Ok(());
             }
-            if let Some(discard) = exchange.finish(&conn, unread, || {
+            if let Some(discard) = exchange.finish(&conn, unread, false, || {
                 self.io.slot().is_none_or(|s| s.transition(true))
             }) {
                 return self.close(stream, discard);

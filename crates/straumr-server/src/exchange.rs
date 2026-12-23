@@ -328,10 +328,13 @@ impl Exchange {
 
     /// Return the discard decision on close. The transition callback
     /// arbitrates reuse against listener shutdown under its admission lock.
+    /// `begun` says that the next request has, in input that the engine has
+    /// not been given yet.
     pub fn finish(
         &mut self,
         conn: &ServerConn,
         unread: bool,
+        begun: bool,
         transition: impl FnOnce() -> bool,
     ) -> Option<bool> {
         let now = (self.now)();
@@ -340,7 +343,9 @@ impl Exchange {
             return Some(unread || buffered);
         }
         let timeouts = self.cfg.head_timeouts;
-        let idle = timeouts.idle.filter(|_| conn.progress() == Progress::Idle);
+        let idle = timeouts
+            .idle
+            .filter(|_| !begun && conn.progress() == Progress::Idle);
         self.since = Some(now);
         self.idle = idle.is_some();
         self.deadline = Deadline::after(now, idle.unwrap_or(timeouts.head));
@@ -451,7 +456,20 @@ impl UploadState {
         if flow.closed {
             return self.gone();
         }
-        self.failure.get_or_init(|| failure).clone()
+        let failure = self.failure.get_or_init(|| failure).clone();
+        Self::unwanted(flow);
+        failure
+    }
+    /// The last thing under the lock when the application has got all it can
+    /// from the upload: the driver hears of it, which may hold back other
+    /// input for as long as that is not so.
+    fn unwanted(mut flow: std::sync::MutexGuard<'_, UploadFlow>) {
+        let waker = flow.wakers[Waiting::Driver as usize].take();
+        // A waker is somebody else's code.
+        drop(flow);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
     /// The same for a failure that nobody is left to be told of over there.
     pub fn lose(&self, failure: BodyError) {
@@ -504,15 +522,18 @@ impl UploadState {
             return Err(self.gone());
         }
         if expired {
-            return Err(self
-                .failure
-                .get_or_init(|| BodyError::Timeout(UploadLimit::Total))
-                .clone());
+            let failure = || BodyError::Timeout(UploadLimit::Total);
+            let failure = self.failure.get_or_init(failure).clone();
+            Self::unwanted(flow);
+            return Err(failure);
         }
         if let Some(left) = &mut flow.left {
             *left = left.saturating_sub(n as u64);
         }
         flow.read |= n == 0 || flow.left == Some(0);
+        if flow.read {
+            Self::unwanted(flow);
+        }
         Ok(())
     }
     /// The application has answered, or let go of the body. What it did not
@@ -531,9 +552,24 @@ impl UploadState {
     }
     /// Wait until the state is closed. Each side has one task that does.
     pub fn poll_closed(&self, who: Waiting, cx: &Context<'_>) -> Poll<()> {
+        self.poll_until(who, cx, |flow| flow.closed)
+    }
+    /// Wait, as the driver, until the application takes no more of the upload:
+    /// it has all of it, or a failure, or has let go of it.
+    pub fn poll_unwanted(&self, cx: &Context<'_>) -> Poll<()> {
+        self.poll_until(Waiting::Driver, cx, |flow| {
+            flow.closed || flow.read || self.failure().is_some()
+        })
+    }
+    fn poll_until(
+        &self,
+        who: Waiting,
+        cx: &Context<'_>,
+        done: impl FnOnce(&UploadFlow) -> bool,
+    ) -> Poll<()> {
         let waker = cx.waker().clone();
         let mut flow = self.flow();
-        if flow.closed {
+        if done(&flow) {
             return Poll::Ready(());
         }
         let old = flow.wakers[who as usize].replace(waker);
@@ -686,6 +722,30 @@ mod tests {
                 state.failure(),
                 Some(BodyError::Timeout(UploadLimit::Total))
             ));
+        }
+    }
+
+    /// However it comes to that, and from whatever thread.
+    #[test]
+    fn a_driver_hears_that_an_upload_is_wanted_no_more() {
+        type End = fn(&UploadState);
+        let ends: [(Deadline, End); 4] = [
+            (Deadline::NEVER, UploadState::close),
+            (Deadline::NEVER, |s| drop(s.fail(BodyError::TooLarge))),
+            (Deadline::NEVER, |s| s.delivered(1).unwrap()),
+            (Deadline::at(Instant::now()), |s| {
+                assert!(s.delivered(1).is_err());
+            }),
+        ];
+        for (total, end) in ends {
+            let state = UploadState::wire(BodyFraming::Length(1), total, Instant::now);
+            let task = Arc::new(Count::default());
+            let waker = Waker::from(Arc::clone(&task));
+            let cx = Context::from_waker(&waker);
+            assert!(state.poll_unwanted(&cx).is_pending());
+            end(&state);
+            assert_eq!(task.0.load(Ordering::Relaxed), 1);
+            assert!(state.poll_unwanted(&cx).is_ready());
         }
     }
 

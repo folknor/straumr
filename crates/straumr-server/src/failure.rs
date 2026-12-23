@@ -434,6 +434,25 @@ impl From<BodyError> for Failed {
     }
 }
 
+/// What a look at the peer has found, where its end means that it has left. An
+/// error that says anything else keeps its cause.
+#[cfg(feature = "web")]
+pub(crate) fn departed(error: io::Error) -> Failed {
+    use io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
+    };
+    let failed = Failed::wire(error);
+    if failed.cause != FailureCause::Transport {
+        return failed;
+    }
+    let kind = match crate::time::said(&failed.error).kind() {
+        // TLS without a close_notify. Whoever leaves need not send one.
+        UnexpectedEof => ConnectionAborted,
+        kind @ (BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected) => kind,
+        _ => return failed,
+    };
+    Cancelled::PeerDisconnected(kind).into()
+}
 /// What a read of a head says of a connection that has to go. Once this server
 /// has shut the socket, the system can call it reset if the peer goes on
 /// sending, and nobody can tell that from a reset by the peer. So the end of

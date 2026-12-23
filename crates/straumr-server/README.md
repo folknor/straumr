@@ -238,6 +238,23 @@ app.blocking_route(straumr_server::Method::GET, "/events", BodyLimit(0), |req| {
 });
 ```
 
+A server that waits for the application does not notice that the client has
+left: a stream of events that is quiet stays until something is sent.
+`Config::on_disconnect` changes that. With `OnDisconnect::EndReply` the source of
+a reply is dropped soon after, which a channel behind it tells the producer. With
+`EndRequest` the Tokio server also drops a handler that is still pending, so work
+that must be finished belongs in a task of its own. Neither interrupts synchronous
+code: on Tokio a producer as the one above finds out by its next flush, and on the
+blocking server, where it has the connection's thread, once a write fails. Both take the end of the
+client's input for its departure. A client that closes only its sending side
+and goes on reading loses what they end, so neither is the default.
+
+```rust
+use straumr_server::web::{Config, OnDisconnect};
+
+let config = Config { on_disconnect: OnDisconnect::EndReply, ..Config::default() };
+```
+
 ## What goes wrong
 
 Every server takes a bounded channel with `with_events` and sends it a

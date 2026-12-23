@@ -1074,15 +1074,8 @@ impl ServerConn {
                 if !self.persistence().is_keep_alive() {
                     return Progress::Closed;
                 }
-                // The scanner still has the finished request. The next one
-                // starts behind it, and behind a trailer section that has
-                // arrived but is still to be reported.
-                let trailers = match &exchange.body {
-                    BodyRead::Reading { decoder, .. } => decoder.trailer_len(),
-                    BodyRead::Complete => 0,
-                };
-                let next = self.buf.unread().get(trailers..).unwrap_or(&[]);
-                if HeadScanner::new().begun(next) {
+                // The scanner still has the finished request.
+                if HeadScanner::new().begun(self.behind(exchange)) {
                     Progress::Head
                 } else {
                     Progress::Idle
@@ -1094,6 +1087,56 @@ impl ServerConn {
             }
             (RequestPhase::Upgraded(..), _) => Progress::Upgraded,
             (RequestPhase::Closed(_), _) => Progress::Closed,
+        }
+    }
+
+    /// What has arrived behind the request of `exchange`, and behind a trailer
+    /// section of its that is still to be reported.
+    fn behind(&self, exchange: &Exchange) -> &[u8] {
+        let trailers = match &exchange.body {
+            BodyRead::Reading { decoder, .. } => decoder.trailer_len(),
+            BodyRead::Complete => 0,
+        };
+        self.buf.unread().get(trailers..).unwrap_or(&[])
+    }
+
+    /// The [`progress`](Self::progress) there would be if `more` had been fed
+    /// as well. For a driver that has read ahead what the input buffer has no
+    /// room for, and must not take the connection for idle over it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{Progress, ServerConn};
+    ///
+    /// let mut conn = ServerConn::new();
+    /// // Half an empty line asks for nothing yet.
+    /// let _ = conn.feed(b"\r");
+    /// assert_eq!(conn.progress_with(b"\n\r\n"), Progress::Idle);
+    /// assert_eq!(conn.progress_with(b"\nGET"), Progress::Head);
+    /// assert_eq!(conn.progress(), Progress::Idle);
+    /// ```
+    #[must_use]
+    pub fn progress_with(&self, more: &[u8]) -> Progress {
+        let progress = self.progress();
+        if progress != Progress::Idle {
+            return progress;
+        }
+        // Whole empty lines, and then maybe the CR of another.
+        let input = match &self.state {
+            RequestPhase::Active(exchange) => self.behind(exchange),
+            _ => self.buf.from(self.buf.pin()),
+        };
+        let rest = match (input.last(), more) {
+            (_, []) => return progress,
+            (Some(b'\r'), [b'\n', rest @ ..]) => rest,
+            (Some(b'\r'), _) => return Progress::Head,
+            _ => more,
+        };
+        if HeadScanner::new().begun(rest) {
+            Progress::Head
+        } else {
+            progress
         }
     }
 
@@ -1682,6 +1725,31 @@ impl PreparedResponse<'_> {
     #[must_use]
     pub fn streams(&self) -> bool {
         matches!(self.plan.body, BodyPlan::Stream(_))
+    }
+
+    /// Makes this the last response of the connection, for a driver that has
+    /// learned so since it was prepared. The head says so, and the connection
+    /// itself knows from the commit on. A handoff to another protocol stays.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{FinalStatus, Response, ServerConn, ServerEvent};
+    ///
+    /// let mut conn = ServerConn::new();
+    /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    /// while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
+    /// let response = Response::new(FinalStatus::NO_CONTENT);
+    /// let mut out = Vec::new();
+    /// let mut prepared = conn.prepare_response(&response)?;
+    /// prepared.close();
+    /// prepared.commit(None, &mut out);
+    /// assert!(out.ends_with(b"connection: close\r\n\r\n"));
+    /// assert!(!conn.persistence().is_keep_alive());
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn close(&mut self) {
+        self.plan.persistence = self.plan.persistence.restrict(CloseReason::Disabled);
     }
 
     /// Writes the head, as [`ServerConn::respond_head_only`] does, with

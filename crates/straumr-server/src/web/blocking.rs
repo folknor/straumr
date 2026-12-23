@@ -11,7 +11,8 @@
 //! while its peer is slow to take what it sent, which suits many mostly idle
 //! WebSockets. Finished threads wait a while for
 //! the next connection that has work before they end.
-//! Async response sources have a per-read [`Config::silence`] budget. A
+//! Async response sources have a per-read [`Config::silence`] budget, and
+//! [`Config::on_disconnect`] ends one whose client has left. A
 //! synchronous one runs on the connection's thread, also behind filters or
 //! compressed, and holds it for as long as it takes.
 //!
@@ -53,6 +54,7 @@
 //! has its socket shut. Running code cannot be interrupted otherwise.
 use super::{
     App, Body, Config, ContextInfo, Reply, Request, Source, Upgrade, Upgraded,
+    ahead::Ahead,
     body::Feed,
     drive::{Wire, drive},
     outbox::{Outbox, Owner, Rest},
@@ -299,6 +301,7 @@ impl Worker {
             self.admission,
             origin.start,
             self.config.silence,
+            self.config.on_disconnect.watches(),
         )?;
         let (total, read_slice) = (link.total(), link.io.read_slice());
         let mut info = ContextInfo {
@@ -811,7 +814,12 @@ impl Wire for Direct<'_> {
                 }
             }
         }
-        self.link().pull(r, b)
+        self.link().pull(r, b, |link, buf, left, reads| {
+            link.arrived(buf, left.min(link.write_timeout()), reads)
+        })
+    }
+    fn ahead(&mut self) -> Option<&mut Ahead> {
+        self.link.as_mut().map(|link| &mut link.ahead)
     }
     async fn exchange(
         &mut self,
