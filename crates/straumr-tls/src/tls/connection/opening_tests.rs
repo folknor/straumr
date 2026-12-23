@@ -204,7 +204,10 @@ fn a_closed_selector_only_drains_its_goodbye() {
         assert!(matches!(server.drive(), Ok(Step::WantWrite)));
         assert_eq!(answers(&mut server), [[1, 0]]);
         assert!(matches!(server.drive(), Err(Error::InappropriateState)));
-        assert_eq!(server.feed(&hello[prefix..]), Err(Error::InappropriateState));
+        assert_eq!(
+            server.feed(&hello[prefix..]),
+            Err(Error::InappropriateState)
+        );
         assert_eq!(server.negotiated_version(), None);
     }
 }

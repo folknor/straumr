@@ -325,6 +325,17 @@ fn tls12_fallback_scsv_default_off_and_opt_in() {
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());
 }
+
+/// RFC 7507 §3 is about a client that asks for less than the server supports.
+/// One that is offered and gets TLS 1.3 has fallen back from nothing.
+#[test]
+fn tls13_passes_over_the_fallback_scsv() {
+    run(
+        &[CipherSuite(0x5600), CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+}
+
 #[test]
 fn tls12_ems_handshake_negotiates_extension() {
     let (client, server) = drive_ems_handshake();

@@ -388,7 +388,8 @@ impl ClientConfig {
     }
 
     /// What the first hello of a connection offers. An identity can make this less than what
-    /// [`ClientPolicy::offer`] says: with an external key TLS 1.2 is off.
+    /// [`ClientPolicy::offer`] says: with a [`SigningKey::External`](super::SigningKey::External)
+    /// or any [`HandshakeSigner`](super::HandshakeSigner) TLS 1.2 is off.
     pub fn offer(&self) -> &Offer {
         &self.engines.offer
     }
@@ -813,8 +814,10 @@ pub enum ConfigError {
     /// The policy permits the peer no handshake signature in any version that is
     /// left.
     NoUsableSignatureSchemes,
-    /// The policy lets this [`Identity`] sign in no version that it permits. An external
-    /// key cannot sign in TLS 1.2 at all.
+    /// The policy lets this [`Identity`] sign in no version that it permits. A
+    /// [`SigningKey::External`](super::SigningKey::External) and a
+    /// [`HandshakeSigner`](super::HandshakeSigner), a local one included, cannot sign in
+    /// TLS 1.2 at all.
     IdentityNotPermitted,
     /// The policy leaves no cipher suite for the versions it permits, or for a server none
     /// of the kind that its key needs.
@@ -1096,7 +1099,8 @@ impl ClientConfigBuilder {
     /// earlier one.
     ///
     /// A version in which the policy does not let it sign is not offered. That is TLS 1.2
-    /// with an external key.
+    /// with a [`SigningKey::External`](super::SigningKey::External) or any
+    /// [`HandshakeSigner`](super::HandshakeSigner), a local one included.
     ///
     /// In TLS 1.2 it is sent only if the server listed the algorithms that its
     /// certificates are signed with (RFC 5246 section 7.4.4).

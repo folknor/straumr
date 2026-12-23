@@ -863,22 +863,9 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             None
         };
 
-        // RFC 7507 §3: TLS_FALLBACK_SCSV (0x5600) in the offered suite list
-        // means the client is intentionally downgrading. Since this is the
-        // TLS-1.3 server (we always top out at the highest version we
-        // support), the only legitimate inclusion is when the client offered
-        // only TLS 1.2 - but if `supported_versions` also offers 1.3, that's
-        // an attacker-driven downgrade and we refuse with the dedicated
-        // `inappropriate_fallback` (86) alert, as the TLS 1.2 engine does
-        // (`AlertDescription::InappropriateFallback`).
-        const TLS_FALLBACK_SCSV: super::super::codec::CipherSuite =
-            super::super::codec::CipherSuite(super::client12::TLS_FALLBACK_SCSV);
-        if ch.cipher_suites.contains(&TLS_FALLBACK_SCSV)
-            && let Some(sv_ext) = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS)
-            && ext::client_offers_tls13(sv_ext).unwrap_or(false)
-        {
-            return Err(Error::InappropriateFallback);
-        }
+        // TLS_FALLBACK_SCSV means nothing here. RFC 7507 §3 refuses a client
+        // that asks for less than the server supports, and whoever gets TLS 1.3
+        // has the highest version there is. The TLS 1.2 engine refuses.
 
         // Every connection authenticates with certificates, so no PSK is ever
         // selected. What a client offers still has to be well-formed (RFC 8446

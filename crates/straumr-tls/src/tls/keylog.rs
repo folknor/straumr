@@ -126,7 +126,9 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
 /// the crate has no `libc` dependency to ask the kernel directly. Nothing is
 /// created anywhere else: if the directory holding `path` is not writable, a
 /// pre-existing `path` is refused (let this call create the file, or make
-/// the directory writable). A file this call creates needs no probe.
+/// the directory writable). The error says that the check failed, and what
+/// the system said about the probe is its source. A file this call creates
+/// needs no probe.
 ///
 /// On other platforms there is no ownership check: the protection there is
 /// the symlink and regular-file checks only.
@@ -244,14 +246,38 @@ fn check_owner(file_uid: u32, process_uid: u32, nlink: u64) -> std::io::Result<(
 /// goes in `path`'s own directory, the one the caller named, so that any id
 /// translation the filesystem applies (an id-mapped or squashing mount)
 /// applies to both files alike. An error is returned when it cannot be
-/// created; the caller then refuses the file.
+/// created, examined or removed; the caller then refuses the file.
 #[cfg(unix)]
 fn file_creation_uid(path: &std::path::Path) -> std::io::Result<u32> {
     let beside = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    probe_uid_in(beside)
+    probe_uid_in(beside).map_err(|error| std::io::Error::new(error.kind(), OwnerUnknown(error)))
+}
+
+/// The probe failed. By itself its error would be taken for one about the
+/// key log, which may be perfectly writable: "permission denied" is about the
+/// directory here. The system's error is the source, with its code.
+#[cfg(unix)]
+#[derive(Debug)]
+struct OwnerUnknown(std::io::Error);
+
+#[cfg(unix)]
+impl core::fmt::Display for OwnerUnknown {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(
+            "keylog file already exists and its ownership cannot be checked with a probe file \
+             beside it; refusing to write secrets to it",
+        )
+    }
+}
+
+#[cfg(unix)]
+impl core::error::Error for OwnerUnknown {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.0)
+    }
 }
 
 /// Check the open handle and try to remove the probe even if metadata
@@ -555,6 +581,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn file_creation_uid_matches_files_this_process_creates() {
+        use core::error::Error as _;
         use std::os::unix::fs::MetadataExt;
         let scratch = straumr_test_support::Scratch::new("keylog");
         let dir = scratch.path();
@@ -568,7 +595,13 @@ mod tests {
         let cause = probe_uid_in(&missing).unwrap_err();
         let error = file_creation_uid(&missing.join("x.log")).unwrap_err();
         assert!(cause.raw_os_error().is_some());
-        assert_eq!(error.raw_os_error(), cause.raw_os_error());
+        // It is about the check and not about the key log. What the system said
+        // is behind it, code and all.
+        assert_eq!(error.kind(), cause.kind());
+        let said = alloc::format!("{error}");
+        assert!(said.contains("ownership cannot be checked"), "{said}");
+        let behind = error.source().unwrap().downcast_ref::<std::io::Error>();
+        assert_eq!(behind.unwrap().raw_os_error(), cause.raw_os_error());
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "probes removed");
     }
 
