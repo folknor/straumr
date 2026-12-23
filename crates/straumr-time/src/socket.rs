@@ -728,8 +728,19 @@ mod tests {
     }
 
     /// One write and one read, as a driver above makes them.
-    fn both_ways(near: &mut TimedSocket, last: bool) -> crate::Step<&'static str> {
-        if !last && near.write(b"rest").is_ok() {
+    fn both_ways(near: &mut TimedSocket, last: bool, for_room: bool) -> crate::Step<&'static str> {
+        let moved = !last
+            && match near.write(b"rest") {
+                Ok(n) => {
+                    assert!(n > 0);
+                    true
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), WouldBlock);
+                    false
+                }
+            };
+        if moved && for_room {
             return crate::Step::Done("room");
         }
         match near.read(&mut [0]) {
@@ -739,23 +750,35 @@ mod tests {
             }
             Err(error) => {
                 assert_eq!(error.kind(), WouldBlock);
-                crate::Step::Blocked
+                if moved {
+                    crate::Step::Again
+                } else {
+                    crate::Step::Blocked
+                }
             }
         }
+    }
+
+    /// Writes until there is no room. More can turn up although the peer reads nothing:
+    /// its system may acknowledge later what it has, with its own data for instance, and
+    /// then this side lets go of that. So only a test for room may stop at some.
+    fn fill(near: &mut TimedSocket) -> io::Error {
+        near.set_write_timeout(Some(MS * 50));
+        let full = io::copy(&mut io::repeat(0), near).unwrap_err();
+        // Nothing may wait for the time of a write any more.
+        near.set_write_timeout(None);
+        full
     }
 
     #[test]
     fn an_exchange_waits_for_input_and_for_room() {
         use crate::Exchanged::{Done, NotNow};
         let (mut near, mut far) = pair();
-        near.set_write_timeout(Some(MS * 50));
-        let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
-        // Nothing here may wait for the time of a write any more.
-        near.set_write_timeout(None);
+        let full = fill(&mut near);
 
         near.set_read_timeout(Some(MS * 60));
         let start = Instant::now();
-        let ended = crate::exchange(&full, |last| both_ways(&mut near, last));
+        let ended = crate::exchange(&full, |last| both_ways(&mut near, last, false));
         assert!(matches!(ended, NotNow), "{ended:?}");
         assert!(start.elapsed() >= MS * 60);
 
@@ -765,14 +788,16 @@ mod tests {
             far.write_all(b"x").unwrap();
             far
         });
-        let ended = crate::exchange(&full, |last| both_ways(&mut near, last));
+        let ended = crate::exchange(&full, |last| both_ways(&mut near, last, false));
         assert!(matches!(ended, Done("input")), "{ended:?}");
         let mut far = peer.join().unwrap();
+
+        let full = fill(&mut near);
         let peer = thread::spawn(move || {
             thread::sleep(MS * 30);
             io::copy(&mut far, &mut io::sink()).unwrap()
         });
-        let ended = crate::exchange(&full, |last| both_ways(&mut near, last));
+        let ended = crate::exchange(&full, |last| both_ways(&mut near, last, true));
         assert!(matches!(ended, Done("room")), "{ended:?}");
         // Nobody holds on to the socket.
         drop(near.into_inner().unwrap());
