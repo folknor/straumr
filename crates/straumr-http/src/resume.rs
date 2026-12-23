@@ -16,6 +16,12 @@ fn failed(reason: ResumeError) -> Error {
 fn decimal(s: &str) -> Option<u64> {
     straumr_http_core::grammar::parse_decimal(s.as_bytes())
 }
+/// Range units are case-insensitive (RFC 9110 section 14.1). Keep the
+/// rest of each field's grammar and the validator byte-exact.
+fn byte_range(value: &str, separator: char) -> Option<&str> {
+    let (unit, range) = value.split_once(separator)?;
+    unit.eq_ignore_ascii_case("bytes").then_some(range)
+}
 /// The value of a field that is there once. An entity tag can have bytes that are
 /// no text, so nothing is said of them here.
 fn single(headers: &HeaderMap, name: HeaderName) -> Option<&[u8]> {
@@ -109,7 +115,7 @@ impl Download {
         }
         let (a, b, total) = text(h, CONTENT_RANGE)
             .and_then(|range| {
-                let (range, total) = range.strip_prefix("bytes ")?.split_once('/')?;
+                let (range, total) = byte_range(range, ' ')?.split_once('/')?;
                 let (a, b) = range.split_once('-')?;
                 Some((decimal(a)?, decimal(b)?, decimal(total)?))
             })
@@ -156,7 +162,7 @@ pub fn acknowledged(headers: &HeaderMap, total: u64) -> Result<u64> {
         return Ok(0);
     }
     text(headers, RANGE)
-        .and_then(|range| decimal(range.strip_prefix("bytes=0-")?)?.checked_add(1))
+        .and_then(|range| decimal(byte_range(range, '=')?.strip_prefix("0-")?)?.checked_add(1))
         .filter(|n| *n <= total)
         .ok_or_else(|| failed(ResumeError::Offset))
 }
@@ -242,6 +248,28 @@ mod tests {
             pin.length(straumr_http_core::status::OK, &whole),
             Err(ResumeError::Status)
         );
+    }
+
+    #[test]
+    fn the_range_unit_is_case_insensitive_in_both_directions() {
+        let pin = download_sized("https://a/", 3, "\"tag\"", 6)
+            .unwrap()
+            .resume
+            .unwrap();
+        let status = straumr_http_core::status::PARTIAL_CONTENT;
+        let mut headers = HeaderMap::new();
+        headers.insert(ETAG, HeaderValue::from_static("\"tag\""));
+        for (unit, valid) in [
+            ("Bytes", true),
+            ("bYtEs", true),
+            ("bits", false),
+            ("bytes ", false),
+        ] {
+            headers.insert(CONTENT_RANGE, format!("{unit} 3-5/6").parse().unwrap());
+            headers.insert(RANGE, format!("{unit}=0-2").parse().unwrap());
+            assert_eq!(pin.length(status, &headers).ok(), valid.then_some(3));
+            assert_eq!(acknowledged(&headers, 6).ok(), valid.then_some(3));
+        }
     }
 
     #[test]
