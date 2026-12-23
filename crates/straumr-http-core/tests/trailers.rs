@@ -161,6 +161,34 @@ fn test_server_trailers_response_at_trailers_event_keeps_alive() {
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
 }
 
+/// A switch at the trailers event hands over what follows the trailer
+/// section, as one at the end of the request does, and never the section
+/// itself: the new protocol would read the client's trailers as its input.
+#[test]
+fn test_server_switch_at_trailers_event_keeps_them_out_of_the_new_protocol() {
+    let input = b"POST / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\nX: 1\r\n\r\nnext";
+    for at_trailers in [true, false] {
+        let mut conn = ServerConn::new();
+        conn.set_report_trailers(true);
+        assert_eq!(conn.feed(input), input.len());
+        loop {
+            let switch = match conn.poll().unwrap() {
+                ServerEvent::Trailers(_) => at_trailers,
+                ServerEvent::RequestEnd => true,
+                _ => false,
+            };
+            if switch {
+                break;
+            }
+        }
+        conn.respond(&Response::switching_protocols("x"), &mut Vec::new())
+            .unwrap();
+        assert!(matches!(conn.poll().unwrap(), ServerEvent::Upgraded));
+        assert_eq!(conn.remaining_input(), b"next", "{at_trailers}");
+        assert_eq!(conn.request().unwrap().target(), "/");
+    }
+}
+
 /// E-110: the trailer field count has its own budget.
 #[test]
 fn test_server_trailers_over_count_budget_are_too_many_headers() {

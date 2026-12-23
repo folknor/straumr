@@ -171,7 +171,11 @@ impl HttpDate {
         let day = u8::try_from(decimal(&day)?).ok()?;
         let month_index = MONTHS.iter().position(|m| **m == month)?;
         let month = u8::try_from(month_index + 1).ok()?;
-        if year < 1970 || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+        // The time of day goes to 23:59:60, a leap second. Unix time has no
+        // number of its own for that, and it reads as the next midnight.
+        let leap = (hour, minute, second) == (23, 59, 60);
+        if year < 1970 || day == 0 || day > 31 || hour > 23 || minute > 59 || (second > 59 && !leap)
+        {
             return None;
         }
         let days = days_from_civil(year, month, day);
@@ -439,6 +443,22 @@ mod tests {
         }
     }
 
+    /// RFC 9110 section 5.6.7: `time-of-day` is 00:00:00 to 23:59:60.
+    #[test]
+    fn a_leap_second_is_a_time_of_day_only_at_the_end_of_a_day() {
+        for date in [
+            "Sat, 31 Dec 2016 23:59:60 GMT",
+            "Saturday, 31-Dec-16 23:59:60 GMT",
+            "Sat Dec 31 23:59:60 2016",
+        ] {
+            assert_eq!(HttpDate::parse_unix_seconds(date), Some(1_483_228_800));
+        }
+        for time in ["23:59:61", "23:58:60", "22:59:60", "00:00:60", "24:00:00"] {
+            let date = format!("Sat, 31 Dec 2016 {time} GMT");
+            assert_eq!(HttpDate::parse_unix_seconds(&date), None, "{date}");
+        }
+    }
+
     #[test]
     fn test_shared_http_date_input_formats() {
         for date in [
@@ -556,7 +576,7 @@ mod tests {
 
     /// Every day from 1970 to 9999, at a second that moves through every
     /// hour, minute, and second value: the new formatter writes the bytes
-    /// the 0.7 one wrote, and parse-net's `HttpDate::format` agrees.
+    /// the 0.7 one wrote.
     #[test]
     fn test_formatter_matches_07_on_every_day_to_9999() {
         let last_day = MAX_SECONDS / 86_400;

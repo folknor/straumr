@@ -10,8 +10,8 @@ mod common;
 
 use common::{Ev, drive_server};
 use straumr_http_core::{
-    BodyFraming, ClientConn, FieldSpan, Limits, Parsed, PeerError, Request, Response, ServerConn,
-    ServerEvent, UsageError, parse_request_head,
+    BodyFraming, ClientConn, FieldSpan, Limits, Method, Parsed, PeerError, Request, Response,
+    ServerConn, ServerEvent, UsageError, parse_request_head,
 };
 
 const VECTORS: &[(&str, &[u8], PeerError)] = &[
@@ -354,6 +354,50 @@ fn test_request_builder_refuses_framing_fields_in_any_case() {
     }
     conn.send_request(&Request::get("/").header("host", "a"), &mut out)
         .unwrap();
+}
+
+/// RFC 9110 section 9.3.6: a `CONNECT` request has no content. A proxy that
+/// ignores its framing fields would read a body as tunnel data, or behind a
+/// refused tunnel as the next request, so the client never writes one, nor
+/// passes one on.
+#[test]
+fn test_connect_is_never_sent_with_a_body() {
+    let connect = || Request::new(Method::CONNECT, "a:443").header("host", "a:443");
+    let mut conn = ClientConn::new();
+    let mut out = Vec::new();
+    for request in [
+        connect().body(&b"GET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n"[..]),
+        connect().content_length(0),
+        connect().content_length(5),
+        connect().content_length(5).expect_continue(),
+        connect().chunked(),
+    ] {
+        assert_eq!(
+            conn.send_request(&request, &mut out),
+            Err(UsageError::BodyNotAllowed),
+            "{request:?}"
+        );
+        assert!(out.is_empty());
+    }
+    for body in [
+        "Content-Length: 2\r\n\r\nzz",
+        "Transfer-Encoding: chunked\r\n\r\n2\r\nzz\r\n0\r\n\r\n",
+    ] {
+        let wire = format!("CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n{body}");
+        let mut server = ServerConn::new();
+        assert_eq!(server.feed(wire.as_bytes()), wire.len());
+        let ServerEvent::Request(head) = server.poll().unwrap() else {
+            panic!("{wire}")
+        };
+        assert_eq!(
+            conn.send_request(&Request::forward_from(&head), &mut out),
+            Err(UsageError::BodyNotAllowed),
+            "{wire}"
+        );
+        assert!(out.is_empty());
+    }
+    conn.send_request(&connect(), &mut out).unwrap();
+    assert_eq!(out, b"CONNECT a:443 HTTP/1.1\r\nhost: a:443\r\n\r\n");
 }
 
 /// T-3, TE.TE across fields: the coding list is every `Transfer-Encoding`

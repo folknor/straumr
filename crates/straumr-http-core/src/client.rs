@@ -506,6 +506,12 @@ fn write_request(
         OutBody::Length(n) => Encoder::Length(BodyLength::new(*n)),
         OutBody::Chunked => Encoder::Chunked,
     };
+    // RFC 9110 section 9.3.6: a CONNECT request has no content. One proxy
+    // would read it as a body, another as the start of the tunnel or, once it
+    // has refused the tunnel, as the next request.
+    if method == Kind::Connect && encoder != Encoder::Discard {
+        return Err(UsageError::BodyNotAllowed);
+    }
     // Issue before emitting the head so exhaustion leaves the output intact.
     let upload = match request.body {
         OutBody::Full(_) => ReqWrite::Sent,
@@ -733,6 +739,8 @@ impl ClientConn {
     ///
     /// - the first error recorded by the [`Request`] builder;
     /// - [`UsageError::MissingHost`] when the request has no `host` header;
+    /// - [`UsageError::BodyNotAllowed`] for a `CONNECT` with a body, a
+    ///   declared length of zero included (RFC 9110 section 9.3.6);
     /// - [`UsageError::InvalidState`] when a request is outstanding and this
     ///   one cannot be pipelined (depth 1, depth full, or not idempotent with
     ///   a full body; see [`can_send`](Self::can_send)), when the connection

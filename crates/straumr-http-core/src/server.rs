@@ -1426,6 +1426,12 @@ impl ServerConn {
         match &mut self.state {
             RequestPhase::Active(exchange) => {
                 if let Some(transition) = persistence.hand_off() {
+                    // A trailer section that was reported is passed over by
+                    // the next poll, which will not come. It is still the
+                    // request's, not input of the new protocol.
+                    if let BodyRead::Reading { decoder, .. } = &exchange.body {
+                        self.buf.consume(decoder.trailer_len());
+                    }
                     self.state = RequestPhase::Upgraded(exchange.info, transition);
                 } else {
                     exchange.persistence = persistence;

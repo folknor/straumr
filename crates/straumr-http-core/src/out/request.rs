@@ -198,7 +198,8 @@ impl Request {
     /// [`UsageError::InvalidState`] for an upgrade request (the upgrade is
     /// hop-by-hop; a proxy tunnels it instead), and the builder errors of
     /// [`Request::new`] and [`Request::header`] (for example a missing or
-    /// second `host` surfaces at send).
+    /// second `host` surfaces at send). Sending also refuses a `CONNECT`
+    /// that arrived with a body, with [`UsageError::BodyNotAllowed`].
     ///
     /// # Examples
     ///

@@ -99,8 +99,9 @@ pub enum PeerError {
     /// request smuggling vector, refused outright.
     ConflictingFraming,
     /// `Transfer-Encoding` is forbidden on this response, malformed, or
-    /// cannot frame the body with one final `chunked` coding. Requests
-    /// refuse empty list elements and responses tolerate at most 16.
+    /// cannot frame the body with one final `chunked` coding. A repeated
+    /// `chunked` is refused even where no body follows (`HEAD` and 304).
+    /// Requests refuse empty list elements and responses tolerate at most 16.
     InvalidTransferEncoding,
     /// A transfer coding before the final `chunked` (for example
     /// `gzip, chunked`). Answer 501. A `Transfer-Encoding` that does not end
@@ -237,7 +238,8 @@ pub enum UsageError {
     /// use the builder methods instead.
     ReservedHeader,
     /// A body was given for a status that cannot carry one (1xx, 204, 304,
-    /// or a 2xx to `CONNECT`), or a 205 was not declared empty.
+    /// or a 2xx to `CONNECT`), or a 205 was not declared empty. On a client,
+    /// a `CONNECT` request was given one (RFC 9110 section 9.3.6).
     BodyNotAllowed,
     /// A streamed body's length differs from the `content_length` declared
     /// for it.
@@ -371,7 +373,7 @@ impl fmt::Display for UsageError {
             Self::ReservedHeader => {
                 "header is managed by the connection; use the builder method instead"
             }
-            Self::BodyNotAllowed => "this status code cannot carry a body",
+            Self::BodyNotAllowed => "this status code or method cannot carry a body",
             Self::BodyLengthMismatch => "streamed body length differs from the declared length",
             Self::InterimNotAllowed => {
                 "interim response not allowed now (HTTP/1.0 peer, after the final response, \

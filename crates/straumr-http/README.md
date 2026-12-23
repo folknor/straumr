@@ -292,7 +292,7 @@ turns into this type, for example from the file a response is copied to, has the
 kind `Io` and no progress either.
 
 Automatic decoding applies to complete responses with a single supported
-coding. HEAD, partial responses, range requests and unknown or stacked
+coding. HEAD, 205 and partial responses, range requests and unknown or stacked
 codings keep their original headers and bytes. Range requests default to
 identity encoding. Each redirect recalculates the policy for its next hop.
 
