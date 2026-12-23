@@ -51,6 +51,13 @@ pub(super) enum Phase {
 }
 
 impl Phase {
+    pub(super) fn accepts_input(self) -> bool {
+        matches!(
+            self,
+            Self::Open(InputEnd::Reading) | Self::Closing(InputEnd::Reading)
+        )
+    }
+
     pub(super) fn sent_close(&mut self) {
         if let Self::Open(input) = *self {
             *self = Self::Closing(input);
@@ -118,7 +125,7 @@ impl Writer {
     pub(super) fn peer_close(&mut self, code: Option<CloseCode>) -> Result<(), WsError> {
         if self.phase.state() == State::Open {
             self.queue_close(code, "")
-                .map_err(|error| self.fail(error))?;
+                .map_err(|_| self.reply_mask_failed())?;
         }
         self.phase.close(ClosedBy::PeerClose);
         Ok(())
@@ -145,6 +152,7 @@ impl Connection {
             GiveUp::Transport => TransportEnd::Broken,
         };
         self.writer.phase = Phase::Closed { by, transport };
+        self.writer.abandon_output();
     }
 
     /// Expiry alone can end the transport wait only *after* the parser
@@ -159,6 +167,7 @@ impl Connection {
                 by,
                 transport: TransportEnd::TimedOut,
             };
+            self.writer.abandon_output();
         }
     }
 

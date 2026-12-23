@@ -269,3 +269,181 @@ fn test_reassembly_large_buffer_released_after_delivery() {
     assert!(matches!(conn.poll().unwrap(), Event::NeedInput));
     assert_eq!(conn.reader.msg.capacity(), 0);
 }
+
+#[test]
+fn protocol_contract_complete_buffered_frames_do_not_time_out() {
+    let mut conn =
+        Connection::server().with_keepalive(Keepalive::new().with_message_timeout(Duration::ZERO));
+    conn.feed_all(&[masked(1, true, b"a"), masked(1, true, b"b")].concat());
+    assert!(matches!(conn.poll(), Ok(Event::Text("a"))));
+    assert_eq!(conn.next_deadline(), None);
+    assert_eq!(conn.check_progress(Duration::ZERO), Ok(()));
+    assert!(matches!(conn.poll(), Ok(Event::Text("b"))));
+    conn.feed_all(&masked(9, true, b"ab")[..7]);
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert_eq!(
+        conn.check_progress(Duration::ZERO),
+        Err(WsError::MessageTimeout)
+    );
+}
+
+#[test]
+fn protocol_contract_positive_timers_never_truncate_to_zero() {
+    let short = Duration::from_nanos(1);
+    let mut conn = Connection::server().with_keepalive(
+        Keepalive::new()
+            .with_ping_interval(short)
+            .with_idle_timeout(Duration::from_micros(1001)),
+    );
+    assert_eq!(conn.on_time(Millis(10)), Ok(Tick::Nothing));
+    assert_eq!(conn.next_deadline(), Some(Millis(11)));
+    assert_eq!(conn.on_time(Millis(11)), Ok(Tick::PingQueued));
+    assert_eq!(conn.on_time(Millis(12)), Err(WsError::IdleTimeout));
+
+    let mut conn =
+        Connection::server().with_keepalive(Keepalive::new().with_message_timeout(short));
+    conn.feed_all(&[0x81]);
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+    assert_eq!(conn.on_time(Millis(1)), Err(WsError::MessageTimeout));
+
+    let mut conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(short));
+    conn.close(CloseCode::NORMAL, "").unwrap();
+    assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+    assert_eq!(conn.on_time(Millis(1)), Err(WsError::CloseTimeout));
+    assert!(conn.output().is_empty());
+}
+
+#[test]
+fn protocol_contract_prepared_frames_respect_recipient_limit() {
+    let limits = Limits::new().with_send_frame(125);
+    let mut conn = Connection::server().with_limits(limits);
+    let data = [1; 126];
+    let large = crate::PreparedMessage::binary(&data);
+    assert!(matches!(
+        conn.send_prepared(&large),
+        Err(WsError::Refused(_))
+    ));
+    let (_, mut sender) = conn.poll_split().unwrap();
+    assert!(matches!(
+        sender.send_prepared(&large),
+        Err(WsError::Refused(_))
+    ));
+    assert_eq!(conn.buffered_output(), 0);
+    assert_eq!(conn.stats().messages_out, 0);
+    let split = crate::PreparedMessage::binary_with(&data, &limits);
+    conn.send_prepared(&split).unwrap();
+    assert_eq!(conn.output(), split.as_bytes());
+}
+
+#[test]
+fn protocol_contract_only_client_initiates_extension_close() {
+    let mut server = Connection::server();
+    assert_eq!(
+        server.close(CloseCode::MANDATORY_EXTENSION, ""),
+        Err(WsError::Refused(CallRefusal::CloseCodeNotSendable))
+    );
+    assert!(server.output().is_empty());
+    let mut client = Connection::client_with_seed([2; 32]);
+    client.close(CloseCode::MANDATORY_EXTENSION, "foo").unwrap();
+    server.feed_all(client.output());
+    assert!(matches!(server.poll(), Ok(Event::Close(Some(_)))));
+    client.feed_all(server.output());
+    assert!(matches!(client.poll(), Ok(Event::Close(Some(_)))));
+}
+
+#[test]
+fn protocol_contract_early_close_errors() {
+    for (body, prefix, error) in [
+        (&b"x"[..], 0, WsError::InvalidClosePayload),
+        (b"\x03\xeeabc", 2, WsError::InvalidCloseCode),
+        (b"\x03\xe8a\xffb", 4, WsError::InvalidUtf8),
+    ] {
+        let mut conn = Connection::server();
+        let frame = masked(8, true, body);
+        conn.feed_all(&frame[..6 + prefix]);
+        assert_eq!(conn.poll().unwrap_err(), error);
+        assert!(matches!(conn.poll(), Ok(Event::Closed)));
+        let stats = conn.stats();
+        assert_eq!(
+            (stats.frames_in, stats.closes_in, stats.data_frames_in()),
+            (1, 1, 0)
+        );
+    }
+    let frame = masked(8, true, b"\x03\xe8\xc3\xa9");
+    let mut conn = Connection::server();
+    conn.feed_all(&frame[..9]);
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    conn.feed_all(&frame[9..]);
+    assert!(matches!(
+        conn.poll(),
+        Ok(Event::Close(Some(CloseFrame { reason: "é", .. })))
+    ));
+}
+
+#[test]
+fn protocol_contract_release_abandoned_input() {
+    let mut conn = Connection::server();
+    conn.feed_all(&masked(2, false, &[7; 4096]));
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    conn.feed_all(&[masked(8, true, b""), masked(1, true, b"ignored")].concat());
+    assert!(matches!(conn.poll(), Ok(Event::Close(None))));
+    conn.advance_output(usize::MAX);
+    conn.release_memory();
+    assert_eq!(conn.memory_in_use(), 0);
+    assert_eq!(conn.feed(b"ignored"), 0);
+    assert!(conn.read_buf().is_empty());
+}
+
+#[test]
+fn protocol_contract_eof_cannot_be_undone() {
+    let mut conn = Connection::server();
+    conn.feed_eof();
+    conn.feed_all(&masked(8, true, b""));
+    assert_eq!(conn.poll().unwrap_err(), WsError::UnexpectedEof);
+}
+
+#[test]
+fn protocol_contract_automatic_mask_failure_is_terminal() {
+    for opcode in [0x89, 0x88] {
+        let mut conn = Connection::try_client_with_entropy({
+            let first = std::sync::atomic::AtomicBool::new(true);
+            move |buf| {
+                if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    return Err(WsError::RandomUnavailable);
+                }
+                buf.fill(1);
+                Ok(())
+            }
+        })
+        .unwrap();
+        conn.release_memory();
+        conn.feed_all(&[opcode, 0]);
+        let error = conn.poll().unwrap_err();
+        assert_eq!(error, WsError::ReplyMaskUnavailable);
+        assert_eq!(error.close_code(), Some(CloseCode::ABNORMAL));
+        assert!(conn.output().is_empty());
+        assert!(conn.should_close_transport());
+        assert!(matches!(conn.poll(), Ok(Event::Closed)));
+    }
+}
+
+#[test]
+fn protocol_contract_latest_pong_survives_backpressure() {
+    let mut conn = Connection::server().with_limits(Limits::new().with_max_output(2));
+    let ping = |conn: &mut Connection, byte| {
+        conn.feed_all(&masked(9, true, &[byte; 125]));
+        assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
+    };
+    ping(&mut conn, 1);
+    conn.advance_output(1);
+    ping(&mut conn, 2);
+    conn.send_text("").unwrap();
+    let before = conn.output().to_vec();
+    for byte in 3..=7 {
+        ping(&mut conn, byte);
+        assert_eq!(conn.output(), before);
+    }
+    conn.advance_output(before.len());
+    assert_eq!(conn.output(), [&[0x8a, 125][..], &[7; 125]].concat());
+}

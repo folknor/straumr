@@ -181,7 +181,7 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidProtocol`] for a non-token.
+    /// [`ConfigError::InvalidProtocol`] for a non-token or duplicate offer.
     ///
     /// # Examples
     ///
@@ -193,6 +193,12 @@ impl ClientHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_protocols(mut self, protocols: &[&str]) -> Result<Self, ConfigError> {
+        // RFC 6455 section 4.1 requires unique, case-sensitive offers.
+        // budget: caller: one entry per configured protocol
+        let mut seen = std::collections::HashSet::new();
+        if protocols.iter().any(|token| !seen.insert(*token)) {
+            return Err(ConfigError::InvalidProtocol);
+        }
         self.protocols = Subprotocol::list(protocols)?;
         Ok(self)
     }

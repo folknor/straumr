@@ -144,7 +144,17 @@ impl Reader {
     /// Whether input is held that is not yet a whole frame header or control
     /// frame (once everything parseable was polled).
     pub(super) fn in_partial(&self) -> bool {
-        self.pos < self.filled
+        // A driver can check progress after delivering just one event.
+        // Complete frames waiting for the application have no deadline.
+        if self.frame.is_some() || self.pos == self.filled {
+            return false;
+        }
+        let unread = &self.input[self.pos..self.filled];
+        match FrameHeader::decode(unread) {
+            Ok(None) => true,
+            Ok(Some((header, len))) => header.payload_len > (unread.len() - len) as u64,
+            Err(_) => false,
+        }
     }
 
     pub(super) fn buffered(&self) -> usize {
@@ -286,7 +296,8 @@ impl Connection {
     /// Copies as much of `bytes` into the input buffer as fits (at most
     /// [`Limits::input_buffer`] bytes are buffered) and returns how many
     /// were taken. Poll, then feed the rest: bytes past the count are not
-    /// buffered, and dropping them loses them. To hand over a whole slice
+    /// buffered, and dropping them loses them. Returns zero after EOF,
+    /// a peer Close or failure. To hand over a whole slice
     /// at once, use [`feed_all`](Self::feed_all).
     ///
     /// # Examples
@@ -326,6 +337,9 @@ impl Connection {
     /// ```
     #[must_use = "bytes beyond the returned count were not taken"]
     pub fn feed(&mut self, mut bytes: &[u8]) -> usize {
+        if !self.writer.phase.accepts_input() {
+            return 0;
+        }
         let mut taken = 0;
         let cap = self.limits.input_buffer();
         while !bytes.is_empty() {
@@ -356,8 +370,8 @@ impl Connection {
     /// The growth is what the caller hands over, never what the peer
     /// claims; for a hard bound on input memory, read at most
     /// `input_buffer` bytes per read, or use [`feed`](Self::feed), which
-    /// takes only what fits. Once a Close was received or the connection
-    /// failed, nothing more is read, and the bytes are dropped.
+    /// takes only what fits. After EOF, a peer Close or connection
+    /// failure, nothing more is read, and the bytes are dropped.
     ///
     /// # Examples
     ///
@@ -384,7 +398,7 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn feed_all(&mut self, bytes: &[u8]) {
-        if self.state() == State::Closed {
+        if !self.writer.phase.accepts_input() {
             return;
         }
         let taken = self.feed(bytes);
@@ -408,6 +422,9 @@ impl Connection {
     /// assert!(matches!(conn.poll().unwrap(), straumr_ws::Event::Ping(b"")));
     /// ```
     pub fn read_buf(&mut self) -> &mut [u8] {
+        if !self.writer.phase.accepts_input() {
+            return &mut [];
+        }
         self.reader.spare(self.limits.input_buffer())
     }
 
@@ -417,6 +434,9 @@ impl Connection {
     ///
     /// See [`read_buf`](Self::read_buf).
     pub fn commit(&mut self, n: usize) {
+        if !self.writer.phase.accepts_input() {
+            return;
+        }
         let before = self.reader.filled;
         self.reader.filled = before.saturating_add(n).min(self.reader.input.len());
         let added = self.reader.filled - before;
@@ -623,6 +643,22 @@ fn poll_inner<'r>(
                 let len = usize::try_from(header.payload_len)
                     .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
                 if available < len {
+                    if header.opcode == Opcode::Close {
+                        // Leave the buffered wire image untouched for the next poll.
+                        let mut scratch = [0; crate::frame::MAX_CONTROL_PAYLOAD];
+                        let prefix = &mut scratch[..available];
+                        prefix.copy_from_slice(&unread[header_len..]);
+                        if let Some(key) = header.mask {
+                            apply_mask(prefix, key, 0);
+                        }
+                        if let Err(e) = parse_close(prefix, len) {
+                            // Terminal, so this header cannot be counted again.
+                            // Count the same as a malformed Close read in one go.
+                            reader.frames_in = reader.frames_in.saturating_add(1);
+                            reader.closes_in = reader.closes_in.saturating_add(1);
+                            return Err(writer.fail(e));
+                        }
+                    }
                     if writer.phase.eof() {
                         return Err(writer.fail(WsError::UnexpectedEof));
                     }
@@ -641,9 +677,9 @@ fn poll_inner<'r>(
                 match header.opcode {
                     Opcode::Ping => {
                         reader.pings_in = reader.pings_in.saturating_add(1);
-                        if writer.phase.state() == State::Open {
-                            writer.queue_pong(payload);
-                        }
+                        // RFC 6455 section 5.5.2 ends this duty on receipt
+                        // of the peer's Close, even if we sent ours first.
+                        writer.queue_pong(payload)?;
                         return Ok(Event::Ping(payload));
                     }
                     Opcode::Pong => {
@@ -652,7 +688,7 @@ fn poll_inner<'r>(
                     }
                     _ => {
                         reader.closes_in = reader.closes_in.saturating_add(1);
-                        let frame = match parse_close(payload) {
+                        let frame = match parse_close(payload, len) {
                             Ok(frame) => frame,
                             Err(e) => return Err(writer.fail(e)),
                         };
@@ -734,16 +770,22 @@ fn poll_inner<'r>(
 }
 
 /// Parses and validates a Close payload (RFC 6455 section 5.5.1).
-fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, WsError> {
+fn parse_close(payload: &[u8], declared: usize) -> Result<Option<CloseFrame<'_>>, WsError> {
+    if declared == 1 {
+        return Err(WsError::InvalidClosePayload);
+    }
     match payload {
-        [] => Ok(None),
-        [_] => Err(WsError::InvalidClosePayload),
+        [] | [_] => Ok(None),
         [hi, lo, reason @ ..] => {
             let code = CloseCode::new(u16::from_be_bytes([*hi, *lo]));
             if !code.is_sendable() {
                 return Err(WsError::InvalidCloseCode);
             }
-            let reason = core::str::from_utf8(reason).map_err(|_| WsError::InvalidUtf8)?;
+            let reason = match core::str::from_utf8(reason) {
+                Ok(reason) => reason,
+                Err(e) if payload.len() < declared && e.error_len().is_none() => return Ok(None),
+                Err(_) => return Err(WsError::InvalidUtf8),
+            };
             Ok(Some(CloseFrame { code, reason }))
         }
     }

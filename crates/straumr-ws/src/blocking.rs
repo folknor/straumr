@@ -110,8 +110,13 @@ impl<S: Read + Write> OpeningIo for Blocking<'_, S> {
     }
 
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.0.write_all(bytes)?;
-        self.0.flush()
+        opening::send(
+            self.0,
+            bytes,
+            |stream, _, bytes| Poll::Ready(stream.write(bytes)),
+            |stream, _| Poll::Ready(stream.flush()),
+        )
+        .await
     }
 }
 

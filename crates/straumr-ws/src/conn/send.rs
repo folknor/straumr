@@ -46,12 +46,29 @@ struct OutputQueue {
     /// Where the last automatic Pong starts in `out`, while it is the last
     /// frame queued and none of it has been written. Stores the offset plus one.
     pong_at: Option<NonZeroUsize>,
+    deferred: Option<Box<DeferredPong>>,
     /// Where the last frame the caller queued ends in `out`: what follows is
     /// automatic (Pongs, keepalive Pings).
     data_end: usize,
     /// The pending-output budget, copied from the limits.
     max_output: u64,
     bytes_out: u64,
+}
+
+/// When the control reserve is occupied, retain just the latest Ping
+/// and a fresh mask for its reply until a write makes room.
+struct DeferredPong {
+    mask: Option<[u8; 4]>,
+    payload: [u8; MAX_CONTROL_PAYLOAD],
+    len: usize,
+}
+
+impl Drop for DeferredPong {
+    fn drop(&mut self) {
+        self.payload.fill(0);
+        self.mask = None;
+        let _ = core::hint::black_box(self);
+    }
 }
 
 impl OutputQueue {
@@ -146,18 +163,26 @@ impl OutputQueue {
         )
     }
 
-    fn raw_frame(&mut self, mut frame: FrameHeader, payload: &[u8]) -> Result<(), WsError> {
+    fn next_mask(&mut self) -> Result<Option<[u8; 4]>, WsError> {
         // A client without a key source never sends: an unmasked client
         // frame is a protocol error, and a predictable key defeats masking.
-        let key = match &mut self.endpoint {
+        match &mut self.endpoint {
             Endpoint::Client(Masks::Ready(m)) => {
-                Some(m.next_key().ok_or(WsError::RandomUnavailable)?)
+                m.next_key().map(Some).ok_or(WsError::RandomUnavailable)
             }
-            Endpoint::Client(Masks::Unavailable) => return Err(WsError::RandomUnavailable),
-            Endpoint::Server => None,
-        };
+            Endpoint::Client(Masks::Unavailable) => Err(WsError::RandomUnavailable),
+            Endpoint::Server => Ok(None),
+        }
+    }
+
+    fn raw_frame(&mut self, mut frame: FrameHeader, payload: &[u8]) -> Result<(), WsError> {
+        frame.mask = self.next_mask()?;
+        self.append_frame(frame, payload);
+        Ok(())
+    }
+
+    fn append_frame(&mut self, frame: FrameHeader, payload: &[u8]) {
         let len = payload.len();
-        frame.mask = key;
         let mut header = [0u8; MAX_HEADER_LEN];
         let n = frame.encode_header_into(&mut header);
         // One capacity check for the whole frame, not one per append.
@@ -167,10 +192,9 @@ impl OutputQueue {
         self.out.extend_from_slice(header.get(..n).unwrap_or(&[]));
         let start = self.out.len();
         self.out.extend_from_slice(payload);
-        if let (Some(k), Some(body)) = (key, self.out.get_mut(start..)) {
+        if let (Some(k), Some(body)) = (frame.mask, self.out.get_mut(start..)) {
             apply_mask(body, k, 0);
         }
-        Ok(())
     }
 
     /// Makes room for `n` more output bytes, doubling as `Vec` does, through
@@ -196,7 +220,8 @@ impl OutputQueue {
     }
 
     /// Queues the automatic Pong for a received Ping.
-    fn queue_pong(&mut self, payload: &[u8]) {
+    fn queue_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
+        let mask = self.next_mask()?;
         // An earlier automatic Pong that is still last in the queue and
         // unwritten is replaced, not followed. RFC 6455 section 5.5.3
         // allows answering only the latest Ping, and it keeps a peer that
@@ -206,23 +231,41 @@ impl OutputQueue {
             .map(|offset| offset.get() - 1)
             .filter(|&start| start >= self.out_pos)
             .unwrap_or(self.out.len());
-        let size = self.frame_size(payload.len());
-        let total = (start - self.out_pos + size) as u64;
-        // A queue full to its headroom means the peer is not reading: the
-        // Pong is dropped (a later Ping is answered).
-        if self.automatic(start) + size > AUTOMATIC
-            || total > self.max_output.saturating_add(AUTOMATIC as u64)
-        {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::WsPongSuppressed);
-            return;
-        }
         self.out.truncate(start);
         self.pong_at = None;
-        // A Pong of at most 125 bytes always encodes; the result can only
-        // be `Ok`, or `RandomUnavailable` for a client that cannot send.
-        if self.raw_control(Opcode::Pong, payload).is_ok() {
-            self.pong_at = NonZeroUsize::new(start + 1);
+        if self.deferred.is_some() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::WsPongSuppressed);
         }
+        if self.pong_fits(payload.len()) {
+            self.deferred = None;
+            self.append_pong(payload, mask);
+        } else {
+            // budget: fixed: one control payload regardless of Ping count
+            let reply = self.deferred.get_or_insert_with(|| {
+                Box::new(DeferredPong {
+                    mask: None,
+                    payload: [0; MAX_CONTROL_PAYLOAD],
+                    len: 0,
+                })
+            });
+            reply.payload[..payload.len()].copy_from_slice(payload);
+            reply.len = payload.len();
+            reply.mask = mask;
+        }
+        Ok(())
+    }
+
+    fn pong_fits(&self, len: usize) -> bool {
+        let size = self.frame_size(len);
+        self.automatic(self.out.len()) + size <= AUTOMATIC
+            && (self.pending() + size) as u64 <= self.max_output.saturating_add(AUTOMATIC as u64)
+    }
+
+    fn append_pong(&mut self, payload: &[u8], mask: Option<[u8; 4]>) {
+        let mut frame = FrameHeader::new(Opcode::Pong, true, payload.len() as u64);
+        frame.mask = mask;
+        self.pong_at = NonZeroUsize::new(self.out.len() + 1);
+        self.append_frame(frame, payload);
     }
 
     fn reset(&mut self, retain: usize) {
@@ -259,6 +302,14 @@ impl OutputQueue {
             self.data_end = self.data_end.saturating_sub(self.out_pos);
             self.out_pos = 0;
         }
+        if self
+            .deferred
+            .as_ref()
+            .is_some_and(|reply| self.pong_fits(reply.len))
+            && let Some(reply) = self.deferred.take()
+        {
+            self.append_pong(&reply.payload[..reply.len], reply.mask);
+        }
     }
 }
 
@@ -282,6 +333,7 @@ impl Writer {
                 out: WipedVec::default(),
                 out_pos: 0,
                 pong_at: None,
+                deferred: None,
                 data_end: 0,
                 max_output: Limits::DEFAULT_MAX_OUTPUT,
                 bytes_out: 0,
@@ -303,6 +355,11 @@ impl Writer {
 
     pub(super) fn memory_in_use(&self) -> usize {
         self.queue.out.capacity()
+            + self
+                .queue
+                .deferred
+                .as_deref()
+                .map_or(0, core::mem::size_of_val)
             + match &self.queue.endpoint {
                 Endpoint::Client(Masks::Ready(masks)) => masks.heap(),
                 _ => 0,
@@ -325,8 +382,15 @@ impl Writer {
         self.check_can_send().is_ok() && self.queue.queue_ping(payload)
     }
 
-    pub(super) fn queue_pong(&mut self, payload: &[u8]) {
-        self.queue.queue_pong(payload);
+    pub(super) fn queue_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
+        self.queue
+            .queue_pong(payload)
+            .map_err(|_| self.reply_mask_failed())
+    }
+
+    pub(super) fn reply_mask_failed(&mut self) -> WsError {
+        self.abandon_output();
+        self.fail(WsError::ReplyMaskUnavailable)
     }
 
     fn send_message(
@@ -381,7 +445,11 @@ impl Writer {
     fn close(&mut self, code: Option<CloseCode>, reason: &str) -> Result<(), WsError> {
         self.check_can_send()?;
         if let Some(code) = code {
-            if !code.is_sendable() {
+            // RFC 6455 section 7.4.1 assigns 1010 to a client that
+            // required an extension. A server can echo it, never initiate it.
+            if !code.is_sendable()
+                || (code == CloseCode::MANDATORY_EXTENSION && self.role() == Role::Server)
+            {
                 return Err(WsError::Refused(CallRefusal::CloseCodeNotSendable));
             }
         } else if !reason.is_empty() {
@@ -395,7 +463,7 @@ impl Writer {
         Ok(())
     }
 
-    fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
+    fn send_prepared(&mut self, limits: &Limits, message: &PreparedMessage) -> Result<(), WsError> {
         if self.queue.endpoint.role() == Role::Client {
             return Err(WsError::Refused(CallRefusal::ClientCannotSendPrepared));
         }
@@ -403,14 +471,22 @@ impl Writer {
         if let Some(kind) = self.sending {
             return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
         }
+        if message.largest_frame() > limits.send_frame() {
+            return Err(WsError::Refused(CallRefusal::PreparedFrameTooLarge));
+        }
         self.queue.prepared(message.as_bytes())?;
         self.messages_out = self.messages_out.saturating_add(1);
         Ok(())
     }
 
-    /// Zeroes everything this writer holds that the peer did not see.
-    pub(super) fn wipe(&mut self) {
+    /// Discards bytes that can no longer be written to this transport.
+    pub(super) fn abandon_output(&mut self) {
+        self.queue.deferred = None;
         self.queue.reset(0);
+    }
+
+    pub(super) fn wipe(&mut self) {
+        self.abandon_output();
         if let Endpoint::Client(Masks::Ready(masks)) = &mut self.queue.endpoint {
             masks.wipe();
         }
@@ -445,7 +521,7 @@ impl Writer {
             && matches!(self.phase, Phase::Open(_))
             && self.queue_close(Some(code), "").is_err()
         {
-            self.queue.reset(0);
+            self.abandon_output();
         }
         self.phase.close(ClosedBy::Failed);
         e
@@ -585,7 +661,7 @@ impl Connection {
     /// # Errors
     ///
     /// [`WsError::Refused`] for a code that may not be sent (1005,
-    /// 1006, 1015, unassigned codes; see [`CloseCode::is_sendable`]) or a
+    /// 1006, 1015, unassigned codes, or 1010 on a server) or a
     /// reason over 123 bytes; [`WsError::Refused`] if a Close frame was
     /// already sent. A refused call sends nothing.
     ///
@@ -684,14 +760,15 @@ impl Connection {
     /// # Errors
     ///
     /// [`WsError::Refused`] for the client role (a client masks each
-    /// frame with a fresh key), after a Close was sent, or while a
+    /// frame with a fresh key), for a frame exceeding [`Limits::send_frame`],
+    /// after a Close was sent, or while a
     /// fragmented message is being sent; [`WsError::OutputFull`].
     ///
     /// # Examples
     ///
     /// See [`PreparedMessage`].
     pub fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
-        self.writer.send_prepared(message)
+        self.writer.send_prepared(&self.limits, message)
     }
 }
 
@@ -831,6 +908,6 @@ impl Sender<'_> {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
-        self.writer.send_prepared(message)
+        self.writer.send_prepared(self.limits, message)
     }
 }

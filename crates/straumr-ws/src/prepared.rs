@@ -28,12 +28,14 @@ use crate::{
 /// }
 /// # Ok::<(), straumr_ws::WsError>(())
 /// ```
-/// The connection output limit applies when a message is queued on that
-/// connection. The caller bounds any subscriber queues it owns.
+/// Each recipient checks its output budget and refuses frames larger than
+/// its [`Limits::send_frame`]. Prepare with the smallest recipient frame
+/// limit to share the encoding across them all.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PreparedMessage {
     frames: Arc<[u8]>,
     payload_len: usize,
+    largest_frame: u64,
 }
 
 /// Lengths only: a broadcast may carry what its recipients must not see in
@@ -117,6 +119,7 @@ impl PreparedMessage {
         Self {
             frames: frames.into(),
             payload_len: data.len(),
+            largest_frame: limits.send_frame().min(data.len() as u64),
         }
     }
 
@@ -128,6 +131,10 @@ impl PreparedMessage {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.frames
+    }
+
+    pub(crate) fn largest_frame(&self) -> u64 {
+        self.largest_frame
     }
 
     /// The encoded length in bytes, headers included.

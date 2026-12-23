@@ -79,7 +79,8 @@ pub enum Event<'a> {
     Text(&'a str),
     /// A complete binary message.
     Binary(&'a [u8]),
-    /// A Ping. The Pong reply is already queued in the output.
+    /// A Ping. The engine handles the Pong reply, deferring it until
+    /// a write makes room if the control reserve is full.
     Ping(&'a [u8]),
     /// A Pong.
     Pong(&'a [u8]),
@@ -174,11 +175,11 @@ impl Endpoint {
 /// [`WsError::close_code`]).
 ///
 /// The output queue holds whatever you send; pacing it is the caller's job.
-/// Automatic replies do not accumulate on their own: a Pong waits until the
-/// next [`output`](Self::output) or send, and one still unwritten at the end
-/// of the queue is replaced by the next (answering only the most recent
-/// Ping, as RFC 6455 section 5.5.3 allows); at most one Close is ever
-/// queued.
+/// An unwritten Pong at the tail of the queue is replaced by the next
+/// (RFC 6455 section 5.5.3). If control headroom is exhausted, the engine
+/// keeps only the latest Ping and queues its reply as writes make room.
+/// Pings are answered until the peer's Close arrives. At most one Close
+/// is ever queued.
 ///
 /// # Examples
 ///
@@ -435,7 +436,12 @@ impl Connection {
     }
 
     fn release_idle_buffers(&mut self) {
-        self.reader.release_idle();
+        if self.state() == State::Closed {
+            // No subsequent poll can use an interrupted message or trailing input.
+            self.reader.wipe();
+        } else {
+            self.reader.release_idle();
+        }
         self.writer.release_idle();
     }
 

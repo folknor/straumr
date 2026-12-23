@@ -4,14 +4,6 @@ use crate::{
 };
 use straumr_http_core::{HeadBuffer, Method, ResponseHead};
 
-/// Whether the comma list `value` is `websocket` alone (ASCII
-/// case-insensitive): a client fails a response whose `Upgrade` names
-/// anything else (RFC 6455 section 4.1).
-fn only_websocket(value: &[u8]) -> bool {
-    let mut members = grammar::list_elements(value).peekable();
-    members.peek().is_some() && members.all(|m| m.eq_ignore_ascii_case(b"websocket"))
-}
-
 impl ClientHandshake {
     /// Checks the server's response (RFC 6455 section 4.1, the client's
     /// side) from its status and header fields, as an HTTP layer parsed
@@ -98,6 +90,11 @@ impl ClientHandshake {
             return Err(ResponseRejected::MalformedHead);
         }
         let status = response.status();
+        // RFC 9110 section 8.6 forbids Content-Length on all 1xx
+        // responses, even zero. HTTP framing alone ignores this field.
+        if response.is_informational() && response.content_length().is_some() {
+            return Err(ResponseRejected::MalformedHead);
+        }
         let headers = response.headers();
         let (_, expected) = self
             .opening
@@ -119,7 +116,9 @@ impl ClientHandshake {
         let mut protocol_fields = 0usize;
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("upgrade") {
-                if !only_websocket(value) {
+                // RFC 6455 section 4.1 requires the response value to
+                // match "websocket" as a whole, including across lines.
+                if upgrade || !value.eq_ignore_ascii_case(b"websocket") {
                     return Err(ResponseRejected::MissingUpgrade);
                 }
                 upgrade = true;

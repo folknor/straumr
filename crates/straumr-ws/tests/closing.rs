@@ -1,6 +1,6 @@
 //! The closing handshake (RFC 6455 sections 5.5.1 and 7) from both ends,
-//! in both orders, and the rules around it: no data after Close, no Pong
-//! after Close, data still delivered while closing, and EOF handling.
+//! in both orders, including Pings in flight, data still delivered while
+//! closing, and EOF handling.
 
 mod common;
 
@@ -17,7 +17,7 @@ fn test_close_server_initiated_completes() {
         [(Opcode::Close, true, close_payload(1001, "restart"))]
     );
     server.advance_output(usize::MAX);
-    // Nothing may follow a Close frame.
+    // The application may not send anything after a Close frame.
     assert!(matches!(
         server.send_text("x"),
         Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
@@ -39,7 +39,7 @@ fn test_close_server_initiated_completes() {
         Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
     ));
     // The peer may still send data and pings before its Close: data is
-    // delivered, pings are not answered, and its Close ends the handshake
+    // delivered, pings are answered, and its Close ends the handshake
     // without an echo.
     let wire = [
         client_frame(0x1, true, b"late"),
@@ -56,7 +56,7 @@ fn test_close_server_initiated_completes() {
             Ev::Close(Some((1001, String::new())))
         ]
     );
-    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(out, server_frame(0xa, true, b"p"));
     assert_eq!(server.state(), State::Closed);
 }
 

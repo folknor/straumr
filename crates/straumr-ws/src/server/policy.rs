@@ -197,8 +197,8 @@ impl OriginPolicy {
     }
 
     /// Whether a request with this `Origin` (or none) to this `Host` may
-    /// connect. Fails closed: an Origin or Host that does not parse is
-    /// refused.
+    /// connect. An invalid Host or empty port always fails. Only
+    /// [`any_origin`](Self::any_origin) skips parsing the Origin.
     ///
     /// # Examples
     ///
@@ -218,15 +218,16 @@ impl OriginPolicy {
         host: Option<HostPort<'_>>,
         endpoint: Endpoint,
     ) -> bool {
+        let Some(host) = host.filter(|h| !h.empty_port) else {
+            return false;
+        };
         let Some(origin) = origin else {
             return self.allow_missing;
         };
         match &self.rule {
             OriginRule::Any => true,
             OriginRule::SameOrigin => WebOrigin::parse(origin).is_some_and(|o| {
-                let Some(host) = host else { return false };
-                !host.empty_port
-                    && !matches!(endpoint, Endpoint::Known(t) if t != o.transport)
+                !matches!(endpoint, Endpoint::Known(t) if t != o.transport)
                     && o.host.eq_ignore_ascii_case(&host.host)
                     && o.port == host.port.unwrap_or(o.transport.default_port())
             }),

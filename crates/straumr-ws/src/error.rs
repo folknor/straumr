@@ -11,7 +11,7 @@ use crate::{close::CloseCode, message::MessageKind};
 pub enum CallRefusal {
     /// Control frame payload over 125 bytes.
     ControlTooLong,
-    /// Close code may not be sent (1005, 1006, 1015, or unassigned).
+    /// Close code is reserved, unassigned or unavailable to this role.
     CloseCodeNotSendable,
     /// A close reason needs a status code.
     ReasonWithoutCode,
@@ -30,6 +30,8 @@ pub enum CallRefusal {
     OtherKindInProgress,
     /// A client masks every frame; prepared messages are for servers.
     ClientCannotSendPrepared,
+    /// A prepared frame exceeds this recipient's outgoing frame limit.
+    PreparedFrameTooLarge,
     /// Buffer shorter than the header.
     HeaderBufferShort,
 }
@@ -39,7 +41,7 @@ impl fmt::Display for CallRefusal {
         match self {
             Self::ControlTooLong => f.write_str("control frame payload over 125 bytes"),
             Self::CloseCodeNotSendable => {
-                f.write_str("close code may not be sent (1005, 1006, 1015, or unassigned)")
+                f.write_str("close code may not be sent by this endpoint")
             }
             Self::ReasonWithoutCode => f.write_str("a close reason needs a status code"),
             Self::ReasonTooLong => f.write_str("close reason over 123 bytes"),
@@ -54,6 +56,7 @@ impl fmt::Display for CallRefusal {
             Self::ClientCannotSendPrepared => {
                 f.write_str("a client masks every frame; prepared messages are for servers")
             }
+            Self::PreparedFrameTooLarge => f.write_str("prepared frame exceeds the send limit"),
             Self::HeaderBufferShort => f.write_str("buffer shorter than the header"),
         }
     }
@@ -129,13 +132,12 @@ pub enum WsError {
     UnexpectedEof,
     /// A call was refused without changing the connection.
     Refused(CallRefusal),
-    /// Refused: this client has no masking keys because the operating
-    /// system's random source failed when it was created
-    /// ([`Connection::client`](crate::Connection::client)). Nothing was
-    /// queued; create the connection again with
-    /// [`Connection::try_client`](crate::Connection::try_client) and fail the
-    /// connection attempt if it errors.
+    /// The client's random source failed during setup or a send. The
+    /// operation queued nothing.
     RandomUnavailable,
+    /// A mandatory reply could not be masked. The connection failed
+    /// without a Close frame (abnormal closure, 1006).
+    ReplyMaskUnavailable,
     /// Refused: the send would take the pending output over
     /// [`Limits::max_output`](crate::Limits::max_output). Nothing was
     /// queued. Write the output and retry once
@@ -165,8 +167,8 @@ pub enum WsError {
 
 impl WsError {
     /// For a connection failure, its status code: the code of the Close
-    /// frame queued in the output, or 1006 for
-    /// [`UnexpectedEof`](WsError::UnexpectedEof) (nothing can be sent then).
+    /// frame to send if possible, or 1006 for abnormal closure (EOF,
+    /// close timeout or failure to obtain a mandatory reply's mask).
     /// `None` for a refused call, which leaves the connection unchanged.
     ///
     /// # Examples
@@ -195,7 +197,7 @@ impl WsError {
             | Self::InvalidCloseCode => Some(CloseCode::PROTOCOL_ERROR),
             Self::InvalidUtf8 => Some(CloseCode::INVALID_PAYLOAD),
             Self::FrameTooLarge | Self::MessageTooLarge => Some(CloseCode::MESSAGE_TOO_BIG),
-            Self::UnexpectedEof => Some(CloseCode::ABNORMAL),
+            Self::UnexpectedEof | Self::ReplyMaskUnavailable => Some(CloseCode::ABNORMAL),
             Self::IdleTimeout => Some(CloseCode::GOING_AWAY),
             Self::CloseTimeout => Some(CloseCode::ABNORMAL),
             Self::MessageTimeout => Some(CloseCode::POLICY_VIOLATION),
@@ -225,6 +227,7 @@ impl fmt::Display for WsError {
             Self::UnexpectedEof => "transport closed without a closing handshake",
             Self::Refused(reason) => return fmt::Display::fmt(reason, f),
             Self::RandomUnavailable => "could not obtain masking keys",
+            Self::ReplyMaskUnavailable => "could not mask a mandatory reply",
             Self::OutputFull => "the send would exceed the output budget",
             Self::IdleTimeout => "no input within the idle timeout",
             Self::CloseTimeout => "the peer did not answer the Close within the close timeout",
@@ -242,7 +245,7 @@ impl core::error::Error for WsError {}
 /// On the server, answer with [`write_response`](RequestRefusal::write_response)
 /// (or, behind an HTTP layer, with [`status`](RequestRefusal::status) and,
 /// for [`UnsupportedVersion`](RequestRefusal::UnsupportedVersion), the
-/// `sec-websocket-version: 13` header RFC 6455 section 4.4 requires), then
+/// `Upgrade: websocket`, `Connection: Upgrade` and `Sec-WebSocket-Version: 13` headers), then
 /// close the connection.
 ///
 /// # Examples
@@ -285,7 +288,7 @@ pub enum RequestRefusal {
     UnsupportedVersion,
     /// A `Sec-WebSocket-Protocol` offer is invalid or exceeds the limit.
     InvalidProtocol,
-    /// The upgrade request declares a body or has invalid framing. The bytes after the head must be
+    /// The upgrade request declares or expects a body or has invalid framing. The bytes after the head must be
     /// WebSocket frames only, or a front proxy that reads the body would
     /// disagree with this end about where the frames start (request
     /// smuggling). Answer `400`.
@@ -361,7 +364,7 @@ impl RequestRefusal {
     }
 
     /// Appends the complete HTTP response refusing the request: the
-    /// [`status`](Self::status) line, `sec-websocket-version: 13` for an
+    /// [`status`](Self::status) line, upgrade and supported version for an
     /// unsupported version, an empty body, and `connection: close`. Close
     /// the connection after writing it.
     ///
@@ -373,14 +376,7 @@ impl RequestRefusal {
     /// assert_eq!(out, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
-        let status = self.status();
-        straumr_http_core::status::write_refusal_head(out, status);
-        if status == 426 {
-            // budget: fixed
-            out.extend_from_slice(b"sec-websocket-version: 13\r\n");
-        }
-        // budget: fixed
-        out.extend_from_slice(b"\r\n");
+        crate::write_refusal(self.status(), None, out);
     }
 }
 
@@ -396,7 +392,7 @@ pub enum ResponseRejected {
     MalformedHead,
     /// Response heads exceeded the opening byte budget.
     HeadTooLarge,
-    /// No `Upgrade` field listing `websocket`.
+    /// The combined `Upgrade` value is not exactly `websocket` (ignoring case).
     MissingUpgrade,
     /// No `Connection` field listing `upgrade`.
     MissingConnectionUpgrade,
@@ -441,7 +437,7 @@ pub enum ConfigError {
     InvalidOrigin,
     /// The request target is not a path and optional query.
     InvalidTarget,
-    /// A configured subprotocol is not a token.
+    /// A configured subprotocol is not a token or a client offer is repeated.
     InvalidProtocol,
     /// An extra handshake header has a reserved name or invalid syntax.
     InvalidExtraHeader,
@@ -568,6 +564,7 @@ impl Error {
                 | CallRefusal::FragmentInProgress { .. }
                 | CallRefusal::OtherKindInProgress
                 | CallRefusal::ClientCannotSendPrepared
+                | CallRefusal::PreparedFrameTooLarge
                 | CallRefusal::HeaderBufferShort => Self::Protocol(e),
             },
             e => Self::Protocol(e),

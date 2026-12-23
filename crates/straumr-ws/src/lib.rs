@@ -81,9 +81,9 @@
 //! An idle connection holds no buffers at all
 //! ([`Connection::release_memory`]; the async driver does this by itself).
 //!
-//! There are no extensions. A server declines every offer by not answering
-//! it, a client fails a server that accepts one, and a compressed frame is a
-//! protocol error, refused from its header.
+//! There are no extensions. A server rejects malformed offers and declines
+//! valid ones by omission. A client fails a server that accepts one.
+//! A compressed frame is a protocol error, refused from its header.
 //!
 //! ## Broadcast
 //!

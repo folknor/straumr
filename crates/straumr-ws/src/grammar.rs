@@ -58,6 +58,41 @@ impl Listed {
     }
 }
 
+/// RFC 6455 section 9.1 requires a well-formed offer even when we
+/// decline it. Semicolons cannot occur even inside quoted values since
+/// the unescaped value must itself be a token.
+pub(crate) fn is_extension(member: &[u8]) -> bool {
+    let mut parts = member.split(|&byte| byte == b';').map(trim_ows);
+    parts.next().is_some_and(is_token)
+        && parts.all(|param| {
+            let Some(at) = param.iter().position(|&byte| byte == b'=') else {
+                return is_token(param);
+            };
+            is_token(trim_ows(&param[..at])) && extension_value(trim_ows(&param[at + 1..]))
+        })
+}
+
+fn extension_value(value: &[u8]) -> bool {
+    let [b'"', quoted @ .., b'"'] = value else {
+        return is_token(value);
+    };
+    let mut bytes = quoted.iter().copied();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'\\' {
+            let Some(escaped) = bytes.next() else {
+                return false;
+            };
+            escaped
+        } else {
+            byte
+        };
+        if !is_token(&[byte]) {
+            return false;
+        }
+    }
+    !quoted.is_empty()
+}
+
 /// A path and query, with no fragment.
 pub(crate) fn is_target(s: &str) -> bool {
     s.starts_with('/') && straumr_http_core::grammar::is_target_chars(s.as_bytes())

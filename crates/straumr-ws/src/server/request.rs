@@ -95,8 +95,10 @@ impl ServerHandshake {
     /// `upgrade` (case-insensitive, in any field of that name);
     /// exactly one `Sec-WebSocket-Version`, equal to `13`; exactly one
     /// `Sec-WebSocket-Key`, the canonical base64 of 16 bytes; at most one
-    /// `Origin`; every offered subprotocol a token, at most 64; no body (no
-    /// `Transfer-Encoding`, no nonzero or duplicate `Content-Length`).
+    /// `Origin`; unique subprotocol tokens, at most 64; well-formed
+    /// extension offers (all declined); no body (no
+    /// `Transfer-Encoding`, no nonzero or duplicate `Content-Length`,
+    /// no `100-continue` expectation).
     /// Supply HTTP/1.1 fields with surrounding whitespace already removed.
     /// The reconstructed head may occupy up to 32 KiB. Prefer
     /// [`Self::from_http`] when the HTTP layer already has a parsed head.
@@ -182,11 +184,20 @@ impl ServerHandshake {
         // Borrowed until the record is built, so it takes one allocation.
         let mut protocols: [&[u8]; Self::MAX_PROTOCOLS] = [&[]; Self::MAX_PROTOCOLS];
         let mut protocol_count = 0usize;
+        let mut protocol_field = false;
+        let mut extension_field = false;
+        let mut extension_offered = false;
         for (name, value) in request.headers() {
             if name.eq_ignore_ascii_case("upgrade") {
                 upgrade.read(value, b"websocket", grammar::is_protocol);
             } else if name.eq_ignore_ascii_case("connection") {
                 connection.read(value, b"upgrade", is_token);
+            } else if name.eq_ignore_ascii_case("expect")
+                && grammar::list_elements(value).any(|e| e.eq_ignore_ascii_case(b"100-continue"))
+            {
+                // RFC 9110 sections 7.8 and 10.1.1. A 100 would have
+                // to precede the 101, but this GET cannot have content.
+                return Err(RequestRefusal::UnexpectedBody);
             } else if name.eq_ignore_ascii_case("sec-websocket-key") {
                 keys += 1;
                 key = value;
@@ -196,18 +207,35 @@ impl ServerHandshake {
             } else if name.eq_ignore_ascii_case("origin") {
                 origins += 1;
                 origin = value;
+            } else if name.eq_ignore_ascii_case("sec-websocket-extensions") {
+                extension_field = true;
+                for member in grammar::list_elements(value) {
+                    if !grammar::is_extension(member) {
+                        return Err(RequestRefusal::MalformedHead);
+                    }
+                    extension_offered = true;
+                }
             } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                protocol_field = true;
                 for p in grammar::list_elements(value) {
+                    if !is_token(p) || protocols[..protocol_count].contains(&p) {
+                        return Err(RequestRefusal::InvalidProtocol);
+                    }
                     let Some(slot) = protocols.get_mut(protocol_count) else {
                         return Err(RequestRefusal::InvalidProtocol);
                     };
-                    if !is_token(p) {
-                        return Err(RequestRefusal::InvalidProtocol);
-                    }
                     *slot = p;
                     protocol_count += 1;
                 }
             }
+        }
+        // Repeated fields form one list. Each 1# rule needs at least
+        // one nonempty member across that whole list.
+        if protocol_field && protocol_count == 0 {
+            return Err(RequestRefusal::InvalidProtocol);
+        }
+        if extension_field && !extension_offered {
+            return Err(RequestRefusal::MalformedHead);
         }
         if !upgrade.ok() {
             return Err(RequestRefusal::MissingUpgrade);
@@ -577,9 +605,9 @@ mod tests {
             Err(RequestRefusal::InvalidProtocol)
         );
         // More than 64 offered protocols are refused rather than stored.
-        let list: Vec<u8> = b"a,".repeat(65);
+        let list = (0..65).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
         let mut proto: Vec<(&str, &[u8])> = ok.to_vec();
-        proto.push(("Sec-WebSocket-Protocol", &list));
+        proto.push(("Sec-WebSocket-Protocol", list.as_bytes()));
         assert_eq!(
             ServerHandshake::from_request(&crate::Method::GET, "/", proto),
             Err(RequestRefusal::InvalidProtocol)

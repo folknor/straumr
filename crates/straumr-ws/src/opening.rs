@@ -91,7 +91,6 @@ pub(crate) async fn drive_client(
     .await?
 }
 
-#[cfg(any(feature = "dial", feature = "tokio"))]
 pub(crate) async fn send<S>(
     stream: &mut S,
     mut bytes: &[u8],
@@ -112,12 +111,17 @@ pub(crate) async fn send<S>(
         while !bytes.is_empty() {
             match ready!(write(stream, cx, bytes)) {
                 Ok(0) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
-                Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
+                Ok(n) => bytes = bytes.get(n..).ok_or(ErrorKind::InvalidData)?,
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
-        flush(stream, cx)
+        loop {
+            match flush(stream, cx) {
+                Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
     })
     .await
 }

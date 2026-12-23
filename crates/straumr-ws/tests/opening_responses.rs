@@ -44,6 +44,63 @@ impl Write for Scripted {
 }
 
 #[test]
+fn protocol_contract_opening_retries_flush_without_replaying_request() {
+    #[derive(Debug)]
+    struct Stream {
+        input: Cursor<&'static [u8]>,
+        output: Vec<u8>,
+        flushes: usize,
+        overreport: bool,
+    }
+
+    impl Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for Stream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.overreport {
+                return Ok(buf.len() + 1);
+            }
+            let n = buf.len().min(7);
+            self.output.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            if self.flushes == 1 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        }
+    }
+
+    let client = ClientHandshake::with_nonce(*b"the sample nonce");
+    let connect = |overreport| {
+        let stream = Stream {
+            input: Cursor::new(SWITCH),
+            output: Vec::new(),
+            flushes: 0,
+            overreport,
+        };
+        blocking::connect_with(stream, "example.com", "/", &client)
+    };
+    let (mut ws, _) = connect(false).unwrap();
+    let mut request = Vec::new();
+    client
+        .write_request("example.com", "/", &mut request)
+        .unwrap();
+    assert_eq!(ws.get_mut().flushes, 2);
+    assert_eq!(ws.get_mut().output, request);
+    assert!(
+        matches!(connect(true), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData)
+    );
+}
+
+#[test]
 fn one_shot_and_incremental_agree_at_every_interim_and_final_cut() {
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     for (wire, switches) in cases() {

@@ -243,8 +243,15 @@ fn test_refusal_each_status_written() {
     assert_eq!(
         out,
         b"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\nconnection: close\r\n\
-sec-websocket-version: 13\r\n\r\n"
+connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\r\n"
     );
+    let mut explicit = Vec::new();
+    straumr_ws::write_refusal(
+        RequestRefusal::UnsupportedVersion.status(),
+        None,
+        &mut explicit,
+    );
+    assert_eq!(explicit, out);
     out.clear();
     RequestRefusal::InvalidKey.write_response(&mut out);
     assert_eq!(
@@ -437,16 +444,140 @@ fn base_fields() -> Vec<(&'static str, &'static [u8])> {
     ]
 }
 
-/// Every offer is declined, by an answer that does not mention it: what
-/// OkHttp (the ntfy app) and browsers offer, and nonsense.
+#[test]
+fn protocol_contract_invalid_extensions_refused_before_negotiation() {
+    for offer in [
+        "",
+        ", ,",
+        "a; b=\"c d\"",
+        "\"quoted",
+        "a; b=\"\"",
+        "a; b=\"c",
+        "a; b=\"c\\,d\"",
+        "a; b=\"c;d\"",
+        "a; b=\"c\\\"\"",
+        "a; b=\"c\"extra",
+        "a; b=",
+        "a;",
+        "a; =b",
+        "a; b=c=d",
+        "a, bad offer",
+        "a; b=two words",
+    ] {
+        let wire = request("/", &format!("Sec-WebSocket-Extensions: {offer}"));
+        assert_eq!(
+            ServerHandshake::from_head(&wire),
+            Err(RequestRefusal::MalformedHead),
+            "{offer}"
+        );
+        let mut fields = base_fields();
+        fields.push(("Sec-WebSocket-Extensions", offer.as_bytes()));
+        fields.push(("Sec-WebSocket-Extensions", offer.as_bytes()));
+        assert_eq!(
+            ServerHandshake::from_request(&straumr_ws::Method::GET, "/", fields),
+            Err(RequestRefusal::MalformedHead),
+            "{offer}"
+        );
+    }
+}
+
+#[test]
+fn protocol_contract_bodyless_upgrade_cannot_expect_continue() {
+    let wire = request("/", "Content-Length: 0\r\nExpect: other, 100-Continue");
+    assert_eq!(
+        ServerHandshake::from_head(&wire),
+        Err(RequestRefusal::UnexpectedBody)
+    );
+}
+
+#[test]
+fn protocol_contract_rejects_ambiguous_switches() {
+    let client = ClientHandshake::with_nonce(*b"the sample nonce");
+    for (upgrade, extra, rejection) in [
+        ("websocket, websocket", "", ResponseRejected::MissingUpgrade),
+        ("websocket,", "", ResponseRejected::MissingUpgrade),
+        (
+            "websocket",
+            "Upgrade: WebSocket\r\n",
+            ResponseRejected::MissingUpgrade,
+        ),
+        (
+            "websocket",
+            "Content-Length: 0\r\n",
+            ResponseRejected::MalformedHead,
+        ),
+        (
+            "websocket",
+            "Content-Length: 7\r\n",
+            ResponseRejected::MalformedHead,
+        ),
+    ] {
+        let wire = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {upgrade}\r\n\
+            Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n{extra}\r\n"
+        );
+        assert_eq!(client.verify_head(wire.as_bytes()), Err(rejection));
+    }
+    assert_eq!(
+        client.verify_head(b"HTTP/1.1 103 Early Hints\r\nContent-Length: 5\r\n\r\n"),
+        Err(ResponseRejected::MalformedHead)
+    );
+}
+
+#[test]
+fn protocol_contract_unique_nonempty_offers() {
+    for fields in [
+        "Sec-WebSocket-Protocol:",
+        "Sec-WebSocket-Protocol: , ,",
+        "Sec-WebSocket-Protocol: a, b, a",
+        "Sec-WebSocket-Protocol: a, b\r\nsec-websocket-protocol: a",
+    ] {
+        assert_eq!(
+            ServerHandshake::from_head(&request("/", fields)),
+            Err(RequestRefusal::InvalidProtocol)
+        );
+    }
+    let client = ClientHandshake::with_nonce([3; 16]);
+    assert_eq!(
+        client.clone().with_protocols(&["a", "b", "a"]),
+        Err(ConfigError::InvalidProtocol)
+    );
+    let mut wire = Vec::new();
+    client
+        .with_protocols(&["a", "A"])
+        .unwrap()
+        .write_request("a", "/", &mut wire)
+        .unwrap();
+    let (request, _) = ServerHandshake::from_head(&wire).unwrap().unwrap();
+    assert!(request.protocols().eq(["a", "A"]));
+}
+
+#[test]
+fn protocol_contract_invalid_host_always_fails_origin_check() {
+    for policy in [
+        OriginPolicy::same_origin(),
+        OriginPolicy::allow(&["https://a"]).unwrap(),
+        OriginPolicy::any_origin(),
+    ] {
+        for host in ["", "a/b", "u@a", "a:65536", "a:"] {
+            for origin in [None, Some("https://a")] {
+                assert!(
+                    !policy.permits(origin, host),
+                    "{policy:?} {host:?} {origin:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Valid offers are declined by omitting the field from the response.
 #[test]
 fn test_server_extension_offers_declined() {
     for offer in [
         &b"permessage-deflate; client_max_window_bits"[..],
         b"permessage-deflate",
-        b"a; b=\"c d\"",
-        b"\"quoted",
-        b"",
+        b"a; b=\"c\\d\"; e, f; g = h",
+        b"a, ,b; c = \"XYZ\"; d=23",
     ] {
         let mut fields = base_fields();
         fields.push(("Sec-WebSocket-Extensions", offer));

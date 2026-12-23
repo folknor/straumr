@@ -30,7 +30,7 @@ impl Timeout {
     fn from_duration(duration: Option<Duration>) -> Self {
         match duration {
             None => Self::Off,
-            Some(duration) => Self::After(ClockMillis::new(Millis::from_duration(duration))),
+            Some(duration) => Self::After(ClockMillis::new(ceil_millis(duration))),
         }
     }
 
@@ -40,6 +40,10 @@ impl Timeout {
             Self::After(delay) => Some(Millis(start.0.saturating_add(delay.millis().0))),
         }
     }
+}
+
+fn ceil_millis(duration: Duration) -> Millis {
+    Millis(u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
 }
 
 /// Once armed, the absolute deadline replaces the configured delay. It
@@ -97,8 +101,7 @@ impl Clock {
         if let CloseTimer::Waiting(delay) = self.close {
             // Round the start up and observations down so a fraction of a
             // millisecond at the transition cannot shorten the wait.
-            let ms = u64::try_from(now.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
-            if let Some(at) = delay.deadline(Millis(ms).max(self.now)) {
+            if let Some(at) = delay.deadline(ceil_millis(now).max(self.now)) {
                 self.close = CloseTimer::Running(at);
             }
         }

@@ -66,6 +66,7 @@ impl Add<Duration> for Millis {
 /// | [`message_timeout`](Self::with_message_timeout) | 60 s | a data message, or a frame header or control frame, stayed incomplete this long: fail with [`MessageTimeout`](crate::WsError::MessageTimeout), Close 1008 queued |
 ///
 /// Pass [`Duration::MAX`] to turn a timer off; its getter then returns `None`.
+/// The engine rounds configured delays up to whole milliseconds.
 ///
 /// Times are measured between calls to
 /// [`on_time`](crate::Connection::on_time), so precision is the spacing of

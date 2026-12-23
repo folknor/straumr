@@ -2,6 +2,7 @@ use crate::{AcceptPolicy, Connection, HeadReadError, HeadReader, RequestRefusal,
 
 /// Appends a complete refusal response: `HTTP/1.1 <status> <reason>`,
 /// `content-length: 0`, `connection: close`, and `retry-after` when given.
+/// A 426 also advertises the WebSocket upgrade and supported version.
 /// For refusals a server decides itself: 403 by policy, 429 for a rate
 /// limit, 503 when shedding load. (A [`RequestRefusal`] writes its own
 /// with [`RequestRefusal::write_response`].)
@@ -23,6 +24,13 @@ pub fn write_refusal(
 ) {
     // budget: fixed status and framing plus at most ten decimal digits.
     straumr_http_core::status::write_refusal_head(out, status);
+    if status == 426 {
+        // RFC 9110 sections 7.8 and 15.5.22. This second Connection
+        // field adds the Upgrade option to the existing close option.
+        out.extend_from_slice(
+            b"connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n",
+        );
+    }
     if let Some(secs) = retry_after_seconds {
         out.extend_from_slice(std::format!("retry-after: {secs}\r\n").as_bytes());
     }
