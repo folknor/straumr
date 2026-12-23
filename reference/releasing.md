@@ -5,14 +5,18 @@ them. Only the owner publishes. Nothing here is done by an agent beyond step 3.
 
 ## Versions
 
-A crate asks for its siblings by a caret requirement, such as `0.1.0`, beside the path.
-So a dependent can hold an older crate of the family with a newer one of the same minor
-version, and that has to work:
+The first version is 0.0.1. A crate asks for its siblings by a caret requirement, such
+as `0.0.1`, beside the path.
 
-- A change that breaks any public API, whether or not a sibling uses it, is a new minor
-  version for all of them. Before 1.0 that is what Cargo counts as breaking.
-- With every version, patches included, all requirements on siblings under
-  `[workspace.dependencies]` go up together with `[workspace.package] version`.
+- As long as the version is 0.0.x, Cargo counts every version as breaking: `0.0.1` takes
+  0.0.1 and nothing else. So crates of two versions never share their types, and a
+  dependent has to raise its requirements on all of the family together. Any version may
+  change the public API.
+- From 0.1.0 on a dependent can hold an older crate of the family with a newer one of the
+  same minor version, and that has to work. A change that breaks any public API, whether
+  or not a sibling uses it, is then a new minor version for all of them.
+- With every version, all requirements on siblings under `[workspace.dependencies]` go up
+  together with `[workspace.package] version`.
 
 A requirement on a crate from the registry is the version in `Cargo.lock`. The oldest
 one that a dependent can get is then the one that was tested. After `cargo update`, or

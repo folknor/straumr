@@ -15,7 +15,7 @@ blocking driver over any `Read + Write`, and one for Tokio.
 `Dialer::with_tls` says whom to trust. A client for public servers needs both:
 
 ```toml
-straumr-ws = { version = "0.1", features = ["dial", "webpki-roots"] }
+straumr-ws = { version = "0.0.1", features = ["dial", "webpki-roots"] }
 ```
 
 ## A client

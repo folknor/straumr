@@ -1488,14 +1488,14 @@ dependencies = [
 
 [[package]]
 name = "straumr-diagnostics"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "straumr-family-tests"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "straumr-http",
  "straumr-http-core",
@@ -1525,7 +1525,7 @@ version = "0.0.0"
 
 [[package]]
 name = "straumr-http"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-channel",
  "async-compression",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-http-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "http",
  "httparse",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-proxy"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-server"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-channel",
  "base64",
@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-sftp"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "getrandom",
  "proptest",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-support"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "socket2",
  "straumr-time",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-time"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "futures-lite",
  "tokio",
@@ -1647,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-tls"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "futures-io",
  "icu_normalizer",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-ws"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "futures-core",
  "futures-lite",

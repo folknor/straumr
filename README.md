@@ -30,7 +30,7 @@ is written but not verified.
 
 All networking crates report through `straumr-diagnostics`. The default build
 compiles out dispatch.
-Add `straumr-diagnostics = { version = "0.1", features = ["observer"] }`
+Add `straumr-diagnostics = { version = "0.0.1", features = ["observer"] }`
 to your application to enable `set_observer`. Register one function before
 starting the drivers. It runs synchronously on the emitting thread and may
 be called concurrently. Keep it quick and avoid calling into straumr from it.
