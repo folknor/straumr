@@ -75,4 +75,8 @@ only, so such a machine gets `PacSource::Unreadable` and every lookup fails. Tha
 is safe but useless. Move: read the text and run it with
 `CFNetworkExecuteProxyAutoConfigurationScript`. The output of `scutil --proxy` is
 split into lines here, which a script does not survive, so the settings would
-have to come from `CFNetworkCopySystemProxySettings`. From reading, not run.
+have to come from `CFNetworkCopySystemProxySettings`, which
+`system/cfnetwork.rs` calls already. `pac/mod.rs` has to change too: it gives every
+`Source::Text` to Boa, and says `MissingEngine` without the `pac` feature. With
+automatic discovery on, the script's location is not looked at, so the failure is only
+without it. From reading, not run.

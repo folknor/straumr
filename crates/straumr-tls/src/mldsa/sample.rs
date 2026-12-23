@@ -25,6 +25,13 @@ pub(super) fn matrix(rho: &[u8], row: usize, column: usize, out: &mut Ntt) {
     }
 }
 
+// v % 5 for a secret v below 15. The operator can become a division, whose
+// time depends on its operands on some CPUs, when the compiler optimizes for
+// size or not at all.
+const fn mod5(v: i32) -> i32 {
+    v - 5 * ((205 * v) >> 10)
+}
+
 // Key generation only. The acceptance pattern is independent of the
 // retained coefficients for uniform nibbles. Timing exposes that pattern.
 pub(super) fn noise(seed: &[u8], eta: i32, nonce: u16, out: &mut Poly) {
@@ -39,7 +46,8 @@ pub(super) fn noise(seed: &[u8], eta: i32, nonce: u16, out: &mut Poly) {
         for &byte in &block[..] {
             for v in [byte & 15, byte >> 4] {
                 if v < if eta == 2 { 15 } else { 9 } {
-                    out.0[i] = eta - i32::from(if eta == 2 { v % 5 } else { v });
+                    let v = i32::from(v);
+                    out.0[i] = eta - if eta == 2 { mod5(v) } else { v };
                     i += 1;
                     if i == N {
                         return;
@@ -111,6 +119,12 @@ mod tests {
             signs >>= 1;
         }
         Some(out)
+    }
+    #[test]
+    fn mod5_is_the_remainder_of_every_accepted_nibble() {
+        for v in 0..15 {
+            assert_eq!(mod5(v), v % 5, "{v}");
+        }
     }
     #[test]
     fn sampler() {

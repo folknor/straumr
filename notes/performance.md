@@ -41,6 +41,11 @@ three times slower than the same code in a plain build, so the first figures
 here (ChaCha20-Poly1305 257 MB/s, SHA-256 270 MB/s) and the gains measured
 against them were inflated.
 
+**All timings below are of 2026-12-21** and older than two changes to what they
+measure: 539806d rewrote the kernels and their dispatch, and 3989edf took a slow
+scan for the content type out of TLS 1.3 records, which was about 30% of the
+cycles of AES-GCM in bulk. Take them again before deciding anything by them.
+
 Done, under the sandybridge mask on this host with the plain build:
 
 - **ChaCha20**, the 4-way SSSE3/AVX kernel: ChaCha20-Poly1305 bulk 2.4 s to
@@ -77,7 +82,8 @@ The schoolbook kernel needs 25 `pmuludq` per two blocks, 12.5 a block, against
 nine 64-bit multiplies a block in the scalar code, which already runs four
 stripes; Sandy Bridge starts one of either per cycle. Those are floors, not
 measured speeds: the kernel could still win if the scalar loop runs far above
-its floor there.
+its floor there. The share of the MAC is likely larger since 3989edf, which made
+the rest of the record cheaper, so a slower kernel than that may reach the bar.
 
 What is left all needs a real Sandy Bridge:
 
@@ -89,9 +95,15 @@ What is left all needs a real Sandy Bridge:
   multiplies and vector work overlap. It depends on spare issue width, which
   this host cannot show. Measure seal and open at both record sizes.
 
+Never looked at: **Keccak**, which ML-KEM and ML-DSA spend their time in. Its
+kernels need AVX2 or AVX-512, so a Sandy Bridge runs it scalar. The hunter named
+that, and nobody has decided whether a kernel for SSE or AVX is worth it. `mlkem`
+and `digest` measure it.
+
 A server could also follow a client that lists ChaCha20 first, as OpenSSL's
 `SSL_OP_PRIORITIZE_CHACHA` does, which spares a phone without AES instructions.
-That is a new server mode, left out of the default-order change.
+`ServerPolicy::follow_client_cipher_order` does that already, but follows the
+whole order of every client. A mode for ChaCha20 alone does not exist.
 
 Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
