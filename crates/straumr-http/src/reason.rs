@@ -63,6 +63,10 @@ reasons! {
         PinnedAddress => "the pinned address is not a loopback one",
         /// `CONNECT` is a connector's to send.
         Method => "the method cannot be sent by this client",
+        /// Anything but a body whose length is known to be zero.
+        TraceBody => "a TRACE request cannot have a body",
+        /// The answer to `TRACE` repeats the request.
+        TraceCredentials => "a TRACE request cannot carry credentials",
         HeaderName => "a header name is not valid",
         HeaderValue => "a header value has a byte that is not allowed",
         BasicCredentials => "the user name or the password cannot be sent as Basic credentials",

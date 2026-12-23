@@ -59,7 +59,8 @@ per-route limits. Set `exchange.route_unknown_expectations` to pass unknown
 expectations to the handler. Otherwise the server answers 417. An expected
 `100 Continue` is sent when the body is wanted and none of it has arrived.
 A 101, or a 2xx to CONNECT, from a server that has nobody to give the
-connection to becomes a 500.
+connection to becomes a 500. `Response::upgrade_required` makes a 426 that
+names the protocols to ask for, which a 426 has to, and switches nothing.
 
 All three drivers use `HeadErrors::Detailed` by default. Set `exchange.head_errors` to
 `HeadErrors::Empty` for empty error bodies and silent close on partial head

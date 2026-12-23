@@ -7,7 +7,10 @@ use crate::{
     UsageError, Version,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step},
     buffer::Buffer,
-    fields::{check_response_field, check_trailers, check_upgrade_protocol},
+    fields::{
+        check_advertised_protocols, check_response_field, check_trailers, check_upgrade_protocol,
+    },
+    memchr::find_byte,
     method::Kind,
     out::OutBody,
     parse::{
@@ -113,7 +116,11 @@ enum RequestPhase {
     Preface,
     Head,
     Active(Exchange),
-    Failed { request_line_is_head: bool },
+    /// The method decides what the client makes of the answer, so it outlives
+    /// the head.
+    Failed {
+        method: Kind,
+    },
     Upgraded(RequestInfo, HandOff),
     Closed(Persistence),
 }
@@ -471,8 +478,9 @@ impl ServerConn {
     /// Any [`PeerError`] parse error. The connection is then finished: send
     /// one error response (see [`PeerError::status`]) with
     /// [`respond`](Self::respond), flush, and close. It is written as an
-    /// answer to a `GET`, or, once a `HEAD` request line has been read, to a
-    /// `HEAD`, without content.
+    /// answer to the method of the request line, or to a `GET` if that has not
+    /// been read: to a `HEAD` without content, and to a `CONNECT` never with a
+    /// 2xx, which would tell the client that its tunnel is open.
     ///
     /// # Examples
     ///
@@ -630,18 +638,16 @@ impl ServerConn {
     }
 
     fn fail(&mut self, e: PeerError) -> PeerError {
-        // Save the request-line decision while the failed head is pinned.
-        let request_line_is_head = match &self.state {
-            RequestPhase::Active(exchange) => exchange.info.method == Kind::Head,
+        // Read the method while the failed head is pinned.
+        let method = match &self.state {
+            RequestPhase::Active(exchange) => exchange.info.method,
             _ => {
                 let line = Span::new(0, self.scanner.start_line());
-                line.get(self.buf.from(self.buf.pin()))
-                    .starts_with(b"HEAD ")
+                let line = line.get(self.buf.from(self.buf.pin()));
+                find_byte(b' ', line).map_or(Kind::Get, |sp| Kind::from_bytes(&line[..sp]))
             }
         };
-        self.state = RequestPhase::Failed {
-            request_line_is_head,
-        };
+        self.state = RequestPhase::Failed { method };
         e
     }
 
@@ -739,8 +745,9 @@ impl ServerConn {
     /// - [`UsageError::UpgradeNotOffered`] for a 101 whose protocol the
     ///   request's `Upgrade` field did not offer;
     /// - [`UsageError::InvalidState`] when there is no request to answer, a
-    ///   response was already started, or a 101 does not answer a complete
-    ///   upgrade request.
+    ///   response was already started, a 101 does not answer a complete
+    ///   upgrade request, or a 2xx answers a `CONNECT` that was refused with a
+    ///   parse error.
     ///
     /// # Examples
     ///
@@ -1253,15 +1260,13 @@ impl ServerConn {
         Ok(plan)
     }
 
-    /// The method a response answers: the request's, or for a failed head
-    /// `HEAD` when its request line says so and `GET` otherwise.
+    /// The method a response answers: the request's, for a failed head that of
+    /// its request line, and `GET` if there was none.
     fn answer_method(&self) -> Kind {
         match &self.state {
             RequestPhase::Active(exchange) => exchange.info.method,
             RequestPhase::Upgraded(info, _) => info.method,
-            RequestPhase::Failed {
-                request_line_is_head: true,
-            } => Kind::Head,
+            RequestPhase::Failed { method } => *method,
             _ => Kind::Get,
         }
     }
@@ -1337,9 +1342,11 @@ impl ServerConn {
         let has_date = spec.check()?;
         let version = self.response_version()?;
         let (status, body, upgrade) = (spec.status(), spec.body(), spec.upgrade());
-        if upgrade.is_some() && status != 101 {
+        // A 101 switches to the protocol. A 426 only names what the client
+        // could ask for, and is an ordinary response otherwise.
+        if upgrade.is_some() && status != 101 && status != 426 {
             return Err(UsageError::InvalidState(
-                crate::InvalidState::UpgradeNeeds101,
+                crate::InvalidState::UpgradeNeeds101Or426,
             ));
         }
         let kind = response_kind(self.answer_method(), status.as_status());
@@ -1695,7 +1702,7 @@ pub(crate) trait HeadSource {
     fn status(&self) -> crate::FinalStatus;
     fn body(&self) -> OutgoingBody;
     fn close(&self) -> bool;
-    /// The protocol of a 101.
+    /// The protocol of a 101, or those a 426 names.
     fn upgrade(&self) -> Option<&[u8]>;
     /// Validates what the builder did not: returns whether a `date` field
     /// is set.
@@ -1765,7 +1772,11 @@ impl HeadSource for ResponseHeadRef<'_> {
 
     fn check(&self) -> Result<bool, UsageError> {
         if let Some(protocol) = self.upgrade {
-            check_upgrade_protocol(protocol.as_bytes())?;
+            if self.status == 426 {
+                check_advertised_protocols(protocol.as_bytes())?;
+            } else {
+                check_upgrade_protocol(protocol.as_bytes())?;
+            }
         }
         let mut has_date = false;
         for &(name, value) in self.fields {
@@ -1777,7 +1788,7 @@ impl HeadSource for ResponseHeadRef<'_> {
     fn write_fields<O: Output + ?Sized>(&self, out: &mut O) {
         if let Some(protocol) = self.upgrade {
             // The same lines, in the same place, as
-            // Response::switching_protocols writes.
+            // Response::switching_protocols and upgrade_required write.
             out.put(b"connection: upgrade\r\nupgrade: ");
             out.put(protocol.as_bytes());
             out.put(b"\r\n");
@@ -2310,13 +2321,48 @@ mod tests {
             conn.respond(&Response::switching_protocols("irc"), &mut out),
             Err(UsageError::UpgradeNotOffered)
         );
-        conn.respond(
-            &Response::new(crate::FinalStatus::UPGRADE_REQUIRED),
-            &mut out,
-        )
-        .unwrap();
-        assert!(out.starts_with(b"HTTP/1.1 426 Upgrade Required\r\n"));
+        conn.respond(&Response::upgrade_required("irc"), &mut out)
+            .unwrap();
+        assert_eq!(
+            out,
+            b"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\nconnection: upgrade\r\nupgrade: irc\r\n\r\n"
+        );
+        assert!(!conn.is_upgraded());
         assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+    }
+
+    /// The client goes by the method it sent, whatever was wrong with the rest:
+    /// a 2xx to its `CONNECT` is a tunnel.
+    #[test]
+    fn test_a_refused_connect_is_never_answered_with_a_tunnel() {
+        for (rest, error) in [
+            (
+                "Host: a:1\r\nContent-Length: 2\r\n\r\nzz",
+                PeerError::ConnectBody,
+            ),
+            ("\r\n", PeerError::MissingHost),
+            ("Host : a:1\r\n\r\n", PeerError::WhitespaceBeforeColon),
+        ] {
+            let wire = alloc::format!("CONNECT a:1 HTTP/1.1\r\n{rest}");
+            let mut conn = ServerConn::new();
+            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+            assert_eq!(conn.poll().unwrap_err(), error);
+            let mut out = Vec::new();
+            for status in [crate::FinalStatus::OK, crate::FinalStatus::NO_CONTENT] {
+                assert_eq!(
+                    conn.respond(&Response::new(status), &mut out),
+                    Err(UsageError::InvalidState(
+                        crate::InvalidState::IncompleteUpgrade
+                    ))
+                );
+            }
+            assert!(out.is_empty() && !conn.is_upgraded());
+            conn.respond(&Response::from_error(&error), &mut out)
+                .unwrap();
+            assert!(out.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+            assert!(out.windows(17).any(|w| w == b"connection: close"));
+            assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
+        }
     }
 
     #[test]

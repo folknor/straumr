@@ -562,6 +562,60 @@ fn test_forward_from_drops_proxy_authorization() {
     );
 }
 
+/// RFC 9110 section 10.1.1: a client sends no `100-continue` without content,
+/// and a server ignores one on HTTP/1.0. Peers do send both, and what they ask
+/// for has to reach the next hop all the same.
+#[test]
+fn test_forward_from_drops_a_continue_expectation_that_means_nothing() {
+    for (head, expect) in [
+        (
+            "GET /x HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n",
+            None,
+        ),
+        (
+            "PUT /x HTTP/1.1\r\nHost: a\r\nExpect: 100-Continue\r\nContent-Length: 0\r\n",
+            None,
+        ),
+        (
+            "GET /x HTTP/1.1\r\nHost: a\r\nExpect: 100-continue, odd,, q=\"a,b\"\r\n",
+            Some("odd, q=\"a,b\""),
+        ),
+        (
+            "GET /x HTTP/1.1\r\nHost: a\r\nExpect: something-else\r\n",
+            Some("something-else"),
+        ),
+        (
+            "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\nExpect: 100-continue\r\n",
+            None,
+        ),
+        (
+            "PUT /x HTTP/1.0\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 2\r\n",
+            None,
+        ),
+        (
+            "PUT /x HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 2\r\n",
+            Some("100-continue"),
+        ),
+        (
+            "PUT /x HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n",
+            Some("100-continue"),
+        ),
+    ] {
+        let (_, request) = received(format!("{head}\r\n").as_bytes());
+        let mut out = Vec::new();
+        let sent = ClientConn::new().send_request(&request, &mut out);
+        assert!(sent.is_ok(), "{head}: {sent:?}");
+        assert_eq!(
+            request.header_value("expect"),
+            expect.map(str::as_bytes),
+            "{head}"
+        );
+        let mut upstream = ServerConn::new();
+        assert_eq!(upstream.feed(&out), out.len());
+        assert!(matches!(upstream.poll(), Ok(ServerEvent::Request(_))));
+    }
+}
+
 /// `end_to_end_headers` drops the fixed set and what every `Connection` line
 /// lists, and keeps the rest in order, on requests and responses.
 #[test]

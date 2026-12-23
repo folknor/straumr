@@ -77,6 +77,20 @@ impl RequestPolicy {
         if let Some(reason) = request.headers.keys().find_map(ReservedHeader::classify) {
             return Err(Error::with_source(ErrorKind::Invalid, reason));
         }
+        // RFC 9110 section 9.3.8. The engines refuse both too, but only once
+        // there is a connection, and HTTP/2 a body of unknown length only after
+        // its head.
+        if request.method == Method::TRACE {
+            if request.body.length != Some(0) {
+                return Err(Error::invalid(InvalidRequest::TraceBody));
+            }
+            let credential = |name: &HeaderName| {
+                straumr_http_core::fields::trace_credential(name.as_str().as_bytes())
+            };
+            if request.headers.keys().any(credential) {
+                return Err(Error::invalid(InvalidRequest::TraceCredentials));
+            }
+        }
         if request.url.as_str().len() > cfg.limits.url_bytes {
             return Err(Error::limit(LimitKind::UrlBytes));
         }
@@ -356,6 +370,39 @@ mod tests {
                 err.source().unwrap().downcast_ref::<ReservedHeader>(),
                 Some(&reason)
             );
+        }
+    }
+
+    /// Before there is a connection, and the same for either protocol.
+    #[test]
+    fn a_trace_has_neither_a_body_nor_credentials() {
+        let trace = || Request::new(Method::TRACE, URL).unwrap();
+        let unknown = || Body::stream(futures_lite::io::empty(), None);
+        for (request, reason) in [
+            (
+                trace().body(Body::bytes(b"x")),
+                Some(InvalidRequest::TraceBody),
+            ),
+            (trace().body(unknown()), Some(InvalidRequest::TraceBody)),
+            (
+                trace().header("Cookie", "a=b").unwrap(),
+                Some(InvalidRequest::TraceCredentials),
+            ),
+            (
+                trace().bearer("secret").unwrap(),
+                Some(InvalidRequest::TraceCredentials),
+            ),
+            (trace(), None),
+            (trace().header("x-id", "1").unwrap(), None),
+            (get().bearer("secret").unwrap(), None),
+        ] {
+            let refused = RequestPolicy::admit(request, &Config::default(), false).err();
+            let source = refused.map(|error| {
+                assert_eq!(error.kind(), ErrorKind::Invalid);
+                let source = error.source().unwrap();
+                *source.downcast_ref::<InvalidRequest>().unwrap()
+            });
+            assert_eq!(source, reason);
         }
     }
 

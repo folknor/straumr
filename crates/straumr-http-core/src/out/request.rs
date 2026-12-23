@@ -5,13 +5,14 @@
 //! request can be built in one chained expression; the problem surfaces as
 //! an error when the connection writes it.
 
-use alloc::{borrow::Cow, string::String};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::fmt;
 
 use super::{OutBody, body_debug};
 use crate::{
     BodyFraming, HeaderValues, ListElements, Method, RequestHead, UsageError,
     fields::{check_request_field, check_upgrade_protocol},
+    grammar::list_elements,
     headers::FieldBlock,
     parse::interpret::check_target,
     redact::Hidden,
@@ -23,6 +24,11 @@ pub(crate) enum Continue {
     Absent,
     Header,
     Wait,
+}
+
+/// Whether an element of an `Expect` field is the `100-continue` expectation.
+fn is_continue(element: &[u8]) -> bool {
+    element.eq_ignore_ascii_case(b"100-continue")
 }
 
 /// A request for a [`ClientConn`](crate::ClientConn) to send.
@@ -191,6 +197,11 @@ impl Request {
     /// 9110 section 11.7.2). A proxy chain that relays it on purpose adds it
     /// back with [`header`](Self::header).
     ///
+    /// A `100-continue` that means nothing is dropped as well: on a request
+    /// without content, where some clients send one and RFC 9110 section
+    /// 10.1.1 lets no client pass it on, and on an HTTP/1.0 request, whose
+    /// expectation a server has to ignore. Any other expectation is kept.
+    ///
     /// Every name the client lists in `Connection` is dropped, as RFC 9110
     /// section 7.6.1 requires, including end-to-end names such as
     /// `authorization` or `x-forwarded-for`: a client can strip fields a
@@ -206,7 +217,8 @@ impl Request {
     /// [`UsageError::InvalidState`] for an upgrade request (the upgrade is
     /// hop-by-hop; a proxy tunnels it instead), and the builder errors of
     /// [`Request::new`] and [`Request::header`] (for example a missing or
-    /// second `host` surfaces at send). A CONNECT with a body is refused
+    /// second `host` surfaces at send, and so do the credentials of a
+    /// `TRACE`). A CONNECT with a body is refused
     /// by the parser before it can be forwarded.
     ///
     /// # Examples
@@ -245,7 +257,22 @@ impl Request {
         }
         let hop = head.hop_by_hop();
         for (name, value) in head.headers() {
-            if hop.forward_request_field(name) {
+            if !hop.forward_request_field(name) {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("expect") && !head.expects_continue() {
+                // The server side ignored it, so nobody may act on it now.
+                let mut kept = Vec::new();
+                for element in list_elements(value).filter(|e| !is_continue(e)) {
+                    if !kept.is_empty() {
+                        kept.extend_from_slice(b", ");
+                    }
+                    kept.extend_from_slice(element);
+                }
+                if !kept.is_empty() {
+                    request = request.header(name, kept);
+                }
+            } else {
                 request = request.header(name, value);
             }
         }
@@ -286,8 +313,7 @@ impl Request {
                     self.has_host |= host;
                     if self.expect_continue == Continue::Absent
                         && name.eq_ignore_ascii_case("expect")
-                        && crate::grammar::list_elements(value)
-                            .any(|e| e.eq_ignore_ascii_case(b"100-continue"))
+                        && list_elements(value).any(is_continue)
                     {
                         self.expect_continue = Continue::Header;
                     }

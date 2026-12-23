@@ -2,7 +2,7 @@
 
 use crate::{
     PeerError, UsageError,
-    grammar::{check_field_value, is_h2c, is_protocol, is_token, trim_ows},
+    grammar::{check_field_value, is_h2c, is_protocol, is_token, list_members, trim_ows},
 };
 
 /// The reason a caller-supplied request header is reserved. Available as
@@ -48,7 +48,8 @@ impl std::error::Error for ReservedHeader {}
 
 /// Standard credential fields that TRACE would ask the server to echo
 /// (RFC 9110 section 9.3.8). Callers must also omit their own sensitive fields.
-pub(crate) fn trace_credential(name: &[u8]) -> bool {
+#[must_use]
+pub fn trace_credential(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"authorization")
         || name.eq_ignore_ascii_case(b"proxy-authorization")
         || name.eq_ignore_ascii_case(b"cookie")
@@ -186,6 +187,15 @@ pub(crate) fn check_upgrade_protocol(protocol: &[u8]) -> Result<(), UsageError> 
     } else {
         Ok(())
     }
+}
+
+/// Checks the protocols of a `426`: a comma-separated list, each member as for
+/// a `101`. What passes is a valid field value.
+pub(crate) fn check_advertised_protocols(protocols: &[u8]) -> Result<(), UsageError> {
+    if trim_ows(protocols).len() != protocols.len() {
+        return Err(UsageError::InvalidHeaderValue);
+    }
+    list_members(protocols).try_for_each(check_upgrade_protocol)
 }
 
 /// Checks one outgoing response field with the rules of

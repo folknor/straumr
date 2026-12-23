@@ -307,6 +307,9 @@ const ROWS: &[Row] = &[
     Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("a CONNECT declaring content fails before Continue",
         &["CONNECT ok.test:443 HTTP/1.1\nHost: ok.test:443\nContent-Length: 1\nExpect: 100-continue\n\n"],
         "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("what follows a CONNECT with content is no request, on HTTP/1.0 either",
+        &["CONNECT ok.test:443 HTTP/1.0\nConnection: keep-alive\nContent-Length: 31\n\nGET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
     Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("a head cut off by the peer",
         &["GET /te"], "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
     Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], head_errors: HeadErrors::Empty, ..row("a head cut off, in silence",
@@ -365,6 +368,10 @@ const ROWS: &[Row] = &[
         ..row("a body that panics after its last byte", &["GET /full-panic HTTP/1.1\nHost: a\n\n"], "", 1) },
     Row { needs: Needs::NoTaker, failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("a switch without a taker",
         &["GET /switch HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\n\n"], INVALID, 1) },
+
+    row("a 426 names the protocol it asks for and switches nothing",
+        &["GET /outdated HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 426 Upgrade Required\ncontent-length: 0\nDATE\nconnection: upgrade\nupgrade: demo\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2),
 
     Row { needs: Needs::Taker, leftover: Some("LEFT"), ..row("a switch once the upload is read",
         &["POST /switch-read HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\nTransfer-Encoding: chunked\n\n1\nx\n0\n\nLEFT"],
@@ -734,6 +741,7 @@ fn plain(head: &RequestHead<'_>) -> Option<Response> {
         ("CONNECT", "nc.test:443") => Response::new(FinalStatus::NO_CONTENT),
         ("CONNECT", "no.test:443") => Response::new(FinalStatus::FORBIDDEN),
         (_, "/text") => ok.body(TEXT),
+        (_, "/outdated") => Response::upgrade_required("demo"),
         (_, "/invalid") => ok.header("bad name", "x"),
         (_, "/full204") => Response::new(FinalStatus::NO_CONTENT).body(&b"x"[..]),
         (_, "/early") => Response::new(FinalStatus::FORBIDDEN).body(&b"no"[..]),
@@ -744,7 +752,7 @@ fn plain(head: &RequestHead<'_>) -> Option<Response> {
 type Complete = fn(Result<Vec<u8>, BodyError>) -> Response;
 fn callback(calls: Calls) -> impl Fn(&RequestHead<'_>) -> Decision<Complete> + Send + Sync {
     let mut routes = Router::default();
-    for path in ["/text", "/invalid", "/full204", "/switch"] {
+    for path in ["/text", "/invalid", "/full204", "/switch", "/outdated"] {
         routes.insert(Method::GET, path, ());
     }
     for path in ["/echo", "/early"] {
@@ -807,7 +815,7 @@ fn app(row: &Row, calls: &Calls) -> App {
             async move { reply }
         });
     };
-    for path in ["/text", "/invalid", "/full204"] {
+    for path in ["/text", "/invalid", "/full204", "/outdated"] {
         get(path, |req| plain(&req.head.view()).unwrap().into());
     }
     get("/switch", |_| {

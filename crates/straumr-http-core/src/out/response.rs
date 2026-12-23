@@ -9,7 +9,7 @@
 use super::{OutBody, body_debug};
 use crate::{
     HeaderValues, ListElements, OutgoingBody, PeerError, UsageError,
-    fields::{check_response_field, check_upgrade_protocol},
+    fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
     headers::FieldBlock,
 };
 use alloc::borrow::Cow;
@@ -156,6 +156,45 @@ impl Response {
             return r;
         }
         r.error = r.fields.push_upgrade(protocol).err();
+        r
+    }
+
+    /// A `426 Upgrade Required` response: the request is refused over this
+    /// protocol, and might be served over one of `protocols`, a
+    /// comma-separated list with the preferred one first (`websocket`, or
+    /// `name/version` product tokens). RFC 9110 section 15.5.22 requires the
+    /// response to name them, so the connection writes `connection: upgrade`
+    /// and `upgrade: <protocols>`. A 426 made with [`Response::new`] lacks both
+    /// fields.
+    ///
+    /// Nothing is switched: this is a response like any other, with a body if
+    /// it is given one, and the connection stays in HTTP and open unless
+    /// something closes it. The protocols need not be those the request
+    /// offered. Writing it fails with [`UsageError::InvalidHeaderValue`] when
+    /// the list has a member that is not a protocol, or is empty, and with
+    /// [`UsageError::UpgradeNotOffered`] for `h2c`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{Response, ServerConn, ServerEvent};
+    ///
+    /// let mut conn = ServerConn::new();
+    /// let _ = conn.feed(b"GET /chat HTTP/1.1\r\nHost: a\r\n\r\n");
+    /// while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
+    /// let mut out = Vec::new();
+    /// conn.respond(&Response::upgrade_required("websocket"), &mut out)?;
+    /// assert_eq!(out, b"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n");
+    /// assert!(!conn.is_upgraded());
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn upgrade_required(protocols: &str) -> Self {
+        let mut r = Self::new(crate::FinalStatus::UPGRADE_REQUIRED);
+        r.upgrade = true;
+        r.error = check_advertised_protocols(protocols.as_bytes())
+            .and_then(|()| r.fields.push_upgrade(protocols))
+            .err();
         r
     }
 }
@@ -330,7 +369,8 @@ impl<S: Copy> Response<S> {
 
     /// The value of the first header named `name` added to this response
     /// (ASCII case-insensitive), including the `upgrade` of
-    /// [`switching_protocols`](Self::switching_protocols).
+    /// [`switching_protocols`](Response::switching_protocols) and
+    /// [`upgrade_required`](Response::upgrade_required).
     ///
     /// # Examples
     ///
@@ -357,8 +397,9 @@ impl<S: Copy> Response<S> {
     }
 
     /// Every header field added to this response, as `(name, value)` in
-    /// the order they were added, the `upgrade` of
-    /// [`switching_protocols`](Self::switching_protocols) included.
+    /// the order they were added, the `connection` and `upgrade` of
+    /// [`switching_protocols`](Response::switching_protocols) and
+    /// [`upgrade_required`](Response::upgrade_required) included.
     ///
     /// # Examples
     ///
@@ -376,6 +417,9 @@ impl<S: Copy> Response<S> {
     /// Removes every header field named `name` (ASCII case-insensitive), for
     /// code that rewrites a response someone else built: a proxy replacing
     /// the upstream's CORS policy, say.
+    ///
+    /// `connection` and `upgrade` only mean something together, so removing
+    /// one of them removes both. A 101 can then not be sent any more.
     ///
     /// # Examples
     ///
@@ -395,6 +439,8 @@ impl<S: Copy> Response<S> {
             self.has_date = false;
         }
         if name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade") {
+            self.fields.remove("connection");
+            self.fields.remove("upgrade");
             self.upgrade = false;
         }
         self
@@ -449,8 +495,8 @@ impl<S: Copy> Response<S> {
         &self.fields.bytes
     }
 
-    /// The protocol a `101` built with
-    /// [`switching_protocols`](Self::switching_protocols) switches to.
+    /// The protocol a `101` built with `switching_protocols` switches to, or
+    /// those a `426` built with `upgrade_required` names.
     pub(crate) fn upgrade_protocol(&self) -> Option<&[u8]> {
         if self.upgrade {
             self.header_value("upgrade")
@@ -557,6 +603,39 @@ mod tests {
             Response::new(crate::FinalStatus::OK).upgrade_protocol(),
             None
         );
+    }
+
+    #[test]
+    fn test_upgrade_required_takes_protocols_and_nothing_else() {
+        for list in ["websocket", "foo/2, websocket/13", "a,b"] {
+            let r = Response::upgrade_required(list);
+            assert_eq!((r.status().as_u16(), r.error()), (426, None), "{list}");
+            assert_eq!(r.header_value("upgrade"), Some(list.as_bytes()));
+            assert_eq!(r.header_value("connection"), Some(&b"upgrade"[..]));
+        }
+        for (list, error) in [
+            ("", UsageError::InvalidHeaderValue),
+            ("a, ", UsageError::InvalidHeaderValue),
+            (" a", UsageError::InvalidHeaderValue),
+            ("a,,b", UsageError::InvalidHeaderValue),
+            ("a b", UsageError::InvalidHeaderValue),
+            ("\"a,b\"", UsageError::InvalidHeaderValue),
+            ("a\r\nX: 1", UsageError::InvalidHeaderValue),
+            ("a, \r\nb", UsageError::InvalidHeaderValue),
+            ("websocket, H2C", UsageError::UpgradeNotOffered),
+        ] {
+            let r = Response::upgrade_required(list);
+            assert_eq!(r.error(), Some(error), "{list:?}");
+            assert_eq!(r.header_fields().count(), 0, "{list:?}");
+        }
+        // One of the two fields alone would say something else.
+        for name in ["Connection", "upgrade"] {
+            let r = Response::upgrade_required("a")
+                .header("x", "1")
+                .without_header(name);
+            assert_eq!(r.fields(), b"x: 1\r\n");
+            assert_eq!(r.upgrade_protocol(), None);
+        }
     }
 
     #[test]

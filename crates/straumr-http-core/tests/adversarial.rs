@@ -888,12 +888,10 @@ fn test_switching_protocols_must_name_an_offered_protocol() {
     assert_eq!(result, Err(UsageError::UpgradeNotOffered));
     assert!(!conn.is_upgraded());
     let mut out = Vec::new();
-    conn.respond(
-        &Response::new(straumr_http_core::FinalStatus::UPGRADE_REQUIRED),
-        &mut out,
-    )
-    .unwrap();
+    conn.respond(&Response::upgrade_required("ftp"), &mut out)
+        .unwrap();
     assert!(out.starts_with(b"HTTP/1.1 426 Upgrade Required\r\n"));
+    assert!(out.ends_with(b"\r\nconnection: upgrade\r\nupgrade: ftp\r\n\r\n"));
     assert!(!conn.is_upgraded());
 
     for (offer, protocol, ok) in [

@@ -149,7 +149,8 @@ pub enum BodyPlan {
 /// connection writes those), no control bytes or surrounding whitespace in
 /// values. A `date` field among them stops a date passed to `write_head`
 /// from being added. `upgrade` names the protocol of a `101 Switching
-/// Protocols`, as [`Response::switching_protocols`] does.
+/// Protocols`, as [`Response::switching_protocols`] does, or those of a `426
+/// Upgrade Required`, as [`Response::upgrade_required`] does.
 ///
 /// The struct is built with a literal, so its fields are public and it is
 /// not `#[non_exhaustive]`; use [`ResponseHeadRef::new`] to start from the
@@ -180,7 +181,8 @@ pub struct ResponseHeadRef<'a> {
     pub body: OutgoingBody,
     /// Close the connection after this response.
     pub close: bool,
-    /// The protocol a `101` switches to.
+    /// The protocol a `101` switches to, or the comma-separated ones that a
+    /// `426` names without switching.
     pub upgrade: Option<&'a str>,
 }
 
@@ -258,9 +260,9 @@ impl ServerConn {
     /// [`Response::switching_protocols`] for `upgrade`
     /// ([`UsageError::InvalidHeaderValue`] when it is not a protocol token,
     /// [`UsageError::UpgradeNotOffered`] for `h2c` or a protocol the request
-    /// did not offer). An `upgrade` on a status other than `101`, or a
-    /// `101` without one, is [`UsageError::InvalidState`]. Nothing is written
-    /// on error.
+    /// did not offer), or on a `426` those of [`Response::upgrade_required`].
+    /// An `upgrade` on any other status, or a `101` without one, is
+    /// [`UsageError::InvalidState`]. Nothing is written on error.
     ///
     /// # Examples
     ///
@@ -486,6 +488,97 @@ mod tests {
             b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: WebSocket\r\n\r\n"
         );
         assert!(conn.is_upgraded());
+    }
+
+    /// A 426 is framed, kept alive or closed, and followed by the next request
+    /// like any other response, whatever the request was, and both writers
+    /// write the same.
+    #[test]
+    fn test_a_426_names_its_protocols_and_stays_in_http() {
+        const NAMED: &str = "connection: upgrade\r\nupgrade: websocket, foo/2\r\n";
+        for (request, close, kept, connection) in [
+            ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", false, true, ""),
+            (
+                "GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+                false,
+                true,
+                "",
+            ),
+            (
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n",
+                false,
+                true,
+                "",
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+                true,
+                false,
+                "connection: close\r\n",
+            ),
+            (
+                "HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+                false,
+                true,
+                "connection: keep-alive\r\n",
+            ),
+        ] {
+            let bare = request.starts_with("HEAD");
+            let body = if bare { "" } else { "no" };
+            let expected = alloc::format!(
+                "HTTP/1.1 426 Upgrade Required\r\ncontent-length: 2\r\n{connection}{NAMED}\r\n{body}"
+            );
+            let wire = alloc::format!("{request}GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
+
+            let mut conn = conn_after(wire.as_bytes());
+            let mut out = Vec::new();
+            let mut response = Response::upgrade_required("websocket, foo/2").body(&b"no"[..]);
+            if close {
+                response = response.close();
+            }
+            assert_eq!(conn.respond(&response, &mut out), Ok(BodyPlan::None));
+            assert_eq!(out, expected.as_bytes(), "{request}");
+            assert!(!conn.is_upgraded());
+            match conn.poll() {
+                Ok(ServerEvent::Request(next)) => assert!(kept && next.path() == "/next"),
+                Ok(ServerEvent::Closed) => assert!(!kept, "{request}"),
+                other => panic!("{request}: {other:?}"),
+            }
+
+            let mut conn = conn_after(wire.as_bytes());
+            let mut out = Vec::new();
+            let head = ResponseHeadRef {
+                close,
+                upgrade: Some("websocket, foo/2"),
+                ..ResponseHeadRef::new(
+                    crate::FinalStatus::UPGRADE_REQUIRED,
+                    &[],
+                    OutgoingBody::Full(2),
+                )
+            };
+            if conn.write_head(&head, None, &mut out) == Ok(BodyPlan::Raw) {
+                out.extend_from_slice(b"no");
+            }
+            assert_eq!(out, expected.as_bytes(), "{request}");
+            assert!(!conn.is_upgraded());
+        }
+
+        let mut conn = conn_after(GET);
+        let mut head = ResponseHeadRef::new(
+            crate::FinalStatus::UPGRADE_REQUIRED,
+            &[],
+            OutgoingBody::Empty,
+        );
+        let mut out = Vec::new();
+        for (protocols, error) in [
+            ("", UsageError::InvalidHeaderValue),
+            ("a\r\nX: 1", UsageError::InvalidHeaderValue),
+            ("a, h2c", UsageError::UpgradeNotOffered),
+        ] {
+            head.upgrade = Some(protocols);
+            assert_eq!(conn.write_head(&head, None, &mut out), Err(error));
+        }
+        assert!(out.is_empty());
     }
 
     #[test]

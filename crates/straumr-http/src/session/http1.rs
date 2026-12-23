@@ -37,6 +37,9 @@ pub(super) struct H1Engine {
     /// response began that is not complete yet.
     read_at: Dispatch,
     began_at: Option<Dispatch>,
+    /// A request has begun here, and one had before the last.
+    served: bool,
+    reused: bool,
     /// The response before was an interim one, and ended.
     interim: bool,
     read_ahead: usize,
@@ -56,6 +59,8 @@ impl H1Engine {
             head: Dispatch::NotSent,
             read_at: Dispatch::NotSent,
             began_at: None,
+            served: false,
+            reused: false,
             interim: false,
             read_ahead: cfg.limits.h1_read_ahead,
             bare: false,
@@ -121,6 +126,16 @@ impl Engine for H1Engine {
                 self.conn.feed_eof();
             }
             return Ok(0);
+        }
+        // On a fresh connection this can be a notice, such as a 503 of a server
+        // that is full. On another it is left over from before, or a notice that
+        // the wait was too long, and no answer to a request that has not gone
+        // out at all (RFC 9112 section 9.2).
+        if self.reused && self.head == Dispatch::NotSent {
+            return Err(Error::with_source(
+                ErrorKind::ConnectionClosed,
+                h1::PeerError::UnexpectedData,
+            ));
         }
         self.read_at = self.head;
         self.began_at.get_or_insert(self.head);
@@ -221,6 +236,7 @@ impl Engine for H1Engine {
 
         self.head_left = self.output().len();
         self.head = Dispatch::NotSent;
+        self.reused = std::mem::replace(&mut self.served, true);
         self.began_at = None;
         Ok(((), token))
     }
@@ -437,6 +453,36 @@ mod tests {
                 }
             }
             assert_eq!(asked.get(), Some(&expected));
+        }
+    }
+
+    /// It would be given to its caller as the answer, and be somebody else's.
+    /// From the first byte on nobody can tell the two apart.
+    #[test]
+    fn nothing_answers_an_unsent_request_on_a_reused_connection() {
+        const ANSWER: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+        let now = Instant::now();
+        let request = Request::get("http://example.com/").unwrap();
+        let host = OriginHost::from_url(request.url.clone()).unwrap();
+        for sent in [0, 1] {
+            let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
+            wire.begin(&request, host.authority()).unwrap();
+            wire.consume(wire.output().len(), now);
+            assert_eq!(wire.feed(ANSWER, false, now).unwrap(), ANSWER.len());
+            assert!(matches!(
+                wire.poll(false, &mut |()| {}).unwrap(),
+                Step::Exchange((), ExchangeEvent::Head { end: true, .. })
+            ));
+            assert!(wire.response_end(false).unwrap().is_none());
+
+            wire.begin(&request, host.authority()).unwrap();
+            wire.consume(sent, now);
+            let fed = wire.feed(ANSWER, false, now);
+            if sent == 0 {
+                assert_eq!(fed.unwrap_err().kind(), ErrorKind::ConnectionClosed);
+            } else {
+                assert_eq!(fed.unwrap(), ANSWER.len());
+            }
         }
     }
 

@@ -252,8 +252,9 @@ pub enum UsageError {
     /// A `101 Switching Protocols` names a protocol the request's `Upgrade`
     /// field did not offer (RFC 9110 section 7.8: a server MUST NOT switch
     /// to it), or names `h2c`, whose upgrade RFC 9113 section 3.1
-    /// deprecates. Also raised by `Request::upgrade("h2c")`. Answer with a
-    /// protocol the client offered, or with a normal response.
+    /// deprecates. Also raised by `Request::upgrade("h2c")` and for a 426 that
+    /// names `h2c`. Answer with a protocol the client offered, or with a normal
+    /// response.
     UpgradeNotOffered,
     /// An interim (1xx) response the connection may not send now: to an
     /// HTTP/1.0 request (RFC 9110 section 15.2 forbids it), after the final
@@ -280,7 +281,7 @@ pub enum InvalidState {
     ConnectionGone,
     AlreadyResponding,
     IncompleteUpgrade,
-    UpgradeNeeds101,
+    UpgradeNeeds101Or426,
     InactiveResponse,
     ContinueNeedsBody,
     BodyTokenExhausted,
@@ -300,7 +301,7 @@ impl fmt::Display for InvalidState {
             Self::ConnectionGone => "the connection is closed or upgraded",
             Self::AlreadyResponding => "a response was already started",
             Self::IncompleteUpgrade => "a switch needs a complete upgrade or CONNECT request",
-            Self::UpgradeNeeds101 => "an upgrade protocol needs status 101",
+            Self::UpgradeNeeds101Or426 => "an upgrade protocol needs status 101 or 426",
             Self::InactiveResponse => "no matching streamed response in progress",
             Self::ContinueNeedsBody => "100 Continue needs a request whose body is still to come",
             Self::BodyTokenExhausted => "body token space exhausted",
@@ -389,7 +390,7 @@ impl fmt::Display for UsageError {
                 "field not allowed in trailers, or trailers on a body that is not chunked"
             }
             Self::UpgradeNotOffered => {
-                "101 names a protocol the request did not offer (or h2c); \
+                "an upgrade names h2c, or a 101 a protocol the request did not offer; \
                  answer with an offered protocol or a normal response"
             }
             Self::InvalidHead(rule) => return write!(f, "invalid request head: {rule}"),
@@ -479,7 +480,7 @@ mod tests {
         UsageError::InvalidState(InvalidState::ConnectionGone),
         UsageError::InvalidState(InvalidState::AlreadyResponding),
         UsageError::InvalidState(InvalidState::IncompleteUpgrade),
-        UsageError::InvalidState(InvalidState::UpgradeNeeds101),
+        UsageError::InvalidState(InvalidState::UpgradeNeeds101Or426),
         UsageError::InvalidState(InvalidState::InactiveResponse),
         UsageError::InvalidState(InvalidState::ContinueNeedsBody),
         UsageError::InvalidState(InvalidState::BodyTokenExhausted),

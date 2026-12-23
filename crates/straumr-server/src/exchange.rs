@@ -305,7 +305,8 @@ impl Exchange {
     /// protocol: a 101, or a 2xx to CONNECT. A driver that has no taker for
     /// it must refuse before the head is written.
     pub fn hands_off(conn: &ServerConn, status: crate::FinalStatus) -> bool {
-        // A failed body can lose its head, but CONNECT has no body.
+        // A request that failed has lost its head. That of a CONNECT can only
+        // fail at the head, and the engine refuses a 2xx to it.
         let method = if conn
             .request()
             .is_some_and(|head| head.method_str() == "CONNECT")

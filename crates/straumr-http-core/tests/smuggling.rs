@@ -136,6 +136,21 @@ const VECTORS: &[(&str, &[u8], PeerError)] = &[
         PeerError::InvalidChunkExtension,
     ),
     (
+        "CONNECT with a length: a request in its body",
+        b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nContent-Length: 35\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
+        PeerError::ConnectBody,
+    ),
+    (
+        "CONNECT with chunks, waiting for a 100",
+        b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
+        PeerError::ConnectBody,
+    ),
+    (
+        "CONNECT with both framings on HTTP/1.0",
+        b"CONNECT a:443 HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
+        PeerError::ConnectBody,
+    ),
+    (
         "two Host fields",
         b"GET / HTTP/1.1\r\nHost: good.example\r\nHost: evil.example\r\n\r\n",
         PeerError::InvalidHost,
