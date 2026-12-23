@@ -640,12 +640,6 @@ impl ClientConnection12 {
         self.visible_suite().map(|_| "TLSv1.2")
     }
 
-    /// The negotiated record-layer protocol version once it is fixed (after the
-    /// ServerHello is processed). `None` while still in the initial state.
-    pub(crate) fn negotiated_protocol_version(&self) -> Option<ProtocolVersion> {
-        self.visible_suite().map(|_| self.rec.version())
-    }
-
     /// What the server presented, judged or not: the public accessor withholds
     /// it until the handshake completes.
     pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {

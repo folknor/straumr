@@ -363,6 +363,8 @@ fn a_replaced_identity_starts_from_the_policy() {
     let plugin = Identity::with_signer(vec![leaf], signer).unwrap();
     let server = server.to_builder().identity(plugin).build().unwrap();
     assert!(server.engines.signer.is_some());
+    assert!(!server.identity().is_external());
+    assert_eq!(serves(&server), [TLSv1_3]);
     let server = server.to_builder().identity(rsa()).build().unwrap();
     assert!(server.engines.signer.is_none());
 }
@@ -546,6 +548,15 @@ fn h2_is_offered_only_where_it_can_be_spoken() {
         }
         client.build().err()
     };
+    let only12 = public().versions(&[TLSv1_2]).no_256_bit_key_exchange();
+    let error = build(&only12, &[b"h2"], None).unwrap();
+    assert_eq!(Some(error.clone()), refused);
+    let report = format!("{error}");
+    assert!(report.contains("P-256") && report.contains("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"));
+    assert_eq!(
+        build(&only12.tls13_only(), &[b"h2"], None),
+        Some(ConfigError::NoUsableVersions)
+    );
     let other_suite = public().cipher_suites(&[
         Suite::Aes128GcmSha256,
         Suite::EcdheRsaAes256GcmSha384,
@@ -905,8 +916,10 @@ fn tls12_and_tls13_report_alpn_with_the_servers_answer() {
         server.feed(&client.pop().unwrap()).unwrap();
         if version == TLSv1_3 {
             assert!(server.hello_retry_request_used());
+            assert_eq!(server.negotiated_version(), Some(TLSv1_3));
             assert_eq!(server.alpn_selected(), None);
             client.feed(&server.pop().unwrap()).unwrap();
+            assert_eq!(client.negotiated_version(), Some(TLSv1_3));
             server.feed(&client.pop().unwrap()).unwrap();
         }
         assert_eq!(server.alpn_selected(), chosen);

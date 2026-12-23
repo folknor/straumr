@@ -131,7 +131,7 @@ pub struct Connection {
     /// The engine, or the version selector standing in for one.
     engine: Box<dyn SessionEngine>,
     /// Transparent pluggable signer (from [`Identity::with_signer`](super::Identity::with_signer)),
-    /// brokered by [`Connection::drive`]. `None` when the identity signs in-process.
+    /// brokered by [`Connection::drive`]. Absent for built-in keys and manual signing.
     signer: Option<alloc::sync::Arc<dyn super::signer::HandshakeSigner>>,
     signer_entropy: Arc<dyn super::EntropySource>,
     /// What a client offered in its first hello.
@@ -273,28 +273,61 @@ impl Connection {
     /// certificate of a client goes out only with its signature, so a server does not see
     /// whose it did not get. That of a server goes out before.
     ///
-    /// ```no_run
-    /// # use straumr_tls::tls::{Connection, Step};
-    /// # fn run(conn: &mut Connection, sock: &mut std::net::TcpStream) -> std::io::Result<()> {
-    /// use std::io::{Read, Write};
-    /// let mut buf = [0u8; 16 * 1024];
-    /// loop {
-    ///     match conn.drive().map_err(std::io::Error::other)? {
-    ///         Step::WantWrite => sock.write_all(&conn.pop().map_err(std::io::Error::other)?)?,
-    ///         Step::WantRead => {
-    ///             let n = sock.read(&mut buf)?;
-    ///             conn.feed(&buf[..n]).map_err(std::io::Error::other)?;
+    /// A blocking handshake with automatic signing. On a TLS failure, try
+    /// to deliver any queued alert and preserve the original error.
+    ///
+    /// ```
+    /// use std::io::{self, ErrorKind, Read, Write};
+    /// use std::time::Duration;
+    /// use straumr_tls::tls::{Connection, Error, Step};
+    ///
+    /// fn handshake(conn: &mut Connection, sock: &mut (impl Read + Write)) -> io::Result<()> {
+    ///     let mut buf = [0u8; 16 * 1024];
+    ///     let failure = loop {
+    ///         match conn.drive() {
+    ///             Ok(Step::WantWrite) => {
+    ///                 sock.write_all(&conn.pop().map_err(io::Error::other)?)?;
+    ///                 sock.flush()?;
+    ///             }
+    ///             Ok(Step::WantRead) => {
+    ///                 let n = sock.read(&mut buf)?;
+    ///                 if n == 0 {
+    ///                     return Err(io::Error::new(ErrorKind::UnexpectedEof, Error::Truncated));
+    ///                 }
+    ///                 if let Err(error) = conn.feed(&buf[..n]) {
+    ///                     break error;
+    ///                 }
+    ///             }
+    ///             Ok(Step::WantSigner(Some(r))) => r.wait()?,
+    ///             Ok(Step::WantSigner(None)) => std::thread::sleep(Duration::from_millis(1)),
+    ///             Ok(Step::Complete) => return Ok(()),
+    ///             Ok(_) => return Err(ErrorKind::Unsupported.into()),
+    ///             Err(Error::ManualSignatureRequired) => {
+    ///                 return Err(io::Error::other(Error::ManualSignatureRequired));
+    ///             }
+    ///             Err(error) => break error,
     ///         }
-    ///         // Sync: block on the device fd. Async: register
-    ///         // `r.as_raw_fd()` with your reactor and `.await` instead.
-    ///         Step::WantSigner(Some(r)) => r.wait()?,
-    ///         Step::WantSigner(None) => {} // no fd: just loop and re-drive
-    ///         Step::Complete => break,
-    ///         _ => {} // `Step` is #[non_exhaustive]
+    ///     };
+    ///     if let Ok(bytes) = conn.pop() {
+    ///         let _ = sock.write_all(&bytes).and_then(|_| sock.flush());
     ///     }
+    ///     Err(io::Error::other(failure))
     /// }
-    /// # Ok(())
-    /// # }
+    /// # use straumr_tls::tls::{ClientConfig, ClientPolicy};
+    /// # let config = ClientConfig::builder(ClientPolicy::public())
+    /// #     .server_name("example.org").build().unwrap();
+    /// # let mut client = Connection::client(&config).unwrap();
+    /// # let mut sock = io::Cursor::new(Vec::new());
+    /// # let error = handshake(&mut client, &mut sock).unwrap_err();
+    /// # assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    /// # assert_eq!(Error::of(&error), Some(&Error::Truncated));
+    /// # let mut client = Connection::client(&config).unwrap();
+    /// # client.pop().unwrap();
+    /// # let mut sock = io::Cursor::new(vec![b'H']);
+    /// # let error = handshake(&mut client, &mut sock).unwrap_err();
+    /// # assert_eq!(Error::of(&error), Some(&Error::NotTls));
+    /// # assert_eq!(sock.into_inner()[1], 21);
+    /// # assert_eq!(client.pending_output(), 0);
     /// ```
     pub fn drive(&mut self) -> Result<Step, Error> {
         // A failed or aborted connection only flushes what it queued.
@@ -380,12 +413,12 @@ impl Connection {
         Ok(None)
     }
 
-    /// If the handshake is suspended awaiting an external `CertificateVerify`
-    /// signature (an [`SigningKey::External`](super::SigningKey::External)
-    /// identity), returns the [`SignatureRequest`] describing what to sign;
-    /// otherwise `None`.
+    /// Returns the [`SignatureRequest`] while the handshake is suspended for
+    /// a `CertificateVerify` signature. With [`Identity::with_signer`](super::Identity::with_signer)
+    /// this includes requests that [`drive`](Self::drive) handles automatically.
     ///
-    /// Drive loop: after [`feed`](Self::feed) and draining [`pop`](Self::pop),
+    /// With a manual [`SigningKey::External`](super::SigningKey::External),
+    /// after [`feed`](Self::feed) and draining [`pop`](Self::pop),
     /// check this **before** blocking on a peer read. When it is `Some`, sign
     /// `request.message` under `request.scheme` (on a TPM/HSM, synchronously or
     /// `.await`ed) and call [`provide_signature`](Self::provide_signature); the
@@ -562,9 +595,10 @@ impl Connection {
     /// Close the connection, emitting a close_notify alert (RFC 8446 §6.1 /
     /// RFC 5246 §7.2.1). The alert is queued for [`pop`](Self::pop);
     /// nothing more can be sent afterwards, but the peer's records - its
-    /// answering close_notify above all - are still read. On a failed or
-    /// aborted connection there is nothing left to close gracefully: it
-    /// queues nothing and succeeds.
+    /// answering close_notify above all - are still read. A server still
+    /// waiting to select a version has no engine to read them. Once its
+    /// alert is drained, `drive` and `feed` return [`Error::InappropriateState`].
+    /// Closing a failed or aborted connection succeeds without queuing anything.
     ///
     /// A signature that the handshake waits for is not needed any more: the request for it
     /// is withdrawn, and an operation of the signer is dropped.
@@ -595,7 +629,9 @@ impl Connection {
     /// [`Step::WantWrite`] until it is drained). Afterwards the connection
     /// is dead. [`feed`](Self::feed), [`send`](Self::send) and
     /// [`drive`](Self::drive) fail with
-    /// [`Error::InappropriateState`]. A second call queues nothing.
+    /// [`Error::InappropriateState`]. A second call queues nothing. If
+    /// [`close`](Self::close) already closed the write side, the abort still
+    /// ends the connection but no alert follows the close_notify.
     ///
     /// For a graceful shutdown use [`close`](Self::close) (`close_notify`)
     /// instead. To have the alert chosen during the handshake, before the
@@ -638,10 +674,11 @@ impl Connection {
         self.engine.received_close_notify()
     }
 
-    /// The negotiated wire version, if the handshake has progressed enough
-    /// to determine it.
+    /// The wire version once a hello fixes the suite or a HelloRetryRequest
+    /// commits both peers to TLS 1.3. Before that even a connection configured
+    /// for a single version returns `None`.
     pub fn negotiated_version(&self) -> Option<ProtocolVersion> {
-        self.engine.negotiated().version
+        self.engine.negotiated().version()
     }
 
     /// IANA cipher-suite identifier of the negotiated suite. `None`
@@ -700,7 +737,7 @@ impl Connection {
     pub fn handshake_info(&self) -> Option<HandshakeInfo> {
         let settled = self.established()?;
         Some(HandshakeInfo {
-            version: settled.version?,
+            version: settled.version()?,
             cipher_suite: settled.cipher_suite?,
             group: NamedGroup::from_wire(settled.group?)?,
             retried: settled.hello_retry_request,

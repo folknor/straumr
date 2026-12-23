@@ -26,7 +26,6 @@ use super::ConfigRng;
 /// then and nothing else.
 #[derive(Default)]
 pub(super) struct Negotiated<'a> {
-    pub(super) version: Option<ProtocolVersion>,
     pub(super) cipher_suite: Option<SupportedCipherSuite>,
     pub(super) group: Option<super::super::codec::NamedGroup>,
     pub(super) alpn: Option<&'a [u8]>,
@@ -42,6 +41,16 @@ pub(super) struct Negotiated<'a> {
     /// By position in `peer_certificates`.
     pub(super) peer_ocsp_responses: &'a [Option<Vec<u8>>],
     pub(super) record_size_limit: bool,
+}
+
+impl Negotiated<'_> {
+    /// Each suite belongs to a single version. A retry commits both peers
+    /// to TLS 1.3 even before the final ServerHello fixes the suite.
+    pub(super) fn version(&self) -> Option<ProtocolVersion> {
+        self.cipher_suite
+            .map(SupportedCipherSuite::version)
+            .or(self.hello_retry_request.then_some(ProtocolVersion::TLSv1_3))
+    }
 }
 
 /// One TLS engine as the facade sees it. Methods with a default are those
@@ -144,7 +153,6 @@ impl SessionEngine for ClientConnection {
     }
     fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
-            version: Some(ProtocolVersion::TLSv1_3),
             cipher_suite: self.negotiated_cipher_suite(),
             group: ClientConnection::negotiated_group(self),
             alpn: self.alpn_protocol(),
@@ -210,7 +218,6 @@ impl SessionEngine for ServerConnection<ConfigRng> {
     }
     fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
-            version: Some(ProtocolVersion::TLSv1_3),
             cipher_suite: self.negotiated_cipher_suite(),
             group: ServerConnection::negotiated_group(self),
             alpn: self.alpn_protocol(),
@@ -284,7 +291,6 @@ impl SessionEngine for ClientConnection12 {
     }
     fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
-            version: self.negotiated_protocol_version(),
             cipher_suite: self.negotiated_cipher_suite(),
             group: ClientConnection12::negotiated_group(self),
             alpn: self.alpn_protocol(),
@@ -338,7 +344,6 @@ impl SessionEngine for ServerConnection12<ConfigRng> {
     }
     fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
-            version: self.negotiated_protocol_version(),
             cipher_suite: self.negotiated_cipher_suite(),
             group: ServerConnection12::negotiated_group(self),
             alpn: self.alpn_protocol(),

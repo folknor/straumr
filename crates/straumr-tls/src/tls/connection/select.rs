@@ -167,9 +167,9 @@ impl SessionEngine for ServerSelector {
         }
         self.end_with(&super::super::Alert::fatal(description));
     }
-    /// Still handshaking: the buffering window is part of it.
     fn is_handshaking(&self) -> bool {
-        true
+        // Only a selector that can still build an engine can take input.
+        self.pending.is_some()
     }
     fn is_handshake_complete(&self) -> bool {
         false
@@ -348,12 +348,7 @@ impl SessionEngine for ClientSelector {
         self.live().exporter(label, context, out)
     }
     fn negotiated(&self) -> Negotiated<'_> {
-        let mut negotiated = self.live().negotiated();
-        // Unknown until the ServerHello fixes the version.
-        if self.decided.is_none() {
-            negotiated.version = None;
-        }
-        negotiated
+        self.live().negotiated()
     }
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         self.live().pending_signature()

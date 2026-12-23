@@ -324,13 +324,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         self.visible_suite().map(|_| "TLSv1.2")
     }
 
-    /// The negotiated record-layer protocol version once it is fixed (after the
-    /// ClientHello is processed). `None` while still awaiting it; always
-    /// `TLSv1_2` after.
-    pub(crate) fn negotiated_protocol_version(&self) -> Option<ProtocolVersion> {
-        self.visible_suite().map(|_| self.rec.version())
-    }
-
     /// The ALPN protocol the server selected, if any.
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.alpn_negotiated.as_deref()

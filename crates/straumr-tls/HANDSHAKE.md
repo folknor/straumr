@@ -52,7 +52,9 @@ comes of it. A combination that cannot be used fails there, before there is a pe
 
 A version for which the suites, the groups or the identity leave nothing is off
 for both roles: a client does not offer it. A hybrid-only policy excludes
-TLS 1.2 this way, and so does an external signing key, which TLS 1.2 cannot wait for.
+TLS 1.2 this way. TLS 1.2 cannot suspend for a signature, so it is also off
+with a manual external key or any `Identity::with_signer`, including `LocalSigner`.
+`Identity::is_external` reports whether signing may require an external device.
 
 `cipher_suites` takes an ordered slice of `tls::SupportedCipherSuite`. Decode numeric
 configuration with `SupportedCipherSuite::from_codepoint`. An empty list fails.
@@ -64,6 +66,9 @@ client offering both versions lists the TLS 1.3 suites first. An observer
 can tell the two orders apart; configure a list for an offer that is the
 same everywhere.
 
+`Connection::negotiated_version` returns the version once a hello fixes the
+suite or a HelloRetryRequest establishes TLS 1.3. Until then it returns
+`None` even with only one version configured.
 `Connection::negotiated_cipher_suite` returns the selected suite once known.
 Use its `codepoint()` or `name()` for diagnostics. Signers, pending requests
 and `Connection::peer_signature_scheme` use
@@ -125,13 +130,16 @@ its selection or the client accepts the message carrying it. TLS 1.2
 carries it in ServerHello and TLS 1.3 in EncryptedExtensions. A retry
 leaves it undecided.
 
+An empty server protocol list disables ALPN. With a nonempty list, a
+client offering ALPN must offer a protocol the server can select.
+
 HTTP/2 has demands of its own on TLS 1.2
 ([RFC 9113 section 9.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-9.2.2)).
 A client that offers `h2` and TLS 1.2 without P-256 or without
 `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` fails at `build` with `Http2NeedsTls13`. A server
-chooses `h2` in TLS 1.3 alone. In TLS 1.2 it takes another protocol of its list. A client
-that offers ALPN and none of those gets `no_application_protocol`, and one that offers no ALPN
-is served.
+chooses `h2` in TLS 1.3 alone. In TLS 1.2 it takes another protocol of its
+nonempty list or sends `no_application_protocol` if none match. A client
+that offers no ALPN is served.
 
 A server that has nothing in common with a client returns `Error::NothingInCommon`, with
 what is missing: the group, the suite, the signature scheme, or any key exchange beside a

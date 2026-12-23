@@ -111,11 +111,11 @@ impl Identity {
     ///
     /// It checks that
     ///
-    /// * there is a leaf and no certificate is empty
-    ///   ([`ConfigError::IdentityChainEmpty`]), and all of them fit a message
+    /// * there is a leaf ([`ConfigError::IdentityChainEmpty`]) and all
+    ///   certificates fit a message
     ///   ([`ConfigError::IdentityChainTooLarge`]);
-    /// * the leaf and every signature identifier can be read, and ML-DSA
-    ///   subject keys carry no usage forbidden by RFC 9881
+    /// * no entry is empty, the leaf and every signature identifier can be
+    ///   read, and ML-DSA subject keys carry no usage forbidden by RFC 9881
     ///   ([`ConfigError::IdentityCertificate`]);
     /// * the leaf lets its key sign, if it says what the key is for
     ///   ([`ConfigError::IdentityKeyUsage`]);
@@ -170,8 +170,12 @@ impl Identity {
         signer: Option<Arc<dyn HandshakeSigner>>,
         public: Option<&AnyPublicKey>,
     ) -> Result<Self, ConfigError> {
-        if chain.iter().any(Vec::is_empty) {
-            return Err(ConfigError::IdentityChainEmpty);
+        // Reject empty entries before allocating or checking issuer links.
+        if let Some(index) = chain.iter().position(Vec::is_empty) {
+            return Err(ConfigError::IdentityCertificate {
+                index,
+                cause: crate::der::Error::Truncated.into(),
+            });
         }
         // Each has three bytes of length, and two for its extensions in TLS 1.3.
         let size = chain.iter().map(|der| der.len().saturating_add(5));
@@ -231,10 +235,15 @@ impl Identity {
         &self.chain
     }
 
-    /// Whether the key is outside of this process, so that a handshake can have to wait for
-    /// it: a [`SigningKey::External`] or a [`HandshakeSigner`].
+    /// Whether a handshake may have to wait for a signature outside this
+    /// process. A manual [`SigningKey::External`] always counts. A
+    /// [`HandshakeSigner`] counts unless it [declares itself local](HandshakeSigner::is_local).
+    /// Either kind of signer installed with [`Self::with_signer`] requires TLS 1.3.
     pub fn is_external(&self) -> bool {
-        matches!(self.key, SigningKey::External { .. })
+        match &self.signer {
+            Some(signer) => !signer.is_local(),
+            None => matches!(self.key, SigningKey::External { .. }),
+        }
     }
 
     pub(crate) fn key(&self) -> &SigningKey {
@@ -415,8 +424,15 @@ mod tests {
             of(vec![leaf.clone()], &wrong),
             Some(ConfigError::IdentityKeyMismatch)
         );
-        for chain in [vec![], vec![vec![]], vec![leaf.clone(), vec![]]] {
-            assert_eq!(of(chain, &right), Some(ConfigError::IdentityChainEmpty));
+        assert_eq!(of(vec![], &right), Some(ConfigError::IdentityChainEmpty));
+        for (index, chain) in [(0, vec![vec![]]), (1, vec![leaf.clone(), vec![]])] {
+            assert_eq!(
+                of(chain, &right),
+                Some(ConfigError::IdentityCertificate {
+                    index,
+                    cause: Certificate::from_der(vec![]).err().unwrap(),
+                })
+            );
         }
         assert_eq!(
             of(vec![leaf.clone(), vec![0; 1 << 24]], &right),
@@ -459,18 +475,20 @@ mod tests {
             |signer: Arc<dyn HandshakeSigner>| Identity::with_signer(vec![leaf.clone()], signer);
         let local =
             |key: &BoxedEcdsaPrivateKey| Arc::new(LocalSigner::new(SigningKey::Ecdsa(key.clone())));
-        for signer in [
-            of(local(&right)),
-            of(Arc::new(Device(None))),
-            Identity::new(
-                vec![leaf.clone()],
-                SigningKey::External {
-                    schemes: vec![SignatureScheme::ECDSA_SECP384R1_SHA384],
-                },
-            ),
+        let manual = Identity::new(
+            vec![leaf.clone()],
+            SigningKey::External {
+                schemes: vec![SignatureScheme::ECDSA_SECP384R1_SHA384],
+            },
+        );
+        for (signer, external) in [
+            (of(local(&right)), false),
+            (of(Arc::new(Device(None))), true),
+            (manual, true),
         ] {
             let identity = signer.unwrap();
-            assert!(identity.is_external());
+            assert!(matches!(identity.key(), SigningKey::External { .. }));
+            assert_eq!(identity.is_external(), external);
             let policy = SignaturePolicy::modern();
             assert_eq!(identity.schemes(TLSv1_2, &policy), []);
             assert_eq!(numbers(&identity.schemes(TLSv1_3, &policy)), [0x0503]);

@@ -61,7 +61,8 @@ pub trait KeyLog: Send + Sync {
 
 /// A [`KeyLog`] that writes one `SSLKEYLOGFILE` line per call to any
 /// `std::io::Write`. The writer is held behind a `Mutex` so the sink is
-/// `Send + Sync`.
+/// `Send + Sync`. Writes and flushes are best effort. Failures produce
+/// `TlsKeyLogFailed` diagnostics and the handshake continues.
 pub struct WriterKeyLog<W: std::io::Write + Send> {
     writer: std::sync::Mutex<W>,
 }
@@ -246,26 +247,31 @@ fn check_owner(file_uid: u32, process_uid: u32, nlink: u64) -> std::io::Result<(
 /// created; the caller then refuses the file.
 #[cfg(unix)]
 fn file_creation_uid(path: &std::path::Path) -> std::io::Result<u32> {
-    let beside = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => std::path::PathBuf::from("."),
-    };
-    probe_uid_in(&beside).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            alloc::format!(
-                "keylog file already exists and its ownership cannot be checked \
-                     (no probe file could be created: {e}); refusing to write secrets to it"
-            ),
-        )
-    })
+    let beside = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    probe_uid_in(beside)
+}
+
+/// Check the open handle and try to remove the probe even if metadata
+/// failed. Return the first filesystem error with its OS code intact.
+#[cfg(unix)]
+fn finish_probe(file: std::fs::File, path: &std::path::Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = file.metadata().map(|m| m.uid());
+    drop(file);
+    let removed = std::fs::remove_file(path);
+    let uid = uid?;
+    removed?;
+    Ok(uid)
 }
 
 /// Creates an owner-only file in `dir`, returns the uid it was created
 /// with, and removes it. See [`file_creation_uid`].
 #[cfg(unix)]
 fn probe_uid_in(dir: &std::path::Path) -> std::io::Result<u32> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
     static SEQ: AtomicU32 = AtomicU32::new(0);
     let mut last = None;
@@ -285,14 +291,7 @@ fn probe_uid_in(dir: &std::path::Path) -> std::io::Result<u32> {
             .mode(0o600)
             .open(&probe)
         {
-            Ok(f) => {
-                // The handle's metadata, not the path's: the name could be
-                // re-pointed in a directory others can write to.
-                let uid = f.metadata().map(|m| m.uid());
-                drop(f);
-                drop(std::fs::remove_file(&probe));
-                return uid;
-            }
+            Ok(file) => return finish_probe(file, &probe),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => return Err(e),
         }
@@ -387,8 +386,7 @@ fn keylog_line(
     line
 }
 
-/// Appends `bytes` as lowercase hex to `out`. Only the `std` `WriterKeyLog`
-/// uses it; `no_std` builds have no built-in keylog sink.
+/// Appends `bytes` as lowercase hex to `out`.
 fn append_hex(out: &mut alloc::string::String, bytes: &[u8]) {
     for b in bytes {
         out.push(char::from_digit((b >> 4) as u32, 16).unwrap());
@@ -566,9 +564,24 @@ mod tests {
         assert_eq!(probe_uid_in(dir).unwrap(), uid);
         assert_eq!(file_creation_uid(&mine).unwrap(), uid);
         // A directory that does not exist: refused, never probed elsewhere.
-        assert!(file_creation_uid(&dir.join("missing").join("x.log")).is_err());
-        assert!(probe_uid_in(&dir.join("missing")).is_err());
+        let missing = dir.join("missing");
+        let cause = probe_uid_in(&missing).unwrap_err();
+        let error = file_creation_uid(&missing.join("x.log")).unwrap_err();
+        assert!(cause.raw_os_error().is_some());
+        assert_eq!(error.raw_os_error(), cause.raw_os_error());
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "probes removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_uid_probe_reports_a_failed_removal() {
+        let scratch = straumr_test_support::Scratch::new("keylog");
+        let path = scratch.path().join("probe");
+        let file = std::fs::File::create_new(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let error = finish_probe(file, &path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(error.raw_os_error().is_some());
     }
 
     /// The `O_NOFOLLOW` value is the kernel's for this target: on its own

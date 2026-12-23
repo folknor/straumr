@@ -107,10 +107,6 @@ impl Records12 {
         }
     }
 
-    pub(super) fn version(&self) -> ProtocolVersion {
-        self.version
-    }
-
     pub(super) fn check_write_error(&self) -> Result<(), Error> {
         match &self.write_error {
             Some(error) => Err(error.clone()),

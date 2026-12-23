@@ -63,10 +63,7 @@ fn ends(versions: &[ProtocolVersion], wire: &[u8]) -> (Error, Vec<[u8; 2]>) {
         let error = wire.chunks(size).find_map(|part| conn.feed(part).err());
         let error = error.expect("it goes on");
         let said = answers(&mut conn);
-        assert_eq!(
-            conn.negotiated_version().filter(|_| versions.len() > 1),
-            None
-        );
+        assert_eq!(conn.negotiated_version(), None);
         assert!(!conn.is_handshake_complete() && !conn.received_close_notify());
         assert_eq!(conn.feed(wire), Err(Error::InappropriateState));
         assert!(conn.drive().is_err() && conn.pop().unwrap().is_empty());
@@ -174,6 +171,42 @@ fn a_failure_behind_the_hello_has_one_answer() {
     let alerts = out.windows(7).filter(|w| w[..5] == [21, 3, 3, 0, 2]);
     assert_eq!(alerts.count(), 1);
     assert_eq!(out[out.len() - 2..], [2, 10]);
+}
+
+#[test]
+fn a_partial_hello_has_no_negotiated_version() {
+    for versions in [&[TLSv1_2][..], &[TLSv1_3], BOTH] {
+        let (mut client, mut server) = (client(versions), server(versions));
+        assert_eq!(client.negotiated_version(), None);
+        assert_eq!(server.negotiated_version(), None);
+        let hello = client.pop().unwrap();
+        server.feed(&hello[..5]).unwrap();
+        assert_eq!(server.negotiated_version(), None);
+        server.feed(&hello[5..]).unwrap();
+        let chosen = versions.last().copied();
+        assert_eq!(server.negotiated_version(), chosen);
+        let reply = server.pop().unwrap();
+        client.feed(&reply[..5]).unwrap();
+        assert_eq!(client.negotiated_version(), None);
+        client.feed(&reply[5..]).unwrap();
+        assert_eq!(client.negotiated_version(), chosen);
+    }
+}
+
+#[test]
+fn a_closed_selector_only_drains_its_goodbye() {
+    let hello = client(BOTH).pop().unwrap();
+    for prefix in [0, 5] {
+        let mut server = server(BOTH);
+        server.feed(&hello[..prefix]).unwrap();
+        assert!(matches!(server.drive(), Ok(Step::WantRead)));
+        server.close().unwrap();
+        assert!(matches!(server.drive(), Ok(Step::WantWrite)));
+        assert_eq!(answers(&mut server), [[1, 0]]);
+        assert!(matches!(server.drive(), Err(Error::InappropriateState)));
+        assert_eq!(server.feed(&hello[prefix..]), Err(Error::InappropriateState));
+        assert_eq!(server.negotiated_version(), None);
+    }
 }
 
 #[test]

@@ -353,8 +353,8 @@ pub enum Error {
     CertificateRequired,
     /// There is no time to check the peer's certificate validity at: no
     /// [`verification_time`](crate::tls::ClientConfigBuilder::verification_time)
-    /// is pinned and the [`Clock`](crate::tls::Clock) has no reading (a
-    /// `no_std` build without one). Says nothing about the certificate.
+    /// is pinned and the [`Clock`](crate::tls::Clock) has no reading.
+    /// Says nothing about the certificate.
     /// Maps to `internal_error`.
     NoVerificationTime,
     /// A verifying client was configured without a reference identity.

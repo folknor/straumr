@@ -75,12 +75,8 @@ fn extract_client_hello_info(ch: &ClientHello) -> Result<ClientHelloInfo, Error>
 }
 
 /// Whether a decoded ClientHello offers TLS 1.3 in `supported_versions`
-/// (RFC 8446 §4.1.1 / Appendix D.1). The deferred server front end feeds a
-/// [`ClientHelloPeeker`] and dispatches on this: `true` → the 1.3 engine;
-/// `false` → a legacy 1.2-only client → the 1.2 / legacy engine. Mirrors the
-/// server's own selection: the 1.2 engine deliberately ignores the *content*
-/// of `supported_versions` and caps at TLS 1.2, so the only question is
-/// whether 1.3 was offered at all.
+/// (RFC 8446 §4.1.1 / Appendix D.1). Otherwise the selector hands the
+/// hello to the TLS 1.2 engine, which checks that it can negotiate TLS 1.2.
 pub(crate) fn client_hello_offers_tls13(ch: &ClientHello) -> Result<bool, Error> {
     match ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS) {
         Some(sv) => ext::client_offers_tls13(sv),

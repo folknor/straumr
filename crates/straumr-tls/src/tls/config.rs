@@ -25,8 +25,9 @@ use crate::x509::Time;
 pub struct ClientAuth {
     /// Trust anchors for verifying the peer's chain.
     pub roots: RootCertStore,
-    /// When `true`, no-cert clients are rejected with `certificate_required`
-    /// (RFC 8446 §4.3.2). When `false`, anonymous clients are allowed.
+    /// When `true`, a missing client certificate causes `certificate_required`
+    /// in TLS 1.3 and `handshake_failure` in TLS 1.2. When `false`, anonymous
+    /// clients are allowed.
     pub required: bool,
 }
 
@@ -398,7 +399,7 @@ impl ClientConfig {
     /// whoever dials for one asks this first.
     pub fn check_automatic_signing(&self) -> Result<(), ConfigError> {
         match &self.settings.identity {
-            Some(identity) if identity.is_external() && identity.signer().is_none() => {
+            Some(identity) if identity.signer().is_none() && identity.is_external() => {
                 Err(ConfigError::ManualSigner)
             }
             _ => Ok(()),
@@ -478,7 +479,8 @@ impl ServerConfig {
         &self.settings.identity
     }
 
-    /// The ALPN protocols accepted, in preference order.
+    /// The configured ALPN protocols, in preference order. An empty list
+    /// disables ALPN. TLS 1.2 skips `h2` during selection.
     pub fn alpn_protocols(&self) -> &[Vec<u8>] {
         &self.settings.common.alpn_protocols
     }
@@ -820,7 +822,8 @@ pub enum ConfigError {
     /// `h2` is among the ALPN protocols of a client that offers TLS 1.2 without what HTTP/2
     /// demands there (RFC 9113 section 9.2.2): P-256 for the key exchange, and
     /// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`.
-    /// [`tls13_only`](ClientPolicy::tls13_only) settles it.
+    /// Choose a policy that offers both in TLS 1.2, use a TLS 1.3-only
+    /// policy, or omit `h2`.
     Http2NeedsTls13,
     /// An ALPN protocol is empty or longer than 255 bytes, or a client offers more of them
     /// than there is always room for in a hello: 49151 bytes, with one for the length of each.
@@ -848,7 +851,7 @@ pub enum ConfigError {
     /// framing for the CRL and 8 for the response. A server for TLS 1.2 alone has room for
     /// 16 MiB.
     StaplesTooLarge,
-    /// The [`Identity`] has no certificate, or an empty one.
+    /// The certificate list of the [`Identity`] is empty.
     IdentityChainEmpty,
     /// The certificates of the [`Identity`] do not fit into a message.
     IdentityChainTooLarge,
@@ -940,7 +943,7 @@ impl core::fmt::Display for ConfigError {
             }
             ConfigError::NoUsableCipherSuites => "the policy leaves no usable cipher suite",
             ConfigError::Http2NeedsTls13 => {
-                "h2 is offered with a TLS 1.2 that cannot carry it: narrow the policy with tls13_only"
+                "offering h2 with TLS 1.2 requires P-256 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
             }
             ConfigError::Alpn => "the ALPN protocols cannot be put into a hello",
             ConfigError::MissingEntropySource => "there is no entropy source",
@@ -1028,10 +1031,10 @@ macro_rules! common_settings {
                 self
             }
 
-            /// Registers a [`KeyLog`] sink that receives every traffic / master
-            /// secret as the engine derives it. The format is NSS
-            /// `SSLKEYLOGFILE`. Use [`super::WriterKeyLog`] for a ready-made
-            /// implementation over any `std::io::Write`.
+            /// Registers a [`KeyLog`] sink for the TLS 1.2 master secret or the
+            /// TLS 1.3 handshake, initial application and exporter secrets.
+            /// Key updates do not produce entries. [`super::WriterKeyLog`] writes
+            /// NSS `SSLKEYLOGFILE` lines on a best-effort basis.
             pub fn key_log(mut self, sink: Arc<dyn KeyLog>) -> Self {
                 self.settings.common.key_log = Some(sink);
                 self
@@ -1188,8 +1191,9 @@ impl ServerConfigBuilder {
         self.settings.stapled_crl = None;
         self
     }
-    /// The ALPN protocols accepted, best first. A client that offers ALPN and none of them
-    /// is refused.
+    /// The ALPN protocols to select from, best first. An empty list disables
+    /// ALPN. With a nonempty list, a client offering ALPN must offer at least
+    /// one protocol that the server can select.
     ///
     /// `h2` is never chosen in TLS 1.2. There a client that offers nothing else of the list
     /// is refused as well.
@@ -1205,8 +1209,9 @@ impl ServerConfigBuilder {
     /// DER bytes of a CRL to staple to the leaf certificate in TLS 1.3, for
     /// clients that [ask for one](ClientConfigBuilder::request_stapled_crl).
     ///
-    /// [`build`](Self::build) refuses a CRL that [`CrlStore::add_der`] refuses
-    /// or that does not fit the message. Whether the clients can use it (its
+    /// When TLS 1.3 is enabled, [`build`](Self::build) refuses a CRL that
+    /// [`CrlStore::add_der`] refuses or that does not fit the message. A TLS
+    /// 1.2-only configuration ignores the CRL. Whether clients can use it (its
     /// issuer, its dates, its signature) is not checked here. A client that
     /// cannot, and has no other usable CRL of that issuer, refuses the
     /// certificates the issuer signed.

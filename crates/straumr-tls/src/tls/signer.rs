@@ -1,11 +1,10 @@
-//! Transparent pluggable private keys (`std` only).
+//! Transparent pluggable private keys.
 //!
 //! The sans-I/O engine already supports out-of-process signing via the
 //! [`SigningKey::External`](super::SigningKey::External) primitive plus
 //! [`Connection::signature_request`](super::Connection::signature_request) /
-//! [`provide_signature`](super::Connection::provide_signature). That primitive
-//! is `alloc`-only and fully `no_std`-compatible, but it makes the caller
-//! hand-broker each signature.
+//! [`provide_signature`](super::Connection::provide_signature). The caller
+//! handles each signature explicitly.
 //!
 //! This module layers a *transparent* API on top of it: the caller installs one
 //! [`HandshakeSigner`] trait object in an [`Identity`](super::Identity) via
@@ -55,10 +54,18 @@ use super::error::Error;
 /// [`LocalSigner`].
 pub trait HandshakeSigner: Send + Sync {
     /// The IANA `SignatureScheme` code points (RFC 8446 §4.2.3) this key can
-    /// produce, most-preferred first. Advertised to the peer; the engine
-    /// negotiates the concrete scheme against the peer's offer and passes it
-    /// back to [`start_sign`](Self::start_sign).
+    /// produce, most-preferred first. The engine passes the first one that
+    /// fits the leaf, the policy and the peer's offer to [`start_sign`](Self::start_sign).
+    /// The schemes advertised to the peer come from the verification policy.
     fn schemes(&self) -> Vec<SignatureScheme>;
+
+    /// Whether the key is in this process and signs without waiting for a
+    /// device. Return `true` only if the first [`SignOp::resume`] always
+    /// completes or fails. Drivers that cannot wait for a signer rely on
+    /// this declaration. An unknown signer is treated as external.
+    fn is_local(&self) -> bool {
+        false
+    }
 
     /// Begin signing `message` under `scheme`. `message` is the exact bytes to
     /// sign (the signer applies the scheme's own hash/padding); the engine has
@@ -81,7 +88,7 @@ pub trait HandshakeSigner: Send + Sync {
     /// signature failure on the peer. The default is `None` ("unknown"), which
     /// skips the check - a device driver that can read the public key back
     /// (PKCS#11 `CKA_PUBLIC_KEY_INFO`, a TPM `ReadPublic`) should override it.
-    /// [`LocalSigner`] always returns it.
+    /// [`LocalSigner`] returns it for every in-process key.
     fn public_key_spki(&self) -> Option<Vec<u8>> {
         None
     }
@@ -369,7 +376,7 @@ mod sys {
 /// on the first [`resume`](SignOp::resume) - it never blocks and exposes no
 /// [`Readiness`].
 ///
-/// A connection supplies its configured entropy for RSA-PSS salts.
+/// A connection supplies its configured entropy for RSA and ML-DSA signing.
 pub struct LocalSigner {
     key: SigningKey,
 }
@@ -378,15 +385,19 @@ impl LocalSigner {
     /// Wrap an in-process [`SigningKey`]. Intended for the in-process variants
     /// (`Rsa`/`Ecdsa`/`MlDsa`); wrapping
     /// [`SigningKey::External`](super::SigningKey::External) is a
-    /// misuse and fails at sign time.
+    /// misuse. It offers no schemes and cannot sign.
     pub fn new(key: SigningKey) -> Self {
         LocalSigner { key }
     }
 }
 
 impl HandshakeSigner for LocalSigner {
+    fn is_local(&self) -> bool {
+        !matches!(self.key, SigningKey::External { .. })
+    }
+
     fn schemes(&self) -> Vec<SignatureScheme> {
-        if matches!(self.key, SigningKey::External { .. }) {
+        if !self.is_local() {
             return Vec::new();
         }
         self.key.schemes(super::ProtocolVersion::TLSv1_3, None)
