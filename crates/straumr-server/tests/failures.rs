@@ -12,11 +12,13 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
+    task::{Context, Poll},
     thread,
     time::{Duration, Instant},
 };
@@ -1443,5 +1445,282 @@ fn a_tokio_server_says_what_it_has_cut_off() {
             assert_eq!(*cause, FailureCause::Cancelled(reason));
             assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
         }
+    }
+}
+
+/// How far an upload has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    /// The request is there.
+    Begun,
+    /// The server waits for more of the body, or is about to panic over it.
+    Reads,
+    /// It waits for the peer to take the interim response.
+    Writes,
+    /// The handler is where the test wants it.
+    Handler,
+}
+/// Told by the stream and the handlers of one connection.
+#[derive(Clone)]
+struct Marks {
+    seen: tokio::sync::mpsc::UnboundedSender<Mark>,
+    begun: Arc<AtomicBool>,
+    /// For a handler that goes on once the server waits for the body.
+    reads: Arc<tokio::sync::Notify>,
+}
+impl Marks {
+    fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Mark>) {
+        let (seen, marks) = tokio::sync::mpsc::unbounded_channel();
+        let marker = Self {
+            seen,
+            begun: Arc::default(),
+            reads: Arc::default(),
+        };
+        (marker, marks)
+    }
+    fn mark(&self, mark: Mark) {
+        // The test may have seen enough.
+        let _enough = self.seen.send(mark);
+        match mark {
+            Mark::Begun => self.begun.store(true, Ordering::Relaxed),
+            Mark::Reads => self.reads.notify_one(),
+            Mark::Writes | Mark::Handler => {}
+        }
+    }
+}
+
+/// What the stream of a [`Marked`] does once the request is there.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    None,
+    /// No write of it is ever done.
+    Write,
+    /// A read panics.
+    Read,
+}
+struct Marked {
+    socket: tokio::net::TcpStream,
+    fault: Fault,
+    marks: Marks,
+}
+impl tokio::io::AsyncRead for Marked {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let begun = self.marks.begun.load(Ordering::Relaxed);
+        if begun && matches!(self.fault, Fault::Read) {
+            self.marks.mark(Mark::Reads);
+            panic!("test transport panic");
+        }
+        let read = Pin::new(&mut self.socket).poll_read(cx, buf);
+        if begun && read.is_pending() {
+            self.marks.mark(Mark::Reads);
+        }
+        read
+    }
+}
+impl tokio::io::AsyncWrite for Marked {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if matches!(self.fault, Fault::Write) {
+            self.marks.mark(Mark::Writes);
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.socket).poll_write(cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+/// Handlers that never get the 9 bytes they are promised.
+fn waiting(marks: &Marks) -> App {
+    use futures_lite::{AsyncReadExt, future};
+    let mut app = App::default();
+    let begun = marks.clone();
+    app.layer(move |req, next| {
+        begun.mark(Mark::Begun);
+        next.run(req)
+    });
+    app.route(Method::POST, "/async", BodyLimit(9), |req| async {
+        req.body.collect(BodyLimit(9)).await.map(|_| ok())
+    });
+    app.blocking_route(Method::POST, "/sync", BodyLimit(9), |req| {
+        req.body.blocking().collect(BodyLimit(9)).map(|_| ok())
+    });
+    // It has got what it asked for, and asks for no more.
+    let own = marks.clone();
+    app.route(Method::POST, "/work", BodyLimit(9), move |mut req| {
+        let own = own.clone();
+        async move {
+            req.body.read_exact(&mut [0; 4]).await.unwrap();
+            own.mark(Mark::Handler);
+            future::pending::<Response>().await
+        }
+    });
+    // It lets go of the body while the server waits for what it asked for.
+    let own = marks.clone();
+    app.route(Method::POST, "/drop", BodyLimit(9), move |mut req| {
+        let own = own.clone();
+        async move {
+            assert!(
+                future::poll_once(req.body.read(&mut [0; 9]))
+                    .await
+                    .is_none()
+            );
+            own.reads.notified().await;
+            drop(req);
+            own.mark(Mark::Handler);
+            future::pending::<Response>().await
+        }
+    });
+    let own = marks.clone();
+    app.route(Method::POST, "/panic", BodyLimit(9), move |req| {
+        let own = own.clone();
+        async move {
+            let read = async {
+                drop(req.body.collect(BodyLimit(9)).await);
+                ok()
+            };
+            let panics = async {
+                own.reads.notified().await;
+                own.mark(Mark::Handler);
+                panic!("test handler panic")
+            };
+            future::or(read, panics).await
+        }
+    });
+    app
+}
+
+/// Both servers name the wait that the drain time has cut off, and a Tokio
+/// server that is dropped does as well.
+#[test]
+fn an_upload_that_is_cut_off_names_what_was_waited_for() {
+    const EXPECT: &str = "Expect: 100-continue\r\n";
+    let head = |path: &str, field: &str| {
+        format!("POST {path} HTTP/1.1\r\nHost: a\r\n{field}Content-Length: 9\r\n\r\n")
+    };
+    // With a part of the body, that is sent once the server waits for it.
+    let cases = [
+        ("/async", "", "", Fault::None, Mark::Reads, Phase::Body),
+        ("/async", EXPECT, "", Fault::None, Mark::Reads, Phase::Body),
+        (
+            "/async",
+            EXPECT,
+            "",
+            Fault::Write,
+            Mark::Writes,
+            Phase::Continue,
+        ),
+        ("/sync", "", "", Fault::None, Mark::Reads, Phase::Body),
+        (
+            "/work",
+            "",
+            "abcd",
+            Fault::None,
+            Mark::Handler,
+            Phase::Handler,
+        ),
+        ("/drop", "", "", Fault::None, Mark::Handler, Phase::Handler),
+        ("/panic", "", "", Fault::None, Mark::Handler, Phase::Handler),
+        ("/async", "", "", Fault::Read, Mark::Reads, Phase::Body),
+    ];
+    for (path, field, part, fault, last, expected) in cases {
+        for dropped in [false, true] {
+            let at = format!("{path} {field:?} {fault:?} dropped={dropped}");
+            let (tx, events) = mpsc::sync_channel(8);
+            let (marks, mut seen) = Marks::new();
+            let mut server = runtime::Server::new(waiting(&marks)).with_events(tx);
+            server.admission.drain_timeout = SHORT;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut peer = connect(listener.local_addr().unwrap());
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                let accept = move |socket| {
+                    let marks = marks.clone();
+                    async move {
+                        Ok(Marked {
+                            socket,
+                            fault,
+                            marks,
+                        })
+                    }
+                };
+                let stopped = async move { stopped.await.unwrap() };
+                let serving =
+                    tokio::spawn(server.tcp_with(listener, stopped, accept, |_| async { Ok(()) }));
+                let mut until = async |mark| {
+                    let come = async { while seen.recv().await.unwrap() != mark {} };
+                    let come = tokio::time::timeout(TIME, come).await;
+                    come.unwrap_or_else(|_| panic!("{at}: no {mark:?}"));
+                };
+                peer.write_all(head(path, field).as_bytes()).unwrap();
+                if !part.is_empty() {
+                    until(Mark::Reads).await;
+                    peer.write_all(part.as_bytes()).unwrap();
+                }
+                until(last).await;
+                if dropped {
+                    serving.abort();
+                    assert!(serving.await.unwrap_err().is_cancelled());
+                } else {
+                    stop.send(()).unwrap();
+                    serving.await.unwrap().unwrap();
+                }
+            });
+            drop(rt);
+            let mut events: Vec<_> = events.iter().collect();
+            assert_eq!(events.len(), 1, "{at}: {events:?}");
+            if let ListenerEvent::Panicked { phase, .. } = events[0] {
+                assert!(path == "/panic" || matches!(fault, Fault::Read), "{at}");
+                assert_eq!(phase, expected, "{at}");
+                continue;
+            }
+            assert!(path != "/panic" && !matches!(fault, Fault::Read), "{at}");
+            let (phase, cause, _) = failures(std::mem::take(&mut events)).remove(0);
+            let reason = if dropped {
+                Cancelled::Forced
+            } else {
+                Cancelled::DrainExpired
+            };
+            let expected = (expected, FailureCause::Cancelled(reason));
+            assert_eq!((phase, cause), expected, "{at}");
+        }
+    }
+    for path in ["/async", "/sync"] {
+        let (tx, events) = mpsc::sync_channel(8);
+        let (marks, mut seen) = Marks::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = connect(listener.local_addr().unwrap());
+        let mut server = web::blocking::Server::new(waiting(&marks))
+            .tcp(listener)
+            .with_events(tx);
+        server.admission.drain_timeout = SHORT;
+        let stop = server.shutdown_handle();
+        let serving = thread::spawn(move || server.serve().unwrap());
+        peer.write_all(head(path, "").as_bytes()).unwrap();
+        // A read that begins after the drain time fails like one that waits.
+        assert_eq!(seen.blocking_recv(), Some(Mark::Begun));
+        stop.shutdown();
+        serving.join().unwrap();
+        let failed = failures(events.iter().collect());
+        assert_eq!(failed.len(), 1, "{path}: {failed:?}");
+        assert_eq!(failed[0].0, Phase::Body, "{path}");
+        // Whoever is first to see the end of the drain time says which.
+        let reasons = [Cancelled::DrainExpired, Cancelled::Forced].map(FailureCause::Cancelled);
+        assert!(reasons.contains(&failed[0].1), "{path}: {failed:?}");
     }
 }

@@ -13,11 +13,12 @@ use crate::{
     time::Deadline,
 };
 use futures_lite::future::{block_on, or, poll_fn};
-use futures_lite::{AsyncRead as _, AsyncReadExt, io::Cursor};
+use futures_lite::{AsyncRead as _, AsyncReadExt, FutureExt as _, io::Cursor};
 use std::{
     any::Any,
     future::Future,
     io,
+    panic::{AssertUnwindSafe, resume_unwind},
     pin::Pin,
     task::{self, Poll, Waker},
     thread,
@@ -517,7 +518,8 @@ async fn receive(
 
 /// What a wait for the peer ended with.
 enum Waited {
-    Reply(Reply),
+    /// The handler is done, or has panicked.
+    Reply(thread::Result<Reply>),
     /// Nobody wants the rest of the body.
     Closed,
     Received(Result<(), Failed>),
@@ -598,6 +600,25 @@ impl Upload {
         // Whoever still has the body is told as well.
         done.map_err(|failed| self.state.lose_wire(Phase::Handler, failed.error))
     }
+    /// Send the interim response. False if nobody wants the body any more.
+    async fn interim(
+        &mut self,
+        w: &mut impl Wire,
+        c: &mut ServerConn,
+        d: Deadline,
+    ) -> Result<bool, Failed> {
+        let Some(interim) = self.state.interim(&mut self.pump, c) else {
+            return Ok(false);
+        };
+        let interim = interim.map_err(|e| Failed::internal(e).at(Phase::Continue))?;
+        let sent = w.write(&interim, d).await;
+        sent.map_err(|e| self.state.lose_wire(Phase::Continue, e))?;
+        Ok(true)
+    }
+    /// A driver that is dropped while it gets what the handler has asked for was
+    /// at the body, or at the interim response while it sent that. After each of
+    /// those waits the phase is the handler's again. An error that ends the
+    /// exchange carries its own.
     async fn run(
         mut self,
         w: &mut impl Wire,
@@ -621,7 +642,11 @@ impl Upload {
             loop {
                 events += 1;
                 if events == cfg.upload_yield_every.get() {
+                    if !self.state.closed() {
+                        w.phase(Phase::Body);
+                    }
                     futures_lite::future::yield_now().await;
+                    w.phase(Phase::Handler);
                     events = 0;
                 }
                 // A demand may outlive the reader's interest. Whatever was
@@ -663,19 +688,22 @@ impl Upload {
                         }
                     }
                     Ok(UploadStep::Continue(d)) => {
-                        let Some(interim) = self.state.interim(&mut self.pump, c) else {
+                        w.phase(Phase::Continue);
+                        let sent = self.interim(w, c, d).await;
+                        w.phase(Phase::Handler);
+                        if !sent? {
                             return self.attend(w, c, false, task).await;
-                        };
-                        let interim = interim.map_err(Failed::internal)?;
-                        if let Err(e) = w.write(&interim, d).await {
-                            return Err(self.state.lose_wire(Phase::Continue, e));
                         }
                     }
                     Ok(UploadStep::Read(d, limit)) => {
                         if !self.spare.is_empty() {
                             break;
                         }
-                        let waited = or(async { Waited::Reply(task.as_mut().await) }, async {
+                        // The handler is polled in there as well, and a panic
+                        // of its own is not the body's.
+                        let handler = AssertUnwindSafe(task.as_mut()).catch_unwind();
+                        w.phase(Phase::Body);
+                        let waited = or(async { Waited::Reply(handler.await) }, async {
                             // A cancelled read retains its outstanding demand, but
                             // closing the state withdraws it permanently.
                             or(
@@ -691,17 +719,20 @@ impl Upload {
                             .await
                         })
                         .await;
+                        w.phase(Phase::Handler);
                         self.state.stop_waiting(Waiting::Driver);
-                        self.pump.waited(
-                            (cfg.transport.clocks.monotonic)().saturating_duration_since(start),
-                        );
                         // A connection that is over ends the exchange, also
                         // if nobody wants the body any more: the handler may
                         // take for ever.
                         match waited {
-                            Waited::Reply(reply) => return Ok(reply),
+                            Waited::Reply(done) => {
+                                return Ok(done.unwrap_or_else(|panic| resume_unwind(panic)));
+                            }
                             Waited::Closed => return self.attend(w, c, false, task).await,
-                            Waited::Received(Ok(())) => {}
+                            Waited::Received(Ok(())) => {
+                                let now = (cfg.transport.clocks.monotonic)();
+                                self.pump.waited(now.saturating_duration_since(start));
+                            }
                             Waited::Received(Err(e)) => {
                                 if e.cause == FailureCause::Internal {
                                     return Err(e.at(Phase::Body));
@@ -1383,6 +1414,34 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 503 "), "{out}");
         assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 1, "{out}");
         assert!(out.ends_with("\r\n\r\nok"), "{out}");
+    }
+
+    /// A driver can be dropped where it only lets others run as well.
+    #[test]
+    fn web_driver_a_yield_during_an_upload_is_the_bodys_if_it_is_wanted() {
+        for (wanted, phase) in [(true, Phase::Body), (false, Phase::Handler)] {
+            let mut app = App::default();
+            app.route(Method::POST, "/", BodyLimit(9), move |mut req| async move {
+                if wanted {
+                    drop(req.body.read(&mut [0; 9]).await);
+                } else {
+                    drop(req);
+                }
+                std::future::pending::<Response>().await
+            });
+            let cfg = Config {
+                upload_yield_every: NonZeroUsize::MIN,
+                ..Config::default()
+            };
+            let post = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabcd";
+            let mut wire = Memory(post, Vec::new(), Phase::Setup);
+            let mut info = ContextInfo::default();
+            let threads = Threads::shared();
+            let whose = Whose::default();
+            let served = Box::pin(drive(&mut wire, &app, cfg, &mut info, whose, &threads));
+            assert!(block_on(futures_lite::future::poll_once(served)).is_none());
+            assert_eq!(wire.2, phase);
+        }
     }
 
     #[test]
