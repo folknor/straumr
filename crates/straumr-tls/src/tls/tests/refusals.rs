@@ -556,7 +556,7 @@ fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
     ] {
         let tbs = crate::x509::cert::build_tbs_raw(
             5,
-            &ends.ca.ca_name,
+            &ends.ca.ca_name.to_der(),
             &DistinguishedName::common_name(HOST).to_der(),
             &validity(),
             &spki,

@@ -939,8 +939,16 @@ mod tests {
         let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
         let algid = algorithm_identifier(oid::SHA1_WITH_RSA, true);
         let exts = crate::x509::cert::legacy_extensions(true, &[]);
-        let tbs =
-            build_tbs_raw(1, &subj, &subj.to_der(), &validity(), &spki, &algid, &exts).unwrap();
+        let tbs = build_tbs_raw(
+            1,
+            &subj.to_der(),
+            &subj.to_der(),
+            &validity(),
+            &spki,
+            &algid,
+            &exts,
+        )
+        .unwrap();
         let sig = key.sign_pkcs1v15::<Sha1>(&tbs).unwrap();
         let der = encode_sequence(&[tbs.clone(), algid.clone(), encode_bit_string(&sig)].concat());
         let legacy = Certificate::from_der(der).unwrap();
@@ -1006,8 +1014,16 @@ mod tests {
         let inner = algorithm_identifier(oid::SHA256_WITH_RSA, true);
         let outer = algorithm_identifier(oid::SHA1_WITH_RSA, true);
         let exts = crate::x509::cert::legacy_extensions(true, &[]);
-        let tbs =
-            build_tbs_raw(1, &subj, &subj.to_der(), &validity(), &spki, &inner, &exts).unwrap();
+        let tbs = build_tbs_raw(
+            1,
+            &subj.to_der(),
+            &subj.to_der(),
+            &validity(),
+            &spki,
+            &inner,
+            &exts,
+        )
+        .unwrap();
         let sig = key.sign_pkcs1v15::<Sha1>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, outer, encode_bit_string(&sig)].concat());
         let mismatched = Certificate::from_der(der).unwrap();
@@ -1932,7 +1948,7 @@ mod tests {
         let spki = signer.public_key().to_spki_der();
         let tbs = build_tbs_raw(
             1,
-            &name,
+            &name.to_der(),
             &name.to_der(),
             &validity(),
             &compressed(&spki),

@@ -261,6 +261,13 @@ bifrost needs none of these to compile.
   - `x509::Error::{LimitExceeded(ParseLimit), UnsupportedName}`, for a certificate or CRL that goes
     beyond what is read, in place of `Malformed`. `Certificate::check_well_formed` checks more, and a
     name can have an `x500UniqueIdentifier` that is a BIT STRING.
+  - `x509::Name` is a name exactly as it is encoded. `subject()` and `issuer()` of `Certificate`,
+    `CertificationRequest` and `CertificateRevocationList` give it in place of a
+    `DistinguishedName`, and `subject_alt_directory_names` and `NameSubtrees::directory` in place of
+    the DER. `attributes()` and `rdns()` list all of it, as `NameAttribute` and `NameValue`. Where
+    a certificate, a request or a CRL is made, a name is `&dyn ToName`, which is a `Name` or a
+    `DistinguishedName`. `CrlBuilder::new` returns a `Result`, `GeneralName::DirectoryName` holds a
+    `Name`, and `CertificateRevocationList::issuer_der` is gone: use `issuer()?.to_der()`.
   - A server name can have an underscore, as in `mail_internal.example`, which was
     `ConfigError::InvalidServerName` (straumr#34).
   - ureq: `UreqFailure::{of, of_body}` tell which layer failed under a call. Where TLS or the

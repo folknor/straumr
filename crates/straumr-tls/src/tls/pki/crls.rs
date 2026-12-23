@@ -106,8 +106,7 @@ impl CrlStore {
     pub fn add(&mut self, crl: CertificateRevocationList) -> Result<(), StoreError> {
         crl.check_signature_algid_consistent()
             .map_err(StoreError::CrlAlgorithm)?;
-        crl.issuer().map_err(StoreError::CrlIssuer)?;
-        let issuer = name_key(crl.issuer_der().map_err(StoreError::CrlIssuer)?);
+        let issuer = name_key(crl.issuer().map_err(StoreError::CrlIssuer)?.to_der());
         self.push(StoredCrl { crl, issuer });
         Ok(())
     }
@@ -209,7 +208,8 @@ mod tests {
             &dn,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.revoke(&[0x42], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&CertSigner::Rsa(&key)).unwrap();
 
@@ -257,6 +257,7 @@ mod tests {
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
+        .unwrap()
         .sign(&CertSigner::Rsa(&key))
         .unwrap();
         let mut store = CrlStore::new();

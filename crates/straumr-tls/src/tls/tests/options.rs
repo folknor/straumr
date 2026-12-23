@@ -492,7 +492,8 @@ impl CaFixture {
             &self.ca_name,
             Time::utc(2030, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.revoke(&[serial], Time::utc(2030, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&CertSigner::Ecdsa(&self.ca_key)).unwrap();
         crl.to_der().to_vec()
@@ -1724,7 +1725,7 @@ impl Stapling {
     fn list(&self, serial: u8) -> crate::x509::CrlBuilder {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Time::utc(2099, 1, 1, 0, 0, 0);
-        let mut list = crate::x509::CrlBuilder::new(&self.ca.ca_name, from.clone(), until);
+        let mut list = crate::x509::CrlBuilder::new(&self.ca.ca_name, from.clone(), until).unwrap();
         list.revoke(&[serial], from, None);
         list
     }

@@ -23,7 +23,7 @@ use straumr_tls::{
     tls::peek_client_hello,
     x509::{
         AnyPrivateKey, AnyPublicKey, Certificate, CertificateRevocationList, CertificationRequest,
-        OcspResponse, Pkcs8ReadOptions, SignatureAlgorithmIdentifier,
+        Name, OcspResponse, Pkcs8ReadOptions, SignatureAlgorithmIdentifier,
     },
 };
 
@@ -60,7 +60,15 @@ fn x509(data: &[u8]) {
     };
     // It checks less, by the same rules.
     assert_eq!(c.check_well_formed(), Ok(()));
-    drop((c.issuer(), c.subject(), c.validity(), c.spki_der()));
+    drop((c.validity(), c.spki_der()));
+    // What reads as a certificate has names that can be listed and read again.
+    for name in [c.issuer(), c.subject()] {
+        let name = name.expect("checked when parsed");
+        for attribute in name.attributes() {
+            drop((attribute.value(), attribute.arcs().len()));
+        }
+        assert_eq!(Name::from_der(name.to_der()), Ok(name));
+    }
     drop((
         c.subject_alt_names(),
         c.subject_alt_ips(),

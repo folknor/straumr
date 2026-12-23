@@ -195,7 +195,7 @@ mod tests {
         let extensions = legacy_extensions(false, &[]);
         let tbs = build_tbs_raw(
             1,
-            &name(issuer),
+            &name(issuer).to_der(),
             &name(subject).to_der(),
             &validity(),
             &spki,

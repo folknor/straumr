@@ -527,7 +527,7 @@ fn pki_public_hosts() {
         // of its root for one.
         let nobody = CertificatePolicy::new(RootCertStore::new());
         assert!(check(&nobody, host, time).is_err(), "{host}");
-        eprintln!("{host} {:?}", leaf.issuer().unwrap().common_name);
+        eprintln!("{host} {:?}", leaf.issuer().unwrap());
     }
 }
 

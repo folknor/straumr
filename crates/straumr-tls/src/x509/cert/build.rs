@@ -3,11 +3,11 @@
 use alloc::vec::Vec;
 
 use super::{Certificate, parse_ipv4};
-use crate::der::{Reader, encode_bit_string, encode_context, encode_integer, encode_sequence};
+use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
 use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 use crate::x509::{
-    AnyPrivateKey, AnyPublicKey, CertSigner, CertificationRequest, DistinguishedName, Error,
-    Extension, GeneralName, SignatureAlgId, Validity,
+    AnyPrivateKey, AnyPublicKey, CertSigner, CertificationRequest, Error, Extension, GeneralName,
+    Name, SignatureAlgId, ToName, Validity,
 };
 use crate::x509::{extension, oid};
 
@@ -43,13 +43,13 @@ fn extensions_explicit(exts: &[Extension]) -> Vec<u8> {
     extension::encode_extensions_field(exts)
 }
 
-/// Builds the DER `TBSCertificate` from a pre-encoded subject name,
+/// Builds the DER `TBSCertificate` from pre-encoded issuer and subject names,
 /// `SubjectPublicKeyInfo`, inner `signature` AlgorithmIdentifier, and an
 /// arbitrary slice of v3 extensions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_tbs_raw(
     serial: u64,
-    issuer: &DistinguishedName,
+    issuer_der: &[u8],
     subject_der: &[u8],
     validity: &Validity,
     spki_der: &[u8],
@@ -60,7 +60,7 @@ pub(crate) fn build_tbs_raw(
     body.extend_from_slice(&encode_context(0, &encode_integer(&[2]))); // version v3
     body.extend_from_slice(&encode_integer(&serial.to_be_bytes()));
     body.extend_from_slice(sig_algid);
-    body.extend_from_slice(&issuer.to_der());
+    body.extend_from_slice(issuer_der);
     body.extend_from_slice(&validity.to_der()?);
     body.extend_from_slice(subject_der);
     body.extend_from_slice(spki_der);
@@ -75,37 +75,31 @@ pub(crate) fn build_tbs_raw(
 }
 
 /// What this crate and other strict readers refuse a certificate for is not
-/// signed: a name that cannot be read, no issuer, no positive serial number
-/// (RFC 5280 §4.1.2.2 and §4.1.2.4), and an empty subject without a critical
-/// `subjectAltName` in its place (§4.1.2.6).
+/// signed: no issuer, no positive serial number (RFC 5280 §4.1.2.2 and
+/// §4.1.2.4), and an empty subject without a critical `subjectAltName` in its
+/// place (§4.1.2.6).
 fn check_identity(
-    issuer: &DistinguishedName,
-    subject_der: &[u8],
+    issuer: &Name,
+    subject: &Name,
     serial: u64,
     extensions: &[Extension],
 ) -> Result<(), Error> {
-    DistinguishedName::skip(&mut Reader::new(subject_der))?;
     let named_elsewhere = || {
         extensions
             .iter()
             .any(|e| e.critical && e.oid == oid::SUBJECT_ALT_NAME)
     };
-    if serial == 0
-        || issuer.to_signable_der()? == EMPTY_NAME
-        || (subject_der == EMPTY_NAME && !named_elsewhere())
-    {
+    if serial == 0 || issuer.is_empty() || (subject.is_empty() && !named_elsewhere()) {
         return Err(Error::Malformed);
     }
     Ok(())
 }
 
-const EMPTY_NAME: [u8; 2] = [0x30, 0];
-
 /// [`legacy_extensions`] for this subject: `subjectAltName` is critical if
 /// nothing else names it (RFC 5280 §4.2.1.6).
-fn default_extensions(subject_der: &[u8], is_ca: bool, sans: &[&str]) -> Vec<Extension> {
+fn default_extensions(subject: &Name, is_ca: bool, sans: &[&str]) -> Vec<Extension> {
     let mut extensions = legacy_extensions(is_ca, sans);
-    if subject_der == EMPTY_NAME {
+    if subject.is_empty() {
         for extension in &mut extensions {
             extension.critical |= extension.oid == oid::SUBJECT_ALT_NAME;
         }
@@ -144,10 +138,13 @@ impl Certificate {
     /// Issues a certificate for `subject_key`, signed by `issuer_key` under
     /// `issuer` (use the same key/name for a self-signed certificate). Uses
     /// SHA-256 with RSA PKCS#1 v1.5.
+    ///
+    /// Here and in the others `issuer` is the [`subject`](Self::subject) of the
+    /// CA's certificate. Verifiers look for the CA under exactly that name.
     pub fn issue(
         issuer_key: &BoxedRsaPrivateKey,
-        issuer: &DistinguishedName,
-        subject: &DistinguishedName,
+        issuer: &dyn ToName,
+        subject: &dyn ToName,
         subject_key: &BoxedRsaPublicKey,
         validity: &Validity,
         serial: u64,
@@ -170,8 +167,8 @@ impl Certificate {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_with_sans(
         issuer_key: &BoxedRsaPrivateKey,
-        issuer: &DistinguishedName,
-        subject: &DistinguishedName,
+        issuer: &dyn ToName,
+        subject: &dyn ToName,
         subject_key: &BoxedRsaPublicKey,
         validity: &Validity,
         serial: u64,
@@ -193,15 +190,16 @@ impl Certificate {
     /// Issues a self-signed certificate (issuer == subject, signed by `key`).
     pub fn self_signed(
         key: &BoxedRsaPrivateKey,
-        subject: &DistinguishedName,
+        subject: &dyn ToName,
         validity: &Validity,
         serial: u64,
         is_ca: bool,
     ) -> Result<Certificate, Error> {
+        let name = subject.to_name()?;
         Self::issue(
             key,
-            subject,
-            subject,
+            &name,
+            &name,
             &key.public_key(),
             validity,
             serial,
@@ -214,7 +212,7 @@ impl Certificate {
     /// signing (RSA, ECDSA, ML-DSA). A key-agreement key (X25519) returns [`Error::UnsupportedAlgorithm`].
     pub fn self_signed_with_sans(
         key: &AnyPrivateKey,
-        subject: &DistinguishedName,
+        subject: &dyn ToName,
         validity: &Validity,
         serial: u64,
         is_ca: bool,
@@ -222,10 +220,11 @@ impl Certificate {
     ) -> Result<Certificate, Error> {
         let signer = key.cert_signer()?;
         let subject_key = signer.public_key();
+        let name = subject.to_name()?;
         Self::issue_general(
             &signer,
-            subject,
-            subject,
+            &name,
+            &name,
             &subject_key,
             validity,
             serial,
@@ -241,19 +240,20 @@ impl Certificate {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_general(
         signer: &CertSigner,
-        issuer: &DistinguishedName,
-        subject: &DistinguishedName,
+        issuer: &dyn ToName,
+        subject: &dyn ToName,
         subject_key: &AnyPublicKey,
         validity: &Validity,
         serial: u64,
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
-        let exts = default_extensions(&subject.to_der(), is_ca, dns_names);
-        Self::issue_with_extensions(
+        let subject = subject.to_name()?;
+        let exts = default_extensions(&subject, is_ca, dns_names);
+        Self::issue_under(
             signer,
-            issuer,
-            subject,
+            &issuer.to_name()?,
+            &subject,
             subject_key,
             validity,
             serial,
@@ -277,17 +277,17 @@ impl Certificate {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_with_extensions(
         signer: &CertSigner,
-        issuer: &DistinguishedName,
-        subject: &DistinguishedName,
+        issuer: &dyn ToName,
+        subject: &dyn ToName,
         subject_key: &AnyPublicKey,
         validity: &Validity,
         serial: u64,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
-        Self::issue_with_subject(
+        Self::issue_under(
             signer,
-            issuer,
-            &subject.to_der(),
+            &issuer.to_name()?,
+            &subject.to_name()?,
             subject_key,
             validity,
             serial,
@@ -295,21 +295,22 @@ impl Certificate {
         )
     }
 
-    fn issue_with_subject(
+    /// What all of them end in, with both names settled.
+    fn issue_under(
         signer: &CertSigner,
-        issuer: &DistinguishedName,
-        subject_der: &[u8],
+        issuer: &Name,
+        subject: &Name,
         subject_key: &AnyPublicKey,
         validity: &Validity,
         serial: u64,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
-        check_identity(issuer, subject_der, serial, extensions)?;
+        check_identity(issuer, subject, serial, extensions)?;
         let algid = signer.algorithm_identifier();
         let tbs = build_tbs_raw(
             serial,
-            issuer,
-            subject_der,
+            issuer.to_der(),
+            subject.to_der(),
             validity,
             &subject_key.to_spki_der(),
             &algid,
@@ -333,20 +334,20 @@ impl Certificate {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         sig_alg: SignatureAlgId,
-        issuer: &DistinguishedName,
-        subject: &DistinguishedName,
+        issuer: &dyn ToName,
+        subject: &dyn ToName,
         subject_key: &AnyPublicKey,
         validity: &Validity,
         serial: u64,
         extensions: &[Extension],
     ) -> Result<PreparedCertificate, Error> {
-        let subject_der = subject.to_der();
-        check_identity(issuer, &subject_der, serial, extensions)?;
+        let (issuer, subject) = (issuer.to_name()?, subject.to_name()?);
+        check_identity(&issuer, &subject, serial, extensions)?;
         let algid = sig_alg.algorithm_identifier();
         let tbs = build_tbs_raw(
             serial,
-            issuer,
-            &subject_der,
+            issuer.to_der(),
+            subject.to_der(),
             validity,
             &subject_key.to_spki_der(),
             &algid,
@@ -359,28 +360,28 @@ impl Certificate {
     /// carrying an arbitrary slice of v3 extensions.
     pub fn self_signed_with_extensions(
         signer: &CertSigner,
-        subject: &DistinguishedName,
+        subject: &dyn ToName,
         validity: &Validity,
         serial: u64,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
-        let key = signer.public_key();
-        Self::issue_with_extensions(signer, subject, subject, &key, validity, serial, extensions)
+        let (key, name) = (signer.public_key(), subject.to_name()?);
+        Self::issue_under(signer, &name, &name, &key, validity, serial, extensions)
     }
 
     /// Issues a self-signed certificate using `signer` for both the key and the
     /// signature (RSA, ECDSA or ML-DSA).
     pub fn self_signed_general(
         signer: &CertSigner,
-        subject: &DistinguishedName,
+        subject: &dyn ToName,
         validity: &Validity,
         serial: u64,
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
-        let key = signer.public_key();
+        let (key, name) = (signer.public_key(), subject.to_name()?);
         Self::issue_general(
-            signer, subject, subject, &key, validity, serial, is_ca, dns_names,
+            signer, &name, &name, &key, validity, serial, is_ca, dns_names,
         )
     }
 
@@ -388,26 +389,27 @@ impl Certificate {
     ///
     /// The CSR's self-signature is checked first; the new certificate takes its
     /// complete subject, public key, and `subjectAltName` dNSNames from the
-    /// request. The caller must authorize every requested subject attribute,
-    /// including those outside the [`DistinguishedName`] display subset.
+    /// request. The caller must authorize all of that: every one of the
+    /// [`Name::attributes`] of [`CertificationRequest::subject`] and of the
+    /// [`subject_alt_names`](CertificationRequest::subject_alt_names).
     pub fn issue_from_csr(
         signer: &CertSigner,
-        issuer: &DistinguishedName,
+        issuer: &dyn ToName,
         csr: &CertificationRequest,
         validity: &Validity,
         serial: u64,
         is_ca: bool,
     ) -> Result<Certificate, Error> {
         csr.verify_self_signed()?;
-        let subject = csr.subject_der()?;
+        let subject = csr.subject()?;
         let subject_key = csr.public_key()?;
         let sans = csr.subject_alt_names()?;
         let san_refs: Vec<&str> = sans.iter().map(alloc::string::String::as_str).collect();
-        let extensions = default_extensions(subject, is_ca, &san_refs);
-        Self::issue_with_subject(
+        let extensions = default_extensions(&subject, is_ca, &san_refs);
+        Self::issue_under(
             signer,
-            issuer,
-            subject,
+            &issuer.to_name()?,
+            &subject,
             &subject_key,
             validity,
             serial,
@@ -419,7 +421,7 @@ impl Certificate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::x509::Time;
+    use crate::x509::{DistinguishedName, Time};
 
     /// Both ways to a signature refuse what no verifier would take, and what
     /// they let through can be read.
@@ -467,6 +469,127 @@ mod tests {
         assert!(issue(&ca, &empty, 1, core::slice::from_ref(&san)).is_err());
         san.critical = true;
         issue(&ca, &empty, 1, core::slice::from_ref(&san)).unwrap();
+    }
+
+    /// A CA whose name this crate would not write itself keeps it in all that is
+    /// issued under what its certificate says, and verifiers find the CA and its
+    /// CRL by it.
+    #[test]
+    fn what_a_ca_issues_has_its_exact_name() {
+        use crate::der::{encode_string, encode_tlv, oid_tlv, tag};
+        use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore};
+        use crate::x509::{CrlBuilder, KeyUsageBits};
+        const LOCALITY: &[u64] = &[2, 5, 4, 7];
+        const SERIAL_NUMBER: &[u64] = &[2, 5, 4, 5];
+        let atv = |arcs: &[u64], tag, text: &str| {
+            encode_sequence(&[oid_tlv(arcs), encode_string(tag, text)].concat())
+        };
+        let rdn = |atvs: &[Vec<u8>]| encode_tlv(tag::SET, &atvs.concat());
+        let der = encode_sequence(
+            &[
+                rdn(&[atv(oid::COMMON_NAME, tag::PRINTABLE_STRING, "ca")]),
+                rdn(&[atv(oid::ORGANIZATIONAL_UNIT, tag::UTF8_STRING, "North")]),
+                rdn(&[
+                    atv(SERIAL_NUMBER, tag::PRINTABLE_STRING, "7"),
+                    atv(LOCALITY, tag::UTF8_STRING, "Oslo"),
+                ]),
+                rdn(&[atv(oid::ORGANIZATIONAL_UNIT, tag::UTF8_STRING, "South")]),
+            ]
+            .concat(),
+        );
+        let ca_key = crate::test_util::p384_key(b"exact ca");
+        let leaf_key = crate::test_util::p384_key(b"exact leaf");
+        let (ca, holder) = (CertSigner::Ecdsa(&ca_key), CertSigner::Ecdsa(&leaf_key));
+        let public = holder.public_key();
+        let from = Time::utc(2024, 1, 1, 0, 0, 0);
+        let until = Time::utc(2034, 1, 1, 0, 0, 0);
+        let validity = Validity::new(from.clone(), until.clone());
+        let written = Name::from_der(&der).unwrap();
+        let root =
+            Certificate::self_signed_general(&ca, &written, &validity, 1, true, &[]).unwrap();
+        let extended = Certificate::self_signed_with_extensions(
+            &ca,
+            &written,
+            &validity,
+            1,
+            &legacy_extensions(true, &[]),
+        )
+        .unwrap();
+        for cert in [&root, &extended] {
+            assert_eq!(cert.subject_der().unwrap(), der);
+            assert_eq!(cert.issuer_der().unwrap(), der);
+        }
+
+        let name = root.subject().unwrap();
+        let host = DistinguishedName::common_name("host.example");
+        let sans = ["host.example"];
+        let extensions = legacy_extensions(false, &sans);
+        let request = CertificationRequest::create(&holder, &host, &sans).unwrap();
+        let prepared = Certificate::prepare(
+            SignatureAlgId::EcdsaSha384,
+            &name,
+            &host,
+            &public,
+            &validity,
+            4,
+            &extensions,
+        )
+        .unwrap();
+        let signature = ca.sign(prepared.tbs()).unwrap();
+        let issued = [
+            Certificate::issue_general(&ca, &name, &host, &public, &validity, 2, false, &sans)
+                .unwrap(),
+            Certificate::issue_from_csr(&ca, &name, &request, &validity, 3, false).unwrap(),
+            prepared.finish(&signature),
+        ];
+        let mut roots = RootCertStore::new();
+        roots.add_der(root.to_der().to_vec()).unwrap();
+        let policy = CertificatePolicy::new(roots);
+        let now = Time::utc(2027, 1, 1, 0, 0, 0);
+        for (cert, serial) in issued.iter().zip(2..) {
+            assert_eq!(cert.issuer().unwrap(), name);
+            let chain = [cert.to_der().to_vec()];
+            policy.verify_server_path(&chain, &now).unwrap();
+
+            let mut list = CrlBuilder::new(&name, from.clone(), until.clone()).unwrap();
+            list.revoke(&[serial], from.clone(), None);
+            let list = list.sign(&ca).unwrap();
+            assert_eq!(list.issuer().unwrap(), name);
+            let mut lists = CrlStore::new();
+            lists.add(list).unwrap();
+            let refused = policy
+                .clone()
+                .with_crls(lists)
+                .verify_server_path(&chain, &now);
+            assert_eq!(
+                refused.unwrap_err().certificate().unwrap().reason(),
+                &CertificateReason::Revoked
+            );
+        }
+
+        // It holds as a subject, in a request and in extensions too.
+        let request = CertificationRequest::create(&holder, &name, &[]).unwrap();
+        assert_eq!(request.subject().unwrap(), name);
+        let exts = [
+            extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),
+            extension::subject_alt_name(&[GeneralName::DirectoryName(name.clone())]),
+        ];
+        let cert =
+            Certificate::issue_with_extensions(&ca, &host, &name, &public, &validity, 5, &exts)
+                .unwrap();
+        assert_eq!(cert.subject().unwrap(), name);
+        assert_eq!(
+            cert.subject_alt_directory_names().unwrap(),
+            core::slice::from_ref(&name)
+        );
+
+        // The same words written anew are another name, and nobody finds the CA.
+        let anew = DistinguishedName::common_name("ca").with_organizational_unit("South");
+        let astray =
+            Certificate::issue_general(&ca, &anew, &host, &public, &validity, 6, false, &sans)
+                .unwrap();
+        let chain = [astray.to_der().to_vec()];
+        assert!(policy.verify_server_path(&chain, &now).is_err());
     }
 
     /// A request that names its host in the SAN alone, as ACME clients write

@@ -233,7 +233,7 @@ impl Party {
         use crate::der::{encode_bit_string, encode_sequence};
         let tbs = crate::x509::cert::build_tbs_raw(
             serial,
-            &self.name,
+            &self.name.to_der(),
             &subject.name.to_der(),
             &validity(),
             &subject.spki(),

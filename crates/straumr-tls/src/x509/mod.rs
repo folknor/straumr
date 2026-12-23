@@ -33,8 +33,8 @@ pub use extension::{
     ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits,
     PolicyOid,
 };
-pub use name::DistinguishedName;
-pub(crate) use name::NameValue;
+pub use name::{DistinguishedName, Name, NameAttribute, NameValue, ToName};
+pub(crate) use name::{EMPTY_NAME, read_subject};
 pub use name_constraints::{
     DnsSubtree, EmailSubtree, GeneralNameForm, GeneralNameForms, HostSubtree, IpSubtree,
     NameConstraints, NameSubtrees,

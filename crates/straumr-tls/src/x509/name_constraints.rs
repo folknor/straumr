@@ -3,7 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{DistinguishedName, Error};
+use super::{Error, Name};
 use crate::der::{Reader, tag};
 
 /// GeneralName alternatives, including their required DER constructed bit.
@@ -197,14 +197,14 @@ pub struct NameSubtrees {
     pub ip: Vec<IpSubtree>,
     pub email: Vec<EmailSubtree>,
     pub uri: Vec<HostSubtree>,
-    /// directoryName subtrees as the raw DER `Name` TLV. A subtree matches
+    /// directoryName subtrees. A subtree matches
     /// a distinguished name when its RDN sequence is a prefix of the name's.
     /// Strings are compared without regard to string type, case and runs of
     /// whitespace (RFC 5280 §7.1), and an `x500UniqueIdentifier` that is a BIT
     /// STRING by its bits, unlike issuer and subject in chaining,
     /// which have to be the same bytes. An empty `Name` is a prefix of every
     /// name.
-    pub directory: Vec<Vec<u8>>,
+    pub directory: Vec<Name>,
     /// Forms whose presence in a subordinate certificate causes refusal.
     pub unsupported_forms: GeneralNameForms,
 }
@@ -287,9 +287,7 @@ pub(super) fn directory_name_tlv(value: &[u8]) -> Result<&[u8], Error> {
     let mut r = Reader::new(value);
     let name = r.read_element()?;
     r.finish()?;
-    let mut nr = Reader::new(name);
-    DistinguishedName::decode(&mut nr)?;
-    nr.finish()?;
+    Name::skip(&mut Reader::new(name))?;
     Ok(name)
 }
 
@@ -336,7 +334,7 @@ pub(super) fn parse_subtrees(body: &[u8], out: &mut NameSubtrees) -> Result<(), 
             // RDNSequence so the RDN-prefix matcher never meets bytes it
             // cannot split; an empty Name is legal (it is a prefix of every
             // name, so it permits / excludes all distinguished names).
-            Form::Directory => out.directory.push(directory_name_tlv(value)?.to_vec()),
+            Form::Directory => out.directory.push(Name::from_der(value)?),
             // uniformResourceIdentifier [6] IMPLICIT IA5String → primitive
             // context 0x86. Constrains the host part of a URI (RFC 5280
             // §4.2.1.10).

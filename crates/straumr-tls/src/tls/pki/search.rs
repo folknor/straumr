@@ -1410,6 +1410,7 @@ mod tests {
                 Time::utc(2025, 1, 1, 0, 0, 0),
                 Time::utc(2099, 1, 1, 0, 0, 0),
             )
+            .unwrap()
             .sign(&crate::x509::CertSigner::Ecdsa(&issuer.key))
             .unwrap();
             let mut crls = CrlStore::new();

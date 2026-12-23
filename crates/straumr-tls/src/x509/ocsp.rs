@@ -1925,7 +1925,9 @@ mod tests {
             (issuer.subject().unwrap(), Ku::DIGITAL_SIGNATURE, true),
             (issuer.subject().unwrap(), Ku::KEY_ENCIPHERMENT, false),
             (
-                DistinguishedName::common_name("another CA"),
+                DistinguishedName::common_name("another CA")
+                    .to_name()
+                    .unwrap(),
                 Ku::DIGITAL_SIGNATURE,
                 false,
             ),

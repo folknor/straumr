@@ -1,7 +1,9 @@
 //! Strict decoding for path validation. Borrow signed bytes and identities
 //! from the input so signature checks and name linking never re-encode them.
 use super::*;
-use crate::x509::{AnyPublicKey, SerialNumber, SignatureAlgorithmIdentifier};
+use crate::x509::{
+    AnyPublicKey, EMPTY_NAME, SerialNumber, SignatureAlgorithmIdentifier, read_subject,
+};
 
 #[derive(Debug)]
 pub(crate) struct ParsedCert<'a> {
@@ -56,7 +58,6 @@ impl<'a> Frame<'a> {
         der: &'a [u8],
         mut extension: impl FnMut(&[u64], bool, &'a [u8]) -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        const EMPTY_NAME: [u8; 2] = [0x30, 0];
         let Parts {
             tbs,
             sig_algid,
@@ -72,16 +73,13 @@ impl<'a> Frame<'a> {
         read_opaque_algorithm(&mut algorithm)?;
         algorithm.finish()?;
         let issuer = seq.read_element()?;
-        DistinguishedName::skip(&mut Reader::new(issuer))?;
+        Name::skip(&mut Reader::new(issuer))?;
         let validity = Validity::decode(&mut seq)?;
         if issuer == EMPTY_NAME || !validity.is_ordered() {
             return Err(Error::Malformed);
         }
         let subject = seq.read_element()?;
-        let mut subject_emails = Vec::new();
-        let name = DistinguishedName::decode_with_emails(&mut Reader::new(subject), |s| {
-            subject_emails.push(String::from(s));
-        })?;
+        let (common_name, subject_emails) = read_subject(&mut Reader::new(subject))?;
         let spki = seq.read_element()?;
         let mut key = Reader::new(spki).read_sequence()?;
         read_opaque_algorithm(&mut key)?;
@@ -106,7 +104,7 @@ impl<'a> Frame<'a> {
             issuer,
             validity,
             subject,
-            common_name: name.common_name,
+            common_name,
             subject_emails,
             spki,
         })

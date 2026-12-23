@@ -8,9 +8,7 @@ use crate::der::{Reader, is_canonical_bit_string, parse_oid, pem_decode, pem_enc
 use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{ExtendedKeyUsage, Extension, KeyUsage, KeyUsageBits};
 use crate::x509::name_constraints::{directory_name_tlv, ia5_name, parse_name_constraints};
-use crate::x509::{
-    DistinguishedName, Error, KeyPurpose, NameConstraints, ParseLimit, PolicyOid, Validity, oid,
-};
+use crate::x509::{Error, KeyPurpose, Name, NameConstraints, ParseLimit, PolicyOid, Validity, oid};
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 
 mod checked;
@@ -188,9 +186,9 @@ impl Certificate {
     }
 
     /// The certificate issuer.
-    pub fn issuer(&self) -> Result<DistinguishedName, Error> {
+    pub fn issuer(&self) -> Result<Name, Error> {
         let mut seq = self.tbs_after_algid()?;
-        DistinguishedName::decode(&mut seq)
+        Name::decode(&mut seq)
     }
 
     /// The raw DER bytes of the certificate's `issuer` field - the full
@@ -210,11 +208,11 @@ impl Certificate {
     }
 
     /// The certificate subject.
-    pub fn subject(&self) -> Result<DistinguishedName, Error> {
+    pub fn subject(&self) -> Result<Name, Error> {
         let mut seq = self.tbs_after_algid()?;
-        DistinguishedName::decode(&mut seq)?; // issuer
+        Name::skip(&mut seq)?; // issuer
         Validity::decode(&mut seq)?; // validity
-        DistinguishedName::decode(&mut seq)
+        Name::decode(&mut seq)
     }
 
     /// The raw DER bytes of the certificate's `subject` field - the full
@@ -305,9 +303,9 @@ impl Certificate {
     /// `--pinnedpubkey sha256//...`, which pins `SHA-256(SPKI)`).
     pub fn spki_der(&self) -> Result<&[u8], Error> {
         let mut seq = self.tbs_after_algid()?;
-        DistinguishedName::decode(&mut seq)?; // issuer
+        Name::skip(&mut seq)?; // issuer
         Validity::decode(&mut seq)?; // validity
-        DistinguishedName::decode(&mut seq)?; // subject
+        Name::skip(&mut seq)?; // subject
         Ok(seq.read_element()?) // full SubjectPublicKeyInfo TLV
     }
 
@@ -319,9 +317,9 @@ impl Certificate {
     /// unused-bits octets.
     pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
         let mut seq = self.tbs_after_algid()?;
-        DistinguishedName::decode(&mut seq)?; // issuer
+        Name::skip(&mut seq)?; // issuer
         Validity::decode(&mut seq)?; // validity
-        DistinguishedName::decode(&mut seq)?; // subject
+        Name::skip(&mut seq)?; // subject
         let spki = seq.read_element()?; // full SubjectPublicKeyInfo TLV
         let mut spki_r = Reader::new(spki);
         let mut spki_seq = spki_r.read_sequence()?;
@@ -404,7 +402,7 @@ impl Certificate {
     /// The certificate's validity period (`notBefore` / `notAfter`).
     pub fn validity(&self) -> Result<Validity, Error> {
         let mut seq = self.tbs_after_algid()?;
-        DistinguishedName::decode(&mut seq)?; // issuer
+        Name::skip(&mut seq)?; // issuer
         Validity::decode(&mut seq)
     }
 
@@ -505,13 +503,13 @@ impl Certificate {
     /// DER `Name` TLVs, or an empty list if the certificate has no such
     /// extension. Each entry must decode as an `RDNSequence`, else the
     /// certificate is `Malformed`.
-    pub fn subject_alt_directory_names(&self) -> Result<Vec<Vec<u8>>, Error> {
+    pub fn subject_alt_directory_names(&self) -> Result<Vec<Name>, Error> {
         let mut out = Vec::new();
         self.walk_extensions(|id, _critical, value| {
             if id == oid::SUBJECT_ALT_NAME {
                 walk_general_names(value, |t, v| {
                     if t == Form::Directory {
-                        out.push(directory_name_tlv(v)?.to_vec());
+                        out.push(Name::from_der(v)?);
                     }
                     Ok(())
                 })?;
@@ -766,12 +764,12 @@ impl Certificate {
         let version = self.version()?;
 
         let mut seq = self.tbs_after_algid()?;
-        // The names are validated exactly as `DistinguishedName::decode`
+        // The names are validated exactly as `Name::from_der`
         // would, without building their strings: every extension accessor
         // must still reject a certificate with a malformed issuer/subject.
-        DistinguishedName::skip(&mut seq)?; // issuer
+        Name::skip(&mut seq)?; // issuer
         Validity::decode(&mut seq)?; // validity
-        DistinguishedName::skip(&mut seq)?; // subject
+        Name::skip(&mut seq)?; // subject
         seq.read_element()?; // subjectPublicKeyInfo
 
         Self::read_extensions(seq, version, f)
@@ -1324,8 +1322,8 @@ mod tests {
     use crate::x509::cert::build_tbs_raw;
     use crate::x509::name_constraints::{self, NameSubtrees};
     use crate::x509::{
-        AnyPrivateKey, AnyPublicKey, DnsSubtree, EmailSubtree, GeneralName, HostSubtree, IpSubtree,
-        algorithm_identifier,
+        AnyPrivateKey, AnyPublicKey, DistinguishedName, DnsSubtree, EmailSubtree, GeneralName,
+        HostSubtree, IpSubtree, algorithm_identifier,
     };
     use crate::x509::{cert::CaRole, extension};
     use alloc::vec;
@@ -1490,8 +1488,8 @@ tvee2FY=\n\
         assert_eq!(Certificate::from_pem(&pem).unwrap(), cert);
 
         // Fields parse back.
-        assert_eq!(cert.subject().unwrap(), name);
-        assert_eq!(cert.issuer().unwrap(), name);
+        assert_eq!(cert.subject().unwrap(), name.to_name().unwrap());
+        assert_eq!(cert.issuer().unwrap(), name.to_name().unwrap());
         let parsed_key = cert.subject_public_key().unwrap();
         assert!(cert.subject_public_key_matches(&rsa_any(&key)).unwrap());
 
@@ -1521,8 +1519,8 @@ tvee2FY=\n\
         )
         .unwrap();
 
-        assert_eq!(leaf.subject().unwrap(), leaf_name);
-        assert_eq!(leaf.issuer().unwrap(), ca_name);
+        assert_eq!(leaf.subject().unwrap(), leaf_name.to_name().unwrap());
+        assert_eq!(leaf.issuer().unwrap(), ca_name.to_name().unwrap());
         // Verifies under the CA key, not under the leaf's own key.
         leaf.verify_signature_with(&rsa_any(&ca_key)).unwrap();
         assert!(leaf.verify_signature_with(&rsa_any(&leaf_key)).is_err());
@@ -1569,6 +1567,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             cert.subject().unwrap(),
             // The fixture predates the rename; its signed subject is fixed.
             DistinguishedName::common_name("purecrypto ec test")
+                .to_name()
+                .unwrap()
         );
         let key = cert.subject_public_key().unwrap();
         assert!(matches!(key, crate::x509::AnyPublicKey::Ecdsa(_)));
@@ -1589,8 +1589,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let cert =
             Certificate::self_signed_general(&signer, &name, &validity(), 1, true, &[]).unwrap();
 
-        assert_eq!(cert.subject().unwrap(), name);
-        assert_eq!(cert.issuer().unwrap(), name);
+        assert_eq!(cert.subject().unwrap(), name.to_name().unwrap());
+        assert_eq!(cert.issuer().unwrap(), name.to_name().unwrap());
         // The ecdsa-with-SHA256 self-signature verifies under the embedded key.
         let key = cert.subject_public_key().unwrap();
         assert!(matches!(key, crate::x509::AnyPublicKey::Ecdsa(_)));
@@ -1820,8 +1820,16 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             let key = rsa_test_key_a();
             let name = DistinguishedName::common_name("pss");
             let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
-            let tbs =
-                build_tbs_raw(1, &name, &name.to_der(), validity, &spki, &algorithm, &[]).unwrap();
+            let tbs = build_tbs_raw(
+                1,
+                &name.to_der(),
+                &name.to_der(),
+                validity,
+                &spki,
+                &algorithm,
+                &[],
+            )
+            .unwrap();
             let der = [tbs, algorithm.clone(), encode_bit_string(&[1])].concat();
             Certificate::from_der(encode_sequence(&der)).unwrap()
         };
@@ -1853,7 +1861,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
         let tbs = build_tbs_raw(
             1,
-            &name,
+            &name.to_der(),
             &name.to_der(),
             &validity(),
             &spki,
@@ -2130,6 +2138,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             assert_eq!(
                 cert.subject().unwrap(),
                 DistinguishedName::common_name("pss params")
+                    .to_name()
+                    .unwrap()
             );
         }
     }
@@ -3281,7 +3291,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             out.dns,
             alloc::vec![DnsSubtree::Domain("example.com".into())]
         );
-        assert_eq!(out.directory, alloc::vec![name]);
+        assert_eq!(out.directory, [Name::from_der(&name).unwrap()]);
         assert_eq!(
             out.uri,
             alloc::vec![HostSubtree::Exact("host.example".into())]
@@ -3327,7 +3337,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             &mut out,
         )
         .unwrap();
-        assert_eq!(out.directory, alloc::vec![encode_sequence(&[])]);
+        assert!(matches!(&out.directory[..], [name] if name.is_empty()));
     }
 
     /// RFC 5280 §4.2.1.10: `minimum` MUST be 0 and `maximum` MUST be absent.
@@ -3444,7 +3454,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                 GeneralName::Dns("host.example".into()),
                 GeneralName::Email("a@example.com".into()),
                 GeneralName::Uri("https://example.com/".into()),
-                GeneralName::DirectoryName(dn.clone()),
+                GeneralName::DirectoryName(dn.to_name().unwrap()),
                 GeneralName::IpV4([10, 0, 0, 1]),
             ])],
         );
@@ -3462,7 +3472,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         );
         assert_eq!(
             cert.subject_alt_directory_names().unwrap(),
-            vec![dn.to_der()]
+            vec![dn.to_name().unwrap()]
         );
         assert_eq!(
             cert.subject_alt_name_forms().unwrap(),
@@ -3480,7 +3490,13 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         assert_eq!(san.ips, cert.subject_alt_ips().unwrap());
         assert_eq!(san.emails, cert.subject_alt_emails().unwrap());
         assert_eq!(san.uris, cert.subject_alt_uris().unwrap());
-        assert_eq!(san.directory, cert.subject_alt_directory_names().unwrap());
+        let directory = cert.subject_alt_directory_names().unwrap();
+        assert!(
+            san.directory
+                .iter()
+                .copied()
+                .eq(directory.iter().map(Name::to_der))
+        );
         // No SAN at all: empty everything, zero mask.
         let bare =
             forge_cert_with_version_and_exts(2, &[extension::basic_constraints(false, None)]);

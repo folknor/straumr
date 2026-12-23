@@ -223,7 +223,7 @@ fn enforce_constraints_on_cert(
             return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
         if ex.directory.iter().any(|base| {
-            let base = dn_rdns(base);
+            let base = dn_rdns(base.to_der());
             directories()
                 .iter()
                 .any(|name| in_directory(name, &base, true))
@@ -264,7 +264,7 @@ fn enforce_constraints_on_cert(
             return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
         if !pm.directory.is_empty() {
-            let bases: Vec<_> = pm.directory.iter().map(|b| dn_rdns(b)).collect();
+            let bases: Vec<_> = pm.directory.iter().map(|b| dn_rdns(b.to_der())).collect();
             if !directories()
                 .iter()
                 .all(|name| bases.iter().any(|base| in_directory(name, base, false)))
@@ -1994,7 +1994,9 @@ mod tests {
         crate::x509::GeneralName::DirectoryName(
             DistinguishedName::new()
                 .with_country("US")
-                .with_organization("Corp"),
+                .with_organization("Corp")
+                .to_name()
+                .unwrap(),
         )
     }
 
@@ -2382,7 +2384,7 @@ mod tests {
             let algorithm = signer.algorithm_identifier();
             let tbs = build_tbs_raw(
                 3,
-                &int_name,
+                &int_name.to_der(),
                 &subject,
                 &validity(),
                 leaf.spki_der().unwrap(),
@@ -2854,7 +2856,9 @@ mod tests {
             DistinguishedName::new()
                 .with_country("US")
                 .with_organization("Corp")
-                .with_organizational_unit("Blocked"),
+                .with_organizational_unit("Blocked")
+                .to_name()
+                .unwrap(),
         );
         let nc = || nc_ext(&[], core::slice::from_ref(&blocked), true);
         let san = [Dns("host.example".into())];
@@ -2884,9 +2888,11 @@ mod tests {
         let other = DirectoryName(
             DistinguishedName::common_name("alias")
                 .with_country("US")
-                .with_organization("Other"),
+                .with_organization("Other")
+                .to_name()
+                .unwrap(),
         );
-        let alias = DirectoryName(corp_dn("alias"));
+        let alias = DirectoryName(corp_dn("alias").to_name().unwrap());
         leaf_under(
             nc(),
             &corp_dn("host.example"),
@@ -2906,7 +2912,10 @@ mod tests {
             why(leaf_under(
                 ex,
                 &DistinguishedName::common_name("host.example"),
-                &[Dns("host.example".into()), DirectoryName(corp_dn("alias"))]
+                &[
+                    Dns("host.example".into()),
+                    DirectoryName(corp_dn("alias").to_name().unwrap())
+                ]
             )),
             Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
         );
@@ -2919,7 +2928,7 @@ mod tests {
     fn nc_directory_name_empty_subtree_and_empty_subject() {
         use crate::x509::GeneralName::{DirectoryName, Dns};
         let san = [Dns("host.example".into())];
-        let empty = || DirectoryName(DistinguishedName::new());
+        let empty = || DirectoryName(DistinguishedName::new().to_name().unwrap());
         leaf_under(
             nc_ext(&[empty()], &[], true),
             &corp_dn("host.example"),

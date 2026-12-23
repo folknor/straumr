@@ -1050,6 +1050,7 @@ mod ocsp_tests {
             .sign(&root)
             .unwrap();
         let clean = CrlBuilder::new(&name, now(), Time::utc(2099, 1, 1, 0, 0, 0))
+            .unwrap()
             .sign(&root)
             .unwrap();
         let limit = Err(refused(Reason::Limit(PathLimit::Signatures)));
@@ -1083,6 +1084,7 @@ mod ocsp_tests {
             now(),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
+        .unwrap()
         .sign(&CertSigner::Rsa(&p.root_key))
         .unwrap();
         let try_later = [0x30, 3, 0x0a, 1, 3];
@@ -1163,7 +1165,7 @@ mod ocsp_tests {
             .to_vec()
         };
         let crl = |revoked: &[u8], signer: &CertSigner<'_>, next: Time| {
-            let mut b = CrlBuilder::new(&root_name, Time::utc(2026, 1, 1, 0, 0, 0), next);
+            let mut b = CrlBuilder::new(&root_name, Time::utc(2026, 1, 1, 0, 0, 0), next).unwrap();
             if !revoked.is_empty() {
                 b.revoke(revoked, Time::utc(2026, 2, 1, 0, 0, 0), None);
             }
@@ -1264,7 +1266,8 @@ mod tests {
             &ca_name,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.revoke(&[42], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&signer).unwrap();
         let mut crls = CrlStore::new();
@@ -1346,7 +1349,7 @@ mod tests {
         ] {
             let issuer_name = DistinguishedName::common_name(issuer);
             let mut list =
-                CrlBuilder::new(&issuer_name, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
+                CrlBuilder::new(&issuer_name, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
             list.revoke(&[serial], now.clone(), None);
             let mut crls = CrlStore::new();
             crls.add(list.sign(signer).unwrap()).unwrap();
@@ -1389,7 +1392,8 @@ mod tests {
         let later = Time::utc(2027, 1, 1, 0, 0, 0);
         let (ca, other) = (CertSigner::Rsa(&ca_key), CertSigner::Rsa(&other_key));
         let build = |serial: u8, from: &Time| {
-            let mut list = CrlBuilder::new(&ca_name, from.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
+            let mut list =
+                CrlBuilder::new(&ca_name, from.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
             list.revoke(&[serial], now.clone(), None);
             list
         };
@@ -1470,7 +1474,8 @@ mod tests {
             &ca_name,
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2024, 12, 31, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.revoke(&[7], Time::utc(2024, 6, 1, 0, 0, 0), None);
         let crl = b.sign(&signer).unwrap();
         let mut crls = CrlStore::new();
@@ -1548,7 +1553,8 @@ mod tests {
             &ca_name,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.revoke(&[55], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&bogus_signer).unwrap();
         let mut crls = CrlStore::new();
@@ -1654,7 +1660,8 @@ mod tests {
             &int_name,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         let crl = b.sign(&int_signer).unwrap();
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
@@ -1765,7 +1772,8 @@ mod tests {
             &int_name,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.revoke(&[77], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&int_signer).unwrap();
         let mut crls = CrlStore::new();
@@ -1845,7 +1853,8 @@ mod tests {
                 &root_name,
                 Time::utc(2026, 1, 1, 0, 0, 0),
                 Time::utc(2099, 1, 1, 0, 0, 0),
-            );
+            )
+            .unwrap();
             b.revoke(&[serial], Time::utc(2026, 1, 2, 0, 0, 0), None);
             b.sign(&junk_signer).unwrap().to_der().to_vec()
         };
@@ -1854,7 +1863,8 @@ mod tests {
             &root_name,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         real.revoke(&[77], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let real = real.sign(&root_signer).unwrap().to_der().to_vec();
 
@@ -1984,7 +1994,7 @@ mod tests {
             };
             for revoked in [false, true] {
                 let mut list =
-                    CrlBuilder::new(&name, since.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
+                    CrlBuilder::new(&name, since.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
                 list.revoke(&[if revoked { 7 } else { 8 }], since.clone(), None);
                 let mut crls = CrlStore::new();
                 crls.add(list.sign(&signer).unwrap()).unwrap();

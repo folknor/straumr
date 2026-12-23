@@ -169,7 +169,7 @@ mod tests {
         fn crl(&self, revoked: Option<u8>) -> Vec<u8> {
             let since = Time::utc(2025, 1, 1, 0, 0, 0);
             let mut list =
-                CrlBuilder::new(&self.name, since.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
+                CrlBuilder::new(&self.name, since.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
             if let Some(serial) = revoked {
                 list.revoke(&[serial], since, None);
             }

@@ -1,4 +1,4 @@
-//! X.509 distinguished names (a small, common subset of RDNSequence).
+//! X.509 names (`Name`, an RDNSequence).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -9,13 +9,168 @@ use crate::der::{
     parse_oid, tag,
 };
 
-/// A distinguished name with the most common attributes. Encodes/decodes as an
-/// X.501 `RDNSequence` (one single-valued RDN per present attribute).
+/// The name of a subject or an issuer, exactly as it is encoded.
 ///
-/// Read from a certificate, a request or a CRL it is a view that leaves out
-/// every other attribute. Such a name is refused as [`Error::UnsupportedName`]
-/// if an attribute not listed here has a value that is no string, but for an
-/// `x500UniqueIdentifier`, which can be a BIT STRING.
+/// Certificates, requests and CRLs give their names as this type and are made
+/// from it, so the subject of a CA is the very name that what it issues has as
+/// its issuer. Two are equal if their encodings are, which is how a certificate
+/// is linked to its issuer: the same text in another string type is another name.
+///
+/// One that exists can be read. A name is refused as [`Error::UnsupportedName`]
+/// if it has an attribute whose value is no string, but for an
+/// `x500UniqueIdentifier`, which can be a BIT STRING. It can be empty.
+///
+/// To write a new one from its common parts, use [`DistinguishedName`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Name {
+    der: Vec<u8>,
+}
+
+impl Name {
+    /// Reads one DER `Name` with nothing after it.
+    pub fn from_der(der: &[u8]) -> Result<Self, Error> {
+        let mut reader = Reader::new(der);
+        Self::skip(&mut reader)?;
+        reader.finish()?;
+        Ok(Self { der: der.to_vec() })
+    }
+
+    /// Reads the `Name` that comes next in `reader`.
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self, Error> {
+        Self::from_der(reader.read_element()?)
+    }
+
+    /// Reads past one `Name` with the checks of [`Self::from_der`], for whoever
+    /// only has to refuse a malformed one.
+    pub(crate) fn skip(reader: &mut Reader<'_>) -> Result<(), Error> {
+        walk(reader, |_, _| Ok(()))
+    }
+
+    /// The DER encoding.
+    pub fn to_der(&self) -> &[u8] {
+        &self.der
+    }
+
+    /// Whether it has no attributes at all.
+    pub fn is_empty(&self) -> bool {
+        self.der == EMPTY_NAME
+    }
+
+    /// Its relative distinguished names in order, each with all of its
+    /// attributes. Nearly always that is one.
+    pub fn rdns(&self) -> impl Iterator<Item = Vec<NameAttribute<'_>>> {
+        let mut rdns: Vec<Vec<NameAttribute<'_>>> = Vec::new();
+        walk(&mut Reader::new(&self.der), |rdn, attribute| {
+            if rdn == rdns.len() {
+                rdns.push(Vec::new());
+            }
+            rdns[rdn].push(attribute);
+            Ok(())
+        })
+        .expect("a name is read when it is made");
+        rdns.into_iter()
+    }
+
+    /// Every attribute in order, whichever relative distinguished name it is
+    /// in; [`rdns`](Self::rdns) keeps them apart. A type can come more than
+    /// once, and whoever authorizes the name authorizes all of them.
+    pub fn attributes(&self) -> impl Iterator<Item = NameAttribute<'_>> {
+        self.rdns().flatten()
+    }
+}
+
+/// The attributes by relative distinguished name, with their types as numbers.
+impl core::fmt::Debug for Name {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.rdns()).finish()
+    }
+}
+
+/// The DER of a name without attributes.
+pub(crate) const EMPTY_NAME: [u8; 2] = [0x30, 0];
+
+/// One attribute of a [`Name`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct NameAttribute<'a> {
+    arcs: Vec<u64>,
+    kind: ValueKind,
+    tag: u8,
+    contents: &'a [u8],
+    value_der: &'a [u8],
+}
+
+impl<'a> NameAttribute<'a> {
+    /// The object identifier of its type, such as
+    /// [`oid::COMMON_NAME`](super::oid::COMMON_NAME).
+    pub fn arcs(&self) -> &[u64] {
+        &self.arcs
+    }
+
+    /// The ASN.1 tag of its value, which says what string type it is.
+    pub fn tag(&self) -> u8 {
+        self.tag
+    }
+
+    /// Its value as it is encoded, tag and length included.
+    pub fn value_der(&self) -> &'a [u8] {
+        self.value_der
+    }
+
+    /// Its value.
+    pub fn value(&self) -> NameValue<'a> {
+        NameValue::read(self.kind, self.tag, self.contents)
+            .expect("the value is checked when the name is read")
+    }
+}
+
+impl core::fmt::Debug for NameAttribute<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (i, arc) in self.arcs.iter().enumerate() {
+            write!(f, "{}{arc}", if i == 0 { "" } else { "." })?;
+        }
+        write!(f, "={:?}", self.value())
+    }
+}
+
+/// What can be given as the name of a subject or an issuer: a [`Name`], which is
+/// used as it is, or a [`DistinguishedName`] to write one from.
+pub trait ToName: sealed::Sealed {
+    /// The name. It fails for a [`DistinguishedName`] with a character that its
+    /// attribute cannot hold.
+    fn to_name(&self) -> Result<Name, Error>;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::Name {}
+    impl Sealed for super::DistinguishedName {}
+    impl<T: Sealed + ?Sized> Sealed for &T {}
+}
+
+impl ToName for Name {
+    fn to_name(&self) -> Result<Name, Error> {
+        Ok(self.clone())
+    }
+}
+
+impl ToName for DistinguishedName {
+    fn to_name(&self) -> Result<Name, Error> {
+        DistinguishedName::to_name(self)
+    }
+}
+
+impl<T: ToName + ?Sized> ToName for &T {
+    fn to_name(&self) -> Result<Name, Error> {
+        (**self).to_name()
+    }
+}
+
+/// The common parts of a new name, to write a [`Name`] from. Each takes a
+/// relative distinguished name of its own, in the order of the fields here.
+///
+/// Nothing that is read is given as this type, and there is no way to it from a
+/// [`Name`]: what these fields leave out would be missing from the name that is
+/// written again, and that would be the name of somebody else.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DistinguishedName {
     /// `countryName` (C).
@@ -69,7 +224,14 @@ impl DistinguishedName {
         self
     }
 
-    /// Encodes the name as a DER `RDNSequence` (`SEQUENCE OF RelativeDistinguishedName`).
+    /// The name with these attributes. It fails for one that no reader would
+    /// take: a control character, or one beyond ASCII in the country or the
+    /// e-mail address.
+    pub fn to_name(&self) -> Result<Name, Error> {
+        Name::from_der(&self.to_der())
+    }
+
+    /// The DER of it, whether or not it can be read again.
     pub(crate) fn to_der(&self) -> Vec<u8> {
         let mut rdns = Vec::new();
         // Conventional ordering: C, O, OU, CN.
@@ -90,62 +252,38 @@ impl DistinguishedName {
         }
         encode_sequence(&rdns)
     }
-
-    /// [`Self::to_der`] for a name that is going to be signed. Readers refuse
-    /// some that the fields can hold, this crate's own among them: a control
-    /// character, or one beyond ASCII in the country or the e-mail address.
-    pub(crate) fn to_signable_der(&self) -> Result<Vec<u8>, Error> {
-        let der = self.to_der();
-        Self::skip(&mut Reader::new(&der))?;
-        Ok(der)
-    }
-
-    /// Reads one `Name` (`RDNSequence`) from `reader`.
-    pub(crate) fn decode(reader: &mut Reader) -> Result<Self, Error> {
-        Self::decode_with_emails(reader, |_| {})
-    }
-
-    /// A constrained subject needs every emailAddress, including ones
-    /// overwritten in the single display field.
-    pub(crate) fn decode_with_emails(
-        reader: &mut Reader,
-        mut email: impl FnMut(&str),
-    ) -> Result<Self, Error> {
-        let mut dn = DistinguishedName::default();
-        walk(reader, |oid, tag, value| {
-            let field = match oid {
-                oid::COMMON_NAME => &mut dn.common_name,
-                oid::ORGANIZATION => &mut dn.organization,
-                oid::ORGANIZATIONAL_UNIT => &mut dn.organizational_unit,
-                oid::COUNTRY => &mut dn.country,
-                oid::EMAIL_ADDRESS => &mut dn.email_address,
-                // Not shown.
-                _ => return Ok(()),
-            };
-            let text = decode_directory_string(tag, value)?;
-            if oid == oid::EMAIL_ADDRESS {
-                email(&text);
-            }
-            *field = Some(text);
-            Ok(())
-        })?;
-        Ok(dn)
-    }
-
-    /// Reads past one `Name` with the checks of [`Self::decode`], for whoever
-    /// only has to refuse a malformed one.
-    pub(crate) fn skip(reader: &mut Reader) -> Result<(), Error> {
-        walk(reader, |_, _, _| Ok(()))
-    }
 }
 
-/// Reads one `Name` and hands the type, tag and contents of each attribute to
-/// `f` once they are checked.
-fn walk(
-    reader: &mut Reader,
-    mut f: impl FnMut(&[u64], u8, &[u8]) -> Result<(), Error>,
+/// The last common name of the subject that comes next in `reader`, and every
+/// `emailAddress` in it: a name constraint applies to all of them.
+pub(crate) fn read_subject(
+    reader: &mut Reader<'_>,
+) -> Result<(Option<String>, Vec<String>), Error> {
+    let mut common_name = None;
+    let mut emails = Vec::new();
+    walk(reader, |_, attribute| {
+        match attribute.arcs() {
+            oid::COMMON_NAME => {
+                common_name = Some(decode_directory_string(attribute.tag, attribute.contents)?);
+            }
+            oid::EMAIL_ADDRESS => {
+                emails.push(decode_directory_string(attribute.tag, attribute.contents)?);
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok((common_name, emails))
+}
+
+/// Reads one `Name` and hands each attribute to `f` once it is checked, with the
+/// number of the relative distinguished name that it is in.
+fn walk<'a>(
+    reader: &mut Reader<'a>,
+    mut f: impl FnMut(usize, NameAttribute<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut seq = reader.read_sequence()?;
+    let mut rdn = 0;
     while !seq.is_empty() {
         // RelativeDistinguishedName ::= SET SIZE (1..MAX) OF
         // AttributeTypeAndValue. Every one of them counts: dropping some would
@@ -156,17 +294,29 @@ fn walk(
         }
         while !set.is_empty() {
             let mut atv = set.read_sequence()?;
-            let oid = parse_oid(atv.read_oid()?)?;
-            let (tag, value) = atv.read_any()?;
+            let arcs = parse_oid(atv.read_oid()?)?;
+            let value_der = atv.read_element()?;
             // Strict DER: exactly `SEQUENCE { type, value }`.
             atv.finish()?;
-            match ValueKind::of(&oid, tag)? {
-                ValueKind::Text => check_text(tag, value)?,
-                ValueKind::Bits if is_canonical_bit_string(value) => {}
+            let (tag, contents) = Reader::new(value_der).read_any()?;
+            let kind = ValueKind::of(&arcs, tag)?;
+            match kind {
+                ValueKind::Text => check_text(tag, contents)?,
+                ValueKind::Bits if is_canonical_bit_string(contents) => {}
                 ValueKind::Bits => return Err(Error::Malformed),
             }
-            f(&oid, tag, value)?;
+            f(
+                rdn,
+                NameAttribute {
+                    arcs,
+                    kind,
+                    tag,
+                    contents,
+                    value_der,
+                },
+            )?;
         }
+        rdn += 1;
     }
     Ok(())
 }
@@ -201,7 +351,7 @@ fn check_text(tag: u8, value: &[u8]) -> Result<(), Error> {
 /// for which DER has one encoding. Some issuers put a string there, which
 /// is text then. Of any other type it is not known, and passing over the
 /// value could miss a CRL.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ValueKind {
     Text,
     Bits,
@@ -234,30 +384,29 @@ impl ValueKind {
     }
 }
 
-/// An attribute value to compare with others of its attribute.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum NameValue<'a> {
+/// The value of a [`NameAttribute`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NameValue<'a> {
+    /// A string, whichever type it is encoded in. A TeletexString is taken for
+    /// Latin-1.
     Text(String),
-    /// The contents of a BIT STRING, unused bits included.
+    /// The contents of a BIT STRING, the first octet of which is the number of
+    /// unused bits at the end.
     Bits(&'a [u8]),
 }
 
 impl<'a> NameValue<'a> {
     pub(crate) fn decode(oid: &[u8], tag: u8, value: &'a [u8]) -> Result<Self, Error> {
-        Ok(match ValueKind::of(&parse_oid(oid)?, tag)? {
+        Self::read(ValueKind::of(&parse_oid(oid)?, tag)?, tag, value)
+    }
+
+    fn read(kind: ValueKind, tag: u8, value: &'a [u8]) -> Result<Self, Error> {
+        Ok(match kind {
             ValueKind::Text => Self::Text(decode_directory_string(tag, value)?),
             ValueKind::Bits => Self::Bits(value),
         })
     }
-}
-
-#[cfg(test)]
-fn email_addresses_in_name(name_der: &[u8]) -> Result<Vec<String>, Error> {
-    let mut out = Vec::new();
-    let mut reader = Reader::new(name_der);
-    DistinguishedName::decode_with_emails(&mut reader, |s| out.push(String::from(s)))?;
-    reader.finish()?;
-    Ok(out)
 }
 
 /// `TeletexString` / `T61String` tag.
@@ -343,11 +492,25 @@ fn rdn(attr_oid: &[u64], value_tag: u8, value: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// `skip` accepts exactly the names `decode` accepts and consumes the
-    /// same bytes: checked on hand-built names in every string type, then on
-    /// every single-byte corruption of them and a random multi-byte sweep.
+    fn decode(reader: &mut Reader<'_>) -> Result<Name, Error> {
+        Name::decode(reader)
+    }
+
+    /// The text of the last attribute of this type.
+    fn last(name: &Name, arcs: &[u64]) -> Option<String> {
+        let of_type = |a: &NameAttribute<'_>| a.arcs() == arcs;
+        match name.attributes().filter(of_type).last()?.value() {
+            NameValue::Text(text) => Some(text),
+            NameValue::Bits(_) => None,
+        }
+    }
+
+    /// Every reader accepts the same names and consumes the same bytes, and all
+    /// of a name that was read can be listed: checked on hand-built names in
+    /// every string type, then on every single-byte corruption of them and a
+    /// random multi-byte sweep.
     #[test]
-    fn skip_agrees_with_decode() {
+    fn the_readers_agree() {
         fn atv(tag_byte: u8, value: &[u8]) -> Vec<u8> {
             let a =
                 encode_sequence(&[oid_tlv(oid::COMMON_NAME), encode_tlv(tag_byte, value)].concat());
@@ -383,11 +546,19 @@ mod tests {
         let agree = |der: &[u8]| {
             let mut a = Reader::new(der);
             let mut b = Reader::new(der);
-            let d = DistinguishedName::decode(&mut a);
-            let s = DistinguishedName::skip(&mut b);
+            let mut c = Reader::new(der);
+            let d = decode(&mut a);
+            let s = Name::skip(&mut b);
+            let subject = read_subject(&mut c);
             assert_eq!(d.is_ok(), s.is_ok(), "name {der:02x?}");
-            if d.is_ok() {
+            assert_eq!(subject.as_ref().err(), s.as_ref().err());
+            if let (Ok(d), Ok((common_name, emails))) = (d, subject) {
+                assert_eq!(common_name, last(&d, oid::COMMON_NAME));
+                assert_eq!(emails.last(), last(&d, oid::EMAIL_ADDRESS).as_ref());
+                assert_eq!(Name::from_der(d.to_der()).as_ref(), Ok(&d));
+                assert_eq!(d.is_empty(), d.attributes().next().is_none());
                 assert_eq!(a.is_empty(), b.is_empty());
+                assert_eq!(a.is_empty(), c.is_empty());
                 assert_eq!(a.read_element().ok(), b.read_element().ok());
             }
         };
@@ -463,51 +634,154 @@ mod tests {
             ),
         ] {
             let der = name_with(arcs, tag_byte, value);
-            let read = DistinguishedName::decode(&mut Reader::new(&der));
-            // None of them is shown.
-            let expected = expected.map(|()| DistinguishedName::default());
-            assert_eq!(read, expected, "{arcs:?} {tag_byte:#x} {value:02x?}");
+            let case = alloc::format!("{arcs:?} {tag_byte:#x} {value:02x?}");
+            let name = match Name::from_der(&der) {
+                Ok(name) => name,
+                Err(e) => {
+                    assert_eq!(Err(e), expected, "{case}");
+                    continue;
+                }
+            };
+            assert_eq!(expected, Ok(()), "{case}");
+            let attribute = name.attributes().next().unwrap();
+            assert_eq!((attribute.arcs(), attribute.tag()), (arcs, tag_byte));
+            assert_eq!(attribute.value_der(), encode_tlv(tag_byte, value));
+            let shown = match tag_byte {
+                tag::BIT_STRING => NameValue::Bits(value),
+                _ => NameValue::Text(core::str::from_utf8(value).unwrap().into()),
+            };
+            assert_eq!(attribute.value(), shown, "{case}");
         }
     }
 
-    /// `emailAddress` round-trips through the builder (as an IA5String,
-    /// after the CN) and is picked up by the decoder; `email_addresses_in_name`
-    /// sees every occurrence, in order, and ignores the other attributes.
+    /// All that a name holds is listed, in its order: a type that comes twice,
+    /// one that nobody knows, what shares a relative distinguished name, and
+    /// the encoding of each value.
     #[test]
-    fn email_address_round_trip_and_raw_walk() {
-        let dn = DistinguishedName::common_name("x")
-            .with_organization("Corp")
-            .with_email_address("alice@example.com");
-        let der = dn.to_der();
-        let decoded = DistinguishedName::decode(&mut Reader::new(&der)).unwrap();
-        assert_eq!(decoded, dn);
-        // Last RDN is the IA5String emailAddress.
-        assert!(der.ends_with(&encode_string(tag::IA5_STRING, "alice@example.com")));
-        assert_eq!(
-            email_addresses_in_name(&der).unwrap(),
-            alloc::vec![String::from("alice@example.com")]
+    fn a_name_lists_all_of_it() {
+        const LOCALITY: &[u64] = &[2, 5, 4, 7];
+        const PRIVATE: &[u64] = &[1, 3, 6, 1, 4, 1, 99_999, 1];
+        let atv = |arcs: &[u64], tag, value: &[u8]| {
+            encode_sequence(&[oid_tlv(arcs), encode_tlv(tag, value)].concat())
+        };
+        let ou = |tag, value| atv(oid::ORGANIZATIONAL_UNIT, tag, value);
+        let der = encode_sequence(
+            &[
+                encode_tlv(tag::SET, &ou(tag::PRINTABLE_STRING, b"North")),
+                encode_tlv(
+                    tag::SET,
+                    &[
+                        atv(LOCALITY, TAG_BMP, &[0, b'O']),
+                        atv(PRIVATE, tag::UTF8_STRING, b"n"),
+                    ]
+                    .concat(),
+                ),
+                encode_tlv(tag::SET, &ou(tag::UTF8_STRING, b"North")),
+                encode_tlv(
+                    tag::SET,
+                    &atv(oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING, &[4, 0xa0]),
+                ),
+            ]
+            .concat(),
         );
-        // Two emailAddress RDNs: the walker keeps both.
-        let two = encode_sequence(
+        let name = Name::from_der(&der).unwrap();
+        assert_eq!(name.to_der(), der);
+        let text = |s: &str| NameValue::Text(s.into());
+        let listed: Vec<Vec<_>> = name
+            .rdns()
+            .map(|rdn| {
+                rdn.iter()
+                    .map(|a| (a.arcs().to_vec(), a.tag(), a.value()))
+                    .collect()
+            })
+            .collect();
+        let expected = [
+            alloc::vec![(
+                oid::ORGANIZATIONAL_UNIT.to_vec(),
+                tag::PRINTABLE_STRING,
+                text("North")
+            )],
+            alloc::vec![
+                (LOCALITY.to_vec(), TAG_BMP, text("O")),
+                (PRIVATE.to_vec(), tag::UTF8_STRING, text("n")),
+            ],
+            alloc::vec![(
+                oid::ORGANIZATIONAL_UNIT.to_vec(),
+                tag::UTF8_STRING,
+                text("North")
+            )],
+            alloc::vec![(
+                oid::X500_UNIQUE_IDENTIFIER.to_vec(),
+                tag::BIT_STRING,
+                NameValue::Bits(&[4, 0xa0]),
+            )],
+        ];
+        assert_eq!(listed, expected);
+        assert!(name.attributes().eq(name.rdns().flatten()));
+        assert_eq!(
+            alloc::format!("{name:?}"),
+            "[[2.5.4.11=Text(\"North\")], \
+             [2.5.4.7=Text(\"O\"), 1.3.6.1.4.1.99999.1=Text(\"n\")], \
+             [2.5.4.11=Text(\"North\")], [2.5.4.45=Bits([4, 160])]]"
+        );
+        // One name and nothing else.
+        assert!(Name::from_der(&[&der[..], &[0]].concat()).is_err());
+        assert!(Name::from_der(&[]).is_err());
+    }
+
+    /// The parts are written in one order, however they were set, and a part
+    /// that no reader takes makes no name.
+    #[test]
+    fn a_name_is_written_from_its_parts() {
+        let dn = DistinguishedName::common_name("x")
+            .with_email_address("alice@example.com")
+            .with_organization("Corp")
+            .with_country("NO")
+            .with_organizational_unit("Unit");
+        let name = dn.to_name().unwrap();
+        let types: Vec<Vec<u64>> = name.attributes().map(|a| a.arcs().to_vec()).collect();
+        assert_eq!(
+            types,
+            [
+                oid::COUNTRY,
+                oid::ORGANIZATION,
+                oid::ORGANIZATIONAL_UNIT,
+                oid::COMMON_NAME,
+                oid::EMAIL_ADDRESS
+            ]
+        );
+        assert!(
+            name.to_der()
+                .ends_with(&encode_string(tag::IA5_STRING, "alice@example.com"))
+        );
+        assert!(DistinguishedName::new().to_name().unwrap().is_empty());
+        for bad in [
+            DistinguishedName::common_name("two\nlines"),
+            DistinguishedName::new().with_country("\u{d8}"),
+            DistinguishedName::new().with_email_address("a@b\u{fc}cher.example"),
+        ] {
+            assert!(bad.to_name().is_err(), "{bad:?}");
+        }
+    }
+
+    /// Every address of a subject counts, and of the common names the last.
+    #[test]
+    fn a_subject_is_read_with_every_address() {
+        let der = encode_sequence(
             &[
                 rdn(oid::COMMON_NAME, tag::UTF8_STRING, "x"),
                 rdn(oid::EMAIL_ADDRESS, tag::IA5_STRING, "a@example.com"),
+                rdn(oid::COMMON_NAME, tag::UTF8_STRING, "y"),
                 rdn(oid::EMAIL_ADDRESS, tag::IA5_STRING, "b@example.org"),
             ]
             .concat(),
         );
-        assert_eq!(
-            email_addresses_in_name(&two).unwrap(),
-            alloc::vec![String::from("a@example.com"), String::from("b@example.org")]
-        );
-        assert!(
-            email_addresses_in_name(&DistinguishedName::common_name("x").to_der())
-                .unwrap()
-                .is_empty()
-        );
+        let (common_name, emails) = read_subject(&mut Reader::new(&der)).unwrap();
+        assert_eq!(common_name.as_deref(), Some("y"));
+        assert_eq!(emails, ["a@example.com", "b@example.org"]);
         // Malformed names are refused, not read as "no addresses".
-        assert!(email_addresses_in_name(&[0x30, 0x02, 0x31, 0x00]).is_err());
-        assert!(email_addresses_in_name(&[0x04, 0x00]).is_err());
+        assert!(read_subject(&mut Reader::new(&[0x30, 0x02, 0x31, 0x00])).is_err());
+        assert!(read_subject(&mut Reader::new(&[0x04, 0x00])).is_err());
     }
 
     /// Builds a one-attribute `Name` (RDNSequence) DER whose single
@@ -529,8 +803,8 @@ mod tests {
     fn decode_accepts_clean_common_name() {
         let der = name_with_cn(b"example.com");
         let mut r = Reader::new(&der);
-        let dn = DistinguishedName::decode(&mut r).unwrap();
-        assert_eq!(dn.common_name.as_deref(), Some("example.com"));
+        let dn = decode(&mut r).unwrap();
+        assert_eq!(last(&dn, oid::COMMON_NAME).as_deref(), Some("example.com"));
     }
 
     /// Encodes one AttributeTypeAndValue SEQUENCE with `arcs` as the type and
@@ -549,16 +823,16 @@ mod tests {
             &[atv(oid::COMMON_NAME, "leaf"), atv(oid::ORGANIZATION, "org")].concat(),
         );
         let unsorted = encode_sequence(&set);
-        assert!(DistinguishedName::decode(&mut Reader::new(&unsorted)).is_err());
+        assert!(decode(&mut Reader::new(&unsorted)).is_err());
         let set = encode_tlv(
             tag::SET,
             &[atv(oid::ORGANIZATION, "org"), atv(oid::COMMON_NAME, "leaf")].concat(),
         );
         let der = encode_sequence(&set);
         let mut r = Reader::new(&der);
-        let dn = DistinguishedName::decode(&mut r).unwrap();
-        assert_eq!(dn.common_name.as_deref(), Some("leaf"));
-        assert_eq!(dn.organization.as_deref(), Some("org"));
+        let dn = decode(&mut r).unwrap();
+        assert_eq!(last(&dn, oid::COMMON_NAME).as_deref(), Some("leaf"));
+        assert_eq!(last(&dn, oid::ORGANIZATION).as_deref(), Some("org"));
     }
 
     #[test]
@@ -568,7 +842,7 @@ mod tests {
         let set = encode_tlv(tag::SET, &[]);
         let der = encode_sequence(&set);
         let mut r = Reader::new(&der);
-        assert!(DistinguishedName::decode(&mut r).is_err());
+        assert!(decode(&mut r).is_err());
     }
 
     #[test]
@@ -580,7 +854,7 @@ mod tests {
         let set = encode_tlv(tag::SET, &encode_sequence(&inner));
         let der = encode_sequence(&set);
         let mut r = Reader::new(&der);
-        assert!(DistinguishedName::decode(&mut r).is_err());
+        assert!(decode(&mut r).is_err());
     }
 
     /// Builds a one-attribute commonName `Name` whose value carries the raw
@@ -600,8 +874,8 @@ mod tests {
         // BMPString (0x1e) = UTF-16BE. "Aé" = 0x0041 0x00E9.
         let der = name_with_cn_tag(0x1e, &[0x00, 0x41, 0x00, 0xE9]);
         let mut r = Reader::new(&der);
-        let dn = DistinguishedName::decode(&mut r).unwrap();
-        assert_eq!(dn.common_name.as_deref(), Some("Aé"));
+        let dn = decode(&mut r).unwrap();
+        assert_eq!(last(&dn, oid::COMMON_NAME).as_deref(), Some("Aé"));
     }
 
     #[test]
@@ -609,8 +883,8 @@ mod tests {
         // UniversalString (0x1c) = UTF-32BE. "A" = 0x00000041.
         let der = name_with_cn_tag(0x1c, &[0x00, 0x00, 0x00, 0x41]);
         let mut r = Reader::new(&der);
-        let dn = DistinguishedName::decode(&mut r).unwrap();
-        assert_eq!(dn.common_name.as_deref(), Some("A"));
+        let dn = decode(&mut r).unwrap();
+        assert_eq!(last(&dn, oid::COMMON_NAME).as_deref(), Some("A"));
     }
 
     #[test]
@@ -618,8 +892,8 @@ mod tests {
         // TeletexString (0x14): byte 0xE9 is Latin-1 'é'.
         let der = name_with_cn_tag(0x14, &[0x41, 0xE9]);
         let mut r = Reader::new(&der);
-        let dn = DistinguishedName::decode(&mut r).unwrap();
-        assert_eq!(dn.common_name.as_deref(), Some("Aé"));
+        let dn = decode(&mut r).unwrap();
+        assert_eq!(last(&dn, oid::COMMON_NAME).as_deref(), Some("Aé"));
     }
 
     /// The bytes of `é` in UTF-8 are two characters in Latin-1. In a string of
@@ -634,8 +908,13 @@ mod tests {
             (0x13, b"*.a_b & c@d", Some("*.a_b & c@d")),
         ] {
             let der = name_with_cn_tag(tag, body);
-            let dn = DistinguishedName::decode(&mut Reader::new(&der));
-            assert_eq!(dn.ok().and_then(|dn| dn.common_name).as_deref(), name);
+            let dn = decode(&mut Reader::new(&der));
+            assert_eq!(
+                dn.ok()
+                    .and_then(|dn| last(&dn, oid::COMMON_NAME))
+                    .as_deref(),
+                name
+            );
         }
     }
 
@@ -644,7 +923,7 @@ mod tests {
         // An odd-length BMPString body is not valid UTF-16BE.
         let der = name_with_cn_tag(0x1e, &[0x00, 0x41, 0x00]);
         let mut r = Reader::new(&der);
-        assert!(DistinguishedName::decode(&mut r).is_err());
+        assert!(decode(&mut r).is_err());
     }
 
     #[test]
@@ -653,7 +932,7 @@ mod tests {
         // not byte-cast as UTF-8.
         let der = name_with_cn_tag(0x02, &[0x01]);
         let mut r = Reader::new(&der);
-        assert!(DistinguishedName::decode(&mut r).is_err());
+        assert!(decode(&mut r).is_err());
     }
 
     #[test]
@@ -665,10 +944,7 @@ mod tests {
         ] {
             let der = name_with_cn(bad);
             let mut r = Reader::new(&der);
-            assert!(
-                DistinguishedName::decode(&mut r).is_err(),
-                "should reject {bad:?}"
-            );
+            assert!(decode(&mut r).is_err(), "should reject {bad:?}");
         }
     }
 }

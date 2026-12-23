@@ -286,7 +286,8 @@ fn magnitude(serial: u64) -> Vec<u8> {
 /// A CRL `issuer` signs, current from 2026 to 2099, listing `serials` in
 /// order.
 fn crl(issuer: &Ca, number: u64, serials: impl Iterator<Item = u64>) -> Result<Vec<u8>, Failure> {
-    let mut builder = CrlBuilder::new(&issuer.name, time(2026, 1, 1), time(2099, 1, 1));
+    let mut builder =
+        CrlBuilder::new(&issuer.name, time(2026, 1, 1), time(2099, 1, 1)).map_err(failed("CRL"))?;
     builder.crl_number(number);
     for serial in serials {
         builder.revoke(&magnitude(serial), time(2026, 1, 1), None);

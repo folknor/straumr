@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use super::cert::parse_dns_names;
 use super::extension::{self, Extension, GeneralName};
-use super::{AnyPublicKey, CertSigner, DistinguishedName, Error, oid};
+use super::{AnyPublicKey, CertSigner, Error, Name, ToName, oid};
 use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, encode_tlv,
     oid_tlv, parse_oid, pem_decode, pem_encode, tag,
@@ -58,7 +58,7 @@ impl CertificationRequest {
     /// `subjectAltName` via an `extensionRequest` attribute.
     pub fn create(
         signer: &CertSigner,
-        subject: &DistinguishedName,
+        subject: &dyn ToName,
         dns_names: &[&str],
     ) -> Result<Self, Error> {
         let exts = if dns_names.is_empty() {
@@ -79,14 +79,14 @@ impl CertificationRequest {
     /// subject with a character that its attribute cannot hold is an error.
     pub fn create_with_extensions(
         signer: &CertSigner,
-        subject: &DistinguishedName,
+        subject: &dyn ToName,
         extensions: &[Extension],
     ) -> Result<Self, Error> {
         let spki = signer.public_key().to_spki_der();
         let cri = encode_sequence(
             &[
                 encode_integer(&[0]), // version v1 (0)
-                subject.to_signable_der()?,
+                subject.to_name()?.to_der().to_vec(),
                 spki,
                 attributes(extensions),
             ]
@@ -162,24 +162,16 @@ impl CertificationRequest {
         Ok(seq)
     }
 
-    /// The common attributes of the requested subject. For a repeated
-    /// attribute this view shows the last value. Issuance copies the full
-    /// signed name, so review the complete request before authorizing it.
-    pub fn subject(&self) -> Result<DistinguishedName, Error> {
-        let mut seq = self.cri_after_version()?;
-        DistinguishedName::decode(&mut seq)
-    }
-
-    /// Preserve the signed RDN sequence, including attributes outside
-    /// the display type, after applying the same checks as a directoryName.
-    pub(super) fn subject_der(&self) -> Result<&[u8], Error> {
-        super::name_constraints::directory_name_tlv(self.cri_after_version()?.read_element()?)
+    /// The requested subject. Issuance copies all of it, so whoever authorizes
+    /// the request goes through every one of [`Name::attributes`].
+    pub fn subject(&self) -> Result<Name, Error> {
+        Name::decode(&mut self.cri_after_version()?)
     }
 
     /// The requested public key.
     pub fn public_key(&self) -> Result<AnyPublicKey, Error> {
         let mut seq = self.cri_after_version()?;
-        DistinguishedName::decode(&mut seq)?; // subject
+        Name::skip(&mut seq)?; // subject
         let spki = seq.read_element()?;
         AnyPublicKey::from_spki_der(spki)
     }
@@ -200,7 +192,7 @@ impl CertificationRequest {
         mut f: impl FnMut(&[u64], bool, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut seq = self.cri_after_version()?;
-        DistinguishedName::decode(&mut seq)?; // subject
+        Name::skip(&mut seq)?; // subject
         seq.read_element()?; // subjectPublicKeyInfo
         // RFC 2986 §4.1 requires the final [0] IMPLICIT SET OF even
         // when there are no attributes. Both SET levels use DER ordering.
@@ -310,7 +302,7 @@ mod tests {
     use crate::ec::BoxedEcdsaPrivateKey;
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
-    use crate::x509::{Certificate, Time, Validity};
+    use crate::x509::{Certificate, DistinguishedName, Time, Validity};
 
     fn ec_signer_key() -> BoxedEcdsaPrivateKey {
         let mut rng = HmacDrbg::<Sha256>::new(b"csr-test", b"nonce", &[]);
@@ -333,7 +325,7 @@ mod tests {
         assert_eq!(parsed, csr);
 
         // Fields parse back, signature verifies.
-        assert_eq!(csr.subject().unwrap(), subject);
+        assert_eq!(csr.subject().unwrap(), subject.to_name().unwrap());
         assert_eq!(
             csr.subject_alt_names().unwrap(),
             ["csr.example", "www.csr.example"]
@@ -651,7 +643,10 @@ mod tests {
             assert!(create(&subject).is_err(), "{subject:?}");
         }
         let unusual = name("Ø").with_organization("Þórsmörk");
-        assert_eq!(create(&unusual).unwrap().subject().unwrap(), unusual);
+        assert_eq!(
+            create(&unusual).unwrap().subject().unwrap(),
+            unusual.to_name().unwrap()
+        );
     }
 
     #[test]
@@ -770,6 +765,11 @@ mod tests {
         let cert =
             Certificate::issue_from_csr(&signer, &issuer, &request, &validity, 7, false).unwrap();
         assert_eq!(cert.subject_der().unwrap(), subject);
+        // Whoever authorizes the request sees all three.
+        let requested = request.subject().unwrap();
+        let listed: Vec<_> = requested.attributes().map(|a| a.value()).collect();
+        let text = |s: &str| crate::x509::NameValue::Text(s.into());
+        assert_eq!(listed, [text("North"), text("Oslo"), text("Operations")]);
         cert.verify_signature_with(&signer.public_key()).unwrap();
     }
 
@@ -800,8 +800,10 @@ mod tests {
         assert_eq!(
             cert.subject().unwrap(),
             DistinguishedName::common_name("leaf.example")
+                .to_name()
+                .unwrap()
         );
-        assert_eq!(cert.issuer().unwrap(), ca_name);
+        assert_eq!(cert.issuer().unwrap(), ca_name.to_name().unwrap());
         assert_eq!(cert.subject_alt_names().unwrap(), ["leaf.example"]);
         // The cert verifies under the CA's public key.
         cert.verify_signature_with(&ca_signer.public_key()).unwrap();

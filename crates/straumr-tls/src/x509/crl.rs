@@ -41,7 +41,7 @@ use super::SerialNumber;
 
 use super::time::read_time;
 use super::{
-    AnyPublicKey, CertSigner, DistinguishedName, Error, ParseLimit, SignatureAlgId, Time,
+    AnyPublicKey, CertSigner, Error, Name, ParseLimit, SignatureAlgId, Time, ToName,
     UnsupportedExtension, oid,
 };
 use crate::der::{
@@ -220,7 +220,7 @@ struct Listed {
 
 /// Builder for a [`CertificateRevocationList`].
 pub struct CrlBuilder {
-    issuer_der: Vec<u8>,
+    issuer: Name,
     this_update: Time,
     next_update: Option<Time>,
     entries: Vec<RevokedCertificate>,
@@ -229,7 +229,9 @@ pub struct CrlBuilder {
 }
 
 impl CrlBuilder {
-    /// Starts a new CRL keyed by `issuer`.
+    /// Starts a new CRL of `issuer`: the subject of the CA's certificate, as
+    /// [`Certificate::subject`](super::Certificate::subject) gives it. It is
+    /// [`Error::Malformed`] if that is empty (RFC 5280 §5.1.2.3).
     ///
     /// RFC 5280 §5.2.3 requires conforming CRL issuers to include a
     /// `cRLNumber` extension, and the chain validator refuses a CRL without
@@ -238,14 +240,18 @@ impl CrlBuilder {
     ///
     /// §5.1.2.5 requires a `nextUpdate` as well: by then there is a newer
     /// list, and this one counts for nothing any more.
-    pub fn new(issuer: &DistinguishedName, this_update: Time, next_update: Time) -> Self {
-        CrlBuilder {
-            issuer_der: issuer.to_der(),
+    pub fn new(issuer: &dyn ToName, this_update: Time, next_update: Time) -> Result<Self, Error> {
+        let issuer = issuer.to_name()?;
+        if issuer.is_empty() {
+            return Err(Error::Malformed);
+        }
+        Ok(CrlBuilder {
+            issuer,
             this_update,
             next_update: Some(next_update),
             entries: Vec::new(),
             crl_number: Some(alloc::vec![1]),
-        }
+        })
     }
 
     /// Leaves `nextUpdate` out, as no CA may.
@@ -292,7 +298,7 @@ impl CrlBuilder {
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
         let algid = signer.algorithm_identifier();
         let tbs = encode_tbs_cert_list(
-            &self.issuer_der,
+            self.issuer.to_der(),
             &self.this_update,
             self.next_update.as_ref(),
             &self.entries,
@@ -315,7 +321,7 @@ impl CrlBuilder {
     pub fn prepare(self, sig_alg: SignatureAlgId) -> Result<PreparedCrl, Error> {
         let algid = sig_alg.algorithm_identifier();
         let tbs = encode_tbs_cert_list(
-            &self.issuer_der,
+            self.issuer.to_der(),
             &self.this_update,
             self.next_update.as_ref(),
             &self.entries,
@@ -569,15 +575,8 @@ impl CertificateRevocationList {
     }
 
     /// The CRL issuer.
-    pub fn issuer(&self) -> Result<DistinguishedName, Error> {
-        let mut seq = self.tbs_after_algid()?;
-        DistinguishedName::decode(&mut seq)
-    }
-
-    /// The raw DER bytes of the CRL's `issuer` field - the full `Name` TLV.
-    pub fn issuer_der(&self) -> Result<&[u8], Error> {
-        let mut seq = self.tbs_after_algid()?;
-        Ok(seq.read_element()?)
+    pub fn issuer(&self) -> Result<Name, Error> {
+        Name::decode(&mut self.tbs_after_algid()?)
     }
 
     /// `thisUpdate`.
@@ -927,7 +926,7 @@ mod tests {
     use super::super::algorithm_identifier;
     use super::*;
     use crate::rsa::BoxedRsaPrivateKey;
-    use crate::x509::{CertSigner, Validity};
+    use crate::x509::{CertSigner, DistinguishedName, Validity};
 
     fn rsa_a() -> BoxedRsaPrivateKey {
         BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../../testdata/rsa2048_test_a.pem"))
@@ -961,6 +960,7 @@ mod tests {
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
+        .unwrap()
         .sign(&CertSigner::Rsa(&key))
         .unwrap();
         let mut der = crl.to_der().to_vec();
@@ -980,7 +980,8 @@ mod tests {
             &dn,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2026, 12, 31, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.revoke(
             &[0x01],
             Time::utc(2026, 2, 1, 0, 0, 0),
@@ -1002,7 +1003,7 @@ mod tests {
         assert_eq!(from_pem, crl);
 
         // Issuer / dates / algid consistency.
-        assert_eq!(crl.issuer().unwrap(), dn);
+        assert_eq!(crl.issuer().unwrap(), dn.to_name().unwrap());
         assert_eq!(crl.this_update().unwrap(), Time::utc(2026, 1, 1, 0, 0, 0));
         assert_eq!(
             crl.next_update().unwrap().unwrap(),
@@ -1052,7 +1053,8 @@ mod tests {
                 &dn,
                 Time::utc(2026, 1, 1, 0, 0, 0),
                 Time::utc(2026, 12, 31, 0, 0, 0),
-            );
+            )
+            .unwrap();
             b.revoke(&[0x01], Time::utc(2026, 2, 1, 0, 0, 0), None);
             b
         };
@@ -1117,7 +1119,8 @@ mod tests {
                 &dn,
                 Time::utc(2026, 1, 1, 0, 0, 0),
                 Time::utc(2026, 12, 31, 0, 0, 0),
-            );
+            )
+            .unwrap();
             b.revoke(
                 &[0x01],
                 Time::utc(2026, 2, 1, 0, 0, 0),
@@ -1153,7 +1156,8 @@ mod tests {
             &dn,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         let crl = b.sign(&signer).unwrap();
 
         // Signed by A; verifies under A, rejects under B.
@@ -1174,7 +1178,8 @@ mod tests {
             &dn,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.revoke(&[0x05], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&signer).unwrap();
 
@@ -1249,7 +1254,8 @@ mod tests {
                 &issuer_dn(),
                 Time::utc(2026, 1, 1, 0, 0, 0),
                 Time::utc(2099, 1, 1, 0, 0, 0),
-            );
+            )
+            .unwrap();
             b.revoke(&[0x05], at.clone(), None)
                 .revoke(second, at.clone(), None);
             assert!(matches!(
@@ -1261,7 +1267,8 @@ mod tests {
             &issuer_dn(),
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.revoke(&[0x05], at.clone(), None)
             .revoke(&[0x00, 0x05], at, None);
         assert!(matches!(
@@ -1644,7 +1651,8 @@ mod tests {
         assert_eq!(crl.entries().unwrap()[0].reason, Some(hold));
 
         let at = Time::utc(2026, 1, 1, 0, 0, 0);
-        let mut builder = CrlBuilder::new(&issuer_dn(), at.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
+        let mut builder =
+            CrlBuilder::new(&issuer_dn(), at.clone(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
         builder.revoke(&[7], at, Some(removal));
         assert!(matches!(
             builder.prepare(SignatureAlgId::RsaPkcs1Sha256),
@@ -1724,7 +1732,8 @@ mod tests {
                 &dn,
                 Time::utc(2026, 1, 1, 0, 0, 0),
                 Time::utc(2026, 12, 31, 0, 0, 0),
-            );
+            )
+            .unwrap();
             b.crl_number(number);
             b.revoke(&[0x07], Time::utc(2026, 2, 1, 0, 0, 0), None);
             let crl = b.sign(&signer).unwrap();
@@ -1742,7 +1751,8 @@ mod tests {
             &dn,
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         b.crl_number(1).crl_number(5);
         let prepared = b.prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
@@ -1756,6 +1766,7 @@ mod tests {
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
+        .unwrap()
         .sign(&signer)
         .unwrap();
         assert_eq!(crl.crl_number().unwrap(), Some(alloc::vec![0x01]));
@@ -1778,12 +1789,32 @@ mod tests {
         let signer = CertSigner::Rsa(&key);
         let dn = issuer_dn();
         let until = Time::utc(2099, 1, 1, 0, 0, 0);
-        let b = || CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), until.clone());
+        let b = || CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), until.clone()).unwrap();
         for (b, next) in [(b(), Some(until.clone())), (b().undated(), None)] {
             let crl = b.sign(&signer).unwrap();
             assert!(crl.entries().unwrap().is_empty());
             assert!(!crl.is_revoked(&[0x42]));
             assert_eq!(crl.next_update().unwrap(), next);
         }
+    }
+
+    /// A list that nobody could read, or that is nobody's, is not begun.
+    #[test]
+    fn a_crl_has_an_issuer_that_can_be_read() {
+        let new = |issuer: &dyn ToName| {
+            CrlBuilder::new(
+                issuer,
+                Time::utc(2026, 1, 1, 0, 0, 0),
+                Time::utc(2099, 1, 1, 0, 0, 0),
+            )
+            .map(drop)
+        };
+        assert_eq!(new(&issuer_dn()), Ok(()));
+        assert_eq!(new(&issuer_dn().to_name().unwrap()), Ok(()));
+        assert_eq!(new(&DistinguishedName::new()), Err(Error::Malformed));
+        assert_eq!(
+            new(&DistinguishedName::common_name("two\nlines")),
+            Err(Error::Malformed)
+        );
     }
 }

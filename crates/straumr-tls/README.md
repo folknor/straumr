@@ -547,9 +547,38 @@ After the handshake, inspect `Connection::handshake_info` for the actual
 pure ML-DSA and an empty context, returning raw bytes. An identity containing
 an ML-DSA key or certificate signature disables TLS 1.2.
 
-`Certificate::issue_from_csr` preserves the complete signed subject name.
-Review the full request before authorizing issuance. The `DistinguishedName`
-view omits uncommon attributes and shows only the last value of each type.
+To issue under a CA, give `ca.subject()` as the issuer. Certificates, requests and
+CRLs give and take an `x509::Name`, which is the name exactly as it is encoded, because
+a verifier finds the CA by those bytes. A name written anew from the same words can
+be another one. `DistinguishedName` is for writing the name of somebody new:
+
+```rust
+use straumr_tls::x509::{
+    CertSigner, Certificate, CertificationRequest, Error, NameValue, Validity, oid,
+};
+
+fn issue(
+    ca: &Certificate,
+    ca_key: &CertSigner<'_>,
+    request: &CertificationRequest,
+    validity: &Validity,
+    serial: u64,
+) -> Result<Certificate, Error> {
+    // Everything in the subject is certified, so nothing may be passed over.
+    for attribute in request.subject()?.attributes() {
+        match (attribute.arcs(), attribute.value()) {
+            (oid::COMMON_NAME, NameValue::Text(name)) if name == "host.example" => {}
+            _ => return Err(Error::NameMismatch),
+        }
+    }
+    if request.subject_alt_names()? != ["host.example"] {
+        return Err(Error::NameMismatch);
+    }
+    Certificate::issue_from_csr(ca_key, &ca.subject()?, request, validity, serial, false)
+}
+```
+
+`Certificate::issue_from_csr` copies the complete subject and the DNS names of the request.
 If the subject is empty, the `subjectAltName` is critical. Issuing fails for
 an identity that verifiers would refuse, such as an empty issuer, a serial
 number of zero or a control character in a name.
