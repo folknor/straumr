@@ -1,10 +1,84 @@
 //! Unix socket path handling. The identity check is adapted from net-io
 //! local.rs and the stale-socket probe from rama-unix, both under MIT. See NOTICE.
 use std::{
-    fs::File,
+    ffi::OsString,
+    fs::{File, TryLockError},
     io,
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
+
+/// How long to wait for whoever has the lock of a path. Nobody needs it for
+/// more than a few system calls, so one that has it for longer is stuck.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// Serializes the check of a socket path and its removal with other binders
+/// and retiring listeners, also in other processes.
+///
+/// The socket is replaced, so it cannot be the lock. Its directory is no good
+/// either: whoever can read that can lock it and keep every server waiting,
+/// and it need not be readable for us. So this is a file of its own, which
+/// only we can open in a directory that only we can write to. It is there for
+/// as long as somebody has it. One left behind by a crash is not locked, and
+/// the next to come takes it.
+struct PathLock {
+    name: PathBuf,
+    /// Closed, and with that unlocked, once the name is gone.
+    _file: File,
+}
+impl PathLock {
+    /// None if there is no lock to be had: the file cannot be made, the file
+    /// system has no locks, or somebody keeps it for longer than `patience`.
+    /// All it guards against are two servers that start or stop at the same
+    /// moment, which is no reason not to serve.
+    fn take(socket: &Path, patience: Duration) -> Option<Self> {
+        const PAUSE: Duration = Duration::from_millis(2);
+        let mut name = OsString::from(".");
+        name.push(socket.file_name()?);
+        name.push(".straumr-lock");
+        let name = socket.with_file_name(name);
+        let start = Instant::now();
+        loop {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&name)
+                .ok()?;
+            match file.try_lock() {
+                // Whoever had it before has removed the name, and somebody
+                // else may have a new file under it by now.
+                Ok(()) if is_named(&file, &name) => return Some(Self { name, _file: file }),
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => thread::sleep(PAUSE),
+                Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(TryLockError::Error(_)) => {
+                    // Nobody can lock it here.
+                    drop(std::fs::remove_file(&name));
+                    return None;
+                }
+            }
+            if start.elapsed() >= patience {
+                return None;
+            }
+        }
+    }
+}
+impl Drop for PathLock {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.name));
+    }
+}
+fn is_named(file: &File, name: &Path) -> bool {
+    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    match (file.metadata(), std::fs::symlink_metadata(name)) {
+        (Ok(file), Ok(named)) => id(file) == id(named),
+        _ => false,
+    }
+}
 
 pub(super) struct SocketFile {
     path: PathBuf,
@@ -19,12 +93,8 @@ impl SocketFile {
         Ok(Self { path, id })
     }
 }
-/// Serialize the check and unlink with other binders and retiring
-/// listeners, including those in another process. The socket itself is
-/// replaced, so use the containing directory as the stable lock object.
-fn lock_parent(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::MetadataExt;
-
+/// Nobody else may be able to put a file in the place of the socket.
+fn check_parent(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no parent"))?;
@@ -39,18 +109,13 @@ fn lock_parent(path: &Path) -> io::Result<File> {
             "Unix socket parent must be owned by the server user or root and have no group or world write access",
         ));
     }
-    let file = File::open(parent)?;
-    file.lock()?;
-    let locked = file.metadata()?;
-    if (locked.dev(), locked.ino()) != (directory.dev(), directory.ino()) {
-        return Err(io::Error::other("Unix socket parent changed while binding"));
-    }
-    Ok(file)
+    Ok(())
 }
 
 pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
     let path = std::path::absolute(path)?;
-    let _guard = lock_parent(&path)?;
+    check_parent(&path)?;
+    let _lock = PathLock::take(&path, PATIENCE);
     prepare(&path)?;
     let listener = std::os::unix::net::UnixListener::bind(&path)?;
     let file = SocketFile::new(path)?;
@@ -58,7 +123,6 @@ pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListene
 }
 
 fn identity(path: &Path) -> io::Result<(u64, u64)> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_socket() {
         return Err(io::Error::new(
@@ -70,11 +134,15 @@ fn identity(path: &Path) -> io::Result<(u64, u64)> {
 }
 impl Drop for SocketFile {
     fn drop(&mut self) {
+        let ours = || identity(&self.path).ok() == Some(self.id);
+        // A path that is somebody else's by now needs no lock.
+        if !ours() {
+            return;
+        }
+        let _lock = PathLock::take(&self.path, PATIENCE);
         // The listener is closed first. A later bind can even reuse
         // its inode, so check for a live socket under the lock too.
-        if let Ok(_guard) = lock_parent(&self.path)
-            && identity(&self.path).ok() == Some(self.id)
-        {
+        if ours() {
             drop(prepare(&self.path));
         }
     }
@@ -83,9 +151,9 @@ impl Drop for SocketFile {
 /// Clear `path` for a bind: remove a socket file that no listener serves, as
 /// a SIGKILL, OOM kill or abort leaves behind. A missing path is fine. Anything
 /// that is not a socket, a symlink included, is `AlreadyExists` and is never
-/// removed; a live listener is `AddrInUse`.
+/// removed; a live listener is `AddrInUse`. A socket we may not connect to is
+/// left alone with the system's `PermissionDenied`.
 fn prepare(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::FileTypeExt;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -109,6 +177,10 @@ fn prepare(path: &Path) -> io::Result<()> {
                 _ => Ok(()),
             }
         }
+        // Another user's, perhaps from a run as root. Whether anybody serves
+        // it cannot be told, and AddrInUse would have the operator look for a
+        // process that need not exist.
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error()) => Err(e),
         _ => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "unix socket path is served by a live listener",
@@ -118,8 +190,23 @@ fn prepare(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bind, identity, prepare};
-    use std::{io, os::unix::net::UnixListener};
+    use super::{PATIENCE, PathLock, bind, identity, prepare};
+    use std::{
+        fs, io,
+        os::unix::{
+            fs::PermissionsExt as _,
+            net::{UnixListener, UnixStream},
+        },
+        path::Path,
+        sync::{Barrier, mpsc},
+        thread,
+        time::Duration,
+    };
+    use straumr_test_support::Scratch;
+
+    fn is_empty(directory: &Path) -> bool {
+        fs::read_dir(directory).unwrap().next().is_none()
+    }
 
     #[test]
     fn web_contract_socket_errors_preserve_the_cause_and_omit_the_path() {
@@ -140,8 +227,6 @@ mod tests {
 
     #[test]
     fn bind_checks_parent_permissions_before_touching_the_path() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let scratch = straumr_test_support::Scratch::new("socket-permissions");
         let directory = scratch.path().join("group-writable");
         std::fs::create_dir(&directory).unwrap();
@@ -188,6 +273,20 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_that_may_not_be_asked_is_not_called_live() {
+        let scratch = Scratch::new("unasked");
+        let path = scratch.path().join("s.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = io::ErrorKind::PermissionDenied;
+        // Root may ask, and so may anybody on some systems.
+        if UnixStream::connect(&path).unwrap_err().kind() == denied {
+            assert_eq!(prepare(&path).unwrap_err().kind(), denied);
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
     fn other_files_are_left_alone() {
         let scratch = straumr_test_support::Scratch::new("other");
         let dir = scratch.path();
@@ -212,16 +311,13 @@ mod tests {
 
     #[test]
     fn web_driver_a_restart_serializes_stale_removal_and_cleanup() {
-        use std::{sync::mpsc, thread, time::Duration};
-
-        let scratch = straumr_test_support::Scratch::new("restart");
+        let scratch = Scratch::new("restart");
         let path = scratch.path().join("s.sock");
         let (listener, file) = bind(path.clone()).unwrap();
         drop(listener);
         // Suspend a restart between finding the stale socket and unlinking it.
         // The old owner's cleanup must wait for the restart to finish.
-        let directory = std::fs::File::open(scratch.path()).unwrap();
-        directory.lock().unwrap();
+        let restart = PathLock::take(&path, PATIENCE).unwrap();
         let (tx, rx) = mpsc::channel();
         let cleanup = thread::spawn(move || {
             tx.send(()).unwrap();
@@ -233,9 +329,97 @@ mod tests {
         assert_eq!(waited, Err(mpsc::RecvTimeoutError::Timeout));
         prepare(&path).unwrap();
         let replacement = UnixListener::bind(&path).unwrap();
-        drop(directory);
+        drop(restart);
         cleanup.join().unwrap();
-        std::os::unix::net::UnixStream::connect(&path).unwrap();
+        UnixStream::connect(&path).unwrap();
         replacement.accept().unwrap();
+    }
+
+    /// Whoever comes second finds a live listener and not a stale file, or it
+    /// would take the path from a server that has just started.
+    #[test]
+    fn one_of_many_restarts_gets_the_path() {
+        const SERVERS: usize = 8;
+        let scratch = Scratch::new("restarts");
+        let path = scratch.path().join("s.sock");
+        for _ in 0..16 {
+            drop(UnixListener::bind(&path).unwrap());
+            let start = Barrier::new(SERVERS);
+            let bound: Vec<_> = thread::scope(|scope| {
+                let servers: Vec<_> = (0..SERVERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            bind(path.clone())
+                        })
+                    })
+                    .collect();
+                let results = servers.into_iter().map(|server| server.join().unwrap());
+                results.filter_map(Result::ok).collect()
+            });
+            let [(listener, _)] = &bound[..] else {
+                panic!("{} servers have the path", bound.len());
+            };
+            listener.set_nonblocking(true).unwrap();
+            UnixStream::connect(&path).unwrap();
+            listener.accept().unwrap();
+            drop(bound);
+            assert!(is_empty(scratch.path()));
+        }
+    }
+
+    /// Anybody who can read the directory can lock it for any length of time.
+    #[test]
+    fn a_lock_on_the_directory_holds_nobody_up() {
+        let scratch = Scratch::new("directory-lock");
+        let directory = fs::File::open(scratch.path()).unwrap();
+        directory.lock().unwrap();
+        let path = scratch.path().join("s.sock");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(bind(path).map(drop)).unwrap());
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(is_empty(scratch.path()));
+    }
+
+    #[test]
+    fn the_directory_need_not_be_readable() {
+        let scratch = Scratch::new("unreadable");
+        let path = scratch.path().join("s.sock");
+        let mode = |mode| fs::set_permissions(scratch.path(), fs::Permissions::from_mode(mode));
+        mode(0o300).unwrap();
+        let bound = bind(path.clone());
+        let connected = UnixStream::connect(&path);
+        let bound = bound.map(drop);
+        mode(0o700).unwrap();
+        bound.unwrap();
+        connected.unwrap();
+        assert!(is_empty(scratch.path()));
+    }
+
+    /// The lock is no condition for a server to start or to clean up.
+    #[test]
+    fn a_path_without_a_lock_is_bound_and_removed() {
+        let scratch = Scratch::new("no-lock");
+        let path = scratch.path().join("s.sock");
+        let name = scratch.path().join(".s.sock.straumr-lock");
+        // It cannot be opened as a file.
+        fs::create_dir(&name).unwrap();
+        assert!(PathLock::take(&path, PATIENCE).is_none());
+        drop(UnixListener::bind(&path).unwrap());
+        drop(bind(path.clone()).unwrap());
+        assert!(!path.exists());
+        fs::remove_dir(&name).unwrap();
+
+        // Nor is it waited for without end.
+        let held = PathLock::take(&path, PATIENCE).unwrap();
+        assert!(PathLock::take(&path, Duration::from_millis(20)).is_none());
+        assert!(name.exists());
+        drop(held);
+        assert!(is_empty(scratch.path()));
+
+        // One that a crash has left behind is anybody's.
+        fs::write(&name, "").unwrap();
+        drop(PathLock::take(&path, PATIENCE).unwrap());
+        assert!(is_empty(scratch.path()));
     }
 }

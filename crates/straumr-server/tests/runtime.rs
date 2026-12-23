@@ -238,6 +238,48 @@ async fn idle_and_handshake_do_not_block_drain() {
     assert!(rest.ends_with("data: bye\n\n\r\n0\r\n\r\n"), "{rest}");
     assert_eq!(silent.read(&mut [0; 1]).await.unwrap(), 0);
 }
+/// A peer that comes during the drain is refused and does not wait for a server
+/// that will not answer, and a successor can have the address.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_server_closes_its_listeners_before_it_drains() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut app = App::default();
+    let (seen, gate) = (Arc::clone(&entered), Arc::clone(&release));
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        let (seen, gate) = (Arc::clone(&seen), Arc::clone(&gate));
+        async move {
+            seen.notify_one();
+            gate.notified().await;
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
+    let mut busy = TcpStream::connect(addr).await.unwrap();
+    busy.write_all(GET).await.unwrap();
+    timeout(LONG, entered.notified()).await.unwrap();
+    stop.send(()).unwrap();
+    timeout(LONG, async {
+        while TcpStream::connect(addr).await.is_ok() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it still listens");
+    assert!(!task.is_finished());
+    release.notify_one();
+    let mut out = String::new();
+    timeout(LONG, busy.read_to_string(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.starts_with("HTTP/1.1 204"), "{out}");
+    task.await.unwrap().unwrap();
+}
 /// An accept hook that is out of time is not even called, whatever it would do
 /// before its first await.
 #[tokio::test(flavor = "current_thread")]

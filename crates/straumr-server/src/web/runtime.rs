@@ -1,4 +1,4 @@
-//! Tokio drivers. Shutdown stops admission, wakes idle readers and gives
+//! Tokio drivers. Shutdown closes the listeners, wakes idle readers and gives
 //! active handlers and upgrades a shared drain budget.
 //!
 //! Pass an array or vector of listeners to [`Server::tcp`] to share one
@@ -945,6 +945,10 @@ impl Server {
                 }
             });
         };
+        // Or the system goes on connecting peers for all of the drain time,
+        // whom nobody will ever answer, and a successor cannot have the
+        // address.
+        drop(listeners);
         for (_, peer, listener, id, _) in pending.drain() {
             self.reject(id, peer, listener);
         }
@@ -1014,12 +1018,14 @@ pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
 }
 
 /// A Unix socket removed at shutdown.
-/// Use an operator-controlled path. Its parent must be readable, owned by
-/// the server user or root and writable only by its owner. Bind and cleanup
-/// take an exclusive advisory lock on the directory. Coordinate any other
-/// changes to the path with the same lock.
+/// Use an operator-controlled path. Its parent must be owned by the server
+/// user or root and writable only by its owner. It need not be readable.
+/// Servers that start and stop at the same moment take turns with a lock
+/// file beside the socket, `.NAME.straumr-lock`, which is there only
+/// meanwhile. One that gets no lock within a second goes on without.
 /// Binding replaces a stale socket file left by a crash. A live listener
-/// gives `AddrInUse` and any other file `AlreadyExists`. Shutdown leaves a
+/// gives `AddrInUse`, any other file `AlreadyExists`, and a socket this
+/// user may not connect to `PermissionDenied`. Shutdown leaves a
 /// replacement alone.
 #[cfg(unix)]
 pub struct Local {

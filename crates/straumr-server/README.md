@@ -161,11 +161,13 @@ so that each listener can trust its own forwarding header. When the limit is rea
 idle keep-alive connections make room for new peers. `shutdown()` lets requests
 in progress finish within `drain_timeout`, `abort()` does not wait.
 
-For `bind_unix` and Tokio's `runtime::Local::bind`, use a readable directory
-owned by the server user or root with no group or world write access. Binding
-and cleanup take an exclusive advisory lock on the directory so concurrent
-restarts can safely replace stale sockets. Use the same lock for other changes
-to the socket path.
+`bind_unix` and Tokio's `runtime::Local::bind` replace a socket file that a crash
+has left behind, and remove their own at the end. The directory has to be owned by
+the server user or root, with no group or world write access, or they refuse it. It
+need not be readable. Servers that start and stop at the same moment take turns with
+a lock file beside the socket, `.NAME.straumr-lock`, which is there only meanwhile. If
+it cannot be made or locked, or not within a second, the server goes on without it, and
+two that start at that very moment could then both replace the same stale file.
 
 If an upload has failed by the time a reply is there, middleware sees the status
 that the client gets for it. A layer further out can still change that, or was given another upload that has failed
@@ -287,8 +289,8 @@ thread enters the runtime its request was called in, here as well as under
 behind it share one worker, unless an async layer in between moves the request
 to a task of its own. The rest then runs where that task does, and its
 synchronous code needs a worker of its own. The second argument stops the
-server when it completes, and active requests then get `drain_timeout` to
-finish. Pass an array or vector of TCP listeners to `Server::tcp` to share
+server when it completes. The listeners close at once, and active requests then
+get `drain_timeout` to finish. Pass an array or vector of TCP listeners to `Server::tcp` to share
 admission and shutdown. For mixed transports, pass `runtime::Listener`
 values to `Server::serve`. In both cases `info.listener` counts up from
 `Server::listener` in registration order.
