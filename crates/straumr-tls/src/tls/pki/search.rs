@@ -194,7 +194,10 @@ impl Work {
     /// Remembers why something was refused, and says whether to go on.
     fn refuse(&mut self, fault: Fault, explains: bool) -> Outcome {
         let limit = matches!(fault.reason, CertificateReason::Limit(_));
-        let over = fault.reason.ends_search();
+        // While looking for a path, even a revocation leaves other paths.
+        // Once explaining a refusal, only a revocation settles it. Another
+        // path can still show one after we have found a P-256 issuer.
+        let over = limit || (explains && fault.reason == CertificateReason::Revoked);
         // That no work is left to look for a better reason takes nothing from one
         // that was found.
         if !(explains && limit && self.failure.reason.is_path_fault()) {
@@ -808,7 +811,7 @@ impl Verifier<'_> {
 
         // The peer is refused. If a path was left out for its issuers, see whether
         // they are all that is wrong with it.
-        if restricts {
+        if restricts && work.failure.reason != CertificateReason::Revoked {
             let behind = found.names_behind(|c| is_p256(c.key.key()));
             let left_out = |child: &Candidate<'_>, a: &TrustAnchor| {
                 !exempt(a)

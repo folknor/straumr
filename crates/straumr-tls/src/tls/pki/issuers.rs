@@ -461,6 +461,8 @@ mod tests {
         let sent = [ca.leaf(&leaf), again(10), again(11)];
         let revoking = strict(&[weak.root()]).with_crls(crls);
         assert_eq!(why(judge(&revoking, &sent)), Fault::at(Reason::Revoked, 1));
+        let sent = [ca.leaf(&leaf), again(11), again(10)];
+        assert_eq!(why(judge(&revoking, &sent)), Fault::at(Reason::Revoked, 2));
         let mut crls = CrlStore::new();
         crls.add_der(ca.crl(Some(7))).unwrap();
         let mut sent = vec![ca.leaf(&leaf)];

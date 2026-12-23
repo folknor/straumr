@@ -284,12 +284,6 @@ impl CertificateReason {
         self.severity() > Self::SelfSigned.severity()
     }
 
-    /// Whether the search is over, whatever paths are left. A path that lacks
-    /// nothing but permitted issuers comes up only where no permitted one holds.
-    pub(super) fn ends_search(&self) -> bool {
-        matches!(self, Self::Limit(_) | Self::P256Issuer)
-    }
-
     /// Whether it can be laid to the certificate at which it came up. A bound
     /// on the work is about the whole search, but for the size of a single
     /// certificate. An empty policy tree can be past repair long before the
