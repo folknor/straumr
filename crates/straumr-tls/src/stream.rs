@@ -217,21 +217,23 @@ impl<S> TlsStream<S> {
         }
     }
 
-    /// What the transport's read returned, or that it can be made again. Where the
-    /// output was lost before, that is why there is no more, and is said.
+    /// Once a nonwaiting read has exhausted the input after a lost write,
+    /// it reports that failure for good. A blocking read that never tried the
+    /// transport still leaves the caller free to try `read_past_output`.
+    fn no_input_ready(&mut self) -> io::Result<()> {
+        if let Some(lost) = self.lost_output() {
+            self.input.set(lost.clone());
+        }
+        self.input.check()
+    }
+
+    /// What the transport's read returned, or that it can be made again.
     fn heard(&mut self, result: io::Result<usize>) -> io::Result<usize> {
-        let again = matches!(&result, Err(e)
-            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
-        if let (Ok(0) | Err(_), Some(lost)) = (&result, self.lost_output()) {
-            let lost = lost.clone();
-            let said = lost.error();
-            if !again {
-                self.input.set(lost);
-            }
-            return Err(said);
+        if matches!(result, Ok(0) | Err(_)) {
+            self.no_input_ready()?;
         }
         result.map_err(|error| {
-            if again {
+            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
                 unmistaken(error)
             } else {
                 self.fail_input(error)
@@ -264,6 +266,14 @@ impl<S> TlsStream<S> {
             Err(error) if !matches!(self.fill(), Ok(true)) => Err(error),
             _ => Ok(()),
         }
+    }
+    /// Give the engine a chance to return data at the limit before charging
+    /// it for a later record in the same read. At the limit, one more byte
+    /// distinguishes excess traffic from EOF or a transport error.
+    fn read_size(&self) -> usize {
+        MAX_QUIET
+            .saturating_sub(self.quiet)
+            .clamp(1, DRIVER_READ_CHUNK)
     }
     /// Count received bytes against the quiet limit.
     fn hear(&mut self, n: usize) -> io::Result<()> {
@@ -356,8 +366,14 @@ impl<S> TlsStream<S> {
         self.wire.pending().len() + self.conn.pending_output()
     }
     #[cfg(feature = "ureq")]
-    pub(crate) fn has_failed(&self) -> bool {
-        self.input.is_set() || self.output.is_set()
+    pub(crate) fn reusable_client(&self) -> bool {
+        !self.input.is_set()
+            && !self.output.is_set()
+            && self.writes_open()
+            && !self.conn.received_close_notify()
+            && !self.output_owed()
+            && self.offset == self.plain.len()
+            && self.conn.client_input_drained()
     }
     /// Whether the peer's close_notify ends our write side too. TLS 1.3
     /// lets each side close on its own (RFC 8446 §6.1); every earlier
@@ -540,8 +556,9 @@ impl<S: Read + Write> TlsStream<S> {
     }
     fn receive(&mut self) -> io::Result<()> {
         let mut buf = [0; DRIVER_READ_CHUNK];
+        let size = self.read_size();
         let result = loop {
-            match self.io.read(&mut buf) {
+            match self.io.read(&mut buf[..size]) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 result => break result,
             }

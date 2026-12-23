@@ -273,7 +273,7 @@ impl<S> TlsStream<S> {
             Poll::Pending if self.conn.received_close_notify() => return Poll::Pending,
             _ => (),
         }
-        let mut storage = alloc::vec![0; DRIVER_READ_CHUNK];
+        let mut storage = alloc::vec![0; self.read_size()];
         let result = ready!(read_some::<S, W>(&mut self.io, cx, &mut storage));
         let input = self.heard(result)?;
         storage.truncate(input);
@@ -471,12 +471,13 @@ impl<S> TlsStream<S> {
 
     fn receive_async<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut storage = [0; DRIVER_READ_CHUNK];
-        let result = match read_some::<S, W>(&mut self.io, cx, &mut storage) {
+        let size = self.read_size();
+        let result = match read_some::<S, W>(&mut self.io, cx, &mut storage[..size]) {
             // Nothing is waited for once the output is lost.
-            Poll::Pending => match self.lost_output() {
-                Some(lost) => return Poll::Ready(Err(lost.error())),
-                None => return Poll::Pending,
-            },
+            Poll::Pending => {
+                self.no_input_ready()?;
+                return Poll::Pending;
+            }
             Poll::Ready(result) => result,
         };
         let n = self.heard(result)?;

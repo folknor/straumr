@@ -749,6 +749,11 @@ impl ClientConnection12 {
         self.rec.io.pending_output()
     }
 
+    #[cfg(feature = "ureq")]
+    pub(crate) fn input_drained(&self) -> bool {
+        self.rec.io.input_drained()
+    }
+
     /// Whether the handshake is still in progress.
     pub fn is_handshaking(&self) -> bool {
         !matches!(self.state, State::Connected | State::Closed(_))

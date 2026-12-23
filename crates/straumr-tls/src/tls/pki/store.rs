@@ -49,6 +49,7 @@ impl TrustAnchor {
 }
 
 /// A set of trusted root certificates against which peer chains are verified.
+/// Adding the same certificate again succeeds and leaves the set unchanged.
 ///
 /// Roots that declare a `nameConstraints` extension keep it: the constraints
 /// are enforced over every chain that anchors at that root (RFC 5280 §6.1.4),
@@ -147,9 +148,17 @@ impl RootCertStore {
         CaRole::Anchor
             .check_critical_extensions(&cert)
             .map_err(StoreError::UnsupportedCritical)?;
+        let cert_sha256 = crate::hash::sha256(cert.der);
+        // Bundled, installed and caller-supplied roots can overlap. A renewal
+        // can share both name and key, so compare the whole certificate.
+        if self
+            .anchors_with_subject(cert.subject)
+            .any(|anchor| anchor.cert_sha256 == cert_sha256)
+        {
+            return Ok(());
+        }
         let subject_der = cert.subject.to_vec();
         let spki_der = cert.spki.to_vec();
-        let cert_sha256 = crate::hash::sha256(cert.der);
         let constraints = cert.constraints;
         let key_usage = cert.usage;
         let policy_limits = cert.policies.limits;

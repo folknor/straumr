@@ -301,9 +301,13 @@ impl Transport for Secure {
         let Ok(s) = self.stream.get_mut() else {
             return false;
         };
-        !s.has_failed()
-            && !s.connection().received_close_notify()
-            && s.get_mut().0.get_mut().is_open()
+        // ureq probes the socket and checks its HTTP buffer. Account for
+        // read-ahead between those two, including the transport under TLS.
+        if !self.buffers.input().is_empty() || !s.reusable_client() {
+            return false;
+        }
+        let wire = s.get_mut().0.get_mut();
+        wire.buffers().input().is_empty() && wire.is_open()
     }
     fn is_tls(&self) -> bool {
         true

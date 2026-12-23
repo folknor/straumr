@@ -555,6 +555,11 @@ impl Connection {
         self.engine.pending_output()
     }
 
+    #[cfg(feature = "ureq")]
+    pub(crate) fn client_input_drained(&self) -> bool {
+        self.engine.client_input_drained()
+    }
+
     /// App bytes out (post-handshake).
     pub fn recv(&mut self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();

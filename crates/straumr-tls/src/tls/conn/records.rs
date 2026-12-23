@@ -85,6 +85,13 @@ pub(crate) struct RecordBuffers {
 }
 
 impl RecordBuffers {
+    /// Even a partial record belongs to the current exchange for a transport
+    /// that requires an empty connection before reuse.
+    #[cfg(feature = "ureq")]
+    pub(super) fn input_drained(&self) -> bool {
+        self.in_off == self.inbuf.len() && self.hs_pending.is_empty() && self.app_in.is_empty()
+    }
+
     /// Appends received bytes behind the unread ones.
     pub(super) fn feed(&mut self, bytes: &[u8]) {
         self.inbuf.extend_from_slice(bytes);

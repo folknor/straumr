@@ -87,17 +87,18 @@ impl RootCertStore {
         Ok(roots)
     }
 
-    /// Add all parseable Mozilla trust anchors and return the number loaded.
+    /// Add all parseable Mozilla trust anchors and return the number newly added.
     #[cfg(feature = "webpki-roots")]
     pub fn add_webpki_roots(&mut self) -> usize {
-        webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .filter(|der| self.add_der(der.as_ref().to_vec()).is_ok())
-            .count()
+        let before = self.len();
+        for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            drop(self.add_der(der.as_ref().to_vec()));
+        }
+        self.len() - before
     }
     /// Load the installed roots, see
     /// [`add_native_roots_reporting`](Self::add_native_roots_reporting), and return how
-    /// many were added.
+    /// many were added. Returns zero if every usable root was already present.
     /// The error holds a [`RootsError`]: its kind is that of the failure to read
     /// a source that was named, `NotFound` if there is no source, and otherwise,
     /// if none gave a usable root, that of the first failure to read one or
@@ -156,8 +157,10 @@ impl RootCertStore {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct NativeRoots {
-    /// Roots added.
+    /// Roots newly added to the store.
     pub loaded: usize,
+    /// A source yielded a usable certificate, possibly one already in the store.
+    usable: bool,
     /// Files and directories that were read, whether or not they held roots.
     pub sources: alloc::vec::Vec<std::path::PathBuf>,
     /// What was left out, and why.
@@ -332,7 +335,7 @@ impl NativeRoots {
     pub(crate) fn into_result(self) -> std::io::Result<usize> {
         let error = if let Some(error) = self.source_error {
             error
-        } else if self.loaded > 0 {
+        } else if self.usable {
             return Ok(self.loaded);
         } else if self.sources.is_empty() && self.skipped.is_empty() {
             RootsError::NotInstalled
@@ -504,8 +507,6 @@ mod native {
             for path in names {
                 match read_hashed_file(&path) {
                     Ok(bytes) => add_file(&mut staged, &mut seen, &mut out, &path, &bytes),
-                    // A dangling link left behind by a removed certificate.
-                    Err(SkipReason::Io(e)) if e.kind() == ErrorKind::NotFound => {}
                     Err(reason) => skip(&mut out, &path, reason),
                 }
             }
@@ -564,13 +565,14 @@ mod native {
                 reason,
             });
         };
-        let mut loaded = 0;
         // Parse a certificate once, but report a refusal at every occurrence.
         let mut add = |der: Vec<u8>| {
             seen.entry(crate::hash::sha256(&der))
                 .or_insert_with(|| {
+                    let before = store.len();
                     store.add_der(der)?;
-                    loaded += 1;
+                    out.usable = true;
+                    out.loaded += store.len() - before;
                     Ok(())
                 })
                 .clone()
@@ -580,7 +582,6 @@ mod native {
             if let Err(e) = add(bytes.to_vec()) {
                 skip(None, SkipReason::Refused(e));
             }
-            out.loaded += loaded;
             return;
         }
         let Ok(text) = core::str::from_utf8(bytes) else {
@@ -632,7 +633,6 @@ mod native {
         if index == 0 {
             skip(None, SkipReason::NoCertificate);
         }
-        out.loaded += loaded;
     }
 
     #[cfg(test)]
@@ -705,6 +705,48 @@ mod native {
                 [(bundle, Some(1)), (hashed_dir.join("00000001.0"), None)],
                 "{report:?}"
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_dangling_hash_link_reports_the_read_error() {
+            let scratch = straumr_test_support::Scratch::new("dangling");
+            let dir = scratch.path();
+            let link = dir.join("00000001.0");
+            std::os::unix::fs::symlink("missing.pem", &link).unwrap();
+            let bundle = dir.join("bundle.pem");
+            std::fs::write(&bundle, pem()).unwrap();
+            let mut store = RootCertStore::new();
+            let report = store.add_native_roots_from(Some(&bundle), Some(&[dir.to_path_buf()]));
+            assert_eq!(report.loaded, 1);
+            let [skipped] = &report.skipped[..] else {
+                panic!("{report:?}");
+            };
+            assert_eq!(skipped.path, link);
+            assert_eq!(skipped.index, None);
+            assert!(
+                matches!(&skipped.reason, SkipReason::Io(e) if e.kind() == ErrorKind::NotFound)
+            );
+        }
+
+        #[test]
+        fn an_installed_root_already_in_the_store_is_usable_once() {
+            let scratch = straumr_test_support::Scratch::new("overlap");
+            let bundle = scratch.path().join("bundle.pem");
+            let root = pem();
+            let mut store = RootCertStore::new();
+            store.add_pem(&root).unwrap();
+            std::fs::write(&bundle, &root).unwrap();
+            let report = store.add_native_roots_from(Some(&bundle), Some(&[]));
+            assert!(report.skipped.is_empty());
+            assert_eq!(report.into_result().unwrap(), 0);
+            assert_eq!(store.len(), 1);
+
+            // A different certificate with the very same subject still counts.
+            std::fs::write(&bundle, alloc::format!("{root}{}", pem())).unwrap();
+            let report = store.add_native_roots_from(Some(&bundle), Some(&[]));
+            assert_eq!(report.into_result().unwrap(), 1);
+            assert_eq!(store.len(), 2);
         }
 
         fn read_bundle(bundle: &str) -> NativeRoots {
@@ -991,6 +1033,8 @@ mod tests {
         let loaded = store.add_webpki_roots();
         assert_eq!(loaded, store.len());
         assert!(loaded > 100);
+        assert_eq!(store.add_webpki_roots(), 0);
+        assert_eq!(store.len(), loaded);
         std::eprintln!(
             "loaded {loaded} of {} Mozilla certificates",
             webpki_root_certs::TLS_SERVER_ROOT_CERTS.len()

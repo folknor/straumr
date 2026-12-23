@@ -591,6 +591,28 @@ fn ureq_projects_redirects_and_pooling() {
     }
 }
 
+/// The response fills ureq's buffer exactly. The rest of the same TLS record
+/// is still unread even though the socket and the HTTP buffer are empty.
+#[test]
+fn ureq_does_not_pool_a_stream_with_unread_plaintext() {
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let mut first = secure(accept(listener), cfg).unwrap();
+        assert!(head(&mut first).starts_with("GET / HTTP/1.1\r\n"));
+        let record = [OK, b"extra"].concat();
+        assert_eq!(first.write(&record).unwrap(), record.len());
+        first.flush().unwrap();
+        ok_peer(listener, cfg);
+    });
+    let (tls, seen) = observed(trusting(roots));
+    let client = agent(config().input_buffer_size(OK.len()).build(), tls);
+    for _ in 0..2 {
+        let mut response = client.get(&url).call().unwrap();
+        assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+    }
+    task.join().unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
 /// The port of the URL and a retry are reported as they were.
 #[test]
 fn ureq_reports_a_retry_on_another_port() {

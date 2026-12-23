@@ -171,6 +171,28 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
     stream
 }
 
+#[cfg(feature = "ureq")]
+#[test]
+fn reuse_requires_every_input_buffer_to_be_empty() {
+    for version in [TLS12, TLS13] {
+        let mut s = open(version);
+        assert!(s.reusable_client());
+        s.get_mut().say(b"ab");
+        let wire = core::mem::take(&mut s.get_mut().inbox);
+        s.feed(&wire[..1]).unwrap();
+        assert!(!s.reusable_client(), "partial record");
+        s.feed(&wire[1..]).unwrap();
+        assert!(!s.reusable_client(), "application data in the engine");
+        let mut byte = [0];
+        s.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'a']);
+        assert!(!s.reusable_client(), "application data in the stream");
+        s.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'b']);
+        assert!(s.reusable_client());
+    }
+}
+
 /// How a signature is not made.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fault {
@@ -555,6 +577,28 @@ fn what_the_peer_said_before_it_closed_is_read_after_a_failed_write() {
     }
 }
 
+#[test]
+fn a_read_past_output_that_failed_stays_failed() {
+    for silence in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+        let mut s = open(TLS13);
+        s.get_mut().silence = silence;
+        s.get_mut().room = 0;
+        s.get_mut().full = ErrorKind::BrokenPipe;
+        assert_eq!(s.write(b"x").unwrap(), 1);
+        let first = s.read_past_output(&mut [0]).unwrap_err();
+        assert_eq!(first.kind(), ErrorKind::BrokenPipe);
+        let reads = s.get_ref().reads;
+        s.get_mut().peer.close().unwrap();
+        s.get_mut().collect();
+        let repeat = s.read_past_output(&mut [0]).unwrap_err();
+        assert!(core::ptr::eq(
+            transport_error(&first).unwrap(),
+            transport_error(&repeat).unwrap()
+        ));
+        assert_eq!(s.get_ref().reads, reads);
+    }
+}
+
 /// A goodbye that could not be delivered is no reason to doubt what the peer says
 /// about itself.
 #[test]
@@ -568,6 +612,26 @@ fn an_undelivered_goodbye_does_not_explain_an_end_of_the_peer() {
     stream.get_mut().ended = true;
     let error = stream.read(&mut [0]).unwrap_err();
     assert_eq!(Error::of(&error), Some(&Error::Truncated));
+}
+
+fn at_quiet_limit(short_by: usize) -> TlsStream<Pipe> {
+    let mut s = open(TLS13);
+    s.get_mut().say(b"a");
+    s.quiet = MAX_QUIET - s.get_ref().inbox.len() + short_by;
+    s.get_mut().say(b"b");
+    s
+}
+
+#[test]
+fn the_quiet_limit_is_independent_of_read_ahead() {
+    let mut s = at_quiet_limit(0);
+    let mut bytes = [0; 2];
+    s.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"ab");
+
+    let mut s = at_quiet_limit(1);
+    let error = s.read(&mut bytes).unwrap_err();
+    assert_eq!(Error::of(&error), Some(&Error::QuietLimit));
 }
 
 /// The data in front of a failure is there whether or not both arrived at once.
@@ -1223,6 +1287,29 @@ mod sides {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_async_quiet_limit_is_independent_of_read_ahead() {
+        let (tasks, mut s) = (Tasks::new(), at_quiet_limit(0));
+        assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+        assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+        let mut s = at_quiet_limit(1);
+        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn an_async_read_that_failed_stays_failed() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        s.get_mut().full = ErrorKind::BrokenPipe;
+        room(&mut s, 0);
+        assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+        let reads = s.get_ref().reads;
+        s.get_mut().peer.close().unwrap();
+        s.get_mut().collect();
+        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+        assert_eq!(s.get_ref().reads, reads);
     }
 
     /// The budget for reads is spent on the last piece of a record. What it

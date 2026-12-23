@@ -65,6 +65,11 @@ pub(super) trait SessionEngine: Send {
     fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize;
     fn send(&mut self, app: &[u8]) -> Result<(), Error>;
     fn pending_output(&self) -> usize;
+    /// Only a client past version selection can go back into a client pool.
+    #[cfg(feature = "ureq")]
+    fn client_input_drained(&self) -> bool {
+        false
+    }
     fn wants_write(&self) -> bool;
     /// Queues close_notify; nothing more is sent afterwards.
     fn close_notify(&mut self) -> Result<(), Error>;
@@ -129,6 +134,10 @@ impl SessionEngine for ClientConnection {
     }
     fn pending_output(&self) -> usize {
         ClientConnection::pending_output(self)
+    }
+    #[cfg(feature = "ureq")]
+    fn client_input_drained(&self) -> bool {
+        self.input_drained()
     }
     fn wants_write(&self) -> bool {
         ClientConnection::wants_write(self)
@@ -266,6 +275,10 @@ impl SessionEngine for ClientConnection12 {
     }
     fn pending_output(&self) -> usize {
         ClientConnection12::pending_output(self)
+    }
+    #[cfg(feature = "ureq")]
+    fn client_input_drained(&self) -> bool {
+        self.input_drained()
     }
     fn wants_write(&self) -> bool {
         ClientConnection12::wants_write(self)

@@ -75,7 +75,8 @@ operation, one of the transport by those of its direction, and one of the output
 by reads too. A read first returns what was decrypted before the failure. An
 asynchronous read, and `read_past_output`, also take what a transport whose output
 failed still has: often the peer answered, or sent the alert that says why, before
-it closed.
+it closed. Once either read has exhausted that input and returned the output
+failure, later reads repeat it.
 Call `close()` explicitly
 before dropping the stream to send the alert.
 
@@ -227,7 +228,8 @@ installed CA bundle and the hashed certificate directories, and skips
 unsupported entries. On Windows, which has neither, `native()` fails unless one
 of the two variables names a source. Use
 `configured()` for the union of all enabled sources, which is an error if it
-holds no root.
+holds no root. Each certificate counts once across sources. Adding a bundle
+that contains only roots already in the store succeeds and adds zero roots.
 
 None of these stores knows what Windows or macOS trusts or distrusts. A root
 installed only in the Windows certificate store or the macOS keychain is missing
