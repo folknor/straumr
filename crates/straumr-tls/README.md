@@ -589,7 +589,8 @@ fn issue(
 `Certificate::issue_from_csr` copies the complete subject and the DNS names of the request.
 If the subject is empty, the `subjectAltName` is critical. Issuing fails for
 an identity that verifiers would refuse, such as an empty issuer, a serial
-number of zero or a control character in a name.
+number of zero, a control character in a name, a CA without a subject or an empty entry in
+the `subjectAltName`.
 
 Use `Certificate::parse_der` to check structure before reading the issuer,
 subject, SANs, validity, SPKI or SHA-256 and legacy SHA-1 thumbprints.

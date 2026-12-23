@@ -112,6 +112,16 @@ pub fn parse_oid(body: &[u8]) -> Result<Vec<u64>, Error> {
     Ok(arcs)
 }
 
+/// Whether `body` is an OID in its one DER encoding, however large its arcs are.
+/// For whoever does not need the numbers: [`parse_oid`] refuses an arc beyond
+/// `u64`, such as a UUID under 2.25.
+pub(crate) fn is_canonical_oid(body: &[u8]) -> bool {
+    let ends = |b: u8| b & 0x80 == 0;
+    body.first().is_some_and(|&b| b != 0x80)
+        && body.last().is_some_and(|&b| ends(b))
+        && !body.windows(2).any(|w| ends(w[0]) && w[1] == 0x80)
+}
+
 /// Convenience: a full DER `OBJECT IDENTIFIER` TLV from arcs.
 pub fn oid_tlv(arcs: &[u64]) -> Vec<u8> {
     encode_oid(&encode_oid_arcs(arcs))
@@ -170,6 +180,34 @@ mod tests {
             let body = encode_oid_arcs(&arcs);
             assert_eq!(parse_oid(&body).unwrap(), arcs);
         }
+    }
+
+    /// It agrees with the parser wherever the arcs fit, and takes larger ones.
+    #[test]
+    fn canonical_whatever_the_size_of_an_arc() {
+        for body in [
+            &[][..],
+            &[0x80],
+            &[0x2a],
+            &[0x2a, 0x86],
+            &[0x2a, 0x80, 1],
+            &[0x2a, 0x81, 0x80, 1],
+            &[0x80, 1],
+            &[0x88, 0x37, 3],
+        ] {
+            assert_eq!(
+                is_canonical_oid(body),
+                parse_oid(body).is_ok(),
+                "{body:02x?}"
+            );
+        }
+        let mut uuid = [0xff; 20];
+        uuid[0] = 0x69;
+        uuid[1] = 0x83;
+        assert!(!is_canonical_oid(&uuid));
+        uuid[19] = 0x7f;
+        assert!(is_canonical_oid(&uuid));
+        assert!(parse_oid(&uuid).is_err());
     }
 
     /// `40 * arcs[0] + arcs[1]` used to be unchecked: a huge `arcs[1]` panicked

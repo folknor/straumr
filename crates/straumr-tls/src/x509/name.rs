@@ -278,12 +278,17 @@ pub(crate) fn read_subject(
 
 /// Reads one `Name` and hands each attribute to `f` once it is checked, with the
 /// number of the relative distinguished name that it is in.
+///
+/// [`Error::UnsupportedName`] comes only once all the rest is found in order, so
+/// it hides nothing that is wrong beside the values that are not supported. Those
+/// are not looked into.
 fn walk<'a>(
     reader: &mut Reader<'a>,
     mut f: impl FnMut(usize, NameAttribute<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut seq = reader.read_sequence()?;
     let mut rdn = 0;
+    let mut unsupported = false;
     while !seq.is_empty() {
         // RelativeDistinguishedName ::= SET SIZE (1..MAX) OF
         // AttributeTypeAndValue. Every one of them counts: dropping some would
@@ -299,7 +304,13 @@ fn walk<'a>(
             // Strict DER: exactly `SEQUENCE { type, value }`.
             atv.finish()?;
             let (tag, contents) = Reader::new(value_der).read_any()?;
-            let kind = ValueKind::of(&arcs, tag)?;
+            let kind = match ValueKind::of(&arcs, tag) {
+                Err(Error::UnsupportedName) => {
+                    unsupported = true;
+                    continue;
+                }
+                kind => kind?,
+            };
             match kind {
                 ValueKind::Text => check_text(tag, contents)?,
                 ValueKind::Bits if is_canonical_bit_string(contents) => {}
@@ -317,6 +328,9 @@ fn walk<'a>(
             )?;
         }
         rdn += 1;
+    }
+    if unsupported {
+        return Err(Error::UnsupportedName);
     }
     Ok(())
 }
@@ -651,6 +665,30 @@ mod tests {
                 _ => NameValue::Text(core::str::from_utf8(value).unwrap().into()),
             };
             assert_eq!(attribute.value(), shown, "{case}");
+        }
+    }
+
+    /// What cannot be read hides nothing that is wrong, on either side of it.
+    #[test]
+    fn a_malformed_name_is_never_just_unsupported() {
+        const POSTAL_ADDRESS: &[u64] = &[2, 5, 4, 16];
+        let one = |arcs: &[u64], tag_byte, value: &[u8]| {
+            let atv = encode_sequence(&[oid_tlv(arcs), encode_tlv(tag_byte, value)].concat());
+            encode_tlv(tag::SET, &atv)
+        };
+        let line = encode_string(tag::UTF8_STRING, "1 Street");
+        let foreign = one(POSTAL_ADDRESS, tag::SEQUENCE, &line);
+        let read = |rdns: &[&[u8]]| Name::from_der(&encode_sequence(&rdns.concat())).err();
+        let good = one(oid::COMMON_NAME, tag::UTF8_STRING, b"x");
+        assert_eq!(read(&[&foreign]), Some(Error::UnsupportedName));
+        assert_eq!(read(&[&foreign, &good]), Some(Error::UnsupportedName));
+        for bad in [
+            encode_tlv(tag::SET, &[]),
+            one(oid::COMMON_NAME, tag::UTF8_STRING, b"\n"),
+            one(oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING, &[8, 0]),
+        ] {
+            assert_eq!(read(&[&foreign, &bad]), Some(Error::Malformed));
+            assert_eq!(read(&[&bad, &foreign]), Some(Error::Malformed));
         }
     }
 

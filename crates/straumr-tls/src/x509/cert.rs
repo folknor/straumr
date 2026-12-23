@@ -110,6 +110,14 @@ impl CaStatus {
             CaRole::OcspResponder => !declared_ca && !usage.is_set(KeyCertSign),
         }
     }
+
+    /// Whether the certificate is of somebody who signs certificates or CRLs.
+    /// Those name their issuer, so its subject cannot be empty (RFC 5280
+    /// §4.1.2.6), whatever else names it.
+    pub(super) fn needs_subject(self, usage: KeyUsage) -> bool {
+        use super::KeyUsageBit::{CrlSign, KeyCertSign};
+        matches!(self, Self::Ca { .. }) || usage.is_set(KeyCertSign) || usage.is_set(CrlSign)
+    }
 }
 
 /// A configured anchor may terminate a path if it can issue certificates

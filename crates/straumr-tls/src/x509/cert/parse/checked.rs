@@ -170,22 +170,34 @@ pub(crate) struct SubjectAltNames<'a> {
 
 impl<'a> SubjectAltNames<'a> {
     fn decode(&mut self, der: &'a [u8], critical: bool) -> Result<(), Error> {
-        walk_general_names(der, |form, value| {
-            self.count += 1;
-            self.forms.insert(form);
-            match form {
-                Form::Dns => self.dns.push(dns_san_name(value)?),
-                Form::Ip => self.ips.push(ip_san_name(value)?),
-                Form::Email => self.emails.push(ia5_san_name(value)?),
-                Form::Uri => self.uris.push(ia5_san_name(value)?),
-                Form::Directory => self.directory.push(directory_name_tlv(value)?),
-                Form::RegisteredId if !critical => {
-                    parse_oid(value)?;
-                }
-                Form::Other | Form::X400 | Form::EdiParty if !critical && !value.is_empty() => {}
-                _ => return Err(Error::Malformed),
-            }
-            Ok(())
+        walk_general_names(der, |form, value| self.add(form, value, critical))
+    }
+
+    fn add(&mut self, form: Form, value: &'a [u8], critical: bool) -> Result<(), Error> {
+        self.count += 1;
+        self.forms.insert(form);
+        match form {
+            Form::Dns => self.dns.push(dns_san_name(value)?),
+            Form::Ip => self.ips.push(ip_san_name(value)?),
+            Form::Email => self.emails.push(ia5_san_name(value)?),
+            Form::Uri => self.uris.push(ia5_san_name(value)?),
+            Form::Directory => self.directory.push(directory_san_name(value)?),
+            Form::RegisteredId if !critical && is_canonical_oid(value) => {}
+            Form::Other | Form::X400 | Form::EdiParty if !critical && !value.is_empty() => {}
+            _ => return Err(Error::Malformed),
+        }
+        Ok(())
+    }
+
+    /// Refuses, for whoever issues, a value with an entry that no strict reader
+    /// takes. What only this crate cannot read passes, because others can: a form
+    /// it does not know in a critical extension, or a directoryName with an
+    /// attribute it does not support.
+    pub(in crate::x509::cert) fn check_for_issuing(der: &'a [u8]) -> Result<(), Error> {
+        let mut names = Self::default();
+        walk_general_names(der, |form, value| match names.add(form, value, false) {
+            Err(Error::UnsupportedName) => Ok(()),
+            added => added,
         })
     }
 }
@@ -258,12 +270,17 @@ impl Certificate {
         let frame = Frame::read(der, |id, critical, value| {
             contents.extension(id, critical, value)
         })?;
-        let algorithm = SignatureAlgorithmIdentifier::from_der(frame.sig_algid)?;
+        // Not a rule of `Frame::read`, since it goes by what extensions say.
         let unstated = if frame.version < 3 {
             CaStatus::LegacyUnstated
         } else {
             CaStatus::EndEntity
         };
+        let status = contents.status.unwrap_or(unstated);
+        if frame.subject == EMPTY_NAME && status.needs_subject(contents.usage) {
+            return Err(Error::Malformed);
+        }
+        let algorithm = SignatureAlgorithmIdentifier::from_der(frame.sig_algid)?;
         Ok(CertFields {
             der,
             tbs: frame.tbs,
@@ -279,7 +296,7 @@ impl Certificate {
             spki: frame.spki,
             usage: contents.usage,
             constraints: CaConstraints {
-                status: contents.status.unwrap_or(unstated),
+                status,
                 names: contents.names,
                 eku: contents.eku,
             },

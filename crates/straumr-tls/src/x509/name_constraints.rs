@@ -281,16 +281,6 @@ pub(super) fn ia5_name(value: &[u8]) -> Result<&str, Error> {
     core::str::from_utf8(value).map_err(|_| Error::Malformed)
 }
 
-/// Validates the body of an EXPLICIT `[4] directoryName` - it must be exactly
-/// one well-formed `Name` TLV - and returns that TLV.
-pub(super) fn directory_name_tlv(value: &[u8]) -> Result<&[u8], Error> {
-    let mut r = Reader::new(value);
-    let name = r.read_element()?;
-    r.finish()?;
-    Name::skip(&mut Reader::new(name))?;
-    Ok(name)
-}
-
 /// Parses a `GeneralSubtrees` (`SEQUENCE OF GeneralSubtree`) body into `out`.
 /// `GeneralSubtree ::= SEQUENCE { base GeneralName, minimum [0] DEFAULT 0,
 /// maximum [1] OPTIONAL }`. RFC 5280 §4.2.1.10 forbids both `minimum` (when

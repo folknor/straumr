@@ -10,6 +10,7 @@ mod pem;
 pub mod pkcs8;
 mod writer;
 
+pub(crate) use oid::is_canonical_oid;
 pub use oid::{encode_oid_arcs, oid_tlv, parse_oid};
 pub use pem::{base64_decode, base64_encode, pem_decode, pem_encode};
 pub use writer::{

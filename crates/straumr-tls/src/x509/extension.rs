@@ -61,7 +61,8 @@ pub enum GeneralName {
     Uri(String),
     /// `directoryName` (`[4] Name`): an X.500 distinguished name. In a
     /// `nameConstraints` subtree it matches every name it is an RDN-prefix
-    /// of (RFC 5280 §4.2.1.10).
+    /// of (RFC 5280 §4.2.1.10), an empty one all of them. In a
+    /// `subjectAltName` it cannot be empty.
     DirectoryName(Name),
 }
 
@@ -339,7 +340,9 @@ pub fn extended_key_usage(oids: &[&[u64]]) -> Extension {
 
 /// `subjectAltName` (RFC 5280 §4.2.1.6). Non-critical when subject is
 /// non-empty; the caller is expected to mark it critical (by post-mutating
-/// the returned struct) when the subject DN is empty.
+/// the returned struct) when the subject DN is empty. An entry that names nobody,
+/// such as an empty [`GeneralName::DirectoryName`], is refused when a
+/// certificate is issued with it.
 pub fn subject_alt_name(names: &[GeneralName]) -> Extension {
     let mut body = Vec::new();
     for n in names {

@@ -4,11 +4,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{CaStatus, Certificate, MAX_CERT_EXTENSIONS};
-use crate::der::{Reader, is_canonical_bit_string, parse_oid, pem_decode, pem_encode, tag};
+use crate::der::{
+    Reader, is_canonical_bit_string, is_canonical_oid, parse_oid, pem_decode, pem_encode, tag,
+};
 use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{ExtendedKeyUsage, Extension, KeyUsage, KeyUsageBits};
-use crate::x509::name_constraints::{directory_name_tlv, ia5_name, parse_name_constraints};
-use crate::x509::{Error, KeyPurpose, Name, NameConstraints, ParseLimit, PolicyOid, Validity, oid};
+use crate::x509::name_constraints::{ia5_name, parse_name_constraints};
+use crate::x509::{
+    EMPTY_NAME, Error, KeyPurpose, Name, NameConstraints, ParseLimit, PolicyOid, Validity, oid,
+};
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 
 mod checked;
@@ -462,7 +466,8 @@ impl Certificate {
     /// The rfc822Name entries of the `subjectAltName` extension (RFC 5280
     /// §4.2.1.6), verbatim, or an empty list if the certificate has no such
     /// extension. Each entry must be non-empty printable ASCII (an IA5String
-    /// with no control characters), else the certificate is `Malformed`.
+    /// with no control characters) and not of spaces alone, else the certificate is
+    /// `Malformed`.
     pub fn subject_alt_emails(&self) -> Result<Vec<String>, Error> {
         let mut out = Vec::new();
         self.walk_extensions(|id, _critical, value| {
@@ -481,8 +486,8 @@ impl Certificate {
 
     /// The uniformResourceIdentifier entries of the `subjectAltName`
     /// extension, verbatim, or an empty list if the certificate has no such
-    /// extension. Each entry must be non-empty printable ASCII, else the
-    /// certificate is `Malformed`.
+    /// extension. Each entry must be non-empty printable ASCII and not of spaces
+    /// alone, else the certificate is `Malformed`.
     pub fn subject_alt_uris(&self) -> Result<Vec<String>, Error> {
         let mut out = Vec::new();
         self.walk_extensions(|id, _critical, value| {
@@ -499,17 +504,16 @@ impl Certificate {
         Ok(out)
     }
 
-    /// The directoryName entries of the `subjectAltName` extension as raw
-    /// DER `Name` TLVs, or an empty list if the certificate has no such
-    /// extension. Each entry must decode as an `RDNSequence`, else the
-    /// certificate is `Malformed`.
+    /// The directoryName entries of the `subjectAltName` extension, or an empty
+    /// list if the certificate has no such extension. An empty name, which names
+    /// nobody, is [`Error::Malformed`] (RFC 5280 §4.2.1.6).
     pub fn subject_alt_directory_names(&self) -> Result<Vec<Name>, Error> {
         let mut out = Vec::new();
         self.walk_extensions(|id, _critical, value| {
             if id == oid::SUBJECT_ALT_NAME {
                 walk_general_names(value, |t, v| {
                     if t == Form::Directory {
-                        out.push(Name::from_der(v)?);
+                        out.push(Name::from_der(directory_san_name(v)?)?);
                     }
                     Ok(())
                 })?;
@@ -879,7 +883,8 @@ impl Certificate {
     ///
     /// Whatever [`parse_der`](Self::parse_der) accepts passes here too. That one looks
     /// closer, at the key, the parameters of the signature and the contents of the
-    /// extensions that path validation goes by. Neither verifies the signature.
+    /// extensions that path validation goes by. So only that one refuses an authority whose
+    /// empty subject has a critical `subjectAltName` in its place. Neither verifies the signature.
     pub fn check_well_formed(&self) -> Result<(), Error> {
         Frame::read(&self.der, |id, _critical, value| {
             if id == oid::SUBJECT_ALT_NAME {
@@ -896,7 +901,7 @@ impl Certificate {
     }
 }
 
-fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
+pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
     let mut r = Reader::new(value);
     let mut seq = r.read_sequence()?;
     // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is not DER.
@@ -1069,7 +1074,7 @@ fn parse_inhibit_any_policy(value: &[u8]) -> Result<u32, Error> {
     Ok(n)
 }
 
-fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
+pub(super) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
     // Parse the BIT STRING manually so we accept non-zero unused-
     // bits prefixes (the `Reader::read_bit_string` helper only
     // handles `unused_bits == 0`, which is fine for SPKI keys but
@@ -1149,19 +1154,17 @@ fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {
 /// Parses a `SubjectAltName` value (`SEQUENCE OF GeneralName`), collecting
 /// the dNSName (`[2] IA5String`, tag 0x82) entries.
 ///
-/// The validation here is intentionally strict beyond a literal reading of
-/// RFC 5280 §4.2.1.6 (which only requires IA5). Each entry must additionally:
+/// Whether an entry has the preferred name syntax that RFC 5280 §4.2.1.6 asks of
+/// the CA is not looked at. Each entry must:
 ///
-/// * be non-empty (zero-length dNSName entries are nonsense and exist only
+/// * be non-empty and not of spaces alone (zero-length dNSName entries are nonsense and exist only
 ///   to confuse downstream matchers);
 /// * contain only printable ASCII (`0x20..=0x7E`) - control characters
 ///   (including NUL) are rejected to defeat embedded-NUL host confusion in
 ///   any consumer that forwards the parsed `String` across an FFI boundary
 ///   or into a log line that splits on `\n`;
-/// * NOT be an IP literal in disguise. RFC 6125 §6.5.2: implementations
-///   "MUST NOT seek a match for a reference identifier of CN-ID or DNS-ID
-///   if the presented identifiers include an IP address". The cheapest way
-///   to enforce that is at parse time: dNSName entries shaped like an IPv4
+/// * NOT be an IP literal in disguise, which a name matcher could take for the
+///   address. The cheapest way to prevent that is at parse time: dNSName entries shaped like an IPv4
 ///   address `inet_aton` accepts ([`looks_like_ip_literal`]) or containing
 ///   a colon (any IPv6 form) are rejected here so they can never reach the
 ///   hostname matcher. IPs belong in the iPAddress (`[7]`) slot - see
@@ -1209,14 +1212,31 @@ fn walk_general_names<'a>(
 }
 
 /// Validates a SAN entry carried as an IA5String (dNSName, rfc822Name,
-/// uniformResourceIdentifier): non-empty printable ASCII only, see
-/// [`ia5_name`]. A constraint may legitimately be empty (a dNSName `""`
-/// covers every host); a presented name may not.
+/// uniformResourceIdentifier): printable ASCII only, see [`ia5_name`], and not
+/// blank. RFC 5280 §4.2.1.6 allows no empty entry and names `" "` too. A
+/// constraint may legitimately be empty (a dNSName `""` covers every host); a
+/// presented name may not.
 fn ia5_san_name(value: &[u8]) -> Result<&str, Error> {
-    if value.is_empty() {
+    if value.iter().all(|&b| b == b' ') {
         return Err(Error::Malformed);
     }
     ia5_name(value)
+}
+
+/// The `Name` TLV in a directoryName entry, `[4]` EXPLICIT. As a constraint an
+/// empty name stands for every name. As an entry it names nobody, and RFC 5280
+/// §4.2.1.6 allows none.
+fn directory_san_name(value: &[u8]) -> Result<&[u8], Error> {
+    // The framing first: a name that is not supported must not hide what comes
+    // after it.
+    let mut reader = Reader::new(value);
+    let name = reader.read_element()?;
+    reader.finish()?;
+    if name == EMPTY_NAME {
+        return Err(Error::Malformed);
+    }
+    Name::skip(&mut Reader::new(name))?;
+    Ok(name)
 }
 
 /// An iPAddress SAN entry surfaced from a parsed cert.
@@ -3513,6 +3533,12 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             critical: false,
             value: encode_sequence(&entries.concat()),
         };
+        let cert = forge_cert_with_version_and_exts(
+            2,
+            &[raw_san(&[encode_tlv(0xA4, &encode_sequence(&[]))])],
+        );
+        let directory = cert.subject_alt_directory_names();
+        assert_eq!(directory, Err(Error::Malformed));
         let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x81, b"")])]);
         assert!(matches!(cert.subject_alt_emails(), Err(Error::Malformed)));
         assert!(matches!(
