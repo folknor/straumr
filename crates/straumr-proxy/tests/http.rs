@@ -695,7 +695,7 @@ mod pac {
         let mut s = SystemSettings::new(Origin::Application);
         s.pac = Some(straumr_proxy::PacSource::Location(url.into()));
         s.proxies.https =
-            straumr_proxy::ProxySlot::Set(straumr_proxy::Proxy::parse("manual:1").unwrap());
+            straumr_proxy::ProxySlot::from(straumr_proxy::Proxy::parse("manual:1").unwrap());
         Resolver::builder()
             .environment([("", ""); 0])
             .settings(s)

@@ -1,0 +1,6 @@
+[Proxy Settings]
+ProxyType=4
+httpProxy=OfficeHttp
+httpsProxy=OfficeTls
+socksProxy=OfficeSocks
+NoProxyFor=OfficeLocal

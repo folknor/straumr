@@ -1,7 +1,8 @@
 //! The proxy settings of the operating system or desktop. Reading and parsing
 //! are apart, so every format is tested on every host.
-use crate::{Bypass, ManualProxies, Proxy, ProxySlot, Result, Route, Scheme, Target};
-use crate::{proxy::Vocabulary, target::RouteSlot};
+use crate::{Bypass, ManualProxies, Result, Route, Target};
+#[cfg(any(unix, test))]
+use crate::{Proxy, ProxySlot, Scheme, proxy::Vocabulary, target::RouteSlot};
 use straumr_http::Cutoff;
 
 #[cfg(target_os = "macos")]
@@ -133,8 +134,7 @@ impl SystemSettings {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            let vars =
-                posix::DesktopEnvironment::from_vars(&std::env::vars_os().collect::<Vec<_>>());
+            let vars = posix::DesktopEnvironment::from_vars(std::env::vars_os().collect());
             posix::read(end, &vars)
         }
         #[cfg(not(any(windows, unix)))]
@@ -157,18 +157,10 @@ impl SystemSettings {
         })
     }
 
+    #[cfg(any(unix, test))]
     fn store(&mut self, slot: RouteSlot, proxy: Result<Proxy>) {
         self.proxies
-            .set(slot, proxy.map_or(ProxySlot::Unreadable, ProxySlot::Set));
-    }
-
-    /// A proxy list stores the port in the endpoint itself. An empty
-    /// entry is unset.
-    #[cfg(any(windows, test))]
-    fn set(&mut self, slot: RouteSlot, value: &str, vocabulary: Vocabulary) {
-        if !value.trim().is_empty() {
-            self.set_endpoint(slot, value, None, vocabulary);
-        }
+            .set(slot, proxy.map_or(ProxySlot::Unreadable, ProxySlot::from));
     }
 
     /// A desktop with separate fields supplies a port even when it is
@@ -180,7 +172,7 @@ impl SystemSettings {
         }
     }
 
-    #[cfg(any(unix, windows, test))]
+    #[cfg(any(unix, test))]
     fn set_endpoint(
         &mut self,
         slot: RouteSlot,
@@ -213,7 +205,12 @@ mod tests {
     #[test]
     fn a_proxy_that_cannot_be_read_never_becomes_direct() {
         let mut s = SystemSettings::new(Origin::Application);
-        s.set(RouteSlot::Https, "nonsense://p:1", Vocabulary::GSettings);
+        s.set_endpoint(
+            RouteSlot::Https,
+            "nonsense://p:1",
+            None,
+            Vocabulary::GSettings,
+        );
         let target = |u| Target::parse(u).unwrap();
         assert!(s.manual(&target("https://a.x/")).is_err());
         assert_eq!(

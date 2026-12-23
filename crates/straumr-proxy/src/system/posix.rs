@@ -107,7 +107,8 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             }
             let http = format!("{schema}.http");
             if raw(&http, "use-authentication") == "true"
-                && let crate::ProxySlot::Set(proxy) = &s.proxies.http
+                && let crate::ProxySlot::Proxies(list) = &s.proxies.http
+                && let [proxy] = list.as_slice()
             {
                 let user = text(&http, "authentication-user");
                 let password = text(&http, "authentication-password");
@@ -123,7 +124,7 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             }
             // GNOME inherits the whole HTTP endpoint when HTTPS has
             // none, including its login or the fact that it was unreadable.
-            if origin == Origin::Gnome && s.proxies.https == crate::ProxySlot::Unset {
+            if origin == Origin::Gnome && s.proxies.https.is_unset() {
                 s.proxies.https.clone_from(&s.proxies.http);
             }
             let ignored = strings(raw(schema, "ignore-hosts"));
@@ -145,10 +146,15 @@ fn locks(options: &str) -> bool {
         .filter_map(|option| option.strip_prefix('$'))
         .any(|option| option.contains('i'))
 }
+
+// The file is read again on refresh and can then name different variables.
+// Keep the resolver's snapshot, wiping the values when it is dropped.
+type KdeEnvironment = BTreeMap<String, Zeroizing<Vec<u8>>>;
+
 /// The `[Proxy Settings]` section of every `kioslaverc`, merged as KConfig
 /// does it. The least important file is the first. Those before the user's
 /// own are the administrator's, who can lock a key, the section or the file.
-fn kde(files: &[impl AsRef<str>]) -> Option<SystemSettings> {
+fn kde(files: &[impl AsRef<str>], env: &KdeEnvironment) -> Option<SystemSettings> {
     let mut found = false;
     let mut section_locked = false;
     let mut values: BTreeMap<String, (String, bool)> = BTreeMap::new();
@@ -187,17 +193,39 @@ fn kde(files: &[impl AsRef<str>]) -> Option<SystemSettings> {
     let mut s = SystemSettings::new(Origin::Kde);
     match get("proxytype") {
         "" | "0" => {}
-        "1" => {
+        mode @ ("1" | "4") => {
+            // Plasma saves the variable name, including after Auto-Detect.
+            // Resolve it only after merging all files and applying locks.
+            let indirect = mode == "4";
+            let lookup = |name: &str| {
+                // A CGI request can supply HTTP_* variables through headers.
+                if name.starts_with("HTTP_") && env.contains_key("REQUEST_METHOD") {
+                    return None;
+                }
+                std::str::from_utf8(env.get(name)?)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            };
             for (name, key) in [
                 ("httpproxy", RouteSlot::Http),
                 ("httpsproxy", RouteSlot::Https),
                 ("socksproxy", RouteSlot::Fallback),
             ] {
-                // `http://host 3128`, with the port after a space.
                 let value = get(name);
-                let endpoint = (!value.is_empty())
-                    .then(|| value.split_once(char::is_whitespace).unwrap_or((value, "")));
-                s.set_at(key, endpoint, Vocabulary::Kde);
+                if value.is_empty() {
+                    continue;
+                }
+                if indirect {
+                    match lookup(value) {
+                        Some(url) => s.set_endpoint(key, url, None, Vocabulary::Kde),
+                        None => s.proxies.set(key, crate::ProxySlot::Unreadable),
+                    }
+                } else {
+                    // `http://host 3128`, with the port after a space.
+                    let endpoint = value.split_once(char::is_whitespace).unwrap_or((value, ""));
+                    s.set_at(key, Some(endpoint), Vocabulary::Kde);
+                }
             }
             // KConfig takes for true whatever does not say false. The wrong
             // way round, the list would send its hosts past the proxy.
@@ -206,7 +234,20 @@ fn kde(files: &[impl AsRef<str>]) -> Option<SystemSettings> {
                 "" | "false" | "no" | "off" | "0" => Dialect::Kde,
                 _ => Dialect::KdeReversed,
             };
-            s.bypass = Bypass::parse(get("noproxyfor"), dialect);
+            let exceptions = get("noproxyfor");
+            if indirect {
+                if !s.configured() {
+                    return None;
+                }
+                // A missing list confers no exceptions, even when reversed.
+                if !exceptions.is_empty()
+                    && let Some(list) = lookup(exceptions)
+                {
+                    s.bypass = Bypass::parse(list, dialect);
+                }
+            } else {
+                s.bypass = Bypass::parse(exceptions, dialect);
+            }
         }
         "2" => {
             let url = get("proxy config script");
@@ -217,8 +258,6 @@ fn kde(files: &[impl AsRef<str>]) -> Option<SystemSettings> {
             });
         }
         "3" => s.auto_detect = true,
-        // The environment, which was read before this.
-        "4" => return None,
         _ => return Some(SystemSettings::unreadable(Origin::Kde)),
     }
     Some(s)
@@ -262,13 +301,14 @@ fn network_manager(output: &str) -> Option<SystemSettings> {
 #[derive(Default)]
 pub(crate) struct DesktopEnvironment {
     desktop: String,
+    variables: KdeEnvironment,
     /// Where KDE keeps its files, the least important directory first.
     config_dirs: Vec<std::path::PathBuf>,
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 impl DesktopEnvironment {
-    pub(crate) fn from_vars(vars: &[(std::ffi::OsString, std::ffi::OsString)]) -> Self {
+    pub(crate) fn from_vars(vars: Vec<(std::ffi::OsString, std::ffi::OsString)>) -> Self {
         use std::{
             ffi::{OsStr, OsString},
             path::PathBuf,
@@ -298,6 +338,15 @@ impl DesktopEnvironment {
                 .unwrap_or_default()
                 .to_owned(),
             config_dirs,
+            variables: vars
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    Some((
+                        key.into_string().ok()?,
+                        Zeroizing::new(value.into_encoded_bytes()),
+                    ))
+                })
+                .collect(),
         }
     }
 }
@@ -325,7 +374,7 @@ pub(crate) fn read(
                 Err(error) => return Err(crate::Error::KdeSettings(error)),
             }
         }
-        Ok(kde(&files))
+        Ok(kde(&files, &env.variables))
     };
     let network = || {
         let active = ["-g", "UUID", "connection", "show", "--active"];
@@ -396,7 +445,7 @@ mod tests {
         gsettings(&parse_gsettings(text), SCHEMA, Origin::Gnome)
     }
     fn kde(text: &str) -> Option<SystemSettings> {
-        super::kde(&[text])
+        super::kde(&[text], &KdeEnvironment::new())
     }
 
     /// Only a mode that says so means that there is nothing here.
@@ -423,11 +472,53 @@ mod tests {
     }
 
     #[test]
+    fn discovery_kde_looks_up_the_merged_names_once() {
+        let vars = KdeEnvironment::from([
+            ("REQUEST_METHOD".into(), Zeroizing::new(Vec::new())),
+            ("HTTP_PROXY".into(), Zeroizing::new(b"header".to_vec())),
+            ("HTTP_SKIP".into(), Zeroizing::new(b"*".to_vec())),
+            ("EMPTY".into(), Zeroizing::new(b"  ".to_vec())),
+            ("INVALID".into(), Zeroizing::new(vec![0xff])),
+            (
+                "Office".into(),
+                Zeroizing::new(b" https://u:p@p.example ".to_vec()),
+            ),
+            ("ONLY".into(), Zeroizing::new(b"inside.example".to_vec())),
+        ]);
+        let admin = "[Proxy Settings]\nProxyType=4\nhttpProxy[$i]=Office\nReversedException=true";
+        let settings = |name: &str| {
+            let user = format!(
+                "[Proxy Settings]\nhttpProxy=changed\nhttpsProxy={name}\nNoProxyFor={name}"
+            );
+            super::kde(&[admin, &user], &vars).unwrap()
+        };
+        for name in [
+            "office",
+            "HTTP_PROXY",
+            "HTTP_SKIP",
+            "EMPTY",
+            "INVALID",
+            "proxy:3128",
+        ] {
+            let s = settings(name);
+            let proxy = s.proxies.http.expect_proxy();
+            assert_eq!(proxy.to_string(), "https://p.example:443");
+            assert!(proxy.has_credentials());
+            assert!(!direct(&s, "http://outside.example/"));
+            assert_eq!(s.proxies.https, crate::ProxySlot::Unreadable);
+        }
+        let s = settings("ONLY");
+        assert!(!direct(&s, "http://inside.example/"));
+        assert!(direct(&s, "http://outside.example/"));
+    }
+
+    #[test]
     fn kde_files_are_merged_and_can_be_locked() {
         let proxy = |files: &[&str]| {
-            let s = super::kde(files).unwrap();
+            let s = super::kde(files, &KdeEnvironment::new()).unwrap();
             match &s.proxies.http {
-                crate::ProxySlot::Set(proxy) => proxy.to_string(),
+                slot if slot.is_unset() => "Unset".into(),
+                slot @ crate::ProxySlot::Proxies(_) => slot.expect_proxy().to_string(),
                 other => format!("{other:?}"),
             }
         };
@@ -454,7 +545,7 @@ mod tests {
         assert_eq!(proxy(&[&shared, host]), "http://own:1");
         assert_eq!(proxy(&[&shared, "[Other]\nhttpProxy=x"]), "http://shared:1");
         assert!(kde("[Proxy Settings][Inner]\nProxyType=1").is_none());
-        assert!(super::kde(&[] as &[&str]).is_none());
+        assert!(super::kde(&[] as &[&str], &KdeEnvironment::new()).is_none());
     }
 
     /// The list means the opposite, so nothing else than a no may be one.
@@ -488,7 +579,7 @@ mod tests {
         let dirs = |vars: &[(&str, &str)]| {
             let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> =
                 vars.iter().map(|(k, v)| (k.into(), v.into())).collect();
-            let env = DesktopEnvironment::from_vars(&vars);
+            let env = DesktopEnvironment::from_vars(vars);
             let shown = env.config_dirs.iter().map(|dir| dir.to_str().unwrap());
             shown.collect::<Vec<_>>().join(" ")
         };
@@ -566,7 +657,7 @@ org.gnome.system.proxy.socks port 0
         );
         assert!(!format!("{s:?}").contains("s3cret"));
         assert_eq!(s.proxies.https.expect_proxy().port(), 3129);
-        assert_eq!(s.proxies.fallback, crate::ProxySlot::Unset);
+        assert!(s.proxies.fallback.is_unset());
         assert!(direct(&s, "http://a.internal/") && direct(&s, "http://10.9.9.9/"));
         assert!(!direct(&s, "http://a.x/"));
 

@@ -1,7 +1,6 @@
 //! Windows Internet Options, as text.
 use super::{Origin, PacSource, SystemSettings};
-use crate::target::RouteSlot;
-use crate::{Bypass, Dialect, proxy::Vocabulary};
+use crate::{Bypass, Dialect, Proxy, ProxySlot, Scheme, proxy::Vocabulary};
 
 #[derive(Debug, Default)]
 pub(crate) struct InternetOptions {
@@ -12,7 +11,7 @@ pub(crate) struct InternetOptions {
 }
 
 fn entries(list: &str) -> impl Iterator<Item = (String, &str)> {
-    list.split([';', ' ', '\t'])
+    list.split(|c: char| c == ';' || c.is_ascii_whitespace())
         .filter(|e| !e.is_empty())
         .map(|e| match e.split_once('=') {
             Some((scheme, server)) if crate::target::valid_scheme(scheme) => {
@@ -38,17 +37,29 @@ pub(crate) fn settings(options: InternetOptions) -> SystemSettings {
         Dialect::WinInet,
     );
     for (key, server) in entries(options.proxy.as_deref().unwrap_or_default()) {
-        match key.as_str() {
-            "" => {
-                s.set(RouteSlot::Http, server, Vocabulary::WinInet);
-                s.set(RouteSlot::Https, server, Vocabulary::WinInet);
-                // An unqualified server speaks HTTP even for the fallback slot.
-                s.proxies.fallback.clone_from(&s.proxies.http);
+        // WinINet uses bare servers for protocols with no specific entry.
+        // They share the fallback list with SOCKS but speak HTTP by default.
+        let (slot, default) = match key.as_str() {
+            "" => (&mut s.proxies.fallback, Scheme::Http),
+            "http" => (&mut s.proxies.http, Scheme::Http),
+            "https" => (&mut s.proxies.https, Scheme::Http),
+            "socks" => (&mut s.proxies.fallback, Scheme::Socks4),
+            _ => continue,
+        };
+        if server.is_empty() {
+            continue;
+        }
+        // Chromium also accepts comma lists within one assignment. A comma
+        // in a login must never turn part of the login into a server.
+        let plain = !server.contains('@');
+        for entry in server.split(|c| plain && c == ',') {
+            let ProxySlot::Proxies(list) = slot else {
+                break;
+            };
+            match Proxy::parse_endpoint(entry, default, Vocabulary::WinInet, None) {
+                Ok(proxy) => list.push(proxy),
+                Err(_) => *slot = ProxySlot::Unreadable,
             }
-            "http" => s.set(RouteSlot::Http, server, Vocabulary::WinInet),
-            "https" => s.set(RouteSlot::Https, server, Vocabulary::WinInet),
-            "socks" => s.set(RouteSlot::Fallback, server, Vocabulary::WinInet),
-            _ => {}
         }
     }
     s
@@ -72,6 +83,59 @@ mod tests {
             Route::Proxy(p) => p.to_string(),
         }
     }
+    #[test]
+    fn discovery_windows_proxy_lists() {
+        let routes = |list, url| read(list, "").manual(&Target::parse(url).unwrap()).unwrap();
+        let proxy = |p| Route::Proxy(crate::Proxy::parse(p).unwrap());
+        for list in [
+            "a:80;b:81",
+            "a:80 b:81",
+            "http=a:80;HTTP=b:81",
+            "http=a:80,b:81",
+        ] {
+            assert_eq!(
+                routes(list, "ws://a.x/"),
+                [proxy("a"), proxy("b:81")],
+                "{list}"
+            );
+        }
+        for list in ["https=x;one;https=y;two", "one;https=x;two;https=y"] {
+            assert_eq!(routes(list, "wss://a.x/"), [proxy("x"), proxy("y")]);
+            for url in ["http://a.x/", "imap://a.x:143"] {
+                assert_eq!(routes(list, url), [proxy("one"), proxy("two")]);
+            }
+        }
+        assert_eq!(
+            routes("socks=a;socks=b:1081", "https://a.x/"),
+            [proxy("socks4://a"), proxy("socks4://b:1081")]
+        );
+        assert_eq!(
+            routes("socks=a;plain;http=specific;socks=b", "https://a.x/"),
+            [proxy("socks4://a"), proxy("plain"), proxy("socks4://b")]
+        );
+        assert_eq!(
+            routes("plain:bad;https=good", "https://a.x/"),
+            [proxy("good")]
+        );
+        assert_eq!(
+            routes("http=u:pa,ss@a;http=b", "http://a.x/"),
+            [proxy("u:pa,ss@a"), proxy("b")]
+        );
+        for list in [
+            "http=a:bad;http=b",
+            "http=a;http=b:bad",
+            "a:bad;b",
+            "http=a:bad;b",
+        ] {
+            let s = read(list, "*.local");
+            assert!(matches!(
+                s.manual(&Target::parse("http://a.x/").unwrap()),
+                Err(crate::Error::InvalidSystemSettings(Origin::Windows))
+            ));
+            assert_eq!(via(&s, "http://a.local/"), "direct");
+        }
+    }
+
     #[test]
     fn malformed_specific_proxy_blocks_fallback_for_its_targets() {
         let s = read("http=a:bad;socks=d:1080", "");
@@ -103,7 +167,7 @@ mod tests {
         let s = read("http://user:pa=ss@proxy.corp:8080", "");
         assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
         assert_eq!(
-            s.proxies.https.expect_proxy().credentials,
+            s.proxies.fallback.expect_proxy().credentials,
             Some(crate::Credentials::new("user", "pa=ss"))
         );
         let s = read("https=user:pa=ss@proxy.corp:8080", "");

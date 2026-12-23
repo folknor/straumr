@@ -328,21 +328,40 @@ pub enum Route {
 }
 
 /// A configured but unreadable proxy must prevent fallback.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProxySlot {
-    #[default]
-    Unset,
-    Set(Proxy),
+    /// In failover order. An empty list means this slot is unset.
+    Proxies(Vec<Proxy>),
+    /// At least one entry could not be read.
     Unreadable,
 }
 
-#[cfg(test)]
+impl Default for ProxySlot {
+    fn default() -> Self {
+        Self::Proxies(Vec::new())
+    }
+}
+
+impl From<Proxy> for ProxySlot {
+    fn from(proxy: Proxy) -> Self {
+        Self::Proxies(vec![proxy])
+    }
+}
+
 impl ProxySlot {
+    /// Whether routing may consult the fallback list for this slot.
+    pub fn is_unset(&self) -> bool {
+        matches!(self, Self::Proxies(list) if list.is_empty())
+    }
+
+    #[cfg(test)]
     pub(crate) fn expect_proxy(&self) -> &Proxy {
-        let Self::Set(proxy) = self else {
-            panic!("expected a proxy, got {self:?}")
-        };
-        proxy
+        if let Self::Proxies(list) = self
+            && let [proxy] = list.as_slice()
+        {
+            return proxy;
+        }
+        panic!("expected one proxy, got {self:?}")
     }
 }
 
@@ -388,13 +407,13 @@ impl ManualProxies {
             return Ok(vec![Route::Direct]);
         }
         let mut slot = target.scheme().slot();
-        if matches!(self.get(slot), ProxySlot::Unset) {
+        if self.get(slot).is_unset() {
             slot = RouteSlot::Fallback;
         }
         match self.get(slot) {
-            ProxySlot::Set(proxy) => Ok(vec![Route::Proxy(proxy.clone())]),
+            ProxySlot::Proxies(list) if list.is_empty() => Ok(vec![Route::Direct]),
+            ProxySlot::Proxies(list) => Ok(list.iter().cloned().map(Route::Proxy).collect()),
             ProxySlot::Unreadable => Err(unreadable(slot)),
-            ProxySlot::Unset => Ok(vec![Route::Direct]),
         }
     }
 }
@@ -410,8 +429,8 @@ mod tests {
         let bypass = Bypass::parse("direct.test", Dialect::NoProxy);
         let mut table = ManualProxies {
             http: ProxySlot::Unreadable,
-            https: ProxySlot::Set(proxy("secure")),
-            fallback: ProxySlot::Set(proxy("fallback")),
+            https: ProxySlot::from(proxy("secure")),
+            fallback: ProxySlot::from(proxy("fallback")),
         };
         let resolve = |table: &ManualProxies, scheme: &str, host: &str| {
             let target = Target::new(scheme, host, 81).unwrap();
@@ -438,14 +457,14 @@ mod tests {
                 [Route::Direct]
             );
         }
-        table.http = ProxySlot::Unset;
+        table.http = ProxySlot::default();
         for scheme in ["http", "ws"] {
             assert_eq!(
                 resolve(&table, scheme, "a.test").unwrap(),
                 [Route::Proxy(proxy("fallback"))]
             );
         }
-        table.fallback = ProxySlot::Unset;
+        table.fallback = ProxySlot::default();
         assert_eq!(resolve(&table, "http", "a.test").unwrap(), [Route::Direct]);
     }
 

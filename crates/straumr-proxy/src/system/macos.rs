@@ -139,7 +139,7 @@ mod tests {
             s.proxies.https.expect_proxy().to_string(),
             "http://proxy.corp:3129"
         );
-        assert_eq!(s.proxies.fallback, crate::ProxySlot::Unset);
+        assert!(s.proxies.fallback.is_unset());
         assert_eq!(
             s.pac,
             Some(PacSource::Location("http://pac.corp/proxy.pac".into()))

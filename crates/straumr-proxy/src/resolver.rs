@@ -550,7 +550,7 @@ impl ResolverBuilder {
                 reader: self.reader.unwrap_or_else(|| {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
-                        let desktop = crate::system::DesktopEnvironment::from_vars(&vars);
+                        let desktop = crate::system::DesktopEnvironment::from_vars(vars);
                         Arc::new(move |end: &Cutoff| crate::system::read_posix(end, &desktop))
                     }
                     #[cfg(not(all(unix, not(target_os = "macos"))))]
@@ -568,9 +568,9 @@ impl ResolverBuilder {
 
 fn parse_proxy_setting(value: &str) -> Result<ProxySlot> {
     if value.trim().is_empty() {
-        Ok(ProxySlot::Unset)
+        Ok(ProxySlot::default())
     } else {
-        Proxy::parse(value).map(ProxySlot::Set)
+        Proxy::parse(value).map(ProxySlot::from)
     }
 }
 
@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn discovery_loopback_override_reaches_system_routes() {
         let mut settings = SystemSettings::new(Origin::Application);
-        settings.proxies.http = ProxySlot::Set(Proxy::parse("p").unwrap());
+        settings.proxies.http = ProxySlot::from(Proxy::parse("p").unwrap());
         settings.bypass = Bypass::parse("localhost:81", Dialect::WinInet);
         let resolver = Resolver::builder()
             .environment([("NO_PROXY", "<-loopback>")])
@@ -766,10 +766,14 @@ mod tests {
             assert_eq!(env(vars, url), expected, "{vars:?} {url}");
         }
         let windows = [("Http_Proxy".into(), "p:1".into())];
-        assert!(matches!(
-            environment(&windows, true).proxies.http,
-            ProxySlot::Set(_)
-        ));
+        assert_eq!(
+            environment(&windows, true)
+                .proxies
+                .http
+                .expect_proxy()
+                .host(),
+            "p"
+        );
         assert!(environment(&windows, false).proxies.is_empty());
     }
     #[test]
@@ -988,7 +992,7 @@ mod tests {
     fn unreadable_system_slot_identifies_the_settings_source() {
         let mut settings = SystemSettings::new(Origin::Application);
         settings.proxies.http = ProxySlot::Unreadable;
-        settings.proxies.fallback = ProxySlot::Set(Proxy::parse("fallback:81").unwrap());
+        settings.proxies.fallback = ProxySlot::from(Proxy::parse("fallback:81").unwrap());
         let system = Resolver::builder()
             .environment([("", ""); 0])
             .settings(settings)
@@ -1023,7 +1027,7 @@ mod tests {
     #[test]
     fn system_settings_come_after_the_environment() {
         let mut s = SystemSettings::new(Origin::Application);
-        s.proxies.https = ProxySlot::Set(Proxy::parse("http://sys:1").unwrap());
+        s.proxies.https = ProxySlot::from(Proxy::parse("http://sys:1").unwrap());
         let build = |vars: &[(&str, &str)]| {
             Resolver::builder()
                 .environment(vars.iter().copied())
@@ -1065,7 +1069,7 @@ mod tests {
                 s.auto_detect = true;
                 s.pac = named.then(|| PacSource::Text(TEXT.into()));
                 if manual {
-                    s.proxies.https = ProxySlot::Set(Proxy::parse("manual:1").unwrap());
+                    s.proxies.https = ProxySlot::from(Proxy::parse("manual:1").unwrap());
                 }
                 for failure in [None, Some(PacFailureCause::Discovery(WpadFailure::Lease))] {
                     let resolver = Resolver::builder()

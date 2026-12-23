@@ -129,7 +129,22 @@ and desktop-selection variables. Use `settings_reader` to replace the system
 read, which gets the `Cutoff` it has to end at, or `system(false)` to use
 environment routing alone. On Windows, system settings belong to the current
 Windows account. A service without Internet Options configured can get a direct
-route. A Windows proxy without a protocol qualifier applies to every scheme.
+route.
+
+In Windows Internet Options, each server in the selected list is a route,
+in order, with no direct route appended. For example, `http=a;http=b;c;d`
+uses `a` then `b` for `http` and `ws`, and `c` then `d` for `https`, `wss`
+and other destinations. This follows [WinINet's default rule](https://learn.microsoft.com/en-us/windows/win32/wininet/enabling-internet-functionality)
+for mixed lists. Chromium can ignore entries after the first bare server
+or ignore bare servers after a protocol assignment. Here `http=` and
+`https=` each have their own list. Bare servers and `socks=` share the
+fallback list and default to HTTP and SOCKS 4 respectively. Separate entries
+with semicolons or whitespace. A single assignment without a login can
+also list servers separated by commas. One unreadable server makes its
+whole list unreadable. The manual table has no separate FTP slot. FTP
+destinations use the fallback list even when Windows or KDE names an
+FTP proxy.
+
 In GNOME a zero port disables a proxy, and HTTPS uses the HTTP proxy when
 its own is disabled. NetworkManager supplies automatic proxy configuration.
 Its browser-only setting does not affect this client. A configured PAC URL
@@ -138,6 +153,20 @@ NetworkManager's automatic mode select WPAD. KDE's settings are those of
 `kioslaverc` in `XDG_CONFIG_HOME` over those in `XDG_CONFIG_DIRS`, except for
 what an administrator locked there with `[$i]`. A mode that is not known is an
 error for every target, in any of these.
+
+In KDE's system proxy mode (`ProxyType=4`), `httpProxy`, `httpsProxy`,
+`socksProxy` and `NoProxyFor` name environment variables, as
+[Plasma writes them](https://github.com/KDE/kio-extras/blob/master/kcms/proxy/ui/main.qml)
+and Chromium reads them. libproxy treats the names themselves as manual
+settings. Here the names are case sensitive and refer to the environment
+at resolver construction, including one supplied to `ResolverBuilder::environment`.
+The standard proxy variables still take precedence. An empty field names
+no variable. Chromium drops a name that resolves to nothing. Here a
+missing, empty or unreadable named proxy variable fails the destinations
+it covers. A missing or empty exceptions variable
+bypasses nothing, even with `ReversedException`. In CGI, variables beginning
+with `HTTP_` are unavailable to these settings because request headers can
+supply them.
 
 A proxy URL can have a login, in which `/`, `?`, `#` and `%` have to be
 percent-encoded. A path after an HTTP proxy is ignored, but one with an `@`
