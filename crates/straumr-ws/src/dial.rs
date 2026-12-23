@@ -269,6 +269,8 @@ impl Dialer {
     async fn establish(&self, opening: Opening) -> Result<Opened, DialError> {
         let Opening { target, client } = opening;
         let deadline = target.deadline.clone();
+        #[cfg(feature = "tokio")]
+        let driver = target.driver;
         let transport = self
             .connector
             .connect_until(target, None, &ClientLimits::default())
@@ -280,7 +282,12 @@ impl Dialer {
             )));
         }
         let (tls_peer, handshake) = (transport.tls_peer, transport.origin_handshake);
-        let mut io = DialIo(transport.io, &deadline);
+        let mut io = DialIo {
+            io: transport.io,
+            deadline: &deadline,
+            #[cfg(feature = "tokio")]
+            driver,
+        };
         let upgrade = async {
             opening::drive_client(&mut io, client)
                 .await
@@ -292,7 +299,7 @@ impl Dialer {
         };
         let (connection, protocol) = deadline.race(upgrade, late).await?;
         Ok(Opened {
-            io: io.0,
+            io: io.io,
             tls_peer,
             handshake,
             clock: Arc::clone(deadline.clock()),
@@ -330,23 +337,33 @@ struct Opening {
     client: ClientOpening,
 }
 
-struct DialIo<'a>(Box<dyn Duplex>, &'a Cutoff);
+struct DialIo<'a> {
+    io: Box<dyn Duplex>,
+    deadline: &'a Cutoff,
+    #[cfg(feature = "tokio")]
+    driver: Driver,
+}
 
 impl OpeningIo for DialIo<'_> {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_read(cx, chunk)
+        Pin::new(&mut self.io).poll_read(cx, chunk)
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, bytes)
+        Pin::new(&mut self.io).poll_write(cx, bytes)
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.io).poll_flush(cx)
     }
 
     fn cutoff(&self) -> Option<&Cutoff> {
-        Some(self.1)
+        Some(self.deadline)
+    }
+
+    #[cfg(feature = "tokio")]
+    fn on_tokio(&self) -> bool {
+        self.driver == Driver::Tokio
     }
 }
 

@@ -21,6 +21,14 @@ pub(crate) trait OpeningIo {
     fn cutoff(&self) -> Option<&Cutoff> {
         None
     }
+
+    /// Whether the stream may have a socket of tokio's below it. A read of one
+    /// is pending until the runtime has polled its reactor and heard of input,
+    /// although the system has it already.
+    #[cfg(feature = "tokio")]
+    fn on_tokio(&self) -> bool {
+        false
+    }
 }
 
 /// Return control to the enclosing cutoff race before starting another
@@ -122,13 +130,22 @@ pub(crate) async fn drive_client(
 
     // The server may have answered and closed before the request went out.
     // An unrelated failure gives no reason to attempt a blocking read.
-    let mode = match send(io, opening.request()).await {
+    let sent = send(io, opening.request()).await;
+    let mode = match sent {
         Ok(()) => ReadMode::Wait,
         Err(e) => {
             if !matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted)
                 || TlsError::of(&e).is_some()
             {
                 return Err(e.into());
+            }
+            // The write heard of the end from the system, most likely before
+            // the reactor did. This comes back once the reactor was polled. It
+            // cannot wait for a first read that is pending instead: TLS that
+            // finds no input after a failed write has failed for good.
+            #[cfg(feature = "tokio")]
+            if io.on_tokio() {
+                ::tokio::task::yield_now().await;
             }
             ReadMode::AfterWriteFailure(e)
         }

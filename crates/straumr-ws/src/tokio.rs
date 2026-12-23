@@ -751,6 +751,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
     fn cutoff(&self) -> Option<&Cutoff> {
         Some(self.1)
     }
+
+    fn on_tokio(&self) -> bool {
+        true
+    }
 }
 
 /// Accepts a WebSocket on `stream` with the default policy

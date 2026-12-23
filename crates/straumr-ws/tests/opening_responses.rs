@@ -554,10 +554,13 @@ fn failed_opening_write_checks_for_a_reply() {
         Some(TlsError::AlertReceived(AlertDescription::CertificateRequired)))));
 }
 
+/// The paused clock moves only when everything waits, so an opening that
+/// waited for more would run into the timeout.
 #[cfg(feature = "tokio")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn failed_opening_write_reads_ready_bytes_only() {
     use tokio::io::{AsyncWriteExt, duplex, join, split};
+    use tokio::time::{Duration, Instant, timeout};
 
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     for reply in [REFUSAL, INTERIM] {
@@ -568,15 +571,113 @@ async fn failed_opening_write_reads_ready_bytes_only() {
         drop(peer);
         let stream = join(reader, writer);
         let result = straumr_ws::tokio::connect_with(stream, "a.example", "/", &handshake);
-        let error = futures_util::FutureExt::now_or_never(result)
+        let start = Instant::now();
+        let error = timeout(Duration::from_secs(1), result)
+            .await
             .expect("must not wait for more response bytes")
             .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::ZERO);
         if reply == REFUSAL {
             assert_refused(error);
         } else {
             assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
         }
     }
+}
+
+/// A connection with an answer that the system has received, and that the
+/// reactor has not been polled for. The server's end has to be kept.
+#[cfg(feature = "tokio")]
+fn answered_unheard() -> (tokio::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut server = listener.accept().unwrap().0;
+    server.write_all(REFUSAL).unwrap();
+    // This waits for it.
+    assert_ne!(client.peek(&mut [0]).unwrap(), 0);
+    client.set_nonblocking(true).unwrap();
+    (tokio::net::TcpStream::from_std(client).unwrap(), server)
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn failed_opening_write_finds_a_reply_before_the_reactor_does() {
+    use tokio::io::{duplex, join, split};
+
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let (writer, peer) = duplex(1);
+    drop(peer);
+    let (client, _server) = answered_unheard();
+    let (reader, _writer) = split(client);
+    let stream = join(reader, writer);
+    let error = straumr_ws::tokio::connect_with(stream, "a.example", "/", &handshake)
+        .await
+        .unwrap_err();
+    assert_refused(error);
+}
+
+#[cfg(all(feature = "dial", feature = "tokio"))]
+#[tokio::test]
+async fn failed_opening_write_finds_a_reply_through_the_dialler() {
+    use futures_lite::{AsyncRead, AsyncWrite};
+    use std::{
+        io::{self, ErrorKind},
+        pin::Pin,
+        task::{Context, Poll, ready},
+    };
+    use straumr_http::{Connect, Connector, Protocol, Target, Transport};
+    use straumr_ws::{DialError, Dialer};
+
+    struct Broken {
+        socket: tokio::net::TcpStream,
+        _server: std::net::TcpStream,
+    }
+    impl AsyncRead for Broken {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut buf = tokio::io::ReadBuf::new(buf);
+            let socket = Pin::new(&mut self.get_mut().socket);
+            ready!(tokio::io::AsyncRead::poll_read(socket, cx, &mut buf))?;
+            Poll::Ready(Ok(buf.filled().len()))
+        }
+    }
+    impl AsyncWrite for Broken {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct Answered;
+    impl Connector for Answered {
+        fn connect(&self, _: Target) -> Connect {
+            Box::pin(async {
+                let (socket, _server) = answered_unheard();
+                let broken = Broken { socket, _server };
+                Ok(Transport::origin(broken, Protocol::Http1))
+            })
+        }
+    }
+    let dialer = Dialer::new().with_connector(std::sync::Arc::new(Answered));
+    let error = straumr_ws::tokio::dial("ws://a.example/", &ClientHandshake::template(), &dialer)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, DialError::Refused(reply) if reply.status() == 503),
+        "{error:?}"
+    );
 }
 
 #[cfg(feature = "dial")]

@@ -59,9 +59,12 @@ If writing or flushing the opening request fails with `BrokenPipe`,
 `ConnectionReset` or `ConnectionAborted`, the client still checks for an
 HTTP refusal or a TLS alert. Either can explain why the server closed.
 Otherwise the write error stands, even if the server sent a 101. A reset
-can discard the reply. Pollable streams are read only while ready. On a
+can discard the reply. Pollable streams are read only while ready, on Tokio
+after its reactor had a turn to hear of the reply. On a
 blocking stream supplied to `connect_with`, the stream's own read timeout
-applies to this check too.
+applies to this check too. A blocking `straumr_tls::TlsStream` does not ask
+its transport again after a failed write, so there only what it had already
+decrypted can explain the end.
 
 ## A server
 
