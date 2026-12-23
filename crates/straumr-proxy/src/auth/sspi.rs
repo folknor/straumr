@@ -29,6 +29,7 @@ pub enum SspiOperation {
 /// denied, and otherwise of a [`LoginProvider`](crate::Error::LoginProvider) error.
 /// Neither is something that the proxy said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct SspiFailure {
     pub operation: SspiOperation,
     /// The `SECURITY_STATUS`.

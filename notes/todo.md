@@ -11,11 +11,11 @@ dated work are in `bz`, not here.
 The only item here where somebody else can do harm, so the first to settle.
 
 With the `pac` feature, Boa runs the script inside the application. Loops and time
-are bounded, memory is not, and the README of straumr-proxy tells the reader to
-treat the source of the script as trusted. That is little to rely on with
+are bounded, memory is not. That matters most with
 automatic discovery: the address then comes from the DHCP lease or is
 `http://wpad.<domain>/wpad.dat`, so whoever runs the network, or can answer on
-it, picks the script. It can use up the memory of the application.
+it, picks the script. It can use up the memory of the application. The README
+says so now, and advises to leave `pac` or discovery off on such networks.
 
 It concerns systems other than Windows and macOS, which run the scripts of the
 system natively, and `Resolver::pac_script` on all of them.
@@ -24,8 +24,6 @@ system natively, and `Resolver::pac_script` on all of them.
   question: a library has no binary of its own to start, so the application would
   have to supply one or let itself be started again.
 - To look at first: whether Boa can be given a limit, or its allocations counted.
-- At the least, and before the release: have the README say that discovery takes
-  a script from the network, and what that script can do.
 
 ### HTTP/2 in the server
 

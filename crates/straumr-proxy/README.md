@@ -72,6 +72,21 @@ let stream = ProxyConnector::default().connect_blocking(&target)?;
 `connect` gives the same as an async stream for any executor. With the
 `tokio` feature `connect_tokio` uses the sockets of the runtime.
 
+| Feature | What it adds |
+| --- | --- |
+| `http-connector`, on by default | `HttpConnector`, for the client of straumr-http |
+| `webpki-roots`, on by default | the bundled Mozilla roots |
+| `native-roots` | the root certificates installed on a Unix system |
+| `public-suffix`, on by default | a wildcard certificate matches no name directly under a public suffix such as `co.uk` |
+| `system-trust` | `TlsPolicy::with_system_trust`, to be given to the two methods below |
+| `tokio` | `connect_tokio`, on the sockets of a Tokio runtime |
+| `pac` | PAC scripts in the Boa engine, see [below](#pac-scripts) |
+
+TLS to an `https` proxy, and `HttpConnector`'s to the origin, trust the root sets that
+are compiled in, all of them together. Without any, both fail before the dial. Set the
+trust with `ProxyConnector::with_proxy_tls` and `with_origin_tls`. The one says nothing
+about the other. `connect` and its variants never speak TLS to the origin.
+
 ## Errors
 
 `connect`, its two variants, `check` and `on_failure` give a `ConnectError`. It has
@@ -195,8 +210,14 @@ WinHTTP and CFNetwork run them on Windows and macOS. Elsewhere enable `pac`,
 which uses the Boa engine. Without it a script named by the system is an
 error, and discovery counts as having found nothing. `Resolver::pac_script`, for
 a script of your own, needs `pac` on every system. Loops and time are
-bounded but Boa has no limit on memory, so treat the script's source as
-trusted.
+bounded but Boa has no limit on memory, and the script runs inside your
+application, so whoever supplies it can use up that memory. With discovery on,
+that is whoever runs the network or can answer on it: the location comes from the
+DHCP lease or is a guessed `http://wpad.<domain>/wpad.dat`, without TLS. Leave `pac`
+off, or discovery, where the network is not trusted.
+
+The portable engine fetches a script from an `https` location with the root sets that
+are compiled in. `with_proxy_tls` and `with_origin_tls` do not apply to that.
 
 A script sees the origin of a secure URL only, and never a query. When the
 system's script cannot be reached the manual proxies and then a direct route

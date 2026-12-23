@@ -83,6 +83,10 @@ Omit `--features FEATURES` when the example has no required features.
 
 Run the cross-crate loopback suite with `brokkr check -p straumr-family-tests`.
 
+## Contributing
+
+Contributions require agreeing to the short [Contributor License Agreement](CLA.md).
+
 ## Acknowledgements
 
 Straumr builds on code and data from these projects. Each crate's `NOTICE`

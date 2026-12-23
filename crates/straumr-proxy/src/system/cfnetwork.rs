@@ -355,15 +355,17 @@ fn execute(script: String, target: &Target, budget: &straumr_http::Cutoff) -> Re
     let asked = target.native_pac_url();
     let budget = budget.clone();
     // A thread of its own has no other run loop sources.
-    thread::spawn(move || {
+    let asker = thread::Builder::new().spawn(move || {
         let script =
             url(&script).ok_or(Error::NativePac(crate::NativePacFailure::ScriptLocation))?;
         let target = url(&asked).ok_or(Error::Invalid(crate::InvalidInput::TargetUrl))?;
         prepare(&target);
         Ok(run(&script, &target, &budget))
-    })
-    .join()
-    .map_err(|_| Error::NativePac(crate::NativePacFailure::CfNetworkPanicked))?
+    });
+    let asker = asker.map_err(|_| Error::NativePac(crate::NativePacFailure::CfNetworkThread))?;
+    asker
+        .join()
+        .map_err(|_| Error::NativePac(crate::NativePacFailure::CfNetworkPanicked))?
 }
 
 /// These need the frameworks. What they expect of a failure is what

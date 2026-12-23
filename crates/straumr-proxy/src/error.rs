@@ -518,6 +518,8 @@ pub enum NativePacFailure {
     /// The wait for CFNetwork's answer ran out of time.
     CfNetworkWait,
     ScriptLocation,
+    /// The system refused the thread that asks CFNetwork.
+    CfNetworkThread,
     CfNetworkPanicked,
 }
 
@@ -547,6 +549,7 @@ impl fmt::Display for NativePacFailure {
             ),
             Self::CfNetworkWait => f.write_str("CFNetwork evaluation timed out"),
             Self::ScriptLocation => f.write_str("script location"),
+            Self::CfNetworkThread => f.write_str("no thread for the CFNetwork evaluation"),
             Self::CfNetworkPanicked => f.write_str("CFNetwork evaluation thread panicked"),
         }
     }

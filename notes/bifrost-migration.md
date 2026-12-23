@@ -3,12 +3,16 @@
 bifrost builds against this tree by path (`../straumr/crates/...`), and does not compile
 against it as it is now. This has what has to change there, and every public API change
 since `e1bf72e`, as the difference between then and now. From reading both sides,
-bifrost at `47e7883a`; nothing was built. Nothing it waits for is still open here. Whoever
+bifrost at `47e7883a`; nothing was built. Nothing it waits for before it can build is still
+open here; a release of bifrost needs straumr on crates.io (straumr#3). Whoever
 has already moved to an earlier state of this tree finds the old names under
 [For those who are at `3f9adbe`](#for-those-who-are-at-3f9adbe).
 
 ## What has to change, by file
 
+- `Cargo.toml`: the five requirements on straumr are `0.0.1` and no longer `0.1.0`. Before that
+  Cargo refuses to build at all (bifrost#38). For 0.0.x every version counts as breaking, so
+  they always go up together.
 - `crates/net/src/wire.rs`
   - `send_error`: `Unsent` is `error.unprocessed()`, everything else `InFlight`. Keep
     the guard on every conversion that drops the transmission state, as those to
@@ -52,8 +56,9 @@ has already moved to an earlier state of this tree finds the old names under
 - `crates/net-core/src/tls.rs`
   - `AnyPrivateKey::Ed25519` and `SigningKey::Ed25519` are gone, so the arm for them in
     `Identity::from_pem` goes too. The wildcard arm stays, for X25519
-    and ML-DSA: the public policy that bifrost has permits no ML-DSA. The missing variants are
-    what stops the crate from compiling (bifrost#37).
+    and ML-DSA: the public policy that bifrost has permits no ML-DSA. This is where the
+    compiler stops first (bifrost#37). Most of the points below keep the file from compiling
+    too.
   - `Error::is_certificate_error` is gone: `source.certificate().is_some()` in
     `protocol`.
   - `Identity::from_pem`: `tls::Identity::new(certs, key)` does the check itself and gives a
@@ -104,7 +109,8 @@ has already moved to an earlier state of this tree finds the old names under
 - TLS policies: the one factory of bifrost, `TlsPolicy::custom` in `wire.rs`, still
   compiles, with a `ClientConfig` from it. `TlsPolicy::client` returns a `TlsSession`, with `open` for the handshake,
   and `TlsPolicy::handshake` is gone. A factory given to `TlsPolicy::custom` must not offer
-  more ALPN protocols than it is asked to. `tls::certificate_rejection` is gone, for
+  more ALPN protocols than it is asked to, and its configuration has to name the server it was
+  asked for, or the dial fails with `WrongServerName`. That of bifrost does both. `tls::certificate_rejection` is gone, for
   `tls()`. `Target::origin_session` and `OriginSession::open` stand for `Target::origin`.
 - `crates/jmap`: its tests build `straumr_ws::Error::Io` from an `io::Error`, which is in an
   `Arc` now. bifrost does not use `straumr_ws::DialError`, which has `TlsSetup`, an HTTP
@@ -133,6 +139,10 @@ has already moved to an earlier state of this tree finds the old names under
 - A proxy password that was refused is not sent again. Neither is one whose renewed Digest
   nonce was called stale, unless a Digest answer already under way still succeeds. `ProxyConnector` in `wire.rs` is made anew for each dial and so remembers
   nothing: the memory stays with bifrost's own latch.
+- A proxy setting with an `@` behind the authority is refused, and `Net::new` with it. That is
+  what a password with a `/`, `?` or `#` looks like that was not percent-encoded.
+- A `TRACE` request with a body or with credentials (`Authorization`, `Cookie`,
+  `Proxy-Authorization`) is `Invalid`.
 - A write to a TLS stream that times out ends the connection. After a failed write an
   asynchronous read still gives what the transport has at that moment, such as an early
   answer, and does not wait for more.
@@ -220,6 +230,51 @@ the names. Up to `3f9adbe` the list was held against a
 comparison of what rustdoc says of it and of `e1bf72e` on Linux with every feature: names,
 fields, signatures and implemented traits. What only types of Windows and macOS have is not in
 that. From there on it is from reading the changes of the sources, on all platforms. Variants of a new type are not listed one by one.
+What changed after `6e395cf`, in the review of defects before the release, has a section of its own
+and was not held against rustdoc, so something can be missing there.
+
+### Since `6e395cf`
+
+bifrost needs none of these to compile.
+
+- straumr-tls
+  - `x509`, `ec` and `rsa` have `Error::Decryption(pbes2::Error)` for an encrypted key that was not
+    opened. A wrong password was `Malformed`. `pbes2::Error` is `Clone` and `Copy` and gains `Entropy`.
+  - `Certificate::issue*`, `self_signed*` and `prepare`, and `CertificationRequest::create*`,
+    refuse an identity that could not be used.
+  - `OcspRequestBuilder::random_nonce` needs a `CryptoRng` and returns a `Result`, and so do
+    `serialize_sct_list` and `Sct::{to_bytes, signed_data_for_x509, signed_data_for_precert}`.
+    `SctVerification::Malformed`, `DnsSubtree::Invalid`, `HostSubtree::Invalid` and
+    `pbkdf2::Error::EmptyOutput` are new.
+  - `HandshakeSigner::is_local`, false unless a signer says otherwise. `Identity::is_external` is
+    false for a signer that is local.
+  - An empty entry in a chain is `ConfigError::IdentityCertificate` with its index, and no longer
+    `IdentityChainEmpty`. `ClientConfig::server_name`. The exporter of TLS 1.3 refuses an empty label.
+- straumr-http: `tls::WrongServerName`, `InvalidRequest::{TraceBody, TraceCredentials}`. A key of
+  `Config::addresses` that no URL can have is an invalid setting. An empty body with a
+  `Content-Encoding` is an empty body and no longer an error.
+- straumr-http-core: `PeerError::ConnectBody`, `UsageError::TraceCredential`,
+  `Response::upgrade_required`, `fields::trace_credential`, and `InvalidState::UpgradeNeeds101Or426`
+  in place of `UpgradeNeeds101`. `ClientConn::send_request` refuses a CONNECT with a body.
+- straumr-proxy: `Error::DigestCountExhausted`, `SocksViolation::Reserved`, and
+  `ProxySlot::Proxies(Vec<Proxy>)` in place of `Set` and `Unset`.
+- straumr-ws: `CallRefusal::PreparedFrameTooLarge`, `WsError::ReplyMaskUnavailable`.
+- straumr-server: `Stub::calls` returns a `Vec<Arc<Call>>`. `Request::query` fails with a
+  `ContentError`, whose `Format::Query` is new. A name that looks like a short name of Windows
+  (`a~1.txt`) is a 404 on every system.
+- straumr-sftp: `PipeOp::ShutdownInput`. As an `io::Error`, a local `Interrupted` or `WouldBlock` is
+  `Other`.
+- straumr-time: `poll_stream` and `ended_by`, the timeout behind an error that `over` has made.
+- A connection that the system has given up is `ConnectionAborted`, where it was `TimedOut`, from an
+  asynchronous `TlsStream`, the sockets of straumr-http, a `Tunnel` and a `BlockingTunnel`, and the
+  openings of a WebSocket. On Windows a blocking read cannot tell it from a timeout of the
+  socket's own. `transport_error` and `ended_by` find the timeout.
+- `Debug` shows lengths in place of contents for the `Message`, `Event` and `CloseFrame` of
+  straumr-ws, for big integers and for SFTP data. A failed `assert_eq!` on them shows no more.
+- `InvalidLimit` of straumr-http-core and `SspiFailure` of straumr-proxy are non-exhaustive.
+  `NativePacFailure::CfNetworkThread` is new.
+- The Tokio servers of straumr-server report what they cut off at the end of `drain_timeout`, as
+  `Cancelled::DrainExpired`.
 
 ### For those who are at `3f9adbe`
 
@@ -372,7 +427,7 @@ What changed since, by the old name. The entries themselves are below.
 - TLS 1.3 adds `NamedGroup::Secp384r1MlKem1024` (`SecP384r1MLKEM1024`, `0x11ed`).
   `NamedGroup::ALL` has five entries. No default changes. Select this group alone with
   `PrivateExchange::Secp384r1MlKem1024` in `ClientPolicy::private_with` and
-  `ServerPolicy::private_with`. These replace `private_p384_mlkem1024()` on both roles.
+  `ServerPolicy::private_with`.
   Both ends must agree on one hybrid. The other choice is `PrivateExchange::X25519MlKem768`.
 - A well-framed X25519MLKEM768 share of the wrong length now gives `IllegalParameter`
   and alert 47, previously `Decode` and alert 50.

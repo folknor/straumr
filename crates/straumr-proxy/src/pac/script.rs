@@ -42,6 +42,9 @@ const PRELUDE: &str = include_str!("prelude.js");
 // A timed-out lookup retains its permit until the system resolver returns.
 static DNS_LOOKUPS: async_lock::Semaphore = async_lock::Semaphore::new(limits::DNS_WORKERS);
 static SCRIPT_WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(limits::SCRIPT_WORKERS);
+// So does a read of a file that does not end.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::FILE_READERS);
 
 #[derive(Clone)]
 struct Runtime {
@@ -78,8 +81,8 @@ pub struct PacScript {
     text: Arc<str>,
     timeout: Duration,
     worker: Mutex<Worker>,
-    /// Held by a call of the resolver, so that the next one waits for the
-    /// script without a thread, and leaves the queue when given up.
+    /// Held by a call, so that the next one waits for the script no longer than
+    /// it has time, and one of the resolver without a thread.
     turn: Turn,
     runtime: Runtime,
 }
@@ -132,11 +135,15 @@ impl PacScript {
     }
     /// What the script answers, such as `PROXY a:1; DIRECT`. It sees no
     /// query or login, and only the origin of a secure URL.
+    ///
+    /// Waiting for the calls before this one takes of its time too.
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
-        self.find_with_budget(
-            target,
-            Cutoff::after(Arc::clone(&self.runtime.clock), self.timeout),
-        )
+        let budget = Cutoff::after(Arc::clone(&self.runtime.clock), self.timeout);
+        // Those calls have as much time each, and more can get in between.
+        let turn = async { Ok(Runner::Caller.claim_turn(&self.turn).await) };
+        let late = Error::Script(crate::ScriptFailure::BudgetSpent);
+        let _turn = futures_lite::future::block_on(budget.race(turn, late))?;
+        self.find_with_budget(target, budget)
     }
 
     async fn find_on(
@@ -157,6 +164,7 @@ impl PacScript {
     fn find_with_budget(&self, target: &Target, budget: Cutoff) -> Result<String> {
         // One mutable JavaScript context lives on the worker. Serialize
         // sending and receiving so a timeout quarantines that exact context.
+        // The caller has the turn, so this waits for nobody.
         let mut worker = crate::util::lock(&self.worker);
         if budget.expired() {
             return Err(Error::Script(crate::ScriptFailure::BudgetSpent));
@@ -1082,6 +1090,37 @@ fn judge(error: &straumr_http::Error, hung_up: bool) -> FetchFailure {
     failed(crate::PacFetchFailure::Failed)
 }
 
+/// At most one byte more than a script may have. Nothing interrupts the read of
+/// a file whose server is gone, or of a pipe that nobody writes to, so it runs on
+/// a thread that may be left behind.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn read_file(
+    path: std::path::PathBuf,
+    budget: &Cutoff,
+) -> std::result::Result<Vec<u8>, crate::PacFetchFailure> {
+    use crate::PacFetchFailure::{Deadline, FileUnreadable};
+    use std::io::Read;
+    let slot = FILE_READS.try_acquire().ok_or(FileUnreadable)?;
+    let (tx, rx) = async_channel::bounded(1);
+    thread::Builder::new()
+        .spawn(move || {
+            let _slot = slot;
+            let read = std::fs::File::open(path).and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(limits::SCRIPT_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                Ok(bytes)
+            });
+            drop(tx.try_send(read));
+        })
+        .map_err(|_| FileUnreadable)?;
+    match answer(budget, &rx) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Err(NoAnswer::Expired) => Err(Deadline),
+        Ok(Err(_)) | Err(NoAnswer::Gone) => Err(FileUnreadable),
+    }
+}
+
 /// Fetch directly, without proxy credentials.
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, FetchFailure> {
@@ -1094,17 +1133,10 @@ fn fetch(location: &str, budget: &Cutoff) -> std::result::Result<Document, Fetch
     }
     let url = url::Url::parse(location).map_err(|_| Failed(crate::PacFetchFailure::Location))?;
     if url.scheme() == "file" {
-        use std::io::Read;
         let path = url
             .to_file_path()
             .map_err(|()| Failed(crate::PacFetchFailure::Location))?;
-        // A file PAC uses blocking filesystem IO, which has no cancellation hook.
-        let file = std::fs::File::open(path)
-            .map_err(|_| Failed(crate::PacFetchFailure::FileUnreadable))?;
-        let mut bytes = Vec::new();
-        file.take(limits::SCRIPT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Failed(crate::PacFetchFailure::FileUnreadable))?;
+        let bytes = read_file(path, budget).map_err(Failed)?;
         if bytes.len() > limits::SCRIPT_BYTES {
             return Err(Failed(crate::PacFetchFailure::TooLong));
         }
@@ -1450,6 +1482,35 @@ mod tests {
                 crate::PacFetchFailure::TooLong
             ))
         ));
+    }
+
+    /// Nothing interrupts the opening of a pipe that nobody writes to.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_in_time_is_left_behind() {
+        let scratch = straumr_test_support::Scratch::new("pac-pipe");
+        let path = scratch.path().join("proxy.pac");
+        assert!(
+            straumr_test_support::require_peer("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let source = Source::Location(url::Url::from_file_path(&path).unwrap().into());
+        // Lets go of whoever still waits for a writer. For reading as well, or
+        // it would wait for a reader itself.
+        let (done, wait) = mpsc::channel::<()>();
+        let writer = thread::spawn(move || {
+            let _released = wait.recv_timeout(Duration::from_secs(10));
+            let both = std::fs::File::options().read(true).write(true).open(path);
+            drop(both.unwrap());
+        });
+        let (budget, runtime) = within(Duration::from_millis(50));
+        let loaded = load_source(&source, &budget, &runtime);
+        assert_eq!(verdict(&loaded), "Fetch(Deadline)");
+        drop(done);
+        writer.join().unwrap();
     }
 
     /// The time runs out behind each of the first readings of the clock in turn,
@@ -2015,6 +2076,22 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
         let deep = "function f() { return f(); } return f();";
         assert!(run(deep, "http://a.x/").is_err());
+    }
+    /// The calls before it can each take as long as it has.
+    #[test]
+    fn a_call_waits_for_its_turn_no_longer_than_its_time() {
+        let target = Target::parse("http://a.x/").unwrap();
+        let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+        let mut script = PacScript::new(text, LONG).unwrap();
+        let held = block_on(Runner::Caller.claim_turn(&script.turn));
+        script.timeout = Duration::from_millis(20);
+        assert!(matches!(
+            script.find_proxy(&target),
+            Err(Error::Script(ScriptFailure::BudgetSpent))
+        ));
+        drop(held);
+        script.timeout = LONG;
+        assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
     }
     #[test]
     fn script_limits_can_be_off_or_huge() {

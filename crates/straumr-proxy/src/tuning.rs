@@ -39,6 +39,8 @@ pub(crate) mod pac {
     pub(crate) const DNS_WORKERS: usize = 16;
     pub(crate) const SCRIPT_WORKERS: usize = 64;
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
+    pub(crate) const FILE_READERS: usize = 16;
+    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(crate) const REDIRECTS: usize = 3;
 }
 

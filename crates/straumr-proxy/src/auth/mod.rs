@@ -102,6 +102,7 @@ impl fmt::Display for LoginError {
 impl std::error::Error for LoginError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Protocol(ProxyViolation::HttpResponse(error)) => Some(error),
             Self::Entropy(error) => Some(error),
             Self::Other(error) | Self::Denied(error) => Some(&**error),
             _ => None,
