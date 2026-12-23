@@ -207,10 +207,12 @@ pub(super) fn cbd2(buf: &[u8; 128]) -> Poly {
     p
 }
 
-/// Forces `x` into `[0, q)` (adds q when the sign bit is set).
+/// Maps `[-q, q)` to `[0, q)`. The sign can come from a secret coefficient,
+/// so hide the mask before LLVM can turn the add-back into a select.
 #[inline]
 fn freeze(x: i16) -> i16 {
-    x + ((x >> 15) & Q)
+    let mask = mask_from_bit(u64::from((x as u16) >> 15)) as i16;
+    x + (mask & Q)
 }
 
 /// `ByteEncode₁₂`: serializes a polynomial to 384 bytes (12 bits/coefficient).
@@ -359,6 +361,18 @@ pub(super) fn rej_uniform(coeffs: &mut [i16], buf: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freeze_protects_every_sign() {
+        // Include -Q, reached when decoding a zero field. Congruence
+        // alone cannot distinguish a protected mask from a plain shift.
+        for x in -Q..Q {
+            let masks = crate::ct::barrier::count_masks(|| {
+                assert_eq!(freeze(x), x.rem_euclid(Q));
+            });
+            assert_eq!(masks, 1, "coefficient {x}");
+        }
+    }
 
     /// Schoolbook multiply in Z_q[X]/(X²⁵⁶+1), result in [0, q).
     fn schoolbook(a: &Poly, b: &Poly) -> [i16; N] {
