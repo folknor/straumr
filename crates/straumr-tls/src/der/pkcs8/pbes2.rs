@@ -48,7 +48,7 @@ use crate::der::{
 };
 use crate::hash::{Sha256, Sha512};
 use crate::kdf::pbkdf2;
-use crate::rng::RngCore;
+use crate::rng::{RngCore, RngError};
 use crate::zeroize::Zeroizing;
 
 /// PBKDF2 pseudorandom function and iteration count for the outer envelope.
@@ -174,6 +174,8 @@ impl Default for Pbes2Limits {
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
+    /// The generator could not supply the salt or initialization vector.
+    Entropy(RngError),
     /// Outer DER didn't parse as `EncryptedPrivateKeyInfo`, or the PEM
     /// label / Base64 body was malformed.
     BadEncoding,
@@ -202,6 +204,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Error::Entropy(_) => f.write_str("PBES2 could not obtain randomness"),
             Error::BadEncoding => f.write_str("malformed EncryptedPrivateKeyInfo"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported PBES2 algorithm"),
             Error::Decryption => f.write_str("PBES2 decryption failed"),
@@ -221,7 +224,14 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Entropy(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
 
 // ---- OID constants ------------------------------------------------------
 
@@ -265,7 +275,7 @@ pub fn encrypt(
 
     // 1. Salt.
     let mut salt = alloc::vec![0u8; params.salt_len];
-    rng.fill_bytes(&mut salt);
+    rng.try_fill_bytes(&mut salt).map_err(Error::Entropy)?;
 
     // 2. Derive a 32-byte AES-256 key.
     let mut key = Zeroizing::new([0u8; 32]);
@@ -275,7 +285,7 @@ pub fn encrypt(
     let (cipher_algid, ciphertext) = match params.cipher {
         CipherChoice::Aes256Gcm => {
             let mut iv = [0u8; 12];
-            rng.fill_bytes(&mut iv);
+            rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
             let gcm = Gcm::new(Aes256::new(&key));
             let mut buf = Zeroizing::new(pkcs8_der.to_vec());
             let tag = gcm.encrypt(Nonce96(iv), &[], &mut buf);
@@ -284,7 +294,7 @@ pub fn encrypt(
         }
         CipherChoice::Aes256Cbc => {
             let mut iv = [0u8; 16];
-            rng.fill_bytes(&mut iv);
+            rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
             let pad_len = 16 - (pkcs8_der.len() % 16);
             let mut buf = Zeroizing::new(Vec::with_capacity(pkcs8_der.len() + pad_len));
             buf.extend_from_slice(pkcs8_der);
@@ -625,6 +635,43 @@ mod tests {
         v.extend_from_slice(&[0x30, 0x0e, 0x04, 0x0c]);
         v.extend_from_slice(b"hello PKCS#8");
         v
+    }
+
+    #[test]
+    fn encrypt_reports_partial_entropy_failure() {
+        struct FailsAfter(usize);
+        impl RngCore for FailsAfter {
+            fn fill_bytes(&mut self, _: &mut [u8]) {
+                panic!("encryption must use the fallible interface");
+            }
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+                if self.0 == 0 {
+                    dest[0] = 1;
+                    return Err(RngError::Unavailable);
+                }
+                self.0 -= 1;
+                dest.fill(42);
+                Ok(())
+            }
+        }
+        for cipher in [CipherChoice::Aes256Cbc, CipherChoice::Aes256Gcm] {
+            let params = Pbes2Params {
+                kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
+                cipher,
+                salt_len: 16,
+            };
+            for successes in [0, 1] {
+                assert_eq!(
+                    encrypt(
+                        &synthetic_pkcs8(),
+                        b"pass",
+                        &params,
+                        &mut FailsAfter(successes)
+                    ),
+                    Err(Error::Entropy(RngError::Unavailable))
+                );
+            }
+        }
     }
 
     /// `encrypt` refuses a short salt and a zero iteration count as

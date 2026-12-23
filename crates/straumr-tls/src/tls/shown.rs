@@ -196,7 +196,7 @@ mod tests {
         let tbs = build_tbs_raw(
             1,
             &name(issuer),
-            &name(subject),
+            &name(subject).to_der(),
             &validity(),
             &spki,
             algorithm,

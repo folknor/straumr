@@ -42,6 +42,8 @@ straumr-diagnostics.workspace = true
 tokio = { workspace = true, optional = true, features = ["io-util"]}
 futures-io = { workspace = true, optional = true}
 idna.workspace = true
+stringprep.workspace = true
+unicode-normalization.workspace = true
 ureq = { workspace = true, optional = true }
 webpki-root-certs = { workspace = true, optional = true}
 

@@ -274,6 +274,28 @@ pub enum AnyPublicKey {
     MlDsa(crate::mldsa::PublicKey),
 }
 
+impl BoxedEcPublicKey {
+    fn spki_with_point(&self, point: &[u8]) -> Vec<u8> {
+        let algid = encode_sequence(
+            &[
+                oid_tlv(oid::EC_PUBLIC_KEY),
+                oid_tlv(self.curve().named_curve_oid()),
+            ]
+            .concat(),
+        );
+        encode_sequence(&[algid, encode_bit_string(point)].concat())
+    }
+
+    /// The second RFC 5480 representation accepted by the SPKI reader.
+    pub(crate) fn compressed_spki_der(&self) -> Vec<u8> {
+        let mut point = self.to_sec1();
+        let width = self.curve().field_len();
+        point[0] = 2 | (point[2 * width] & 1);
+        point.truncate(1 + width);
+        self.spki_with_point(&point)
+    }
+}
+
 impl AnyPublicKey {
     /// RFC 9881 §5. A present KeyUsage already has at least one known bit
     /// by construction in the DER reader. Role checks still apply separately.
@@ -310,16 +332,7 @@ impl AnyPublicKey {
                 );
                 encode_sequence(&[algid, encode_bit_string(&k.to_pkcs1_der())].concat())
             }
-            AnyPublicKey::Ecdsa(k) => {
-                let algid = encode_sequence(
-                    &[
-                        oid_tlv(oid::EC_PUBLIC_KEY),
-                        oid_tlv(k.curve().named_curve_oid()),
-                    ]
-                    .concat(),
-                );
-                encode_sequence(&[algid, encode_bit_string(&k.to_sec1())].concat())
-            }
+            AnyPublicKey::Ecdsa(k) => k.spki_with_point(&k.to_sec1()),
             Self::MlDsa(k) => k.to_spki_der(),
             AnyPublicKey::X25519(k) => {
                 // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
@@ -451,16 +464,10 @@ impl AnyPublicKey {
     /// parameters the restriction forbids, is
     /// [`Error::UnsupportedAlgorithm`].
     ///
-    /// SECURITY: this performs **no** signature-algorithm-strength or key-size
-    /// policy. A SHA-1- or MD5-based RSA signature, or an undersized RSA key,
-    /// will verify **successfully** here as long as the math checks out. This
-    /// is the low-level primitive every x509 verify entry point routes through
-    /// ([`Certificate::verify_signature_with`](crate::x509::Certificate::verify_signature_with),
-    /// the CRL/CSR/OCSP verifiers); none of them impose a strength whitelist.
-    /// Callers MUST apply their own policy - the TLS path gates every signature
-    /// through [`SignaturePolicy::permits`](crate::signature_registry::SignaturePolicy::permits) before
-    /// trusting it. Do not treat a successful return as evidence the algorithm
-    /// is acceptable.
+    /// This checks the signature without a strength policy. For example,
+    /// the registry includes RSA with SHA-1. Callers must separately apply
+    /// [`SignaturePolicy`](crate::signature_registry::SignaturePolicy)
+    /// or their own algorithm and key-size rules.
     pub fn verify(
         &self,
         sig_alg: &super::SignatureAlgorithmIdentifier,

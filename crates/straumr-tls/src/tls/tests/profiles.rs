@@ -234,7 +234,7 @@ impl Party {
         let tbs = crate::x509::cert::build_tbs_raw(
             serial,
             &self.name,
-            &subject.name,
+            &subject.name.to_der(),
             &validity(),
             &subject.spki(),
             &algorithm,

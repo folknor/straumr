@@ -55,6 +55,9 @@ Use `tls::RecordSizeLimit::new(bytes)` to validate a limit before passing it to
 the configuration builder.
 
 `x509::AnyPrivateKey` reads RSA, ECDSA, ML-DSA and X25519 keys in PKCS#8.
+For PEM input, supply one key with the matching `PRIVATE KEY` or
+`ENCRYPTED PRIVATE KEY` label. PBES2 export reports a failed salt or IV
+draw as `der::pkcs8::pbes2::Error::Entropy`.
 
 `Connection::drive` reports whether to feed or drain the wire buffers.
 After the handshake, call `send` and `recv` for plaintext. Drain `pop`
@@ -258,6 +261,15 @@ Search shares a budget of 64 signatures including CRLs and OCSP responses, 512
 candidate expansions, 32 complete paths and 100,000 name comparisons. Exhaustion
 fails validation. The default policy requires RSA keys of at least 2048 bits
 and permits SHA-512 with RSA PKCS#1 for certificates and status signatures.
+
+For `directoryName` constraints, attribute values are case folded and
+normalized to Unicode NFKC under the RFC 4518 profile. A value that cannot
+be prepared cannot establish a permitted match and counts as a possible
+match for exclusion under the same attribute type.
+
+`RootCertStore::distrust_spki_sha256` checks both compressed and uncompressed
+EC point encodings. Other keys match the exact SPKI encoding.
+`distrust_cert_sha256` applies to the exact certificate only.
 
 An issuing v3 anchor needs CA basic constraints and, if key usage is
 present, permission to sign certificates. A non-issuing anchor pins the
@@ -475,6 +487,10 @@ After the handshake, inspect `Connection::handshake_info` for the actual
 `peer_signature_scheme`. External signers sign the complete request message with
 pure ML-DSA and an empty context, returning raw bytes. An identity containing
 an ML-DSA key or certificate signature disables TLS 1.2.
+
+`Certificate::issue_from_csr` preserves the complete signed subject name.
+Review the full request before authorizing issuance. The `DistinguishedName`
+view omits uncommon attributes and shows only the last value of each type.
 
 Use `Certificate::parse_der` to check structure before reading the issuer,
 subject, SANs, validity, SPKI or SHA-256 and legacy SHA-1 thumbprints.

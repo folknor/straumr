@@ -159,10 +159,18 @@ impl CertificationRequest {
         Ok(seq)
     }
 
-    /// The requested subject name.
+    /// The common attributes of the requested subject. For a repeated
+    /// attribute this view shows the last value. Issuance copies the full
+    /// signed name, so review the complete request before authorizing it.
     pub fn subject(&self) -> Result<DistinguishedName, Error> {
         let mut seq = self.cri_after_version()?;
         DistinguishedName::decode(&mut seq)
+    }
+
+    /// Preserve the signed RDN sequence, including attributes outside
+    /// the display type, after applying the same checks as a directoryName.
+    pub(super) fn subject_der(&self) -> Result<&[u8], Error> {
+        super::name_constraints::directory_name_tlv(self.cri_after_version()?.read_element()?)
     }
 
     /// The requested public key.
@@ -191,24 +199,29 @@ impl CertificationRequest {
         let mut seq = self.cri_after_version()?;
         DistinguishedName::decode(&mut seq)?; // subject
         seq.read_element()?; // subjectPublicKeyInfo
-        if seq.peek_tag() != Some(tag::context(0)) {
-            return Ok(());
-        }
-        let attrs_der = seq.read_tlv(tag::context(0))?;
-        let mut attrs = Reader::new(attrs_der);
+        // RFC 2986 §4.1 requires the final [0] IMPLICIT SET OF even
+        // when there are no attributes. Both SET levels use DER ordering.
+        let mut attrs = seq.read_tagged_set_of(tag::context(0))?;
+        seq.finish()?;
         // OIDs compared as their canonical DER bodies, as in the cert walker.
         let mut seen: Vec<&[u8]> = Vec::new();
         while !attrs.is_empty() {
             let mut attr = attrs.read_sequence()?;
             let id = parse_oid(attr.read_oid()?)?;
-            let values = attr.read_tlv(tag::SET)?;
+            let mut values = attr.read_set_of()?;
             attr.finish()?;
+            if values.is_empty() {
+                return Err(Error::Malformed);
+            }
             if id.as_slice() != oid::EXTENSION_REQUEST {
                 continue;
             }
-            let mut vreader = Reader::new(values);
-            let mut exts = vreader.read_sequence()?; // Extensions
-            vreader.finish()?;
+            // RFC 2985 §5.4.2 makes extensionRequest single-valued.
+            let mut exts = values.read_sequence()?;
+            values.finish()?;
+            if !seen.is_empty() || exts.is_empty() {
+                return Err(Error::Malformed);
+            }
             while !exts.is_empty() {
                 let mut ext = exts.read_sequence()?;
                 let eid_der = ext.read_oid()?;
@@ -274,11 +287,9 @@ impl CertificationRequest {
     /// AlgorithmIdentifier, so there is no RFC 5280 §4.1.1.2-style inner/outer
     /// consistency check to perform here (unlike certificates and CRLs).
     ///
-    /// SECURITY: this performs **no** signature-algorithm-strength or key-size
-    /// policy. A SHA-1- or MD5-based signature, or an undersized RSA key, will
-    /// verify **successfully** here. Callers MUST apply their own policy (e.g.
-    /// `SignaturePolicy::permits`, as the TLS path does in
-    /// `tls::pki::verify`) before trusting the result.
+    /// The public key parser applies its default RSA size limits. Verification
+    /// imposes no further strength policy on the signature algorithm. A caller
+    /// must separately decide which keys and algorithms to trust.
     pub fn verify_self_signed(&self) -> Result<(), Error> {
         let parts = self.parts()?;
         let key = self.public_key()?;
@@ -536,6 +547,58 @@ mod tests {
     }
 
     #[test]
+    fn csr_attribute_sets_have_der_order_and_exact_framing() {
+        let key = ec_signer_key();
+        let signer = CertSigner::Ecdsa(&key);
+        let read = |tail: &[u8]| {
+            let cri = encode_sequence(
+                &[
+                    encode_integer(&[0]),
+                    DistinguishedName::common_name("example").to_der(),
+                    signer.public_key().to_spki_der(),
+                    tail.to_vec(),
+                ]
+                .concat(),
+            );
+            let csr = CertificationRequest::from_der(encode_sequence(
+                &[cri, signer.algorithm_identifier(), encode_bit_string(&[])].concat(),
+            ))
+            .unwrap();
+            csr.extension_requests()
+        };
+        let attr = |id, values: &[u8]| {
+            encode_sequence(&[oid_tlv(&[1, 2, id]), encode_tlv(tag::SET, values)].concat())
+        };
+        let a = attr(1, &encode_integer(&[1]));
+        let b = attr(2, &encode_integer(&[2]));
+        let ordered = encode_context(0, &[&a[..], &b[..]].concat());
+        assert!(read(&ordered).unwrap().is_empty());
+        assert!(read(&[]).is_err());
+        assert!(read(&[ordered, crate::der::encode_null()].concat()).is_err());
+        assert!(read(&encode_context(0, &[b, a].concat())).is_err());
+        assert!(read(&encode_context(0, &attr(1, &[]))).is_err());
+        let unordered = [encode_integer(&[2]), encode_integer(&[1])].concat();
+        assert!(read(&encode_context(0, &attr(1, &unordered))).is_err());
+
+        let request = |extensions: &[u8]| {
+            encode_sequence(
+                &[
+                    oid_tlv(oid::EXTENSION_REQUEST),
+                    encode_tlv(tag::SET, &encode_sequence(extensions)),
+                ]
+                .concat(),
+            )
+        };
+        assert!(read(&encode_context(0, &request(&[]))).is_err());
+        let mut repeated = [
+            request(&extension::basic_constraints(false, None).to_der()),
+            request(&extension::subject_alt_name(&[GeneralName::Dns("example".into())]).to_der()),
+        ];
+        repeated.sort();
+        assert!(read(&encode_context(0, &repeated.concat())).is_err());
+    }
+
+    #[test]
     fn csr_empty_extension_requests() {
         let key = ec_signer_key();
         let csr = CertificationRequest::create(
@@ -604,6 +667,54 @@ mod tests {
                 AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(hash)
             ));
         }
+    }
+
+    #[test]
+    fn issuance_keeps_the_signed_rdn_sequence() {
+        let key = ec_signer_key();
+        let signer = CertSigner::Ecdsa(&key);
+        let rdn = |oid: &[u64], text: &str| {
+            let atv = encode_sequence(
+                &[oid_tlv(oid), encode_tlv(tag::UTF8_STRING, text.as_bytes())].concat(),
+            );
+            encode_tlv(tag::SET, &atv)
+        };
+        let subject = encode_sequence(
+            &[
+                rdn(oid::ORGANIZATIONAL_UNIT, "North"),
+                rdn(&[2, 5, 4, 7], "Oslo"),
+                rdn(oid::ORGANIZATIONAL_UNIT, "Operations"),
+            ]
+            .concat(),
+        );
+        let cri = encode_sequence(
+            &[
+                encode_integer(&[0]),
+                subject.clone(),
+                signer.public_key().to_spki_der(),
+                attributes(&[]),
+            ]
+            .concat(),
+        );
+        let signature = signer.sign(&cri).unwrap();
+        let request = CertificationRequest::from_der(encode_sequence(
+            &[
+                cri,
+                signer.algorithm_identifier(),
+                encode_bit_string(&signature),
+            ]
+            .concat(),
+        ))
+        .unwrap();
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        );
+        let issuer = DistinguishedName::common_name("Issuing CA");
+        let cert =
+            Certificate::issue_from_csr(&signer, &issuer, &request, &validity, 7, false).unwrap();
+        assert_eq!(cert.subject_der().unwrap(), subject);
+        cert.verify_signature_with(&signer.public_key()).unwrap();
     }
 
     #[test]

@@ -387,12 +387,15 @@ pub(super) fn check_staple(
             return Ok(());
         };
         let refused = |reason| Refused(OcspRefusal::Responder(Box::new(reason)));
-        let responder = Certificate::decode_checked(embedded.der)
-            .map_err(unreadable)?
-            .fields;
+        let parsed = Certificate::decode_checked(embedded.der).map_err(unreadable)?;
+        let responder = parsed.fields;
         rules
             .roots
-            .check_distrust(responder.der, responder.spki)
+            .check_distrust(
+                responder.der,
+                responder.spki,
+                &super::search::IssuerKey::new(parsed.key),
+            )
             .map_err(refused)?;
         if !responder.ocsp_nocheck {
             check_revocation(&responder, None, issuer, rules, work).map_err(|fault| {
@@ -992,6 +995,16 @@ mod ocsp_tests {
             ))
         );
         run(&by_key, &direct).unwrap();
+
+        let mut compressed = p.store.clone();
+        compressed.distrust_spki_sha256(crate::hash::sha256(
+            &responder_key.public_key().compressed_spki_der(),
+        ));
+        assert_eq!(
+            why(run(&compressed, &delegated)),
+            why(run(&by_key, &delegated))
+        );
+        run(&compressed, &direct).unwrap();
     }
 
     /// The search and the responses it judges share one allowance: a direct

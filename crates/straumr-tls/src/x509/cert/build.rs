@@ -43,14 +43,14 @@ fn extensions_explicit(exts: &[Extension]) -> Vec<u8> {
     extension::encode_extensions_field(exts)
 }
 
-/// Builds the DER `TBSCertificate` from a pre-encoded subject
+/// Builds the DER `TBSCertificate` from a pre-encoded subject name,
 /// `SubjectPublicKeyInfo`, inner `signature` AlgorithmIdentifier, and an
 /// arbitrary slice of v3 extensions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_tbs_raw(
     serial: u64,
     issuer: &DistinguishedName,
-    subject: &DistinguishedName,
+    subject_der: &[u8],
     validity: &Validity,
     spki_der: &[u8],
     sig_algid: &[u8],
@@ -62,7 +62,7 @@ pub(crate) fn build_tbs_raw(
     body.extend_from_slice(sig_algid);
     body.extend_from_slice(&issuer.to_der());
     body.extend_from_slice(&validity.to_der()?);
-    body.extend_from_slice(&subject.to_der());
+    body.extend_from_slice(subject_der);
     body.extend_from_slice(spki_der);
     // RFC 5280 §4.1.2.9: `Extensions ::= SEQUENCE SIZE (1..MAX)` - a
     // present-but-empty extensions block is malformed (and the parser
@@ -238,11 +238,31 @@ impl Certificate {
         serial: u64,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
+        Self::issue_with_subject(
+            signer,
+            issuer,
+            &subject.to_der(),
+            subject_key,
+            validity,
+            serial,
+            extensions,
+        )
+    }
+
+    fn issue_with_subject(
+        signer: &CertSigner,
+        issuer: &DistinguishedName,
+        subject_der: &[u8],
+        subject_key: &AnyPublicKey,
+        validity: &Validity,
+        serial: u64,
+        extensions: &[Extension],
+    ) -> Result<Certificate, Error> {
         let algid = signer.algorithm_identifier();
         let tbs = build_tbs_raw(
             serial,
             issuer,
-            subject,
+            subject_der,
             validity,
             &subject_key.to_spki_der(),
             &algid,
@@ -277,7 +297,7 @@ impl Certificate {
         let tbs = build_tbs_raw(
             serial,
             issuer,
-            subject,
+            &subject.to_der(),
             validity,
             &subject_key.to_spki_der(),
             &algid,
@@ -318,8 +338,9 @@ impl Certificate {
     /// Issues a certificate from a verified PKCS#10 [`CertificationRequest`].
     ///
     /// The CSR's self-signature is checked first; the new certificate takes its
-    /// subject, public key, and `subjectAltName` dNSNames from the request, and
-    /// is signed by `signer` under `issuer`.
+    /// complete subject, public key, and `subjectAltName` dNSNames from the
+    /// request. The caller must authorize every requested subject attribute,
+    /// including those outside the [`DistinguishedName`] display subset.
     pub fn issue_from_csr(
         signer: &CertSigner,
         issuer: &DistinguishedName,
@@ -329,19 +350,19 @@ impl Certificate {
         is_ca: bool,
     ) -> Result<Certificate, Error> {
         csr.verify_self_signed()?;
-        let subject = csr.subject()?;
+        let subject = csr.subject_der()?;
         let subject_key = csr.public_key()?;
         let sans = csr.subject_alt_names()?;
         let san_refs: Vec<&str> = sans.iter().map(alloc::string::String::as_str).collect();
-        Self::issue_general(
+        let extensions = legacy_extensions(is_ca, &san_refs);
+        Self::issue_with_subject(
             signer,
             issuer,
-            &subject,
+            subject,
             &subject_key,
             validity,
             serial,
-            is_ca,
-            &san_refs,
+            &extensions,
         )
     }
 }

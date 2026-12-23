@@ -62,7 +62,7 @@ pub(super) fn check_names(
 ///     constraint of this form, permitted or excluded, a URI without a host
 ///     name must be refused (§4.2.1.10, [`uri_names_host`]).
 ///   * directoryName - the subject DN (unless empty) plus every SAN
-///     directoryName entry, matched by RDN prefix ([`dn_in_subtree`]).
+///     directoryName entry, matched by RDN prefix ([`in_directory`]).
 ///   * otherName / x400Address / ediPartyName / registeredID - forms this
 ///     crate cannot match. When some in-scope CA declares a subtree of such a
 ///     form *and* `cert` presents a SAN entry of that form, the certificate
@@ -117,10 +117,18 @@ fn enforce_constraints_on_cert(
         .copied()
         .chain(fallback.iter().map(String::as_str));
     // The subject DN itself is a directoryName unless empty (§6.1.4 g).
-    let dir_names = (cert.subject != [0x30, 0])
-        .then_some(cert.subject)
-        .into_iter()
-        .chain(san.directory.iter().copied());
+    // Prepare each name once, even under several directory subtrees.
+    let dir_names = core::cell::OnceCell::new();
+    let directories = || {
+        dir_names.get_or_init(|| {
+            (cert.subject != [0x30, 0])
+                .then_some(cert.subject)
+                .into_iter()
+                .chain(san.directory.iter().copied())
+                .map(dn_rdns)
+                .collect::<Vec<_>>()
+        })
+    };
 
     // Nameless-leaf rule (see above): no SAN extension and no DNS-plausible
     // CN. A SAN holding only names of other forms is not nameless - those
@@ -212,10 +220,12 @@ fn enforce_constraints_on_cert(
         {
             return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
-        if dir_names
-            .clone()
-            .any(|n| ex.directory.iter().any(|b| dn_in_subtree(n, b, true)))
-        {
+        if ex.directory.iter().any(|base| {
+            let base = dn_rdns(base);
+            directories()
+                .iter()
+                .any(|name| in_directory(name, &base, true))
+        }) {
             return Err(CertificateReason::NameConstraint(NameForm::Directory));
         }
 
@@ -251,12 +261,14 @@ fn enforce_constraints_on_cert(
         {
             return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
-        if !pm.directory.is_empty()
-            && !dir_names
-                .clone()
-                .all(|n| pm.directory.iter().any(|b| dn_in_subtree(n, b, false)))
-        {
-            return Err(CertificateReason::NameConstraint(NameForm::Directory));
+        if !pm.directory.is_empty() {
+            let bases: Vec<_> = pm.directory.iter().map(|b| dn_rdns(b)).collect();
+            if !directories()
+                .iter()
+                .all(|name| bases.iter().any(|base| in_directory(name, base, false)))
+            {
+                return Err(CertificateReason::NameConstraint(NameForm::Directory));
+            }
         }
     }
     Ok(())
@@ -429,18 +441,18 @@ fn uri_excluded_hit(uri: &str, base: &HostSubtree) -> bool {
         || uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
 }
 
-/// One `AttributeTypeAndValue` of an RDN: the type OID body, and the value's
-/// tag and content.
+/// A prepared attribute. An undefined comparison still requires equal OIDs.
 struct Attribute<'a> {
     oid: &'a [u8],
-    tag: u8,
-    value: &'a [u8],
+    value: Option<String>,
 }
+
+type Directory<'a> = Option<Vec<Vec<Attribute<'a>>>>;
 
 /// Splits a DER `Name` TLV into its RDNs, each as the list of its
 /// `AttributeTypeAndValue`s, or `None` if the bytes are not a well-formed
 /// `SEQUENCE OF SET OF SEQUENCE { OID, ANY }`.
-fn dn_rdns(name_der: &[u8]) -> Option<Vec<Vec<Attribute<'_>>>> {
+fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
     let mut reader = crate::der::Reader::new(name_der);
     let mut seq = reader.read_sequence().ok()?;
     reader.finish().ok()?;
@@ -455,8 +467,9 @@ fn dn_rdns(name_der: &[u8]) -> Option<Vec<Vec<Attribute<'_>>>> {
             atv.finish().ok()?;
             atvs.push(Attribute {
                 oid: ty,
-                tag: t,
-                value: v,
+                value: crate::x509::decode_directory_string(t, v)
+                    .ok()
+                    .and_then(|s| normalize_dir_string(&s)),
             });
         }
         if atvs.is_empty() {
@@ -467,41 +480,72 @@ fn dn_rdns(name_der: &[u8]) -> Option<Vec<Vec<Attribute<'_>>>> {
     Some(out)
 }
 
-/// RFC 4518-lite normalization of a decoded directory string for the
-/// `caseIgnoreMatch`-style comparison RFC 5280 §7.1 asks for: leading and
-/// trailing whitespace removed, internal whitespace runs collapsed to one
-/// space, and every character lower-cased (`char::to_lowercase`).
-fn normalize_dir_string(s: &str) -> alloc::string::String {
-    let mut out = alloc::string::String::with_capacity(s.len());
-    for word in s.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.extend(word.chars().flat_map(char::to_lowercase));
+/// RFC 4518 §2, caseIgnoreMatch for whole values. Keep the Unicode 3.2
+/// repertoire even when the normalizer knows newer compatibility characters.
+fn normalize_dir_string(s: &str) -> Option<String> {
+    use stringprep::tables;
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+    if s.chars().any(tables::unassigned_code_point) {
+        return None;
     }
-    out
+    let mapped = s.chars().filter_map(|c| match c {
+        // LDAP maps separators (including line and paragraph separators)
+        // before dropping other control and format characters.
+        c if tables::x520_mapped_to_space(c) => Some(' '),
+        c if tables::commonly_mapped_to_nothing(c)
+            || tables::ascii_control_character(c)
+            || tables::non_ascii_control_character(c)
+            || tables::tagging_character(c)
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}') =>
+        {
+            None
+        }
+        // Undo the five post-3.2 decomposition changes of Unicode
+        // Corrigendum 4 before applying the current NFKC tables.
+        '\u{2f868}' => Some('\u{2136a}'),
+        '\u{2f874}' => Some('\u{5f33}'),
+        '\u{2f91f}' => Some('\u{43ab}'),
+        '\u{2f95f}' => Some('\u{7aae}'),
+        '\u{2f9bf}' => Some('\u{4d57}'),
+        _ => Some(c),
+    });
+    let mut chars = mapped
+        .flat_map(tables::case_fold_for_nfkc)
+        .nfkc()
+        .peekable();
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    while let Some(c) = chars.next() {
+        if tables::unassigned_code_point(c)
+            || tables::change_display_properties_or_deprecated(c)
+            || tables::private_use(c)
+            || tables::non_character_code_point(c)
+            || c == '\u{fffd}'
+        {
+            return None;
+        }
+        // For equality the common outer padding can be omitted and
+        // each internal run represented by one separator (§2.6.1).
+        if c == ' ' && !chars.peek().copied().is_some_and(is_combining_mark) {
+            space = !out.is_empty();
+        } else {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 
-/// Whether two `AttributeTypeAndValue`s match: the type OIDs must be equal;
-/// the values match when byte-identical (same tag and content), or when
-/// both decode as directory strings (of any string type) that are equal
-/// after [`normalize_dir_string`]. A value that does not decode as a
-/// directory string matches exactly when `fail_closed` (see
-/// [`dn_in_subtree`]).
 fn atv_matches(name: &Attribute<'_>, base: &Attribute<'_>, fail_closed: bool) -> bool {
-    if name.oid != base.oid {
-        return false;
-    }
-    if name.tag == base.tag && name.value == base.value {
-        return true;
-    }
-    match (
-        crate::x509::decode_directory_string(name.tag, name.value),
-        crate::x509::decode_directory_string(base.tag, base.value),
-    ) {
-        (Ok(n), Ok(b)) => normalize_dir_string(&n) == normalize_dir_string(&b),
-        _ => fail_closed,
-    }
+    name.oid == base.oid
+        && match (&name.value, &base.value) {
+            (Some(n), Some(b)) => n == b,
+            _ => fail_closed,
+        }
 }
 
 /// Upper bound on the attributes of one RDN that [`rdn_matches`] pairs up;
@@ -547,7 +591,7 @@ fn rdn_matches(name: &[Attribute<'_>], base: &[Attribute<'_>], fail_closed: bool
 /// True if the distinguished name `name` (a DER `Name` TLV) falls within
 /// the directoryName subtree `base` (likewise): RFC 5280 §4.2.1.10 - the
 /// subtree's RDN sequence is a prefix of the name's. RDNs are compared per
-/// RFC 5280 §7.1 / RFC 4518 (lite): attribute types exactly, values
+/// RFC 5280 §7.1 / RFC 4518: attribute types exactly, values
 /// decoded from whichever string type carries them (PrintableString,
 /// UTF8String, IA5String, TeletexString as Latin-1, BMPString,
 /// UniversalString), case-folded and whitespace-normalized
@@ -559,16 +603,18 @@ fn rdn_matches(name: &[Attribute<'_>], base: &[Attribute<'_>], fail_closed: bool
 /// `true` (excluded subtrees) counts them as a match and `false` (permitted
 /// subtrees) as a non-match, so either way a name the validator cannot
 /// read is refused rather than admitted.
-fn dn_in_subtree(name: &[u8], base: &[u8], fail_closed: bool) -> bool {
-    match (dn_rdns(name), dn_rdns(base)) {
+fn in_directory(name: &Directory<'_>, base: &Directory<'_>, fail_closed: bool) -> bool {
+    match (name, base) {
         (Some(n), Some(b)) => {
-            b.len() <= n.len()
-                && n.iter()
-                    .zip(&b)
-                    .all(|(x, y)| rdn_matches(x, y, fail_closed))
+            b.len() <= n.len() && n.iter().zip(b).all(|(x, y)| rdn_matches(x, y, fail_closed))
         }
         _ => fail_closed,
     }
+}
+
+#[cfg(test)]
+fn dn_in_subtree(name: &[u8], base: &[u8], fail_closed: bool) -> bool {
+    in_directory(&dn_rdns(name), &dn_rdns(base), fail_closed)
 }
 
 /// Whether a subject commonName is plausible as a DNS name, applying the same
@@ -2428,6 +2474,43 @@ mod tests {
         ]);
         let nc = nc_ext_raw(&[], &[encode_tlv(0xA4, &excluded)], true);
         leaf_under(nc, &victim, &san).unwrap();
+    }
+
+    #[test]
+    fn nc_directory_name_unicode_preparation() {
+        use crate::der::{encode_tlv, tag};
+        use crate::x509::GeneralName::Dns;
+        let san = [Dns("host.example".into())];
+        let org = raw_name(&[(oid::ORGANIZATION, tag::UTF8_STRING, "Café Straße")]);
+        let subtree = [encode_tlv(0xa4, &org)];
+        for spelling in [
+            "Cafe\u{301} Straße",
+            "Ca\u{ad}fé Stra\u{200d}ße",
+            "ＣＡＦÉ\u{a0} STRASSE",
+        ] {
+            let dn = DistinguishedName::common_name("host.example").with_organization(spelling);
+            leaf_under(nc_ext_raw(&subtree, &[], true), &dn, &san).unwrap();
+            assert_eq!(
+                why(leaf_under(nc_ext_raw(&[], &subtree, true), &dn, &san)),
+                Fault::at(Reason::NameConstraint(NameForm::Directory), 0),
+            );
+        }
+        let other = DistinguishedName::common_name("host.example").with_organization("Cafe Straße");
+        leaf_under(nc_ext_raw(&[], &subtree, true), &other, &san).unwrap();
+    }
+
+    #[test]
+    fn nc_directory_name_preparation_failure_is_indeterminate() {
+        use crate::der::tag;
+        let org = |s| raw_name(&[(oid::ORGANIZATION, tag::UTF8_STRING, s)]);
+        for invalid in ["\u{e000}", "\u{fffd}", "\u{0221}"] {
+            for base in [invalid, "Corp"] {
+                assert!(!dn_in_subtree(&org(invalid), &org(base), false));
+                assert!(dn_in_subtree(&org(invalid), &org(base), true));
+            }
+        }
+        // SPACE followed by a combining mark belongs to the value.
+        assert!(!dn_in_subtree(&org("a  \u{301}"), &org("a \u{301}"), true));
     }
 
     #[test]

@@ -607,7 +607,8 @@ impl Verifier<'_> {
         if !cert.serial.is_positive() {
             return Err(CertificateReason::InvalidSerial);
         }
-        let fingerprint = self.rules.roots.check_distrust(cert.der, cert.spki)?;
+        let key = IssuerKey::new(key);
+        let fingerprint = self.rules.roots.check_distrust(cert.der, cert.spki, &key)?;
         // The leaf signs the handshake, and may do so by other rules.
         let usage = if index == 0 {
             Use::Handshake
@@ -616,7 +617,7 @@ impl Verifier<'_> {
         };
         self.rules
             .policy
-            .admit_key(usage, &key)
+            .admit_key(usage, key.key())
             .map_err(|_| CertificateReason::DisallowedKey)?;
         let role = if index == 0 {
             CaRole::Leaf
@@ -643,7 +644,7 @@ impl Verifier<'_> {
             fingerprint,
             index,
             cert,
-            key: IssuerKey::new(key),
+            key,
             staples: Vec::new(),
         })
     }
@@ -848,18 +849,15 @@ impl Verifier<'_> {
                     | CertificateReason::InvalidSignature
                     | CertificateReason::ExactAnchorRequired
             )
-        {
-            let spki = leaf.key.key().to_spki_der();
-            if !self
+            && !self
                 .rules
                 .roots
                 .anchors_with_subject(leaf.cert.subject)
-                .any(|a| a.spki_der == spki)
-            {
-                let own = work.signature(leaf.index, &leaf.cert, &leaf.key, self.rules.policy)?;
-                if own.is_ok() {
-                    failure.remember(Fault::at(CertificateReason::SelfSigned, leaf.index));
-                }
+                .any(|a| a.key.digest() == leaf.key.digest())
+        {
+            let own = work.signature(leaf.index, &leaf.cert, &leaf.key, self.rules.policy)?;
+            if own.is_ok() {
+                failure.remember(Fault::at(CertificateReason::SelfSigned, leaf.index));
             }
         }
         // No other certificate and no anchor bears the name of the leaf's issuer,
@@ -907,7 +905,9 @@ impl Verifier<'_> {
             if self.rules.roots.anchor_cert_distrusted(anchor) {
                 return Err(CertificateReason::Distrusted.into());
             }
-            self.rules.roots.check_distrust_spki(&anchor.spki_der)?;
+            self.rules
+                .roots
+                .check_distrust_spki(&anchor.spki_der, &anchor.key)?;
             let state = PathState::anchor(self, anchor, work.limits)?;
             if exact {
                 // Preserve signature and CRL checks for self-issued pins.

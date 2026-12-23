@@ -336,12 +336,9 @@ impl Certificate {
     /// `check_signature_algid_consistent`
     /// separately remain correct.
     ///
-    /// SECURITY: this method applies **no** signature-algorithm-strength or
-    /// key-size policy. A SHA-1- or MD5-based signature, or an undersized RSA
-    /// key, will verify **successfully** here. Callers MUST enforce their own
-    /// policy (e.g. `tls::pki::verify` gates each signature through
-    /// `SignaturePolicy::check_chain_signature` before trusting it). Do not treat a
-    /// successful return as evidence the algorithm is acceptable.
+    /// This checks the signature against the supplied key without applying
+    /// a strength policy. Use [`Self::verify_signature_with_policy`] to
+    /// restrict algorithms and key sizes.
     pub fn verify_signature_with(&self, issuer: &crate::x509::AnyPublicKey) -> Result<(), Error> {
         self.check_signature_algid_consistent()?;
         let parts = self.parts()?;
@@ -1628,7 +1625,16 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("pss params");
         let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
-        let tbs = build_tbs_raw(1, &name, &name, &validity(), &spki, inner_algid, &[]).unwrap();
+        let tbs = build_tbs_raw(
+            1,
+            &name,
+            &name.to_der(),
+            &validity(),
+            &spki,
+            inner_algid,
+            &[],
+        )
+        .unwrap();
         let sig = sign(&tbs);
         Certificate::from_der(encode_sequence(
             &[tbs, outer_algid.to_vec(), encode_bit_string(&sig)].concat(),

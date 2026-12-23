@@ -190,7 +190,7 @@ impl<'a> Reader<'a> {
         self.read_tagged_set_of(tag::SET)
     }
 
-    fn read_tagged_set_of(&mut self, tag: u8) -> Result<Self, Error> {
+    pub(crate) fn read_tagged_set_of(&mut self, tag: u8) -> Result<Self, Error> {
         let bytes = self.read_tlv(tag)?;
         let mut elements = Self::new(bytes);
         let mut previous: &[u8] = &[];

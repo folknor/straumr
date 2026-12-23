@@ -936,7 +936,8 @@ mod tests {
         let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
         let algid = algorithm_identifier(oid::SHA1_WITH_RSA, true);
         let exts = crate::x509::cert::legacy_extensions(true, &[]);
-        let tbs = build_tbs_raw(1, &subj, &subj, &validity(), &spki, &algid, &exts).unwrap();
+        let tbs =
+            build_tbs_raw(1, &subj, &subj.to_der(), &validity(), &spki, &algid, &exts).unwrap();
         let sig = key.sign_pkcs1v15::<Sha1>(&tbs).unwrap();
         let der = encode_sequence(&[tbs.clone(), algid.clone(), encode_bit_string(&sig)].concat());
         let legacy = Certificate::from_der(der).unwrap();
@@ -1002,7 +1003,8 @@ mod tests {
         let inner = algorithm_identifier(oid::SHA256_WITH_RSA, true);
         let outer = algorithm_identifier(oid::SHA1_WITH_RSA, true);
         let exts = crate::x509::cert::legacy_extensions(true, &[]);
-        let tbs = build_tbs_raw(1, &subj, &subj, &validity(), &spki, &inner, &exts).unwrap();
+        let tbs =
+            build_tbs_raw(1, &subj, &subj.to_der(), &validity(), &spki, &inner, &exts).unwrap();
         let sig = key.sign_pkcs1v15::<Sha1>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, outer, encode_bit_string(&sig)].concat());
         let mismatched = Certificate::from_der(der).unwrap();
@@ -1870,6 +1872,100 @@ mod tests {
         assert!(s.is_distrusted(&chain[1]));
         assert!(!s.is_distrusted(&chain[0]));
         assert!(!store.is_distrusted(&chain[1]));
+    }
+
+    #[test]
+    fn distrust_ec_key_in_either_point_encoding() {
+        use crate::der::{Reader, encode_bit_string, encode_sequence};
+        use crate::hash::sha256;
+        let (store, chain) = build_chain_with_int_eku(&[]);
+        let leaf = Certificate::parse_der(&chain[0]).unwrap();
+        let int = Certificate::parse_der(&chain[1]).unwrap();
+        let root = store
+            .anchors_with_subject(int.issuer_der().unwrap())
+            .next()
+            .unwrap();
+        let compressed = |spki: &[u8]| {
+            let mut seq = Reader::new(spki).read_sequence().unwrap();
+            let alg = seq.read_element().unwrap();
+            let point = seq.read_bit_string().unwrap();
+            assert_eq!(point.len(), 65);
+            let mut short = point[..33].to_vec();
+            short[0] = 2 | (point[64] & 1);
+            encode_sequence(&[alg, &encode_bit_string(&short)].concat())
+        };
+        for (spki, fault) in [
+            (leaf.spki_der().unwrap(), Fault::at(Reason::Distrusted, 0)),
+            (
+                int.spki_der().unwrap(),
+                Fault::at(
+                    Reason::RejectedIssuerCandidate(Reason::Distrusted.into()),
+                    1,
+                ),
+            ),
+            (root.spki_der.as_slice(), Fault::from(Reason::Distrusted)),
+        ] {
+            let mut listed = store.clone();
+            listed.distrust_spki_sha256(sha256(&compressed(spki)));
+            assert_eq!(why(verify_chain_now(&listed, &chain)), fault);
+            assert_eq!(listed.has_issuer(), spki != root.spki_der);
+            assert_eq!(
+                listed.is_distrusted(&chain[0]),
+                spki == leaf.spki_der().unwrap()
+            );
+        }
+        // The reverse direction, with a valid compressed self-signed leaf.
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::{
+            CertSigner,
+            cert::{build_tbs_raw, legacy_extensions},
+        };
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"compressed", b"n", &[]);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let signer = CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("compressed.example");
+        let alg = signer.algorithm_identifier();
+        let spki = signer.public_key().to_spki_der();
+        let tbs = build_tbs_raw(
+            1,
+            &name,
+            &name.to_der(),
+            &validity(),
+            &compressed(&spki),
+            &alg,
+            &legacy_extensions(false, &["compressed.example"]),
+        )
+        .unwrap();
+        let signature = signer.sign(&tbs).unwrap();
+        let chain = [encode_sequence(
+            &[tbs, alg, encode_bit_string(&signature)].concat(),
+        )];
+        let mut listed = RootCertStore::new();
+        listed.add_der(chain[0].clone()).unwrap();
+        verify_chain_now(&listed, &chain).unwrap();
+        // A reissued pin still needs exact certificate trust. The same
+        // key in the store rules out a namesake with a different key.
+        let reissued = Certificate::self_signed_general(
+            &signer,
+            &name,
+            &validity(),
+            2,
+            false,
+            &["compressed.example"],
+        )
+        .unwrap();
+        assert_eq!(
+            why(verify_chain_now(&listed, &[reissued.to_der().to_vec()])),
+            Fault::from(Reason::ExactAnchorRequired)
+        );
+
+        listed.distrust_spki_sha256(sha256(&spki));
+        assert!(listed.is_distrusted(&chain[0]));
+        assert_eq!(
+            why(verify_chain_now(&listed, &chain)),
+            Fault::at(Reason::Distrusted, 0)
+        );
     }
 
     /// A fingerprint-only distrust entry for a root that is *in the store*

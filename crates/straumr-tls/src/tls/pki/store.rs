@@ -3,7 +3,7 @@
 use super::error::{CertificateReason, StoreError};
 use super::search::IssuerKey;
 use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
-use crate::x509::{Certificate, KeyUsage, cert::CaRole};
+use crate::x509::{AnyPublicKey, Certificate, KeyUsage, cert::CaRole};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -177,7 +177,9 @@ impl RootCertStore {
         self.anchors.iter().any(|anchor| {
             anchor.issues()
                 && !self.anchor_cert_distrusted(anchor)
-                && self.check_distrust_spki(&anchor.spki_der).is_ok()
+                && self
+                    .check_distrust_spki(&anchor.spki_der, &anchor.key)
+                    .is_ok()
         })
     }
 
@@ -195,7 +197,10 @@ impl RootCertStore {
     /// this SHA-256 hash - the same value as an HPKP / `openssl x509
     /// -pubkey | openssl pkey -pubin -outform der | sha256sum` pin. Chain
     /// verification refuses such a certificate anywhere in the validated
-    /// path, and refuses a trust anchor carrying that key.
+    /// path, and refuses a trust anchor carrying that key. For EC keys,
+    /// either the compressed or the uncompressed point encoding of the
+    /// same key matches an entry made with either encoding. Other key
+    /// types match the exact SPKI bytes, including algorithm restrictions.
     pub fn distrust_spki_sha256(&mut self, spki_sha256: [u8; 32]) {
         Arc::make_mut(&mut self.distrusted)
             .spki_sha256
@@ -225,8 +230,10 @@ impl RootCertStore {
         if self.distrusted.is_empty() {
             return false;
         }
-        Certificate::decode_checked(cert_der)
-            .is_ok_and(|cert| self.check_distrust(cert_der, cert.fields.spki).is_err())
+        Certificate::decode_checked(cert_der).is_ok_and(|cert| {
+            self.check_distrust(cert_der, cert.fields.spki, &IssuerKey::new(cert.key))
+                .is_err()
+        })
     }
 
     /// Refuses `cert` when its fingerprint or its public key is distrusted.
@@ -235,8 +242,9 @@ impl RootCertStore {
         &self,
         der: &[u8],
         spki: &[u8],
+        key: &IssuerKey,
     ) -> Result<[u8; 32], CertificateReason> {
-        self.check_distrust_spki(spki)?;
+        self.check_distrust_spki(spki, key)?;
         let fp = crate::hash::sha256(der);
         if self.distrusted.cert_sha256.contains(&fp) {
             return Err(CertificateReason::Distrusted);
@@ -244,16 +252,25 @@ impl RootCertStore {
         Ok(fp)
     }
 
-    /// Refuses a public key (`SubjectPublicKeyInfo` DER) that is distrusted.
-    pub(super) fn check_distrust_spki(&self, spki_der: &[u8]) -> Result<(), CertificateReason> {
-        if self.distrusted.spki_sha256.is_empty() {
+    /// EC has exactly two accepted point forms. The memo digest covers
+    /// the uncompressed one, even for a compressed key on the wire.
+    pub(super) fn check_distrust_spki(
+        &self,
+        spki_der: &[u8],
+        key: &IssuerKey,
+    ) -> Result<(), CertificateReason> {
+        let listed = &self.distrusted.spki_sha256;
+        if listed.is_empty() {
             return Ok(());
         }
-        if self
-            .distrusted
-            .spki_sha256
-            .contains(&crate::hash::sha256(spki_der))
-        {
+        let refused = match key.key() {
+            AnyPublicKey::Ecdsa(ec) => {
+                listed.contains(&key.digest())
+                    || listed.contains(&crate::hash::sha256(&ec.compressed_spki_der()))
+            }
+            _ => listed.contains(&crate::hash::sha256(spki_der)),
+        };
+        if refused {
             return Err(CertificateReason::Distrusted);
         }
         Ok(())

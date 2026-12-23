@@ -110,10 +110,14 @@ impl AnyPrivateKey {
         reason = "The public parser takes its options by value like the PEM entry point"
     )]
     pub fn from_pkcs8_der(der: &[u8], opts: Pkcs8ReadOptions) -> Result<Self, Error> {
+        Self::load(der, is_encrypted_pkcs8(der)?, &opts)
+    }
+
+    fn load(der: &[u8], encrypted: bool, opts: &Pkcs8ReadOptions) -> Result<Self, Error> {
         // The decrypted PrivateKeyInfo is secret: keep it in a wiped buffer
         // for the per-type parser and let nothing of it outlive this call.
         let decrypted: Zeroizing<Vec<u8>>;
-        let plain: &[u8] = if is_encrypted_pkcs8(der)? {
+        let plain: &[u8] = if encrypted {
             let password = opts.password.ok_or(Error::PasswordRequired)?;
             decrypted = decrypt_pkcs8(der, password)?;
             &decrypted
@@ -147,18 +151,27 @@ impl AnyPrivateKey {
         }
     }
 
-    /// Parses a PKCS#8 private key from PEM, accepting both the
-    /// `-----BEGIN PRIVATE KEY-----` and `-----BEGIN ENCRYPTED PRIVATE KEY-----`
-    /// labels. See [`Self::from_pkcs8_der`].
+    /// Parses one PKCS#8 private key from PEM. The label must agree with the
+    /// body. A document containing both plaintext and encrypted keys is
+    /// ambiguous and rejected. See [`Self::from_pkcs8_der`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The public parser takes its options by value like the DER entry point"
+    )]
     pub fn from_pkcs8_pem(pem: &str, opts: Pkcs8ReadOptions) -> Result<Self, Error> {
-        // A plaintext PEM decodes straight to the secret PrivateKeyInfo, so
-        // the DER buffer is wiped on drop either way.
-        let der = Zeroizing::new(if pem.contains("ENCRYPTED PRIVATE KEY") {
-            pem_decode(pem, "ENCRYPTED PRIVATE KEY")?
-        } else {
-            pem_decode(pem, "PRIVATE KEY")?
-        });
-        Self::from_pkcs8_der(&der, opts)
+        let (label, encrypted) = match (
+            pem.contains("-----BEGIN PRIVATE KEY-----"),
+            pem.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----"),
+        ) {
+            (true, false) => ("PRIVATE KEY", false),
+            (false, true) => ("ENCRYPTED PRIVATE KEY", true),
+            _ => return Err(crate::der::Error::Pem.into()),
+        };
+        let der = Zeroizing::new(pem_decode(pem, label)?);
+        if is_encrypted_pkcs8(&der)? != encrypted {
+            return Err(Error::Malformed);
+        }
+        Self::load(&der, encrypted, &opts)
     }
 }
 
@@ -177,7 +190,11 @@ fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, Error> {
 
 /// Decrypts a PBES2 `EncryptedPrivateKeyInfo` to its inner PKCS#8 DER.
 fn decrypt_pkcs8(der: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    crate::der::pkcs8::pbes2::decrypt(der, password).map_err(|_| Error::Malformed)
+    use crate::der::pkcs8::pbes2;
+    pbes2::decrypt(der, password).map_err(|error| match error {
+        pbes2::Error::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
+        _ => Error::Malformed,
+    })
 }
 
 #[cfg(test)]
@@ -207,6 +224,30 @@ mod tests {
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_pem(&pem, Pkcs8ReadOptions::new()).unwrap(),
             AnyPrivateKey::Ecdsa(_)
+        ));
+    }
+
+    #[test]
+    fn pkcs8_pem_uses_the_encapsulation_label() {
+        use crate::der::pem_encode;
+        let key = X25519PrivateKey::from_bytes([42; 32]);
+        let plain = pem_encode("PRIVATE KEY", &key.to_pkcs8_der());
+        let parse = |s: &str| AnyPrivateKey::from_pkcs8_pem(s, Pkcs8ReadOptions::new());
+        let commented = ["Convert to ENCRYPTED PRIVATE KEY after import.\n", &plain].concat();
+        assert!(matches!(parse(&commented), Ok(AnyPrivateKey::X25519(_))));
+        let mislabeled = pem_encode("ENCRYPTED PRIVATE KEY", &key.to_pkcs8_der());
+        assert!(parse(&mislabeled).is_err());
+        assert!(parse(&[plain, mislabeled].concat()).is_err());
+    }
+
+    #[test]
+    fn unsupported_encryption_algorithm_is_reported() {
+        use crate::der::{encode_octet_string, encode_sequence, oid_tlv};
+        let alg = encode_sequence(&oid_tlv(&[1, 2, 840, 113549, 1, 5, 3]));
+        let envelope = encode_sequence(&[alg, encode_octet_string(&[0; 16])].concat());
+        assert!(matches!(
+            AnyPrivateKey::from_pkcs8_der(&envelope, Pkcs8ReadOptions::new().password(b"pw")),
+            Err(Error::UnsupportedAlgorithm)
         ));
     }
 
