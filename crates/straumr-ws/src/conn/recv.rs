@@ -71,7 +71,7 @@ pub(super) struct Reader {
     /// once, as it arrived, so delivering it needs no second pass.
     text: WipedText,
     utf8: Utf8Stream,
-    /// Input arrived since the last `on_time`.
+    /// Input arrived that the clock has not noted yet.
     pub(super) arrived: bool,
     lent: Option<Lent>,
     pub(super) bytes_in: u64,
@@ -172,6 +172,9 @@ impl Reader {
         self.message.kind().is_some()
     }
 
+    /// Whether the message waits for nothing more from the peer: its last
+    /// frame is buffered, or a Close that ends it unfinished.
+    ///
     /// Look only at frame boundaries. Normal polling still validates every
     /// header and payload, unmasks, and delivers events in wire order.
     fn has_message_end(&self) -> bool {
@@ -197,6 +200,7 @@ impl Reader {
             };
             match header.opcode {
                 Opcode::Continuation if header.fin => return true,
+                Opcode::Close => return true,
                 Opcode::Continuation | Opcode::Ping | Opcode::Pong => unread = rest,
                 _ => return false,
             }

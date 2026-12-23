@@ -1,4 +1,4 @@
-//! Transport adapters supply only a read and a flushed write. Both sides
+//! Transport adapters supply only single reads, writes and flushes. Both sides
 //! stop on a complete head before asking the transport for another byte.
 
 use std::{

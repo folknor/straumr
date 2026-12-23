@@ -62,7 +62,8 @@ pub(super) struct Clock {
     idle: Timeout,
     close: CloseTimer,
     message: Timeout,
-    /// The last tick that saw new input bytes (or the first tick).
+    /// When new input bytes were last noticed: by a driver as it reads them,
+    /// otherwise by the tick after them. The start, before there were any.
     last_rx: Option<ClockMillis>,
     /// Whether a keepalive Ping went out since the last input.
     ping_sent: bool,
@@ -319,10 +320,12 @@ impl Connection {
     /// Parsing bytes from the upgrade or behind a previous event can
     /// leave a partial unit before this call has done any I/O. Count the
     /// wait for the next read, but let that read complete the message.
-    pub(crate) fn before_read(&mut self) {
-        let Some(at) = self.clock.last_rx else {
-            return;
-        };
+    ///
+    /// Not from when those bytes came: until this call the application was
+    /// busy with what was ahead of them, and a peer that nobody reads from
+    /// may have had no room to send the rest.
+    pub(crate) fn before_read(&mut self, elapsed: Duration) {
+        let at = ClockMillis::new(Millis::from_duration(elapsed).max(self.clock.now));
         let reader = &self.reader;
         if reader.in_message() {
             self.clock.message_timer.start(reader.messages_in, at);

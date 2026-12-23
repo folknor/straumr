@@ -148,7 +148,13 @@ pub(crate) struct Driver {
     delivery: Delivery,
     abandoned: Option<Abandoned>,
     dirty: bool,
+    /// This end's Close was written and flushed while the peer's was awaited.
+    /// Only a Pong can follow it.
+    close_out: bool,
     read_done: bool,
+    /// The peer left after the last delivery without the goodbye of TLS. Ours
+    /// reaches nobody then.
+    gone: bool,
     shut: bool,
     /// The deadline was seen to be over, which ends the wait for an EOF.
     expired: bool,
@@ -169,7 +175,9 @@ impl Driver {
             delivery: Delivery::Reading,
             abandoned: None,
             dirty: false,
+            close_out: false,
             read_done: false,
+            gone: false,
             shut: false,
             expired: false,
             finished: false,
@@ -268,6 +276,8 @@ impl Driver {
             Ok(()) => {
                 self.dirty = false;
                 turn.flush_stream = false;
+                // A flush is asked for only once the queue is empty.
+                self.close_out |= self.conn.state() == State::Closing;
             }
             Err(e) => self.write_error(now, turn, e),
         }
@@ -384,7 +394,15 @@ impl Driver {
             ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {}
             ReadFeedback::Failed(e) => {
                 self.read_done = true;
-                if lingering {
+                if lingering && e.kind() == io::ErrorKind::UnexpectedEof {
+                    // TLS says so of a peer that closed without close_notify,
+                    // as many do. That guards against a truncation, and all
+                    // that this end reads has been delivered: with a Close
+                    // before it the connection ended cleanly (RFC 6455
+                    // section 7.1.4).
+                    self.gone = true;
+                    self.conn.feed_eof();
+                } else if lingering {
                     self.conn.give_up(GiveUp::Transport);
                     // The Close has already been delivered. Only finish
                     // is still reading, and it owns this failure.
@@ -505,7 +523,7 @@ impl Driver {
                     }
                     let request = self.input(late, turn);
                     if !fresh && !late && matches!(request, Request::Read { .. }) {
-                        self.conn.before_read();
+                        self.conn.before_read(now);
                     }
                     if turn.blocking
                         && matches!(request, Request::Wait(_))
@@ -588,8 +606,9 @@ impl Driver {
                     Err(Request::Shutdown)
                 }
             }
-            Some(Poll::Ready(Err(e))) => Ok(Err(over(e).into())),
-            Some(Poll::Ready(Ok(()))) => {
+            Some(Poll::Ready(Err(e))) if !self.gone => Ok(Err(over(e).into())),
+            // A TLS stream repeats the end it found to whoever closes it.
+            Some(Poll::Ready(_)) => {
                 self.shut = true;
                 Ok(Ok(()))
             }
@@ -607,9 +626,12 @@ impl Driver {
         }
         // A blocking read could wait forever for the answer to a Close
         // still waiting to leave. This also holds when finish is retried
-        // after the stream returned WouldBlock on a write or flush.
+        // after the stream returned WouldBlock on a write or flush. Behind
+        // the Close a Pong without room holds back nothing: the peer may
+        // have stopped reading because its own Close is already here.
         if turn.blocking
             && self.conn.state() == State::Closing
+            && !self.close_out
             && self.abandoned.is_none()
             && let Err(e) = self.drain(now, turn)?
             && !matches!(self.abandoned, Some(Abandoned::Deadline))
@@ -1058,6 +1080,52 @@ mod tests {
             }
             assert!(matches!(d.finish(NOW, t), Ok(Ok(()))));
         }
+    }
+
+    /// TLS calls it a truncation when the peer leaves without its goodbye. Behind
+    /// the last delivery there is nothing left to cut off, in either role.
+    #[test]
+    fn finish_takes_an_end_without_a_goodbye_for_an_end() {
+        let cut = || io::Error::from(io::ErrorKind::UnexpectedEof);
+        for client in [false, true] {
+            let (conn, close): (_, &[u8]) = if client {
+                (Connection::client_with_seed([1; 32]), &[0x88, 0])
+            } else {
+                (Connection::server(), CLOSE)
+            };
+            let mut d = Driver::new(conn, close);
+            let t = &mut Attempts::default();
+            assert!(matches!(d.finish(NOW, t), Err(Request::Write)));
+            let n = d.conn.output().len();
+            d.wrote(NOW, t, Ok(n));
+            assert!(matches!(d.finish(NOW, t), Err(Request::Flush)));
+            d.flushed(NOW, t, Ok(()));
+            if !client {
+                assert!(matches!(d.finish(NOW, t), Err(Request::Shutdown)));
+                t.shutdown = Some(Poll::Ready(Ok(())));
+            }
+            assert!(matches!(
+                d.finish(NOW, t),
+                Err(Request::Read { discard: true, .. })
+            ));
+            d.read(NOW, t, false, ReadFeedback::Failed(cut()));
+            if client {
+                assert!(matches!(d.finish(NOW, t), Err(Request::Shutdown)));
+                t.shutdown = Some(Poll::Ready(Err(cut())));
+            }
+            d.finish(NOW, t).unwrap().unwrap();
+            d.finish(NOW, t).unwrap().unwrap();
+        }
+
+        // Before the peer's Close the same end is a failure.
+        let mut d = closing(1024, &[]);
+        let t = &mut Attempts::default();
+        assert!(matches!(d.finish(NOW, t), Err(Request::Read { .. })));
+        d.read(NOW, t, false, ReadFeedback::Failed(cut()));
+        assert!(matches!(
+            d.finish(NOW, t),
+            Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
     }
 
     #[test]

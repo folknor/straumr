@@ -610,6 +610,27 @@ fn test_an_upgrade_cut_off_over_tls_keeps_its_owner() {
     });
 }
 
+/// Many servers just close the socket. Once both Closes were exchanged, that cuts
+/// nothing off, though TLS cannot know it.
+#[test]
+fn test_finish_accepts_an_end_without_close_notify() {
+    let (config, policy) = identity(&[b"http/1.1"]);
+    let addr = serve(move |s| {
+        if let Ok(mut s) = TlsStream::new(s, Connection::server(&config)) {
+            echo(&mut s);
+        }
+    });
+    let url = format!("wss://localhost:{}/", addr.port());
+    let dialer = Dialer::new().with_tls(policy);
+    runtime().block_on(async {
+        let (mut ws, _) = ws::dial(&url, &request(), &dialer).await.unwrap();
+        let first = ws.recv().await.transpose().unwrap();
+        assert_eq!(first, Some(Message::text("/")));
+        ws.finish().await.unwrap();
+        ws.finish().await.unwrap();
+    });
+}
+
 #[test]
 fn test_a_dialled_stream_says_whose_tls_it_runs() {
     let plain = serve(echo);

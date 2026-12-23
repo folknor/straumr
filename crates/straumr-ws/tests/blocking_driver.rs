@@ -645,6 +645,73 @@ fn test_driver_clock_buffered_continuations_and_controls() {
     }
 }
 
+/// The peer gave its message up and said goodbye, all of which is here. Only a
+/// Close that is still on its way leaves the message waiting.
+#[test]
+fn test_driver_clock_buffered_close_ends_the_wait_for_a_message() {
+    let close = client_frame(8, true, &close_payload(1001, "bye"));
+    for missing in [0, 1] {
+        let input = [
+            client_frame(1, false, b"a"),
+            client_frame(9, true, b"1"),
+            client_frame(9, true, b"2"),
+            close[..close.len() - missing].to_vec(),
+        ]
+        .concat();
+        let (mut ws, clock) = closing(Script::reads([input]));
+        assert!(matches!(ws.read(), Ok(Message::Ping(_))));
+        clock.advance(Duration::from_secs(61));
+        assert!(matches!(ws.read(), Ok(Message::Ping(_))));
+        let last = ws.read();
+        if missing == 0 {
+            assert!(last.unwrap().is_close());
+        } else {
+            assert!(matches!(
+                last,
+                Err(Error::Protocol(WsError::MessageTimeout))
+            ));
+        }
+    }
+}
+
+/// The time a caller spends on one message does not count against the next,
+/// which has begun behind it. From the first read for its rest it does.
+#[test]
+fn test_driver_clock_slow_caller_is_not_a_slow_peer() {
+    for complete in [true, false] {
+        let mut script = Script::reads([
+            [
+                client_frame(1, true, b"first"),
+                client_frame(1, false, b"a"),
+            ]
+            .concat(),
+            client_frame(0, false, b"b"),
+        ]);
+        if complete {
+            script.reads.push_back(Ok(client_frame(0, true, b"c")));
+        } else {
+            for _ in 0..2 {
+                script
+                    .reads
+                    .push_back(Err(io::ErrorKind::WouldBlock.into()));
+            }
+        }
+        let (mut ws, clock) = closing(script);
+        assert_eq!(ws.read().unwrap(), Message::text("first"));
+        clock.advance(Duration::from_secs(61));
+        if complete {
+            assert_eq!(ws.read().unwrap(), Message::text("abc"));
+        } else {
+            assert!(ws.read().unwrap_err().is_timeout());
+            clock.advance(Duration::from_secs(60));
+            assert!(matches!(
+                ws.read(),
+                Err(Error::Protocol(WsError::MessageTimeout))
+            ));
+        }
+    }
+}
+
 #[test]
 fn test_driver_clock_counts_silence_from_last_byte() {
     let mut script = Script::reads([client_frame(1, true, b"here")]);
@@ -678,6 +745,22 @@ fn test_driver_finish_retries_close_before_blocking_read() {
         ws.get_ref().written,
         server_frame(8, true, &close_payload(1000, ""))
     );
+}
+
+/// A Pong that finds no room behind a Close that is out does not keep `finish`
+/// from the peer's Close, after which it is no longer owed.
+#[test]
+fn test_driver_finish_reads_past_a_stuck_pong() {
+    let mut script = Script::reads([
+        client_frame(9, true, b"p"),
+        client_frame(8, true, &close_payload(1000, "")),
+    ]);
+    let close = server_frame(8, true, &close_payload(1000, ""));
+    script.writes.push_back(close.len());
+    script.then = Some(io::ErrorKind::WouldBlock);
+    let mut ws = server(script);
+    ws.finish().unwrap();
+    assert_eq!(ws.get_ref().written, close);
 }
 
 #[test]

@@ -179,7 +179,9 @@ impl Keepalive {
     /// frame header or control frame that does. Pings and continuations
     /// inside a message do not extend its time. The timeout is found at the
     /// first check after it passed, so a message whose last bytes are read
-    /// before that check is still delivered. The default 60 s takes a full default 16 MiB message at 2.3 Mbit/s or
+    /// before that check is still delivered. In the drivers the time of a
+    /// message begins when they get to it, not while the caller is still busy
+    /// with a message ahead of it. The default 60 s takes a full default 16 MiB message at 2.3 Mbit/s or
     /// faster; raise it for larger or slower messages, or pass
     /// [`Duration::MAX`] to never time a message out.
     ///

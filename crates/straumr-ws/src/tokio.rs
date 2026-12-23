@@ -1275,8 +1275,10 @@ macro_rules! receiving {
             /// of it within the close timeout of the
             /// [`Keepalive`](crate::Keepalive), 5 s by default. It waits for
             /// the peer as long as that and no longer: a stream the peer never
-            /// closes is no error. A failed read while waiting for EOF is
-            /// reported as [`Error::Io`].
+            /// closes is no error, and neither is one that ends without the
+            /// close_notify of TLS (an `UnexpectedEof`), since nothing was to
+            /// follow. A read that fails otherwise is reported as
+            /// [`Error::Io`].
             ///
             /// # Errors
             ///

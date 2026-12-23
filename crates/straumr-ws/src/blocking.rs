@@ -118,8 +118,9 @@ impl<S: Read + Write> OpeningIo for Blocking<'_, S> {
     }
 }
 
-// Blocking's two operations always complete on the first poll. No
-// executor or runtime is needed for this instantiation of the driver.
+// Blocking's operations always complete on the first poll, and it has no
+// cutoff to yield to. No executor or runtime is needed for this
+// instantiation of the driver.
 fn complete<T>(work: impl Future<Output = T>) -> T {
     use std::{pin::pin, task::Waker};
     match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
@@ -711,6 +712,11 @@ impl<S: Read + Write> WebSocket<S> {
     /// The close timeout ([`Keepalive`](crate::Keepalive), 5 s by default) is
     /// checked around reads, so it needs a read timeout on the stream, and a
     /// call again after each [`Error::is_timeout`]. The first error ends it.
+    ///
+    /// Nothing is read before this end's Close is written, or the close
+    /// timeout has passed. If the peer may be waiting for room itself, with
+    /// a message that nobody takes, call [`read`](Self::read) until it
+    /// returns the Close: that reads on while a write would block.
     ///
     /// # Errors
     ///
