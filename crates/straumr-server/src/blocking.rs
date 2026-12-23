@@ -302,7 +302,7 @@ impl Driver {
             )));
         }
         let read = self.io.read(stream, deadline, &mut buf[..n]);
-        let n = read.map_err(Failed::wire)?;
+        let n = self.io.settle(read).map_err(Failed::wire)?;
         if n == 0 {
             conn.feed_eof();
         } else {
@@ -410,15 +410,19 @@ impl Driver {
         conn: &mut ServerConn,
         error: HeadFailure,
     ) -> Result<(), Failed> {
-        if self.io.slot().is_some_and(|s| !s.transition(false)) {
-            // There is no answer, but it did fail.
-            if error.stands() {
-                self.io.failure(Phase::Head, error.failed());
-            }
+        let kept = self.io.slot().is_none_or(|s| s.transition(false));
+        let late = matches!(error, HeadFailure::Timeout);
+        if kept && late {
+            // If the connection's own time is up as well, that alone is told.
+            self.io.remaining()?;
+        }
+        if kept || !late {
+            self.io.failure(Phase::Head, error.failed());
+        }
+        if !kept {
             return self.close(stream, false);
         }
         self.io.remaining()?;
-        self.io.failure(Phase::Head, error.failed());
         let Some(response) = self.config.exchange.head_errors.response(conn, error) else {
             return self.close(stream, false);
         };
@@ -497,11 +501,11 @@ impl Driver {
         loop {
             self.io.phase(Phase::Head);
             let (decision, expect, framing) = loop {
-                if !self.waits()? {
-                    return self.close(stream, false);
-                }
+                // What has been read is judged first, whatever became of the
+                // connection since. A stop then ends the next read, or keeps
+                // the request from the handler.
                 let event = exchange.poll(&mut conn).map_err(Failed::internal)?;
-                if !self.waits()? {
+                if !matches!(event, Head::Failed(_)) && !self.waits()? {
                     return self.close(stream, false);
                 }
                 match event {
@@ -529,22 +533,15 @@ impl Driver {
                             return self.close(stream, false);
                         }
                         let received = self.receive(stream, &mut conn, head_deadline, cap);
-                        // Another peer may have the place, whatever has come.
                         // Empty lines are nothing, and leave it as idle as before.
-                        if received.is_ok()
+                        if let Some((slot, _)) = slot
+                            && received.is_ok()
                             && conn.progress() != crate::Progress::Idle
-                            && slot.is_some_and(|(slot, _)| !slot.resume())
                         {
-                            return self.close(stream, false);
+                            slot.resume();
                         }
                         if let Err(e) = received {
-                            // What failed by itself is told, although the
-                            // connection may have to go by now.
-                            let left = self.io.remaining();
-                            let stopping = self.io.slot().is_some_and(Slot::stopping);
-                            if !stopping && !e.cut_short() {
-                                left?;
-                            } else {
+                            if e.cut_short() {
                                 return self.close(stream, false);
                             }
                             if !crate::exchange::phase_timeout(&e.error) {

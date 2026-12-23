@@ -669,3 +669,122 @@ fn a_zero_write_budget_never_counts_as_a_disconnect() {
     )));
     Context::new(&driver, true).check().unwrap();
 }
+
+/// The server ends the read of a head, and the worker comes to that an hour
+/// late: past the time for the head, for the connection and for the drain.
+#[cfg(feature = "tls")]
+#[test]
+fn a_head_that_the_server_gave_up_has_not_failed() {
+    use listener::Fate;
+    use std::sync::{Arc, mpsc::sync_channel};
+    type Read = fn(&mut [u8]) -> io::Result<usize>;
+    struct Called(Arc<Slot>, Option<Fate>, Read);
+    impl Stream for Called {
+        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+            if let Some(fate) = self.1.take() {
+                self.0.meet(fate);
+            }
+            CLOCK.set(clock() + Duration::from_secs(3600));
+            (self.2)(buf)
+        }
+        fn write_within(&mut self, _: &[u8], _: Duration) -> io::Result<usize> {
+            panic!("nobody is to be answered");
+        }
+        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    fn part(buf: &mut [u8]) -> io::Result<usize> {
+        buf[..5].copy_from_slice(b"GET /");
+        Ok(5)
+    }
+    #[cfg(unix)]
+    let [reset, dead]: [Read; 2] = [
+        |_| Err(rustix::io::Errno::CONNRESET.into()),
+        |_| Err(rustix::io::Errno::TIMEDOUT.into()),
+    ];
+    #[cfg(windows)]
+    let [reset, dead]: [Read; 2] = [
+        |_| Err(io::Error::from_raw_os_error(10054)),
+        |_| Err(io::Error::from_raw_os_error(10060)),
+    ];
+    let config = Config {
+        transport: crate::TransportConfig {
+            connection_timeout: Some(Duration::from_secs(60)),
+            clocks: clocks(),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let register = |events: &EventSink| {
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = Arc::new(listener.accept().unwrap().0);
+        let endpoint = endpoint::Endpoint::Tcp(socket, endpoint::Security::Plain);
+        let mut slot = Slot::register(endpoint, true);
+        slot.whose.events = events.weak();
+        Arc::new(slot)
+    };
+    for fate in [Fate::Stopped, Fate::Evicted, Fate::Forced] {
+        let own: [Read; 4] = [
+            |_| Ok(0),
+            part,
+            reset,
+            |_| Err(io::ErrorKind::WouldBlock.into()),
+        ];
+        for (at, read) in own.into_iter().enumerate() {
+            CLOCK.set(Instant::now());
+            let (tx, failures) = sync_channel(4);
+            let events = EventSink::new(tx);
+            let slot = register(&events);
+            let driver = Driver::new(config, clock(), Some(&slot), Whose::default());
+            let ended = driver.drive(&mut Called(slot, Some(fate), read), &reject);
+            assert!(ended.is_ok(), "{fate:?} {at}: {ended:?}");
+            assert!(failures.try_recv().is_err(), "{fate:?} {at}");
+        }
+        // The system says this of a peer that is gone, and of nothing else.
+        CLOCK.set(Instant::now());
+        let slot = register(&EventSink::default());
+        let driver = Driver::new(config, clock(), Some(&slot), Whose::default());
+        let ended = driver.drive(&mut Called(slot, Some(fate), dead), &reject);
+        assert!(ended.unwrap_err().error.raw_os_error().is_some());
+
+        // What the client has sent is judged for itself, and no time is.
+        for (failure, told) in [
+            (HeadFailure::Parse(crate::PeerError::ObsFold), true),
+            (HeadFailure::Timeout, false),
+        ] {
+            CLOCK.set(Instant::now());
+            let (tx, failures) = sync_channel(4);
+            let events = EventSink::new(tx);
+            let slot = register(&events);
+            let driver = Driver::new(config, clock(), Some(&slot), Whose::default());
+            slot.meet(fate);
+            let mut stream = Called(slot, None, part);
+            let ended = driver.head_error(&mut stream, &mut ServerConn::new(), failure);
+            assert!(ended.is_ok(), "{fate:?}: {ended:?}");
+            assert_eq!(failures.try_recv().is_ok(), told, "{fate:?}");
+        }
+    }
+    // Without a call it is late, and that is told of the connection.
+    CLOCK.set(Instant::now());
+    let slot = register(&EventSink::default());
+    let driver = Driver::new(config, clock(), Some(&slot), Whose::default());
+    let ended = driver.drive(&mut Called(slot, None, |_| Ok(0)), &reject);
+    let over = crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline);
+    assert_eq!(ended.unwrap_err().cause, over);
+}
+
+#[test]
+fn a_malformed_head_is_malformed_however_late_it_is_found() {
+    use crate::exchange::{Exchange, Head};
+    CLOCK.set(Instant::now());
+    let (mut exchange, mut conn) = Exchange::new(crate::ExchangeConfig::default(), clock);
+    let _fed = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
+    CLOCK.set(clock() + Duration::from_secs(3600));
+    let polled = exchange.poll(&mut conn).unwrap();
+    assert!(matches!(polled, Head::Failed(HeadFailure::Parse(_))));
+}

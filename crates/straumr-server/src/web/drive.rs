@@ -126,6 +126,9 @@ pub struct Upgraded<S> {
     pub info: ContextInfo,
 }
 pub(crate) trait Wire {
+    /// Zero is the end of the peer's input and nothing else. A driver that ends
+    /// the wait for a head itself, to stop or to make room, says
+    /// [`CutShort`](crate::failure::CutShort).
     async fn read(&mut self, b: &mut [u8], deadline: Deadline) -> io::Result<usize>;
     /// Read the first bytes of a head, between requests or before the first.
     /// The wait may be long, so a driver can let go of its thread meanwhile.
@@ -221,10 +224,9 @@ pub(crate) trait Wire {
         true
     }
     /// A request has begun after that, and another peer has to wait for longer.
-    /// False if one has the place already.
-    fn resume(&mut self) -> bool {
-        true
-    }
+    /// If one has the place already, the next read or [`head`](Self::head) says
+    /// so: what has come is judged first.
+    fn resume(&mut self) {}
 }
 /// Drive one blocking stream of your own, such as a TLS adapter. For listeners
 /// use [`super::blocking::Server`]. Synchronous handlers run on a thread of
@@ -1164,11 +1166,9 @@ pub(crate) async fn drive(
     w.phase(Phase::Head);
     loop {
         let head = loop {
-            if w.stopping() {
-                // TLS peers are owed a close_notify.
-                close(w, false).await?;
-                return Ok(None);
-            }
+            // What has been read is judged first, whatever became of the
+            // connection since. A stop then ends the next read, or keeps the
+            // request from the handler.
             match exchange.poll(&mut c).map_err(Failed::internal)? {
                 Head::Call(h) => break Ok(h.to_owned()),
                 Head::Again => continue,
@@ -1220,15 +1220,19 @@ pub(crate) async fn drive(
                         // Empty lines are nothing, and leave it as idle as
                         // before.
                         let begun = fed.is_ok() && c.progress() != Progress::Idle;
-                        if since.is_some() && begun && !w.resume() {
-                            close(w, false).await?;
-                            return Ok(None);
+                        if since.is_some() && begun {
+                            w.resume();
                         }
                         fed
                     } else {
                         receive(w, &mut c, d, cap).await
                     };
                     if let Err(e) = result {
+                        if e.cut_short() {
+                            // TLS peers are owed a close_notify.
+                            close(w, false).await?;
+                            return Ok(None);
+                        }
                         if !crate::exchange::phase_timeout(&e.error) {
                             return Err(e);
                         }
@@ -1239,19 +1243,29 @@ pub(crate) async fn drive(
             }
         };
         if !w.head(false) {
-            // There is no answer, but it did fail.
-            if let Err(failure) = head
-                && failure.stands()
-            {
+            // There is no answer, but what the client sent did fail.
+            if let Err(failure @ HeadFailure::Parse(_)) = head {
                 whose.failure(Phase::Head, failure.failed());
             }
             close(w, false).await?;
             return Ok(None);
         }
+        // At once: a connection that only waits for a head may have ended
+        // without a failure, and this one does so no more.
+        w.phase(match head {
+            Ok(_) => Phase::Handler,
+            Err(_) => Phase::Response,
+        });
         let head = match head {
             Ok(head) => head,
             Err(failure) => {
+                if matches!(failure, HeadFailure::Timeout) {
+                    // If the connection's own time is up as well, that alone
+                    // is told.
+                    w.alive()?;
+                }
                 whose.failure(Phase::Head, failure.failed());
+                w.alive()?;
                 let mut unread = false;
                 if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
                     unread = true;
@@ -1268,7 +1282,6 @@ pub(crate) async fn drive(
         req.info = info.clone();
         req.threads = Some(threads.clone());
         req.whose = Some(whose.clone());
-        w.phase(Phase::Handler);
         let framing = req.head.view().framing();
         let state = Arc::new(UploadState::wire(
             framing,

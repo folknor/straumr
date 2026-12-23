@@ -129,8 +129,12 @@ pub enum HeadErrors {
     Empty,
 }
 
+/// Whether it is one is only settled when the connection leaves the stage in
+/// which it waits for a head, and the server may have called it back by then.
+/// What the client sent is told all the same.
 pub(crate) enum HeadFailure {
     Parse(PeerError),
+    /// No failure if the place is lost by then: the server waited no longer.
     Timeout,
 }
 
@@ -270,7 +274,8 @@ impl Exchange {
             self.deadline = Deadline::after((self.now)(), self.cfg.head_timeouts.head);
         }
         let event = conn.poll();
-        if self.deadline.passed((self.now)()) {
+        // What is malformed is that however late it is found.
+        if event.is_ok() && self.deadline.passed((self.now)()) {
             return Ok(Head::Failed(HeadFailure::Timeout));
         }
         Ok(match event {
@@ -359,12 +364,6 @@ pub(crate) fn expectation_refusal(head: &RequestHead<'_>, route_unknown: bool) -
 }
 
 impl HeadFailure {
-    /// Whether this is a failure even if the connection has lost its place by
-    /// the time somebody asks. An end in the middle of a head can be this
-    /// server's doing then.
-    pub fn stands(&self) -> bool {
-        !matches!(self, Self::Parse(PeerError::UnexpectedEof))
-    }
     pub fn failed(&self) -> Failed {
         use crate::FailureCause;
         match self {

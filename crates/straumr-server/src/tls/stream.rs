@@ -70,7 +70,7 @@ impl Wire {
     fn called_back(&self) -> bool {
         self.slot
             .as_ref()
-            .is_some_and(|(slot, _)| slot.reading_head() && slot.woken())
+            .is_some_and(|(slot, _)| slot.called_back())
     }
 
     /// Whether to give up on output the peer does not take. Once evicted, the

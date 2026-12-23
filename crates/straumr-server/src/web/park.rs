@@ -115,8 +115,31 @@ pub(crate) struct Poller {
     retry: Duration,
     sys: sys::Sys,
     table: Mutex<Table>,
-    /// Interrupts the pause after a failed wait.
-    paused: Condvar,
+    rung: Rung,
+}
+
+/// Wakes the poller's thread from its pause after a failed wait, as the bell
+/// does from the wait. It stays rung too until somebody has seen it. Its lock
+/// is the innermost, and is held for nothing else.
+#[derive(Default)]
+struct Rung(Mutex<bool>, Condvar);
+impl Rung {
+    fn lock(&self) -> MutexGuard<'_, bool> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn ring(&self) {
+        *self.lock() = true;
+        self.1.notify_all();
+    }
+    fn clear(&self) {
+        *self.lock() = false;
+    }
+    fn wait(&self, timeout: Duration) {
+        let _rung = self
+            .1
+            .wait_timeout_while(self.lock(), timeout, |rung| !*rung)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 impl Poller {
@@ -132,7 +155,7 @@ impl Poller {
             retry: retry.min(MAX_WAIT),
             sys: sys::Sys::new()?,
             table: Mutex::default(),
-            paused: Condvar::new(),
+            rung: Rung::default(),
         });
         let watcher = std::sync::Arc::<_>::clone(&poller);
         let thread =
@@ -144,14 +167,15 @@ impl Poller {
         Ok((poller, thread))
     }
 
+    /// Do not ask the clock under this: it is the application's, and may stop
+    /// the server right there, which comes back here for whoever is parked.
     fn table(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Have the poller look at the table again. Call it with the table locked,
-    /// or a pause about to begin misses it.
+    /// Have the poller look at the table again, after a change to it.
     fn wake(&self) {
-        self.paused.notify_all();
+        self.rung.ring();
         self.sys.ring();
     }
 
@@ -166,6 +190,7 @@ impl Poller {
         times: Times,
         task: Task,
     ) -> u64 {
+        let now = (self.clock)();
         let mut table = self.table();
         if table.done {
             drop(table);
@@ -182,7 +207,7 @@ impl Poller {
         // notification or stop can still find a refused registration.
         // Only jobs already claimed and waiting for a thread go in the backlog.
         let look = if later || refused.is_some() {
-            Deadline::after((self.clock)(), self.retry).instant()
+            Deadline::after(now, self.retry).instant()
         } else {
             None
         };
@@ -365,26 +390,35 @@ impl Poller {
         }
     }
 
+    /// How long the watcher may wait now, a retry at most if it has `failed`
+    /// to. None once the poller has finished. A change to the table before this
+    /// counts here, and one after it rings.
+    fn plan(&self, failed: bool) -> Option<Duration> {
+        self.rung.clear();
+        let now = (self.clock)();
+        let next = {
+            let mut table = self.table();
+            if table.done {
+                return None;
+            }
+            let retry = if failed || !table.backlog.is_empty() {
+                self.retry
+            } else {
+                MAX_WAIT
+            };
+            let next = table.due(now, retry);
+            table.next = Some(next);
+            next
+        };
+        // Whoever parks next compares its deadline with this, so the wait must
+        // really end then, also when nobody waits yet. The lock may have taken
+        // its time.
+        Some(next.saturating_duration_since((self.clock)()))
+    }
+
     fn watch(self: &Arc<Self>) {
         let mut keys = Vec::new();
-        loop {
-            let timeout = {
-                let mut table = self.table();
-                if table.done {
-                    return;
-                }
-                let now = (self.clock)();
-                let retry = if table.backlog.is_empty() {
-                    MAX_WAIT
-                } else {
-                    self.retry
-                };
-                // Whoever parks next compares its deadline with this, so the
-                // wait must really end then, also when nobody waits yet.
-                let next = table.due(now, retry);
-                table.next = Some(next);
-                next.saturating_duration_since(now)
-            };
+        while let Some(timeout) = self.plan(false) {
             keys.clear();
             if let Err(error) = self.sys.wait(&mut keys, Some(timeout)) {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWaitFailed {
@@ -392,20 +426,10 @@ impl Poller {
                 });
                 // Nothing a retry would not see again; do not spin. Deadlines
                 // need no readiness, so they are kept meanwhile.
-                let mut table = self.table();
-                if !table.done {
-                    let now = (self.clock)();
-                    let next = table.due(now, self.retry);
-                    table.next = Some(next);
-                    table = self
-                        .paused
-                        .wait_timeout(table, next.saturating_duration_since(now))
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
-                }
-                if table.done {
+                let Some(timeout) = self.plan(true) else {
                     return;
-                }
+                };
+                self.rung.wait(timeout);
             }
             for &key in &keys {
                 // Somebody may have claimed the registration this came from,
@@ -415,29 +439,35 @@ impl Poller {
                     self.dispatch(parked, Reason::Ready);
                 }
             }
-            let (expired, backlog) = {
-                let mut table = self.table();
-                table.next = None;
-                let now = (self.clock)();
-                let mut expired = Vec::new();
-                while let Some((at, key)) = table.timers.first().copied() {
-                    if at > now {
-                        break;
-                    }
-                    let parked = table.claim(key).expect("timers name the parked only");
-                    self.unwatch(key, &parked);
-                    let over = parked.times.next().is_some_and(|at| at <= now);
-                    let reason = if over { Reason::Expired } else { Reason::Ready };
-                    expired.push((parked, reason));
+            self.run_due();
+        }
+    }
+
+    /// Run what is due, and try again what found no thread.
+    fn run_due(self: &Arc<Self>) {
+        // What falls due from here on is found in the next round.
+        let now = (self.clock)();
+        let (expired, backlog) = {
+            let mut table = self.table();
+            table.next = None;
+            let mut expired = Vec::new();
+            while let Some((at, key)) = table.timers.first().copied() {
+                if at > now {
+                    break;
                 }
-                (expired, std::mem::take(&mut table.backlog))
-            };
-            for (parked, reason) in expired {
-                self.dispatch(parked, reason);
+                let parked = table.claim(key).expect("timers name the parked only");
+                self.unwatch(key, &parked);
+                let over = parked.times.next().is_some_and(|at| at <= now);
+                let reason = if over { Reason::Expired } else { Reason::Ready };
+                expired.push((parked, reason));
             }
-            for (times, job) in backlog {
-                self.submit(times, job);
-            }
+            (expired, std::mem::take(&mut table.backlog))
+        };
+        for (parked, reason) in expired {
+            self.dispatch(parked, reason);
+        }
+        for (times, job) in backlog {
+            self.submit(times, job);
         }
     }
 }
@@ -967,7 +997,7 @@ mod tests {
             retry: Duration::from_secs(60),
             sys: sys::Sys::new().unwrap(),
             table: Mutex::default(),
-            paused: Condvar::new(),
+            rung: Rung::default(),
         });
         let (_peer, socket) = pair();
         let past = Instant::now();
@@ -1116,6 +1146,76 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// The clock is the application's, and stops the server wherever it is
+    /// asked. That needs the table.
+    #[test]
+    fn the_poller_never_calls_the_clock_under_its_table_lock() {
+        use std::{cell::Cell, sync::OnceLock};
+        static POLLER: OnceLock<Arc<Poller>> = OnceLock::new();
+        thread_local! {
+            static INSIDE: Cell<bool> = const { Cell::new(false) };
+        }
+        fn clock() -> Instant {
+            // To run what is parked, the poller asks again.
+            if let Some(poller) = POLLER.get()
+                && !INSIDE.replace(true)
+            {
+                poller.stopping();
+                INSIDE.set(false);
+            }
+            Instant::now()
+        }
+        let poller = Arc::new(Poller {
+            clock,
+            threads: Threads::default(),
+            retry: Duration::from_millis(1),
+            sys: sys::Sys::new().unwrap(),
+            table: Mutex::default(),
+            rung: Rung::default(),
+        });
+        assert!(POLLER.set(Arc::clone(&poller)).is_ok());
+        let (done, waits) = mpsc::channel();
+        thread::spawn(move || {
+            let watcher = {
+                let poller = Arc::clone(&poller);
+                thread::spawn(move || poller.watch())
+            };
+            let (tx, rx) = mpsc::channel();
+            for interest in [Interest::Input, Interest::Later] {
+                let (_peer, socket) = pair();
+                let tx = tx.clone();
+                let task = Box::new(move |_| tx.send(()).unwrap());
+                poller.park(1, socket, interest, until(Instant::now()), task);
+                poller.hurry(1);
+                rx.recv_timeout(LIMIT).unwrap();
+            }
+            // Whether or not the watcher has come to any of it.
+            for failed in [false, true] {
+                assert!(poller.plan(failed).is_some());
+            }
+            poller.run_due();
+            poller.end(watcher);
+            assert!(poller.plan(true).is_none());
+            done.send(()).unwrap();
+        });
+        waits.recv_timeout(LIMIT * 2).expect("it waits for itself");
+    }
+
+    /// A ring that comes before the pause ends it too, and only one.
+    #[test]
+    fn a_pause_misses_no_ring() {
+        let rung = Rung::default();
+        rung.ring();
+        let start = Instant::now();
+        rung.wait(LIMIT);
+        assert!(start.elapsed() < LIMIT);
+        rung.clear();
+        let short = Duration::from_millis(20);
+        let start = Instant::now();
+        rung.wait(short);
+        assert!(start.elapsed() >= short);
+    }
+
     #[test]
     fn a_wait_always_ends_when_the_table_says() {
         let (poller, watcher) =
@@ -1222,7 +1322,7 @@ mod tests {
             retry: HOUR * 2,
             sys: sys::Sys::new().unwrap(),
             table: Mutex::default(),
-            paused: Condvar::new(),
+            rung: Rung::default(),
         };
         let now = Instant::now();
         let end = Some(now + HOUR);

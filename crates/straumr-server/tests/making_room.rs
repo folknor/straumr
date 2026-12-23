@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::{
-    Admission, BodyError, BodyLimit, FinalStatus, ListenerEvent, Method, Response,
+    Admission, BodyError, BodyLimit, FinalStatus, ListenerEvent, Method, Response, TransportConfig,
     blocking::{self, Decision},
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
@@ -61,6 +61,9 @@ fn everywhere(test: impl Fn(Kind, bool) + Sync) {
     assert!(failed.is_empty(), "{failed:?}");
 }
 
+/// What the handler of `/watch` was told, to see a server stop.
+static WATCHED: std::sync::Mutex<Option<web::ContextInfo>> = std::sync::Mutex::new(None);
+
 struct Running {
     addr: SocketAddr,
     identity: Option<Identity>,
@@ -70,6 +73,14 @@ struct Running {
 }
 
 fn start(kind: Kind, tls: bool, admission: Admission) -> Running {
+    start_with(kind, tls, admission, |_| {})
+}
+fn start_with(
+    kind: Kind,
+    tls: bool,
+    admission: Admission,
+    set: impl Fn(&mut TransportConfig),
+) -> Running {
     let identity = tls.then(|| Identity::self_signed(&["localhost"]).unwrap());
     let acceptor = identity.clone().map(|id| Acceptor::new(id).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -78,13 +89,17 @@ fn start(kind: Kind, tls: bool, admission: Admission) -> Running {
     let answer = || Response::text(FinalStatus::OK, "done");
     let mut app = App::default();
     app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| answer());
+    app.blocking_route(Method::GET, "/watch", BodyLimit(0), move |req| {
+        *WATCHED.lock().unwrap() = Some(req.info);
+        answer()
+    });
     app.blocking_route(Method::GET, "/slow", BodyLimit(0), move |_| {
         thread::sleep(SLOW);
         answer()
     });
     let (stop, join): (Box<dyn Fn() + Send + Sync>, _) = match kind {
         Kind::Blocking => {
-            let config = blocking::Config {
+            let mut config = blocking::Config {
                 exchange: straumr_server::ExchangeConfig {
                     keep_alive: true,
                     ..Default::default()
@@ -92,6 +107,7 @@ fn start(kind: Kind, tls: bool, admission: Admission) -> Running {
                 admission,
                 ..blocking::Config::default()
             };
+            set(&mut config.transport);
             let mut server = blocking::Server::from_listener(listener, config)
                 .unwrap()
                 .with_events(tx);
@@ -118,6 +134,7 @@ fn start(kind: Kind, tls: bool, admission: Admission) -> Running {
             }
             .with_events(tx);
             server.admission = admission;
+            set(&mut server.config.transport);
             let stop = server.shutdown_handle();
             let join = thread::spawn(move || assert_eq!(server.serve().unwrap(), 0));
             (Box::new(move || stop.shutdown()), join)
@@ -126,6 +143,7 @@ fn start(kind: Kind, tls: bool, admission: Admission) -> Running {
             listener.set_nonblocking(true).unwrap();
             let mut server = runtime::Server::new(app).with_events(tx);
             server.admission = admission;
+            set(&mut server.config.transport);
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let join = thread::spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -475,4 +493,64 @@ fn making_room_can_be_turned_off() {
             );
         }
     });
+}
+
+/// A server that stops ends every wait for a request, and here it gets round to
+/// that only when every time is up as well. None of that has failed, whatever the
+/// peer had sent of a request. The small server has nobody to ask whether it has
+/// stopped, so its clock goes on as usual.
+#[test]
+fn a_stop_that_is_noticed_late_is_no_failure() {
+    /// An hour later from the stop on, and not a moment before.
+    fn clock() -> Instant {
+        let watched = WATCHED.lock().unwrap().clone();
+        let stopped = watched.is_some_and(|info| info.stopping());
+        let hour = Duration::from_secs(3600);
+        Instant::now() + if stopped { hour } else { Duration::ZERO }
+    }
+    for kind in ALL {
+        for tls in [false, true] {
+            for total in [None, Some(TIME * 4)] {
+                *WATCHED.lock().unwrap() = None;
+                let mut admission = full(9, GRACE);
+                // The server has yet to see them go.
+                admission.drain_timeout = Duration::from_secs(2 * 3600);
+                let server = start_with(kind, tls, admission, |transport| {
+                    transport.clocks.monotonic = clock;
+                    transport.connection_timeout = total;
+                });
+                let mut watch = server.client();
+                watch
+                    .write_all(b"GET /watch HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .unwrap();
+                answered(&mut *watch);
+                let watched = WATCHED.lock().unwrap().is_some();
+                assert_eq!(watched, kind != Kind::Blocking);
+                let starts: [&[u8]; 4] = [b"", b"\r\n", PART, b"PRI * HTTP/2.0\r\n"];
+                let mut clients: Vec<_> = starts
+                    .into_iter()
+                    .flat_map(|start| [(start, false), (start, true)])
+                    .map(|(start, second)| {
+                        let mut client = server.client();
+                        if second {
+                            client.write_all(GET).unwrap();
+                            answered(&mut *client);
+                        }
+                        client.write_all(start).unwrap();
+                        client
+                    })
+                    .collect();
+                // Until the server waits for the rest.
+                thread::sleep(Duration::from_millis(100));
+                let events = server.finish();
+                assert!(
+                    events.is_empty(),
+                    "{kind:?} tls={tls} {total:?}: {events:?}"
+                );
+                for client in &mut clients {
+                    gone(&mut **client);
+                }
+            }
+        }
+    }
 }

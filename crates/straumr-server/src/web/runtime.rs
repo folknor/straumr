@@ -40,7 +40,7 @@ use super::{
 use crate::{
     Cancelled, ConnectionError, EventSink, ListenerEvent, Phase,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
-    failure::{Failed, departed, silent},
+    failure::{CutShort, Failed, departed, silent},
     time::{Deadline, MAX_WAIT, expired, left},
 };
 use futures_lite::FutureExt as _;
@@ -163,7 +163,42 @@ struct Socket<'a, S> {
     whose: Whose,
     phase: &'a mut Phase,
 }
+/// What came of a wait for input: what the stream has given, or, outside of
+/// that, that a time is up.
+type Input = io::Result<io::Result<usize>>;
 impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
+    /// Wait for input, unless this is for a head and the server ends that.
+    async fn input(&mut self, b: &mut [u8], d: Deadline) -> Input {
+        let (clock, head) = (self.cfg.transport.clocks.monotonic, self.head);
+        // The server never shuts this socket, so an error of the stream's is no
+        // doing of its own, nor of a clock that is looked at after it.
+        let mut failed = None;
+        let read = tokio::select! {
+            biased;
+            _ = stopped(&mut self.stop), if head => return Ok(Err(CutShort.into())),
+            _ = self.place.wake.notified(), if head => return Ok(Err(CutShort.into())),
+            read = timed(clock, self.total, d, |cx| {
+                match std::task::ready!(self.inlet.poll_read(cx, &mut self.stream, b)) {
+                    Err(error) if head && error.kind() != io::ErrorKind::Interrupted => {
+                        failed = Some(error);
+                        Poll::Ready(Ok(0))
+                    }
+                    read => Poll::Ready(read),
+                }
+            }) => read,
+        };
+        match failed {
+            Some(error) => Ok(Err(error)),
+            None => read.map(Ok),
+        }
+    }
+    /// A time that is up counts only if the server still waited.
+    fn settle(&self, input: Input) -> io::Result<usize> {
+        input.unwrap_or_else(|late| {
+            let called_back = self.head && (self.stopping() || self.place.evicted());
+            Err(if called_back { CutShort.into() } else { late })
+        })
+    }
     async fn say_goodbye(&mut self, unread: bool) -> io::Result<()> {
         if self.place.close() {
             // A goodbye that has to wait for the peer would hold the place.
@@ -307,18 +342,46 @@ async fn bounded<T>(
     end: Deadline,
     settled: impl FnOnce(&T) -> bool,
     task: impl Future<Output = Result<T, Failed>>,
-) -> Result<T, Failed> {
-    let over = || Failed::from(Cancelled::ConnectionDeadline).at(Phase::Connection);
-    let done = within(clock, end, task).await.ok_or_else(over)?;
+) -> Result<T, Unfinished> {
+    let done = within(clock, end, task).await.ok_or(Unfinished::Over)?;
     match done {
         Err(failed)
             if failed.cause == crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline) =>
         {
-            Err(failed.at(Phase::Connection))
+            Err(Unfinished::Failed(failed.at(Phase::Connection)))
         }
-        Ok(done) if !settled(&done) && end.passed(clock()) => Err(over()),
-        result => result,
+        Ok(done) if !settled(&done) && end.passed(clock()) => Err(Unfinished::Over),
+        result => result.map_err(Unfinished::Failed),
     }
+}
+/// Why a connection did not get to its end.
+enum Unfinished {
+    /// Its time was up, by the timer around all of it.
+    Over,
+    /// It says so itself, and what it says may come from the application.
+    Failed(Failed),
+}
+impl Unfinished {
+    /// The failure there is to tell. The timer can win although the server had
+    /// `called_back` a connection that waits, if that came to run too late to
+    /// hear of it. There is none then.
+    fn failure(self, phase: Phase, called_back: bool) -> Option<Failed> {
+        match self {
+            Self::Over if called_back && waits(phase) => None,
+            Self::Over => {
+                let over = Failed::from(Cancelled::ConnectionDeadline);
+                Some(over.at(Phase::Connection))
+            }
+            Self::Failed(failed) => Some(failed),
+        }
+    }
+}
+/// Nothing is lost with a connection that waits for a request, or is closing.
+fn waits(phase: Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Setup | Phase::Handshake | Phase::Head | Phase::Linger
+    )
 }
 
 /// Wait for a stop. Once the sender is gone there is nobody left to ask for
@@ -401,12 +464,8 @@ impl Inlet {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
-        tokio::select! {
-            biased;
-            _ = stopped(&mut self.stop), if self.head => Ok(0),
-            _ = self.place.wake.notified(), if self.head => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| self.inlet.poll_read(cx, &mut self.stream, b)) => r,
-        }
+        let input = self.input(b, d).await;
+        self.settle(input)
     }
     async fn idle_read(
         &mut self,
@@ -424,16 +483,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
                 within(clock, shrink_at, std::future::pending::<()>()).await;
             }
         };
-        tokio::select! {
+        let input = tokio::select! {
             biased;
-            _ = stopped(&mut self.stop), if self.head => Ok(0),
-            _ = self.place.wake.notified(), if self.head => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| self.inlet.poll_read(cx, &mut self.stream, b)) => r,
-            _ = release => {
-                shrink();
-                self.read(b, d).await
-            }
+            input = self.input(b, d) => Some(input),
+            _ = release => None,
+        };
+        if let Some(input) = input {
+            return self.settle(input);
         }
+        shrink();
+        self.read(b, d).await
     }
     async fn write(&mut self, mut b: &[u8], d: Deadline) -> io::Result<()> {
         let clock = self.cfg.transport.clocks.monotonic;
@@ -549,11 +608,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     fn idle(&mut self, since: Instant) -> bool {
         self.place.enter(Stage::Idle(since))
     }
-    fn resume(&mut self) -> bool {
-        self.place.head()
+    fn resume(&mut self) {
+        let _kept = self.place.head();
     }
     fn head(&mut self, head: bool) -> bool {
         self.head = head;
+        if self.stopping() {
+            return false;
+        }
         if head {
             self.place.head()
         } else {
@@ -625,6 +687,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         ..info.whose()
     };
     let mut phase = Phase::Setup;
+    let stop = info.shutdown.clone();
     let clock = cfg.transport.clocks.monotonic;
     let total = Deadline::after(
         clock(),
@@ -650,7 +713,13 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         ),
     )
     .await;
-    served.map_err(|failed| failed.ended(phase))
+    served.or_else(|unfinished| {
+        let stopping = stop.is_some_and(|stop| *stop.borrow());
+        match unfinished.failure(phase, stopping) {
+            Some(failed) => Err(failed.ended(phase)),
+            None => Ok(None),
+        }
+    })
 }
 
 impl App {
@@ -695,12 +764,7 @@ struct Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        // Nothing is lost with one that waits for a request, or is closing.
-        let waits = matches!(
-            self.phase,
-            Phase::Setup | Phase::Handshake | Phase::Head | Phase::Linger
-        );
-        if !self.done && !waits {
+        if !self.done && !waits(self.phase) {
             let reason = self.cut.get().copied().unwrap_or(Cancelled::Forced);
             self.whose.failure(self.phase, reason.into());
         }
@@ -1091,7 +1155,13 @@ impl Server {
                         };
                         // The handshake has a budget of its own, which may outlast
                         // the connection's. No request is served then.
-                        connected(total, clock())?;
+                        if let Err(over) = connected(total, clock()) {
+                            // It may have been called back meanwhile.
+                            if *rx.borrow() || place.evicted() {
+                                return Ok(Ended::Cut);
+                            }
+                            return Err(over.into());
+                        }
                         #[cfg(feature = "tls")]
                         let info = ContextInfo {
                             tls: ready.tls,
@@ -1124,7 +1194,12 @@ impl Server {
                 running.done = true;
                 match result {
                     Ok(Ok(_)) => {}
-                    Ok(Err(failed)) => running.whose.failure(running.phase, failed),
+                    Ok(Err(unfinished)) => {
+                        let called_back = *rx.borrow() || place.evicted();
+                        if let Some(failed) = unfinished.failure(running.phase, called_back) {
+                            running.whose.failure(running.phase, failed);
+                        }
+                    }
                     Err(_) => running.whose.panicked(running.phase),
                 }
             });
@@ -1524,5 +1599,91 @@ async fn web_driver_each_partial_write_spends_the_same_time() {
                 Phase::Response
             }
         );
+    }
+}
+
+/// The stop comes while the clock is asked for the nth time after the request
+/// has been read. The third time the application has it.
+#[cfg(test)]
+#[tokio::test]
+async fn no_request_is_served_once_the_stop_is_there() {
+    use crate::{BodyLimit, FinalStatus, Method, Response};
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static STOP: RefCell<Option<watch::Sender<bool>>> = const { RefCell::new(None) };
+        /// How often to ask the clock until then, once the input is read.
+        static ASKED: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+    fn clock() -> Instant {
+        if let Some(left) = ASKED.get() {
+            ASKED.set(left.checked_sub(1));
+            if left == 0 {
+                STOP.with_borrow(|stop| stop.as_ref().unwrap().send_replace(true));
+            }
+        }
+        Instant::now()
+    }
+    struct Input(&'static [u8], u32);
+    impl AsyncRead for Input {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.0.is_empty() {
+                ASKED.set(Some(self.1));
+            }
+            buf.put_slice(std::mem::take(&mut self.0));
+            Poll::Ready(Ok(()))
+        }
+    }
+    let good: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    let bad: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
+    for (input, asked, answered, failed) in [
+        (good, 0, false, false),
+        (good, 1, false, false),
+        (good, 2, true, false),
+        // Judged all the same.
+        (bad, 0, false, true),
+    ] {
+        let (stop, shutdown) = watch::channel(false);
+        STOP.set(Some(stop));
+        let info = ContextInfo {
+            shutdown: Some(shutdown),
+            ..ContextInfo::default()
+        };
+        let mut cfg = Config::default();
+        cfg.transport.clocks.monotonic = clock;
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |_| async {
+            Response::new(FinalStatus::OK)
+        });
+        let (tx, events) = std::sync::mpsc::sync_channel(4);
+        let mut output = Vec::new();
+        let stream = tokio::io::join(Input(input, asked), &mut output);
+        let served = serve_connection(stream, &app, cfg, info, EventSink::new(tx)).await;
+        assert!(served.is_ok());
+        assert!(ASKED.get().is_none(), "the stop never came");
+        assert_eq!(!output.is_empty(), answered, "{asked}");
+        assert_eq!(events.try_iter().count(), usize::from(failed), "{asked}");
+    }
+}
+
+/// Only the timer around a connection that waits gives way to a stop. Whoever
+/// has a request keeps the time it was given, and what a stream says itself is
+/// told, also if it looks like that.
+#[cfg(test)]
+#[test]
+fn a_stop_hides_no_deadline_but_that_of_a_wait() {
+    let over = || Unfinished::Over;
+    for phase in [Phase::Handshake, Phase::Head, Phase::Linger] {
+        assert!(over().failure(phase, true).is_none());
+        assert!(over().failure(phase, false).is_some());
+        let said = Unfinished::Failed(Cancelled::ConnectionDeadline.into());
+        assert!(said.failure(phase, true).is_some());
+    }
+    for phase in [Phase::Handler, Phase::Body, Phase::Response, Phase::Upgrade] {
+        let failed = over().failure(phase, true).unwrap();
+        assert_eq!(failed.phase, Some(Phase::Connection));
     }
 }

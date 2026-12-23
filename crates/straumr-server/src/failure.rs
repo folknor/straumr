@@ -453,20 +453,33 @@ pub(crate) fn departed(error: io::Error) -> Failed {
     };
     Cancelled::PeerDisconnected(kind).into()
 }
-/// What a read of a head says of a connection that has to go. Once this server
-/// has shut the socket, the system can call it reset if the peer goes on
-/// sending, and nobody can tell that from a reset by the peer. So the end of
-/// the connection is the server's doing then, and any other failure is not.
-pub(crate) fn unless_shut(error: io::Error, woken: impl FnOnce() -> bool) -> io::Error {
+/// Whether `error` is something that neither this server nor a clock can have
+/// caused by ending the connection: TLS has judged what the peer sent, or the
+/// system says something else than that the socket has ended. Once this server
+/// has shut a socket, the system can call it reset if the peer goes on sending,
+/// and nobody can tell that from a reset by the peer.
+pub(crate) fn stands(error: &io::Error) -> bool {
     use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+    #[cfg(feature = "tls")]
+    if straumr_tls::tls::Error::of(error).is_some() {
+        return true;
+    }
+    let error = crate::time::said(error);
     let ended = matches!(
         error.kind(),
         ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected
     );
-    if ended && error.raw_os_error().is_some() && woken() {
-        return CutShort.into();
+    error.raw_os_error().is_some() && !ended
+}
+/// What a read of a head comes to on a socket that this server may have shut.
+/// Ask last, after every look at a clock: if the server has called the
+/// connection back by then, that is what ended the read, whatever it says, be
+/// it that a time is up. Only an error that [`stands`] is told all the same.
+pub(crate) fn settle<T>(read: io::Result<T>, called_back: impl FnOnce() -> bool) -> io::Result<T> {
+    if read.as_ref().is_err_and(stands) || !called_back() {
+        return read;
     }
-    error
+    Err(CutShort.into())
 }
 /// See [`Failed::cut_short`].
 pub(crate) fn cut_short(error: &io::Error) -> bool {
@@ -689,17 +702,39 @@ mod tests {
         }
     }
 
-    /// The end of a socket may be this server's doing. Nothing else is.
+    /// What can be the doing of a server that has called the connection back is
+    /// taken for that, and for nothing of the kind if it has not.
     #[test]
-    fn a_reset_after_the_servers_own_shutdown_is_no_failure() {
+    fn only_what_the_server_cannot_have_caused_outlives_its_call() {
         #[cfg(unix)]
-        let reset = || io::Error::from(rustix::io::Errno::CONNRESET);
+        let [reset, dead] = [rustix::io::Errno::CONNRESET, rustix::io::Errno::TIMEDOUT]
+            .map(rustix::io::Errno::raw_os_error);
         #[cfg(windows)]
-        let reset = || io::Error::from_raw_os_error(10054);
-        assert!(cut_short(&unless_shut(reset(), || true)));
-        assert!(!cut_short(&unless_shut(reset(), || false)));
-        for other in [crate::time::expired(), foreign(), Cancelled::Forced.into()] {
-            assert!(!cut_short(&unless_shut(other, || true)));
+        let [reset, dead] = [10054, 10060];
+        let cut = |error: io::Error, called| {
+            cut_short(&settle(Err::<(), _>(error), || called).unwrap_err())
+        };
+        for own in [
+            || crate::time::expired(),
+            || Cancelled::Forced.into(),
+            || Cancelled::ConnectionDeadline.into(),
+        ] {
+            assert!(cut(own(), true) && !cut(own(), false));
+        }
+        let system = io::Error::from_raw_os_error;
+        assert!(cut(system(reset), true) && !cut(system(reset), false));
+        assert!(!cut(system(dead), true));
+        #[cfg(feature = "tls")]
+        for verdict in [
+            straumr_tls::tls::Error::BadRecordMac,
+            straumr_tls::tls::Error::Truncated,
+        ] {
+            assert!(!cut(io::Error::other(verdict), true));
+        }
+        // Input that came with it is not served any more, nor is its end one.
+        for n in [0, 1] {
+            assert!(cut_short(&settle(Ok(n), || true).unwrap_err()));
+            assert_eq!(settle(Ok(n), || false).unwrap(), n);
         }
     }
 

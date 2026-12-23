@@ -122,9 +122,14 @@ impl Conn {
 
     /// A failure of the stream, or the end of the connection behind it. Not if
     /// the server had ended the wait already.
-    /// Whatever can be tried again stays as it is.
+    /// Whatever can be tried again stays as it is, and so does a failure of a
+    /// head that no end of the connection can have caused. Later there may be
+    /// nobody who wants to know of that, as in a goodbye.
     pub(crate) fn blame(&self, error: io::Error) -> io::Error {
         use io::ErrorKind::{Interrupted, WouldBlock};
+        if self.current() == Phase::Head && crate::failure::stands(&error) {
+            return error;
+        }
         match self.remaining() {
             Err(reason)
                 if !matches!(error.kind(), WouldBlock | Interrupted)
@@ -136,6 +141,14 @@ impl Conn {
         }
     }
 
+    /// Whether the read of a head has given this, or the server has ended it,
+    /// see [`settle`](crate::failure::settle). Nothing else is changed.
+    pub(crate) fn settle<T>(&self, read: io::Result<T>) -> io::Result<T> {
+        let called_back = || self.slot().is_some_and(Slot::called_back);
+        crate::failure::settle(read, called_back)
+    }
+
+    /// The read of a head is still to be [settled](Self::settle).
     pub(crate) fn read(
         &self,
         stream: &mut impl Stream,
@@ -145,8 +158,7 @@ impl Conn {
         match self.slot().filter(|slot| slot.reading_head()) {
             Some(slot) => {
                 let woken = || slot.woken().then(|| crate::failure::CutShort.into());
-                let read = self.read_unless(stream, deadline, Some(&woken), buf);
-                read.map_err(|error| crate::failure::unless_shut(error, || slot.woken()))
+                self.read_unless(stream, deadline, Some(&woken), buf)
             }
             None => self.read_unless(stream, deadline, None, buf),
         }
@@ -554,11 +566,10 @@ impl Socket<Transport> {
         left: Duration,
         reads: &mut usize,
     ) -> io::Result<Option<usize>> {
-        let result = self.stream.try_read(buf, left, reads);
-        if !result.as_ref().is_err_and(crate::failure::cut_short) {
-            self.remaining()?;
-        }
-        result
+        let read = self.stream.try_read(buf, left, reads);
+        let read = read.map_err(|error| self.io.blame(error))?;
+        self.remaining()?;
+        Ok(read)
     }
     pub fn read(&mut self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {
         if let Some(n) = self.held(buf, d)? {

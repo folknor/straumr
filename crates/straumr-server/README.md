@@ -273,6 +273,9 @@ waits for room: `dropped_events` counts what found none. A failure has the
 `Phase` the connection was in and a `FailureCause`, which says whose it was. That is
 decided where it happened. An error of a reply's own source is `Application`, even
 if it looks like one of a socket, and so is a source that is silent for too long.
+When the server stops waiting for a request, to stop or to give the place to another
+client, an unfinished head has not failed, even if its time is up as well. Input that the
+server had already accepted is still judged, and reported if it breaks HTTP.
 
 ```rust,no_run
 use std::{net::TcpListener, sync::mpsc};

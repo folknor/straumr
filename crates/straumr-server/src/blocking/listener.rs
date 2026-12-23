@@ -418,13 +418,13 @@ impl Slot {
         self.enter(self.stop().lock(), Stage::Idle(since), None)
     }
 
-    /// Something has come, after which the connection is idle no more. False
-    /// if that was too late.
-    pub fn resume(&self) -> bool {
+    /// Something has come, after which the connection is idle no more. If that
+    /// was too late, the next read or [`transition`](Self::transition) says so.
+    pub fn resume(&self) {
         let now = self.stop().now();
         let state = self.stop().lock();
         let stage = state.places.head(now);
-        self.enter(state, stage, None)
+        let _kept = self.enter(state, stage, None);
     }
 
     pub fn reading_head(&self) -> bool {
@@ -445,6 +445,14 @@ impl Slot {
     /// reads a head, it has been woken for that.
     pub fn woken(&self) -> bool {
         self.stop().woken(self.whose.id)
+    }
+    /// The same for one that reads a head, whose socket may be shut then.
+    /// Whoever sees what came of that is told so here: both happen under the
+    /// lock.
+    pub fn called_back(&self) -> bool {
+        let (state, id) = (self.stop().lock(), self.whose.id);
+        let reads = state.places.holder(id).is_some_and(|e| e.reading_head);
+        reads && (state.stopped.is_some() || state.places.evicted(id))
     }
     /// The handle to ask [`ShutdownHandle::woken`] once the slot may belong to
     /// another thread. Holding on to the slot itself would keep it taken, and
