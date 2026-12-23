@@ -4,7 +4,9 @@
 //! because the other side is blocked writing to us. So one thread reads, one
 //! writes, and the caller only ever waits on a condition variable. When time
 //! is up the caller leaves at once; killing the process then frees the
-//! threads. Nobody waits for them.
+//! threads. Nobody waits for them. A descendant of the process can keep the pipes
+//! open. On Unix the threads end all the same, and on Windows those on standard
+//! input and output end with it.
 
 #[cfg(windows)]
 use std::fs::File;
@@ -256,6 +258,114 @@ impl Shared {
         }
         retry(|| to.flush()).map_err(|error| PipeFailure::new(PipeOp::FlushInput, error))
     }
+
+    /// Collect the child's stderr into `tail` until it ends or the session stops.
+    /// A quiet session costs no wake-ups, however long a `ProxyCommand` descendant
+    /// keeps stderr open, and one that goes on writing does not hold up the stop.
+    #[cfg(unix)]
+    fn stderr_loop(
+        &self,
+        mut stderr: ChildPipe<std::process::ChildStderr>,
+        tail: &Mutex<ProcessFailure>,
+    ) {
+        let mut buf = [0; crate::limits::STDERR_BUFFER];
+        while !self.lock().stop {
+            let read = retry(|| stderr.read(&mut buf));
+            if tail
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record_read(&buf, read)
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// A pipe to the child whose calls end with the session.
+///
+/// Killing the child closes its ends, but not those of a descendant, such as the
+/// `ssh` that a shell script runs. A blocked call would last as long as that one
+/// does. So the pipe is non-blocking, and waiting is done in poll(2) on the pipe
+/// and on `wake`, whose only writer `Pipes::stop` drops.
+#[cfg(unix)]
+struct ChildPipe<T> {
+    pipe: T,
+    wake: Arc<io::PipeReader>,
+}
+
+#[cfg(unix)]
+impl<T: std::os::fd::AsFd> ChildPipe<T> {
+    fn new(pipe: T, wake: &Arc<io::PipeReader>) -> io::Result<Self> {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        let flags = fcntl_getfl(&pipe)?;
+        fcntl_setfl(&pipe, flags | OFlags::NONBLOCK)?;
+        Ok(Self {
+            pipe,
+            wake: Arc::clone(wake),
+        })
+    }
+
+    /// Repeat a call that would block, each time the pipe is ready for `wanted`.
+    /// `None` if the session stopped meanwhile.
+    fn call<R>(
+        &mut self,
+        wanted: rustix::event::PollFlags,
+        mut call: impl FnMut(&mut T) -> io::Result<R>,
+    ) -> io::Result<Option<R>> {
+        use rustix::event::{PollFd, PollFlags, poll};
+        let mut broken = false;
+        loop {
+            match call(&mut self.pipe) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result.map(Some),
+            }
+            // It would wake poll again at once: end instead of spinning.
+            if broken {
+                return Err(io::Error::other("the pipe failed without saying why"));
+            }
+            let mut fds = [
+                PollFd::new(&self.pipe, wanted),
+                PollFd::new(&*self.wake, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+            if !fds[1].revents().is_empty() {
+                return Ok(None);
+            }
+            // An empty pipe whose other end closed may report only that. The
+            // call says which it is.
+            broken = fds[0]
+                .revents()
+                .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<T: Read + std::os::fd::AsFd> Read for ChildPipe<T> {
+    /// Nothing, as at the end of the pipe, once the session has stopped.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.call(rustix::event::PollFlags::IN, |pipe| pipe.read(buf))?;
+        Ok(count.unwrap_or(0))
+    }
+}
+
+#[cfg(unix)]
+impl<T: Write + std::os::fd::AsFd> Write for ChildPipe<T> {
+    /// Interrupted once the session has stopped. The writer looks at that before
+    /// it tries again.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.call(rustix::event::PollFlags::OUT, |pipe| pipe.write(buf))?;
+        count.ok_or_else(|| io::ErrorKind::Interrupted.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pipe.flush()
+    }
 }
 
 type Interrupt = Box<dyn FnOnce() + Send>;
@@ -285,35 +395,35 @@ struct Pipes {
     interrupt: Option<Interrupt>,
     /// What `State::written` was when `step` last returned.
     written: u64,
-    /// The only writer of the pipe the stderr worker polls besides stderr;
-    /// dropping it in `stop` wakes the worker to end.
+    /// The only writer of the pipe behind [`ChildPipe::wake`]. Dropping it in
+    /// `stop` ends every wait there.
     #[cfg(unix)]
-    stderr_wake: Option<io::PipeWriter>,
+    wake: Option<io::PipeWriter>,
 }
 
 impl Pipes {
-    fn new(
-        read: impl Read + Send + 'static,
-        write: impl Write + Send + 'static,
-        process: Option<Process>,
-        interrupt: Option<Interrupt>,
-        timer: Option<Timer>,
-    ) -> Result<Self> {
+    /// Without threads yet. Dropping it stops what was started.
+    fn new(process: Option<Process>, interrupt: Option<Interrupt>, timer: Option<Timer>) -> Self {
         let shared = Arc::new(Shared::default());
-        // Built first: dropping it on an error below stops what was started.
-        let pipes = Self {
+        Self {
             timer: timer.map(|timer| (timer, Waker::from(Arc::clone(&shared)))),
-            shared: Arc::clone(&shared),
+            shared,
             process,
             interrupt,
             written: 0,
             #[cfg(unix)]
-            stderr_wake: None,
-        };
-        let reader = Arc::clone(&shared);
+            wake: None,
+        }
+    }
+
+    fn run(
+        &self,
+        read: impl Read + Send + 'static,
+        write: impl Write + Send + 'static,
+    ) -> Result<()> {
+        let (reader, writer) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
         spawn("sftp-read", move || reader.read_loop(read))?;
-        spawn("sftp-write", move || shared.write_loop(write))?;
-        Ok(pipes)
+        spawn("sftp-write", move || writer.write_loop(write))
     }
 
     /// Wait until a thread or the clock has something new, or `cap` of real
@@ -430,9 +540,9 @@ impl Pipes {
         let mut failure = None;
         self.disarm();
         self.shared.lock().stop = true;
-        // Before anything that may wait: the stderr worker ends at once.
+        // Behind the flag, which is what those it wakes look at.
         #[cfg(unix)]
-        drop(self.stderr_wake.take());
+        drop(self.wake.take());
         self.shared.changed.notify_all();
         if let Some(interrupt) = self.interrupt.take() {
             // This is the caller's code and may block.
@@ -567,76 +677,6 @@ impl Transport for Pipes {
     }
 }
 
-/// Collects the child's stderr into `tail` until it ends or the session
-/// stops. It waits in poll(2) on stderr and on `wake`, whose only writer
-/// `Pipes::stop` drops, so a quiet session costs no wake-ups however long a
-/// `ProxyCommand` descendant keeps stderr open, and stopping is immediate.
-/// stderr is non-blocking, so a readiness that has nothing behind it cannot
-/// block the read.
-#[cfg(unix)]
-fn watch_stderr(
-    mut stderr: std::process::ChildStderr,
-    wake: &io::PipeReader,
-    tail: &Mutex<ProcessFailure>,
-) {
-    use rustix::event::{PollFd, PollFlags, poll};
-    let record = |buf: &[u8], read: io::Result<usize>| {
-        tail.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record_read(buf, read)
-    };
-    let mut buf = [0; crate::limits::STDERR_BUFFER];
-    loop {
-        let mut fds = [
-            PollFd::new(&stderr, PollFlags::IN),
-            PollFd::new(wake, PollFlags::IN),
-        ];
-        match poll(&mut fds, None) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => {
-                record(&buf, Err(error.into()));
-                return;
-            }
-        }
-        let (out, stop) = (fds[0].revents(), fds[1].revents());
-        // Stopping wins over anything still to read.
-        if !stop.is_empty() {
-            return;
-        }
-        if out.contains(PollFlags::NVAL) {
-            record(
-                &buf,
-                Err(io::Error::other("the stderr descriptor is not open")),
-            );
-            return;
-        }
-        if out.is_empty() {
-            continue;
-        }
-        // Readable, hung up (an empty pipe whose writers closed may report
-        // only that) or failed: a read says which.
-        match retry(|| stderr.read(&mut buf)) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                // A hang-up or error with nothing to read would wake poll
-                // again at once: end instead of spinning.
-                if out.intersects(PollFlags::HUP | PollFlags::ERR) {
-                    record(
-                        &buf,
-                        Err(io::Error::other("stderr failed with nothing to read")),
-                    );
-                    return;
-                }
-            }
-            read => {
-                if record(&buf, read) {
-                    return;
-                }
-            }
-        }
-    }
-}
-
 /// The clock of a new session, if it was given one, and the end of its connect
 /// timeout, from before anything else is done.
 fn begin(options: &SessionOptions) -> (Option<Timer>, Deadline) {
@@ -734,6 +774,10 @@ impl Sftp {
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
+    ///
+    /// When the session ends, the process is killed, but not what it has started.
+    /// On Windows one of those that holds its standard input or output can also
+    /// keep a thread of this session for as long as it runs.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
         Self::from_process(command, options, timer, deadline, None)
@@ -761,18 +805,23 @@ impl Sftp {
         };
         // From here `pipes` owns the child: an error below stops it.
         #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut pipes = Pipes::new(stdout, stdin, Some(process), None, timer)?;
+        let mut pipes = Pipes::new(Some(process), None, timer);
         #[cfg(unix)]
-        {
-            use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-            let flags = fcntl_getfl(&stderr).map_err(|error| spawn_error(error.into()))?;
-            fcntl_setfl(&stderr, flags | OFlags::NONBLOCK)
-                .map_err(|error| spawn_error(error.into()))?;
+        let (stdin, stdout, stderr) = {
             // Made after the spawn and close-on-exec, so no child holds it.
             let (wake, writer) = io::pipe().map_err(&spawn_error)?;
-            pipes.stderr_wake = Some(writer);
-            spawn("sftp-stderr", move || watch_stderr(stderr, &wake, &tail))?;
-        }
+            pipes.wake = Some(writer);
+            let wake = Arc::new(wake);
+            (
+                ChildPipe::new(stdin, &wake).map_err(&spawn_error)?,
+                ChildPipe::new(stdout, &wake).map_err(&spawn_error)?,
+                ChildPipe::new(stderr, &wake).map_err(&spawn_error)?,
+            )
+        };
+        pipes.run(stdout, stdin)?;
+        let shared = Arc::clone(&pipes.shared);
+        #[cfg(unix)]
+        spawn("sftp-stderr", move || shared.stderr_loop(stderr, &tail))?;
         #[cfg(windows)]
         let mut stderr = crate::windows_pipe::ProcessStderr(File::from(
             std::os::windows::io::OwnedHandle::from(stderr),
@@ -780,8 +829,6 @@ impl Sftp {
         // An anonymous pipe has no overlapped reads to wait on beside a stop
         // event, and a blocking read cannot be cancelled without a race, so
         // this reader peeks and waits a while between tries.
-        #[cfg(windows)]
-        let shared = Arc::clone(&pipes.shared);
         #[cfg(windows)]
         spawn("sftp-stderr", move || {
             let mut buf = [0; crate::limits::STDERR_BUFFER];
@@ -829,12 +876,9 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        Self::start(
-            Pipes::new(read, write, None, interrupt, timer)?,
-            options,
-            deadline,
-            None,
-        )
+        let pipes = Pipes::new(None, interrupt, timer);
+        pipes.run(read, write)?;
+        Self::start(pipes, options, deadline, None)
     }
 
     fn start(
@@ -907,5 +951,36 @@ impl std::fmt::Debug for Sftp {
         f.debug_struct("Sftp")
             .field("usable", &self.is_usable())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// The far ends stay open, as a descendant of the process can keep them.
+    #[test]
+    fn a_stop_ends_every_wait_on_a_pipe_that_stays_open() {
+        let (near_reader, mut far_writer) = io::pipe().unwrap();
+        let (far_reader, near_writer) = io::pipe().unwrap();
+        let (wake, stop) = io::pipe().unwrap();
+        let wake = Arc::new(wake);
+        let mut reader = ChildPipe::new(near_reader, &wake).unwrap();
+        let mut writer = ChildPipe::new(near_writer, &wake).unwrap();
+        far_writer.write_all(b"x").unwrap();
+        assert_eq!(reader.read(&mut [0; 4]).unwrap(), 1);
+        let reading = thread::spawn(move || reader.read(&mut [0; 4]));
+        let writing = thread::spawn(move || {
+            loop {
+                match writer.write(&[0; 4096]) {
+                    Ok(count) => assert_ne!(count, 0),
+                    Err(error) => return error.kind(),
+                }
+            }
+        });
+        drop(stop);
+        assert_eq!(reading.join().unwrap().unwrap(), 0);
+        assert_eq!(writing.join().unwrap(), io::ErrorKind::Interrupted);
+        drop((far_reader, far_writer));
     }
 }

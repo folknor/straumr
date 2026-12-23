@@ -684,7 +684,7 @@ fn inherited_stderr_does_not_delay_process_failure() {
     run(async {
         let scratch = Scratch::new();
         let marker = scratch.path("stderr-probe");
-        let command = common::inherited_stderr_command(&marker);
+        let command = common::inherited_pipe_command(&marker, 2);
         let started = Instant::now();
         let error = Sftp::from_command(
             command,

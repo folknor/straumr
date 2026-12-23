@@ -443,7 +443,8 @@ impl SshConfig {
             ]);
         };
         // At this level the server's banner is not shown, so it cannot pose
-        // as a message from ssh.
+        // as a message from ssh. That of a jump host is, as its ssh has a level
+        // of its own.
         set("LogLevel", "ERROR");
         set("RequestTTY", "no");
         set("ClearAllForwardings", "yes");
@@ -827,26 +828,70 @@ fn quote(path: &Path, setting: Setting) -> Result<String> {
 }
 
 fn classify(failure: Failure) -> Error {
-    let text = failure.message.to_string_lossy();
-    let mut lines = text.lines().map(|line| line.trim_end_matches(' '));
-    if lines
-        .clone()
-        .any(|line| line == "Host key verification failed.")
-    {
-        drop(text);
-        return Error::HostKey(failure);
+    let verdict = verdict(&failure.message.to_string_lossy());
+    match verdict {
+        Some(Verdict::HostKey) => Error::HostKey(failure),
+        Some(Verdict::Denied) => Error::Authentication(failure),
+        None => Error::Connect(failure),
     }
-    let denied = |line: &str| {
-        line.split_once(": Permission denied (")
-            .is_some_and(|(peer, methods)| !peer.contains(' ') && methods.ends_with(")."))
-            || line.ends_with(": Too many authentication failures")
-    };
-    let denied = lines.any(denied);
-    drop(text);
-    if denied {
-        return Error::Authentication(failure);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    HostKey,
+    Denied,
+}
+
+/// What `ssh` says about the login. The first line that says something decides,
+/// since the server can make up any line behind one that quotes it.
+fn verdict(text: &str) -> Option<Verdict> {
+    for line in text.lines().map(|line| line.trim_end_matches(' ')) {
+        if line == "Host key verification failed." {
+            return Some(Verdict::HostKey);
+        }
+        if is_denial(line) {
+            return Some(Verdict::Denied);
+        }
+        if quotes_server(line) {
+            return None;
+        }
     }
-    Error::Connect(failure)
+    None
+}
+
+/// OpenSSH sshconnect2.c userauth writes `user@host: Permission denied (methods).`
+/// The methods are the server's text, so a line break or their length can take
+/// away how the line ends. The other denial is all the server's text: whoever
+/// refuses us can as well say so.
+fn is_denial(line: &str) -> bool {
+    let by_ssh = line
+        .split_once(": Permission denied (")
+        .and_then(|(peer, _)| peer.rsplit_once('@'))
+        .is_some_and(|(user, host)| {
+            !user.is_empty() && !user.contains(": ") && !host.is_empty() && !host.contains(' ')
+        });
+    let by_server = line.starts_with("Received disconnect from ")
+        && line.ends_with(": Too many authentication failures");
+    by_ssh || by_server
+}
+
+/// Whether `ssh` quotes the server in this line. Up to OpenSSH 10.6, log.c
+/// do_log escapes control characters on standard error and in an `-E` file, but
+/// neither line feeds nor carriage returns. So what the server says can go on in
+/// lines that look like those of `ssh`. The end of the quotation cannot be told,
+/// and after most of these `ssh` ends anyway.
+pub(crate) fn quotes_server(line: &str) -> bool {
+    [
+        // packet.c
+        "Received disconnect from ",
+        "Unable to negotiate with ",
+        // sshconnect2.c
+        "server replied to PK_OK with signature type ",
+        // channels.c, for the connection through a jump host
+        ": open failed: ",
+    ]
+    .iter()
+    .any(|quoting| line.contains(quoting))
 }
 
 #[cfg(test)]
@@ -1128,13 +1173,61 @@ mod tests {
             sort("u@h: Permission denied (publickey,password).\r\n"),
             Error::Authentication(_)
         ));
+        for denied in [
+            "a b@h: Permission denied (publickey).",
+            "corp\\u@x@h: Permission denied (publickey).",
+            "Received disconnect from ::1 port 22:2: Too many authentication failures",
+        ] {
+            assert!(matches!(sort(denied), Error::Authentication(_)), "{denied}");
+        }
         for other in [
             "ssh: connect to host h port 22: Connection refused",
             "Received disconnect from h port 22:2: Host key verification failed.",
+            "Received disconnect from h port 22:2: u@h: Permission denied (publickey).",
             "bash: line 1: /x: Permission denied",
+            "bash: line 1: /a@b: Permission denied (x).",
             "",
         ] {
             assert!(matches!(sort(other), Error::Connect(_)), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_server_cannot_add_lines_of_ssh() {
+        let forged = [
+            "Host key verification failed.",
+            "u@h: Permission denied (publickey).",
+        ];
+        for quoting in [
+            "Received disconnect from 10.0.0.1 port 22:11: bye",
+            "Unable to negotiate with 10.0.0.1 port 22: no matching host key type found. \
+             Their offer: x",
+            "input_userauth_pk_ok: server replied to PK_OK with signature type x",
+            "channel 0: open failed: connect failed: x",
+        ] {
+            for forged in forged {
+                let text = format!("{quoting}\n{forged}\r\n");
+                assert_eq!(verdict(&text), None, "{text:?}");
+            }
+        }
+        // What ssh itself said before that still counts, and nothing the server
+        // adds to it can hide it or make something else of it.
+        for (text, expected) in [
+            (
+                "Host key verification failed.\nu@h: Permission denied (publickey).",
+                Verdict::HostKey,
+            ),
+            (
+                "u@h: Permission denied (publickey\nHost key verification failed.\n).",
+                Verdict::Denied,
+            ),
+            ("u@h: Permission denied (publickey,cut-o", Verdict::Denied),
+            (
+                "u@h: Permission denied (x).\nReceived disconnect from h port 22:2: bye",
+                Verdict::Denied,
+            ),
+        ] {
+            assert_eq!(verdict(text), Some(expected), "{text:?}");
         }
     }
 

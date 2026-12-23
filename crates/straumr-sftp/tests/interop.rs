@@ -565,11 +565,27 @@ fn processes_that_hang_fail_or_talk_are_handled() {
     assert!(matches!(missing, Err(Error::Spawn { .. })));
 }
 
+/// What the descendant in [`common::inherited_pipe_command`] found.
+fn probe(marker: &std::path::Path) -> String {
+    let started = Instant::now();
+    loop {
+        let status = fs::read_to_string(marker).unwrap_or_default();
+        if !status.is_empty() {
+            return status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the probe did not run"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn inherited_stderr_does_not_delay_process_failure() {
     let scratch = Scratch::new();
     let marker = scratch.path("stderr-probe");
-    let command = common::inherited_stderr_command(&marker);
+    let command = common::inherited_pipe_command(&marker, 2);
     let started = Instant::now();
     let error = Sftp::from_command(
         command,
@@ -582,18 +598,23 @@ fn inherited_stderr_does_not_delay_process_failure() {
     .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(matches!(error, Error::Connect(failure) if failure.message == "final"));
-    loop {
-        let status = fs::read_to_string(&marker).unwrap_or_default();
-        if !status.is_empty() {
-            assert_eq!(status, "closed");
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "stderr probe did not run"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(probe(&marker), "closed");
+}
+
+/// The thread that reads it must not stay for as long as the descendant does.
+#[test]
+fn inherited_stdout_is_let_go_when_the_session_ends() {
+    let scratch = Scratch::new();
+    let marker = scratch.path("stdout-probe");
+    let command = common::inherited_pipe_command(&marker, 1);
+    let options = SessionOptions {
+        connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(100)).unwrap(),
+        ..quick()
+    };
+    // The process is gone at once. Whether the opening message still went out
+    // decides which error this is.
+    drop(Sftp::from_command(command, options).unwrap_err());
+    assert_eq!(probe(&marker), "closed");
 }
 
 #[test]

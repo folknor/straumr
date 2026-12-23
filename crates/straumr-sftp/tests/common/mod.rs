@@ -296,27 +296,29 @@ pub const HANGS_UP: &str = "take 1 >/dev/null; exec sleep 30 >&-";
 /// stays.
 pub const NEVER_SPEAKS: &str = "take 9 >/dev/null; exec sleep 30 >&-";
 
-/// A short-lived descendant probes the stderr pipe after the session closes.
+/// A short-lived descendant probes the pipe on descriptor `fd` after the session
+/// closes, and says in the file `marker` whether anybody still reads from it.
 /// The probe is a shell of its own: where `sh` is bash 3.2, as on macOS, what a
 /// failed `printf` could not write came out with the next one.
-pub fn inherited_stderr_command(marker: &std::path::Path) -> Command {
+pub fn inherited_pipe_command(marker: &std::path::Path, fd: u8) -> Command {
     let mut command = straumr_test_support::require_peer("sh");
     command
         .args([
             "-c",
             r#"
+        exec 3>&"$2"
         (
             trap '' PIPE
-            exec 3>&2
             sleep 0.5
             if (printf late) >&3 2>/dev/null; then printf open; else printf closed; fi
         ) </dev/null > "$1" &
         printf 'final\n' >&2
         exit 7
     "#,
-            "sftp-stderr-test",
+            "sftp-pipe-test",
         ])
-        .arg(marker);
+        .arg(marker)
+        .arg(fd.to_string());
     command
 }
 

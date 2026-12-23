@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Capability, Error, Limit, Op, Result, Violation};
 use crate::proto::{
-    self, Decoder, Extension, Extensions, Message, Name, Reply, Request, Status, StatusCode,
+    self, Decoder, Extension, Extensions, Hidden, Message, Name, Reply, Request, Status, StatusCode,
 };
+use std::fmt;
 
 /// How many requests may await a reply.
 pub const MAX_OUTSTANDING: usize = 1024;
@@ -44,7 +45,7 @@ impl<R> Clone for Ticket<R> {
 }
 
 /// A reply checked against the original request.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Answer {
     /// A status, including success for requests with no response body.
     Status(Status),
@@ -62,6 +63,22 @@ pub enum Answer {
     StatVfs(StatVfs),
     /// Server limits.
     Limits(Limits),
+}
+
+/// With the length alone of data.
+impl fmt::Debug for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(status) => f.debug_tuple("Status").field(status).finish(),
+            Self::Handle(handle) => f.debug_tuple("Handle").field(handle).finish(),
+            Self::Data(data) => f.debug_tuple("Data").field(&Hidden(data.len())).finish(),
+            Self::Name(names) => f.debug_tuple("Name").field(names).finish(),
+            Self::OneName(name) => f.debug_tuple("OneName").field(name).finish(),
+            Self::Attrs(attrs) => f.debug_tuple("Attrs").field(attrs).finish(),
+            Self::StatVfs(stats) => f.debug_tuple("StatVfs").field(stats).finish(),
+            Self::Limits(limits) => f.debug_tuple("Limits").field(limits).finish(),
+        }
+    }
 }
 
 /// A request paired with the type of its successful reply.
@@ -288,7 +305,6 @@ struct Pending {
 }
 
 /// The client side of one SFTP connection.
-#[derive(Debug)]
 pub struct Session {
     identity: u64,
     decoder: Decoder,
@@ -304,6 +320,21 @@ pub struct Session {
     ended: bool,
     /// The bytes of the opening message.
     opening: u64,
+}
+
+/// Without what is on its way in either direction.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("output", &Hidden(self.output.len()))
+            .field("written", &self.written)
+            .field("sent", &self.sent)
+            .field("pending", &self.pending.len())
+            .field("replies", &self.replies.len())
+            .field("completed", &self.completed)
+            .field("ended", &self.ended)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Session {

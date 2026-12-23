@@ -879,6 +879,30 @@ fn replies_may_come_in_any_order() {
     assert_eq!(session.outstanding(), 0);
 }
 
+/// Neither as text nor as the numbers of the bytes.
+#[test]
+fn debug_shows_no_file_contents() {
+    let secret = b"sent1nel";
+    let file = decoded(b"h");
+    let write = calls::write(&file, 0, secret);
+    let mut session = ready();
+    let mut shown = format!("{write:?}");
+    session.request(write).unwrap();
+    shown += &format!("{session:?}");
+    let ticket = session.request(calls::read(&file, 0, 64).erase()).unwrap();
+    session.take_output();
+    session.receive(&data(1, secret)).unwrap();
+    shown += &format!("{session:?}");
+    let answer = session.take_reply(ticket).unwrap().unwrap();
+    assert_eq!(answer, Answer::Data(secret.to_vec()));
+    shown += &format!("{answer:?} {:?}", Reply::Extended(secret.to_vec()));
+    assert!(
+        !shown.contains("sent1nel") && !shown.contains("115, 101"),
+        "{shown}"
+    );
+    assert!(shown.contains("<8 bytes>"), "{shown}");
+}
+
 #[test]
 fn a_foreign_ticket_cannot_consume_a_reply() {
     let path = common::remote("p");

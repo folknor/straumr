@@ -8,7 +8,8 @@ use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp};
 
 /// Process outcome and bounded stderr collected independently by the driver.
-#[derive(Debug, Default)]
+/// No Debug, which would show the output.
+#[derive(Default)]
 pub(crate) struct ProcessFailure {
     exit: Option<ExitStatus>,
     wait_error: Option<PipeFailure>,
@@ -213,14 +214,7 @@ impl HostKeyLog {
         let mut bytes = Vec::new();
         drop((&mut file).take(STDERR_TAIL as u64).read_to_end(&mut bytes));
         let text = String::from_utf8_lossy(&bytes);
-        if text.lines().any(|line| {
-            line.split_once(":check_host_key():")
-                .is_some_and(|(file, message)| {
-                    file.ends_with("sshconnect.c")
-                        && message.contains("): Warning: Permanently added '")
-                        && message.ends_with("to the list of known hosts.")
-                })
-        }) {
+        if records_host_key(&text) {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted);
         }
         if bytes.len() == STDERR_TAIL
@@ -252,8 +246,23 @@ impl Drop for HostKeyLog {
     }
 }
 
-// OpenSSH sshconnect.c emits host-key refusal and sshconnect2.c reports
-// exhausted authentication methods. These strings are diagnostic categories.
+/// Whether `ssh` says in its log that it has recorded a new host key: OpenSSH
+/// sshconnect.c check_host_key, behind the place in the source that `LogVerbose`
+/// adds. Since 8.7 that has the process in brackets too. The place counts only at
+/// the start of a line, and only before the server is quoted.
+fn records_host_key(log: &str) -> bool {
+    log.lines()
+        .take_while(|line| !crate::ssh::quotes_server(line))
+        .any(|line| {
+            line.split_once(":check_host_key():")
+                .is_some_and(|(file, message)| {
+                    file.ends_with("sshconnect.c")
+                        && !file.contains(": ")
+                        && message.contains(": Warning: Permanently added '")
+                        && message.ends_with("to the list of known hosts.")
+                })
+        })
+}
 
 #[cfg(test)]
 mod tests {
@@ -271,6 +280,28 @@ mod tests {
             crate::ssh::Startup::classify(Failure::default(), Some(message)),
             crate::Error::Authentication(_)
         ));
+    }
+
+    #[test]
+    fn only_ssh_itself_records_a_host_key() {
+        let added = "Warning: Permanently added 'h' (ED25519) to the list of known hosts.";
+        let place = "sshconnect.c:check_host_key():1437";
+        for tag in [
+            place.to_owned(),
+            format!("{place} (pid=7)"),
+            format!("{place} (bin=/usr/bin/ssh, pid=7)"),
+        ] {
+            let line = format!("{tag}: {added}");
+            assert!(records_host_key(&line), "{line}");
+            assert!(records_host_key(&format!("other\r\n{line}\r\nother")));
+            // Said by the server, in the line that quotes it and in one more.
+            for gap in ["", "\n"] {
+                let text = format!("Received disconnect from h port 22:2: {gap}{line}");
+                assert!(!records_host_key(&text), "{text:?}");
+            }
+            assert!(!records_host_key(&format!("x: {line}")));
+        }
+        assert!(!records_host_key(added));
     }
 
     #[test]

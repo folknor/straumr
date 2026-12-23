@@ -705,8 +705,15 @@ pub enum Error {
     /// No SFTP session could be set up.
     Connect(Failure),
     /// `ssh` refused the server's host key.
+    ///
+    /// This and [`Error::Authentication`] are read from what `ssh` wrote. There
+    /// a jump host, a `ProxyCommand` or a server that has let us in can write as
+    /// well, so tell the user, but trust no other key because of it.
     HostKey(Failure),
     /// The server refused the credentials.
+    ///
+    /// It can say that there were too many failures before `ssh` has checked its
+    /// host key, so this alone does not show that a password is wrong.
     Authentication(Failure),
     /// A time limit expired.
     TimedOut {
@@ -986,8 +993,10 @@ impl std::error::Error for Error {
     }
 }
 
-/// No kind here invites a retry that could do something twice or go on for ever:
-/// what is not known, and why `ssh` got no session, are `Other`.
+/// No kind here makes whoever gets it repeat the call by itself, which could do
+/// something twice or go on for ever: what is not known, and why `ssh` got no
+/// session, are `Other`, and so is a local `Interrupted` or `WouldBlock`. A
+/// `TimedOut` has ended the session.
 impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         let kind = match &error {
@@ -999,7 +1008,10 @@ impl From<Error> for io::Error {
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source }
             | Error::Local { source, .. }
-            | Error::LocalFile { source, .. } => source.kind(),
+            | Error::LocalFile { source, .. } => match source.kind() {
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => io::ErrorKind::Other,
+                kind => kind,
+            },
             Error::Authentication(_) => io::ErrorKind::PermissionDenied,
             Error::TimedOut { .. } => io::ErrorKind::TimedOut,
             Error::Closed(_) => io::ErrorKind::ConnectionAborted,
@@ -1150,6 +1162,17 @@ mod tests {
             },
         ] {
             assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Other);
+        }
+        // `io::copy` and `read_exact` repeat what was interrupted.
+        for (local, kind) in [
+            (io::ErrorKind::Interrupted, io::ErrorKind::Other),
+            (io::ErrorKind::WouldBlock, io::ErrorKind::Other),
+            (io::ErrorKind::StorageFull, io::ErrorKind::StorageFull),
+        ] {
+            let error = Error::Spawn {
+                source: local.into(),
+            };
+            assert_eq!(io::Error::from(error).kind(), kind);
         }
     }
 }

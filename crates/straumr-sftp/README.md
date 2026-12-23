@@ -55,7 +55,8 @@ anything. An unknown or changed host key is `Error::HostKey`, refused
 credentials are `Error::Authentication`, and everything else is
 `Error::Connect` with what `ssh` said. If the time ran out first it is
 `Error::TimedOut`, with what `ssh` had said by then. These categories rest on OpenSSH's
-wording, so use them for messages and not for security decisions.
+wording, and a jump host, a `ProxyCommand` or the server itself can imitate some of it, so
+use them for messages and not for security decisions.
 
 `HostKeyPolicy::AcceptNew` tries to collect OpenSSH's own log in a private
 temporary directory. The last 16 KiB supply the login failure, with any
@@ -213,8 +214,10 @@ runs on is the application's decision.
 
 The output bound counts encoded bytes, with up to 1024 full ordinary packets
 plus 1024 close packets. Allocator capacity and operating-system pipe buffers
-are separate. Blocking stderr uses nonblocking reads on Unix and checks for available bytes
-on Windows. A descendant holding stderr open can delay diagnostic collection
+are separate. The blocking driver has its pipes to the process nonblocking on Unix, so
+that its threads end with the session whoever holds the other ends. On Windows it checks
+stderr for available bytes, and a descendant that holds stdin or stdout open keeps a
+thread until it ends. A descendant holding stderr open can delay diagnostic collection
 until its deadline. Tokio uses readiness on Unix and checks for available bytes
 on Windows, and cancels the stderr task when the child is released. Its process and
 time APIs are enabled only with the crate's `tokio` feature.

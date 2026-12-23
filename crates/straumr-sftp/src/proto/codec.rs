@@ -13,6 +13,7 @@ pub use crate::error::Capability;
 use crate::error::{Error, Result, Violation, protocol};
 
 use crate::{ForeignText, Limit, Op, PathPair, RemotePath, SymlinkTarget};
+use std::fmt;
 
 /// The largest message accepted, excluding its four-byte length prefix.
 pub const MAX_PACKET: usize = 256 * 1024;
@@ -111,7 +112,7 @@ impl Attrs {
 // Give each new variant a row in `check_requests` in tests/wire.rs. The
 // compiler checks the encoder's match, but cannot spot a missing wire example.
 /// A request from the client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[expect(missing_docs, reason = "the fields are those of the protocol")]
 #[non_exhaustive]
 pub enum Request<'a> {
@@ -192,6 +193,94 @@ pub enum Request<'a> {
     HardLink(PathPair<'a>),
     /// [`Extension::LIMITS`].
     Limits,
+}
+
+/// With paths and attributes, and the length alone of what is written.
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_struct(match self {
+            Self::Open { .. } => "Open",
+            Self::Close { .. } => "Close",
+            Self::Read { .. } => "Read",
+            Self::Write { .. } => "Write",
+            Self::Lstat { .. } => "Lstat",
+            Self::Fstat { .. } => "Fstat",
+            Self::SetStat { .. } => "SetStat",
+            Self::FsetStat { .. } => "FsetStat",
+            Self::OpenDir { .. } => "OpenDir",
+            Self::ReadDir { .. } => "ReadDir",
+            Self::Remove { .. } => "Remove",
+            Self::Mkdir { .. } => "Mkdir",
+            Self::Rmdir { .. } => "Rmdir",
+            Self::RealPath { .. } => "RealPath",
+            Self::Stat { .. } => "Stat",
+            Self::Rename(_) => "Rename",
+            Self::ReadLink { .. } => "ReadLink",
+            Self::Symlink { .. } => "Symlink",
+            Self::PosixRename(_) => "PosixRename",
+            Self::Fsync { .. } => "Fsync",
+            Self::StatVfs { .. } => "StatVfs",
+            Self::HardLink(_) => "HardLink",
+            Self::Limits => "Limits",
+        });
+        match self {
+            Self::Open {
+                path,
+                options,
+                attrs,
+            } => shown
+                .field("path", path)
+                .field("options", options)
+                .field("attrs", attrs),
+            Self::Read {
+                handle,
+                offset,
+                len,
+            } => shown
+                .field("handle", handle)
+                .field("offset", offset)
+                .field("len", len),
+            Self::Write {
+                handle,
+                offset,
+                data,
+            } => shown
+                .field("handle", handle)
+                .field("offset", offset)
+                .field("data", &Hidden(data.len())),
+            Self::SetStat { path, attrs } | Self::Mkdir { path, attrs } => {
+                shown.field("path", path).field("attrs", attrs)
+            }
+            Self::FsetStat { handle, attrs } => shown.field("handle", handle).field("attrs", attrs),
+            Self::Close { handle }
+            | Self::Fstat { handle }
+            | Self::ReadDir { handle }
+            | Self::Fsync { handle } => shown.field("handle", handle),
+            Self::Lstat { path }
+            | Self::OpenDir { path }
+            | Self::Remove { path }
+            | Self::Rmdir { path }
+            | Self::RealPath { path }
+            | Self::Stat { path }
+            | Self::ReadLink { path }
+            | Self::StatVfs { path } => shown.field("path", path),
+            Self::Rename(pair) | Self::PosixRename(pair) | Self::HardLink(pair) => {
+                shown.field("from", &pair.from).field("to", &pair.to)
+            }
+            Self::Symlink { target, link } => shown.field("target", target).field("link", link),
+            Self::Limits => &mut shown,
+        }
+        .finish()
+    }
+}
+
+/// The length of what is in a file, in place of that.
+pub(crate) struct Hidden(pub(crate) usize);
+
+impl fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
 }
 
 impl Request<'_> {
@@ -392,7 +481,7 @@ pub struct Name {
 }
 
 /// A reply from the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[expect(missing_docs, reason = "the variants are those of the protocol")]
 #[non_exhaustive]
 pub enum Reply {
@@ -403,6 +492,23 @@ pub enum Reply {
     Attrs(Attrs),
     /// The payload of an extended reply.
     Extended(Vec<u8>),
+}
+
+/// With the length alone of data.
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(status) => f.debug_tuple("Status").field(status).finish(),
+            Self::Handle(handle) => f.debug_tuple("Handle").field(handle).finish(),
+            Self::Data(data) => f.debug_tuple("Data").field(&Hidden(data.len())).finish(),
+            Self::Name(names) => f.debug_tuple("Name").field(names).finish(),
+            Self::Attrs(attrs) => f.debug_tuple("Attrs").field(attrs).finish(),
+            Self::Extended(data) => f
+                .debug_tuple("Extended")
+                .field(&Hidden(data.len()))
+                .finish(),
+        }
+    }
 }
 
 /// A message from the server.
@@ -510,7 +616,7 @@ impl Message {
 /// A body that arrives in one piece is decoded where it lies. All that is
 /// kept between calls is the start of one unfinished message, so there is no
 /// consumed prefix whose removal would move the bytes after it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Decoder {
     /// The length prefix of the message being read, or as much of it as has
     /// arrived, then the part of its body that came without the rest.
@@ -518,6 +624,16 @@ pub struct Decoder {
     failed: bool,
     /// Spent `DATA` buffers, filled again by the next replies.
     spare: Vec<Vec<u8>>,
+}
+
+impl fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder")
+            .field("partial", &Hidden(self.partial.len()))
+            .field("failed", &self.failed)
+            .field("spare", &self.spare.len())
+            .finish()
+    }
 }
 
 impl Decoder {
