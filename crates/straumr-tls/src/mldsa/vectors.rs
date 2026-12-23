@@ -17,12 +17,39 @@ fn level_answers() {
         "d1c581c0cc214408e489b3dcbbd0479ca620d6c2d9c8ad99c857bfd964f34d44",
     );
     crate::cpu::levels::at_every_level("ML-DSA", || {
-        assert_eq!(run(&bytes).iter().flatten().sum::<usize>(), 45);
+        assert_eq!(run(&bytes, 0, 1).iter().flatten().sum::<usize>(), 45);
     });
 }
 
-#[test]
-fn acvp_and_wycheproof() {
+/// How many tests share the full set, since it takes a slow host too long for one.
+const PARTS: usize = 4;
+
+macro_rules! acvp_and_wycheproof {
+    ($($name:ident: $part:literal),*) => {
+        $(#[test]
+        fn $name() {
+            full($part);
+        })*
+        // Each part once.
+        const _: [usize; PARTS] = {
+            let parts = [$($part),*];
+            let mut i = 0;
+            while i < PARTS {
+                assert!(parts[i] == i);
+                i += 1;
+            }
+            parts
+        };
+    };
+}
+acvp_and_wycheproof! {
+    acvp_and_wycheproof_1: 0,
+    acvp_and_wycheproof_2: 1,
+    acvp_and_wycheproof_3: 2,
+    acvp_and_wycheproof_4: 3
+}
+
+fn full(part: usize) {
     let bytes = fixture(
         "full.bin",
         "ec23d6feadabdae2f0d2a5d4d907a752f96253ff53d6df35d2cda263328887c2",
@@ -30,7 +57,7 @@ fn acvp_and_wycheproof() {
     // ACVP keyGen, sigGen, sigVer, then Wycheproof seed, expanded and
     // verification in that order for each set. Counts are [pass, reject].
     assert_eq!(
-        run(&bytes),
+        run(&bytes, part, PARTS),
         [
             [75, 0],
             [360, 0],
@@ -52,7 +79,8 @@ fn word(data: &[u8]) -> usize {
     u32::from_le_bytes(data[..4].try_into().unwrap()) as usize
 }
 
-fn run(mut data: &[u8]) -> [[usize; 2]; 12] {
+/// Counts every row, and checks those of `part`: one in `parts`.
+fn run(mut data: &[u8], part: usize, parts: usize) -> [[usize; 2]; 12] {
     let count = word(data);
     data = &data[4..];
     let mut blobs = Vec::new();
@@ -63,7 +91,7 @@ fn run(mut data: &[u8]) -> [[usize; 2]; 12] {
     }
     let mut counts = [[0; 2]; 12];
     let mut seen = BTreeSet::new();
-    for row in data.chunks(44) {
+    for (at, row) in data.chunks(44).enumerate() {
         let [level, op, mode, want, g0, g1, t0, t1] = row[..8].try_into().unwrap();
         let (set, index) = match level {
             44 => (ParameterSet::MlDsa44, 0),
@@ -79,6 +107,9 @@ fn run(mut data: &[u8]) -> [[usize; 2]; 12] {
         );
         assert!(seen.insert(id));
         counts[usize::from(op) + if op >= 3 { index * 3 } else { 0 }][usize::from(want != 0)] += 1;
+        if at % parts != part {
+            continue;
+        }
         let [sk, pk, der, rnd, mu, sig, ctx, msg, seed] =
             core::array::from_fn(|i| blobs[word(&row[8 + i * 4..])]);
         if op == 0 {
