@@ -135,9 +135,9 @@ pub enum PeerError {
     /// Bytes arrived when no message was expected: a response with no
     /// request outstanding, or data after the connection finished.
     UnexpectedData,
-    /// A `101 Switching Protocols` to a request that did not ask to switch,
-    /// one with no `Upgrade`, or one naming a protocol the request did not
-    /// offer.
+    /// A `101 Switching Protocols` before the request is complete, without
+    /// the Upgrade connection option, or without a valid selection from
+    /// the request's offered protocols.
     UnexpectedUpgrade,
     /// The client received more interim (1xx) responses to one request
     /// than [`Limits::max_interim`](crate::Limits::max_interim): a server
@@ -206,7 +206,7 @@ impl PeerError {
             Self::BodyTooLarge => "body exceeds the configured limit",
             Self::UnexpectedEof => "connection closed in the middle of a message",
             Self::UnexpectedData => "data received when no message was expected",
-            Self::UnexpectedUpgrade => "protocol switch that the request did not ask for",
+            Self::UnexpectedUpgrade => "unexpected or invalid HTTP protocol switch",
             Self::TooManyInterim => "more interim responses than the configured limit",
         }
     }
@@ -341,10 +341,10 @@ impl fmt::Display for InvalidHead {
             Self::MethodMismatch => "the method bytes do not match the facts",
             Self::TargetSpan => "the target span is not after the method",
             Self::TargetEnd => "the target is not followed by a space",
-            Self::InvalidTarget => "the target bytes are not a valid target for the method",
+            Self::InvalidTarget => "the target does not match the method and target form",
             Self::VersionMismatch => "the version bytes do not match the facts",
-            Self::OriginSpan => "the origin span is outside the target",
-            Self::AuthoritySpan => "the authority span is outside the target",
+            Self::OriginSpan => "the origin span does not match the target",
+            Self::AuthoritySpan => "the authority span does not match the target",
             Self::FieldStart => "a field line does not start where the previous line ended",
             Self::FieldName => "a field name is not a token followed by a colon",
             Self::ValueSpan => "a field value span is outside its line",
@@ -353,7 +353,7 @@ impl fmt::Display for InvalidHead {
             Self::FieldValue => "a field value holds a byte a field may not",
             Self::FieldEnd => "a field line does not end in CRLF after its value",
             Self::HeadEnd => "the head does not end with the blank line",
-            Self::HostSpan => "the host span is not the value of a Host field",
+            Self::HostSpan => "the Host field is invalid or does not match the recorded span",
         })
     }
 }

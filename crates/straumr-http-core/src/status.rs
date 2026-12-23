@@ -33,7 +33,8 @@ impl Status {
         matches!(self.as_u16(), 301 | 302 | 303 | 307 | 308)
     }
     pub const fn has_complete_representation(self) -> bool {
-        matches!(response_kind(Kind::Get, self), ResponseKind::Body) && self.as_u16() != 206
+        let kind = response_kind(Kind::Get, self);
+        matches!(kind, ResponseKind::Body) && !must_be_empty(kind, self) && self.as_u16() != 206
     }
     pub fn hands_off(self, method: &crate::Method) -> bool {
         matches!(
@@ -141,6 +142,7 @@ registry! {
     (101, SWITCHING_PROTOCOLS, "Switching Protocols", FinalStatus),
     (102, PROCESSING, "Processing", InterimStatus),
     (103, EARLY_HINTS, "Early Hints", InterimStatus),
+    (104, UPLOAD_RESUMPTION_SUPPORTED, "Upload Resumption Supported", InterimStatus),
     (200, OK, "OK", FinalStatus),
     (201, CREATED, "Created", FinalStatus),
     (202, ACCEPTED, "Accepted", FinalStatus),
@@ -340,11 +342,28 @@ mod tests {
     }
 
     #[test]
+    fn complete_representation_excludes_empty_and_partial_responses() {
+        for status in [
+            CONTINUE,
+            SWITCHING_PROTOCOLS,
+            NO_CONTENT,
+            RESET_CONTENT,
+            PARTIAL_CONTENT,
+            NOT_MODIFIED,
+        ] {
+            assert!(!status.has_complete_representation(), "{status}");
+        }
+        assert!(OK.has_complete_representation());
+        assert!(NOT_FOUND.has_complete_representation());
+    }
+
+    #[test]
     fn test_reason_phrase_registry_has_every_iana_code() {
-        // The 0.3.0 additions, each checked by value.
+        // Include the temporary IANA assignment for 104.
         let added = [
             (102, "Processing"),
             (103, "Early Hints"),
+            (104, "Upload Resumption Supported"),
             (207, "Multi-Status"),
             (208, "Already Reported"),
             (226, "IM Used"),
@@ -368,7 +387,7 @@ mod tests {
                 "{code}"
             );
         }
-        assert_eq!(REGISTERED.len(), 61);
+        assert_eq!(REGISTERED.len(), 62);
         for &(code, phrase) in REGISTERED {
             assert_eq!(Status::new(code).map_or("", Status::reason), phrase);
             assert!(Status::new(code).is_some());
@@ -378,7 +397,7 @@ mod tests {
     #[test]
     fn test_reason_phrase_unassigned_and_reserved_are_empty() {
         for code in [
-            0, 99, 104, 199, 209, 299, 306, 399, 418, 420, 499, 509, 599, 600, 999,
+            0, 99, 105, 199, 209, 299, 306, 399, 418, 420, 499, 509, 599, 600, 999,
         ] {
             assert_eq!(Status::new(code).map_or("", Status::reason), "", "{code}");
         }

@@ -15,7 +15,7 @@ use core::fmt;
 
 use crate::{
     FieldSpan, InvalidHead, Limits, PeerError, RequestHead, Span, UsageError,
-    grammar::{check_field_value, is_ows, is_token},
+    grammar::{check_field_value, is_host_value, is_ows, is_token},
     memchr::find_byte,
     method::Kind,
     parse::{
@@ -309,8 +309,9 @@ impl OwnedRequestHead {
     /// line have the structure the parser accepted (method, target, and version where the
     /// facts say, each field name a token followed by a colon, each value
     /// without control bytes or surrounding whitespace, the lines in order
-    /// and back to back, the blank line last), and the host and target
-    /// spans in the facts point where they should. A passport whose
+    /// and back to back, the blank line last). The target form, authority
+    /// and origin boundaries must still match. Any Host must be unique,
+    /// valid and at its recorded span. A passport whose
     /// structure was changed is refused, never read. The check is
     /// structural, not an integrity check: a change that keeps every rule (a
     /// different target, `Host`, or field value of valid bytes) is accepted,
@@ -444,7 +445,8 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), In
     if bytes.get(t.end as usize) != Some(&b' ') {
         return Err(InvalidHead::TargetEnd);
     }
-    if check_target(info.method, t.get(bytes)).is_err() {
+    let target = check_target(info.method, t.get(bytes)).map_err(|_| InvalidHead::InvalidTarget)?;
+    if target.form != info.target_form {
         return Err(InvalidHead::InvalidTarget);
     }
     let version = Span {
@@ -454,15 +456,16 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), In
     if parse_version(version.get(bytes)) != Ok(info.version) {
         return Err(InvalidHead::VersionMismatch);
     }
-    let inside_target = |s: Span| s.start >= t.start && s.end <= t.end && s.start <= s.end;
-    if !inside_target(info.origin) {
+    let (authority, origin) = target.spans(t);
+    if origin != info.origin {
         return Err(InvalidHead::OriginSpan);
     }
-    if info.authority.is_some_and(|a| !inside_target(a)) {
+    if authority != info.authority {
         return Err(InvalidHead::AuthoritySpan);
     }
     // Field lines, back to back after the start line.
     let mut pos = sl.end as usize + 2;
+    let mut host = None;
     for field in fields {
         let (name, value) = (field.name, field.value);
         if name.start as usize != pos || name.is_empty() || !name.fits(len) {
@@ -488,6 +491,12 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), In
         if check_field_value(v).is_err() {
             return Err(InvalidHead::FieldValue);
         }
+        if name.get(bytes).eq_ignore_ascii_case(b"host") {
+            if host.is_some() || !is_host_value(v) {
+                return Err(InvalidHead::HostSpan);
+            }
+            host = Some(value);
+        }
         let mut end = value.end as usize;
         while bytes.get(end).is_some_and(|&b| is_ows(b)) {
             end += 1;
@@ -500,13 +509,8 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), In
     if pos + 2 != len || bytes.get(pos..) != Some(b"\r\n") {
         return Err(InvalidHead::HeadEnd);
     }
-    if let Some(host) = info.host {
-        let is_host_value = fields
-            .iter()
-            .any(|f| f.value == host && f.name.get(bytes).eq_ignore_ascii_case(b"host"));
-        if !is_host_value {
-            return Err(InvalidHead::HostSpan);
-        }
+    if host != info.host {
+        return Err(InvalidHead::HostSpan);
     }
     Ok(())
 }
@@ -746,6 +750,57 @@ mod tests {
         let (b, f, facts) = owned_parts(input);
         let rebuilt = OwnedRequestHead::from_parts(b, f, facts).unwrap();
         assert_eq!(rebuilt, owned);
+    }
+
+    #[test]
+    fn connect_with_a_star_in_the_host_is_authority_form() {
+        let (bytes, fields, facts) =
+            owned_parts(b"CONNECT *example:443 HTTP/1.1\r\nHost: proxy\r\n\r\n");
+        let owned = OwnedRequestHead::from_parts(bytes, fields, facts).unwrap();
+        assert_eq!(owned.view().target_form(), crate::TargetForm::Authority);
+        assert_eq!(owned.view().host(), Some("*example:443"));
+    }
+
+    #[test]
+    fn copied_target_spans_must_still_describe_the_same_parts() {
+        let (_, _, facts) = owned_parts(b"GET http://a/b HTTP/1.1\r\nHost: h\r\n\r\n");
+        for (target, expected_host) in [
+            ("http://a/b", Some("a")),
+            ("http://c/d", Some("c")),
+            ("http://a?b", Some("a")),
+            ("http://ab/", None),
+            ("ftp://ab/c", None),
+            ("/123456789", None),
+        ] {
+            let wire = format!("GET {target} HTTP/1.1\r\nHost: h\r\n\r\n");
+            let (bytes, fields, _) = owned_parts(wire.as_bytes());
+            let rebuilt = OwnedRequestHead::from_parts(bytes, fields, facts);
+            if let Some(host) = expected_host {
+                assert_eq!(rebuilt.unwrap().view().host(), Some(host));
+            } else {
+                assert!(
+                    matches!(rebuilt, Err(UsageError::InvalidHead(_))),
+                    "{target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn copied_host_must_still_be_unique_valid_and_at_its_recorded_span() {
+        for (original, changed) in [
+            ("Host: a", "Host: /"),
+            ("Host: a\r\nTest: b", "Host: a\r\nHOST: b"),
+            ("Test: a", "Host: a"),
+        ] {
+            let wire = format!("GET / HTTP/1.0\r\n{original}\r\n\r\n");
+            let (_, fields, facts) = owned_parts(wire.as_bytes());
+            let bytes = wire.replace(original, changed).into_bytes();
+            assert_eq!(
+                OwnedRequestHead::from_parts(bytes, fields, facts),
+                Err(UsageError::InvalidHead(InvalidHead::HostSpan))
+            );
+        }
     }
 
     #[test]

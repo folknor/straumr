@@ -1,13 +1,10 @@
 //! The `Date` field: IMF-fixdate formatting and a per-second cache.
 //!
-//! The core has no clock (it is sans-IO and `no_std`): the caller supplies
-//! the time as Unix seconds. The blocking adapter wraps the system clock in
-//! `blocking::now_date`. The formatting grammar is RFC 9110 section 5.6.7:
-//! the civil calendar (days to year, month, day, and weekday) is
-//! `parse-net`'s, the 29-byte layout and the cache stay here (decision
-//! D-59). parse-net's own `HttpDate::format` writes the same bytes but is not
-//! a `const fn`, and `HttpDate::from_unix_seconds` and `DateCache::new` are.
+//! The caller supplies the time as Unix seconds. The civil calendar comes
+//! from `parse-net`. The fixed layout and cache let both constructors stay
+//! `const`.
 
+use crate::grammar::{parse_decimal, trim_ows};
 use core::fmt;
 
 /// A Retry-After value before conversion against the driver's clock.
@@ -19,11 +16,11 @@ pub enum RetryAfter {
 impl RetryAfter {
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        let s = value.trim();
-        if let Some(delay) = crate::grammar::parse_decimal(s.as_bytes()) {
+        let s = trim_ows(value.as_bytes());
+        if let Some(delay) = parse_decimal(s) {
             Some(Self::DelaySeconds(delay))
         } else {
-            HttpDate::parse_unix_seconds(s).map(Self::UnixSeconds)
+            HttpDate::parse_date(s).map(Self::UnixSeconds)
         }
     }
 }
@@ -63,7 +60,10 @@ impl HttpDate {
     /// RFC 850 dates use the 1970 through 2069 window for compatibility with existing callers.
     #[must_use]
     pub fn parse_unix_seconds(value: &str) -> Option<u64> {
-        let value = value.trim().as_bytes();
+        Self::parse_date(trim_ows(value.as_bytes()))
+    }
+
+    fn parse_date(value: &[u8]) -> Option<u64> {
         let (weekday, day, month, year, time) = match value {
             [
                 _,
@@ -425,6 +425,20 @@ mod tests {
             assert_eq!(RetryAfter::parse(value), None);
         }
     }
+    #[test]
+    fn date_and_retry_after_trim_only_http_whitespace() {
+        let date = "Thu, 01 Jan 1970 00:00:00 GMT";
+        assert_eq!(HttpDate::parse_unix_seconds(&format!("\t{date} ")), Some(0));
+        for pad in ["\r", "\n", "\x0b", "\x0c", "\u{a0}", "\u{2003}"] {
+            for padded in [format!("{pad}{date}"), format!("{date}{pad}")] {
+                assert_eq!(HttpDate::parse_unix_seconds(&padded), None);
+                assert_eq!(RetryAfter::parse(&padded), None);
+            }
+            assert_eq!(RetryAfter::parse(&format!("{pad}42")), None);
+            assert_eq!(RetryAfter::parse(&format!("42{pad}")), None);
+        }
+    }
+
     #[test]
     fn test_shared_http_date_input_formats() {
         for date in [

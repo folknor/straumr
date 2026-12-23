@@ -622,18 +622,16 @@ fn judge(start: &[u8], fields: Vec<NameValue>, at: Range<usize>) -> Option<Judge
     // RFC 9112 section 9.3.
     let keep_alive = !option(b"close") && (http11 || option(b"keep-alive"));
     // RFC 9110 section 7.8. An offer of h2c is none (RFC 9113 section 3.1).
-    let mut offers = elements(b"upgrade");
-    offers.retain(|o| {
-        let name = o.split(|&b| b == b'/').next().unwrap_or(&[]);
-        !name.eq_ignore_ascii_case(b"h2c")
-    });
-    let upgrade = http11 && option(b"upgrade") && !offers.is_empty();
     // protocol = token [ "/" token ]
-    let protocol = offers
-        .iter()
-        .find(|o| o.splitn(2, |&b| b == b'/').all(is_token))
-        .filter(|_| upgrade)
-        .map(|o| o.to_vec());
+    let protocol = elements(b"upgrade")
+        .into_iter()
+        .find(|o| {
+            let name = o.split(|&b| b == b'/').next().unwrap_or(&[]);
+            !name.eq_ignore_ascii_case(b"h2c") && o.splitn(2, |&b| b == b'/').all(is_token)
+        })
+        .filter(|_| http11 && option(b"upgrade"))
+        .map(<[u8]>::to_vec);
+    let upgrade = protocol.is_some();
     Some(Judged {
         framing,
         keep_alive,

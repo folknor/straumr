@@ -99,12 +99,12 @@ pub enum TargetForm {
 }
 
 impl TargetForm {
-    /// Classifies a target that has already passed `check_target`.
-    pub(crate) fn validated(method: Kind, target: &[u8]) -> Self {
-        match target.first() {
-            Some(b'/') => Self::Origin,
-            Some(b'*') => Self::Asterisk,
+    /// Pick the grammar for a target. A star in a host is a sub-delimiter.
+    pub(crate) fn classify(method: Kind, target: &[u8]) -> Self {
+        match target {
+            b"*" => Self::Asterisk,
             _ if method == Kind::Connect => Self::Authority,
+            [b'/', ..] => Self::Origin,
             _ => Self::Absolute,
         }
     }

@@ -158,7 +158,9 @@ impl Host<&[u8]> {
         let last = bare.rsplit(|&b| b == b'.').next().unwrap_or(bare);
         let numeric = match last {
             [b'0', b'x' | b'X', hex @ ..] => hex.iter().all(u8::is_ascii_hexdigit),
-            [] => false,
+            // Multiple trailing dots leave an empty last label. The rule
+            // for a host made entirely of digits and dots still applies.
+            [] => s.iter().all(|b| b.is_ascii_digit() || *b == b'.'),
             _ => last.iter().all(u8::is_ascii_digit),
         };
         if numeric {
@@ -291,6 +293,9 @@ mod tests {
             b"127.1",
             b"0x7f.0.0.1",
             b"1.2.3.4.",
+            b"1.2.3.4..",
+            b"127..:80",
+            b"...",
             b"example.123",
             b"a.0x10",
         ] {

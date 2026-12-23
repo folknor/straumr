@@ -4,8 +4,8 @@ use super::scanner::Field;
 use crate::{
     BodyFraming, CloseReason, Limits, PeerError, Persistence, Span, TargetForm, Version,
     grammar::{
-        is_h2c, is_host_value, is_target_chars, is_token, list_elements, parse_decimal,
-        transfer_codings,
+        is_host_value, is_target_chars, is_token, is_upgrade_protocol, list_elements,
+        parse_decimal, transfer_codings,
     },
     memchr::find_byte,
     method::Kind,
@@ -128,7 +128,7 @@ fn scan_fields(
                 }
             }
         } else if name.eq_ignore_ascii_case(b"upgrade") {
-            facts.upgrade_offer |= list_elements(value).any(|e| !is_h2c(e));
+            facts.upgrade_offer |= list_elements(value).any(is_upgrade_protocol);
         } else if name.eq_ignore_ascii_case(b"host") {
             facts.hosts += 1;
             facts.host = Some(field.value);
@@ -161,7 +161,9 @@ fn body_framing(
         if facts.content_length.is_some() {
             return Err(PeerError::ConflictingFraming);
         }
-        if response.is_some_and(|kind| !kind.allows_framing_fields()) {
+        // Even metadata on HEAD and 304 must describe a possible coding
+        // sequence. RFC 9112 section 6.1 forbids applying chunked twice.
+        if facts.te_chunked > 1 || response.is_some_and(|kind| !kind.allows_framing_fields()) {
             return Err(PeerError::InvalidTransferEncoding);
         }
     }
@@ -171,7 +173,7 @@ fn body_framing(
         return Ok(BodyFraming::None);
     }
     if facts.te_seen {
-        if facts.te_chunked != 1 || !facts.te_last_chunked {
+        if !facts.te_last_chunked {
             return Err(PeerError::InvalidTransferEncoding);
         }
         if facts.te_other {
@@ -198,7 +200,7 @@ pub(crate) struct RequestInfo {
     pub(crate) start_line: u32,
     pub(crate) method_span: Span,
     pub(crate) target: Span,
-    pub(super) target_form: TargetForm,
+    pub(crate) target_form: TargetForm,
     pub(crate) version: Version,
     pub(crate) framing: BodyFraming,
     pub(super) content_length: Option<u64>,
@@ -214,27 +216,56 @@ pub(crate) struct RequestInfo {
     pub(crate) origin: Span,
 }
 
+/// The form and, for absolute form, the authority offsets within the target.
+/// Outgoing targets need validation before they have a location in a head.
+pub(crate) struct CheckedTarget {
+    pub(crate) form: TargetForm,
+    absolute_authority: Option<(usize, usize)>,
+}
+
+impl CheckedTarget {
+    /// Locate the effective authority and path-and-query in the head.
+    pub(crate) fn spans(&self, target: Span) -> (Option<Span>, Span) {
+        if let Some((a, b)) = self.absolute_authority {
+            let start = target.start as usize;
+            (
+                Some(Span::new(start + a, start + b)),
+                Span::new(start + b, target.end as usize),
+            )
+        } else {
+            (
+                (self.form == TargetForm::Authority).then_some(target),
+                target,
+            )
+        }
+    }
+}
+
 /// Validates a request target against the forms its method allows.
-pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<(), PeerError> {
-    let ok = match target.first() {
-        None => false,
-        Some(b'/') => method != Kind::Connect && is_target_chars(target),
-        Some(b'*') if target.len() == 1 => method == Kind::Options,
-        Some(_) if method == Kind::Connect => {
-            // authority-form: host ":" port, with a non-empty host and port.
-            is_authority(target)
-                && target
+pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<CheckedTarget, PeerError> {
+    let form = TargetForm::classify(method, target);
+    let absolute_authority = match form {
+        TargetForm::Origin if is_target_chars(target) => None,
+        TargetForm::Asterisk if method == Kind::Options => None,
+        TargetForm::Authority => {
+            // CONNECT needs a non-empty port outside the brackets of an IP literal.
+            if !is_authority(target)
+                || !target
                     .iter()
                     .rposition(|&b| b == b':')
                     .is_some_and(|c| c + 1 < target.len() && !target[c..].contains(&b']'))
+            {
+                return Err(PeerError::InvalidTarget);
+            }
+            None
         }
-        Some(_) => split_absolute_form(target).is_some(),
+        TargetForm::Absolute => Some(split_absolute_form(target).ok_or(PeerError::InvalidTarget)?),
+        _ => return Err(PeerError::InvalidTarget),
     };
-    if ok {
-        Ok(())
-    } else {
-        Err(PeerError::InvalidTarget)
-    }
+    Ok(CheckedTarget {
+        form,
+        absolute_authority,
+    })
 }
 
 /// `host [":" port]` with a non-empty host: RFC 9110 section 4.2.1 makes an
@@ -293,22 +324,9 @@ pub(crate) fn interpret_request(
     }
     let version = parse_version(&line[sp2 + 1..])?;
     let method = Kind::from_bytes(method_bytes);
-    let target = &line[sp1 + 1..sp2];
-    check_target(method, target)?;
-    let target_start = sp1 + 1;
-    let target_span = Span::new(target_start, sp2);
-    let target_form = TargetForm::validated(method, target);
-    let (authority, origin) = if target_form == TargetForm::Absolute {
-        let (a, b) = split_absolute_form(target).ok_or(PeerError::InvalidTarget)?;
-        (
-            Some(Span::new(target_start + a, target_start + b)),
-            Span::new(target_start + b, sp2),
-        )
-    } else if target_form == TargetForm::Authority {
-        (Some(target_span), target_span)
-    } else {
-        (None, target_span)
-    };
+    let target_span = Span::new(sp1 + 1, sp2);
+    let target = check_target(method, target_span.get(line))?;
+    let (authority, origin) = target.spans(target_span);
 
     let facts = scan_fields(
         head,
@@ -335,7 +353,7 @@ pub(crate) fn interpret_request(
         start_line: whole.end,
         method_span: Span::new(0, sp1),
         target: target_span,
-        target_form,
+        target_form: target.form,
         version,
         framing,
         content_length: facts.content_length,
@@ -437,7 +455,7 @@ pub(crate) fn interpret_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grammar::protocol_matches;
+    use crate::grammar::{is_h2c, protocol_matches};
     #[test]
     fn test_protocol_matching_rules() {
         assert!(protocol_matches(b"websocket", b"websocket"));

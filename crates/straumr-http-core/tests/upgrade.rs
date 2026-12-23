@@ -3,6 +3,23 @@
 use straumr_http_core::{BodyFraming, HeadBuffer, Parsed, PeerError, UpgradeHeadScan};
 
 #[test]
+fn upgrade_offers_are_product_tokens() {
+    for (line, valid) in [("x/, a/b/c", false), ("x/, a/b/c, y/2", true)] {
+        let wire =
+            format!("GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: {line}\r\n\r\n");
+        let mut scan = UpgradeHeadScan::default();
+        let Parsed::Complete { head, .. } = scan.request(wire.as_bytes(), wire.len()).unwrap()
+        else {
+            panic!()
+        };
+        let request = head.view();
+        assert_eq!(request.is_upgrade(), valid);
+        assert!(request.upgrade_protocols().eq(valid.then_some(&b"y/2"[..])));
+        assert_eq!(request.header("upgrade"), Some(line.as_bytes()));
+    }
+}
+
+#[test]
 fn request_spans_and_length_at_every_cut() {
     let wire = b"GET /a HTTP/1.1\r\nHost: x\r\nA: 1\r\nB:\t two \r\n\r\nrest";
     let end = wire.len() - 4;

@@ -8,7 +8,7 @@ use crate::{
     body::{BodyLength, BodyToken, Decoder, Encoder, Step},
     buffer::Buffer,
     fields::check_trailers,
-    grammar::protocol_matches,
+    grammar::{is_upgrade_protocol, protocol_matches},
     memchr::find_byte,
     method::Kind,
     out::OutBody,
@@ -43,8 +43,17 @@ impl UpgradeOffer {
     /// Names compare ASCII case-insensitively; a bare name matches a versioned
     /// one either way (`websocket` and `websocket/13`).
     fn switches_to_offered(&self, response: ResponseHead<'_>) -> bool {
+        if !response
+            .header_list("connection")
+            .any(|option| option.eq_ignore_ascii_case(b"upgrade"))
+        {
+            return false;
+        }
         let mut named = false;
         for chosen in response.header_list("upgrade") {
+            if !is_upgrade_protocol(chosen) {
+                return false;
+            }
             named = true;
             let offered = self
                 .0
@@ -367,6 +376,18 @@ enum ReqWrite {
 const INACTIVE_UPLOAD: UsageError = UsageError::InvalidState(crate::InvalidState::InactiveUpload);
 
 impl ReqWrite {
+    /// RFC 9110 section 7.8 requires the complete request before switching.
+    /// A fixed-length upload may have emitted its last byte before end_body.
+    /// A chunked upload needs the final chunk that only end_body writes.
+    fn wire_complete(self) -> bool {
+        match self {
+            Self::Sent => true,
+            Self::WaitingContinue(_, Encoder::Length(length))
+            | Self::Streaming(_, Encoder::Length(length)) => length.remaining() == 0,
+            _ => false,
+        }
+    }
+
     fn resume(&mut self) -> bool {
         if let Self::WaitingContinue(token, encoder) = *self {
             *self = Self::Streaming(token, encoder);
@@ -493,7 +514,7 @@ fn write_request(
         }
         OutBody::Length(_) | OutBody::Chunked => ReqWrite::Streaming(BodyToken::issue()?, encoder),
     };
-    let form = TargetForm::validated(method, request.target().as_bytes());
+    let form = TargetForm::classify(method, request.target().as_bytes());
     let plan = RequestPlan {
         method,
         proxy: matches!(form, TargetForm::Absolute | TargetForm::Authority),
@@ -1148,7 +1169,9 @@ impl ClientConn {
                 // RFC 9110 section 7.8 requires every selected protocol to
                 // have been offered. A handoff retires the HTTP upload.
                 let head = ResponseHead::new(self.buf.from(start), &self.scanner.fields, &info);
-                if kind == HandOff::Upgrade && !current.offer.switches_to_offered(head) {
+                if kind == HandOff::Upgrade
+                    && (!current.upload.wire_complete() || !current.offer.switches_to_offered(head))
+                {
                     return Err(self.fail(PeerError::UnexpectedUpgrade));
                 }
                 self.state = State::Upgraded(info);
@@ -1566,7 +1589,7 @@ mod tests {
 
     #[test]
     fn test_terminal_phases_retire_upload_tokens() {
-        for handoff in [false, true] {
+        for (handoff, complete) in [(false, false), (true, false), (true, true)] {
             let mut conn = ClientConn::new();
             let mut out = Vec::new();
             let request = Request::post("/")
@@ -1576,10 +1599,20 @@ mod tests {
                 .expect_continue();
             let token = conn.send_request(&request, &mut out).unwrap().unwrap();
             if handoff {
+                if complete {
+                    let _taken = conn.feed(b"HTTP/1.1 100 Continue\r\n\r\n");
+                    assert!(matches!(conn.poll(), Ok(ClientEvent::Continue)));
+                    conn.end_body(token, &mut out).unwrap();
+                }
                 let _taken = conn.feed(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n");
-                assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
-                assert!(conn.is_upgraded());
-                assert_eq!(conn.outstanding(), 0);
+                if complete {
+                    assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+                    assert!(conn.is_upgraded());
+                    assert_eq!(conn.outstanding(), 0);
+                } else {
+                    assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedUpgrade);
+                    assert!(!conn.is_upgraded());
+                }
             } else {
                 conn.feed_eof();
                 assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedEof);
@@ -1626,6 +1659,33 @@ mod tests {
         assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedData);
     }
 
+    #[test]
+    fn switching_protocols_requires_a_complete_message_and_connection_option() {
+        for (connection, sent, switches) in [
+            ("", 2, false),
+            ("Connection: keep-alive\r\n", 2, false),
+            ("Connection: upgrade\r\n", 1, false),
+            ("Connection: keep-alive, UpGrade\r\n", 2, true),
+        ] {
+            let mut conn = ClientConn::new();
+            let mut out = Vec::new();
+            let request = Request::post("/")
+                .header("host", "a")
+                .upgrade("x")
+                .content_length(2);
+            let token = conn.send_request(&request, &mut out).unwrap().unwrap();
+            conn.send_body(token, &b"ab"[..sent], &mut out).unwrap();
+            let response = format!("HTTP/1.1 101 Switch\r\n{connection}Upgrade: x\r\n\r\n");
+            assert_eq!(conn.feed(response.as_bytes()), response.len());
+            if switches {
+                assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+            } else {
+                assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedUpgrade);
+            }
+            assert_eq!(conn.is_upgraded(), switches);
+        }
+    }
+
     /// T-21: a `101` switches only to a protocol the request offered (RFC
     /// 9110 section 7.8); a back end answering an upgrade to something else
     /// must not take over the connection.
@@ -1662,6 +1722,8 @@ mod tests {
         // One of several offers.
         assert!(answer(&["foo", "websocket"], "Upgrade: websocket\r\n"));
         // Anything not offered, h2c above all, or no protocol at all.
+        assert!(!answer(&["websocket"], "Upgrade: websocket/\r\n"));
+        assert!(!answer(&["websocket"], "Upgrade: websocket/1/2\r\n"));
         assert!(!answer(&["websocket"], "Upgrade: h2c\r\n"));
         assert!(!answer(&["websocket"], "Upgrade: foo\r\n"));
         assert!(!answer(&["websocket"], "Upgrade: websocket, foo\r\n"));

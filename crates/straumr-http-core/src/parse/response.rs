@@ -170,7 +170,8 @@ impl<'a> ResponseHead<'a> {
 
     /// The declared `Content-Length`, if the response has one, whatever the
     /// framing rules made of it (a `HEAD` response's length is reported
-    /// here while [`framing`](Self::framing) is `None`).
+    /// here while [`framing`](Self::framing) is `None`). A successful
+    /// `CONNECT` ignores the field entirely and returns `None`.
     ///
     /// # Examples
     ///
@@ -206,8 +207,9 @@ impl<'a> ResponseHead<'a> {
         self.header_all(name).elements()
     }
 
-    /// Whether this is an interim (1xx) response head, as reported by
-    /// [`ClientEvent::Informational`](crate::ClientEvent::Informational).
+    /// Whether the status belongs to the informational class (1xx).
+    /// This includes 101, which ends HTTP processing and is delivered as
+    /// [`ClientEvent::Response`](crate::ClientEvent::Response).
     ///
     /// # Examples
     ///
@@ -481,6 +483,31 @@ mod tests {
         assert_eq!(head.view().framing(), BodyFraming::Chunked);
         let excessive = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,,,,,,,,,,,,,,,,,chunked\r\n\r\n";
         assert!(parse_response_head(excessive, &limits, Method::GET, &mut fields).is_err());
+    }
+
+    #[test]
+    fn metadata_can_describe_other_codings_but_never_double_chunking() {
+        for (method, status) in [(Method::HEAD, 200), (Method::GET, 304)] {
+            for codings in [
+                "gzip, chunked",
+                "chunked, Chunked",
+                "chunked\r\nTransfer-Encoding: chunked",
+            ] {
+                let wire = format!("HTTP/1.1 {status} OK\r\nTransfer-Encoding: {codings}\r\n\r\n");
+                let mut fields = [FieldSpan::default(); 2];
+                let result = parse_response_head(
+                    wire.as_bytes(),
+                    &Limits::new(),
+                    method.clone(),
+                    &mut fields,
+                );
+                if codings == "gzip, chunked" {
+                    assert!(matches!(result, Ok(Parsed::Complete { .. })));
+                } else {
+                    assert_eq!(result.unwrap_err(), PeerError::InvalidTransferEncoding);
+                }
+            }
+        }
     }
 
     #[test]

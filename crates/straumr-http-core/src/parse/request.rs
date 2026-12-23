@@ -428,7 +428,7 @@ impl<'a> RequestHead<'a> {
 
     /// The protocols the request's `Upgrade` field offers, in order, as
     /// product tokens (`websocket`, `foo/2`), across every `Upgrade` line;
-    /// `h2c` is left out (it is never an offer). Empty unless
+    /// malformed elements and `h2c` are left out. Empty unless
     /// [`is_upgrade`](Self::is_upgrade).
     ///
     /// # Examples

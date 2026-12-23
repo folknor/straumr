@@ -1,7 +1,7 @@
 //! Field storage and iteration over indexed HTTP heads.
 use crate::{
     Span, UsageError,
-    grammar::{ListSplit, is_h2c, list_elements},
+    grammar::{ListSplit, is_upgrade_protocol, list_elements},
     parse::scanner::Field,
     redact::{Hidden, Name},
     wire::write_field,
@@ -197,13 +197,13 @@ impl<'a, 'n> HeaderValues<'a, 'n> {
         ListElements {
             values: self,
             current: list_elements(&[]),
-            skip_h2c: false,
+            protocols_only: false,
         }
     }
 
     pub(crate) fn upgrade_protocols(self) -> ListElements<'a, 'n> {
         ListElements {
-            skip_h2c: true,
+            protocols_only: true,
             ..self.elements()
         }
     }
@@ -253,7 +253,7 @@ impl fmt::Debug for HeaderValues<'_, '_> {
 pub struct ListElements<'a, 'n> {
     values: HeaderValues<'a, 'n>,
     current: ListSplit<'a>,
-    skip_h2c: bool,
+    protocols_only: bool,
 }
 
 impl<'a> Iterator for ListElements<'a, '_> {
@@ -262,7 +262,7 @@ impl<'a> Iterator for ListElements<'a, '_> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(e) = self.current.next() {
-                if self.skip_h2c && is_h2c(e) {
+                if self.protocols_only && !is_upgrade_protocol(e) {
                     continue;
                 }
                 return Some(e);

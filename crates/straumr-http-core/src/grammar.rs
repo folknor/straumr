@@ -589,6 +589,11 @@ pub(crate) fn is_h2c(protocol: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"h2c")
 }
 
+/// Only a valid product token can be offered or selected for a switch.
+pub(crate) fn is_upgrade_protocol(element: &[u8]) -> bool {
+    is_protocol(element) && !is_h2c(element)
+}
+
 /// Whether a `101` naming `chosen` answers an `Upgrade` offer `element`:
 /// ASCII case-insensitive, and a name without a version matches an offer of
 /// that name with any version (`websocket` answers `websocket/13`).
