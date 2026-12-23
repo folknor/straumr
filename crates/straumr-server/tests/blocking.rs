@@ -536,45 +536,66 @@ fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle()
 
 #[test]
 fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
-    let server = Server::bind(
-        "127.0.0.1:0",
-        Config {
-            exchange: straumr_server::ExchangeConfig {
-                keep_alive: true,
-                ..Default::default()
+    // Also when the stop leaves no time to say goodbye.
+    for (drain, abort) in [
+        (Duration::from_secs(30), false),
+        (Duration::ZERO, false),
+        (Duration::from_secs(30), true),
+    ] {
+        let server = Server::bind(
+            "127.0.0.1:0",
+            Config {
+                exchange: straumr_server::ExchangeConfig {
+                    keep_alive: true,
+                    ..Default::default()
+                },
+                admission: straumr_server::Admission {
+                    drain_timeout: drain,
+                    ..Config::default().admission
+                },
+                ..Config::default()
             },
-            ..Config::default()
-        },
-    )
-    .unwrap();
-    let addr = server.local_addr().unwrap();
-    let stop = server.shutdown_handle();
-    let (tx, rx) = mpsc::channel();
-    let (events, failures) = mpsc::sync_channel(8);
-    let join = thread::spawn(move || {
-        server
-            .with_events(events)
-            .serve(move |_| -> Answer {
-                tx.send(()).unwrap();
-                Decision::Respond(Response::new(straumr_server::FinalStatus::OK))
-            })
-            .unwrap()
-    });
-    let mut clients = [connect(addr), connect(addr), connect(addr)];
-    clients[1].write_all(b"GET /").unwrap();
-    clients[2].write_all(GET).unwrap();
-    assert!(head(&mut clients[2]).starts_with(b"HTTP/1.1 200 "));
-    assert_eq!(stop.active(), 3);
-    stop.shutdown();
-    for mut c in clients {
-        drop(c.write_all(GET));
-        assert!(matches!(c.read(&mut [0]), Ok(0) | Err(_)));
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let stop = server.shutdown_handle();
+        let (tx, rx) = mpsc::channel();
+        let (events, failures) = mpsc::sync_channel(8);
+        let join = thread::spawn(move || {
+            server
+                .with_events(events)
+                .serve(move |_| -> Answer {
+                    tx.send(()).unwrap();
+                    Decision::Respond(Response::new(straumr_server::FinalStatus::OK))
+                })
+                .unwrap()
+        });
+        let mut clients = [connect(addr), connect(addr), connect(addr)];
+        clients[1].write_all(b"GET /").unwrap();
+        clients[2].write_all(GET).unwrap();
+        assert!(head(&mut clients[2]).starts_with(b"HTTP/1.1 200 "));
+        assert_eq!(stop.active(), 3);
+        if abort || drain.is_zero() {
+            // The client has the response before the server is done with it.
+            thread::sleep(Duration::from_millis(100));
+        }
+        if abort {
+            stop.abort();
+        } else {
+            stop.shutdown();
+        }
+        for mut c in clients {
+            drop(c.write_all(GET));
+            assert!(matches!(c.read(&mut [0]), Ok(0) | Err(_)));
+        }
+        assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+        let left = join.join().unwrap();
+        assert!(left == 0 || abort || drain.is_zero());
+        assert_eq!(rx.iter().count(), 1);
+        // The server closed them itself, which is no failure of theirs.
+        let failures: Vec<_> = failures.iter().collect();
+        assert!(failures.is_empty(), "{failures:?}");
     }
-    assert_eq!(stop.wait(Duration::from_secs(2)), 0);
-    assert_eq!(join.join().unwrap(), 0);
-    assert_eq!(rx.iter().count(), 1);
-    // The server closed them itself, which is no failure of theirs.
-    assert_eq!(failures.iter().count(), 0);
 }
 
 #[test]

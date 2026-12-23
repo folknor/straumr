@@ -397,16 +397,26 @@ impl Driver {
         sent.map_err(Failed::wire)
     }
 
+    /// Whether the connection goes on waiting for a head. The time is asked for
+    /// first: a stop that has left none is a stop all the same, and no failure.
+    fn waits(&self) -> Result<bool, Cancelled> {
+        let left = self.io.remaining();
+        if self.io.slot().is_some_and(Slot::woken) {
+            return Ok(false);
+        }
+        left.map(|_| true)
+    }
+
     fn head_error(
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
         error: HeadFailure,
     ) -> Result<(), Failed> {
-        self.io.remaining()?;
         if self.io.slot().is_some_and(|s| !s.transition(false)) {
             return self.close(stream, false);
         }
+        self.io.remaining()?;
         self.io.failure(Phase::Head, error.failed());
         let Some(response) = self.config.exchange.head_errors.response(conn, error) else {
             return self.close(stream, false);
@@ -486,12 +496,13 @@ impl Driver {
         loop {
             self.io.phase(Phase::Head);
             let (decision, expect, framing) = loop {
-                if self.io.slot().is_some_and(Slot::woken) {
+                if !self.waits()? {
                     return self.close(stream, false);
                 }
-                self.io.remaining()?;
                 let event = exchange.poll(&mut conn).map_err(Failed::internal)?;
-                self.io.remaining()?;
+                if !self.waits()? {
+                    return self.close(stream, false);
+                }
                 match event {
                     Head::Call(head) => {
                         if self.io.slot().is_some_and(|s| !s.transition(false)) {
@@ -524,10 +535,9 @@ impl Driver {
                             slot.idle(None);
                         }
                         if let Err(e) = received {
-                            if self.io.slot().is_some_and(Slot::woken) {
+                            if !self.waits()? {
                                 return self.close(stream, false);
                             }
-                            self.io.remaining()?;
                             if !crate::exchange::phase_timeout(&e.error) {
                                 return Err(e);
                             }

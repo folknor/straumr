@@ -1357,3 +1357,91 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
         assert_eq!(failed[0].2.kind(), ErrorKind::TimedOut);
     }
 }
+
+/// What still goes on when the drain time ends is reported as cut off, and so
+/// is all of it if somebody drops the server. A connection that waits for a
+/// request has lost nothing.
+#[test]
+fn a_tokio_server_says_what_it_has_cut_off() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for dropped in [false, true] {
+        let (entered, mut running) = tokio::sync::mpsc::unbounded_channel();
+        let handling = entered.clone();
+        let mut app = App::default();
+        app.route(Method::GET, "/ok", BodyLimit(0), |_| async { ok() });
+        app.route(Method::GET, "/wait", BodyLimit(0), move |_| {
+            let handling = handling.clone();
+            async move {
+                handling.send(()).unwrap();
+                std::future::pending::<Response>().await
+            }
+        });
+        app.route(Method::GET, "/up", BodyLimit(0), |_| async {
+            Reply::upgrade(Response::switching_protocols("demo"), ())
+        });
+        let (tx, events) = mpsc::sync_channel(8);
+        let mut server = runtime::Server::new(app).with_events(tx);
+        server.admission.drain_timeout = SHORT;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let upgrade = move |up: web::Upgraded<tokio::net::TcpStream>| {
+                let entered = entered.clone();
+                async move {
+                    let _held = up;
+                    entered.send(()).unwrap();
+                    std::future::pending::<io::Result<()>>().await
+                }
+            };
+            let serving = tokio::spawn(server.tcp_with(
+                listener,
+                async move { stopped.await.unwrap() },
+                |socket| async { Ok(socket) },
+                upgrade,
+            ));
+            let mut peers = Vec::new();
+            for request in [
+                "GET /ok HTTP/1.1\r\nHost: a\r\n\r\n",
+                "GET /wait HTTP/1.1\r\nHost: a\r\n\r\n",
+                "GET /up HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
+            ] {
+                let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+                peer.write_all(request.as_bytes()).await.unwrap();
+                if peers.is_empty() {
+                    let mut status = [0; 12];
+                    peer.read_exact(&mut status).await.unwrap();
+                    assert_eq!(&status, b"HTTP/1.1 200");
+                } else {
+                    running.recv().await.unwrap();
+                }
+                peers.push(peer);
+            }
+            if dropped {
+                serving.abort();
+                assert!(serving.await.unwrap_err().is_cancelled());
+            } else {
+                stop.send(()).unwrap();
+                serving.await.unwrap().unwrap();
+            }
+        });
+        // It drops the tasks that nobody has waited for.
+        drop(rt);
+        let failed = failures(events.iter().collect());
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        let reason = if dropped {
+            Cancelled::Forced
+        } else {
+            Cancelled::DrainExpired
+        };
+        for phase in [Phase::Handler, Phase::Upgrade] {
+            let (_, cause, error) = failed.iter().find(|(at, ..)| *at == phase).unwrap();
+            assert_eq!(*cause, FailureCause::Cancelled(reason));
+            assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+        }
+    }
+}

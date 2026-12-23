@@ -46,7 +46,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
         mpsc::SyncSender,
     },
@@ -174,6 +174,55 @@ impl<S> Socket<'_, S> {
             return Ok(0);
         }
         result
+    }
+}
+impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
+    async fn say_goodbye(&mut self, unread: bool) -> io::Result<()> {
+        if self.evicted {
+            // A goodbye that has to wait for the peer would hold the place.
+            drop(futures_lite::future::poll_once(self.stream.shutdown()).await);
+            return Ok(());
+        }
+        let start = (self.cfg.transport.clocks.monotonic)();
+        let policy = crate::blocking::transport::Closing::new(
+            self.cfg.transport,
+            start,
+            Deadline::NEVER,
+            unread && !self.eof,
+        );
+        timed(
+            self.cfg.transport.clocks.monotonic,
+            self.total,
+            policy.end,
+            |cx| Pin::new(&mut self.stream).poll_shutdown(cx),
+        )
+        .await?;
+        let Some((deadline, mut left)) = policy.discard else {
+            return Ok(());
+        };
+        let mut buf = [0; crate::DISCARD_BLOCK];
+        while left > 0 {
+            let n = left.min(buf.len());
+            match timed(
+                self.cfg.transport.clocks.monotonic,
+                self.total,
+                deadline,
+                |cx| input(cx, &mut self.stream, &mut buf[..n], &mut self.eof),
+            )
+            .await
+            {
+                Ok(0) => return Ok(()),
+                Ok(n) => left -= n,
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) if crate::time::cancelled(&error).is_some() => return Err(error),
+                Err(error) => {
+                    self.whose.failure(Phase::Linger, Failed::wire(error));
+                    return Ok(());
+                }
+            }
+        }
+        self.whose.linger_limit();
+        Ok(())
     }
 }
 /// Run `task` until `end`, None if that came first. Check the configured
@@ -365,51 +414,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         *self.phase = Phase::Linger;
-        if self.evicted {
-            // A goodbye that has to wait for the peer would hold the place.
-            drop(futures_lite::future::poll_once(self.stream.shutdown()).await);
+        let result = self.say_goodbye(unread).await;
+        // The server ends it itself then, as on the blocking servers. What
+        // goes wrong with that is no failure of the connection's.
+        if *self.stop.borrow() {
             return Ok(());
         }
-        let start = (self.cfg.transport.clocks.monotonic)();
-        let policy = crate::blocking::transport::Closing::new(
-            self.cfg.transport,
-            start,
-            Deadline::NEVER,
-            unread && !self.eof,
-        );
-        timed(
-            self.cfg.transport.clocks.monotonic,
-            self.total,
-            policy.end,
-            |cx| Pin::new(&mut self.stream).poll_shutdown(cx),
-        )
-        .await?;
-        let Some((deadline, mut left)) = policy.discard else {
-            return Ok(());
-        };
-        let mut buf = [0; crate::DISCARD_BLOCK];
-        while left > 0 {
-            let n = left.min(buf.len());
-            match timed(
-                self.cfg.transport.clocks.monotonic,
-                self.total,
-                deadline,
-                |cx| input(cx, &mut self.stream, &mut buf[..n], &mut self.eof),
-            )
-            .await
-            {
-                Ok(0) => return Ok(()),
-                Ok(n) => left -= n,
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(error) if crate::time::cancelled(&error).is_some() => return Err(error),
-                Err(error) => {
-                    self.whose.failure(Phase::Linger, Failed::wire(error));
-                    return Ok(());
-                }
-            }
-        }
-        self.whose.linger_limit();
-        Ok(())
+        result
     }
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
         let clock = self.cfg.transport.clocks.monotonic;
@@ -562,6 +573,29 @@ impl App {
             reply.trouble().timed_out = true;
             reply
         });
+    }
+}
+
+/// A connection of the listener. Its task can be dropped in the middle of an
+/// exchange, or of an upgrade, and reports that as the blocking servers do.
+struct Running {
+    whose: Whose,
+    phase: Phase,
+    /// Why the server drops it. Unset if somebody has dropped the server.
+    cut: Arc<OnceLock<Cancelled>>,
+    done: bool,
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Nothing is lost with one that waits for a request, or is closing.
+        let waits = matches!(
+            self.phase,
+            Phase::Setup | Phase::Handshake | Phase::Head | Phase::Linger
+        );
+        if !self.done && !waits {
+            let reason = self.cut.get().copied().unwrap_or(Cancelled::Forced);
+            self.whose.failure(self.phase, reason.into());
+        }
     }
 }
 
@@ -823,6 +857,7 @@ impl Server {
             ));
         }
         let mut tasks = JoinSet::new();
+        let cut = Arc::new(OnceLock::new());
         let slots = Arc::new(Semaphore::new(
             self.admission.max_connections.min(Semaphore::MAX_PERMITS),
         ));
@@ -910,13 +945,20 @@ impl Server {
             let evict = std::sync::Arc::<_>::clone(&evict);
             let hooks = std::sync::Arc::<_>::clone(&hooks);
             let threads = Threads::clone(&threads);
+            let cut = Arc::clone(&cut);
             let tcp = self.config.transport.tcp;
             tasks.spawn(async move {
                 let idle = IdleRegistration::new(evict, id);
                 let _permit = permit;
                 // For as long as there may be something to report.
                 let _events = events;
-                let mut phase = Phase::Setup;
+                let mut running = Running {
+                    whose,
+                    phase: Phase::Setup,
+                    cut,
+                    done: false,
+                };
+                let (phase, whose) = (&mut running.phase, &running.whose);
                 let total = Deadline::after(
                     start,
                     cfg.transport.connection_timeout.unwrap_or(Duration::MAX),
@@ -924,7 +966,7 @@ impl Server {
                 let result = std::panic::AssertUnwindSafe(bounded(clock, total, async {
                     let setup = stream.setup(tcp, cfg.transport.write_timeout);
                     setup.map_err(Failed::wire)?;
-                    phase = Phase::Handshake;
+                    *phase = Phase::Handshake;
                     let ready = tokio::select! {
                         _ = stopped(&mut rx) => return Ok(()),
                         r = (hooks.0)(stream, handshake) => r?,
@@ -942,12 +984,12 @@ impl Server {
                         idle: &idle,
                         can_upgrade: hooks.1.is_some(),
                         threads: &threads,
-                        phase: &mut phase,
+                        phase: &mut *phase,
                         whose: whose.clone(),
                     };
                     if let Some(up) = connection(ready.stream, &app, cfg, info, host).await? {
                         connected(total, clock())?;
-                        phase = Phase::Upgrade;
+                        *phase = Phase::Upgrade;
                         // No handoff is taken without it.
                         if let Some(callback) = &hooks.1 {
                             let done = callback(up).await;
@@ -958,10 +1000,11 @@ impl Server {
                 }))
                 .catch_unwind()
                 .await;
+                running.done = true;
                 match result {
                     Ok(Ok(())) => {}
-                    Ok(Err(failed)) => whose.failure(phase, failed),
-                    Err(_) => whose.panicked(phase),
+                    Ok(Err(failed)) => running.whose.failure(running.phase, failed),
+                    Err(_) => running.whose.panicked(running.phase),
                 }
             });
         };
@@ -995,6 +1038,7 @@ impl Server {
             report!(Diagnostic::ServerDrained {
                 survivors: tasks.len()
             });
+            let _first = cut.set(Cancelled::DrainExpired);
             tasks.shutdown().await;
         } else {
             report!(Diagnostic::ServerDrained { survivors: 0 });
@@ -1138,6 +1182,48 @@ async fn lingering_never_reads_past_eof() {
     assert!(upgrade.is_none());
     drop(upgrade);
     assert!(response.starts_with(b"HTTP/1.1 400 "));
+}
+
+/// The client is gone before the server closes.
+#[cfg(test)]
+#[tokio::test]
+async fn a_goodbye_that_fails_during_a_stop_is_no_failure() {
+    struct Gone;
+    impl AsyncRead for Gone {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for Gone {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
+        }
+    }
+    for stop in [false, true] {
+        let (_sender, shutdown) = watch::channel(stop);
+        let info = ContextInfo {
+            shutdown: Some(shutdown),
+            ..ContextInfo::default()
+        };
+        let app = App::default();
+        let served = serve_connection(Gone, &app, Config::default(), info, EventSink::default());
+        let ended = served.await.err().map(|ended| ended.phase);
+        assert_eq!(ended, (!stop).then_some(Phase::Linger));
+    }
 }
 
 /// The caller of `serve_connection` may have dropped its sender long ago. Only

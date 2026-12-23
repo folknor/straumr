@@ -411,7 +411,7 @@ Server::new(app)
 ```
 
 The callback should also watch `up.info.shutdown`. What is still running when
-`drain_timeout` ends is cut off.
+`drain_timeout` ends is cut off, and reported as `Cancelled::DrainExpired`.
 
 ## TLS
 

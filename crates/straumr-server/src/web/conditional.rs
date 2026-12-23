@@ -5,10 +5,20 @@ use crate::{Method, RequestHead};
 use straumr_http_core::HttpDate;
 
 /// An HTTP entity tag, borrowing its opaque bytes without the quotes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct EntityTag<'a> {
     weak: bool,
     opaque: &'a [u8],
+}
+
+/// With the length of the tag alone, as every field value.
+impl std::fmt::Debug for EntityTag<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntityTag")
+            .field("weak", &self.weak)
+            .field("opaque", &format_args!("<{} bytes>", self.opaque.len()))
+            .finish()
+    }
 }
 
 impl<'a> EntityTag<'a> {

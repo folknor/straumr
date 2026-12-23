@@ -207,9 +207,20 @@ impl Conn {
         self.config.clocks.date()
     }
 
+    /// Close a connection that is done. What goes wrong with that during a
+    /// stop or an eviction is no failure of the connection's, and neither is
+    /// it that there was no time left: the server ends it itself.
+    pub(crate) fn close(&self, stream: &mut impl Stream, unread: bool) -> io::Result<()> {
+        let result = self.say_goodbye(stream, unread);
+        if self.slot().is_some_and(Slot::woken) {
+            return Ok(());
+        }
+        result
+    }
+
     // Half-close even with no discard budget. A peer uploading past either
     // cap may still see a reset. Successful flush never proves delivery.
-    pub(crate) fn close(&self, stream: &mut impl Stream, unread: bool) -> io::Result<()> {
+    fn say_goodbye(&self, stream: &mut impl Stream, unread: bool) -> io::Result<()> {
         self.phase(Phase::Linger);
         let shut = self.slot().is_some_and(Slot::closing);
         let (now, outer) = self.budget()?;
@@ -503,10 +514,6 @@ impl Socket<Transport> {
         self.io.output(&mut &self.stream, d, &[data])
     }
     pub fn close(&self, unread: bool) -> io::Result<()> {
-        let result = self.io.close(&mut &self.stream, unread);
-        if self.slot().woken() {
-            return Ok(());
-        }
-        result
+        self.io.close(&mut &self.stream, unread)
     }
 }
