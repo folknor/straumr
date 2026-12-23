@@ -225,7 +225,10 @@ pub(crate) fn map_request(
         (Some(a), _) => Some(a),
         (None, h) => h,
     };
-    if authority.is_some_and(|a| a.contains(&b'@')) {
+    // An http or https URI without a host is invalid (RFC 9110 section 4.2.1).
+    // HTTP/1.1 has an empty `host` for a target without an authority, so the
+    // parser below takes one.
+    if authority.is_some_and(|a| a.is_empty() || a.contains(&b'@')) {
         return Err(Malformed::Authority);
     }
     // The HTTP/1.1 rendering.
@@ -604,6 +607,24 @@ mod tests {
                     (b":scheme", b"https"),
                     (b":authority", b"u@a"),
                     (b":path", b"/"),
+                ],
+                Malformed::Authority,
+            ),
+            (
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b""),
+                    (b":path", b"/"),
+                ],
+                Malformed::Authority,
+            ),
+            (
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/"),
+                    (b"host", b""),
                 ],
                 Malformed::Authority,
             ),

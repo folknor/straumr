@@ -75,15 +75,16 @@ impl Connection<Server> {
         if self.streams.contains_key(&id) {
             return self.trailers(stream, end_stream);
         }
+        // Whatever came before it: no such stream was ever open or closed.
+        if !stream.is_client_initiated() {
+            return Err(ConnErrorKind::Protocol(Violation::BadStreamId { stream }));
+        }
         if id <= self.last_peer_stream {
-            if self.recent_resets.contains(&id) {
+            if self.recently_reset(id) {
                 self.charge_control()?;
                 return Ok(Step::Nothing);
             }
             return Err(ConnErrorKind::StreamClosed { stream });
-        }
-        if !stream.is_client_initiated() {
-            return Err(ConnErrorKind::Protocol(Violation::BadStreamId { stream }));
         }
         self.last_peer_stream = id;
         let pending = self.pending_priority.remove(&id);
@@ -95,7 +96,8 @@ impl Connection<Server> {
             // Updates for streams that can no longer open.
             self.pending_priority = self.pending_priority.split_off(&(id + 1));
         }
-        if self.streams.len() >= self.config.max_concurrent_streams as usize {
+        let held = self.streams.len() + self.closing.len();
+        if held >= self.config.max_concurrent_streams as usize {
             self.events.push_back(Queued::Rejected {
                 stream,
                 reason: Rejection::TooManyStreams,
@@ -118,6 +120,7 @@ impl Connection<Server> {
             unreleased: 0,
             send_window: i64::from(self.peer.initial_window_size),
             wants_write: false,
+            ended_at: 0,
         };
         if self.list.is_oversized() {
             // Answered here; the application never sees it.
@@ -126,6 +129,9 @@ impl Connection<Server> {
                 stream,
                 reason: Rejection::HeadersTooLarge,
             });
+            // It is charged as a reset below. To count it as a response
+            // completed too would pay for that charge, several times over.
+            let completed = self.completed;
             // Nothing here can be refused: the stream is new and the head
             // has no regular fields.
             let sent = self.send_head(
@@ -135,6 +141,7 @@ impl Connection<Server> {
                 true,
             );
             debug_assert_eq!(sent, Ok(ResponsePlan::Ended));
+            self.completed = completed;
             if !end_stream {
                 // Ask the client to stop sending the body (RFC 9113 8.1).
                 self.reset_for_peer(stream, ErrorCode::NO_ERROR, false)?;
@@ -197,7 +204,7 @@ impl Connection<Server> {
     }
 
     fn trailers(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
-        let Some(s) = self.streams.get_mut(&stream.value()) else {
+        let Some(s) = self.streams.get(&stream.value()) else {
             return Ok(Step::Nothing);
         };
         if s.peer_ended {
@@ -217,8 +224,7 @@ impl Connection<Server> {
             self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
             return Ok(Step::Nothing);
         }
-        s.peer_ended = true;
-        self.close_if_done(stream);
+        self.end_peer(stream);
         Ok(Step::Trailers(stream))
     }
 
@@ -249,13 +255,9 @@ impl Connection<Server> {
         }
         if let Some(s) = self.streams.get_mut(&stream.value()) {
             s.response = Some(framing);
-            if end_stream {
-                s.local_ended = true;
-                self.completed = self.completed.saturating_add(1);
-            }
         }
         if end_stream {
-            self.close_if_done(stream);
+            self.end_local(stream);
             Ok(ResponsePlan::Ended)
         } else if framing == ResponseFraming::Tunnel {
             Ok(ResponsePlan::Tunnel)

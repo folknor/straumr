@@ -130,7 +130,8 @@ pub enum ConnErrorKind {
     Protocol(Violation),
     /// A flow-control window went below zero or over 2^31 - 1.
     FlowControl,
-    /// `DATA` or `HEADERS` on a stream that had closed.
+    /// `DATA` or `HEADERS` on a stream that had closed, also because a later
+    /// one was opened first (RFC 9113 section 5.1.1).
     StreamClosed {
         /// The stream.
         stream: StreamId,
@@ -175,8 +176,8 @@ pub enum Violation {
         /// The stream.
         stream: StreamId,
     },
-    /// A client opened a stream with an even identifier, or one lower than
-    /// a stream it already opened.
+    /// A client opened, or gave a priority to, a stream with an even
+    /// identifier.
     BadStreamId {
         /// The stream.
         stream: StreamId,
@@ -300,8 +301,8 @@ pub enum Malformed {
     /// A `:path` that is empty or does not start with `/` (`*` is allowed
     /// for `OPTIONS`).
     Path,
-    /// An `:authority` with userinfo, or a `host` that names another
-    /// authority.
+    /// An `:authority` or `host` that is empty or has userinfo, or a `host`
+    /// that names another authority.
     Authority,
     /// Pseudo-headers in trailers.
     PseudoInTrailers,

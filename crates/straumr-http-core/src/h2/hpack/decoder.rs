@@ -12,12 +12,13 @@ use super::{HeaderField, HeaderList, HpackError, huffman, int};
 enum Src {
     /// In the block (a literal sent without Huffman coding).
     Block(Range<usize>),
-    /// In the decoder's scratch buffer (a Huffman string, or a dynamic
-    /// table name copied out before the table changes).
+    /// In the decoder's scratch buffer (a Huffman string).
     Scratch(Range<usize>),
     /// A static table name.
     Static(&'static [u8]),
-    /// A dynamic table name, used only when the table does not change.
+    /// The name of the dynamic table entry at this index. It is read before
+    /// the table changes, and never copied out: two bytes on the wire can ask
+    /// for one that fills most of the table.
     Table(usize),
 }
 
@@ -176,18 +177,7 @@ impl Decoder {
             } else if let Some(&(n, _)) = STATIC.get(name_index - 1) {
                 Src::Static(n)
             } else if name_index - 1 - STATIC_LEN < self.table.len() {
-                if index_it {
-                    // The insert may evict this entry; copy the name first.
-                    let (n, _) = self
-                        .table
-                        .get(name_index)
-                        .ok_or(HpackError::BadIndex { index: name_index })?;
-                    let start = self.scratch.len();
-                    self.scratch.extend_from_slice(n);
-                    Src::Scratch(start..self.scratch.len())
-                } else {
-                    Src::Table(name_index)
-                }
+                Src::Table(name_index)
             } else {
                 return Err(HpackError::BadIndex { index: name_index });
             };
@@ -199,12 +189,13 @@ impl Decoder {
                 sensitive,
             });
             if index_it {
-                // The name was copied out of the table above, so neither
-                // slice borrows the table while it changes.
-                table.insert(
-                    resolve(block, scratch, None, &name),
-                    resolve(block, scratch, None, &value),
-                );
+                // A value is never in the table, so neither slice borrows it
+                // while it changes.
+                let value = resolve(block, scratch, None, &value);
+                match name {
+                    Src::Table(index) => table.insert_with_name_of(index, value),
+                    _ => table.insert(resolve(block, scratch, None, &name), value),
+                }
             }
         }
         self.scratch.clear();
@@ -230,8 +221,7 @@ impl Decoder {
 }
 
 /// The bytes of a decoded string. `table` is `None` while the table is
-/// about to change; a name that is still in it was copied to the scratch
-/// buffer by then.
+/// about to change, for a string that is not in it.
 fn resolve<'a>(
     block: &'a [u8],
     scratch: &'a [u8],

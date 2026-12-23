@@ -1895,6 +1895,60 @@ fn tunnels_end_with_data_and_never_trailers() {
     assert_eq!(drain_server(&mut s), [S::Reset { stream: 1 }]);
 }
 
+/// Past the end of what the server sends, `HEADERS` are refused as on any
+/// other stream that is half closed.
+#[test]
+fn headers_after_the_end_of_a_tunnel_are_on_a_closed_stream() {
+    let (mut c, mut s) = pair(Config::new());
+    let id = c.send_request(&tunnel_request(), false).unwrap();
+    pump(&mut c, &mut s);
+    assert_eq!(
+        s.send_headers(id, crate::status::OK, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
+    pump(&mut c, &mut s);
+    let events = headers(
+        &mut c,
+        &mut Encoder::new(4096),
+        id.value(),
+        &[(b"x", b"1")],
+        true,
+    );
+    assert_eq!(
+        events,
+        [C::Reset {
+            stream: 1,
+            cause: ResetCause::Local(ErrorCode::STREAM_CLOSED),
+            unprocessed: false
+        }]
+    );
+}
+
+/// A client completes a response when it has read it, so a connection that
+/// has served it well survives a bad one now and then.
+#[test]
+fn bad_responses_weigh_against_the_good_ones() {
+    let bad_until_an_error = |good: u32| {
+        let mut c = client_with_stream("GET");
+        let mut enc = Encoder::new(4096);
+        for i in 0..1200u32 {
+            let stream = c.send_request(&get("/"), true).unwrap().value();
+            let status: &[u8] = if i % (good + 1) < good { b"204" } else { b"20" };
+            let events = headers(&mut c, &mut enc, stream, &[(b":status", status)], true);
+            if let Some(C::Error(e)) = events.last() {
+                return Some((i, *e));
+            }
+            c.consume_output(c.output().len());
+        }
+        None
+    };
+    assert_eq!(bad_until_an_error(3), None);
+    assert_eq!(
+        bad_until_an_error(0),
+        Some((200, ConnErrorKind::RapidReset))
+    );
+}
+
 #[test]
 fn shutdown_still_requires_the_first_settings() {
     let mut c = ClientConn::new(Config::new());

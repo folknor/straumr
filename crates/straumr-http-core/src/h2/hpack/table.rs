@@ -1,15 +1,23 @@
 //! The HPACK dynamic table (RFC 7541 section 2.3.2 and 4).
 //!
-//! Entries live back to back in one byte buffer, oldest first; evicting
-//! moves the start forward. When an insert would run past twice the table's
-//! maximum size, the live entries move to the front, so the buffer never
-//! grows past that and an insert never allocates once the buffer has
-//! reached it. Each move copies at most the maximum size and happens at most
+//! The text of the entries lives in one byte buffer, which only grows at its
+//! end. An entry whose name was taken from another entry points at that name
+//! and does not copy it: two bytes on the wire can add an entry whose name
+//! fills most of the table, over and over, and that must not cost a copy each
+//! time. Evicting an entry leaves its text where it is, since a newer one may
+//! still point at it.
+//!
+//! When an insert would run past twice the table's maximum size, the text of
+//! the live entries is written out again, each with a name of its own, and
+//! what was before it goes. Every entry counts its whole name towards the
+//! table's size, so this copies at most the maximum size. It happens at most
 //! once per maximum size of inserted bytes: at most one byte moved per byte
-//! inserted.
+//! inserted. In that moment the buffer holds up to three times the maximum
+//! size, and an insert never allocates once it has reached that.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::tables::{STATIC, static_names};
 
@@ -19,17 +27,29 @@ pub(crate) const ENTRY_OVERHEAD: usize = 32;
 /// The number of static table entries.
 pub(crate) const STATIC_LEN: usize = STATIC.len();
 
+/// A stretch of [`Table::bytes`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Text {
+    at: usize,
+    len: usize,
+}
+
+impl Text {
+    const fn range(self) -> Range<usize> {
+        self.at..self.at + self.len
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Entry {
-    /// Where the name starts in `bytes`, before `base` is subtracted.
-    at: usize,
-    name: usize,
-    value: usize,
+    /// Other entries can have the same bytes for their name.
+    name: Text,
+    value: Text,
 }
 
 impl Entry {
     const fn size(&self) -> usize {
-        self.name + self.value + ENTRY_OVERHEAD
+        self.name.len + self.value.len + ENTRY_OVERHEAD
     }
 }
 
@@ -38,16 +58,11 @@ pub(crate) struct Table {
     bytes: Vec<u8>,
     /// Entries, newest first.
     entries: VecDeque<Entry>,
-    /// What `Entry::at` values are offset by: bytes dropped from the front
-    /// of `bytes` since the offsets were taken. This lifetime byte count
-    /// can wrap on a long connection. Positions are modular, and each
-    /// live offset relative to the base fits within the buffer.
-    base: usize,
     size: usize,
     max: usize,
 }
 
-/// Shows counts. `bytes` also holds what was evicted and not yet overwritten.
+/// Shows counts. `bytes` also holds what was evicted and not yet dropped.
 impl core::fmt::Debug for Table {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Table")
@@ -78,6 +93,12 @@ impl Table {
         self.entries.len()
     }
 
+    /// The dynamic entry at HPACK index `index`.
+    fn entry(&self, index: usize) -> Option<Entry> {
+        let at = index.checked_sub(1 + STATIC_LEN)?;
+        self.entries.get(at).copied()
+    }
+
     /// The entry at HPACK index `index` (1-based, static entries first).
     pub(crate) fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
         if index == 0 {
@@ -86,10 +107,9 @@ impl Table {
         if let Some(&(n, v)) = STATIC.get(index - 1) {
             return Some((n, v));
         }
-        let e = self.entries.get(index - 1 - STATIC_LEN)?;
-        let at = e.at.wrapping_sub(self.base);
-        let name = self.bytes.get(at..at + e.name)?;
-        let value = self.bytes.get(at + e.name..at + e.name + e.value)?;
+        let e = self.entry(index)?;
+        let name = self.bytes.get(e.name.range())?;
+        let value = self.bytes.get(e.value.range())?;
         Some((name, value))
     }
 
@@ -97,8 +117,10 @@ impl Table {
     pub(crate) fn set_max(&mut self, max: usize) {
         self.max = max;
         self.evict_to(max);
+        self.clear_if_empty();
     }
 
+    /// Evicts the oldest entries. Their text stays in the buffer.
     fn evict_to(&mut self, limit: usize) {
         while self.size > limit {
             match self.entries.pop_back() {
@@ -109,46 +131,97 @@ impl Table {
                 }
             }
         }
+    }
+
+    fn clear_if_empty(&mut self) {
         if self.entries.is_empty() {
             self.bytes.clear();
-            self.base = 0;
         }
     }
 
     /// Adds an entry, evicting the oldest ones to make room. An entry larger
     /// than the maximum empties the table and is not added (section 4.4).
     pub(crate) fn insert(&mut self, name: &[u8], value: &[u8]) {
-        let size = name.len() + value.len() + ENTRY_OVERHEAD;
-        if size > self.max {
-            self.evict_to(0);
+        let len = name.len() + value.len();
+        if !self.evict_for(len + ENTRY_OVERHEAD) {
             return;
         }
-        self.evict_to(self.max - size);
-        let len = name.len() + value.len();
-        if self.bytes.len() + len > self.max.saturating_mul(2) {
-            self.compact();
+        self.clear_if_empty();
+        if self.crowded(len) {
+            let _ = self.compact(Text::default());
         }
-        let at = self.base.wrapping_add(self.bytes.len());
-        self.bytes.extend_from_slice(name);
-        self.bytes.extend_from_slice(value);
-        self.entries.push_front(Entry {
-            at,
-            name: name.len(),
-            value: value.len(),
-        });
-        self.size += size;
+        let name = self.append(name);
+        self.push(name, value);
     }
 
-    /// Moves the live entries to the front of the buffer.
-    fn compact(&mut self) {
-        let Some(oldest) = self.entries.back() else {
-            self.bytes.clear();
-            self.base = 0;
+    /// As [`insert`](Self::insert), with the name of the dynamic entry at
+    /// HPACK index `index`, which the insert itself may evict (section 4.4).
+    /// Costs the length of the value, not that of the name.
+    pub(crate) fn insert_with_name_of(&mut self, index: usize, value: &[u8]) {
+        let Some(Entry { mut name, .. }) = self.entry(index) else {
             return;
         };
-        let start = oldest.at.wrapping_sub(self.base);
-        let _ = self.bytes.drain(..start);
-        self.base = oldest.at;
+        if !self.evict_for(name.len + value.len() + ENTRY_OVERHEAD) {
+            return;
+        }
+        if self.crowded(value.len()) {
+            name = self.compact(name);
+        }
+        self.push(name, value);
+    }
+
+    /// Makes room in the table for an entry of `size`; false when none can.
+    fn evict_for(&mut self, size: usize) -> bool {
+        if let Some(rest) = self.max.checked_sub(size) {
+            self.evict_to(rest);
+            true
+        } else {
+            self.evict_to(0);
+            self.clear_if_empty();
+            false
+        }
+    }
+
+    /// Whether `len` more bytes would take the buffer over its bound.
+    fn crowded(&self, len: usize) -> bool {
+        self.bytes.len() + len > self.max.saturating_mul(2)
+    }
+
+    fn append(&mut self, text: &[u8]) -> Text {
+        let at = self.bytes.len();
+        self.bytes.extend_from_slice(text);
+        Text {
+            at,
+            len: text.len(),
+        }
+    }
+
+    /// Adds an entry that there is room for, and whose name is in the buffer.
+    fn push(&mut self, name: Text, value: &[u8]) {
+        let value = self.append(value);
+        let entry = Entry { name, value };
+        self.size += entry.size();
+        self.entries.push_front(entry);
+    }
+
+    /// Drops all text that neither a live entry nor `name` needs. Returns
+    /// where the text of `name` is then.
+    fn compact(&mut self, name: Text) -> Text {
+        /// Writes `text` out again, and returns where it is once the first
+        /// `old` bytes are gone.
+        fn again(bytes: &mut Vec<u8>, old: usize, text: Text) -> Text {
+            let at = bytes.len() - old;
+            bytes.extend_from_within(text.range());
+            Text { at, len: text.len }
+        }
+        let old = self.bytes.len();
+        for entry in &mut self.entries {
+            entry.name = again(&mut self.bytes, old, entry.name);
+            entry.value = again(&mut self.bytes, old, entry.value);
+        }
+        let name = again(&mut self.bytes, old, name);
+        let _ = self.bytes.drain(..old);
+        name
     }
 
     /// Finds an entry: `(index, true)` for an exact match, `(index, false)`
@@ -217,6 +290,10 @@ mod tests {
         // Exactly the maximum fits.
         t.insert(&[b'x'; 32], b"");
         assert_eq!(t.size(), 64);
+        // The name of an entry with a value that is too long for both.
+        t.insert_with_name_of(62, b"y");
+        assert_eq!((t.len(), t.size()), (0, 0));
+        assert!(t.bytes.is_empty());
     }
 
     #[test]
@@ -233,19 +310,51 @@ mod tests {
         }
     }
 
+    /// A name from the table is not copied, however often it is used, and the
+    /// entry it came from can go.
     #[test]
-    fn live_offsets_survive_a_lifetime_counter_wrap() {
-        let mut t = Table::new(80);
-        t.insert(b"key", b"a");
-        // The same live entry after many compactions on a 32-bit host.
-        t.base = usize::MAX - 1;
-        t.entries[0].at = t.base;
-        t.insert(b"key", b"b");
-        assert_eq!(t.get(63), Some((&b"key"[..], &b"a"[..])));
-        assert_eq!(t.get(62), Some((&b"key"[..], &b"b"[..])));
-        t.insert(b"key", b"c");
-        t.compact();
-        assert_eq!(t.get(63), Some((&b"key"[..], &b"b"[..])));
+    fn a_name_from_the_table_costs_nothing_to_use_again() {
+        let mut t = Table::new(4096);
+        let name = [b'n'; 4000];
+        t.insert(&name, b"");
+        for _ in 0..10_000 {
+            t.insert_with_name_of(62, b"");
+            assert_eq!((t.len(), t.bytes.len()), (1, name.len()));
+        }
+        assert_eq!(t.get(62), Some((&name[..], &b""[..])));
+    }
+
+    /// Against a plain list of entries, with names taken from every place in
+    /// the table, those the insert evicts included, over many compactions.
+    #[test]
+    fn shared_names_survive_eviction_and_compaction() {
+        let max = 300;
+        let mut t = Table::new(max);
+        let mut model: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 0..5_000usize {
+            let value = vec![b'a' + u8::try_from(i % 26).unwrap(); i % 23];
+            let name = if model.is_empty() || i % 7 == 0 {
+                let name = vec![b'A' + u8::try_from(i % 26).unwrap(); 1 + i % 60];
+                t.insert(&name, &value);
+                name
+            } else {
+                let from = i % model.len();
+                let name = model[from].0.clone();
+                t.insert_with_name_of(62 + from, &value);
+                name
+            };
+            model.insert(0, (name, value));
+            let mut size = 0;
+            model.retain(|(name, value)| {
+                size += name.len() + value.len() + ENTRY_OVERHEAD;
+                size <= max
+            });
+            assert_eq!(t.len(), model.len(), "{i}");
+            assert!(t.bytes.len() <= 2 * max, "{i}: {}", t.bytes.len());
+            for (at, (name, value)) in model.iter().enumerate() {
+                assert_eq!(t.get(62 + at), Some((&name[..], &value[..])), "{i}");
+            }
+        }
     }
 
     #[test]

@@ -729,6 +729,8 @@ fn test_stream_cap_refuses_and_keeps_hpack_in_step() {
         conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], true),
         Ok(ResponsePlan::Ended)
     );
+    // Only now does the client know that the slot is free.
+    assert_eq!(reader.read(&mut conn).len(), 1);
     let mut c2 = Client::bare();
     c2.enc = core::mem::replace(&mut c.enc, Encoder::new(0));
     c2.headers(
@@ -2213,6 +2215,270 @@ fn an_increased_header_table_limit_takes_effect_on_ack() {
             ));
         }
     }
+}
+
+/// The output takes one byte at a time, and each stream has always more.
+#[test]
+fn a_stream_that_is_always_ready_leaves_the_others_their_turn() {
+    let (mut conn, mut reader) = open(Config::new().max_output(10));
+    let mut c = Client::bare();
+    run(&mut conn, &c.get(1, "/a").get(3, "/b").get(5, "/c").take());
+    for id in [1, 3, 5] {
+        assert_eq!(
+            conn.send_headers(sid(id), crate::status::OK, &[], false),
+            Ok(ResponsePlan::Body)
+        );
+        assert_eq!(conn.send_data(sid(id), b"xy", false), Ok(0));
+    }
+    let mut turns = vec![];
+    for _ in 0..6 {
+        reader.read(&mut conn);
+        let Some(Event::Writable { stream }) = conn.poll().unwrap() else {
+            panic!("no stream can write")
+        };
+        assert_eq!(conn.send_data(stream, b"xy", false), Ok(1));
+        turns.push(stream.value());
+    }
+    assert_eq!(turns, [1, 3, 5, 1, 3, 5]);
+}
+
+/// Nobody opens an even stream here, so none is ever closed either, whatever
+/// the client opened after it.
+#[test]
+fn a_frame_on_an_even_stream_is_on_an_idle_one() {
+    let idle = |kind| {
+        ConnErrorKind::Protocol(Violation::IdleStream {
+            kind,
+            stream: sid(2),
+        })
+    };
+    let cases = [
+        (
+            Frame::Data {
+                stream: sid(2),
+                end_stream: false,
+                data: b"x",
+                padding: None,
+            },
+            idle(frame::FrameType::DATA),
+        ),
+        (
+            Frame::RstStream {
+                stream: sid(2),
+                code: ErrorCode::CANCEL,
+            },
+            idle(frame::FrameType::RST_STREAM),
+        ),
+        (
+            Frame::WindowUpdate {
+                stream: sid(2),
+                increment: 1,
+            },
+            idle(frame::FrameType::WINDOW_UPDATE),
+        ),
+    ];
+    for (frame, want) in cases {
+        let (mut conn, _) = open(Config::new());
+        let wire = Client::bare().get(3, "/").frame(&frame).take();
+        assert_eq!(run(&mut conn, &wire).last(), Some(&Ev::Error(want)));
+    }
+    let (mut conn, _) = open(Config::new());
+    let wire = Client::bare().get(3, "/").get(2, "/").take();
+    let even = Violation::BadStreamId { stream: sid(2) };
+    assert_eq!(
+        run(&mut conn, &wire).last(),
+        Some(&Ev::Error(ConnErrorKind::Protocol(even)))
+    );
+}
+
+/// `RST_STREAM` must not go out for a stream that was never opened, and a
+/// client that gets one ends the connection.
+#[test]
+fn a_bad_priority_on_an_idle_stream_ends_the_connection() {
+    for (payload, want) in [
+        (
+            &[0u8, 0, 0, 7, 0][..],
+            FrameError::SelfDependency { stream: sid(7) },
+        ),
+        (
+            &[0u8, 0, 0, 0][..],
+            FrameError::BadLength {
+                kind: frame::FrameType::PRIORITY,
+                len: 4,
+            },
+        ),
+    ] {
+        let mut wire = vec![0, 0, u8::try_from(payload.len()).unwrap(), 2, 0, 0, 0, 0, 7];
+        wire.extend_from_slice(payload);
+        let (mut conn, mut reader) = open(Config::new());
+        assert_eq!(
+            run(&mut conn, &wire),
+            [Ev::Error(ConnErrorKind::Frame(want))]
+        );
+        let code = want.code();
+        assert_eq!(reader.read(&mut conn), [Out::GoAway { last: 0, code }]);
+
+        // On an open stream it is an error of that stream alone.
+        let (mut conn, mut reader) = open(Config::new());
+        let evs = run(&mut conn, &Client::bare().get(7, "/").take());
+        assert_eq!(evs.len(), 1);
+        assert_eq!(
+            run(&mut conn, &wire),
+            [Ev::Reset {
+                stream: 7,
+                cause: ResetCause::Local(code),
+                unprocessed: false
+            }]
+        );
+        assert_eq!(reader.read(&mut conn), [Out::Rst { stream: 7, code }]);
+    }
+}
+
+#[test]
+fn data_on_its_way_when_its_stream_is_reset_is_no_flood() {
+    let (mut conn, _) = open(Config::new().stream_window(65_535));
+    let mut c = Client::bare();
+    run(&mut conn, &c.post(1, &[]).take());
+    conn.reset(sid(1), ErrorCode::CANCEL);
+    // More frames than there is credit for, and then the rest of the window.
+    let wire = c.data(1, b"x", false).take().repeat(2000);
+    assert!(run(&mut conn, &wire).is_empty());
+    for _ in 0..3 {
+        c.data(1, &[0; 16_384], false);
+    }
+    let left = vec![0u8; 65_535 - 2000 - 3 * 16_384];
+    assert!(run(&mut conn, &c.data(1, &left, false).take()).is_empty());
+    // Past it the client is at fault.
+    let wire = c.data(1, b"x", false).take().repeat(1001);
+    assert_eq!(
+        run(&mut conn, &wire),
+        [Ev::Error(ConnErrorKind::ControlFlood)]
+    );
+}
+
+/// The output never runs empty here, as during a long download.
+#[test]
+fn an_answer_that_was_read_no_longer_counts() {
+    let config = Config::new()
+        .control_budget(u32::MAX, u32::MAX)
+        .max_unread_answers(2);
+    let (mut conn, _) = open(config);
+    let ping = Client::bare()
+        .frame(&Frame::Ping {
+            ack: false,
+            payload: [0; 8],
+        })
+        .take();
+    assert!(run(&mut conn, &ping.repeat(2)).is_empty());
+    for _ in 0..10 {
+        conn.consume_output(ping.len());
+        assert!(run(&mut conn, &ping).is_empty());
+        assert_eq!(conn.output().len(), 2 * ping.len());
+    }
+    // Not quite read.
+    conn.consume_output(ping.len() - 1);
+    assert_eq!(
+        run(&mut conn, &ping),
+        [Ev::Error(ConnErrorKind::OutputBacklog)]
+    );
+}
+
+/// A client that sends requests and reads no response, which each end their
+/// stream at once. It can wait for that end or give each stream up itself.
+#[test]
+fn test_attack_requests_without_reading() {
+    let attack = |give_up: bool| {
+        let (mut conn, _) = open(Config::new());
+        let mut c = Client::bare();
+        for i in 0..20_000u32 {
+            let id = 2 * i + 1;
+            let evs = run(&mut conn, &c.get(id, "/").take());
+            if let Some(Ev::Error(e)) = evs.last() {
+                return (*e, conn.output().len());
+            }
+            if conn.open_streams() == 1 {
+                assert_eq!(
+                    conn.send_headers(sid(id), crate::status::NO_CONTENT, &[], true),
+                    Ok(ResponsePlan::Ended)
+                );
+            }
+            if give_up {
+                c.frame(&Frame::RstStream {
+                    stream: sid(id),
+                    code: ErrorCode::CANCEL,
+                });
+            }
+        }
+        panic!("the output grew to {}", conn.output().len())
+    };
+    let (error, out) = attack(false);
+    assert_eq!(error, ConnErrorKind::RapidReset);
+    assert!(out < 20_000, "{out}");
+    let (error, out) = attack(true);
+    assert_eq!(error, ConnErrorKind::OutputBacklog);
+    assert!(out < 20_000, "{out}");
+}
+
+/// The client counts a stream until it reads its end or resets it, and so
+/// does the server.
+#[test]
+fn a_slot_is_free_once_the_client_can_know_it() {
+    let (mut conn, mut reader) = open(Config::new().max_concurrent_streams(1));
+    let mut c = Client::bare();
+    let refused = |stream| {
+        [Ev::Rejected {
+            stream,
+            reason: Rejection::TooManyStreams,
+        }]
+    };
+    let request = |stream| {
+        [Ev::Request {
+            stream,
+            path: "/".into(),
+            end: true,
+        }]
+    };
+    let answer = |conn: &mut ServerConn, id| {
+        assert_eq!(
+            conn.send_headers(sid(id), crate::status::NO_CONTENT, &[], true),
+            Ok(ResponsePlan::Ended)
+        );
+        assert_eq!(conn.open_streams(), 0);
+    };
+    assert_eq!(run(&mut conn, &c.get(1, "/").take()), request(1));
+    answer(&mut conn, 1);
+    assert_eq!(run(&mut conn, &c.get(3, "/").take()), refused(3));
+    reader.read(&mut conn);
+    assert_eq!(run(&mut conn, &c.get(5, "/").take()), request(5));
+    answer(&mut conn, 5);
+    c.frame(&Frame::RstStream {
+        stream: sid(5),
+        code: ErrorCode::CANCEL,
+    });
+    assert_eq!(run(&mut conn, &c.get(7, "/").take()), request(7));
+    // Also where this side gave the stream up.
+    conn.reset(sid(7), ErrorCode::CANCEL);
+    assert_eq!(run(&mut conn, &c.get(9, "/").take()), refused(9));
+    reader.read(&mut conn);
+    assert_eq!(run(&mut conn, &c.get(11, "/").take()), request(11));
+}
+
+/// The connection's own `431` earns the client nothing: it is charged as a
+/// reset, and is no response completed.
+#[test]
+fn test_attack_oversized_requests() {
+    let (mut conn, _) = open(Config::new().max_header_list_size(50));
+    let mut c = Client::bare();
+    let mut evs = vec![];
+    for i in 0..1000u32 {
+        evs.extend(run(&mut conn, &c.get(2 * i + 1, "/").take()));
+        conn.consume_output(conn.output().len());
+        if matches!(evs.last(), Some(Ev::Error(_))) {
+            break;
+        }
+    }
+    assert_eq!(evs.pop(), Some(Ev::Error(ConnErrorKind::RapidReset)));
+    assert_eq!(evs.len(), 200);
 }
 
 #[test]

@@ -241,6 +241,23 @@ fn test_indexed_name_from_the_dynamic_table_survives_its_eviction() {
     assert_eq!(table_of(&d), [(b"name".to_vec(), b"wxyz".to_vec())]);
 }
 
+/// Two bytes add an entry named as the one before it, which they evict. The
+/// table's own tests show that this copies no name.
+#[test]
+fn a_block_can_use_a_long_name_over_and_over() {
+    let mut block = vec![0x40];
+    int::encode(4000, 7, 0, &mut block);
+    block.resize(block.len() + 4000, b'n');
+    block.push(0);
+    block.extend_from_slice(&b"\x7e\x00".repeat(10_000));
+    let mut d = Decoder::new(4096);
+    let mut list = HeaderList::new(16 * 1024);
+    d.decode(&block, &mut list).unwrap();
+    assert!(list.is_oversized());
+    assert_eq!(list.size(), 10_001 * 4032);
+    assert_eq!(table_of(&d), [(vec![b'n'; 4000], vec![])]);
+}
+
 #[test]
 fn test_encoder_never_indexes_credentials() {
     let mut enc = Encoder::new(4096);

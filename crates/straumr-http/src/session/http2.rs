@@ -3,6 +3,7 @@ use super::*;
 use straumr_http_core::h2::{
     ErrorCode,
     conn::{self, Event, ResetCause},
+    frame::DEFAULT_MAX_FRAME_SIZE,
     hpack::HeaderField,
 };
 
@@ -10,6 +11,10 @@ use straumr_http_core::h2::{
 /// list size a peer is still told of a list that is too long, by a reset of its
 /// stream and not of the connection.
 const FIELD_BLOCK: u32 = 64 * 1024;
+
+/// `CONTINUATION` frames of one response head beyond those that full frames
+/// would take.
+const SPARE_CONTINUATIONS: u32 = 32;
 
 pub(super) struct H2Engine {
     conn: conn::ClientConn,
@@ -24,6 +29,12 @@ pub(super) struct H2Engine {
 
 impl H2Engine {
     pub(super) fn new(cfg: &Config, now: Instant) -> Self {
+        // The field blocks are bounded before they are decoded too. That must
+        // not refuse what the setting allows, by its bytes or by the frames
+        // they take, which a peer can fill to 16 KiB each. What comes on top
+        // of those is what the engine allows by itself.
+        let block = FIELD_BLOCK.max(cfg.limits.h2_response_header_list_size);
+        let frames = SPARE_CONTINUATIONS + block / DEFAULT_MAX_FRAME_SIZE;
         Self {
             conn: conn::ClientConn::new(
                 conn::Config::new()
@@ -32,9 +43,8 @@ impl H2Engine {
                     .adaptive_window(true)
                     .max_interim(cfg.limits.interim)
                     .max_header_list_size(cfg.limits.h2_response_header_list_size)
-                    // The field blocks are bounded before they are decoded too.
-                    // That must not refuse what the setting allows.
-                    .max_header_block(FIELD_BLOCK.max(cfg.limits.h2_response_header_list_size)),
+                    .max_header_block(block)
+                    .max_continuations(frames),
             ),
             limit: cfg.limits.h2_streams,
             quiet: now,
@@ -586,6 +596,71 @@ mod tests {
             let kept = HeaderValue::from_static("kept");
             assert_eq!(seen, [(1, None), (3, Some(kept))]);
         }
+    }
+
+    /// What the list size allows arrives, however many frames it takes.
+    #[test]
+    fn a_long_head_within_its_limit_is_taken() {
+        let now = Instant::now();
+        let mut cfg = Config::default();
+        cfg.limits.h2_response_header_list_size = 1 << 20;
+        let mut engine = H2Engine::new(&cfg, now);
+        let request = Request::get("https://example.com/").unwrap();
+        let host = OriginHost::from_url(request.url.clone()).unwrap();
+        engine.begin(&request, host.authority()).unwrap();
+
+        // Huffman coding would make this longer, so it goes out as it is.
+        let value = vec![b'~'; 900_000];
+        let mut block = Vec::new();
+        Encoder::new(4096).encode(
+            [
+                HeaderField::new(b":status", b"200"),
+                HeaderField::new(b"a", &value),
+            ],
+            &mut block,
+        );
+        let mut wire = Vec::new();
+        frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+        let stream = StreamId::new(1).unwrap();
+        let parts: Vec<_> = block.chunks(16_384).collect();
+        assert!(parts.len() > 50);
+        for (at, fragment) in parts.iter().enumerate() {
+            let end_headers = at + 1 == parts.len();
+            let frame = if at == 0 {
+                Frame::Headers {
+                    stream,
+                    end_stream: true,
+                    end_headers,
+                    priority: None,
+                    fragment,
+                    padding: None,
+                }
+            } else {
+                Frame::Continuation {
+                    stream,
+                    end_headers,
+                    fragment,
+                }
+            };
+            frame::encode(&frame, 16_384, &mut wire).unwrap();
+        }
+        let mut length = None;
+        let mut rest = &wire[..];
+        while !rest.is_empty() {
+            let n = engine.feed(rest, false, now).unwrap();
+            rest = &rest[n..];
+            loop {
+                match engine.poll(false, &mut |_| {}).unwrap() {
+                    Step::NeedInput => break,
+                    Step::Exchange(_, ExchangeEvent::Head { headers, .. }) => {
+                        length = Some(headers["a"].len());
+                    }
+                    Step::Exchange(_, ExchangeEvent::Failed { error, .. }) => panic!("{error:?}"),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(length, Some(value.len()));
     }
 
     #[test]

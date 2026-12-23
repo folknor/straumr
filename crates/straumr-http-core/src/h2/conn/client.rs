@@ -38,7 +38,7 @@ impl Connection<Client> {
     fn response_block(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
         let id = stream.value();
         let Some(s) = self.streams.get_mut(&id) else {
-            if self.recent_resets.contains(&id) {
+            if self.recently_reset(id) {
                 self.charge_control()?;
                 return Ok(Step::Nothing);
             }
@@ -73,10 +73,7 @@ impl Connection<Client> {
             if let Err(m) = fields::check_trailers(&self.list) {
                 return reject(self, Rejection::Malformed(m));
             }
-            if let Some(s) = self.streams.get_mut(&id) {
-                s.peer_ended = true;
-            }
-            self.close_if_done(stream);
+            self.end_peer(stream);
             return Ok(Step::Trailers(stream));
         }
         let (status, framing) = match fields::check_response(&self.list, s.method) {
@@ -105,9 +102,10 @@ impl Connection<Client> {
         self.record_work();
         if let Some(s) = self.streams.get_mut(&id) {
             s.response = Some(framing);
-            s.peer_ended = end_stream;
         }
-        self.close_if_done(stream);
+        if end_stream {
+            self.end_peer(stream);
+        }
         Ok(Step::Response {
             stream,
             status,
@@ -219,6 +217,7 @@ impl Connection<Client> {
             unreleased: 0,
             send_window: i64::from(self.peer.initial_window_size),
             wants_write: false,
+            ended_at: 0,
         };
         let _ = self.streams.insert(stream.value(), s);
         Ok(stream)
