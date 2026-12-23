@@ -53,6 +53,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_http::ResumeError>();
     error::<straumr_http::tls::PolicyBesideFactory>();
     error::<straumr_http::tls::UnofferedProtocol>();
+    error::<straumr_http::tls::WrongServerName>();
 
     error::<straumr_proxy::Error>();
     error::<straumr_proxy::ConnectError>();

@@ -65,7 +65,9 @@ impl<'a> Known<'a> {
             tls::Error,
             tls::ConfigError,
             crate::socket::DialError,
+            crate::tls::PolicyBesideFactory,
             crate::tls::UnofferedProtocol,
+            crate::tls::WrongServerName,
         );
         #[cfg(any(feature = "native-roots", feature = "system-trust"))]
         plain!(straumr_tls::RootsError);
@@ -115,6 +117,15 @@ mod tests {
         }
         let known = io::Error::new(io::ErrorKind::InvalidData, tls::Error::BadRecordMac);
         assert!(format!("{:?}", SafeDebug(&known)).contains("BadRecordMac"));
+        use crate::tls::{PolicyBesideFactory, UnofferedProtocol, WrongServerName};
+        for (known, name) in [
+            (io::Error::other(PolicyBesideFactory), "BesideFactory"),
+            (io::Error::other(UnofferedProtocol), "UnofferedProtocol"),
+            (io::Error::other(WrongServerName), "WrongServerName"),
+        ] {
+            let shown = format!("{:?}", SafeDebug(&known));
+            assert!(shown.contains(name), "{shown}");
+        }
         let system = io::Error::from_raw_os_error(2);
         assert_eq!(
             format!("{:?}", SafeDebug(&system)),

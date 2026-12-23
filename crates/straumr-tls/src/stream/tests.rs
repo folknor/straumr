@@ -1326,6 +1326,29 @@ mod sides {
         }
     }
 
+    /// The transport puts a read off between any two parts of what it has, as
+    /// Tokio does to a task that has used its share of a turn.
+    #[test]
+    fn a_read_that_is_put_off_again_after_a_failed_write_is_not_the_end() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        s.get_mut().full = ErrorKind::BrokenPipe;
+        room(&mut s, 0);
+        assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+        for _ in 0..3 {
+            tasks.woken();
+            assert!(tasks.read(&mut s).is_pending());
+            assert!(tasks.woken().0);
+            s.get_mut().say(b"part");
+            assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+        }
+        // Nothing comes any more, and one turn is all there is for that.
+        assert!(tasks.read(&mut s).is_pending());
+        assert!(tasks.woken().0);
+        for _ in 0..2 {
+            assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+        }
+    }
+
     #[test]
     fn an_async_read_that_failed_stays_failed() {
         let (tasks, mut s) = (Tasks::new(), open(TLS13));

@@ -93,7 +93,8 @@ impl TlsPolicy {
         Self::of(Source::Unchecked)
     }
     /// Build the configuration for a server name and the ALPN protocols to
-    /// offer. Use this for a client identity or another verifier. What it returns has a
+    /// offer. Use this for a client identity or another verifier. What it returns has to
+    /// name that server, or it is refused with [`WrongServerName`] before a dial. It has a
     /// [`ClientPolicy`] of its own, so [`with_client_policy`](Self::with_client_policy) does
     /// not go with this. The closure
     /// runs on the executor, where no timeout can interrupt it, so it must not

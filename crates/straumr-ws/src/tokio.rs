@@ -72,8 +72,9 @@
 //! read may never leave, and the deadline ends the wait for it.
 //!
 //! A stream that cannot be written may still hold what the peer said, and why
-//! it left. Receiving gives the reactor one more turn on the first pending
-//! read after a write failure, then reports the failure after any ready input.
+//! it left. After a write failure, receiving gives the reactor one more turn when
+//! a read finds nothing, and again after each input that came. Then it reports the
+//! failure.
 //!
 //! If the stream or the clock panics, the panic goes on in the call that ran into
 //! it, and the connection is over. The other half is woken and gets an
@@ -426,6 +427,8 @@ struct Core<S> {
     /// The stream says that it is shut down: the peer closed first. TLS can
     /// mean its goodbye by that, and then its flush says so too.
     shut_already: bool,
+    /// A pending read after a failed write has given the reactor a turn, and
+    /// nothing was read since.
     retried_read: bool,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
     panicked: bool,
@@ -590,12 +593,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         };
         match result {
             Poll::Ready(Ok(())) if n == 0 => ReadFeedback::Eof,
-            Poll::Ready(Ok(())) => ReadFeedback::Bytes(n),
+            Poll::Ready(Ok(())) => {
+                self.retried_read = false;
+                ReadFeedback::Bytes(n)
+            }
             Poll::Ready(Err(e)) => ReadFeedback::Failed(e),
             Poll::Pending if again => ReadFeedback::Yielded,
             Poll::Pending if !self.retried_read && self.driver.write_failure().is_some() => {
                 // The write can fail before the reactor learns of a Close
-                // already in the socket. Do not wait for a socket wake.
+                // already in the socket. Do not wait for a socket wake, and
+                // do this once until something is read, so that it ends.
                 self.retried_read = true;
                 if std::pin::pin!(::tokio::task::yield_now())
                     .poll(turn.cx)

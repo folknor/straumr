@@ -1852,6 +1852,8 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             match read {
                 Some(Poll::Ready(Ok(0))) => return Poll::Ready(s.ended(now)),
                 Some(Poll::Ready(Ok(n))) => {
+                    // What lies behind it can be put off like the first of it.
+                    retried_read = false;
                     if let Err(error) = s.received(&buf[..n], now) {
                         // What failed first is what the exchanges are told, and
                         // the other can be from a hook of a forward proxy.
@@ -1873,6 +1875,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 Some(Poll::Pending) => {
                     // A write error can arrive before the reactor reports
                     // the peer's reply. TLS can itself be yielding here.
+                    // Once until something is read, so that this ends.
                     if s.dead.is_some() && !retried_read {
                         retried_read = true;
                         #[cfg(feature = "tokio")]
@@ -3380,9 +3383,28 @@ mod tests {
         p.script.0.lock().unwrap().breaks = Some(Vec::new());
         assert!(p.turn());
         assert!(p.script.0.lock().unwrap().broke);
-        p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+        p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nn");
+        // The rest of it gets a turn too.
+        assert!(p.turn());
+        p.push(b"o");
         p.run();
-        assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
+        let (head, mut reader) = call.answer().unwrap();
+        assert_eq!(head.status.as_u16(), 413);
+        assert_eq!(take(&mut reader, 2).unwrap(), b"no");
+        assert_eq!(read(reader).1.unwrap(), 0);
+
+        // An answer that does not go on ends after one turn without anything.
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.script.0.lock().unwrap().breaks = Some(Vec::new());
+        assert!(p.turn());
+        p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nn");
+        assert!(p.turn());
+        assert!(!p.turn());
+        assert!(p.done);
+        let (_, mut reader) = call.answer().unwrap();
+        assert_eq!(take(&mut reader, 1).unwrap(), b"n");
+        let error = take(&mut reader, 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Transport);
     }
 
     #[test]

@@ -1617,6 +1617,20 @@ async fn test_async_failed_send_does_not_hide_the_peers_close() {
     let failed = once(pin!(ws.recv())).await;
     assert!(matches!(failed, Poll::Ready(Some(Err(Error::Io(_))))));
     assert!(ws.recv().await.is_none());
+
+    // What came of a turn is followed by another one, for the rest of it.
+    let stream = Eager::default();
+    stream.set(|s| s.fail_write = true);
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    assert!(matches!(ws.send("x").await, Err(Error::Io(_))));
+    assert!(once(pin!(ws.recv())).await.is_pending());
+    let mut close = client_frame(0x8, true, &close_payload(1000, ""));
+    let rest = close.split_off(3);
+    stream.set(|s| s.input = close);
+    assert!(once(pin!(ws.recv())).await.is_pending());
+    stream.set(|s| s.input = rest);
+    assert_eq!(next(&mut ws).await, normal());
+    assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
 }
 
 #[tokio::test]

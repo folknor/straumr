@@ -75,8 +75,9 @@ operation, one of the transport by those of its direction, and one of the output
 by reads too. A read first returns what was decrypted before the failure. An
 asynchronous read, and `read_past_output`, also take what a transport whose output
 failed still has: often the peer answered, or sent the alert that says why, before
-it closed. The first pending asynchronous read after lost output schedules one
-more poll to give the reactor a chance to report input. Once either read has exhausted that input and returned the output
+it closed. An asynchronous read that finds nothing after lost output schedules one
+more poll to give the reactor a chance to report input, and does so again after
+each input that came. Once either read has exhausted that input and returned the output
 failure, later reads repeat it.
 Call `close()` explicitly
 before dropping the stream to send the alert.

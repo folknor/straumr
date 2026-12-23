@@ -43,8 +43,9 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// hand out. An asynchronous read, and
 /// [`read_past_output`](Self::read_past_output), look first at what the transport
 /// has at once: the peer may have answered, or said why it closed, before it did.
-/// After lost output the first pending asynchronous read schedules one more
-/// poll so a reactor can report input. It never waits for new input.
+/// After lost output an asynchronous read that finds nothing schedules one more
+/// poll so a reactor can report input, and does so again after each input that
+/// came. It never waits for new input.
 /// A blocking read hands out only what was already decrypted, since the transport
 /// could wait, and the peer for what it will never get. A transport that says
 /// [`TimedOut`](ErrorKind::TimedOut) to a write is over as well, and this is
