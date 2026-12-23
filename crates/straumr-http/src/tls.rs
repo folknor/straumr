@@ -155,6 +155,8 @@ impl TlsPolicy {
     /// protocols, before anything is dialled for it: whatever fails here is a
     /// setting that cannot be used, and no peer's fault.
     ///
+    /// A factory must configure the requested server name. A mismatch or
+    /// omission is [`WrongServerName`].
     /// A factory may offer fewer protocols, or none. One that offers another is
     /// [`UnofferedProtocol`], whichever the server would have chosen. A client identity
     /// whose signature the caller would have to provide by hand is
@@ -163,6 +165,13 @@ impl TlsPolicy {
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<TlsSession> {
         let session = async {
             let config = self.config(name, offer).await?;
+            if matches!(self.source, Source::Factory(_)) {
+                let expected = straumr_tls::tls::ReferenceName::parse(name)
+                    .ok_or_else(|| unusable(straumr_tls::tls::ConfigError::InvalidServerName))?;
+                if config.server_name() != Some(&expected) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, WrongServerName));
+                }
+            }
             config.check_automatic_signing().map_err(unusable)?;
             let asked = |p: &Vec<u8>| offer.contains(&p.as_slice());
             if !config.alpn_protocols().iter().all(asked) {
@@ -267,6 +276,16 @@ impl fmt::Display for PolicyBesideFactory {
     }
 }
 impl std::error::Error for PolicyBesideFactory {}
+
+/// The configuration returned by a factory does not identify the requested peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongServerName;
+impl fmt::Display for WrongServerName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the TLS configuration does not name the requested server")
+    }
+}
+impl std::error::Error for WrongServerName {}
 
 /// The factory of a [`TlsPolicy`] offers an ALPN protocol that it was not asked
 /// for, so the server could choose one that nobody here speaks.
@@ -415,6 +434,29 @@ mod tests {
             },
         ));
         (client, peer.join().unwrap())
+    }
+
+    #[test]
+    fn custom_factory_cannot_change_the_peer() {
+        for given in [None, Some("b.test"), Some("A.TEST.")] {
+            let policy = TlsPolicy::custom(move |_, _| {
+                let mut builder = ClientConfig::builder(ClientPolicy::public());
+                if let Some(name) = given {
+                    builder = builder.server_name(name);
+                }
+                builder.build().map_err(unusable)
+            });
+            for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
+                let session = futures_lite::future::block_on(policy.client("a.test", &[]));
+                if given == Some("A.TEST.") {
+                    session.unwrap();
+                } else {
+                    let error = session.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                    assert!(error.get_ref().unwrap().is::<WrongServerName>());
+                }
+            }
+        }
     }
 
     /// Known before there is a peer, whatever that would have chosen.

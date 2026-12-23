@@ -385,6 +385,11 @@ impl ClientConfig {
         }
     }
 
+    /// The reference identity used for this connection, if one was configured.
+    pub fn server_name(&self) -> Option<&super::ReferenceName> {
+        self.server_name.as_ref()
+    }
+
     /// The same configuration for a server with another name. Only DNS names are sent as
     /// SNI.
     pub fn with_server_name(&self, name: super::ReferenceName) -> Self {
