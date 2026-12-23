@@ -270,7 +270,8 @@ fn client_head(data: &[u8]) {
     }
 }
 
-/// Only web origins are let in, and an entry of the list always is.
+/// Only web origins are let in, and an entry of the list always is, unless the
+/// Host is one that no policy accepts.
 fn origin_policy(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
     let mut parts = text.splitn(3, '\n');
@@ -282,10 +283,20 @@ fn origin_policy(data: &[u8]) {
         lower.starts_with("http://") || lower.starts_with("https://")
     });
     assert!(web || !OriginPolicy::same_origin().permits(origin, host));
+    let valid_host = OriginPolicy::any_origin().permits(None, host);
+    assert_eq!(
+        valid_host,
+        OriginPolicy::any_origin().permits(origin, host),
+        "{host:?}"
+    );
+    assert!(valid_host || !OriginPolicy::same_origin().permits(origin, host));
     if let Ok(list) = OriginPolicy::allow(&[entry]) {
         let permitted = list.permits(origin, host);
-        assert!(web || !permitted);
-        assert!(permitted || origin != Some(entry), "{entry:?}");
+        assert!((web && valid_host) || !permitted);
+        assert!(
+            permitted || !valid_host || origin != Some(entry),
+            "{entry:?}"
+        );
     }
 }
 

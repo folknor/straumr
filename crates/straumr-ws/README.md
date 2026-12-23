@@ -88,8 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A page of another origin is refused by default. By itself that compares the `Origin` with
 the `Host` of the request and nothing else: a request without an `Origin`, as programs send
-it, is accepted, `http` and `https` are told apart only with `with_endpoint`, and every
-`Host` is accepted without `with_hosts`. In a server that a browser can reach, set both.
+it, is accepted, `http` and `https` are told apart only with `with_endpoint`, and without
+`with_hosts` every `Host` is accepted that is well formed and has no empty port. In a
+server that a browser can reach, set both.
 
 With straumr-server, or behind any other HTTP server, `AcceptPolicy` and
 `ServerHandshake::from_request` judge the upgrade, and the driver takes the stream after

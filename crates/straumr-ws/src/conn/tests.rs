@@ -403,20 +403,94 @@ fn protocol_contract_eof_cannot_be_undone() {
     assert_eq!(conn.poll().unwrap_err(), WsError::UnexpectedEof);
 }
 
+/// A client whose source of masking keys fails after the first batch.
+fn client_with_one_batch() -> Connection {
+    let first = std::sync::atomic::AtomicBool::new(true);
+    Connection::try_client_with_entropy(move |buf| {
+        if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Err(WsError::RandomUnavailable);
+        }
+        buf.fill(1);
+        Ok(())
+    })
+    .unwrap()
+}
+
+/// What a send accepted is written although the reply to a Ping or a Close,
+/// or the Close of a failure, has no mask and is not.
+#[test]
+fn output_accepted_before_a_mask_failure_still_leaves() {
+    for frame in [&[0x89, 0][..], &[0x88, 0], &[0x83, 0]] {
+        let mut conn = client_with_one_batch();
+        conn.send_text("kept").unwrap();
+        let queued = conn.output().to_vec();
+        conn.release_memory();
+        conn.feed_all(frame);
+        assert!(conn.poll().is_err());
+        assert_eq!(conn.output(), queued);
+        assert!(!conn.should_close_transport());
+        conn.advance_output(queued.len());
+        assert!(conn.output().is_empty());
+        assert!(conn.should_close_transport());
+    }
+}
+
+/// RFC 6455 section 5.5.2: no Pong is owed once the peer's Close is here. One
+/// written then can fail a closing handshake that is complete.
+#[test]
+fn an_unwritten_pong_ends_with_the_peers_close() {
+    let wire = [masked(9, true, b"p"), masked(8, true, b"\x03\xe8")].concat();
+    for (written, left) in [(0, &b""[..]), (1, b"\x01p")] {
+        let mut conn = Connection::server();
+        conn.close(CloseCode::NORMAL, "").unwrap();
+        conn.advance_output(usize::MAX);
+        conn.feed_all(&wire);
+        assert!(matches!(conn.poll(), Ok(Event::Ping(b"p"))));
+        assert_eq!(conn.output(), b"\x8a\x01p");
+        conn.advance_output(written);
+        assert!(matches!(conn.poll(), Ok(Event::Close(Some(_)))));
+        // A frame that has begun to leave is never cut.
+        assert_eq!(conn.output(), left);
+        conn.advance_output(usize::MAX);
+        assert!(conn.should_close_transport());
+    }
+}
+
+/// A Pong that waits for room must not turn up behind the last Close.
+#[test]
+fn a_deferred_pong_never_follows_the_last_close() {
+    for (end, close) in [
+        (masked(8, true, b"\x03\xe8"), [0x88_u8, 2, 0x03, 0xe8]),
+        (vec![0x81, 0], [0x88, 2, 0x03, 0xea]),
+    ] {
+        let mut conn = Connection::server().with_limits(Limits::new().with_max_output(2));
+        for byte in 1..=3 {
+            conn.feed_all(&masked(9, true, &[byte; 125]));
+            assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
+            if byte == 1 {
+                conn.advance_output(1);
+            } else if byte == 2 {
+                conn.send_text("").unwrap();
+            }
+        }
+        let before = conn.output().to_vec();
+        conn.feed_all(&end);
+        // The peer's Close, or the frame that fails the connection.
+        assert!(matches!(
+            conn.poll(),
+            Ok(Event::Close(_)) | Err(WsError::UnmaskedFrame)
+        ));
+        assert_eq!(conn.output(), [&before[..], &close].concat());
+        conn.advance_output(usize::MAX);
+        assert!(conn.output().is_empty());
+        assert!(conn.should_close_transport());
+    }
+}
+
 #[test]
 fn protocol_contract_automatic_mask_failure_is_terminal() {
     for opcode in [0x89, 0x88] {
-        let mut conn = Connection::try_client_with_entropy({
-            let first = std::sync::atomic::AtomicBool::new(true);
-            move |buf| {
-                if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    return Err(WsError::RandomUnavailable);
-                }
-                buf.fill(1);
-                Ok(())
-            }
-        })
-        .unwrap();
+        let mut conn = client_with_one_batch();
         conn.release_memory();
         conn.feed_all(&[opcode, 0]);
         let error = conn.poll().unwrap_err();

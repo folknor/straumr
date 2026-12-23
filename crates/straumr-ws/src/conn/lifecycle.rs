@@ -127,7 +127,7 @@ impl Writer {
             self.queue_close(code, "")
                 .map_err(|_| self.reply_mask_failed())?;
         }
-        self.phase.close(ClosedBy::PeerClose);
+        self.end(ClosedBy::PeerClose);
         Ok(())
     }
 }

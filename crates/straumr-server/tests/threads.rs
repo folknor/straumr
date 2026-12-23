@@ -694,8 +694,15 @@ fn websocket_refusals_preserve_policy_and_version() {
     assert!(!foreign.contains("sec-websocket-accept"));
     let old = request("http://a", "8");
     assert!(old.starts_with("http/1.1 426 "), "{old}");
-    assert!(old.contains("\r\nsec-websocket-version: 13\r\n"), "{old}");
-    assert!(old.contains("\r\nconnection: close\r\n"), "{old}");
+    // RFC 9110 section 15.5.22: a 426 names the protocol that is required.
+    for field in [
+        "sec-websocket-version: 13",
+        "upgrade: websocket",
+        "connection: upgrade",
+        "connection: close",
+    ] {
+        assert!(old.contains(&format!("\r\n{field}\r\n")), "{field}: {old}");
+    }
 }
 
 #[test]

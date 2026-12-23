@@ -321,13 +321,14 @@ impl Connection {
     /// let mut conn = Connection::server();
     /// let mut messages = 0;
     /// let mut rest = &read[..];
-    /// while !rest.is_empty() {
+    /// 'read: while !rest.is_empty() {
     ///     let n = conn.feed(rest);
     ///     rest = &rest[n..];
     ///     loop {
     ///         match conn.poll()? {
     ///             Event::Text(_) | Event::Binary(_) => messages += 1,
     ///             Event::NeedInput => break,
+    ///             Event::Closed => break 'read, // no more is taken
     ///             _ => {}
     ///         }
     ///     }
@@ -365,7 +366,8 @@ impl Connection {
     /// Takes all of `bytes`, however many: the simple way to hand over a
     /// read. What does not fit the input buffer is held in a buffer grown
     /// to fit it, which goes back to [`Limits::input_buffer`] once it is
-    /// read. Poll until [`Event::NeedInput`] before the next read.
+    /// read. Poll until [`Event::NeedInput`] before the next read, or until
+    /// [`Event::Closed`], after which nothing is read.
     ///
     /// The growth is what the caller hands over, never what the peer
     /// claims; for a hard bound on input memory, read at most
@@ -390,7 +392,7 @@ impl Connection {
     /// loop {
     ///     match conn.poll()? {
     ///         Event::Text(_) | Event::Binary(_) => messages += 1,
-    ///         Event::NeedInput => break,
+    ///         Event::NeedInput | Event::Closed => break,
     ///         _ => {}
     ///     }
     /// }
@@ -411,6 +413,11 @@ impl Connection {
     /// socket without an intermediate copy; follow with
     /// [`commit`](Self::commit). Never empty while the connection is waiting
     /// for input.
+    ///
+    /// Empty after EOF, a peer Close or failure. A read into an empty buffer
+    /// returns zero, which looks like the end of the stream: a client that
+    /// waits for the server to close the transport after the closing
+    /// handshake reads into a buffer of its own.
     ///
     /// # Examples
     ///

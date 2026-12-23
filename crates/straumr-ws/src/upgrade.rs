@@ -64,7 +64,8 @@ impl Decision<'_> {
 }
 
 impl RequestRefusal {
-    /// An empty closing HTTP response, including the supported version on 426.
+    /// An empty closing HTTP response. A 426 names the protocol and the
+    /// version that would be accepted (RFC 9110 section 15.5.22).
     ///
     /// # Examples
     ///
@@ -75,11 +76,12 @@ impl RequestRefusal {
     /// ```
     #[must_use]
     pub fn response(&self) -> Response {
-        let response = Response::new(self.status().into()).close();
         if *self == Self::UnsupportedVersion {
-            response.header("sec-websocket-version", "13")
+            Response::upgrade_required("websocket")
+                .close()
+                .header("sec-websocket-version", "13")
         } else {
-            response
+            Response::new(self.status().into()).close()
         }
     }
 }

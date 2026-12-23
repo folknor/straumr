@@ -222,6 +222,7 @@ impl Driver {
             return false;
         }
         self.expired = true;
+        self.conn.withdraw_pong();
         if self.pending() && self.abandoned.is_none() {
             self.abandoned = Some(Abandoned::Deadline);
         }
@@ -475,7 +476,11 @@ impl Driver {
                 }
                 Ok(Polled::Discarded) => {
                     // finish discards complete events even before expiry.
-                    if !late && let Err(e) = self.conn.check_progress(now) {
+                    if late {
+                        // What was discarded may have been a Ping. Its
+                        // answer would be a write past the deadline.
+                        self.conn.withdraw_pong();
+                    } else if let Err(e) = self.conn.check_progress(now) {
                         self.hold(now, Err(e));
                     }
                 }
@@ -726,6 +731,35 @@ mod tests {
             receive(&mut d, LATE, t).unwrap().unwrap(),
             Message::Close(None)
         );
+    }
+
+    /// Past the deadline a Ping is not answered, and a Pong still unwritten by
+    /// then is no output lost. The peer's Close is found either way, and
+    /// nothing is reported after it.
+    #[test]
+    fn a_pong_past_the_deadline_is_neither_written_nor_missed() {
+        const PING: &[u8] = &[0x89, 0x80, 0, 0, 0, 0];
+        for early in [false, true] {
+            let mut d = closing(4096, &[]);
+            let t = &mut Attempts::blocking();
+            let mut now = if early { NOW } else { LATE };
+            for piece in [PING, CLOSE] {
+                assert!(matches!(receive(&mut d, now, t), Err(Request::Read { .. })));
+                assert_eq!(d.conn.feed(piece), piece.len());
+                d.read(now, t, now == LATE, ReadFeedback::Bytes(piece.len()));
+                if now == NOW {
+                    assert!(matches!(receive(&mut d, now, t), Ok(Ok(Message::Ping(_)))));
+                    assert!(matches!(d.drain(now, t), Err(Request::Write)));
+                    now = LATE;
+                }
+            }
+            assert_eq!(
+                receive(&mut d, now, t).unwrap().unwrap(),
+                Message::Close(None)
+            );
+            assert!(matches!(receive(&mut d, now, t), Ok(Err(Error::Closed))));
+            d.finish(now, t).unwrap().unwrap();
+        }
     }
 
     #[test]

@@ -89,12 +89,11 @@ impl ClientHandshake {
         if !crate::head::is_http11(&response.raw()) {
             return Err(ResponseRejected::MalformedHead);
         }
+        // A server must not send Content-Length with a 1xx (RFC 9110 section
+        // 8.6). One that does is still understood: the head ends the
+        // response whatever its fields say (RFC 9112 section 6.3), and it is
+        // no ground for failing the connection in RFC 6455 section 4.1.
         let status = response.status();
-        // RFC 9110 section 8.6 forbids Content-Length on all 1xx
-        // responses, even zero. HTTP framing alone ignores this field.
-        if response.is_informational() && response.content_length().is_some() {
-            return Err(ResponseRejected::MalformedHead);
-        }
         let headers = response.headers();
         let (_, expected) = self
             .opening

@@ -136,7 +136,8 @@ pub enum WsError {
     /// operation queued nothing.
     RandomUnavailable,
     /// A mandatory reply could not be masked. The connection failed
-    /// without a Close frame (abnormal closure, 1006).
+    /// without a Close frame (abnormal closure, 1006). Flush what was
+    /// queued before, then close the transport.
     ReplyMaskUnavailable,
     /// Refused: the send would take the pending output over
     /// [`Limits::max_output`](crate::Limits::max_output). Nothing was
@@ -265,8 +266,9 @@ pub enum RequestRefusal {
     /// The request method is not `GET`.
     NotGet,
     /// The head is not strict HTTP/1.1: a bad request line (only
-    /// `HTTP/1.1` is accepted), a bare CR or LF, a malformed field line,
-    /// or (from [`from_request`](crate::ServerHandshake::from_request)) a
+    /// `HTTP/1.1` is accepted), a bare CR or LF, a malformed field line, a
+    /// `Sec-WebSocket-Extensions` offer that is empty or not well formed, or
+    /// (from [`from_request`](crate::ServerHandshake::from_request)) a
     /// target outside the accepted origin-form grammar.
     MalformedHead,
     /// The raw head, retained text or reconstructed fields exceeded the

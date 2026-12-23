@@ -501,16 +501,6 @@ fn protocol_contract_rejects_ambiguous_switches() {
             "Upgrade: WebSocket\r\n",
             ResponseRejected::MissingUpgrade,
         ),
-        (
-            "websocket",
-            "Content-Length: 0\r\n",
-            ResponseRejected::MalformedHead,
-        ),
-        (
-            "websocket",
-            "Content-Length: 7\r\n",
-            ResponseRejected::MalformedHead,
-        ),
     ] {
         let wire = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {upgrade}\r\n\
@@ -518,10 +508,28 @@ fn protocol_contract_rejects_ambiguous_switches() {
         );
         assert_eq!(client.verify_head(wire.as_bytes()), Err(rejection));
     }
-    assert_eq!(
-        client.verify_head(b"HTTP/1.1 103 Early Hints\r\nContent-Length: 5\r\n\r\n"),
-        Err(ResponseRejected::MalformedHead)
-    );
+}
+
+/// A 1xx ends with its head whatever its fields say (RFC 9112 section 6.3),
+/// so a `Content-Length` there neither fails the opening nor eats a frame.
+#[test]
+fn a_content_length_on_an_informational_response_has_no_effect() {
+    let client = ClientHandshake::with_nonce(*b"the sample nonce");
+    for length in [0, 7] {
+        let head = format!(
+            "HTTP/1.1 103 Early Hints\r\nContent-Length: {length}\r\n\r\n\
+            HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+            Content-Length: {length}\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+        );
+        let wire = [head.as_bytes(), b"\x81\x05frame"].concat();
+        assert_eq!(
+            client.verify_head(&wire),
+            Ok(Some((
+                straumr_ws::OpeningResponse::Opened { protocol: None },
+                head.len()
+            )))
+        );
+    }
 }
 
 #[test]

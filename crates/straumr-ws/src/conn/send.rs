@@ -268,6 +268,15 @@ impl OutputQueue {
         self.append_frame(frame, payload);
     }
 
+    /// Takes back the automatic Pong that is still owed, if none of it was
+    /// written. `advance` forgets where it starts once a byte of it was.
+    fn withdraw_pong(&mut self) {
+        self.deferred = None;
+        if let Some(offset) = self.pong_at.take() {
+            self.out.truncate(offset.get() - 1);
+        }
+    }
+
     fn reset(&mut self, retain: usize) {
         if self.out.capacity() > retain {
             self.out = WipedVec::default();
@@ -389,8 +398,16 @@ impl Writer {
     }
 
     pub(super) fn reply_mask_failed(&mut self) -> WsError {
-        self.abandon_output();
         self.fail(WsError::ReplyMaskUnavailable)
+    }
+
+    /// Ends the protocol. A Pong still waiting to be written goes no further:
+    /// none is owed once the peer's Close is here (RFC 6455 section 5.5.2),
+    /// a peer that has closed its end may refuse the write, and nothing may
+    /// follow the Close that tells of a failure.
+    pub(super) fn end(&mut self, by: ClosedBy) {
+        self.queue.withdraw_pong();
+        self.phase.close(by);
     }
 
     fn send_message(
@@ -514,16 +531,16 @@ impl Writer {
     /// Fails the connection (RFC 6455 section 7.1.7): queue a Close with the
     /// error's code unless one was sent or the transport is already gone.
     pub(super) fn fail(&mut self, e: WsError) -> WsError {
-        // A client may fail to obtain a mask for the error Close. Discard
-        // the queue in that case and preserve the original failure.
         if let Some(code) = e.close_code()
             && code != CloseCode::ABNORMAL
             && matches!(self.phase, Phase::Open(_))
-            && self.queue_close(Some(code), "").is_err()
         {
-            self.abandon_output();
+            // A client may fail to obtain a mask for this Close, and then
+            // ends without one. The original failure stands, and what was
+            // accepted before it still goes out: its sender was told so.
+            let _queued = self.queue_close(Some(code), "");
         }
-        self.phase.close(ClosedBy::Failed);
+        self.end(ClosedBy::Failed);
         e
     }
 
@@ -707,6 +724,12 @@ impl Connection {
     /// ```
     pub fn advance_output(&mut self, n: usize) {
         self.writer.queue.advance(n, self.limits.retain());
+    }
+
+    /// For a driver past the close deadline, which writes nothing more: a
+    /// Pong that nobody will get is no output left behind.
+    pub(crate) fn withdraw_pong(&mut self) {
+        self.writer.queue.withdraw_pong();
     }
 
     /// Bytes waiting for the transport.
