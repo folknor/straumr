@@ -17,6 +17,14 @@ use crate::{
     redact::Hidden,
 };
 
+/// A raw Expect field can be forwarded without asking the engine to wait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Continue {
+    Absent,
+    Header,
+    Wait,
+}
+
 /// A request for a [`ClientConn`](crate::ClientConn) to send.
 ///
 /// HTTP/1.1 requires a `Host` field; the connection refuses to send a
@@ -44,7 +52,7 @@ pub struct Request {
     pub(crate) close: bool,
     pub(crate) upgrade: bool,
     pub(crate) has_host: bool,
-    pub(crate) expect_continue: bool,
+    pub(crate) expect_continue: Continue,
     error: Option<UsageError>,
 }
 
@@ -73,7 +81,7 @@ impl Request {
             close: false,
             upgrade: false,
             has_host: false,
-            expect_continue: false,
+            expect_continue: Continue::Absent,
             error,
         }
     }
@@ -198,8 +206,8 @@ impl Request {
     /// [`UsageError::InvalidState`] for an upgrade request (the upgrade is
     /// hop-by-hop; a proxy tunnels it instead), and the builder errors of
     /// [`Request::new`] and [`Request::header`] (for example a missing or
-    /// second `host` surfaces at send). Sending also refuses a `CONNECT`
-    /// that arrived with a body, with [`UsageError::BodyNotAllowed`].
+    /// second `host` surfaces at send). A CONNECT with a body is refused
+    /// by the parser before it can be forwarded.
     ///
     /// # Examples
     ///
@@ -250,6 +258,8 @@ impl Request {
 
     /// Adds a header field, validated as for [`crate::Response::header`].
     /// TE requires a Connection option the serializer does not emit.
+    /// TRACE refuses authorization, proxy-authorization and cookie. Leave
+    /// out any other sensitive fields too (RFC 9110 section 9.3.8).
     /// A second `host`, or a `host` value
     /// that is not `host[:port]`, is refused with [`UsageError::InvalidHost`].
     ///
@@ -265,9 +275,22 @@ impl Request {
             let value = value.as_ref();
             match check_request_field(name, value, self.has_host) {
                 Err(e) => self.error = Some(e),
+                Ok(_)
+                    if self.method == Method::TRACE
+                        && crate::fields::trace_credential(name.as_bytes()) =>
+                {
+                    self.error = Some(UsageError::TraceCredential);
+                }
                 Ok(host) => {
                     self.error = self.fields.push(name, value, usize::MAX).err();
                     self.has_host |= host;
+                    if self.expect_continue == Continue::Absent
+                        && name.eq_ignore_ascii_case("expect")
+                        && crate::grammar::list_elements(value)
+                            .any(|e| e.eq_ignore_ascii_case(b"100-continue"))
+                    {
+                        self.expect_continue = Continue::Header;
+                    }
                 }
             }
         }
@@ -332,7 +355,7 @@ impl Request {
     /// Sends `expect: 100-continue` and holds the body back until the
     /// server agrees (RFC 9110 section 10.1.1): for large uploads the
     /// server may refuse from the head alone. The body must be streamed
-    /// ([`content_length`](Self::content_length) or
+    /// (a positive [`content_length`](Self::content_length) or
     /// [`chunked`](Self::chunked)); send it with
     /// [`ClientConn::send_body`](crate::ClientConn::send_body) after
     /// [`ClientEvent::Continue`](crate::ClientEvent::Continue), or after a
@@ -359,13 +382,10 @@ impl Request {
     /// ```
     #[must_use]
     pub fn expect_continue(mut self) -> Self {
-        if self.error.is_none() && !self.expect_continue {
-            self.expect_continue = true;
-            self.error = self
-                .fields
-                .push("expect", b"100-continue", usize::MAX)
-                .err();
+        if self.expect_continue == Continue::Absent {
+            self = self.header("expect", "100-continue");
         }
+        self.expect_continue = Continue::Wait;
         self
     }
 

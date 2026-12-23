@@ -234,10 +234,6 @@ pub(crate) struct Exchange {
     /// When the last request was done with, since when the connection may
     /// have been idle. Set whether or not that has a budget of its own.
     since: Option<Instant>,
-    /// The request being answered is a CONNECT. Kept here because the parser
-    /// forgets the method when the body of a request turns out malformed,
-    /// while a 2xx still tells the client that its tunnel is open.
-    connect: bool,
 }
 
 pub(crate) enum Head<'a> {
@@ -261,7 +257,6 @@ impl Exchange {
                 deadline: Deadline::after(now(), cfg.head_timeouts.head),
                 idle: false,
                 since: None,
-                connect: false,
             },
             conn,
         )
@@ -279,10 +274,7 @@ impl Exchange {
             return Ok(Head::Failed(HeadFailure::Timeout));
         }
         Ok(match event {
-            Ok(ServerEvent::Request(head)) => {
-                self.connect = head.method() == Method::CONNECT;
-                Head::Call(head)
-            }
+            Ok(ServerEvent::Request(head)) => Head::Call(head),
             Ok(ServerEvent::NeedInput) => Head::Read(self.deadline),
             Ok(ServerEvent::RequestEnd) => Head::Again,
             Ok(ServerEvent::Closed) => Head::Close,
@@ -312,8 +304,12 @@ impl Exchange {
     /// Whether a response with this status gives the connection to another
     /// protocol: a 101, or a 2xx to CONNECT. A driver that has no taker for
     /// it must refuse before the head is written.
-    pub fn hands_off(&self, status: crate::FinalStatus) -> bool {
-        let method = if self.connect {
+    pub fn hands_off(conn: &ServerConn, status: crate::FinalStatus) -> bool {
+        // A failed body can lose its head, but CONNECT has no body.
+        let method = if conn
+            .request()
+            .is_some_and(|head| head.method_str() == "CONNECT")
+        {
             Method::CONNECT
         } else {
             Method::GET
@@ -342,7 +338,6 @@ impl Exchange {
         if !conn.persistence().is_keep_alive() || conn.is_upgraded() || !transition() {
             return Some(unread || buffered);
         }
-        self.connect = false;
         let timeouts = self.cfg.head_timeouts;
         let idle = timeouts.idle.filter(|_| conn.progress() == Progress::Idle);
         self.since = Some(now);

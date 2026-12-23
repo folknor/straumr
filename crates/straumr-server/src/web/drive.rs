@@ -770,7 +770,6 @@ async fn answer(
     w: &mut impl Wire,
     c: &mut ServerConn,
     site: &Site<'_>,
-    exchange: &Exchange,
     mut reply: Reply,
     unread: bool,
     bufs: &mut Out,
@@ -781,7 +780,7 @@ async fn answer(
     // CONNECT success depends on the request method. The wire must also
     // be able to deliver the requested handoff before we send its head, and
     // what is left of an upload would be taken for the new protocol.
-    let tunnel = exchange.hands_off(reply.response.status());
+    let tunnel = Exchange::hands_off(c, reply.response.status());
     let taken = match &reply.body {
         ReplyBody::Upgrade(upgrade) => tunnel && !unread && w.takes(upgrade),
         _ => !tunnel,
@@ -1000,7 +999,7 @@ pub(crate) async fn drive(
                 if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
                     unread = true;
                     let reply = app.decorate(response.into());
-                    answer(w, &mut c, &site, &exchange, reply, unread, &mut bufs).await?;
+                    answer(w, &mut c, &site, reply, unread, &mut bufs).await?;
                 }
                 close(w, unread).await?;
                 return Ok(None);
@@ -1043,7 +1042,7 @@ pub(crate) async fn drive(
         }
         let unread = !state.finished();
         Exchange::before_reply(&mut c, unread, w.stopping());
-        let sent = answer(w, &mut c, &site, &exchange, reply, unread, &mut bufs);
+        let sent = answer(w, &mut c, &site, reply, unread, &mut bufs);
         let state = Box::pin(sent).await?;
         // answer retains a handoff only when the wire supports it and the
         // HTTP engine accepted the switching response.

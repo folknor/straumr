@@ -294,6 +294,9 @@ impl Buffer {
                     if !self.data.is_empty() && grown > self.data.capacity() {
                         crate::wipe_growth::inspect(&self.data);
                     }
+                    // We already chose the growth factor. Letting Vec double
+                    // again on the final step can overshoot a non-power-of-two cap.
+                    self.data.reserve_exact(grown - len);
                     self.data.resize(grown, 0);
                 }
             } else if reclaimable > 0 && self.awaiting {
@@ -380,6 +383,7 @@ mod tests {
         assert_eq!(b.feed(&big), 10_000);
         assert!(b.spare().is_empty());
         assert_eq!(b.unread().len(), 10_000);
+        assert_eq!(b.storage_capacity(), 10_000);
     }
 
     #[test]

@@ -792,3 +792,42 @@ fn both_engines_agree_on_handoff_and_leave_the_new_protocol_untouched() {
         assert_eq!(client.remaining_input(), b"next");
     }
 }
+
+#[test]
+fn trace_never_sends_content_or_standard_credentials() {
+    let trace = || Request::new(straumr_http_core::Method::TRACE, "/").header("host", "a");
+    let mut client = ClientConn::new();
+    let mut out = Vec::new();
+    for request in [
+        trace().body(&b"x"[..]),
+        trace().content_length(1),
+        trace().chunked(),
+    ] {
+        assert_eq!(
+            client.send_request(&request, &mut out),
+            Err(UsageError::BodyNotAllowed)
+        );
+    }
+    for name in ["Authorization", "Proxy-Authorization", "cOoKiE"] {
+        assert_eq!(
+            client.send_request(&trace().header(name, "value"), &mut out),
+            Err(UsageError::TraceCredential)
+        );
+    }
+    assert!(out.is_empty());
+    assert_eq!(client.send_request(&trace(), &mut out), Ok(None));
+    assert_eq!(out, b"TRACE / HTTP/1.1\r\nhost: a\r\n\r\n");
+}
+
+#[test]
+fn http10_head_needs_no_close_to_delimit_an_unknown_length() {
+    let mut conn = ServerConn::new();
+    let wire = b"HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /next HTTP/1.0\r\n\r\n";
+    assert_eq!(conn.feed(wire), wire.len());
+    at_request_end(&mut conn);
+    let mut out = Vec::new();
+    let response = Response::new(straumr_http_core::FinalStatus::OK).chunked();
+    assert_eq!(conn.respond(&response, &mut out), Ok(BodyPlan::None));
+    assert_eq!(out, b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\n\r\n");
+    assert!(matches!(conn.poll(), Ok(ServerEvent::Request(h)) if h.path() == "/next"));
+}

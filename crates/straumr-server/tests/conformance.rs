@@ -98,8 +98,6 @@ enum Needs {
     Streaming,
     /// To leave the body to the driver, which hands over what it collected.
     Collector,
-    /// To choose the reply after a failed collection.
-    Callback,
     /// To read the body itself, which only a web handler does.
     WebBody,
     /// To hand the connection over, with the bytes that came along.
@@ -303,6 +301,12 @@ const ROWS: &[Row] = &[
         &["GET /text HTTP/1.1\nHost: a\nHost: b\n\n"], "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
     Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("two framings",
         &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 4\nTransfer-Encoding: chunked\n\n"], "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("a chunked CONNECT fails at the head",
+        &["CONNECT any.test:443 HTTP/1.1\nHost: any.test:443\nTransfer-Encoding: chunked\n\nZ\n"],
+        "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
+    Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("a CONNECT declaring content fails before Continue",
+        &["CONNECT ok.test:443 HTTP/1.1\nHost: ok.test:443\nContent-Length: 1\nExpect: 100-continue\n\n"],
+        "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
     Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], ..row("a head cut off by the peer",
         &["GET /te"], "HTTP/1.1 400 Bad Request\nDETAIL", 0) },
     Row { failures: &[(Phase::Head, ErrorKind::InvalidData)], head_errors: HeadErrors::Empty, ..row("a head cut off, in silence",
@@ -347,9 +351,6 @@ const ROWS: &[Row] = &[
     Row { needs: Needs::HeadDecision, ..row("a refused tunnel leaves nothing behind",
         &["CONNECT no.test:443 HTTP/1.1\nHost: no.test:443\n\nGET /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 403 Forbidden\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
-    Row { needs: Needs::Callback, failures: &[(Phase::Body, ErrorKind::InvalidData), (Phase::Response, ErrorKind::InvalidInput)],
-        ..row("a CONNECT stays one after its body went wrong",
-        &["CONNECT any.test:443 HTTP/1.1\nHost: any.test:443\nTransfer-Encoding: chunked\n\nZ\n"], INVALID, 1) },
     Row { needs: Needs::WebBody, failures: &[(Phase::Handler, ErrorKind::NotFound)], ..row("a handler's own error keeps the connection",
         &["GET /fail HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 500 Internal Server Error\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
@@ -520,7 +521,6 @@ impl Row {
             Needs::HeadDecision => driver != Stub,
             Needs::Streaming => web || driver == Stub,
             Needs::Collector => !web,
-            Needs::Callback => matches!(driver, Callback | CallbackServer),
             Needs::WebBody => web,
             Needs::Taker => matches!(driver, Web | Tokio) && delivery == Whole,
             Needs::Listener => matches!(driver, CallbackServer | WebServer | TokioServer),
@@ -762,9 +762,6 @@ fn callback(calls: Calls) -> impl Fn(&RequestHead<'_>) -> Decision<Complete> + S
         }
         match plain(head) {
             Some(response) => Decision::Respond(response),
-            None if head.method() == Method::CONNECT => {
-                Decision::ReadBody(|_| Response::new(FinalStatus::OK))
-            }
             None => Decision::ReadBody(|body| match body {
                 Ok(bytes) => Response::new(FinalStatus::OK).body(bytes),
                 Err(error) => Response::new(error.status()),

@@ -44,7 +44,7 @@ enum Pseudo<'a> {
 }
 
 impl<'a> Section<'a> {
-    /// A request head, and the `content-length` it declares.
+    /// A request head and its DATA length, if known.
     pub(super) fn request(
         request: &'a RequestParts<'a>,
         end_stream: bool,
@@ -72,18 +72,32 @@ impl<'a> Section<'a> {
             name: Vec::new(),
             end_stream,
         };
+        let mut expects_continue = false;
         let length = section.check(|field| {
             fields::check_regular(field)?;
+            if field.name == b"expect" {
+                expects_continue |= crate::grammar::list_elements(field.value)
+                    .any(|e| e.eq_ignore_ascii_case(b"100-continue"));
+            }
+            if kind == Kind::Trace && crate::fields::trace_credential(field.name) {
+                return Err(Malformed::TraceCredential);
+            }
             // The authority has its own pseudo-field.
             if field.name == b"host" {
                 return Err(Malformed::Authority);
             }
             Ok(())
         })?;
-        if end_stream && length.is_some_and(|n| n > 0) {
+        let trace = kind == Kind::Trace;
+        let bodyless = end_stream || connect || trace;
+        if bodyless && length.is_some_and(|n| n > 0) {
             return Err(SendError::Body);
         }
-        Ok((section, length))
+        if expects_continue && (bodyless || length == Some(0)) {
+            return Err(SendError::Body);
+        }
+        // Even an open TRACE without Content-Length permits no content.
+        Ok((section, if trace { Some(0) } else { length }))
     }
 
     /// The head of a response to `method`, and what may follow it. The
@@ -152,7 +166,7 @@ impl<'a> Section<'a> {
     /// the `content-length`, of which there may be one.
     fn check(
         &mut self,
-        rule: impl Fn(&HeaderField<'_>) -> Result<(), Malformed>,
+        mut rule: impl FnMut(&HeaderField<'_>) -> Result<(), Malformed>,
     ) -> Result<Option<u64>, SendError> {
         let mut length = None;
         for &field in self.fields {

@@ -98,6 +98,8 @@ pub enum PeerError {
     /// Both `Content-Length` and `Transfer-Encoding` are present: the classic
     /// request smuggling vector, refused outright.
     ConflictingFraming,
+    /// A CONNECT request declares a body (RFC 9110 section 9.3.6).
+    ConnectBody,
     /// `Transfer-Encoding` is forbidden on this response, malformed, or
     /// cannot frame the body with one final `chunked` coding. A repeated
     /// `chunked` is refused even where no body follows (`HEAD` and 304).
@@ -127,7 +129,7 @@ pub enum PeerError {
     /// cost an unbounded amount of input (the CVE-2024-22019 pattern).
     ChunkExtensionsTooLarge,
     /// The body exceeds [`Limits::max_body`](crate::Limits::max_body): a
-    /// `Content-Length` or chunk size is checked before its data is buffered;
+    /// `Content-Length` or chunk size is checked before its data is delivered;
     /// a read-until-close body is refused at the first byte past the budget.
     /// Answer 413.
     BodyTooLarge,
@@ -192,6 +194,7 @@ impl PeerError {
             Self::InvalidContentLength => "Content-Length is not a single decimal number",
             Self::DuplicateContentLength => "Content-Length appears more than once",
             Self::ConflictingFraming => "both Content-Length and Transfer-Encoding are present",
+            Self::ConnectBody => "a CONNECT request cannot carry a body",
             Self::InvalidTransferEncoding => {
                 "Transfer-Encoding is malformed or does not end in a single chunked"
             }
@@ -237,9 +240,11 @@ pub enum UsageError {
     /// `trailer`, `keep-alive`, `proxy-connection`, and `te` on a response);
     /// use the builder methods instead.
     ReservedHeader,
+    /// A TRACE request would expose credentials in the response.
+    TraceCredential,
     /// A body was given for a status that cannot carry one (1xx, 204, 304,
     /// or a 2xx to `CONNECT`), or a 205 was not declared empty. On a client,
-    /// a `CONNECT` request was given one (RFC 9110 section 9.3.6).
+    /// a `CONNECT` or `TRACE` request was given one (RFC 9110 sections 9.3.6 and 9.3.8).
     BodyNotAllowed,
     /// A streamed body's length differs from the `content_length` declared
     /// for it.
@@ -373,6 +378,7 @@ impl fmt::Display for UsageError {
             Self::ReservedHeader => {
                 "header is managed by the connection; use the builder method instead"
             }
+            Self::TraceCredential => "a TRACE request cannot carry credentials",
             Self::BodyNotAllowed => "this status code or method cannot carry a body",
             Self::BodyLengthMismatch => "streamed body length differs from the declared length",
             Self::InterimNotAllowed => {
@@ -437,6 +443,7 @@ mod tests {
         PeerError::InvalidContentLength,
         PeerError::DuplicateContentLength,
         PeerError::ConflictingFraming,
+        PeerError::ConnectBody,
         PeerError::InvalidTransferEncoding,
         PeerError::UnsupportedTransferEncoding,
         PeerError::TransferEncodingInHttp10,
@@ -461,6 +468,7 @@ mod tests {
         UsageError::UnexpectedData,
         UsageError::HeadersTooLarge,
         UsageError::ReservedHeader,
+        UsageError::TraceCredential,
         UsageError::BodyNotAllowed,
         UsageError::BodyLengthMismatch,
         UsageError::UpgradeNotOffered,

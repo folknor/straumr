@@ -1746,6 +1746,7 @@ fn test_extended_connect_opens_a_tunnel() {
             let h = head.view();
             assert_eq!(h.method_str(), "GET");
             assert_eq!(h.path(), "/chat");
+            assert_eq!(h.framing(), crate::BodyFraming::None);
             assert_eq!(h.query(), Some("room=1"));
             assert_eq!(h.host(), Some("example.com"));
             assert_eq!(*scheme, Some(Scheme::Https));
@@ -1865,7 +1866,10 @@ fn test_extended_connect_rules() {
     let mut host_only = without(b":authority");
     host_only.push((b"host", b"example.com"));
     type Fields<'a> = &'a [(&'a [u8], &'a [u8])];
-    let cases: [(Fields<'_>, Malformed); 8] = [
+    let mut with_content = WS.to_vec();
+    with_content.push((b"content-length", b"1"));
+    let cases: [(Fields<'_>, Malformed); 9] = [
+        (&with_content, Malformed::ContentLength),
         (&without(b":authority"), Malformed::MissingPseudo),
         (&host_only, Malformed::MissingPseudo),
         (&without(b":path"), Malformed::MissingPseudo),

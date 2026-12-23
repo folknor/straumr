@@ -247,7 +247,6 @@ pub(crate) trait Final<S>: From<Response> {
         driver: &Driver,
         stream: &mut S,
         conn: &mut ServerConn,
-        exchange: &Exchange,
     ) -> Result<std::ops::ControlFlow<()>, Failed>;
 }
 
@@ -257,9 +256,8 @@ impl<S: Stream> Final<S> for Response {
         driver: &Driver,
         stream: &mut S,
         conn: &mut ServerConn,
-        exchange: &Exchange,
     ) -> Result<std::ops::ControlFlow<()>, Failed> {
-        driver.send(stream, conn, exchange, self)?;
+        driver.send(stream, conn, self)?;
         Ok(std::ops::ControlFlow::Continue(()))
     }
 }
@@ -367,13 +365,12 @@ impl Driver {
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
-        exchange: &Exchange,
         response: Response,
     ) -> Result<(), Failed> {
         let deadline = self.io.write_deadline();
         let mut out = Vec::new();
         let date = self.io.date();
-        let candidate = if exchange.hands_off(response.status()) {
+        let candidate = if Exchange::hands_off(conn, response.status()) {
             Err(Failed::application(crate::HandoffRefused.into()))
         } else if response.body_bytes().is_none() {
             Err(Failed::application(io::Error::new(
@@ -404,7 +401,6 @@ impl Driver {
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
-        exchange: &Exchange,
         error: HeadFailure,
     ) -> Result<(), Failed> {
         self.io.remaining()?;
@@ -416,7 +412,7 @@ impl Driver {
             return self.close(stream, false);
         };
         self.io.phase(Phase::Response);
-        self.send(stream, conn, exchange, response)?;
+        self.send(stream, conn, response)?;
         self.close(stream, true)
     }
 
@@ -535,18 +531,13 @@ impl Driver {
                             if !crate::exchange::phase_timeout(&e.error) {
                                 return Err(e);
                             }
-                            return self.head_error(
-                                stream,
-                                &mut conn,
-                                &exchange,
-                                HeadFailure::Timeout,
-                            );
+                            return self.head_error(stream, &mut conn, HeadFailure::Timeout);
                         }
                     }
                     Head::Again => continue,
                     Head::Close => return self.close(stream, false),
                     Head::Failed(error) => {
-                        return self.head_error(stream, &mut conn, &exchange, error);
+                        return self.head_error(stream, &mut conn, error);
                     }
                 }
             };
@@ -563,10 +554,7 @@ impl Driver {
             );
             self.io.remaining()?;
             self.io.phase(Phase::Response);
-            if response
-                .send(self, stream, &mut conn, &exchange)?
-                .is_break()
-            {
+            if response.send(self, stream, &mut conn)?.is_break() {
                 return Ok(());
             }
             if let Some(discard) = exchange.finish(&conn, unread, || {

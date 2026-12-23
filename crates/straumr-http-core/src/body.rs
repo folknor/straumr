@@ -309,6 +309,16 @@ impl Decoder {
                 },
                 State::Trailers => {
                     match trailers.advance(input, limits, HeadKind::Trailer, store)? {
+                        // Reporting may have been enabled after entire fields
+                        // were discarded. The section is still buffered. Rebuild
+                        // its index once, at completion, so toggling the setting
+                        // between reads cannot cause repeated rescans.
+                        Scan::Done(_)
+                            if store && trailers.fields.len() != trailers.field_count() =>
+                        {
+                            trailers.reset();
+                            continue;
+                        }
                         Scan::Done(n)
                             if mode != TrailerMode::Discard && trailers.field_count() > 0 =>
                         {
@@ -459,6 +469,11 @@ pub(crate) enum Encoder {
 }
 
 impl Encoder {
+    #[cfg(feature = "client")]
+    pub(crate) fn is_empty(self) -> bool {
+        matches!(self, Self::Discard | Self::Length(BodyLength(0)))
+    }
+
     pub(crate) fn write<O: Output + ?Sized>(
         &mut self,
         data: &[u8],

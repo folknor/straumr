@@ -611,3 +611,43 @@ fn test_trailers_drop_framing_and_routing_fields() {
     }
     assert_eq!(names, ["X-Sum"]);
 }
+
+#[test]
+fn enabling_trailers_mid_section_reports_all_fields() {
+    let mut server = ServerConn::new();
+    let request = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    assert_eq!(server.feed(request), request.len());
+    assert!(matches!(server.poll(), Ok(ServerEvent::Request(_))));
+    let mut client = ClientConn::new();
+    client
+        .send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
+        .unwrap();
+    let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    assert_eq!(client.feed(response), response.len());
+    assert!(matches!(client.poll(), Ok(ClientEvent::Response(_))));
+
+    for (report, line) in [(false, "A: 1"), (true, "B: 2"), (false, "C: 3")] {
+        server.set_report_trailers(report);
+        client.set_report_trailers(report);
+        let field = format!("{line}\r\n");
+        assert_eq!(server.feed(field.as_bytes()), field.len());
+        assert_eq!(client.feed(field.as_bytes()), field.len());
+        assert!(matches!(server.poll(), Ok(ServerEvent::NeedInput)));
+        assert!(matches!(client.poll(), Ok(ClientEvent::NeedInput)));
+    }
+    server.set_report_trailers(true);
+    client.set_report_trailers(true);
+    assert_eq!(server.feed(b"\r\n"), 2);
+    assert_eq!(client.feed(b"\r\n"), 2);
+    let expected = [("A", &b"1"[..]), ("B", b"2"), ("C", b"3")];
+    let ServerEvent::Trailers(fields) = server.poll().unwrap() else {
+        panic!("missing request trailers");
+    };
+    assert_eq!(fields.collect::<Vec<_>>(), expected);
+    let ClientEvent::Trailers(fields) = client.poll().unwrap() else {
+        panic!("missing response trailers");
+    };
+    assert_eq!(fields.collect::<Vec<_>>(), expected);
+    assert!(matches!(server.poll(), Ok(ServerEvent::RequestEnd)));
+    assert!(matches!(client.poll(), Ok(ClientEvent::ResponseEnd)));
+}

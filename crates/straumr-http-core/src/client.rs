@@ -11,7 +11,7 @@ use crate::{
     grammar::{is_upgrade_protocol, protocol_matches},
     memchr::find_byte,
     method::Kind,
-    out::OutBody,
+    out::{OutBody, request::Continue},
     parse::{
         interpret::{ResponseInfo, interpret_response},
         scanner::{HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
@@ -493,7 +493,7 @@ fn write_request(
     if !request.has_host {
         return Err(UsageError::MissingHost);
     }
-    if request.expect_continue && matches!(request.body, OutBody::Full(_)) {
+    if request.expect_continue == Continue::Wait && matches!(request.body, OutBody::Full(_)) {
         return Err(UsageError::InvalidState(
             crate::InvalidState::ExpectNeedsStream,
         ));
@@ -509,13 +509,22 @@ fn write_request(
     // RFC 9110 section 9.3.6: a CONNECT request has no content. One proxy
     // would read it as a body, another as the start of the tunnel or, once it
     // has refused the tunnel, as the next request.
-    if method == Kind::Connect && encoder != Encoder::Discard {
+    // TRACE also forbids content (RFC 9110 section 9.3.8).
+    if (method == Kind::Connect && encoder != Encoder::Discard)
+        || (method == Kind::Trace && !encoder.is_empty())
+    {
         return Err(UsageError::BodyNotAllowed);
+    }
+    // RFC 9110 section 10.1.1 also applies to a manually supplied Expect.
+    if request.expect_continue != Continue::Absent && encoder.is_empty() {
+        return Err(UsageError::InvalidState(
+            crate::InvalidState::ContinueNeedsBody,
+        ));
     }
     // Issue before emitting the head so exhaustion leaves the output intact.
     let upload = match request.body {
         OutBody::Full(_) => ReqWrite::Sent,
-        OutBody::Length(_) | OutBody::Chunked if request.expect_continue => {
+        OutBody::Length(_) | OutBody::Chunked if request.expect_continue == Continue::Wait => {
             ReqWrite::WaitingContinue(BodyToken::issue()?, encoder)
         }
         OutBody::Length(_) | OutBody::Chunked => ReqWrite::Streaming(BodyToken::issue()?, encoder),
@@ -740,13 +749,14 @@ impl ClientConn {
     /// - the first error recorded by the [`Request`] builder;
     /// - [`UsageError::MissingHost`] when the request has no `host` header;
     /// - [`UsageError::BodyNotAllowed`] for a `CONNECT` with a body, a
-    ///   declared length of zero included (RFC 9110 section 9.3.6);
+    ///   declared length of zero included, or a `TRACE` with content
+    ///   (RFC 9110 sections 9.3.6 and 9.3.8);
     /// - [`UsageError::InvalidState`] when a request is outstanding and this
     ///   one cannot be pipelined (depth 1, depth full, or not idempotent with
     ///   a full body; see [`can_send`](Self::can_send)), when the connection
     ///   has reached EOF, closed or upgraded, when body tokens are exhausted,
-    ///   or when an `expect_continue` request has a full body (it needs
-    ///   `content_length` or `chunked`);
+    ///   when a `100-continue` expectation has no content, or when
+    ///   [`Request::expect_continue`] is used with a buffered body;
     /// - [`UsageError::UnexpectedData`] when response bytes nobody asked for
     ///   are buffered.
     ///
@@ -988,7 +998,9 @@ impl ClientConn {
     ) -> Result<(), UsageError> {
         let upload = self.upload()?;
         upload.encoder(token)?.write(data, out)?;
-        upload.resume();
+        if !data.is_empty() {
+            upload.resume();
+        }
         Ok(())
     }
 
@@ -1367,7 +1379,8 @@ impl ClientConn {
     /// When `true`, each interim response other than `101` (for example
     /// `103 Early Hints`) is reported as [`ClientEvent::Informational`]
     /// before the final response; when `false` (the default) they are
-    /// skipped. Interim responses count against
+    /// skipped. A `100` that ends a wait is always reported as
+    /// [`ClientEvent::Continue`] instead. Interim responses count against
     /// [`Limits::max_interim`](crate::Limits::max_interim) either way.
     ///
     /// # Examples
@@ -1393,6 +1406,8 @@ impl ClientConn {
     /// trailer budgets of [`Limits`]) and reported as
     /// [`ClientEvent::Trailers`] just before [`ClientEvent::ResponseEnd`];
     /// when `false` (the default) they are validated and discarded.
+    ///
+    /// The setting when the section completes applies to every field in it.
     ///
     /// # Examples
     ///
@@ -1544,23 +1559,23 @@ impl ClientConn {
             {
                 Progress::WritingBody
             }
-            State::Active(_, ResponsePhase::Head(_))
-                if self.buf.from(self.buf.pin()).is_empty() =>
-            {
-                Progress::AwaitingResponse
-            }
-            State::Active(_, ResponsePhase::Head(_) | ResponsePhase::Interim(..)) => Progress::Head,
             State::Active(_, ResponsePhase::Body(..)) => Progress::Body,
             State::Active(_, ResponsePhase::Complete(_)) if self.settled() => Progress::Idle,
             State::Active(current, ResponsePhase::Complete(_))
-                if current.permits_next_response() =>
+                if !current.permits_next_response() =>
             {
-                Progress::AwaitingResponse
+                Progress::Closed
             }
-            State::Active(_, ResponsePhase::Complete(_))
-            | State::ReadClosed(_)
-            | State::Closed
-            | State::Failed => Progress::Closed,
+            State::Active(..) => {
+                // A reported interim or completed head can still be pinned.
+                // Only unread bytes belong to the response we await.
+                if self.buf.unread().is_empty() {
+                    Progress::AwaitingResponse
+                } else {
+                    Progress::Head
+                }
+            }
+            State::ReadClosed(_) | State::Closed | State::Failed => Progress::Closed,
             State::Upgraded(_) => Progress::Upgraded,
         }
     }

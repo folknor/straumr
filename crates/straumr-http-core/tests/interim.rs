@@ -396,3 +396,44 @@ fn test_server_send_continue_after_body_began_is_interim_not_allowed() {
         Err(UsageError::InterimNotAllowed)
     );
 }
+
+#[test]
+fn empty_writes_leave_the_continue_decision_to_the_server() {
+    for request in [upload(), upload().chunked()] {
+        let mut conn = ClientConn::new();
+        let mut out = Vec::new();
+        let token = conn.send_request(&request, &mut out).unwrap().unwrap();
+        let len = out.len();
+        conn.send_body(token, b"", &mut out).unwrap();
+        assert!(conn.is_waiting_for_continue());
+        let refusal = b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(conn.feed(refusal), refusal.len());
+        assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+        assert_eq!(
+            conn.send_body(token, b"data", &mut out),
+            Err(UsageError::InvalidState(
+                straumr_http_core::InvalidState::UploadRefused
+            ))
+        );
+        assert_eq!(out.len(), len);
+    }
+}
+
+#[test]
+fn no_continue_expectation_for_an_empty_request() {
+    let put = || Request::put("/").header("host", "a");
+    for request in [
+        put().content_length(0).expect_continue(),
+        put().header("Expect", "other, 100-Continue"),
+        put().header("expect", "100-continue").content_length(0),
+    ] {
+        let mut conn = ClientConn::new();
+        let mut out = Vec::new();
+        assert!(matches!(
+            conn.send_request(&request, &mut out),
+            Err(UsageError::InvalidState(_))
+        ));
+        assert!(out.is_empty());
+        assert!(conn.is_reusable());
+    }
+}

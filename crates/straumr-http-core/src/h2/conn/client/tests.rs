@@ -407,6 +407,11 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
         fields: &[HeaderField::new(b"content-length", b"0")],
         ..get("")
     };
+    let bad = RequestParts {
+        fields: &[HeaderField::new(b"content-length", b"1")],
+        ..request.clone()
+    };
+    assert_eq!(c.send_request(&bad, false), Err(SendError::Body));
     let stream = c.send_request(&request, false).unwrap();
     pump(&mut c, &mut s);
     assert_eq!(
@@ -1756,4 +1761,52 @@ fn a_status_mark_survives_forwarding() {
             assert_eq!(status, head);
         }
     }
+}
+
+#[test]
+fn trace_never_sends_content_or_standard_credentials() {
+    let mut client = ClientConn::new(Config::new());
+    let trace = RequestParts {
+        method: crate::Method::TRACE,
+        ..get("/")
+    };
+    let before = client.output().len();
+    for name in ["Authorization", "Proxy-Authorization", "cOoKiE"] {
+        let request = RequestParts {
+            fields: &[HeaderField::new(name.as_bytes(), b"value")],
+            ..trace.clone()
+        };
+        assert_eq!(
+            client.send_request(&request, true),
+            Err(SendError::Field(Malformed::TraceCredential))
+        );
+    }
+    let request = RequestParts {
+        fields: &[HeaderField::new(b"content-length", b"1")],
+        ..trace.clone()
+    };
+    assert_eq!(client.send_request(&request, false), Err(SendError::Body));
+    assert_eq!(client.output().len(), before);
+    let stream = client.send_request(&trace, false).unwrap();
+    assert_eq!(client.send_data(stream, b"x", true), Err(SendError::Body));
+    assert_eq!(client.send_data(stream, b"", true), Ok(0));
+}
+
+#[test]
+fn no_continue_expectation_for_an_empty_request() {
+    let mut client = ClientConn::new(Config::new());
+    let expect = HeaderField::new(b"Expect", b"other, 100-Continue");
+    let request = RequestParts {
+        fields: &[expect],
+        ..get("/")
+    };
+    let empty = RequestParts {
+        fields: &[expect, HeaderField::new(b"content-length", b"0")],
+        ..get("/")
+    };
+    let before = client.output().len();
+    assert_eq!(client.send_request(&request, true), Err(SendError::Body));
+    assert_eq!(client.send_request(&empty, false), Err(SendError::Body));
+    assert_eq!(client.output().len(), before);
+    assert!(client.send_request(&request, false).is_ok());
 }

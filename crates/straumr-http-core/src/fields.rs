@@ -46,6 +46,14 @@ impl std::fmt::Display for ReservedHeader {
 
 impl std::error::Error for ReservedHeader {}
 
+/// Standard credential fields that TRACE would ask the server to echo
+/// (RFC 9110 section 9.3.8). Callers must also omit their own sensitive fields.
+pub(crate) fn trace_credential(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"authorization")
+        || name.eq_ignore_ascii_case(b"proxy-authorization")
+        || name.eq_ignore_ascii_case(b"cookie")
+}
+
 /// Whether a field named `name` carries credentials.
 pub fn is_credential(name: &http::HeaderName) -> bool {
     credential_bytes(name.as_str().as_bytes())

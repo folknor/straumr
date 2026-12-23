@@ -195,7 +195,8 @@ pub(crate) fn map_request(
         }
     }
     let extended_connect = p.protocol.is_some();
-    let connect = method == b"CONNECT" && !extended_connect;
+    let tunnel = method == b"CONNECT";
+    let connect = tunnel && !extended_connect;
     let method: &[u8] = if extended_connect { b"GET" } else { method };
     let scheme = if connect {
         if p.scheme.is_some() || p.path.is_some() || p.authority.is_none() {
@@ -264,7 +265,9 @@ pub(crate) fn map_request(
         }
         synth.extend_from_slice(b"\r\n");
     }
-    if !end_stream && !has_content_length {
+    // An open CONNECT stream carries tunnel data, even when the
+    // HTTP/1.1 rendering of an extended CONNECT says GET.
+    if !tunnel && !end_stream && !has_content_length {
         synth.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }
     synth.extend_from_slice(b"\r\n");
@@ -278,7 +281,7 @@ pub(crate) fn map_request(
     };
     let view = parsed.view();
     let content_length = view.content_length();
-    if end_stream && content_length.is_some_and(|n| n != 0) {
+    if (end_stream || tunnel) && content_length.is_some_and(|n| n != 0) {
         return Err(Malformed::ContentLength);
     }
     let head = view.to_owned();
@@ -648,6 +651,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.head.view().method_str(), "CONNECT");
+        assert_eq!(m.head.view().framing(), crate::BodyFraming::None);
+        assert!(m.head.view().header("transfer-encoding").is_none());
+        assert!(
+            map(
+                &[
+                    (b":method", b"CONNECT"),
+                    (b":authority", b"a.example:443"),
+                    (b"content-length", b"5"),
+                ],
+                false
+            )
+            .is_err()
+        );
         assert_eq!(m.scheme, None);
         // host alone, no :authority.
         let m = map(

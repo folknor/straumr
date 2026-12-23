@@ -337,6 +337,11 @@ pub(crate) fn interpret_request(
             proxy_connection: false,
         },
     )?;
+    // RFC 9110 section 9.3.6. Decide at the head, before applying body
+    // limits or asking the sender to continue. A zero length is harmless.
+    if method == Kind::Connect && (facts.te_seen || facts.content_length.unwrap_or(0) != 0) {
+        return Err(PeerError::ConnectBody);
+    }
     let framing = body_framing(&facts, version, limits, None)?;
     if facts.hosts > 1 {
         return Err(PeerError::InvalidHost);

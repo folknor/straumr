@@ -191,7 +191,10 @@ impl Connection<Client> {
     /// `end_stream` means
     /// no body follows; otherwise send it with
     /// [`send_data`](Connection::send_data), whose total must match a
-    /// `content-length` given here.
+    /// `content-length` given here. CONNECT and TRACE have no content.
+    /// A successful CONNECT opens the stream for tunnel data. For TRACE
+    /// omit sensitive fields. Authorization, Proxy-Authorization and Cookie
+    /// are refused. A 100-continue expectation requires a body.
     ///
     /// # Errors
     ///

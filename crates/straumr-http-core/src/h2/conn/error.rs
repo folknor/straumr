@@ -271,6 +271,8 @@ pub enum Malformed {
     ConnectionSpecific,
     /// `te` outside a request head or with a value other than `trailers`.
     Te,
+    /// A TRACE request would expose credentials in the response.
+    TraceCredential,
     /// A pseudo-header this crate does not accept (`:protocol` included,
     /// unless [`Config::connect_protocol`](super::Config::connect_protocol)
     /// is on).
@@ -315,6 +317,7 @@ impl core::fmt::Display for Malformed {
             Self::FieldName => "a field name is not a lowercase token",
             Self::FieldValue => "a field value has a byte or whitespace that is not allowed",
             Self::ConnectionSpecific => "a field belongs to one HTTP/1.1 connection",
+            Self::TraceCredential => "a TRACE request cannot carry credentials",
             Self::Te => "a te field other than trailers in a request",
             Self::UnknownPseudo => "a pseudo-field is not known",
             Self::PseudoOrder => "a pseudo-field is repeated or follows a regular field",

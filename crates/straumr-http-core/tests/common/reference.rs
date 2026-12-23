@@ -608,6 +608,9 @@ fn judge(start: &[u8], fields: Vec<NameValue>, at: Range<usize>) -> Option<Judge
         }
     }
     let framing = framing(&fields)?;
+    if *method == b"CONNECT" && framing != Framing::Length(0) {
+        return None;
+    }
     match framing {
         Framing::Chunked if !http11 => return None,
         // The head already declares too much.

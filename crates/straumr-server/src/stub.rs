@@ -171,7 +171,6 @@ impl Reply {
         driver: &Driver,
         stream: &mut &Endpoint,
         conn: &mut ServerConn,
-        exchange: &Exchange,
     ) -> Result<ControlFlow<()>, Failed> {
         let deadline = driver.io.write_deadline();
         let pause = |delay: Duration| -> Result<(), Failed> {
@@ -190,7 +189,7 @@ impl Reply {
         let Some(response) = self.response else {
             return Ok(ControlFlow::Break(()));
         };
-        let candidate = if self.hand_off == exchange.hands_off(response.status()) {
+        let candidate = if self.hand_off == Exchange::hands_off(conn, response.status()) {
             Ok(response)
         } else {
             Err(Failed::application(crate::HandoffRefused.into()))
@@ -259,10 +258,9 @@ impl Final<&Endpoint> for Reply {
         driver: &Driver,
         stream: &mut &Endpoint,
         conn: &mut ServerConn,
-        exchange: &Exchange,
     ) -> Result<ControlFlow<()>, Failed> {
         let reset = self.reset;
-        let result = self.reply(driver, stream, conn, exchange);
+        let result = self.reply(driver, stream, conn);
         if reset {
             // A normal half-close would turn the intended reset into a FIN.
             stream.reset_on_close().map_err(Failed::wire)?;

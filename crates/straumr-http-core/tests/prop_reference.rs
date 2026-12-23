@@ -155,6 +155,12 @@ fn test_what_follows_a_request_agrees() {
         (
             "CONNECT a:1 HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nConnection: close\r\n\r\nzz"
                 .into(),
+            0,
+            Stop::Refused,
+        ),
+        (
+            "CONNECT a:1 HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nConnection: close\r\n\r\nzz"
+                .into(),
             1,
             Stop::Tunnel,
         ),

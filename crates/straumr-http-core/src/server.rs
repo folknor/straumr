@@ -200,8 +200,7 @@ pub enum Progress {
     Body,
     /// Server: the request is complete (or has no body left to read), or it
     /// was refused with a parse error, and its response is not finished.
-    /// Client: the request was sent and nothing of the response has arrived,
-    /// or a pipelined request is next.
+    /// Client: the request was sent and nothing of its response has arrived.
     AwaitingResponse,
     /// A streamed body is being written: the response on a server, the
     /// request on a client.
@@ -1098,6 +1097,8 @@ impl ServerConn {
     /// validated and discarded. Trailers never change how a message is
     /// framed either way.
     ///
+    /// The setting when the section completes applies to every field in it.
+    ///
     /// # Examples
     ///
     /// ```
@@ -1360,7 +1361,10 @@ impl ServerConn {
             OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),
             OutgoingBody::Full(n) | OutgoingBody::Length(n) => Encoder::Length(BodyLength::new(n)),
             OutgoingBody::Chunked if version == Version::Http10 => {
-                persistence = persistence.restrict(CloseReason::UntilClose);
+                // HEAD ends at the blank line even without a known length.
+                if kind == ResponseKind::Body {
+                    persistence = persistence.restrict(CloseReason::UntilClose);
+                }
                 Encoder::CloseDelimited
             }
             OutgoingBody::Chunked => Encoder::Chunked,

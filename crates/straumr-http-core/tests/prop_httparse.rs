@@ -123,7 +123,7 @@ fn has_later_minor_version(input: &[u8]) -> bool {
 /// Refusals where this crate is stricter than httparse on purpose, each with
 /// the rule it enforces. An httparse-accepted input refused for any other
 /// reason is a failure.
-fn stricter_reason(e: PeerError) -> Option<&'static str> {
+fn stricter_reason(e: PeerError, head: &Head) -> Option<&'static str> {
     Some(match e {
         PeerError::BareLf => {
             "LF must follow CR (RFC 9112 2.2 MAY accept; refused so every hop agrees on line ends)"
@@ -139,6 +139,17 @@ fn stricter_reason(e: PeerError) -> Option<&'static str> {
         PeerError::ConflictingFraming => {
             "Content-Length with Transfer-Encoding refused (RFC 9112 6.1)"
         }
+        PeerError::ConnectBody
+            if head.method == b"CONNECT"
+                && head.fields.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case(b"transfer-encoding")
+                        || (name.eq_ignore_ascii_case(b"content-length")
+                            && value.iter().all(u8::is_ascii_digit)
+                            && value.iter().any(|&digit| digit != b'0'))
+                }) =>
+        {
+            "CONNECT requests have no content (RFC 9110 9.3.6)"
+        }
         PeerError::InvalidTransferEncoding => {
             "Transfer-Encoding must end in one chunked (RFC 9112 6.3)"
         }
@@ -152,7 +163,7 @@ fn stricter_reason(e: PeerError) -> Option<&'static str> {
             "obs-fold and whitespace before the first field refused (RFC 9112 5.2, 2.2)"
         }
         PeerError::WhitespaceBeforeColon => "whitespace before the colon (RFC 9112 5.1 MUST)",
-        PeerError::BodyTooLarge => "declared body above max_body, refused on the header line",
+        PeerError::BodyTooLarge => "declared body above max_body, refused at the head",
         PeerError::StartLineTooLong | PeerError::HeadersTooLarge | PeerError::TooManyHeaders => {
             "configured budgets"
         }
@@ -199,7 +210,7 @@ fn compare(input: &[u8]) -> Result<Outcome, String> {
             },
             show()
         )),
-        (Ours::Refused(e), Theirs::Head(_)) => match stricter_reason(e) {
+        (Ours::Refused(e), Theirs::Head(head)) => match stricter_reason(e, &head) {
             Some(_) => Ok(Outcome::Stricter(e)),
             None => Err(format!(
                 "this crate refused with {e:?} a head httparse accepts: {}",
@@ -216,6 +227,7 @@ const SEEDS: &[&[u8]] = &[
     b"POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n",
     b"OPTIONS * HTTP/1.1\r\nHost: [::1]:80\r\n\r\n",
     b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+    b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nContent-Length: 0\r\n\r\n",
     b"GET http://example.com/a%20b HTTP/1.1\r\nHost: example.com\r\n\r\n",
     b"GET / HTTP/1.0\r\nUser-Agent: test/1.0\r\n\r\n",
     b"\r\nPUT /x HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nX-A: 1\r\nX-B: \t2 \r\n\r\n",
@@ -347,6 +359,7 @@ fn test_stricter_refusals_are_counted_by_variant() {
         "InvalidTarget",
         "InvalidContentLength",
         "InvalidTransferEncoding",
+        "ConnectBody",
     ] {
         assert!(
             tally.contains_key(expected),
@@ -364,6 +377,7 @@ fn test_stricter_refusals_are_counted_by_variant() {
                 "InvalidContentLength",
                 "DuplicateContentLength",
                 "ConflictingFraming",
+                "ConnectBody",
                 "InvalidTransferEncoding",
                 "UnsupportedTransferEncoding",
                 "TransferEncodingInHttp10",

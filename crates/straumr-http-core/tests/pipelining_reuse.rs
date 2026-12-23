@@ -949,3 +949,29 @@ fn rejected_pipeline_candidates_leave_the_wire_and_queue_untouched() {
     conn.send_request(&get("/ok"), &mut out).unwrap();
     assert_eq!(conn.outstanding(), 2);
 }
+
+#[test]
+fn progress_tracks_the_first_byte_after_a_reported_head() {
+    for pipelined in [false, true] {
+        let mut conn = ClientConn::with_limits(Limits::new().try_with_pipeline_depth(2).unwrap());
+        conn.set_report_informational(true);
+        let mut out = Vec::new();
+        conn.send_request(&get("/1"), &mut out).unwrap();
+        if pipelined {
+            conn.send_request(&get("/2"), &mut out).unwrap();
+            let head = b"HTTP/1.1 204 No Content\r\n\r\n";
+            assert_eq!(conn.feed(head), head.len());
+            assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+            assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+        } else {
+            let head = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+            assert_eq!(conn.feed(head), head.len());
+            assert!(matches!(conn.poll(), Ok(ClientEvent::Informational(_))));
+        }
+        assert_eq!(conn.progress(), Progress::AwaitingResponse);
+        assert_eq!(conn.feed(b"H"), 1);
+        assert_eq!(conn.progress(), Progress::Head);
+        assert!(matches!(conn.poll(), Ok(ClientEvent::NeedInput)));
+        assert_eq!(conn.progress(), Progress::Head);
+    }
+}

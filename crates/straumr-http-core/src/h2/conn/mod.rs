@@ -409,7 +409,8 @@ pub enum Event<'a> {
         stream: StreamId,
         /// The head, as an HTTP/1.1 one. Its framing says whether a body
         /// follows: none, a `content-length`, or chunked (a body of unknown
-        /// length; HTTP/2 itself has no chunked encoding).
+        /// length; HTTP/2 itself has no chunked encoding). Both forms of
+        /// CONNECT have no request body. Their open streams carry tunnel data.
         ///
         /// An extended `CONNECT` reads as the `GET` it replaces here. With
         /// [`Config::connect_protocol`] on, look for `:protocol` in `fields`
@@ -626,8 +627,9 @@ pub enum SendError {
     Status,
     /// A field name or value HTTP/2 cannot carry.
     Field(Malformed),
-    /// A body on a response that has none (`HEAD`, `204`, `205`, `304`), or more
-    /// or less body than its `content-length`.
+    /// A body on a CONNECT or TRACE request or on a response that has
+    /// none (`HEAD`, `204`, `205`, `304`), a 100-continue expectation without
+    /// content, or a length mismatch.
     Body,
     /// The connection is closed.
     Closed,

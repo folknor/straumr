@@ -14,14 +14,12 @@ const BODY_WINDOW: usize = 16 * 1024;
 
 /// The budgets a connection enforces on incoming messages.
 ///
-/// Every limit is checked **before** the bytes it governs are buffered or
-/// allocated: a declared `Content-Length` above [`max_body`](Limits::max_body)
-/// is refused on the header line, a chunk size is checked against the
-/// remaining body budget before its data is read, and the connection's input
-/// buffer can never grow past [`buffer_capacity`](Limits::buffer_capacity):
-/// `head + max(head, max_trailer_bytes, max_chunk_line) + 16 KiB` (64 KiB with the defaults), where
-/// `head = max_start_line + max_header_bytes`:
-/// room for a pinned head plus one partial chunk line or trailer section.
+/// The parser checks a declared body length against [`max_body`](Limits::max_body)
+/// when it interprets the complete head. It checks each chunk size against
+/// the remaining budget before delivering any of that chunk. Neither length
+/// determines an allocation. A read may already have supplied some body
+/// bytes along with the head or chunk line. The input buffer holds at most
+/// [`buffer_capacity`](Limits::buffer_capacity) bytes, including read-ahead.
 ///
 /// Use the `try_with_*` setters for external configuration. They return
 /// [`InvalidLimit`] for a value outside the supported range.
@@ -257,9 +255,9 @@ impl Limits {
     /// Sets the longest accepted single field line (name, colon, value, and
     /// CRLF), in headers and trailers alike. Supported range `4..=16 MiB`. A line
     /// over it is [`PeerError::FieldLineTooLong`](crate::PeerError::FieldLineTooLong)
-    /// (431), checked before the rest of the line is buffered. The whole
-    /// section is still bounded by
-    /// [`max_header_bytes`](Self::max_header_bytes).
+    /// (431), without waiting for the rest of the line. The section also
+    /// has its own [header](Self::max_header_bytes) or
+    /// [trailer](Self::max_trailer_bytes) budget.
     ///
     /// # Examples
     ///

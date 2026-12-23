@@ -386,17 +386,19 @@ fn test_connect_is_never_sent_with_a_body() {
         let wire = format!("CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n{body}");
         let mut server = ServerConn::new();
         assert_eq!(server.feed(wire.as_bytes()), wire.len());
-        let ServerEvent::Request(head) = server.poll().unwrap() else {
-            panic!("{wire}")
-        };
-        assert_eq!(
-            conn.send_request(&Request::forward_from(&head), &mut out),
-            Err(UsageError::BodyNotAllowed),
-            "{wire}"
-        );
-        assert!(out.is_empty());
+        assert_eq!(server.poll().unwrap_err(), PeerError::ConnectBody);
+        assert!(matches!(server.poll(), Ok(ServerEvent::Closed)));
     }
-    conn.send_request(&connect(), &mut out).unwrap();
+    let mut server = ServerConn::new();
+    let wire = b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nContent-Length: 0\r\n\r\nTLS";
+    assert_eq!(server.feed(wire), wire.len());
+    let ServerEvent::Request(head) = server.poll().unwrap() else {
+        panic!("expected a bodyless CONNECT")
+    };
+    conn.send_request(&Request::forward_from(&head), &mut out)
+        .unwrap();
+    assert!(matches!(server.poll(), Ok(ServerEvent::RequestEnd)));
+    assert_eq!(server.remaining_input(), b"TLS");
     assert_eq!(out, b"CONNECT a:443 HTTP/1.1\r\nhost: a:443\r\n\r\n");
 }
 
