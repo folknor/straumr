@@ -377,6 +377,9 @@ impl Inner {
                 }
             }
         }
+        // The environment bypass was already applied, including its
+        // loopback policy. Only explicit system exceptions remain.
+        s.bypass.loopback = false;
         s.manual(target)
     }
 }
@@ -572,20 +575,20 @@ fn parse_proxy_setting(value: &str) -> Result<ProxySlot> {
 }
 
 fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
+    let matches = |key: &std::ffi::OsStr, name: &str| {
+        key.to_str()
+            .is_some_and(|k| k == name || ignore_case && k.eq_ignore_ascii_case(name))
+    };
     let get = |name: &str| {
-        // An empty variable counts as unset.
+        // Discard empty values before choosing the spelling. A value
+        // that cannot be decoded is still set.
         let find = |name: &str| {
             vars.iter()
-                .find(|(k, v)| {
-                    !v.is_empty()
-                        && k.to_str().is_some_and(|k| {
-                            k == name || ignore_case && k.eq_ignore_ascii_case(name)
-                        })
-                })
+                .find(|(k, v)| matches(k, name) && v.to_str().is_none_or(|v| !v.trim().is_empty()))
                 .map(|(_, v)| v)
         };
         // A CGI server sets HTTP_PROXY from a Proxy header of the request.
-        let cgi = name == "HTTP_PROXY" && vars.iter().any(|(k, _)| k == "REQUEST_METHOD");
+        let cgi = name == "HTTP_PROXY" && vars.iter().any(|(k, _)| matches(k, "REQUEST_METHOD"));
         if cgi {
             if ignore_case {
                 return None;
@@ -636,6 +639,41 @@ mod tests {
         show(r.lookup(&Target::parse(url).unwrap()))
     }
     const BAD: &str = "invalid proxy environment variable HTTPS_PROXY";
+
+    #[test]
+    fn discovery_environment_precedence() {
+        let vars = [
+            ("HTTP_PROXY".into(), "  ".into()),
+            ("http_proxy".into(), "p".into()),
+        ];
+        assert_eq!(
+            environment(&vars, false).proxies.http.expect_proxy().host(),
+            "p"
+        );
+        let windows = [
+            ("http_proxy".into(), "p".into()),
+            ("Request_Method".into(), "".into()),
+        ];
+        assert!(environment(&windows, true).proxies.is_empty());
+        assert!(!environment(&windows, false).proxies.is_empty());
+    }
+
+    #[test]
+    fn discovery_loopback_override_reaches_system_routes() {
+        let mut settings = SystemSettings::new(Origin::Application);
+        settings.proxies.http = ProxySlot::Set(Proxy::parse("p").unwrap());
+        settings.bypass = Bypass::parse("localhost:81", Dialect::WinInet);
+        let resolver = Resolver::builder()
+            .environment([("NO_PROXY", "<-loopback>")])
+            .settings(settings)
+            .build();
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let target = Target::new("http", host, 80).unwrap();
+            assert_eq!(show(resolver.lookup(&target)), "http://p:80");
+        }
+        let listed = Target::new("http", "localhost", 81).unwrap();
+        assert_eq!(show(resolver.lookup(&listed)), "direct");
+    }
 
     #[test]
     fn variables() {

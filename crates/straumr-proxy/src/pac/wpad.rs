@@ -39,9 +39,7 @@ fn domains(fqdn: &str) -> Vec<String> {
 /// The URI scheme a text begins with.
 fn scheme(text: &str) -> Option<&str> {
     let (scheme, _) = text.split_once(':')?;
-    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.');
-    (scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(allowed))
-        .then_some(scheme)
+    crate::target::valid_scheme(scheme).then_some(scheme)
 }
 /// Whether a leased location is one a script can be fetched from. A lease does
 /// not get to name a file of this machine. The URL parser would make up for
@@ -96,28 +94,35 @@ fn leases(end: &straumr_http::Cutoff) -> Result<Vec<String>, WpadFailure> {
 // These files are the portable backend's hostname sources. If the local
 // hostname lacks a domain, the first configured search domain supplies it.
 fn fqdn(read: impl Fn(&str) -> io::Result<Vec<u8>>) -> io::Result<Option<String>> {
-    // Another line of a file may hold anything.
-    let text = |path| match read(path) {
-        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+    // Decode only the fields we use. A comment may hold arbitrary
+    // bytes, but an unreadable search domain is a failed discovery.
+    let contents = |path| match read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    let name = match text("/proc/sys/kernel/hostname")? {
+    let name = match contents("/proc/sys/kernel/hostname")? {
         Some(name) => Some(name),
-        None => text("/etc/hostname")?,
+        None => contents("/etc/hostname")?,
     };
     let Some(name) = name else {
         return Ok(None);
     };
-    let name = name.trim();
+    let name = std::str::from_utf8(&name).map_err(io::Error::other)?.trim();
     if name.contains('.') {
         return Ok(Some(name.into()));
     }
-    let resolv = text("/etc/resolv.conf")?.unwrap_or_default();
-    let domain = resolv.lines().find_map(|line| {
-        let mut words = line.split_whitespace();
-        matches!(words.next()?, "search" | "domain").then(|| words.next())?
+    let resolv = contents("/etc/resolv.conf")?.unwrap_or_default();
+    let domain = resolv.split(|b| *b == b'\n').find_map(|line| {
+        let mut words = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|word| !word.is_empty());
+        matches!(words.next()?, b"search" | b"domain").then(|| words.next())?
     });
+    let domain = domain
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(io::Error::other)?;
     Ok(domain.map(|domain| format!("{name}.{domain}")))
 }
 fn guesses(name: Option<&str>) -> Vec<String> {
@@ -194,6 +199,18 @@ mod tests {
             failing,
             [Some(WpadFailure::Lease), Some(WpadFailure::Domain)]
         );
+    }
+
+    #[test]
+    fn discovery_unreadable_domain_is_not_an_absent_domain() {
+        for name in [b"pc.\xff.example.org".as_slice(), b"pc"] {
+            let result = fqdn(|path| match path {
+                "/proc/sys/kernel/hostname" => Ok(name.into()),
+                "/etc/resolv.conf" => Ok(b"search \xff.example.org".to_vec()),
+                _ => unreachable!(),
+            });
+            assert!(result.is_err());
+        }
     }
 
     /// Only a file that is not there says nothing. One that cannot be read may

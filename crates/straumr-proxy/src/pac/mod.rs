@@ -202,6 +202,20 @@ impl Engine {
 mod tests {
     use super::*;
     #[test]
+    fn discovery_pac_proxy_names_fit_dns() {
+        let label = "a".repeat(63);
+        let max = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert!(parse_pac_result(&format!("PROXY {max}.:80")).is_ok());
+        for invalid in [
+            format!("{max}b"),
+            format!("{label}a.test"),
+            "a..test".into(),
+        ] {
+            assert!(parse_pac_result(&format!("PROXY {invalid}:80; DIRECT")).is_err());
+        }
+    }
+
+    #[test]
     fn answers() {
         let shown = |text| -> Vec<String> {
             parse_pac_result(text)

@@ -106,11 +106,11 @@ protocol give the same numbers different meanings.
 `Resolver::default()` follows the machine:
 
 1. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, uppercase first.
-   When any proxy variable is set they decide alone. An empty one counts as
-   unset, and `NO_PROXY` by itself leaves the proxy to the system. Where
-   `REQUEST_METHOD` is set, as for a CGI program, `HTTP_PROXY` is ignored, since
-   a client could have set it with a `Proxy` header. On Unix `http_proxy` still
-   counts there.
+   When any proxy variable is set they decide alone. Empty and whitespace-only
+   values count as unset. With only `NO_PROXY` set, the system supplies the
+   proxy. Where `REQUEST_METHOD` is set, as for a CGI program, `HTTP_PROXY`
+   is ignored, since a client could have set it with a `Proxy` header. On
+   Unix `http_proxy` still counts there.
 2. The system: Internet Options on Windows, System Configuration on macOS,
    and GNOME, MATE, KDE or NetworkManager elsewhere. Their PAC script or
    discovery comes before their manual proxies. `NO_PROXY` still counts.
@@ -129,14 +129,20 @@ and desktop-selection variables. Use `settings_reader` to replace the system
 read, which gets the `Cutoff` it has to end at, or `system(false)` to use
 environment routing alone. On Windows, system settings belong to the current
 Windows account. A service without Internet Options configured can get a direct
-route. NetworkManager supplies automatic proxy configuration. Its browser-only
-setting does not affect this client.
+route. A Windows proxy without a protocol qualifier applies to every scheme.
+In GNOME a zero port disables a proxy, and HTTPS uses the HTTP proxy when
+its own is disabled. NetworkManager supplies automatic proxy configuration.
+Its browser-only setting does not affect this client. A configured PAC URL
+takes precedence over an inline script. Only when both are empty does
+NetworkManager's automatic mode select WPAD.
 
 `NO_PROXY` takes names, which cover their subdomains, addresses, CIDR ranges,
-each with an optional port, `*`, and globs. Address rules match addresses as
-written in the URL and never resolve a name. Discovered settings leave
-loopback targets alone unless the list holds `<-loopback>`. An explicit
-configuration has no such exception.
+each with an optional port, `*`, and globs. The forms `example.com`,
+`.example.com` and `*.example.com` all include the domain itself.
+Address rules match address literals and never resolve a name. Discovered
+settings leave loopback targets alone unless `NO_PROXY` holds `<-loopback>`.
+This removes only the implicit exception. Explicit bypass rules still apply.
+`Resolver::explicit` has no implicit exception.
 
 `socks5://` and `socks4://` resolve the origin on this machine. `socks5h://`
 and `socks4a://` leave that to the proxy, so the name is not seen by the local
@@ -155,12 +161,13 @@ A script sees the origin of a secure URL only, and never a query. When the
 system's script cannot be reached the manual proxies and then a direct route
 are used, as in browsers. `PacFailure::Error` forbids that. A script that
 fails, answers with nothing usable, or comes from a server that fails TLS is
-always an error. So is one that gives no answer in time, and on macOS every
-failure of CFNetwork that does not say there was no way to a script:
-`NativePacFailure::CfNetwork` has its code. A reachable PAC server that
-redirects to an unreachable destination also returns an error with the `pac`
-engine. CFNetwork and WinHTTP do not tell that apart from a server that is
-itself unreachable.
+always an error. The portable engine treats an empty string as an explicit
+direct answer. A script that gives no answer in time is an error. On macOS
+only a CFNetwork failure that says the script was unreachable permits fallback.
+`NativePacFailure::CfNetwork` carries the code for other failures. The
+`pac` engine also reports an error when a reachable PAC server redirects
+to an unreachable destination. CFNetwork and WinHTTP do not tell that
+apart from a server that is itself unreachable.
 
 On macOS discovery asks the script that System Configuration found, by DHCP or
 as `http://wpad/wpad.dat`, and never a script that is configured.

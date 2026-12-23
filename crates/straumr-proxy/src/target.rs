@@ -19,9 +19,19 @@ pub enum TargetScheme {
     Web(straumr_http_core::WebScheme),
     Other(String),
 }
+pub(crate) fn valid_scheme(scheme: &str) -> bool {
+    scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 impl TargetScheme {
     pub(crate) fn parse(scheme: &str) -> Result<Self> {
-        if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if !valid_scheme(scheme) {
             return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
         }
         let scheme = scheme.to_ascii_lowercase();
@@ -169,6 +179,17 @@ impl fmt::Debug for Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_schemes_follow_url_syntax() {
+        let target = Target::parse("git+ssh://repo.test:22/path").unwrap();
+        assert_eq!(target.pac_url(), "git+ssh://repo.test:22/");
+        assert_eq!(
+            Target::new("A.B-c", "h", 1).unwrap().scheme().as_str(),
+            "a.b-c"
+        );
+        assert!(Target::new("1bad", "h", 1).is_err());
+    }
+
     #[test]
     fn scripts_see_no_secrets() {
         let see = |u| Target::parse(u).unwrap().pac_url();

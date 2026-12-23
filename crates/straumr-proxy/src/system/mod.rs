@@ -153,13 +153,32 @@ impl SystemSettings {
             .set(slot, proxy.map_or(ProxySlot::Unreadable, ProxySlot::Set));
     }
 
-    /// Store a proxy setting under its scheme. An empty one is not set.
-    #[cfg(any(unix, windows, test))]
+    /// A proxy list stores the port in the endpoint itself. An empty
+    /// entry is unset.
+    #[cfg(any(windows, test))]
     fn set(&mut self, slot: RouteSlot, value: &str, vocabulary: Vocabulary) {
-        let value = value.trim();
-        if value.is_empty() {
-            return;
+        if !value.trim().is_empty() {
+            self.set_endpoint(slot, value, None, vocabulary);
         }
+    }
+
+    /// A desktop with separate fields supplies a port even when it is
+    /// empty or zero. A disabled slot supplies no endpoint at all.
+    #[cfg(any(unix, test))]
+    fn set_at(&mut self, slot: RouteSlot, endpoint: Option<(&str, &str)>, vocabulary: Vocabulary) {
+        if let Some((host, port)) = endpoint {
+            self.set_endpoint(slot, host, Some(port.trim()), vocabulary);
+        }
+    }
+
+    #[cfg(any(unix, windows, test))]
+    fn set_endpoint(
+        &mut self,
+        slot: RouteSlot,
+        value: &str,
+        separate_port: Option<&str>,
+        vocabulary: Vocabulary,
+    ) {
         let scheme = match slot {
             RouteSlot::Http => "http",
             RouteSlot::Https => "https",
@@ -167,43 +186,10 @@ impl SystemSettings {
         };
         let default = Scheme::from_vocabulary(scheme, vocabulary)
             .expect("system vocabulary covers manual proxy schemes");
-        self.store(slot, Proxy::parse_endpoint(value, default, vocabulary));
-    }
-    /// Validate an enabled slot with its host and port kept apart.
-    /// Readers pass None when their settings leave a slot disabled.
-    /// A port of zero selects the scheme's default.
-    #[cfg(any(unix, test))]
-    pub(crate) fn set_at(
-        &mut self,
-        slot: RouteSlot,
-        endpoint: Option<(&str, &str)>,
-        vocabulary: Vocabulary,
-    ) {
-        let Some((host, port)) = endpoint else {
-            return;
-        };
-        let host = host.trim().trim_end_matches('/');
-        if host.is_empty() {
-            self.store(
-                slot,
-                Err(crate::Error::Invalid(crate::InvalidInput::ProxyHost)),
-            );
-            return;
-        }
-        let (prefix, address) = host
-            .split_once("://")
-            .map_or(("", host), |(scheme, address)| {
-                (&host[..scheme.len() + 3], address)
-            });
-        let host = if address.parse::<std::net::Ipv6Addr>().is_ok() {
-            format!("{prefix}[{address}]")
-        } else {
-            host.into()
-        };
-        match port.trim() {
-            "" | "0" => self.set(slot, &host, vocabulary),
-            port => self.set(slot, &format!("{host}:{port}"), vocabulary),
-        }
+        self.store(
+            slot,
+            Proxy::parse_endpoint(value, default, vocabulary, separate_port),
+        );
     }
 }
 

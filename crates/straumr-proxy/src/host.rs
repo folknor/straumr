@@ -39,7 +39,9 @@ pub(crate) fn parse_host(text: &str) -> Option<Host<String>> {
             if d.ends_with('.') {
                 d.pop();
             }
-            if d.is_empty() || d.ends_with('.') || d.len() > 255 {
+            // After IDNA and removal of the root dot, DNS wire format
+            // costs two more bytes (the first length and the root).
+            if d.len() > 253 || d.split('.').any(|label| !(1..=63).contains(&label.len())) {
                 return None;
             }
             Some(Host::Domain(d))
@@ -47,6 +49,13 @@ pub(crate) fn parse_host(text: &str) -> Option<Host<String>> {
         host => Some(host),
     }
 }
+pub(crate) fn parse_port(port: &str) -> Option<u16> {
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse().ok().filter(|p| *p != 0)
+}
+
 /// `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address.
 pub(crate) fn split_port(text: &str) -> Option<(&str, Option<u16>)> {
     if text.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -57,11 +66,7 @@ pub(crate) fn split_port(text: &str) -> Option<(&str, Option<u16>)> {
         None => Some((text, None)),
         Some(i) => {
             let (host, port) = text.split_at(after_bracket + i);
-            let port = &port[1..];
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            Some((host, Some(port.parse().ok().filter(|p| *p != 0)?)))
+            Some((host, Some(parse_port(&port[1..])?)))
         }
     }
 }

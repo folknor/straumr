@@ -38,6 +38,8 @@ pub(crate) fn settings(options: InternetOptions) -> SystemSettings {
             "" => {
                 s.set(RouteSlot::Http, server, Vocabulary::WinInet);
                 s.set(RouteSlot::Https, server, Vocabulary::WinInet);
+                // An unqualified server speaks HTTP even for the fallback slot.
+                s.proxies.fallback.clone_from(&s.proxies.http);
             }
             "http" => s.set(RouteSlot::Http, server, Vocabulary::WinInet),
             "https" => s.set(RouteSlot::Https, server, Vocabulary::WinInet),
@@ -78,6 +80,17 @@ mod tests {
         assert_eq!(via(&s, "https://a.x/"), "socks4://d:1080");
         let no_fallback = read("https=a:bad", "");
         assert_eq!(via(&no_fallback, "http://a.x/"), "direct");
+    }
+
+    #[test]
+    fn discovery_unqualified_proxy_applies_to_every_scheme() {
+        let s = read("proxy.corp:8080", "");
+        assert_eq!(via(&s, "imap://mail.example:143"), "http://proxy.corp:8080");
+        let s = read("proxy.corp:bad", "");
+        assert!(
+            s.manual(&Target::new("imap", "mail.example", 143).unwrap())
+                .is_err()
+        );
     }
 
     #[test]

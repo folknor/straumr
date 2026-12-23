@@ -602,10 +602,6 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
         Some(b.deadline.within(timeout))
     })?;
     NAMES.with_borrow_mut(|names| {
-        if names.len() >= limits::CACHED_NAMES {
-            fell_short();
-            return Ok(Vec::new());
-        }
         let unable = || {
             fell_short();
             JsError::from_opaque(JsValue::undefined())
@@ -634,6 +630,16 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
         // An exhausted evaluation deadline must never produce a false DNS predicate.
         spend(|_| Some(()))?;
         let at = RUNTIME.with_borrow(|runtime| runtime.clock.now());
+        // Capacity bounds what we remember. It must never turn a new
+        // lookup into a negative answer for the rest of the TTL.
+        if names.len() >= limits::CACHED_NAMES
+            && let Some(oldest) = names
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(name, _)| name.clone())
+        {
+            names.remove(&oldest);
+        }
         names.insert(host.into(), (at, list.clone()));
         Ok(list)
     })
@@ -716,8 +722,9 @@ impl Cache {
     }
 
     fn entry(&self, source: &Source) -> Result<CachedScript> {
-        let mut cache = crate::util::lock(&self.entries);
+        // The application supplies the clock and can re-enter the resolver.
         let now = self.runtime.clock.now();
+        let mut cache = crate::util::lock(&self.entries);
         cache.retain(|_, entry| {
             // Asked first: a load can end, and let go, in between.
             let held = Arc::get_mut(entry).is_none();
@@ -1177,6 +1184,30 @@ mod tests {
         let text = format!("function FindProxyForURL(url, host) {{ {body} }}");
         PacScript::new(&text, Duration::from_secs(5))?.find_proxy(&Target::parse(url)?)
     }
+    #[test]
+    fn discovery_clock_is_called_outside_the_script_cache_lock() {
+        #[derive(Default)]
+        struct Checking(std::sync::OnceLock<std::sync::Weak<Cache>>);
+        impl straumr_http::Clock for Checking {
+            fn now(&self) -> Instant {
+                if let Some(cache) = self.0.get().and_then(std::sync::Weak::upgrade) {
+                    assert!(cache.entries.try_lock().is_ok());
+                }
+                crate::tuning::monotonic_now()
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let clock = Arc::new(Checking::default());
+        let cache = Arc::new(Cache::new(
+            Arc::<Checking>::clone(&clock),
+            crate::PacTuning::default(),
+        ));
+        clock.0.set(Arc::downgrade(&cache)).unwrap();
+        let _entry = cache.entry(&Source::Detect).unwrap();
+    }
+
     #[test]
     fn script_cache_distinguishes_sources_and_bounds_entries() {
         let cache = Cache::new(
@@ -2012,6 +2043,23 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn discovery_full_dns_cache_still_resolves_new_names() {
+        let now = crate::tuning::monotonic_now();
+        arm(Cutoff::after(Arc::new(straumr_http::SystemClock), LONG));
+        NAMES.with_borrow_mut(|names| {
+            for i in 0..limits::CACHED_NAMES {
+                names.insert(format!("cached-{i}.test"), (now, Vec::new()));
+            }
+        });
+        let resolved = resolve("localhost").unwrap();
+        assert!(resolved.iter().any(IpAddr::is_loopback));
+        NAMES.with_borrow(|names| {
+            assert_eq!(names.len(), limits::CACHED_NAMES);
+            assert_eq!(names["localhost"].1, resolved);
+        });
+    }
+
     #[test]
     fn host_function_budget() {
         arm(Cutoff::after(

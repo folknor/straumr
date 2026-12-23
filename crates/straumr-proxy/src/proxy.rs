@@ -1,7 +1,7 @@
 //! Proxy endpoints, scheme vocabularies and manual routing tables.
 use crate::{
     Credentials, Error, Result, Target,
-    host::{bare, parse_host, split_port},
+    host::{bare, parse_host, parse_port, split_port},
     target::RouteSlot,
 };
 use std::{fmt, str::FromStr};
@@ -181,16 +181,22 @@ impl Proxy {
     /// to http. Credentials are percent-decoded. A path is ignored for HTTP
     /// proxies, as curl does, and refused for SOCKS, where it names a socket.
     pub fn parse(text: &str) -> Result<Self> {
-        Self::parse_endpoint(text, Scheme::Http, Vocabulary::Curl)
+        Self::parse_endpoint(text, Scheme::Http, Vocabulary::Curl, None)
     }
 
     pub(crate) fn parse_endpoint(
         text: &str,
         default: Scheme,
         vocabulary: Vocabulary,
+        separate_port: Option<&str>,
     ) -> Result<Self> {
         let text = text.trim();
-        let (scheme, rest) = match text.split_once("://") {
+        // Only a prefix can name the scheme. An ignored HTTP path,
+        // query or fragment may itself contain a URL.
+        let prefix = text
+            .split_once("://")
+            .filter(|(s, _)| !s.contains(['/', '?', '#']));
+        let (scheme, rest) = match prefix {
             Some((s, rest)) => (
                 Scheme::from_vocabulary(
                     s,
@@ -206,6 +212,9 @@ impl Proxy {
             None => (default, text),
         };
         let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        if separate_port.is_some() && !matches!(path, "" | "/") {
+            return Err(Error::Invalid(crate::InvalidInput::ProxyHost));
+        }
         if scheme.is_socks() && !matches!(path, "" | "/") {
             return Err(Error::Unsupported(crate::UnsupportedFeature::SocksPath));
         }
@@ -213,9 +222,15 @@ impl Proxy {
             Some((login, host)) => (Some(login), host),
             None => (None, authority),
         };
-        let (host, port) =
-            split_port(host_port).ok_or(Error::Invalid(crate::InvalidInput::ProxyPort))?;
-        let mut proxy = Self::new(scheme, host, port.unwrap_or(scheme.default_port()))?;
+        let bad_port = || Error::Invalid(crate::InvalidInput::ProxyPort);
+        let (host, embedded) = split_port(host_port).ok_or_else(bad_port)?;
+        // A separate port never becomes part of a URL or IPv6 address.
+        let port = match (embedded, separate_port) {
+            (port, None | Some("" | "0")) => port.unwrap_or(scheme.default_port()),
+            (None, Some(port)) => parse_port(port).ok_or_else(bad_port)?,
+            (Some(_), Some(_)) => return Err(bad_port()),
+        };
+        let mut proxy = Self::new(scheme, host, port)?;
         if let Some(login) = login.filter(|s| !s.is_empty()) {
             let (user, password) = login.split_once(':').unwrap_or((login, ""));
             let decode = |s: &str| -> Vec<u8> { percent_encoding::percent_decode_str(s).collect() };
@@ -508,6 +523,14 @@ mod tests {
             (4, Some(Socks4)),
         ] {
             assert_eq!(Scheme::from_winhttp(number), scheme);
+        }
+    }
+
+    #[test]
+    fn discovery_scheme_can_only_precede_the_authority() {
+        for tail in ["/next=http://other", "?next=https://other", "#http://other"] {
+            let proxy = Proxy::parse(&format!("p:3128{tail}")).unwrap();
+            assert_eq!(proxy, Proxy::parse("http://p:3128").unwrap());
         }
     }
 

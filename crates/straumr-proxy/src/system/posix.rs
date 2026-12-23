@@ -18,6 +18,27 @@ fn parse_gsettings(output: &str) -> Values {
         })
         .collect()
 }
+/// A GVariant string escape after its backslash. Decode in place so
+/// reading a password never creates an unwiped copy of it.
+fn escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    Some(match chars.next()? {
+        'a' => '\x07',
+        'b' => '\x08',
+        'f' => '\x0c',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => '\x0b',
+        c @ ('u' | 'U') => {
+            let count = if c == 'u' { 4 } else { 8 };
+            let digits = chars.as_str().get(..count)?;
+            let value = char::from_u32(u32::from_str_radix(digits, 16).ok()?)?;
+            *chars = chars.as_str()[count..].chars();
+            value
+        }
+        other => other,
+    })
+}
 /// The strings of a GVariant value: one, or an array such as `['a', 'b']`.
 fn strings(value: &str) -> Vec<Zeroizing<String>> {
     let mut out = Vec::new();
@@ -40,7 +61,7 @@ fn strings(value: &str) -> Vec<Zeroizing<String>> {
         let mut text = String::with_capacity(chars.as_str().len() - end.as_str().len());
         while let Some(d) = chars.next() {
             match d {
-                '\\' => text.extend(chars.next()),
+                '\\' => text.extend(escape(&mut chars)),
                 d if d == c => break,
                 d => text.push(d),
             }
@@ -73,9 +94,11 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             ] {
                 let child = format!("{schema}.{key}");
                 let host = text(&child, "host");
-                // GNOME can supply a default port for an unset host.
-                let endpoint =
-                    (!host.trim().is_empty()).then(|| (host.as_str(), raw(&child, "port")));
+                // org.gnome.system.proxy disables a slot with a zero port
+                // even when it retains the previous host.
+                let port = raw(&child, "port");
+                let enabled = !(host.trim().is_empty() || origin == Origin::Gnome && port == "0");
+                let endpoint = enabled.then_some((host.as_str(), port));
                 s.set_at(slot, endpoint, Vocabulary::GSettings);
             }
             let http = format!("{schema}.http");
@@ -93,6 +116,11 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
                         password.as_bytes(),
                     )),
                 );
+            }
+            // GNOME inherits the whole HTTP endpoint when HTTPS has
+            // none, including its login or the fact that it was unreadable.
+            if origin == Origin::Gnome && s.proxies.https == crate::ProxySlot::Unset {
+                s.proxies.https.clone_from(&s.proxies.http);
             }
             let ignored = strings(raw(schema, "ignore-hosts"));
             s.bypass = Bypass::from_entries(
@@ -134,10 +162,9 @@ fn kde(text: &str) -> Option<SystemSettings> {
                 ("socksproxy", RouteSlot::Fallback),
             ] {
                 // `http://host 3128`, with the port after a space.
-                let mut parts = get(name).split_whitespace();
-                let endpoint = parts
-                    .next()
-                    .map(|host| (host, parts.next().unwrap_or_default()));
+                let value = get(name);
+                let endpoint = (!value.is_empty())
+                    .then(|| value.split_once(char::is_whitespace).unwrap_or((value, "")));
                 s.set_at(key, endpoint, Vocabulary::Kde);
             }
             let dialect = if get("reversedexception").eq_ignore_ascii_case("true") {
@@ -170,9 +197,9 @@ fn network_manager(output: &str) -> Option<SystemSettings> {
         return None;
     }
     // Terse output escapes colons and backslashes.
-    let mut unescape = || -> Option<String> {
+    let unescape = |value: &str| {
         let mut text = String::new();
-        let mut chars = lines.next()?.trim().chars();
+        let mut chars = value.trim().chars();
         while let Some(c) = chars.next() {
             text.extend(if c == '\\' { chars.next() } else { Some(c) });
         }
@@ -180,11 +207,15 @@ fn network_manager(output: &str) -> Option<SystemSettings> {
     };
     let mut s = SystemSettings::new(Origin::NetworkManager);
     // NetworkManager can report both. Its URL takes precedence.
-    s.pac = unescape().map(PacSource::Location).or_else(|| {
-        unescape()
-            .filter(|t| t.contains("FindProxyForURL"))
-            .map(PacSource::Text)
-    });
+    // Only two explicitly empty fields request discovery. Let the
+    // engine decide whether a configured script defines the entry point.
+    s.pac = match lines.next().and_then(unescape) {
+        Some(url) => Some(PacSource::Location(url)),
+        None => match lines.next() {
+            Some(script) => unescape(script).map(PacSource::Text),
+            None => Some(PacSource::Unreadable),
+        },
+    };
     s.auto_detect = s.pac.is_none();
     Some(s)
 }
@@ -311,6 +342,39 @@ mod tests {
         gsettings(&parse_gsettings(text), SCHEMA, Origin::Gnome)
     }
     #[test]
+    fn discovery_gsettings_preserves_escaped_values() {
+        let values = strings(r#"['a\tb', 'c\\d', 'x\ny', 'a\u0007b']"#);
+        let decoded: Vec<_> = values.iter().map(|v| v.as_str()).collect();
+        assert_eq!(decoded, ["a\tb", "c\\d", "x\ny", "a\u{7}b"]);
+    }
+
+    #[test]
+    fn discovery_gnome_enabled_slots_and_https_default() {
+        let settings = |port, https| {
+            gnome(&format!(
+                "{SCHEMA} mode 'manual'\n{SCHEMA} use-same-proxy false\n\
+                {SCHEMA}.http host 'p'\n{SCHEMA}.http port {port}\n\
+                {SCHEMA}.http use-authentication true\n\
+                {SCHEMA}.http authentication-user 'alice'\n\
+                {SCHEMA}.https host 'q'\n{SCHEMA}.https port {https}"
+            ))
+            .unwrap()
+        };
+        let off = settings("0", "0");
+        assert!(!off.configured());
+        let inherited = settings("3128", "0");
+        assert!(inherited.proxies.http.expect_proxy().has_credentials());
+        assert_eq!(inherited.proxies.https, inherited.proxies.http);
+        assert_eq!(
+            settings("bad", "0").proxies.https,
+            crate::ProxySlot::Unreadable
+        );
+        let own = settings("3128", "3129");
+        assert!(!own.proxies.https.expect_proxy().has_credentials());
+        assert_eq!(own.proxies.https.expect_proxy().host(), "q");
+    }
+
+    #[test]
     fn gnome_settings() {
         let s = gnome(
             "org.gnome.system.proxy mode 'manual'
@@ -404,6 +468,13 @@ org.gnome.system.proxy.http authentication-password 's3cret'
                 "http://[::1]:3128"
             );
         }
+        let logged_in = mode("ProxyType=1\nhttpProxy=http://u:p@::1 3128").unwrap();
+        assert_eq!(
+            logged_in.proxies.http.expect_proxy().to_string(),
+            "http://[::1]:3128"
+        );
+        let extra = mode("ProxyType=1\nhttpProxy=http://p 3128 extra").unwrap();
+        assert_eq!(extra.proxies.http, crate::ProxySlot::Unreadable);
         let broken = mode("ProxyType=1\nhttpsProxy=http://p notaport").unwrap();
         let target = Target::parse("https://a.x/").unwrap();
         assert!(broken.manual(&target).is_err());
@@ -428,6 +499,35 @@ org.gnome.system.proxy.http authentication-password 's3cret'
             for settings in [linux, kde, mac] {
                 assert_eq!(settings.unwrap().manual(&target).is_err(), invalid);
             }
+        }
+    }
+
+    #[test]
+    fn discovery_configured_script_is_never_replaced_by_wpad() {
+        let s = network_manager("auto\n\nthrow 1;\n").unwrap();
+        assert_eq!(s.pac, Some(PacSource::Text("throw 1;".into())));
+        assert!(!s.auto_detect);
+        let s = network_manager("auto\n").unwrap();
+        assert_eq!(s.pac, Some(PacSource::Unreadable));
+        assert!(!s.auto_detect);
+    }
+
+    #[test]
+    fn discovery_separate_port_must_be_a_port() {
+        for (host, port) in [
+            ("proxy.example", "80/extra"),
+            ("proxy.example", "80@other.example"),
+            ("proxy.example/path", "bad"),
+            ("proxy.example?query", "3128"),
+            ("proxy.example:81", "3128"),
+        ] {
+            let mut s = SystemSettings::new(Origin::Gnome);
+            s.set_at(RouteSlot::Http, Some((host, port)), Vocabulary::GSettings);
+            assert_eq!(
+                s.proxies.http,
+                crate::ProxySlot::Unreadable,
+                "{host} {port}"
+            );
         }
     }
 

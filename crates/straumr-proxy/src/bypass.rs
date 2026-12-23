@@ -132,7 +132,7 @@ fn parse(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    if let Ok(ip) = literal.split('%').next()?.parse::<IpAddr>() {
+    if let Ok(ip) = literal.parse::<IpAddr>() {
         let ip = ip.to_canonical();
         let bits = if ip.is_ipv4() { 32 } else { 128 };
         return Some((Rule::Network(ip, bits), port));
@@ -188,10 +188,11 @@ fn network(address: &str, bits: &str) -> Option<Rule> {
         return None;
     }
     let bits: u8 = bits.parse().ok()?;
-    let mut address = address
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
+    let mut address = match address.strip_prefix('[') {
+        Some(inner) => inner.strip_suffix(']')?,
+        None => address,
+    }
+    .to_string();
     if !address.contains(':') {
         for _ in address.split('.').count()..4 {
             address.push_str(".0");
@@ -447,6 +448,25 @@ mod tests {
     fn hits(list: &str, dialect: Dialect, url: &str) -> bool {
         Bypass::parse(list, dialect).matches(&Target::parse(url).unwrap())
     }
+    #[test]
+    fn discovery_rejects_malformed_address_rules() {
+        for entry in [
+            "[2001:db8::/32",
+            "2001:db8::]/32",
+            "[[2001:db8::]]/32",
+            "192.0.2.1%garbage",
+            "192.0.2.1%2eexample.com",
+        ] {
+            let list = Bypass::parse(entry, Dialect::NoProxy);
+            for host in ["192.0.2.1", "2001:db8::1"] {
+                assert!(
+                    !list.matches(&Target::new("https", host, 443).unwrap()),
+                    "{entry}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn no_proxy_table() {
         for (list, url, expected) in [
