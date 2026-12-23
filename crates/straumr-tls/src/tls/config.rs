@@ -334,7 +334,10 @@ impl ServerSettings {
         if versions != Versions::Tls12
             && let Some(crl) = crl
         {
-            CrlStore::from_staple(crl).map_err(ConfigError::StapledCrl)?;
+            let staple = CrlStore::from_staple(crl).map_err(ConfigError::StapledCrl)?;
+            if !staple.is_dated() {
+                return Err(ConfigError::StapledCrlUndated);
+            }
         }
         Ok(())
     }
@@ -858,6 +861,9 @@ pub enum ConfigError {
     /// [`ServerConfigBuilder::stapled_crl`] is no CRL a client of this crate would
     /// read, and why not.
     StapledCrl(super::StoreError),
+    /// [`ServerConfigBuilder::stapled_crl`] has no `nextUpdate`. It can revoke,
+    /// but tells no client that the server's certificate is good.
+    StapledCrlUndated,
     /// [`ServerConfigBuilder::stapled_ocsp_response`] has no bytes.
     StapledOcspEmpty,
     /// The stapled CRL and OCSP response do not fit into the leaf's extensions
@@ -912,6 +918,7 @@ impl core::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let text = match self {
             ConfigError::StapledCrl(_) => "stapled_crl cannot be used",
+            ConfigError::StapledCrlUndated => "stapled_crl does not say when it expires",
             ConfigError::StapledOcspEmpty => "the stapled OCSP response is empty",
             ConfigError::IdentityChainEmpty => "the identity has no certificate",
             ConfigError::IdentityChainTooLarge => "the certificates of the identity are too large",
@@ -1225,7 +1232,8 @@ impl ServerConfigBuilder {
     /// clients that [ask for one](ClientConfigBuilder::request_stapled_crl).
     ///
     /// When TLS 1.3 is enabled, [`build`](Self::build) refuses a CRL that
-    /// [`CrlStore::add_der`] refuses or that does not fit the message. A TLS
+    /// [`CrlStore::add_der`] refuses, that has no `nextUpdate` or that does not
+    /// fit the message. A TLS
     /// 1.2-only configuration ignores the CRL. Whether clients can use it (its
     /// issuer, its dates, its signature) is not checked here. A client that
     /// cannot, and has no other usable CRL of that issuer, refuses the

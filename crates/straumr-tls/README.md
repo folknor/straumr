@@ -312,8 +312,10 @@ issuer. An issuer no configured or stapled CRL names is not checked. A CRL names
 whatever string type, case and spacing the two use, unlike in the path. Once one
 does, a usable CRL must decide: signed by the issuer under the policy,
 current, with a CRL number, from an issuer whose key usage allows CRL
-signing. If none is usable the path fails. A CRL without a `nextUpdate` never stops
-being current, so replace such a list yourself. An OCSP response has to vouch for
+signing. If none is usable the path fails. A CRL without a `nextUpdate`, which no
+authority may issue, still revokes what it lists and vouches for nothing else, so add a
+dated one beside it. It also goes on refusing a certificate whose hold was lifted since,
+until you replace it. An OCSP response has to vouch for
 the certificate it is stapled on: signed by its issuer or a responder the
 issuer authorized, whichever the response names as its signer, current, and
 `good`. One without a `nextUpdate` counts for a day. That holds for the leaf and, in TLS 1.3,

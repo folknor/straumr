@@ -488,8 +488,11 @@ impl CaFixture {
     }
 
     pub(super) fn crl_der_revoking(&self, serial: u8) -> Vec<u8> {
-        let mut b =
-            crate::x509::CrlBuilder::new(&self.ca_name, Time::utc(2030, 1, 1, 0, 0, 0), None);
+        let mut b = crate::x509::CrlBuilder::new(
+            &self.ca_name,
+            Time::utc(2030, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         b.revoke(&[serial], Time::utc(2030, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&CertSigner::Ecdsa(&self.ca_key)).unwrap();
         crl.to_der().to_vec()
@@ -1718,12 +1721,23 @@ impl Stapling {
         verifying_client(V13, V13, roots_of(&self.leaf)).request_stapled_crl(true)
     }
 
-    fn crl(&self, serial: u8, until: Option<Time>) -> Vec<u8> {
+    fn list(&self, serial: u8) -> crate::x509::CrlBuilder {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
-        let mut crl = crate::x509::CrlBuilder::new(&self.ca.ca_name, from.clone(), until);
-        crl.revoke(&[serial], from, None);
-        let crl = crl.sign(&CertSigner::Ecdsa(&self.ca.ca_key)).unwrap();
+        let until = Time::utc(2099, 1, 1, 0, 0, 0);
+        let mut list = crate::x509::CrlBuilder::new(&self.ca.ca_name, from.clone(), until);
+        list.revoke(&[serial], from, None);
+        list
+    }
+    fn signed(&self, list: crate::x509::CrlBuilder) -> Vec<u8> {
+        let crl = list.sign(&CertSigner::Ecdsa(&self.ca.ca_key)).unwrap();
         crl.to_der().to_vec()
+    }
+    fn crl(&self, serial: u8) -> Vec<u8> {
+        self.signed(self.list(serial))
+    }
+    /// One without a nextUpdate.
+    fn undated_crl(&self, serial: u8) -> Vec<u8> {
+        self.signed(self.list(serial).undated())
     }
 }
 
@@ -1755,14 +1769,14 @@ fn an_unreadable_stapled_crl_is_refused() {
     let garbage = vec![0x30, 0x00];
     // The outer algorithm is no longer the inner one: the last arc of
     // ecdsa-with-SHA256 becomes ecdsa-with-SHA384.
-    let mut mismatched = s.crl(9, None);
+    let mut mismatched = s.crl(9);
     let oid = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
     let outer = mismatched.windows(8).rposition(|w| w == oid).unwrap();
     mismatched[outer + 7] = 0x03;
     // The cRLNumber extension, 1, gives way to one of the same length: an
     // issuingDistributionPoint (2.5.29.28) or a critical 2.5.29.99.
     let instead_of_number = |with: [u8; 10]| {
-        let mut crl = s.crl(9, None);
+        let mut crl = s.crl(9);
         let number = [0x06, 0x03, 0x55, 0x1d, 0x14, 0x04, 0x03, 0x02, 0x01, 0x01];
         let at = crl.windows(10).position(|w| w == number).unwrap();
         crl[at..at + 10].copy_from_slice(&with);
@@ -1792,7 +1806,7 @@ fn an_unreadable_stapled_crl_is_refused() {
         let expected = Error::from(Fault::from(Reason::StapledCrl(refusal.clone())));
         assert_eq!(expected.alert(), AlertDescription::BadCertificate);
         let server = s.server(Some(crl.clone()));
-        let usable = store_of(s.crl(9, None));
+        let usable = store_of(s.crl(9));
         for client in [s.client(), s.pinned(), s.client().crls(usable)] {
             let (result, client) = connect(client, &server);
             assert_eq!(result, Err(expected.clone()));
@@ -1850,6 +1864,30 @@ fn an_unreadable_stapled_crl_is_refused() {
     );
 }
 
+/// A server gains nothing by a list without a nextUpdate: it can only speak
+/// against the leaf, and a list of the client's own has to vouch for it.
+#[test]
+fn an_undated_stapled_crl_vouches_for_nobody() {
+    let s = Stapling::new(b"undated-crl-ca");
+    let undetermined = || Fault::at(Reason::RevocationUndetermined, 0);
+    let revoked = || Fault::at(Reason::Revoked, 0);
+    for (stapled, own, expected) in [
+        (s.undated_crl(9), None, Some(undetermined())),
+        (s.undated_crl(9), Some(s.crl(9)), None),
+        (s.undated_crl(70), Some(s.crl(9)), Some(revoked())),
+        (s.crl(9), Some(s.undated_crl(9)), None),
+        (s.crl(9), Some(s.undated_crl(70)), Some(revoked())),
+    ] {
+        let server = s.server(Some(stapled));
+        let client = match own {
+            Some(crl) => s.client().crls(store_of(crl)),
+            None => s.client(),
+        };
+        let (result, _) = connect(client, &server);
+        assert_eq!(result.err().map(why_err), expected);
+    }
+}
+
 /// The CRL is stapled for a client that asks and for no other, survives a
 /// HelloRetryRequest, and costs a TLS 1.2 fallback nothing.
 #[test]
@@ -1872,7 +1910,7 @@ fn a_crl_is_stapled_on_request_only() {
         }
     }
     let s = Stapling::new(b"request-crl-ca");
-    let crl = s.crl(9, None);
+    let crl = s.crl(9);
     let server = s.server(Some(crl.clone()));
     let taking = |group| {
         let builder = server.to_builder().policy(|p| p.with_groups(&[group]));
@@ -1941,7 +1979,11 @@ fn stapled_crl_configuration_is_checked_at_build() {
     assert_eq!(ocsp(V13).err(), large);
     // A message of its own there, with a longer length.
     ocsp(tls12).unwrap();
-    server(V13).stapled_crl(s.crl(9, None)).build().unwrap();
+    server(V13).stapled_crl(s.crl(9)).build().unwrap();
+    // One that vouches for nobody, and that TLS 1.2 alone does not send.
+    let undated = |max| server(max).stapled_crl(s.undated_crl(9)).build();
+    assert_eq!(undated(V13).err(), Some(ConfigError::StapledCrlUndated));
+    undated(tls12).unwrap();
 
     let platform = |max| {
         ClientConfig::builder(ClientPolicy::public())

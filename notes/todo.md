@@ -8,7 +8,8 @@ dated work are in `bz`, not here.
 
 ### PAC scripts have no memory limit
 
-The only item here where somebody else can do harm, so the first to settle.
+**Decided 2026-12-23: the first release ships with Boa and the warning in the
+README. Revisit the engine after the release.**
 
 With the `pac` feature, Boa runs the script inside the application. Loops and time
 are bounded, memory is not. That matters most with
@@ -20,20 +21,23 @@ says so now, and advises to leave `pac` or discovery off on such networks.
 It concerns systems other than Windows and macOS, which run the scripts of the
 system natively, and `Resolver::pac_script` on all of them.
 
-- Recommended: run the script in a process of its own with a memory limit. Open
-  question: a library has no binary of its own to start, so the application would
-  have to supply one or let itself be started again.
-- To look at first: whether Boa can be given a limit, or its allocations counted.
+Engines looked at on 2026-12-23, from their documents only, none of them run:
 
-### A revocation list without `nextUpdate` never expires
+- [jillclimb](https://github.com/openai/jillclimb) (OpenAI, Apache-2.0), the first
+  to try. Made for untrusted scripts inside the process, with budgets for fuel and
+  live memory, and no `unsafe`. On crates.io it is only a reserved name, so look
+  first whether it has been published. If not, we would have to copy it into a
+  crate of ours. It builds with Bazel, generates tables from downloaded data, and
+  pins a newer Rust than the oldest we promise.
+- [ViperJS](https://github.com/MerlijnW70/viperjs) (MIT or Apache-2.0). On
+  crates.io, no dependencies, no `unsafe`, with a time budget and an approximate
+  heap budget. No pushes since 2026-11-01, so using it means a fork of our own.
+- Boa: no setting for a memory limit was found, but its source was not searched
+  thoroughly.
 
-RFC 5280 requires the field of authorities and does not say what a client does
-without it. Such a list counts as current for good, so whoever holds back newer
-ones can hide a revocation. The README of straumr-tls says so.
-
-- Recommended: refuse them. A public authority always has the field, and an OCSP
-  response without one already counts for a day only.
-- It is a small change in `check_revocation`, and many tests have such lists.
+Without another engine: run the script in a process of its own with a memory
+limit. Open question: a library has no binary of its own to start, so the
+application would have to supply one or let itself be started again.
 
 ### Silent clients hold a slot of the server
 

@@ -341,6 +341,9 @@ pub enum CrlRejection {
     MissingOrInvalidNumber,
     OutsideValidity,
     InvalidSignature,
+    /// It does not revoke the certificate, and without a `nextUpdate` it does
+    /// not vouch for it either.
+    MissingNextUpdate,
 }
 
 /// Reports an event without evaluating its payload in builds without diagnostics.

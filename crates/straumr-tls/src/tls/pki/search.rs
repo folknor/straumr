@@ -1405,10 +1405,13 @@ mod tests {
         let mute = Party::new("mute", P256, None, true, usage);
         let mute_middle = Party::new("mute middle", P256, Some(&root), true, usage);
         for (anchor, issuer, position) in [(&mute, &mute, None), (&root, &mute_middle, Some(2))] {
-            let crl =
-                crate::x509::CrlBuilder::new(&issuer.name, Time::utc(2025, 1, 1, 0, 0, 0), None)
-                    .sign(&crate::x509::CertSigner::Ecdsa(&issuer.key))
-                    .unwrap();
+            let crl = crate::x509::CrlBuilder::new(
+                &issuer.name,
+                Time::utc(2025, 1, 1, 0, 0, 0),
+                Time::utc(2099, 1, 1, 0, 0, 0),
+            )
+            .sign(&crate::x509::CertSigner::Ecdsa(&issuer.key))
+            .unwrap();
             let mut crls = CrlStore::new();
             crls.add(crl).unwrap();
             let leaf = Party::new("mute leaf", P256, Some(issuer), false, None);

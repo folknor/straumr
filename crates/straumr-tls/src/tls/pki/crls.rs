@@ -15,8 +15,11 @@
 //!     signed by an issuer permitted to sign CRLs under the key usage and
 //!     signature policy, current, and carrying a `cRLNumber`. Any usable
 //!     list can establish revocation ([`CertificateRevocationList::is_revoked`]).
-//!     RFC 5280 §5.1.2.5 has every CA state a `nextUpdate` and does not say
-//!     what to make of a list without one. Here it stays current for good.
+//!   * RFC 5280 §5.1.2.5 has every CA state a `nextUpdate` and does not say
+//!     what to make of a list without one. Here such a list still revokes
+//!     what it names, and is not usable otherwise. That includes a
+//!     certificate that was on hold and no longer is, until somebody
+//!     replaces the list.
 //!   * If none of them is usable, the status is undetermined and the path
 //!     fails closed. Only the party that configured or stapled the CRLs can
 //!     cause that, and it already decides whom it trusts.
@@ -81,6 +84,10 @@ impl CrlStore {
     /// well-formedness is checked here (single SEQUENCE, readable entries
     /// listing each serial once, no extension this crate would have to act
     /// on and cannot, parsable issuer, internal algid consistency). [`StoreError`] identifies the failed check.
+    ///
+    /// A list without a `nextUpdate` is taken for what it revokes. By itself
+    /// it makes every other certificate of its issuer fail, so add a dated
+    /// one as well. [`CertificateRevocationList::next_update`] tells which it is.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
         self.add(CertificateRevocationList::from_der(der).map_err(StoreError::Crl)?)
     }
@@ -116,6 +123,13 @@ impl CrlStore {
     /// Adds a CRL from its PEM encoding (RFC 7468 `X509 CRL` label).
     pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
         self.add(CertificateRevocationList::from_pem(pem).map_err(StoreError::Crl)?)
+    }
+
+    /// Whether every CRL has a `nextUpdate`, without which it vouches for
+    /// nothing.
+    pub(crate) fn is_dated(&self) -> bool {
+        let dated = |stored: &StoredCrl| matches!(stored.crl.next_update(), Ok(Some(_)));
+        self.crls.iter().all(dated)
     }
 
     /// The number of CRLs held.
@@ -191,7 +205,11 @@ mod tests {
     fn add_der_and_lookup_by_issuer() {
         let key = rsa_a();
         let dn = DistinguishedName::common_name("crl-store-test");
-        let mut b = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let mut b = CrlBuilder::new(
+            &dn,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         b.revoke(&[0x42], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&CertSigner::Rsa(&key)).unwrap();
 
@@ -234,9 +252,13 @@ mod tests {
         use crate::der::{encode_sequence, encode_string, encode_tlv, oid_tlv, tag};
         let key = rsa_a();
         let dn = DistinguishedName::common_name("crl-store-test");
-        let crl = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None)
-            .sign(&CertSigner::Rsa(&key))
-            .unwrap();
+        let crl = CrlBuilder::new(
+            &dn,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        )
+        .sign(&CertSigner::Rsa(&key))
+        .unwrap();
         let mut store = CrlStore::new();
         store.add(crl).unwrap();
         for (string, cn, known) in [

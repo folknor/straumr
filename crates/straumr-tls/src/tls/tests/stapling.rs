@@ -545,7 +545,7 @@ fn a_response_is_judged_by_whoever_it_names() {
     let other = responder(&ca, "somebody", &old_key, 13);
     let der = |cert: &Certificate| cert.to_der().to_vec();
     let mut crls = crate::tls::CrlStore::new();
-    let mut list = crate::x509::CrlBuilder::new(&ca.name, now(), None);
+    let mut list = crate::x509::CrlBuilder::new(&ca.name, now(), Time::utc(2099, 1, 1, 0, 0, 0));
     list.revoke(&[11], now(), None);
     crls.add(list.sign(&CertSigner::Ecdsa(&ca.key)).unwrap())
         .unwrap();
@@ -739,7 +739,7 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
 
     // Three certificates and the response, and lists for all the rest. By name the
     // response is about both spellings, and its signature is checked once.
-    let clean = crate::x509::CrlBuilder::new(&root.name, now(), None)
+    let clean = crate::x509::CrlBuilder::new(&root.name, now(), Time::utc(2099, 1, 1, 0, 0, 0))
         .sign(&CertSigner::Ecdsa(&root.key))
         .unwrap();
     let chain = vec![der, short.der(), plain.der()];

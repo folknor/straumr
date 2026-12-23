@@ -236,17 +236,23 @@ impl CrlBuilder {
     /// one, so the builder starts at `cRLNumber` 1. Pass the issuer's
     /// persisted counter to [`crl_number`](Self::crl_number) instead.
     ///
-    /// §5.1.2.5 requires a `nextUpdate` as well. The chain validator takes a
-    /// CRL without one as current for good, so whoever holds an old copy goes
-    /// on accepting what was revoked since. Leave it out for tests only.
-    pub fn new(issuer: &DistinguishedName, this_update: Time, next_update: Option<Time>) -> Self {
+    /// §5.1.2.5 requires a `nextUpdate` as well: by then there is a newer
+    /// list, and this one counts for nothing any more.
+    pub fn new(issuer: &DistinguishedName, this_update: Time, next_update: Time) -> Self {
         CrlBuilder {
             issuer_der: issuer.to_der(),
             this_update,
-            next_update,
+            next_update: Some(next_update),
             entries: Vec::new(),
             crl_number: Some(alloc::vec![1]),
         }
+    }
+
+    /// Leaves `nextUpdate` out, as no CA may.
+    #[cfg(test)]
+    pub(crate) fn undated(mut self) -> Self {
+        self.next_update = None;
+        self
     }
 
     /// Sets the `cRLNumber` extension (RFC 5280 §5.2.3): a monotonically
@@ -581,7 +587,9 @@ impl CertificateRevocationList {
         read_time(&mut seq)
     }
 
-    /// `nextUpdate`, if present.
+    /// `nextUpdate`, if present. RFC 5280 §5.1.2.5 requires it. To the chain
+    /// validator a list without one can revoke a certificate, and never says
+    /// that one is not revoked.
     pub fn next_update(&self) -> Result<Option<Time>, Error> {
         let mut seq = self.tbs_after_algid()?;
         seq.read_element()?; // issuer
@@ -948,9 +956,13 @@ mod tests {
     #[test]
     fn from_pem_rejects_trailing_bytes() {
         let key = rsa_a();
-        let crl = CrlBuilder::new(&issuer_dn(), Time::utc(2026, 1, 1, 0, 0, 0), None)
-            .sign(&CertSigner::Rsa(&key))
-            .unwrap();
+        let crl = CrlBuilder::new(
+            &issuer_dn(),
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        )
+        .sign(&CertSigner::Rsa(&key))
+        .unwrap();
         let mut der = crl.to_der().to_vec();
         der.push(0x00);
         assert!(CertificateRevocationList::from_der(der.clone()).is_err());
@@ -967,7 +979,7 @@ mod tests {
         let mut b = CrlBuilder::new(
             &dn,
             Time::utc(2026, 1, 1, 0, 0, 0),
-            Some(Time::utc(2026, 12, 31, 0, 0, 0)),
+            Time::utc(2026, 12, 31, 0, 0, 0),
         );
         b.revoke(
             &[0x01],
@@ -1039,7 +1051,7 @@ mod tests {
             let mut b = CrlBuilder::new(
                 &dn,
                 Time::utc(2026, 1, 1, 0, 0, 0),
-                Some(Time::utc(2026, 12, 31, 0, 0, 0)),
+                Time::utc(2026, 12, 31, 0, 0, 0),
             );
             b.revoke(&[0x01], Time::utc(2026, 2, 1, 0, 0, 0), None);
             b
@@ -1104,7 +1116,7 @@ mod tests {
             let mut b = CrlBuilder::new(
                 &dn,
                 Time::utc(2026, 1, 1, 0, 0, 0),
-                Some(Time::utc(2026, 12, 31, 0, 0, 0)),
+                Time::utc(2026, 12, 31, 0, 0, 0),
             );
             b.revoke(
                 &[0x01],
@@ -1137,7 +1149,11 @@ mod tests {
         let key_b = rsa_b();
         let signer = CertSigner::Rsa(&key_a);
         let dn = issuer_dn();
-        let b = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let b = CrlBuilder::new(
+            &dn,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         let crl = b.sign(&signer).unwrap();
 
         // Signed by A; verifies under A, rejects under B.
@@ -1154,7 +1170,11 @@ mod tests {
         let key = rsa_a();
         let signer = CertSigner::Rsa(&key);
         let dn = issuer_dn();
-        let mut b = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let mut b = CrlBuilder::new(
+            &dn,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         b.revoke(&[0x05], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&signer).unwrap();
 
@@ -1225,7 +1245,11 @@ mod tests {
         let key = rsa_a();
         let at = Time::utc(2026, 1, 2, 0, 0, 0);
         for second in [&[0x05][..], &[0x00, 0x05]] {
-            let mut b = CrlBuilder::new(&issuer_dn(), Time::utc(2026, 1, 1, 0, 0, 0), None);
+            let mut b = CrlBuilder::new(
+                &issuer_dn(),
+                Time::utc(2026, 1, 1, 0, 0, 0),
+                Time::utc(2099, 1, 1, 0, 0, 0),
+            );
             b.revoke(&[0x05], at.clone(), None)
                 .revoke(second, at.clone(), None);
             assert!(matches!(
@@ -1233,7 +1257,11 @@ mod tests {
                 Err(CrlError::Invalid(Error::Malformed))
             ));
         }
-        let mut b = CrlBuilder::new(&issuer_dn(), Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let mut b = CrlBuilder::new(
+            &issuer_dn(),
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         b.revoke(&[0x05], at.clone(), None)
             .revoke(&[0x00, 0x05], at, None);
         assert!(matches!(
@@ -1616,7 +1644,7 @@ mod tests {
         assert_eq!(crl.entries().unwrap()[0].reason, Some(hold));
 
         let at = Time::utc(2026, 1, 1, 0, 0, 0);
-        let mut builder = CrlBuilder::new(&issuer_dn(), at.clone(), None);
+        let mut builder = CrlBuilder::new(&issuer_dn(), at.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
         builder.revoke(&[7], at, Some(removal));
         assert!(matches!(
             builder.prepare(SignatureAlgId::RsaPkcs1Sha256),
@@ -1693,7 +1721,7 @@ mod tests {
             let mut b = CrlBuilder::new(
                 &dn,
                 Time::utc(2026, 1, 1, 0, 0, 0),
-                Some(Time::utc(2026, 12, 31, 0, 0, 0)),
+                Time::utc(2026, 12, 31, 0, 0, 0),
             );
             b.crl_number(number);
             b.revoke(&[0x07], Time::utc(2026, 2, 1, 0, 0, 0), None);
@@ -1708,7 +1736,11 @@ mod tests {
 
         // The two-phase path carries it too, and a later call replaces the
         // earlier value.
-        let mut b = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let mut b = CrlBuilder::new(
+            &dn,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         b.crl_number(1).crl_number(5);
         let prepared = b.prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
@@ -1717,9 +1749,13 @@ mod tests {
         assert_eq!(parsed.crl_number().unwrap(), Some(alloc::vec![0x05]));
 
         // No number set → the builder's conformant default of 1.
-        let crl = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None)
-            .sign(&signer)
-            .unwrap();
+        let crl = CrlBuilder::new(
+            &dn,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        )
+        .sign(&signer)
+        .unwrap();
         assert_eq!(crl.crl_number().unwrap(), Some(alloc::vec![0x01]));
     }
 
@@ -1739,10 +1775,13 @@ mod tests {
         let key = rsa_a();
         let signer = CertSigner::Rsa(&key);
         let dn = issuer_dn();
-        let b = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None);
-        let crl = b.sign(&signer).unwrap();
-        assert!(crl.entries().unwrap().is_empty());
-        assert!(!crl.is_revoked(&[0x42]));
-        assert!(crl.next_update().unwrap().is_none());
+        let until = Time::utc(2099, 1, 1, 0, 0, 0);
+        let b = || CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), until.clone());
+        for (b, next) in [(b(), Some(until.clone())), (b().undated(), None)] {
+            let crl = b.sign(&signer).unwrap();
+            assert!(crl.entries().unwrap().is_empty());
+            assert!(!crl.is_revoked(&[0x42]));
+            assert_eq!(crl.next_update().unwrap(), next);
+        }
     }
 }

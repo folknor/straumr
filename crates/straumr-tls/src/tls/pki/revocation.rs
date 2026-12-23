@@ -436,6 +436,11 @@ pub(super) fn check_staple(
 /// least one list must be current, numbered and signed under the issuer
 /// key and policy. Any usable list can establish revocation.
 ///
+/// A list without a `nextUpdate` can do that too, and nothing else. It never
+/// says when a newer one is due, so whoever holds that back could go on
+/// passing off a revoked certificate as good. It is not refused outright, as
+/// that would forget what it does revoke.
+///
 /// `position` is where the peer sent `cert`. An issuer that may not sign CRLs is
 /// at fault itself, and `cert` for the rest.
 pub(super) fn check_revocation(
@@ -473,9 +478,9 @@ pub(super) fn check_revocation(
             report!(Event::TlsCrlSkipped(CrlRejection::MissingOrInvalidNumber));
             continue;
         }
+        let next_update = crl.next_update().map_err(|_| undetermined())?;
         if let Some(n) = rules.time.instant() {
             let this_update = crl.this_update().map_err(|_| undetermined())?;
-            let next_update = crl.next_update().map_err(|_| undetermined())?;
             if !this_update.current_through(next_update.as_ref(), n) {
                 report!(Event::TlsCrlSkipped(CrlRejection::OutsideValidity));
                 continue;
@@ -485,12 +490,16 @@ pub(super) fn check_revocation(
             report!(Event::TlsCrlSkipped(CrlRejection::InvalidSignature));
             continue;
         }
-        usable = true;
         // A list whose entries cannot be read is never constructed, so the
         // lookup has no failure to fold into RevocationUndetermined.
         if crl.contains_serial(&cert.serial) {
             return Err(Fault::at(CertificateReason::Revoked, position));
         }
+        if next_update.is_none() {
+            report!(Event::TlsCrlSkipped(CrlRejection::MissingNextUpdate));
+            continue;
+        }
+        usable = true;
     }
     if usable { Ok(()) } else { Err(undetermined()) }
 }
@@ -1040,7 +1049,9 @@ mod ocsp_tests {
             .unwrap()
             .sign(&root)
             .unwrap();
-        let clean = CrlBuilder::new(&name, now(), None).sign(&root).unwrap();
+        let clean = CrlBuilder::new(&name, now(), Time::utc(2099, 1, 1, 0, 0, 0))
+            .sign(&root)
+            .unwrap();
         let limit = Err(refused(Reason::Limit(PathLimit::Signatures)));
         for (staple, cost) in [(&direct, 1), (&delegated, 2)] {
             let fits = VERIFY_LIMITS.signatures - 1 - cost;
@@ -1070,7 +1081,7 @@ mod ocsp_tests {
         let clean = crate::x509::CrlBuilder::new(
             &DistinguishedName::common_name("Stapling Root"),
             now(),
-            None,
+            Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .sign(&CertSigner::Rsa(&p.root_key))
         .unwrap();
@@ -1152,7 +1163,7 @@ mod ocsp_tests {
             .to_vec()
         };
         let crl = |revoked: &[u8], signer: &CertSigner<'_>, next: Time| {
-            let mut b = CrlBuilder::new(&root_name, Time::utc(2026, 1, 1, 0, 0, 0), Some(next));
+            let mut b = CrlBuilder::new(&root_name, Time::utc(2026, 1, 1, 0, 0, 0), next);
             if !revoked.is_empty() {
                 b.revoke(revoked, Time::utc(2026, 2, 1, 0, 0, 0), None);
             }
@@ -1249,7 +1260,11 @@ mod tests {
         ))
         .unwrap();
         let signer = CertSigner::Rsa(&signer_key);
-        let mut b = CrlBuilder::new(&ca_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let mut b = CrlBuilder::new(
+            &ca_name,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         b.revoke(&[42], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&signer).unwrap();
         let mut crls = CrlStore::new();
@@ -1330,7 +1345,8 @@ mod tests {
             ("CRL Test CB", &ca, 42, None),
         ] {
             let issuer_name = DistinguishedName::common_name(issuer);
-            let mut list = CrlBuilder::new(&issuer_name, now.clone(), None);
+            let mut list =
+                CrlBuilder::new(&issuer_name, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
             list.revoke(&[serial], now.clone(), None);
             let mut crls = CrlStore::new();
             crls.add(list.sign(signer).unwrap()).unwrap();
@@ -1344,6 +1360,75 @@ mod tests {
             .verify(&chain);
             let refusal = verdict.err().map(why_err);
             assert_eq!(refusal, expected, "{issuer} {serial}");
+        }
+    }
+
+    /// A list without a nextUpdate revokes what it names, whatever the others
+    /// say, and vouches for nothing: alone it leaves the status undetermined.
+    #[test]
+    fn an_undated_crl_revokes_and_never_vouches() {
+        use crate::tls::pki::CrlStore;
+        use crate::x509::{CertSigner, CrlBuilder};
+        let (ca_key, other_key) = (rsa_test_key_a(), rsa_test_key_b());
+        let ca_name = DistinguishedName::common_name("CRL Test CA");
+        let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+        let leaf = Certificate::issue(
+            &ca_key,
+            &ca_name,
+            &DistinguishedName::common_name("leaf.example"),
+            &other_key.public_key(),
+            &validity(),
+            42,
+            false,
+        )
+        .unwrap();
+        let mut store = RootCertStore::new();
+        store.add_der(root.to_der().to_vec()).unwrap();
+        let chain = [leaf.to_der().to_vec()];
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let later = Time::utc(2027, 1, 1, 0, 0, 0);
+        let (ca, other) = (CertSigner::Rsa(&ca_key), CertSigner::Rsa(&other_key));
+        let build = |serial: u8, from: &Time| {
+            let mut list = CrlBuilder::new(&ca_name, from.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
+            list.revoke(&[serial], now.clone(), None);
+            list
+        };
+        let clean = || build(43, &now).sign(&ca).unwrap();
+        let undated = |serial| build(serial, &now).undated().sign(&ca).unwrap();
+        let revoked = || Some(Fault::at(Reason::Revoked, 0));
+        let unknown = || Some(Fault::at(Reason::RevocationUndetermined, 0));
+        for (case, lists, expected) in [
+            ("names it", vec![undated(42)], revoked()),
+            ("does not", vec![undated(43)], unknown()),
+            ("beside a dated one", vec![undated(43), clean()], None),
+            ("the other way round", vec![clean(), undated(43)], None),
+            ("against a dated one", vec![undated(42), clean()], revoked()),
+            ("and behind it", vec![clean(), undated(42)], revoked()),
+            ("two of them", vec![undated(43), undated(44)], unknown()),
+            (
+                "not issued yet",
+                vec![build(42, &later).undated().sign(&ca).unwrap()],
+                unknown(),
+            ),
+            (
+                "of somebody else",
+                vec![build(42, &now).undated().sign(&other).unwrap(), clean()],
+                None,
+            ),
+        ] {
+            let mut crls = CrlStore::new();
+            for list in lists {
+                crls.add(list).unwrap();
+            }
+            let verdict = Verifier::new(
+                &store,
+                &crls,
+                CheckTime::At(&now),
+                &policy(),
+                ChainPurpose::Server,
+            )
+            .verify(&chain);
+            assert_eq!(verdict.err().map(why_err), expected, "{case}");
         }
     }
 
@@ -1384,7 +1469,7 @@ mod tests {
         let mut b = CrlBuilder::new(
             &ca_name,
             Time::utc(2024, 1, 1, 0, 0, 0),
-            Some(Time::utc(2024, 12, 31, 0, 0, 0)),
+            Time::utc(2024, 12, 31, 0, 0, 0),
         );
         b.revoke(&[7], Time::utc(2024, 6, 1, 0, 0, 0), None);
         let crl = b.sign(&signer).unwrap();
@@ -1459,7 +1544,11 @@ mod tests {
         ))
         .unwrap();
         let bogus_signer = CertSigner::Rsa(&bogus_signer_key);
-        let mut b = CrlBuilder::new(&ca_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let mut b = CrlBuilder::new(
+            &ca_name,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         b.revoke(&[55], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&bogus_signer).unwrap();
         let mut crls = CrlStore::new();
@@ -1561,7 +1650,11 @@ mod tests {
         // The intermediate signs a CRL that does not even list the leaf.
         // Because the intermediate lacks cRLSign, it is not a valid CRL
         // signer, and the empty list proves nothing either way.
-        let b = CrlBuilder::new(&int_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let b = CrlBuilder::new(
+            &int_name,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         let crl = b.sign(&int_signer).unwrap();
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
@@ -1668,7 +1761,11 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
 
-        let mut b = CrlBuilder::new(&int_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let mut b = CrlBuilder::new(
+            &int_name,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         b.revoke(&[77], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let crl = b.sign(&int_signer).unwrap();
         let mut crls = CrlStore::new();
@@ -1744,12 +1841,20 @@ mod tests {
         // Well-formed, fresh, correctly-issuer-named CRLs signed by the WRONG
         // key: each survives every cheap filter and burns one verification.
         let junk = |serial: u8| {
-            let mut b = CrlBuilder::new(&root_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
+            let mut b = CrlBuilder::new(
+                &root_name,
+                Time::utc(2026, 1, 1, 0, 0, 0),
+                Time::utc(2099, 1, 1, 0, 0, 0),
+            );
             b.revoke(&[serial], Time::utc(2026, 1, 2, 0, 0, 0), None);
             b.sign(&junk_signer).unwrap().to_der().to_vec()
         };
         // The genuine one, revoking the leaf.
-        let mut real = CrlBuilder::new(&root_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let mut real = CrlBuilder::new(
+            &root_name,
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        );
         real.revoke(&[77], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let real = real.sign(&root_signer).unwrap().to_der().to_vec();
 
@@ -1878,7 +1983,8 @@ mod tests {
                 usage: issuer.fields.usage,
             };
             for revoked in [false, true] {
-                let mut list = CrlBuilder::new(&name, since.clone(), None);
+                let mut list =
+                    CrlBuilder::new(&name, since.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
                 list.revoke(&[if revoked { 7 } else { 8 }], since.clone(), None);
                 let mut crls = CrlStore::new();
                 crls.add(list.sign(&signer).unwrap()).unwrap();

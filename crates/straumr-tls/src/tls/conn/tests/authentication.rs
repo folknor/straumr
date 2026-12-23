@@ -108,9 +108,13 @@ fn stapled_crl_no_revocation() {
     // Empty CRL.
     let signer_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let signer = CertSigner::Rsa(&signer_key);
-    let crl = CrlBuilder::new(&ca_name, Time::utc(2026, 1, 1, 0, 0, 0), None)
-        .sign(&signer)
-        .unwrap();
+    let crl = CrlBuilder::new(
+        &ca_name,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    )
+    .sign(&signer)
+    .unwrap();
     server_config = server_config.with_stapled_crl(crl.to_der().to_vec());
 
     let mut roots = RootCertStore::new();
@@ -141,7 +145,11 @@ fn stapled_crl_revokes_leaf() {
     // Revoke the leaf's serial (7).
     let signer_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let signer = CertSigner::Rsa(&signer_key);
-    let mut b = CrlBuilder::new(&ca_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
+    let mut b = CrlBuilder::new(
+        &ca_name,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    );
     b.revoke(&[7], Time::utc(2026, 1, 2, 0, 0, 0), None);
     let crl = b.sign(&signer).unwrap();
     server_config = server_config.with_stapled_crl(crl.to_der().to_vec());
@@ -191,7 +199,11 @@ fn stapled_crl_skipped_when_verification_disabled() {
     let ca_name = DistinguishedName::common_name("Stapling Test CA");
     let signer_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
     let signer = CertSigner::Rsa(&signer_key);
-    let mut b = CrlBuilder::new(&ca_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
+    let mut b = CrlBuilder::new(
+        &ca_name,
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    );
     b.revoke(&[7], Time::utc(2026, 1, 2, 0, 0, 0), None);
     let crl = b.sign(&signer).unwrap();
     server_config = server_config.with_stapled_crl(crl.to_der().to_vec());

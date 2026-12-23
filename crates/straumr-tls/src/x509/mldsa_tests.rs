@@ -180,7 +180,7 @@ fn mixed_issuance_and_revocation() {
             assert!(verifier.verify_server_path(&chain, &now).is_err());
             let verifier = verifier.with_signature_policy(policy.clone());
             verifier.verify_server_path(&chain, &now).unwrap();
-            let mut builder = CrlBuilder::new(&ca, now.clone(), None);
+            let mut builder = CrlBuilder::new(&ca, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0));
             builder.revoke(&[2], now.clone(), None);
             let crl = builder.sign(issuer).unwrap();
             crl.verify_signature_with(&issuer.public_key()).unwrap();
@@ -325,7 +325,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
             reason
         );
 
-        let list = CrlBuilder::new(&ca, now.clone(), None)
+        let list = CrlBuilder::new(&ca, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0))
             .prepare(alg)
             .unwrap();
         let sig = sign(list.tbs(), change);
