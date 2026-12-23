@@ -10,6 +10,24 @@ use super::uint::Limb;
 use crate::bignum::{PublicExponent, SecretExponent};
 use crate::ct::{ConditionallySelectable, ConstantTimeEq};
 
+/// `width` bits of `e` from bit `pos`, with bits at or above `bound` read
+/// as zero. Every index and shift is a public position.
+#[inline(always)]
+pub(super) fn window(e: &[Limb], pos: usize, width: usize, bound: usize) -> usize {
+    if pos >= bound {
+        return 0;
+    }
+    let w = width.min(bound - pos);
+    let (li, sh) = (pos / 64, pos % 64);
+    let lo = e.get(li).copied().unwrap_or(0) >> sh;
+    let hi = if sh + w > 64 {
+        e.get(li + 1).copied().unwrap_or(0) << (64 - sh)
+    } else {
+        0
+    };
+    ((lo | hi) & ((1u64 << w) - 1)) as usize
+}
+
 impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// Computes `base^exp mod N` in constant time, for `base < N`.
     ///
@@ -60,7 +78,8 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         const TABLE: usize = 1 << W;
 
         let base_m = self.to_mont(base);
-        let one_m = self.to_mont(&Uint::ONE);
+        // The plain 1 fits the radix even for N = 1, where it is not a residue.
+        let one_m = self.mont_mul(&Uint::ONE, self.r2());
 
         // table[i] = base^i in Montgomery form.
         let mut table = [one_m; TABLE];
@@ -73,10 +92,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
 
         let exp = exp.as_limbs();
         let windows = bits.div_ceil(W).max(1);
-        // Nibble `w` of the exponent; positions past its storage read as 0.
-        // The limb index and shift are public loop quantities.
-        let digit =
-            |w: usize| ((exp.get(w / 16).copied().unwrap_or(0) >> (4 * (w % 16))) & 0xf) as usize;
+        let digit = |w: usize| window(exp, W * w, W, bits);
         // Constant-time gather: touch every table entry in a fixed order and
         // keep the one whose index matches. A direct `table[idx]` would make
         // the load address depend on the secret exponent. Note the argument
@@ -139,7 +155,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         SecretExponent(y): SecretExponent<'_, Uint<LIMBS>>,
         bits: usize,
     ) -> Uint<LIMBS> {
-        let one_m = self.to_mont(&Uint::ONE);
+        let one_m = self.mont_mul(&Uint::ONE, self.r2());
         let mut table = [one_m; 16];
         table[1] = self.to_mont(a);
         table[4] = self.to_mont(b);
@@ -159,10 +175,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
 
         let (x, y) = (x.as_limbs(), y.as_limbs());
         let windows = bits.div_ceil(2).max(1);
-        let two_bits = |e: &[Limb], w: usize| {
-            ((e.get(w / 32).copied().unwrap_or(0) >> (2 * (w % 32))) & 3) as usize
-        };
-        let digit = |w: usize| two_bits(x, w) | (two_bits(y, w) << 2);
+        let digit = |w: usize| window(x, 2 * w, 2, bits) | (window(y, 2 * w, 2, bits) << 2);
         // Constant-time gather, as in `pow_bits` (matching entry goes first).
         let gather = |idx: usize| {
             let mut sel = table[0];
@@ -201,7 +214,15 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     #[doc = ""]
     #[doc = "[`BoxedMontModulus::reduce`]: super::BoxedMontModulus::reduce"]
     pub fn reduce(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
+        self.from_mont(&self.reduce_mont(x))
+    }
+
+    /// Keep the reduced result in Montgomery form for exponentiation.
+    fn reduce_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
         let s = self.limbs();
+        if s == LIMBS {
+            return self.mont_mul(x, self.r2());
+        }
         let xl = x.as_limbs();
         let chunks = LIMBS.div_ceil(s);
         let mut acc = Uint::ZERO;
@@ -218,7 +239,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
                 acc = self.add_mod(&self.mont_mul(&acc, self.r2()), &cm);
             }
         }
-        self.from_mont(&acc)
+        acc
     }
 
     /// Computes `base^exp mod N` for a **public** exponent.
@@ -238,9 +259,9 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         let bits = exp.bit_len();
         // base^0 = 1.
         if bits == 0 {
-            return self.from_mont(&self.to_mont(&Uint::ONE));
+            return self.from_mont(&self.mont_mul(&Uint::ONE, self.r2()));
         }
-        let base_m = self.to_mont(base);
+        let base_m = self.reduce_mont(base);
         let exp = exp.as_limbs();
         // The top bit is set: start from `base` itself.
         let mut acc = base_m;
@@ -263,7 +284,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// constant-time inversion (binary GCD) is a separate routine.
     pub fn inv_prime(&self, a: &Uint<LIMBS>) -> Uint<LIMBS> {
         let exp = self.modulus().wrapping_sub(&Uint::from_u64(2));
-        self.pow(a, SecretExponent(&exp))
+        self.pow(&self.reduce(a), SecretExponent(&exp))
     }
 }
 
@@ -271,6 +292,44 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
 mod tests {
     use super::*;
     use crate::ct::ConstantTimeEq;
+
+    #[test]
+    fn power_contract_modulo_one() {
+        type U = Uint<2>;
+        let m = MontModulus::new(U::ONE);
+        let z = U::ZERO;
+        assert_eq!(m.reduce(&U::from_limbs([1, 2])), z);
+        assert_eq!(m.pow(&z, SecretExponent(&z)), z);
+        assert_eq!(m.pow_public(&z, PublicExponent(&z)), z);
+        assert_eq!(m.pow2(&z, SecretExponent(&z), &z, SecretExponent(&z)), z);
+    }
+
+    #[test]
+    fn power_contract_public_base_spans_more_limbs_than_modulus() {
+        let m = MontModulus::new(Uint::from_u64(17));
+        let a = Uint::from_limbs([2, 1]); // 3 mod 17
+        assert_eq!(m.inv_prime(&a), Uint::from_u64(6));
+        assert_eq!(
+            m.pow_public(&a, PublicExponent(&Uint::from_u64(2))),
+            Uint::from_u64(9)
+        );
+    }
+
+    #[test]
+    fn power_contract_partial_windows() {
+        let m = MontModulus::new(Uint::<1>::from_u64(17));
+        let a = Uint::from_u64(3);
+        let e = Uint::from_u64(15);
+        for bits in 0..=4 {
+            let low = (1 << bits) - 1;
+            let want = Uint::from_u64(modexp_u64(3, low, 17));
+            assert_eq!(m.pow_bits(&a, SecretExponent(&e), bits), want);
+            assert_eq!(
+                m.pow2_bits(&a, SecretExponent(&e), &a, SecretExponent(&e), bits),
+                m.mul_mod(&want, &want)
+            );
+        }
+    }
 
     fn modexp_u64(base: u64, mut exp: u64, n: u64) -> u64 {
         let nn = n as u128;

@@ -422,6 +422,10 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
             r2: Uint::ZERO,
             limbs: s,
         };
+        if bits == 1 {
+            // Modulo 1 even the starting power of two reduces to zero.
+            return m;
+        }
         let mut start = [0 as Limb; LIMBS];
         start[(bits - 1) / 64] = 1 << ((bits - 1) % 64);
         let mut x = Uint::from_limbs(start);

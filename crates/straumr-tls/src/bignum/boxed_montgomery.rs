@@ -19,7 +19,8 @@ type PowerProduct<'a> = (
     SecretExponent<'a, BoxedUint>,
 );
 
-use super::boxed::{BoxedUint, adc_limbs, sbb_limbs, select_limbs};
+use super::boxed::{BoxedUint, LimbsAt, adc_limbs, sbb_limbs, select_limbs};
+use super::modpow::window;
 use super::montgomery::{inv_mod_2_64, mont_mul_kernel, mont_sqr_kernel};
 use super::uint::{Limb, adc, sbb};
 use crate::bignum::{PublicExponent, SecretExponent};
@@ -177,13 +178,15 @@ impl BoxedMontModulus {
         m
     }
 
-    /// Runs one exponentiation job on the IFMA backend, if available.
-    #[cfg(target_arch = "x86_64")]
-    fn ifma_job(&self, job: Job<'_>) -> Option<BoxedUint> {
-        let im = self.ifma.as_ref()?;
-        let mut out = vec![0 as Limb; self.limbs];
-        ifma::run([im], [job], [&mut out]);
-        Some(BoxedUint::from_limbs(out))
+    /// Both backends convert any base below their radix by multiplying
+    /// by R² mod n. Only wider storage needs a separate reduction. Never
+    /// inspect the significant width of a secret base.
+    fn power_base<'a>(&self, base: &'a BoxedUint) -> LimbsAt<'a> {
+        if base.limbs() > self.limbs {
+            LimbsAt::Owned(self.reduce(base))
+        } else {
+            base.limbs_at(self.limbs)
+        }
     }
 
     /// `R² mod n` for `R = 2^(64·l)`, `l = limbs`, without the `2·64·l`
@@ -214,6 +217,10 @@ impl BoxedMontModulus {
         let top = crate::ct::declassify_value(self.n[l - 1].leading_zeros()) as usize;
         let bits = 64 * l - top;
         let mut x = vec![0 as Limb; l];
+        if bits == 1 {
+            // R² mod 1 = 0. Doubling requires a reduced starting value.
+            return x;
+        }
         x[(bits - 1) / 64] = 1 << ((bits - 1) % 64);
         let mut tmp = vec![0 as Limb; 2 * l];
         for _ in 0..(64 * l - bits + 1 + l) {
@@ -444,18 +451,15 @@ impl BoxedMontModulus {
         bits: usize,
     ) -> BoxedUint {
         #[cfg(target_arch = "x86_64")]
-        {
-            let l = self.limbs;
-            let mut b = base.limbs_resized(l);
-            let r = self.ifma_job(Job::Pow {
-                base: &b,
+        if let Some(im) = &self.ifma {
+            let mut out = vec![0; self.limbs];
+            let job = Job::Pow {
+                base: &self.power_base(base),
                 exp: exp.as_limbs(),
                 bits,
-            });
-            zeroize_limbs(&mut b);
-            if let Some(r) = r {
-                return r;
-            }
+            };
+            ifma::run([im], [job], [&mut out]);
+            return BoxedUint::from_limbs(out);
         }
         self.pow_bits_portable(base, exp, bits)
     }
@@ -470,7 +474,12 @@ impl BoxedMontModulus {
         let mut one = vec![0 as Limb; l];
         one[0] = 1;
         self.mont_mul_to(&one, &self.r2, &mut t, &mut table[..l]);
-        self.mont_mul_to(&base.limbs_at(l), &self.r2, &mut t, &mut table[l..2 * l]);
+        self.mont_mul_to(
+            &self.power_base(base),
+            &self.r2,
+            &mut t,
+            &mut table[l..2 * l],
+        );
         for i in 2..16 {
             let (done, rest) = table.split_at_mut(i * l);
             self.mont_mul_to(
@@ -482,10 +491,7 @@ impl BoxedMontModulus {
         }
         let exp = exp.as_limbs();
         let windows = bits.div_ceil(4).max(1);
-        // Nibble `w` of the exponent; positions past its storage read as 0.
-        // The limb index and shift are public loop quantities.
-        let digit = |w: usize| (exp.get(w / 16).copied().unwrap_or(0) >> (4 * (w % 16))) & 0xf;
-        let result = self.window_ladder(&table, windows, 4, |w| digit(w) as usize);
+        let result = self.window_ladder(&table, windows, 4, |w| window(exp, 4 * w, 4, bits));
         zeroize_limbs(&mut table);
         zeroize_limbs(&mut t);
         result
@@ -511,21 +517,17 @@ impl BoxedMontModulus {
         bits: usize,
     ) -> BoxedUint {
         #[cfg(target_arch = "x86_64")]
-        {
-            let l = self.limbs;
-            let (mut al, mut bl) = (a.limbs_resized(l), b.limbs_resized(l));
-            let r = self.ifma_job(Job::Pow2 {
-                a: &al,
+        if let Some(im) = &self.ifma {
+            let mut out = vec![0; self.limbs];
+            let job = Job::Pow2 {
+                a: &self.power_base(a),
                 x: x.as_limbs(),
-                b: &bl,
+                b: &self.power_base(b),
                 y: y.as_limbs(),
                 bits,
-            });
-            zeroize_limbs(&mut al);
-            zeroize_limbs(&mut bl);
-            if let Some(r) = r {
-                return r;
-            }
+            };
+            ifma::run([im], [job], [&mut out]);
+            return BoxedUint::from_limbs(out);
         }
         self.pow2_bits_portable(a, x, b, y, bits)
     }
@@ -547,8 +549,13 @@ impl BoxedMontModulus {
         let mut one = vec![0 as Limb; l];
         one[0] = 1;
         self.mont_mul_to(&one, &self.r2, &mut t, &mut table[..l]);
-        self.mont_mul_to(&a.limbs_at(l), &self.r2, &mut t, &mut table[l..2 * l]);
-        self.mont_mul_to(&b.limbs_at(l), &self.r2, &mut t, &mut table[4 * l..5 * l]);
+        self.mont_mul_to(&self.power_base(a), &self.r2, &mut t, &mut table[l..2 * l]);
+        self.mont_mul_to(
+            &self.power_base(b),
+            &self.r2,
+            &mut t,
+            &mut table[4 * l..5 * l],
+        );
         // Entry 8 = b², entry 12 = b³.
         for (dst, src) in [(8usize, 4usize), (12, 8)] {
             let (done, rest) = table.split_at_mut(dst * l);
@@ -577,10 +584,8 @@ impl BoxedMontModulus {
         }
         let (x, y) = (x.as_limbs(), y.as_limbs());
         let windows = bits.div_ceil(2).max(1);
-        let two_bits =
-            |e: &[Limb], w: usize| (e.get(w / 32).copied().unwrap_or(0) >> (2 * (w % 32))) & 3;
         let result = self.window_ladder(&table, windows, 2, |w| {
-            (two_bits(x, w) | (two_bits(y, w) << 2)) as usize
+            window(x, 2 * w, 2, bits) | (window(y, 2 * w, 2, bits) << 2)
         });
         zeroize_limbs(&mut table);
         zeroize_limbs(&mut t);
@@ -669,11 +674,10 @@ impl BoxedMontModulus {
             && let Some(im) = self.ifma.as_ref()
         {
             let l = self.limbs;
-            let mut b = base.limbs_resized(l);
+            let b = self.power_base(base);
             let mut out = vec![0 as Limb; l];
             let e = exp.as_limbs().first().copied().unwrap_or(0);
             ifma::pow_public_u64(im, &b, e, &mut out);
-            zeroize_limbs(&mut b);
             return BoxedUint::from_limbs(out);
         }
         self.pow_public_portable(base, exp)
@@ -691,7 +695,7 @@ impl BoxedMontModulus {
         }
         let exp = exp.as_limbs();
         let bit = |i: usize| (exp[i / 64] >> (i % 64)) & 1 == 1;
-        let mut base_m = self.to_mont_limbs(&base.limbs_at(l));
+        let mut base_m = self.to_mont_limbs(&self.power_base(base));
         let mut t = vec![0 as Limb; 2 * l];
         let mut nxt = vec![0 as Limb; l];
         let mut table: Vec<Vec<Limb>> = Vec::new();
@@ -760,30 +764,24 @@ impl BoxedMontModulus {
         if let (Some(ia), Some(ib)) = (&ma.ifma, &mb.ifma)
             && ia.pairs_with(ib)
         {
-            let (mut ba, mut bb) = (
-                base_a.limbs_resized(ma.limbs),
-                base_b.limbs_resized(mb.limbs),
-            );
             let mut oa = vec![0 as Limb; ma.limbs];
             let mut ob = vec![0 as Limb; mb.limbs];
             ifma::run(
                 [ia, ib],
                 [
                     Job::Pow {
-                        base: &ba,
+                        base: &ma.power_base(base_a),
                         exp: exp_a.as_limbs(),
                         bits,
                     },
                     Job::Pow {
-                        base: &bb,
+                        base: &mb.power_base(base_b),
                         exp: exp_b.as_limbs(),
                         bits,
                     },
                 ],
                 [&mut oa, &mut ob],
             );
-            zeroize_limbs(&mut ba);
-            zeroize_limbs(&mut bb);
             return (BoxedUint::from_limbs(oa), BoxedUint::from_limbs(ob));
         }
         (
@@ -806,37 +804,28 @@ impl BoxedMontModulus {
         if let (Some(ia), Some(ib)) = (&ma.ifma, &mb.ifma)
             && ia.pairs_with(ib)
         {
-            let mut ins = [
-                a1.limbs_resized(ma.limbs),
-                b1.limbs_resized(ma.limbs),
-                a2.limbs_resized(mb.limbs),
-                b2.limbs_resized(mb.limbs),
-            ];
             let mut oa = vec![0 as Limb; ma.limbs];
             let mut ob = vec![0 as Limb; mb.limbs];
             ifma::run(
                 [ia, ib],
                 [
                     Job::Pow2 {
-                        a: &ins[0],
+                        a: &ma.power_base(a1),
                         x: x1.as_limbs(),
-                        b: &ins[1],
+                        b: &ma.power_base(b1),
                         y: y1.as_limbs(),
                         bits,
                     },
                     Job::Pow2 {
-                        a: &ins[2],
+                        a: &mb.power_base(a2),
                         x: x2.as_limbs(),
-                        b: &ins[3],
+                        b: &mb.power_base(b2),
                         y: y2.as_limbs(),
                         bits,
                     },
                 ],
                 [&mut oa, &mut ob],
             );
-            for v in &mut ins {
-                zeroize_limbs(v);
-            }
             return (BoxedUint::from_limbs(oa), BoxedUint::from_limbs(ob));
         }
         (
@@ -846,7 +835,7 @@ impl BoxedMontModulus {
     }
 
     #[cfg(test)]
-    /// Returns `(a + b) mod n`.
+    /// Returns `(a + b) mod n` for residues below `n`.
     pub fn add_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
         BoxedUint::from_limbs(add_mod_limbs(
             &self.n,
@@ -855,8 +844,14 @@ impl BoxedMontModulus {
         ))
     }
 
-    /// Returns `(a - b) mod n`.
+    /// Returns `(a - b) mod n` for inputs of any width.
     pub fn sub_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
+        self.sub_residues(&self.reduce(a), &self.reduce(b))
+    }
+
+    /// The CRT operands are already reduced. One conditional addition
+    /// of n suffices to correct a borrow.
+    pub(crate) fn sub_residues(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
         BoxedUint::from_limbs(sub_mod_limbs(
             &self.n,
             &a.limbs_at(self.limbs),
@@ -883,6 +878,76 @@ mod tests {
             assert!(
                 !s.contains(&alloc::format!("{limb}")),
                 "Debug leaked a limb: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn subtraction_contract_unreduced_inputs() {
+        let m = BoxedMontModulus::new(&BoxedUint::from_u64(17));
+        let a = BoxedUint::from_limbs(vec![2, 1]);
+        let b = BoxedUint::from_u64(55);
+        assert_eq!(m.sub_mod(&a, &b), BoxedUint::from_u64(16));
+        assert_eq!(m.sub_mod(&b, &a), BoxedUint::from_u64(1));
+    }
+
+    #[test]
+    fn power_contract_modulo_one() {
+        let one = BoxedUint::from_u64(1);
+        let m = BoxedMontModulus::new(&one);
+        let z = BoxedUint::zero(1);
+        assert_eq!(m.r2, [0]);
+        assert_eq!(m.reduce(&one), z);
+        assert_eq!(m.pow(&z, SecretExponent(&z)), z);
+        assert_eq!(m.pow_public(&z, PublicExponent(&z)), z);
+    }
+
+    #[test]
+    fn power_contract_wide_bases() {
+        let m = BoxedMontModulus::new(&BoxedUint::from_u64(17));
+        // 2^64 = 1 (mod 17), so these bases reduce to 3 and 4.
+        let a = BoxedUint::from_limbs(vec![2, 1]);
+        let b = BoxedUint::from_limbs(vec![3, 1]);
+        let e = BoxedUint::from_u64(2);
+        let check = |m: &BoxedMontModulus| {
+            assert_eq!(m.pow(&a, SecretExponent(&e)), BoxedUint::from_u64(9));
+            assert_eq!(
+                m.pow_public(&b, PublicExponent(&e)),
+                BoxedUint::from_u64(16)
+            );
+            assert_eq!(
+                m.pow2_bits(&a, SecretExponent(&e), &b, SecretExponent(&e), 2),
+                BoxedUint::from_u64(8)
+            );
+        };
+        check(&m);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut portable = m;
+            portable.ifma = None;
+            check(&portable);
+        }
+    }
+
+    #[test]
+    fn power_contract_partial_windows() {
+        let m = BoxedMontModulus::new(&BoxedUint::from_u64(7));
+        let a = BoxedUint::from_u64(3);
+        let e = BoxedUint::from_limbs(vec![4, 3]);
+        for bits in [0, 64, 65] {
+            // 3^4 = 4 and 3^(4 + 2^64) = 2 (mod 7).
+            let want = BoxedUint::from_u64(match bits {
+                0 => 1,
+                64 => 4,
+                _ => 2,
+            });
+            assert_eq!(m.pow_bits_portable(&a, &e, bits), want);
+            assert_eq!(m.pow_bits(&a, SecretExponent(&e), bits), want);
+            let want = m.mul_mod(&want, &want);
+            assert_eq!(m.pow2_bits_portable(&a, &e, &a, &e, bits), want);
+            assert_eq!(
+                m.pow2_bits(&a, SecretExponent(&e), &a, SecretExponent(&e), bits),
+                want
             );
         }
     }

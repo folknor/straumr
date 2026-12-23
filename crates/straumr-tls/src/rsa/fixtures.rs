@@ -155,7 +155,7 @@ pub(super) fn crt_params(key: &BoxedRsaPrivateKey) -> Option<(&BoxedUint, &Boxed
 /// the public exponent (`m^e ≡ c mod n`) and recomputed on the
 /// full-width path if that fails. A key built with
 /// [`from_components`](BoxedRsaPrivateKey::from_components) (no primes) runs the
-/// unblinded constant-time ladder and has no CRT result to check.
+/// unblinded constant-time ladder with the same public result check.
 ///
 /// Unpadded RSA is malleable and deterministic, and decrypting
 /// attacker-chosen inputs turns this key into a signing oracle - use it
@@ -165,8 +165,7 @@ pub(super) fn crt_params(key: &BoxedRsaPrivateKey) -> Option<(&BoxedUint, &Boxed
 /// * [`Error::InvalidLength`] - `input` is longer than `k` octets.
 /// * [`Error::MessageTooLong`] - the value is `≥ n` (RFC 8017
 ///   "ciphertext / message representative out of range").
-/// * [`Error::InvalidKey`] - the result failed the fault check on both
-///   the CRT and the full-width path (a persistent fault, or a key whose
+/// * [`Error::InvalidKey`] - the full-width result failed verification (a persistent fault, or a key whose
 ///   `e`, `d` and primes are not consistent); nothing is released.
 pub(super) fn raw_private(key: &BoxedRsaPrivateKey, input: &[u8]) -> Result<Vec<u8>, Error> {
     let mut buf = raw_input_be(key.public.k, &key.public.n, input)?;
@@ -175,7 +174,7 @@ pub(super) fn raw_private(key: &BoxedRsaPrivateKey, input: &[u8]) -> Result<Vec<
     // encryption" of a message); `c` wipes itself on drop.
     crate::zeroize::Zeroize::zeroize(&mut buf[..]);
     let salt = crate::rsa::private_op::ambient_salt();
-    let m = raw_private_checked_boxed(key, &c, &salt).ok_or(Error::InvalidKey)?;
+    let m = raw_private_checked_boxed(key, &c, &salt)?;
     Ok(m.to_be_bytes(key.public.k))
 }
 

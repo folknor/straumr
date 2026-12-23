@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use super::emsa::{self, RawPrivate, RawPublic};
 use super::private_op::{
-    BlindingCache, BoxedRsaCrt, derive_blinding_boxed, derive_crt_boxed, raw_private_blinded_boxed,
+    BlindingCache, BoxedRsaCrt, derive_blinding_boxed, derive_crt_boxed, raw_private_checked_boxed,
 };
 use super::{Error, Pkcs1Digest};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
@@ -49,22 +49,18 @@ pub struct BoxedRsaPublicKey {
 ///
 /// # Side-channel protection
 ///
-/// When the prime factors are known the raw private operation runs Coron's
-/// base blinding. The blinder is `HMAC-SHA256(seed, counter ‖ salt ‖ c)` - keyed by
-/// a digest of `d`, so unpredictable without the private key, mixed with a
-/// per-key operation counter, so replaying a ciphertext does not replay a
-/// byte-identical computation, and with a random salt (fresh per operation
-/// where the target has an OS CSPRNG, else per key instance) so that the
-/// sequence is not predictable from the counter alone and clones / forks do
-/// not replay each other. That freshness is what stops an attacker from
-/// averaging many traces of the same exponentiation; without it the residual
-/// data-dependent signal accumulates coherently while noise falls as
-/// `1/√N`. This does not make the exponentiation trace-proof, it removes the
-/// replay primitive.
+/// Keys with prime factors use base blinding. Two-prime keys cache a
+/// blinding pair and update it on each use. Fresh pairs and the updates
+/// use a key-derived HMAC seed, an operation counter and a salt from the
+/// caller's random source or the OS. Signing without a supplied source uses
+/// zero salt if OS entropy is unavailable. In that case clones and forked
+/// copies can repeat the same sequence. Cloning starts with an empty cache.
 ///
-/// Keys imported with [`from_components`](Self::from_components) (no primes)
-/// fall back to plain `c^d mod n`; the constant-time Montgomery ladder still
-/// applies, but base-blinding cannot.
+/// Keys imported with [`from_components`](Self::from_components) lack the
+/// primes and run a full-width constant-time power without base blinding.
+/// Every path checks the result with the public exponent before returning
+/// a signature. If the full-width result fails this check, signing returns
+/// [`Error::InvalidKey`].
 pub struct BoxedRsaPrivateKey {
     /// The public half, `n`, `e`, `k` and the Montgomery context of `n`,
     /// which the private operations work in too. Assembled once, so
@@ -558,9 +554,10 @@ impl RawPrivate for BoxedRsaPrivateKey {
     fn modulus_bits(&self) -> usize {
         self.public.n.bit_len()
     }
-    fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]) {
+    fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]) -> Result<(), Error> {
         let c_uint = BoxedUint::from_be_bytes(buf);
-        raw_private_blinded_boxed(self, &c_uint, salt).write_be_bytes(buf);
+        raw_private_checked_boxed(self, &c_uint, salt)?.write_be_bytes(buf);
+        Ok(())
     }
 }
 

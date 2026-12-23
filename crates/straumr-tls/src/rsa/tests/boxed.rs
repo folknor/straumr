@@ -366,12 +366,47 @@ fn corrupted_crt_half_falls_back_to_correct_signature() {
         .unwrap();
 }
 
-/// When *both* the CRT path and the full-width recomputation fail the
-/// `m^e ≡ c mod n` fault check - here because the key's `d` is not the
-/// inverse of `e`, which is what a fault on the exponent looks like - the
-/// private op must fail closed (return zero) rather than release an
-/// unchecked result. Before, the full-width fallback was emitted without
-/// any verification at all.
+/// With small test factors, sampling a non-unit is frequent. The result
+/// must agree with ordinary exponentiation for every salt, even when
+/// another thread holds the cache or a third prime is involved.
+#[test]
+fn rsa_contract_blinding_retries_non_units() {
+    let uint = BoxedUint::from_u64;
+    for (n, d, extra) in [(35, 7, vec![]), (385, 43, vec![uint(11)])] {
+        let key = BoxedRsaPrivateKey::from_components_with_other_primes(
+            uint(n),
+            uint(7),
+            uint(d),
+            uint(5),
+            uint(7),
+            extra,
+        );
+        let c = uint(2);
+        let expected = key.public.mont.pow(&c, SecretExponent(&key.d));
+        let _guard = key.blind_cache.try_lock().unwrap();
+        for i in 0..32 {
+            assert_eq!(
+                raw_private_checked_boxed(&key, &c, &[i; 16]).unwrap(),
+                expected
+            );
+        }
+        assert!(key.blind_counter.load(Ordering::Relaxed) > 32);
+    }
+}
+
+#[test]
+fn rsa_contract_signing_checks_the_full_width_result() {
+    let mut key = boxed_priv();
+    key.d = BoxedUint::from_u64(1);
+    let mut rng = HmacDrbg::<Sha256>::new(b"invalid key", b"nonce", &[]);
+    assert_eq!(key.sign_pkcs1v15::<Sha256>(b"m"), Err(Error::InvalidKey));
+    assert_eq!(
+        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(&key, b"m", &mut rng),
+        Err(Error::InvalidKey)
+    );
+}
+
+/// If both attempts fail verification, no signing API returns a signature.
 #[test]
 fn unverifiable_private_op_fails_closed() {
     let good = rsa_test_key_a();
@@ -385,17 +420,22 @@ fn unverifiable_private_op_fails_closed() {
     );
     assert!(key.crt.is_some());
     let c = BoxedUint::from_u64(0x1234_5678);
-    assert!(
-        raw_private_blinded_boxed(&key, &c, &[0; 16]).is_zero(),
-        "an unverifiable private-op result must not be released"
+    assert_eq!(
+        raw_private_checked_boxed(&key, &c, &[0; 16]),
+        Err(Error::InvalidKey)
     );
-    // A signature from such a key is the all-zero representative, which
-    // no verifier accepts.
-    let sig = key.sign_pkcs1v15::<Sha256>(b"broken key").unwrap();
-    assert!(
-        good.public_key()
-            .verify_pkcs1v15::<Sha256>(b"broken key", &sig)
-            .is_err()
+    let mut rng = HmacDrbg::<Sha256>::new(b"broken key", b"nonce", &[]);
+    assert_eq!(
+        key.sign_pkcs1v15::<Sha256>(b"broken key"),
+        Err(Error::InvalidKey)
+    );
+    assert_eq!(
+        key.sign_pkcs1v15_with_rng::<Sha256, _>(b"broken key", &mut rng),
+        Err(Error::InvalidKey)
+    );
+    assert_eq!(
+        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(&key, b"broken key", &mut rng),
+        Err(Error::InvalidKey)
     );
     // Sanity: with the correct `d` the same path still works.
     key = good;
@@ -1061,14 +1101,14 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
     for &v in &[2u64, 0x1234_5678_9abc_def0, u64::MAX] {
         let x = BoxedUint::from_u64(v);
         assert_eq!(
-            raw_private_blinded_boxed(&key, &x, &[0; 16]),
+            raw_private_checked_boxed(&key, &x, &[0; 16]).unwrap(),
             key.public.mont.pow(&x, SecretExponent(&c.d)),
             "c = {v:#x}"
         );
     }
     let big = c.n.sub(&BoxedUint::from_u64(12345));
     assert_eq!(
-        raw_private_blinded_boxed(&key, &big, &[0; 16]),
+        raw_private_checked_boxed(&key, &big, &[0; 16]).unwrap(),
         key.public.mont.pow(&big, SecretExponent(&c.d))
     );
 
@@ -1249,7 +1289,7 @@ fn corrupted_third_prime_exponent_falls_back_to_correct_signature() {
     let faulty = raw_private_crt_blinded(&key, key.crt.as_deref().unwrap(), 0, &salt, &x);
     assert_ne!(faulty, key.public.mont.pow(&x, SecretExponent(&c.d)));
     assert_eq!(
-        raw_private_blinded_boxed(&key, &x, &[0; 16]),
+        raw_private_checked_boxed(&key, &x, &[0; 16]).unwrap(),
         key.public.mont.pow(&x, SecretExponent(&c.d))
     );
 }
@@ -1860,16 +1900,16 @@ fn blinded_and_unblinded_raw_results_agree() {
     let key = rsa_test_key_a();
     let plain = boxed_priv();
     let c = BoxedUint::from_be_bytes(b"some-message-bytes-for-the-rsa-private-op-1234567");
-    let expected = raw_private_blinded_boxed(&plain, &c, &[0; 16]);
+    let expected = raw_private_checked_boxed(&plain, &c, &[0; 16]).unwrap();
     for k in [&key, &key.clone()] {
         for salt in [[0; 16], [7; 16]] {
-            assert_eq!(raw_private_blinded_boxed(k, &c, &salt), expected);
+            assert_eq!(raw_private_checked_boxed(k, &c, &salt).unwrap(), expected);
         }
     }
     let small = BoxedUint::from_u64(5);
     assert_eq!(
-        raw_private_blinded_boxed(&key, &key.public.n.add(&small), &[7; 16]),
-        raw_private_blinded_boxed(&key, &small, &[7; 16])
+        raw_private_checked_boxed(&key, &key.public.n.add(&small), &[7; 16]).unwrap(),
+        raw_private_checked_boxed(&key, &small, &[7; 16]).unwrap()
     );
 }
 

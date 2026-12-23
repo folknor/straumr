@@ -52,6 +52,7 @@
 // the same register number; iterator chains would obscure that.
 #![allow(clippy::needless_range_loop)]
 
+use super::modpow::window;
 use super::montgomery::{inv_mod_2_64, mont_final_sub};
 use super::uint::Limb;
 use crate::cpu::{self, Avx512Ifma};
@@ -228,27 +229,9 @@ pub(crate) enum Job<'a> {
     },
 }
 
-/// `width` bits of `e` from bit `pos`, with bits at or above `bound` read
-/// as zero. Every index and shift is a public position.
-#[inline(always)]
-fn window(e: &[Limb], pos: usize, width: usize, bound: usize) -> usize {
-    if pos >= bound {
-        return 0;
-    }
-    let w = width.min(bound - pos);
-    let (li, sh) = (pos / 64, pos % 64);
-    let lo = e.get(li).copied().unwrap_or(0) >> sh;
-    let hi = if sh + w > 64 {
-        e.get(li + 1).copied().unwrap_or(0) << (64 - sh)
-    } else {
-        0
-    };
-    ((lo | hi) & ((1u64 << w) - 1)) as usize
-}
-
 /// Runs `K` independent exponentiations (`K = 1` or `2`, all moduli of the
 /// same digit count) and writes each fully reduced result to `outs[k]`
-/// (`n_limbs.len()` limbs). Every base must be below its modulus; all jobs
+/// (`n_limbs.len()` limbs). Every base must fit its modulus storage width. All jobs
 /// must be of the same kind and the same `bits`.
 pub(crate) fn run<const K: usize>(
     ms: [&IfmaModulus; K],

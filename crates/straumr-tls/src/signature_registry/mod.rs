@@ -68,7 +68,8 @@ pub trait SignatureAlgorithm: Sync + 'static {
 
     /// X.509 signature `AlgorithmIdentifier` OIDs that map to this entry. A
     /// single algorithm may match multiple OIDs (legacy aliases); the slice
-    /// is non-empty for any algorithm reachable from an X.509 chain.
+    /// is empty when the OID alone cannot select an entry, as for PSS
+    /// with a parameterized hash.
     fn x509_oids(&self) -> &'static [&'static [u64]];
 
     /// Verifies `signature` over `message` under `key`, with the entry's
@@ -352,7 +353,7 @@ pub(crate) fn operation(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> Opti
     use AlgorithmId as Id;
     let pss = |hash| match key {
         AnyPublicKey::RsaPss(_, PssRestriction::Restricted(params)) if usage == Use::Chain => {
-            params.hash == hash
+            params.hash == hash && params.trailer_field == 1
         }
         AnyPublicKey::RsaPss(_, restriction) => restriction.permits(hash),
         _ => false,
@@ -388,36 +389,45 @@ pub(crate) fn operation(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> Opti
     fits.then_some(id)
 }
 
-/// Whether the modulus of an RSA key has room for a signature of the entry `id`, with
-/// the shortest salt that is possible (RFC 8017 §§9.1.1, 9.2). Always true for others.
-fn has_room(id: AlgorithmId, key: &AnyPublicKey) -> bool {
+/// RFC 8017 §§9.1.1 and 9.2. TLS and the SHAKE profiles require a
+/// digest-length salt. Parameterized X.509 PSS can use the shortest salt
+/// the issuer allows. Its exact length is checked during verification.
+pub(crate) fn rsa_fits(usage: Use, id: AlgorithmId, bits: usize, min_salt: u32) -> bool {
+    use crate::hash::{Sha1, Sha256, Sha384, Sha512};
+    use crate::rsa::Pkcs1Digest;
     use AlgorithmId as Id;
-    let (bits, salt) = match key {
-        AnyPublicKey::Rsa(k) => (k.modulus().bit_len(), 0),
-        AnyPublicKey::RsaPss(k, restriction) => {
-            let salt = match restriction {
-                PssRestriction::Unrestricted => 0,
-                PssRestriction::Restricted(params) => params.salt_len,
-            };
-            (k.modulus().bit_len(), salt)
+
+    fn pkcs1<D: Pkcs1Digest>(bits: usize) -> bool {
+        bits.div_ceil(8) >= D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
+    }
+
+    let hash = match id {
+        Id::Pkcs1Sha1 => return pkcs1::<Sha1>(bits),
+        Id::Pkcs1Sha256 => return pkcs1::<Sha256>(bits),
+        Id::Pkcs1Sha384 => return pkcs1::<Sha384>(bits),
+        Id::Pkcs1Sha512 => return pkcs1::<Sha512>(bits),
+        Id::PssRsaeSha256 | Id::PssPssSha256 | Id::PssShake128 => 32,
+        Id::PssRsaeSha384 | Id::PssPssSha384 => 48,
+        Id::PssRsaeSha512 | Id::PssPssSha512 | Id::PssShake256 => 64,
+        _ => return false,
+    };
+    let fixed = usage == Use::Handshake || matches!(id, Id::PssShake128 | Id::PssShake256);
+    let Ok(min_salt) = usize::try_from(min_salt) else {
+        return false;
+    };
+    let salt = if fixed { hash } else { min_salt };
+    salt >= min_salt && bits.saturating_sub(1).div_ceil(8) >= salt.saturating_add(hash + 2)
+}
+
+fn has_room(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> bool {
+    match key {
+        AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, PssRestriction::Unrestricted) => {
+            rsa_fits(usage, id, k.modulus().bit_len(), 0)
         }
-        _ => return true,
-    };
-    // The prefix of a DigestInfo and 11 bytes of padding. PSS has two bytes, and one
-    // bit less.
-    let (pkcs1, hash) = match id {
-        Id::Pkcs1Sha1 => (Some(15), 20),
-        Id::Pkcs1Sha256 => (Some(19), 32),
-        Id::Pkcs1Sha384 => (Some(19), 48),
-        Id::Pkcs1Sha512 => (Some(19), 64),
-        Id::PssRsaeSha384 | Id::PssPssSha384 => (None, 48),
-        Id::PssRsaeSha512 | Id::PssPssSha512 | Id::PssShake256 => (None, 64),
-        _ => (None, 32),
-    };
-    match pkcs1 {
-        Some(prefix) => bits.div_ceil(8) >= prefix + hash + 11,
-        None => usize::try_from(salt)
-            .is_ok_and(|salt| bits.saturating_sub(1).div_ceil(8) >= salt.saturating_add(hash + 2)),
+        AnyPublicKey::RsaPss(k, PssRestriction::Restricted(params)) => {
+            rsa_fits(usage, id, k.modulus().bit_len(), params.salt_len)
+        }
+        _ => true,
     }
 }
 
@@ -474,7 +484,7 @@ impl SignaturePolicy {
         if !self.contains(usage, operation) {
             return Err(SignatureRefusal::DisallowedAlgorithm);
         }
-        if self.admits_size(key) {
+        if self.admits_size(key) && has_room(usage, operation, key) {
             Ok(())
         } else {
             Err(SignatureRefusal::DisallowedKey)
@@ -682,7 +692,7 @@ mod policy {
             let signs = self.permitted.iter().any(|&(id, permitted)| {
                 permitted == usage
                     && super::operation(usage, id, key) == Some(id)
-                    && super::has_room(id, key)
+                    && super::has_room(usage, id, key)
             });
             if signs && self.admits_size(key) {
                 Ok(())
@@ -913,6 +923,8 @@ mod tests {
         let with = |restriction| AnyPublicKey::RsaPss(rsa_key_of(2048), restriction);
         let mut long_salt = PssParams::for_hash(HashId::Sha256);
         long_salt.salt_len = 222;
+        let mut wrong_trailer = long_salt;
+        wrong_trailer.trailer_field = 2;
         let mut too_long = long_salt;
         too_long.salt_len += 1;
         for (key, by_sha256, by_shake) in [
@@ -921,8 +933,17 @@ mod tests {
             (with(PssRestriction::for_hash(HashId::Sha384)), false, false),
             (with(PssRestriction::Restricted(long_salt)), true, false),
             (with(PssRestriction::Restricted(too_long)), false, false),
+            (
+                with(PssRestriction::Restricted(wrong_trailer)),
+                false,
+                false,
+            ),
         ] {
             assert_eq!(sha256.admit_key(Use::Chain, &key).is_ok(), by_sha256);
+            assert_eq!(
+                sha256.permits(Use::Chain, find_by_id(AlgorithmId::PssPssSha256), &key),
+                by_sha256
+            );
             assert_eq!(shake.admit_key(Use::Chain, &key).is_ok(), by_shake);
         }
     }
@@ -1220,6 +1241,36 @@ mod tests {
             &wide,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn rsa_contract_signature_capacity() {
+        use AlgorithmId as Id;
+        // The smallest bit length that leaves enough encoded octets.
+        for (id, usage, minimum) in [
+            (Id::Pkcs1Sha256, Use::Handshake, 489),
+            (Id::PssRsaeSha256, Use::Handshake, 522),
+            (Id::PssPssSha512, Use::Handshake, 1034),
+            (Id::PssRsaeSha256, Use::Chain, 266),
+            (Id::PssShake128, Use::Chain, 522),
+            (Id::PssShake256, Use::Chain, 1034),
+        ] {
+            let policy = SignaturePolicy::empty().permit(id).with_min_rsa_bits(0);
+            for bits in [minimum - 1, minimum] {
+                let key = if id == Id::PssPssSha512 {
+                    AnyPublicKey::RsaPss(rsa_key_of(bits), PssRestriction::Unrestricted)
+                } else {
+                    AnyPublicKey::Rsa(rsa_key_of(bits))
+                };
+                let fits = bits == minimum;
+                assert_eq!(
+                    policy.permits(usage, find_by_id(id), &key),
+                    fits,
+                    "{id} {bits}"
+                );
+                assert_eq!(policy.admit_key(usage, &key).is_ok(), fits, "{id} {bits}");
+            }
+        }
     }
 
     /// `admit_key` is the one key-size answer: RSA within

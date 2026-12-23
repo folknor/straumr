@@ -68,8 +68,10 @@ index by round and message position. ML-KEM uses reciprocal arithmetic,
 re-encryption and masked selection on decapsulation.
 
 Secret EC multiplications use ladders or full table scans. Scalar sampling
-uses the constant-time range check. RSA private powers use blinded inputs,
-width-bounded loops, masked window selection and a public-key result check.
+uses the constant-time range check. RSA private powers use width-bounded
+loops, masked window selection and a public-key result check. Keys with
+prime factors also use base blinding. Keys built from the modulus and
+exponents alone lack the factors needed by this blinding implementation.
 Variable-time public verification, parsing, public lengths, sampling retries
 and final success/failure are outside that claim. The release disassembly
 spot check included division in AES expansion (word index modulo key width)

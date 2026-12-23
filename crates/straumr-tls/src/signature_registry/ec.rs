@@ -12,10 +12,9 @@
 //!    `CertificateVerify` dispatch, where the matched pairs have a scheme each.
 //!    A policy judges a signature of an OID-keyed entry as the pair that the
 //!    signing key makes of it, and permitting such an entry permits its three
-//!    pairs. The modern default does so for all three hashes, so in chains and
-//!    in TLS 1.2 it accepts every pair, provided the key passes the
-//!    policy's key admission (`SignaturePolicy::admit_key`: a curve with
-//!    which some signature is permitted).
+//!    pairs. The modern default permits all nine pairs for chains.
+//!    For TLS 1.2 handshakes it permits SHA-256 and SHA-384 with
+//!    either P-256 or P-384.
 //!
 //! ECDSA signatures are DER-encoded `Ecdsa-Sig-Value` per RFC 5480, in both
 //! X.509 chain signatures and TLS 1.3 `CertificateVerify`.

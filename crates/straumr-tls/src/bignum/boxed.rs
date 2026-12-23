@@ -282,7 +282,7 @@ impl BoxedUint {
         if self.limbs.len() >= n {
             LimbsAt::Borrowed(&self.limbs[..n])
         } else {
-            LimbsAt::Owned(crate::zeroize::Zeroizing::new(self.limbs_resized(n)))
+            LimbsAt::Owned(Self::from_limbs(self.limbs_resized(n)))
         }
     }
 
@@ -415,7 +415,7 @@ impl BoxedUint {
     /// is checked rather than returning a meaningless result.)
     pub fn divrem(&self, divisor: &BoxedUint) -> (BoxedUint, BoxedUint) {
         assert!(
-            !divisor.is_zero(),
+            !divisor.ct_is_zero().declassify(),
             "BoxedUint::divrem: divisor must be nonzero"
         );
         let m = divisor.significant_limbs();
@@ -496,7 +496,7 @@ impl Eq for BoxedUint {}
 /// Read-only limbs at a requested width; see [`BoxedUint::limbs_at`].
 pub(super) enum LimbsAt<'a> {
     Borrowed(&'a [Limb]),
-    Owned(crate::zeroize::Zeroizing<Vec<Limb>>),
+    Owned(BoxedUint),
 }
 
 impl core::ops::Deref for LimbsAt<'_> {
@@ -505,7 +505,7 @@ impl core::ops::Deref for LimbsAt<'_> {
     fn deref(&self) -> &[Limb] {
         match self {
             LimbsAt::Borrowed(l) => l,
-            LimbsAt::Owned(v) => v,
+            LimbsAt::Owned(v) => v.as_limbs(),
         }
     }
 }

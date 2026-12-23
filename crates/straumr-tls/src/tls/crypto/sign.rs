@@ -11,8 +11,10 @@
 use crate::ec::CurveId;
 use crate::hash::{HashId, Sha256, Sha384, Sha512};
 use crate::rng::{CryptoRng, RngCore};
-use crate::rsa::{BoxedRsaPrivateKey, Mgf1Scheme, Pkcs1Digest, PssSalt, PssSpec};
-use crate::signature_registry::{SignaturePolicy, Use, find_by_id, find_by_tls_scheme, operation};
+use crate::rsa::{BoxedRsaPrivateKey, Mgf1Scheme, PssSalt, PssSpec};
+use crate::signature_registry::{
+    SignaturePolicy, Use, find_by_id, find_by_tls_scheme, operation, rsa_fits,
+};
 use crate::tls::Error;
 use crate::tls::codec::SignatureScheme;
 use crate::tls::{ProtocolVersion, SigningKey};
@@ -85,6 +87,7 @@ fn sign_rsa_pss<R: RngCore>(
     }
     .map_err(|error| match error {
         crate::rsa::Error::Entropy(error) => Error::Entropy(error),
+        crate::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
         _ => Error::HandshakeFailure,
     })
 }
@@ -102,24 +105,6 @@ const RSA_SCHEMES: [SignatureScheme; 9] = [
     SignatureScheme::RSA_PKCS1_SHA384,
     SignatureScheme::RSA_PKCS1_SHA512,
 ];
-
-/// RFC 8017 §§9.1.1, 9.2. PSS uses modBits - 1 and a digest-length salt.
-/// PKCS#1 v1.5 needs the 19-byte DigestInfo prefix and 11 bytes of padding.
-fn rsa_fits(bits: usize, scheme: SignatureScheme) -> bool {
-    fn encoded_len<D: Pkcs1Digest>() -> usize {
-        D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN
-    }
-    let digest_info_len = match scheme {
-        SignatureScheme::RSA_PKCS1_SHA256 => encoded_len::<Sha256>(),
-        SignatureScheme::RSA_PKCS1_SHA384 => encoded_len::<Sha384>(),
-        SignatureScheme::RSA_PKCS1_SHA512 => encoded_len::<Sha512>(),
-        _ => {
-            return rsa_pss_digest(scheme)
-                .is_some_and(|hash| (bits - 1).div_ceil(8) >= 2 * hash.output_len() + 2);
-        }
-    };
-    bits.div_ceil(8) >= digest_info_len + 11
-}
 
 /// Signs `content` with an `rsaEncryption` RSA key for a TLS 1.2
 /// handshake signature under `scheme` - one of the RSA-PSS schemes (see
@@ -141,6 +126,7 @@ fn sign_rsa_tls12<R: RngCore>(
     }
     .map_err(|error| match error {
         crate::rsa::Error::Entropy(error) => Error::Entropy(error),
+        crate::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
         _ => Error::HandshakeFailure,
     })
 }
@@ -253,9 +239,9 @@ impl SigningKey {
                 RSA_SCHEMES
                     .into_iter()
                     .filter(|&scheme| {
-                        (version == ProtocolVersion::TLSv1_2 || !scheme.is_rsa_pkcs1())
-                            && leaf_permits_scheme(form, scheme)
-                            && rsa_fits(bits, scheme)
+                        leaf_permits_scheme(form, scheme)
+                            && find_by_tls_scheme(version, Use::Handshake, scheme)
+                                .is_some_and(|algo| rsa_fits(Use::Handshake, algo.id(), bits, 0))
                     })
                     .collect()
             }
@@ -311,9 +297,8 @@ impl SigningKey {
                 } else {
                     sign_rsa_pss(key, scheme, content, rng)
                 }?;
-                // A private operation that failed gives zero and no error, and one without
-                // the primes of the key is not looked at in there. A wrong result can tell
-                // a peer the key.
+                // Check the complete encoded signature and scheme as well
+                // as the representative checked by the private operation.
                 let public = if scheme.is_rsa_pss_pss() {
                     AnyPublicKey::RsaPss(key.public_key(), PssRestriction::Unrestricted)
                 } else {
@@ -418,8 +403,7 @@ mod tests {
     const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
     const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
-    /// A private operation without the primes of its key is not looked at where it is made,
-    /// and neither says that it went wrong.
+    /// The private operation's error reaches TLS even for a key without primes.
     #[test]
     fn a_wrong_rsa_signature_is_not_handed_out() {
         use crate::bignum::BoxedUint;

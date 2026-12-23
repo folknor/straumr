@@ -77,7 +77,7 @@ pub(crate) trait RawPrivate {
     /// `c^d mod n` computed in place, with the same buffer contract as
     /// [`RawPublic::raw_public_in_place`]. `salt` is this operation's
     /// blinding salt (see `rsa::private_op`).
-    fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]);
+    fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]) -> Result<(), Error>;
 }
 
 // --------------------------------------------------------------------------
@@ -96,8 +96,7 @@ pub(crate) fn sign_pkcs1v15<D: Pkcs1Digest, K: RawPrivate>(
         return Err(Error::InvalidLength);
     }
     encode_pkcs1v15::<D>(msg, out)?;
-    key.raw_private_in_place(out, salt);
-    Ok(())
+    key.raw_private_in_place(out, salt)
 }
 
 /// Verification needs two `key_size()`-octet scratch buffers: one for the
@@ -157,16 +156,8 @@ fn encode_pkcs1v15<D: Pkcs1Digest>(msg: &[u8], em: &mut [u8]) -> Result<(), Erro
 }
 
 // --------------------------------------------------------------------------
-// PSS (RFC 8017 §8.1). The default salt length is the digest length (the
-// profile used by TLS 1.3 and the X.509 PSS parameter set); the
-// `*_with_salt_len` / `*_any_salt` variants relax that for general interop.
-//
-// Two digest parameters throughout the RFC 8017 form: `D` hashes the message
-// (and `M'`), `M` drives MGF1. RFC 8017 §8.1 lets them differ
-// (`RSASSA-PSS-params` carries a separate `maskGenAlgorithm`); the public
-// single-digest methods pass `<D, D>`. The RFC 8702 form takes a SHAKE `X`
-// and uses it for both roles (`*_shake`).
-// --------------------------------------------------------------------------
+// PssSpec binds the salt policy to either MGF1 with two independently
+// selected digests or SHAKE for both hashing and mask generation.
 
 /// A SHAKE usable as the RSASSA-PSS hash and mask generation function
 /// (RFC 8702 §3.1): SHAKE128 with a 32-octet output or SHAKE256 with a
@@ -301,15 +292,14 @@ pub(super) fn sign_pss_scheme<S: PssHasher, K: RawPrivate, R: RngCore>(
     }
     let em_bits = key.modulus_bits() - 1;
     let em_len = em_bits.div_ceil(8);
-    // EM is right-aligned in the k-octet block: when the modulus top byte is
-    // < 0x80, em_len == k - 1 and the leading octet stays zero.
+    // EM is right-aligned. When modBits ≡ 1 mod 8, em_len == k - 1
+    // and the leading octet stays zero.
     out.fill(0);
     emsa_pss_encode::<S, R>(msg, em_bits, salt_len, rng, &mut out[k - em_len..])?;
     // The blinding salt comes from the same source, after the PSS salt, so
     // a seeded source still yields the same signature as before.
     let blind = super::private_op::salt_from(rng).map_err(Error::Entropy)?;
-    key.raw_private_in_place(out, &blind);
-    Ok(())
+    key.raw_private_in_place(out, &blind)
 }
 
 /// `em` and `db` are both `key_size()`-octet scratch buffers: `em` holds the
@@ -340,13 +330,9 @@ pub(super) fn verify_pss_scheme<S: PssHasher, K: RawPublic + PublicModulus>(
     let m: &[u8] = em;
     let em_bits = key.modulus_bits() - 1;
     let em_len = em_bits.div_ceil(8);
-    // RFC 8017 §9.1.2 EMSA-PSS-VERIFY step 5 (read as the inverse of EME-PSS
-    // step 12 in §8.1.1): when `em_len < k` (modulus top byte < 0x80) the
-    // leading `k - em_len` octets of `m` are not part of the encoded message
-    // and MUST be zero. Slicing them away silently - as the previous code did
-    // - would accept a representative whose high octets are nonzero. With the
-    // `s < n` check above this is already implied, but RFC 8017 requires the
-    // explicit check, so we keep it.
+    // I2OSP(m, emLen) must fit. When modBits ≡ 1 mod 8 the
+    // recovered representative can fit the modulus yet need one
+    // more octet than the encoded message.
     if m[..k - em_len].iter().any(|&b| b != 0) {
         return Err(Error::Verification);
     }
@@ -444,8 +430,8 @@ fn emsa_pss_encode<S: PssHasher, R: RngCore>(
 ///
 /// `salt_len` selects how the salt length is determined:
 /// * `Some(n)` - require the salt to be exactly `n` octets (the `0x01`
-///   separator sits at a fixed offset). This is the strict profile mandated
-///   by TLS 1.3 / the X.509 PSS parameter set, where `n == S::H_LEN`.
+///   separator sits at a fixed offset). TLS requires `n == S::H_LEN`.
+///   Parameterized X.509 signatures specify their own length.
 /// * `None` - recover the salt length from the encoded message (the standard
 ///   variable-salt verify): DB is zero padding, then a single `0x01` octet,
 ///   then the salt. More interoperable; salt length does not affect PSS

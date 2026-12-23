@@ -43,10 +43,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::bignum::{BoxedMontModulus, BoxedUint};
-use crate::ct::ConstantTimeEq;
+use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 
-/// Domain label of the blinding-seed derivation. Shared by both private-key
-/// types, whose seeds must agree for the same `d` (`to_boxed` relies on it).
+/// Domain label of the blinding-seed derivation.
 const SEED_LABEL: &[u8] = b"straumr-rsa-blinding-seed-v1";
 
 /// The HMAC key for per-operation blinders: `SHA-256(label ‖ d)`, with `d`
@@ -396,7 +395,7 @@ impl core::fmt::Debug for BoxedRsaCrt {
 /// coefficient `tᵢ = (r₁ ⋯ rᵢ₋₁)^(rᵢ−2) mod rᵢ`. Degenerate primes (even,
 /// tiny, or equal) yield `None`; a key whose primes merely *lie* (wrong
 /// factors for `n`) still gets parameters, and the fault check in
-/// [`raw_private_blinded_boxed`] routes it to the non-CRT path at runtime.
+/// [`raw_private_checked_boxed`] routes it to the non-CRT path at runtime.
 pub(super) fn derive_crt_boxed(
     p: &BoxedUint,
     q: &BoxedUint,
@@ -478,7 +477,7 @@ pub(super) fn derive_blinder_boxed(
     salt: &[u8; 16],
     c: &BoxedUint,
 ) -> BoxedUint {
-    let c_bytes = c.to_be_bytes(k_bytes);
+    let c_bytes = Zeroizing::new(c.to_be_bytes(k_bytes));
     // Reserve a whole number of HMAC tags: the loop appends 32 bytes at a
     // time and only stops once `k_bytes` are present, so for a modulus
     // length that is not a multiple of 32 (a 2056-bit key, say) the last
@@ -487,7 +486,7 @@ pub(super) fn derive_blinder_boxed(
     // blinder on the heap; sized up front, the buffer below is the only
     // copy and `wipe` reaches all of it.
     let reserved = k_bytes.div_ceil(32) * 32;
-    let mut blinder_bytes = Vec::with_capacity(reserved);
+    let mut blinder_bytes = Zeroizing::new(Vec::with_capacity(reserved));
     let cap = blinder_bytes.capacity();
     debug_assert!(cap >= reserved);
     let mut counter: u32 = 0;
@@ -503,8 +502,8 @@ pub(super) fn derive_blinder_boxed(
         // does not make the blinder sequence unpredictable.
         m.update(salt);
         m.update(&c_bytes);
-        let tag = m.finalize();
-        blinder_bytes.extend_from_slice(tag.as_ref());
+        let tag = Zeroizing::digest(m.finalize());
+        blinder_bytes.extend_from_slice(tag.bytes.as_ref());
         counter += 1;
     }
     debug_assert_eq!(
@@ -512,17 +511,49 @@ pub(super) fn derive_blinder_boxed(
         cap,
         "derive_blinder_boxed: the blinder buffer must not reallocate"
     );
-    blinder_bytes.truncate(k_bytes);
-    let r_raw = BoxedUint::from_be_bytes(&blinder_bytes);
-    // The blinder is as secret as the private exponent it masks: wipe the
-    // byte form now that it lives in `r_raw` (a `BoxedUint`, which zeroizes
-    // itself on drop).
-    crate::zeroize::Zeroize::zeroize(&mut blinder_bytes[..]);
+    // Keep the complete last tag in the wipe even for a partial block.
+    let r_raw = BoxedUint::from_be_bytes(&blinder_bytes[..k_bytes]);
     let r = mont.reduce(&r_raw);
     // The blinder is secret: replace the two degenerate values by a masked
     // select rather than an early-exit compare.
     let degenerate = r.ct_is_zero() | r.ct_eq(&BoxedUint::from_u64(1));
     BoxedUint::conditional_select(&BoxedUint::from_u64(2), &r, degenerate)
+}
+
+/// The stateless and full-width paths need an invertible blinder, just
+/// like the cache. In particular, a failed cache refresh can mean that
+/// this very draw was a multiple of a prime. Retrying the same draw in
+/// the fallback cannot help. Test all residues before deciding to redraw.
+/// Only the sampling retry count is public.
+fn invertible_blinder(
+    key: &BoxedRsaPrivateKey,
+    mut nonce: u32,
+    salt: &[u8; 16],
+    c: &BoxedUint,
+) -> BoxedUint {
+    loop {
+        let r = derive_blinder_boxed(
+            &key.public.mont,
+            &key.blinding_seed,
+            key.public.k,
+            nonce,
+            salt,
+            c,
+        );
+        let Some(crt) = key.crt.as_deref() else {
+            // Only unchecked, unusable factors reach this path. The
+            // public result check still applies.
+            return r;
+        };
+        let mut reject = crt.mont_p.reduce(&r).ct_is_zero() | crt.mont_q.reduce(&r).ct_is_zero();
+        for extra in &crt.others {
+            reject |= extra.mont.reduce(&r).ct_is_zero();
+        }
+        if !reject.declassify() {
+            return r;
+        }
+        nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Base-blinded raw RSA private op via the CRT: two half-width
@@ -565,7 +596,7 @@ pub(super) fn raw_private_crt_blinded(
     c: &BoxedUint,
 ) -> BoxedUint {
     let mont = &key.public.mont;
-    let mut r = derive_blinder_boxed(mont, &key.blinding_seed, key.public.k, nonce, salt, c);
+    let mut r = invertible_blinder(key, nonce, salt, c);
     let mut r_e = mont.pow_public(&r, PublicExponent(&key.public.e));
     let mut c_blind = mont.mul_mod(c, &r_e);
 
@@ -625,7 +656,7 @@ pub(super) fn raw_private_crt_blinded(
         for (op, r_i) in crt.others.iter().zip(key.other_primes.iter()) {
             let mut m_i = half(&op.mont, &op.d, &op.rm2);
             let mut m_mod_r = op.mont.reduce(&m);
-            let mut diff = op.mont.sub_mod(&m_i, &m_mod_r);
+            let mut diff = op.mont.sub_residues(&m_i, &m_mod_r);
             let mut h = op.mont.mul_mod(&diff, &op.t);
             let mut lifted = m.add(&big_r.mul(&h));
             core::mem::swap(&mut m, &mut lifted);
@@ -658,7 +689,7 @@ fn garner(
 ) -> BoxedUint {
     let mont_p = &crt.mont_p;
     let mut m_q_mod_p = mont_p.reduce(m_q);
-    let mut diff = mont_p.sub_mod(m_p, &m_q_mod_p);
+    let mut diff = mont_p.sub_residues(m_p, &m_q_mod_p);
     let mut h = mont_p.mul_mod(&diff, &crt.qinv);
     let mut qh = key.q.mul(&h);
     let m = m_q.add(&qh);
@@ -711,7 +742,7 @@ pub(super) fn fresh_blinding_base(
     );
     let mut xinv = garner(key, crt, &ip, &iq);
     let mut check = mont.mul_mod(&x, &xinv);
-    // Public verdict: true for every consistent key.
+    // A non-invertible draw also fails this check on a consistent key.
     let ok = check.ct_eq(&BoxedUint::from_u64(1)).declassify();
     let xe = mont.pow_public(&x, PublicExponent(&key.public.e));
     for v in [&mut x, &mut xp, &mut xq, &mut ip, &mut iq, &mut check] {
@@ -788,7 +819,7 @@ fn raw_private_full_width(
         None => return mont.pow(c, SecretExponent(&key.d)), // imported key without primes
     };
 
-    let r = derive_blinder_boxed(mont, &key.blinding_seed, key.public.k, nonce, salt, c);
+    let r = invertible_blinder(key, nonce, salt, c);
     // `e` is public, so the exponent-length ladder applies (still branchless
     // and constant-time in the secret base `r`).
     let r_e = mont.pow_public(&r, PublicExponent(&key.public.e));
@@ -806,79 +837,44 @@ fn raw_private_full_width(
     )
 }
 
-/// Base-blinded raw RSA private op for the runtime-sized key.
-///
-/// With CRT parameters available this runs [`raw_private_crt_blinded`] and
-/// fault-checks the result with the (cheap, public-exponent) `m^e ≡ c mod n`
-/// before releasing it, so a faulted CRT half can never escape
-/// (Boneh-DeMillo-Lipton). On mismatch it recomputes with the full-width
-/// path - and fault-checks *that* too: releasing an unverified full-width
-/// result would hand back exactly the value the CRT check just refused to
-/// trust. If the recomputation also fails to verify (a transient fault on
-/// both attempts, or a key whose `e`, `d` and `n` are not consistent), the
-/// op returns zero: a value that cannot be a valid signature or a
-/// well-padded plaintext, so every caller fails closed instead of emitting
-/// something an attacker could use to factor `n`.
-pub(super) fn raw_private_blinded_boxed(
-    key: &BoxedRsaPrivateKey,
-    c: &BoxedUint,
-    salt: &[u8; 16],
-) -> BoxedUint {
-    raw_private_checked_boxed(key, c, salt).unwrap_or_else(|| BoxedUint::zero(1))
-}
-
-/// [`raw_private_blinded_boxed`] with the double fault-check failure
-/// reported as `None` instead of folded into a zero result. The padded
-/// schemes want the zero (it fails every padding / signature check on its
-/// own); the public [`BoxedRsaPrivateKey::raw_private`] has no padding to
-/// fail, and `0` is the legitimate image of `c = 0`, so it needs the
-/// distinction.
+/// Check every private result before release, including keys without
+/// primes. A failed CRT attempt gets one full-width recomputation.
+/// A failed full-width check returns an error even for padded signatures.
 pub(super) fn raw_private_checked_boxed(
     key: &BoxedRsaPrivateKey,
     c: &BoxedUint,
     salt: &[u8; 16],
-) -> Option<BoxedUint> {
+) -> Result<BoxedUint, super::Error> {
     let mont = &key.public.mont;
-    // One counter bump per private operation. `Relaxed` is enough: the value
-    // only has to differ between operations, it orders nothing else.
     let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
-    let Some(crt) = key.crt.as_deref() else {
-        return Some(raw_private_full_width(key, nonce, salt, c));
-    };
-
-    // Two-prime keys take the cached-blinding path unless another thread
-    // holds the cache; multi-prime keys always the stateless one.
-    let cached = if crt.others.is_empty() {
-        raw_private_crt_cached(key, crt, nonce, salt, c)
+    // EMSA always supplies a reduced representative. Normalize wider inputs
+    // of the raw primitive before blinding as well as before comparison.
+    let reduced;
+    let c = if c.ct_lt(&key.public.n).declassify() {
+        c
     } else {
-        None
+        reduced = mont.reduce(c);
+        &reduced
     };
-    let m = match cached {
-        Some(m) => m,
-        None => raw_private_crt_blinded(key, crt, nonce, salt, c),
+    let verified = |m: &BoxedUint| {
+        let recovered = mont.pow_public(m, PublicExponent(&key.public.e));
+        (m.ct_lt(&key.public.n) & recovered.ct_eq(c)).declassify()
     };
-    // `c` is public in every caller (a ciphertext or an EMSA-encoded
-    // digest), so the variable-time `lt` shortcut leaks nothing.
-    let n = mont.modulus();
-    let c_mod_n = if c.lt(&n) { c.clone() } else { mont.reduce(c) };
-    // `m^e` is compared with the constant-time limb compare (the variable-
-    // time `==` would scan a value derived from the secret `m`); the
-    // verdict is public - it is `true` for every fault-free operation.
-    if mont
-        .pow_public(&m, PublicExponent(&key.public.e))
-        .ct_eq(&c_mod_n)
-        .declassify()
-    {
-        return Some(m);
+    if let Some(crt) = key.crt.as_deref() {
+        let cached = if crt.others.is_empty() {
+            raw_private_crt_cached(key, crt, nonce, salt, c)
+        } else {
+            None
+        };
+        let m = cached.unwrap_or_else(|| raw_private_crt_blinded(key, crt, nonce, salt, c));
+        if verified(&m) {
+            return Ok(m);
+        }
     }
-    let mut m2 = raw_private_full_width(key, nonce, salt, c);
-    if mont
-        .pow_public(&m2, PublicExponent(&key.public.e))
-        .ct_eq(&c_mod_n)
-        .declassify()
-    {
-        return Some(m2);
+    let m = raw_private_full_width(key, nonce, salt, c);
+    if verified(&m) {
+        Ok(m)
+    } else {
+        Err(super::Error::InvalidKey)
     }
-    m2.zeroize();
-    None
 }

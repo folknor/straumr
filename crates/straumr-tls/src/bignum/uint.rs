@@ -52,8 +52,8 @@ impl<const LIMBS: usize> DefaultIsZeroes for Uint<LIMBS> {
 /// (an RSA prime under test) never reaches a data-dependent-latency divider.
 pub(crate) fn mod_small_limbs(limbs: &[Limb], p: u64) -> u64 {
     debug_assert!(p > 0 && p < (1 << 32), "mod_small_limbs: p must be < 2^32");
-    // ceil(2^128 / p): public.
-    let c: u128 = u128::MAX / (p as u128) + 1;
+    // For p = 1 the reciprocal is 2^128, represented by zero.
+    let c = (u128::MAX / p as u128).wrapping_add(1);
     let mut rem: u64 = 0;
     for &limb in limbs.iter().rev() {
         for chunk in [limb >> 32, limb & 0xffff_ffff] {
@@ -82,7 +82,8 @@ fn mulhi_128_by_64(a: u128, b: u64) -> u64 {
 #[inline]
 pub(crate) fn recip_u32(p: u64) -> u64 {
     debug_assert!(p > 0 && p < (1 << 32));
-    u64::MAX / p + 1
+    // For p = 1 the reciprocal is 2^64, represented by zero.
+    (u64::MAX / p).wrapping_add(1)
 }
 
 #[cfg(test)]
@@ -492,6 +493,12 @@ impl<const LIMBS: usize> ConditionallySelectable for Uint<LIMBS> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reciprocal_contract_modulo_one() {
+        assert_eq!(mod_small_limbs(&[u64::MAX, 1], 1), 0);
+        assert_eq!(mod_u32_with_recip(123, 1, recip_u32(1)), 0);
+    }
 
     /// `Uint::reduce_once` must agree with the bit-serial long division for both
     /// test moduli, on edge values and a deterministic random sweep.
