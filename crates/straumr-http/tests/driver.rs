@@ -2682,6 +2682,10 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     let scratch = straumr_test_support::Scratch::new("driver-unix");
     let path = scratch.path().join("s.sock");
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // The client's time passes only once its request is here. It could hang up
+    // before the accept otherwise, and macOS then refuses the read timeout.
+    let clock = Manual::new();
+    let hand = Arc::<Manual>::clone(&clock);
     let serve = thread::spawn(move || {
         let mut heads = Vec::new();
         for answer in [true, false] {
@@ -2699,6 +2703,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
                     .unwrap();
             } else {
                 // Hold the connection open and say nothing.
+                hand.advance(T);
                 drop(s.read(&mut [0]));
             }
         }
@@ -2706,6 +2711,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     });
     let c = BlockingClient::new(Config {
         connector: Arc::new(Unix::new(&path)),
+        clock: Some(clock),
         ..setup()
     });
     let url = "http://local-tailscaled.sock/localapi/v0/status";
@@ -2716,12 +2722,10 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     assert_eq!(body, b"ok");
     let mut quiet = Request::get(url).unwrap();
     quiet.head_timeout = Some(T);
-    let started = std::time::Instant::now();
     assert_eq!(
         c.send(quiet).err().map(|e| e.kind()),
         Some(ErrorKind::HeadTimeout)
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
     drop(c);
     let heads = serve.join().unwrap();
     assert!(

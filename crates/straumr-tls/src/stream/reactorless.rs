@@ -497,6 +497,9 @@ mod tests {
         use std::io::Read;
         use std::os::unix::net::UnixStream;
         let (device, mut peer) = UnixStream::pair().unwrap();
+        // Before the worker can close the other end: macOS refuses every option
+        // of a socket whose peer is gone.
+        peer.set_read_timeout(Some(LONG)).unwrap();
         let readiness = crate::tls::Readiness::new(device.into());
         let worker = Worker::new().unwrap();
         {
@@ -506,7 +509,6 @@ mod tests {
             assert!(wait.as_mut().poll(&mut cx).is_pending());
         }
         drop(worker);
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut byte = [0; 1];
         assert_eq!(peer.read(&mut byte).unwrap(), 0);
     }
