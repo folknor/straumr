@@ -1150,6 +1150,64 @@ fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     result
 }
 #[test]
+fn empty_encoded_http1_needs_complete_framing() {
+    for coding in ["gzip", "br", "zstd"] {
+        let get = |framing: &'static str| {
+            exchange(setup(), move |s| {
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\n{framing}"
+                )
+                .unwrap();
+            })
+        };
+        for complete in [
+            "Content-Length: 0\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "Connection: close\r\n\r\n",
+        ] {
+            assert!(get(complete).unwrap().is_empty(), "{coding} {complete:?}");
+        }
+        for truncated in [
+            "Content-Length: 1\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n0\r\n",
+        ] {
+            assert_eq!(get(truncated).unwrap_err().kind(), ErrorKind::Truncated);
+        }
+        // A single encoded byte can yield zero decoded bytes. It still
+        // commits us to checking the coding through its end.
+        assert_eq!(
+            get("Connection: close\r\n\r\n\x1f").unwrap_err().kind(),
+            ErrorKind::Decode
+        );
+    }
+}
+
+#[test]
+fn empty_encoded_http2_needs_end_stream() {
+    for coding in ["gzip", "br", "zstd"] {
+        // HPACK :status 200 and a literal with indexed name content-encoding (26).
+        let mut fields = vec![0x88, 0x0f, 11, u8::try_from(coding.len()).unwrap()];
+        fields.extend_from_slice(coding.as_bytes());
+        let head = frame(1, 4, 1, &fields);
+        let data = |flags| [head.clone(), frame(0, flags, 1, &[])].concat();
+        for complete in [frame(1, 5, 1, &fields), data(1)] {
+            assert!(h2_result(complete).unwrap().is_empty(), "{coding}");
+        }
+        assert_eq!(h2_result(data(0)).unwrap_err().kind(), ErrorKind::Truncated);
+        let reset = frame(3, 0, 1, &8u32.to_be_bytes());
+        assert_eq!(
+            h2_result([head, reset].concat()).unwrap_err().kind(),
+            ErrorKind::Reset(h2::ErrorCode::CANCEL)
+        );
+        // END_STREAM cannot satisfy a promised byte.
+        fields.extend_from_slice(b"\x0f\x0d\x011");
+        assert!(h2_result(frame(1, 5, 1, &fields)).is_err());
+    }
+}
+
+#[test]
 fn driver_h2_framing_floods_and_refusal() {
     assert_eq!(
         h2_result(frame(3, 0, 1, &7u32.to_be_bytes()))

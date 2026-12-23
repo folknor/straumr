@@ -297,7 +297,11 @@ turns into this type, for example from the file a response is copied to, has the
 kind `Io` and no progress either.
 
 Automatic decoding applies to complete responses with a single supported
-coding. HEAD, 205 and partial responses, range requests and unknown or stacked
+coding. If HTTP framing ends cleanly before the first encoded byte, the body
+is empty. Once any encoded byte arrives, the decoder requires a complete
+stream. Both cases still require complete HTTP framing.
+
+HEAD, 205 and partial responses, range requests and unknown or stacked
 codings keep their original headers and bytes. Range requests default to
 identity encoding. Each redirect recalculates the policy for its next hop.
 

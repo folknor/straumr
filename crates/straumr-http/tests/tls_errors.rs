@@ -62,11 +62,20 @@ fn answer(stream: &mut (impl Read + Write), reply: &str) {
 /// one that was meant to end.
 #[test]
 fn an_answer_cut_off_is_truncated_with_and_without_tls() {
-    for reply in [
-        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi",
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n",
-    ] {
-        for secure in [false, true] {
+    for secure in [false, true] {
+        let mut replies = vec![
+            ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi", "hi"),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n",
+                "hi",
+            ),
+        ];
+        if secure {
+            // Even before the first byte, an unauthenticated end cannot
+            // complete a close-delimited body.
+            replies.push(("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n", ""));
+        }
+        for (reply, expected) in replies {
             let (id, roots) = identity();
             let policy = TlsPolicy::with_roots(roots);
             let (address, peer) = serve(move |mut socket| {
@@ -85,7 +94,7 @@ fn an_answer_cut_off_is_truncated_with_and_without_tls() {
             let mut response = client.send(request).unwrap();
             let mut body = Vec::new();
             let error = response.read_to_end(&mut body).unwrap_err();
-            assert_eq!(body, b"hi");
+            assert_eq!(body, expected.as_bytes());
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
             let error = Error::from(error);
             assert_eq!(error.kind(), ErrorKind::Truncated);

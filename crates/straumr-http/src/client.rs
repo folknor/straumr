@@ -546,7 +546,7 @@ impl Client {
                 decode::bounded(reader, cfg.wire_limit)
             };
             let reader = if sent.decode(head.status) {
-                decode::reader(&mut head.headers, reader)?
+                decode::reader(&mut head.headers, reader)
             } else {
                 reader
             };

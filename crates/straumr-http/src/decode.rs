@@ -109,14 +109,20 @@ fn coding(headers: &HeaderMap) -> Option<ContentCoding> {
     found
 }
 
-pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
-    if !headers.contains_key(CONTENT_ENCODING) {
-        return Ok(source);
-    }
+pub(super) fn reader(headers: &mut HeaderMap, source: Reader) -> Reader {
     let Some(coding) = coding(headers) else {
-        return Ok(source);
+        return source;
     };
+    headers.remove(CONTENT_LENGTH);
+    headers.remove(CONTENT_ENCODING);
     let input = BufReader::with_capacity(crate::limits::DECODE_BUFFER, source);
+    Box::new(Decoded {
+        coding,
+        state: State::Initial(input),
+    })
+}
+
+fn decoder(coding: ContentCoding, input: BufReader<Reader>) -> Result<Reader> {
     let decoded: Reader = match coding {
         ContentCoding::Gzip => {
             let mut gzip = GzipDecoder::new(input);
@@ -136,11 +142,9 @@ pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
                 finished: false,
             })
         }
-        ContentCoding::Identity => return Ok(input.into_inner()),
+        ContentCoding::Identity => return Err(Error::invariant()),
     };
-    headers.remove(CONTENT_LENGTH);
-    headers.remove(CONTENT_ENCODING);
-    Ok(Box::new(Decoded { coding, decoded }))
+    Ok(decoded)
 }
 fn fault(reason: DecodeError) -> io::Error {
     Error::with_source(ErrorKind::Decode, reason).into()
@@ -148,7 +152,13 @@ fn fault(reason: DecodeError) -> io::Error {
 /// What a decoder says is replaced: its text is not ours to pass on.
 struct Decoded {
     coding: ContentCoding,
-    decoded: Reader,
+    state: State,
+}
+
+enum State {
+    Initial(BufReader<Reader>),
+    Reading(Reader),
+    Empty,
 }
 impl AsyncRead for Decoded {
     fn poll_read(
@@ -157,7 +167,25 @@ impl AsyncRead for Decoded {
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let coding = self.coding;
-        Pin::new(&mut self.decoded).poll_read(cx, out).map_err(|e| {
+        // Only the framed reader can confirm an empty body. Peek without
+        // consuming anything, so even a one-byte prefix goes to the decoder.
+        let decoded = loop {
+            match &mut self.state {
+                State::Initial(input) => {
+                    let empty = ready!(Pin::new(input).poll_fill_buf(cx))?.is_empty();
+                    let State::Initial(input) = std::mem::replace(&mut self.state, State::Empty)
+                    else {
+                        return Poll::Ready(Err(Error::invariant().into()));
+                    };
+                    if !empty {
+                        self.state = State::Reading(decoder(coding, input)?);
+                    }
+                }
+                State::Reading(decoded) => break decoded,
+                State::Empty => return Poll::Ready(Ok(0)),
+            }
+        };
+        Pin::new(decoded).poll_read(cx, out).map_err(|e| {
             if e.get_ref()
                 .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Error>)
             {
@@ -294,7 +322,8 @@ mod tests {
         for advertised in ACCEPTED_CODINGS.split(',').map(str::trim) {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_ENCODING, HeaderValue::from_str(advertised).unwrap());
-            let _decoded = reader(&mut headers, Box::new(Cursor::new(Vec::<u8>::new()))).unwrap();
+            let mut decoded = reader(&mut headers, Box::new(Cursor::new(Vec::<u8>::new())));
+            assert_eq!(block_on(decoded.read(&mut [0])).unwrap(), 0, "{advertised}");
             assert!(!headers.contains_key(CONTENT_ENCODING), "{advertised}");
         }
         for (fields, expected) in [
@@ -322,14 +351,14 @@ mod tests {
             let before = h.clone();
             let source: Reader = Box::new(Cursor::new(b"\x00raw\xff".to_vec()));
             let mut out = Vec::new();
-            block_on(reader(&mut h, source).unwrap().read_to_end(&mut out)).unwrap();
+            block_on(reader(&mut h, source).read_to_end(&mut out)).unwrap();
             assert_eq!(out, b"\x00raw\xff", "{fields:?}");
             assert_eq!(h, before, "{fields:?}");
         }
         // A known coding is undone and its headers go.
         let mut h = map(&["x-gzip"]);
         let source: Reader = Box::new(Cursor::new(Vec::new()));
-        let _ = reader(&mut h, source).unwrap();
+        let _ = reader(&mut h, source);
         assert!(!h.contains_key(CONTENT_ENCODING) && !h.contains_key(CONTENT_LENGTH));
     }
     proptest! {
@@ -340,7 +369,7 @@ mod tests {
                 let mut h = HeaderMap::new();
                 h.insert(CONTENT_ENCODING,HeaderValue::from_static(coding));
                 let source = bounded(Box::new(Cursor::new(bytes.clone())),WireBytes(split as u64));
-                let mut stream = reader(&mut h,source).unwrap().take(4096);
+                let mut stream = reader(&mut h,source).take(4096);
                 let mut output = Vec::new();
                 drop(block_on(stream.read_to_end(&mut output)));
                 prop_assert!(output.len()<=4096);
