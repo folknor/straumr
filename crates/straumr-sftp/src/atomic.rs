@@ -1,8 +1,8 @@
 //! Publication and cleanup of exclusive temporary uploads.
 //!
-//! All that such an upload does before the rename happens to a file nobody else
-//! knows. So its requests are no changes that a caller is told about one by one:
-//! this is their account, whichever call moves it on.
+//! All that such an upload does before the rename happens to a file that is
+//! nobody else's business. So its requests are no changes that a caller is told
+//! about one by one: this is their account, whichever call moves it on.
 use super::*;
 use crate::change::Entry;
 
@@ -161,11 +161,7 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
     ) -> Res<u64> {
-        // With a mode to set at the end, nobody else may read it until then.
-        let attrs = match options.mode {
-            Some(_) => Attrs::with_permissions(Mode::new(0o600)),
-            None => Attrs::default(),
-        };
+        let attrs = options.mode.creation_attrs();
         let access = OpenOptions::write().create_new();
         let change = Mutation::Open {
             path: temporary.clone(),
@@ -188,7 +184,10 @@ impl<T: Transport> Client<T> {
         self.send_file(&temporary, &handle, source, options, &mut sent)
             .await?;
 
-        // The protocol's own rename refuses to replace an existing target.
+        // The protocol's own rename is to refuse an existing target, and needs no
+        // extension. OpenSSH can miss one where it cannot make a hard link. The
+        // hard link extension never would, but not every server has it, and there
+        // it would fail for good.
         let paths = PathPair {
             from: &temporary,
             to: path,

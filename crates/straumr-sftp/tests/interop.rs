@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use common::{Scratch, pattern, quick, sftp_server};
 use straumr_sftp::{
     Attrs, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp, Times,
-    UploadCheckpoint, UploadOptions,
+    UploadCheckpoint, UploadMode, UploadOptions,
 };
 use straumr_sftp::{Mode, OpenOptions, Owner, PathPair, SymlinkTarget};
 
@@ -291,7 +291,7 @@ fn an_atomic_upload_leaves_the_target_or_the_new_file() {
     let mut sftp = connect();
     let target = dir.remote("target");
     let options = UploadOptions {
-        mode: Some(Mode::new(0o604)),
+        mode: UploadMode::Exact(Mode::new(0o604)),
         fsync: true,
         ..UploadOptions::default()
     };

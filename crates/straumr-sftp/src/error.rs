@@ -805,7 +805,8 @@ pub enum Error {
         source: IoCause,
     },
     /// The connection was lost while an atomic upload was being published.
-    /// Either the target was replaced or the temporary file is still there.
+    /// The target may have the new contents, and the temporary file may still be
+    /// there.
     CommitUnknown {
         /// The temporary remote name.
         temporary: RemotePath,

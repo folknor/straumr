@@ -19,7 +19,7 @@ use straumr_sftp::tokio::Sftp;
 use straumr_sftp::{
     Attrs, DownloadCheckpoint, DownloadOptions, DroppedChange, DroppedChanges, Error, Leftover,
     LocalOp, Mode, Mutation, Op, OpenOptions, Outcome, PathPair, Publication, RemoteFile, Result,
-    SessionOptions, SymlinkTarget, Timeout, UploadCheckpoint, UploadOptions, Violation,
+    SessionOptions, SymlinkTarget, Timeout, UploadCheckpoint, UploadMode, UploadOptions, Violation,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
@@ -589,7 +589,7 @@ fn exclusive() -> UploadOptions {
 }
 
 /// Holds back the first exclusive open. The file exists from then on if `made`.
-async fn creates(made: bool) -> (Sftp, Arc<Stage>, Arc<Mutex<Vec<u32>>>) {
+async fn creates(made: bool) -> (Sftp, Arc<Stage>, Arc<Mutex<Vec<(u32, Vec<u8>)>>>) {
     let stage = Arc::new(Stage::default());
     let server = Arc::clone(&stage);
     let opens = Arc::new(Mutex::new(Vec::new()));
@@ -599,11 +599,12 @@ async fn creates(made: bool) -> (Sftp, Arc<Stage>, Arc<Mutex<Vec<u32>>>) {
         let mut held = false;
         let mut refused = false;
         if r.kind == OPEN {
-            let bits = u32::from_be_bytes(r.field().1[..4].try_into().unwrap());
+            let (bits, attrs) = r.field().1.split_at(4);
+            let bits = u32::from_be_bytes(bits.try_into().unwrap());
             let mut flags = flags.lock().unwrap();
             held = flags.is_empty();
             refused = bits & 0x20 != 0 && (!made || !held);
-            flags.push(bits);
+            flags.push((bits, attrs.to_vec()));
         }
         async move {
             if held {
@@ -626,7 +627,14 @@ fn an_exclusive_upload_finds_the_file_that_a_dropped_call_made() {
     for made in [true, false] {
         run(async {
             let (mut sftp, stage, opens) = creates(made).await;
-            let options = exclusive();
+            let options = UploadOptions {
+                mode: UploadMode::OnCreate(Mode::new(0o640)),
+                ..exclusive()
+            };
+            let creating = (
+                0x2a,
+                [4_u32.to_be_bytes(), 0o640_u32.to_be_bytes()].concat(),
+            );
             let path = remote("/a");
             let before = UploadCheckpoint::default();
             let mut checkpoint = before.clone();
@@ -647,7 +655,10 @@ fn an_exclusive_upload_finds_the_file_that_a_dropped_call_made() {
                 .upload_with(remote("/b"), &b""[..], &options, &mut other_path)
                 .await;
             assert!(matches!(result, Err(Error::CheckpointMismatch)));
-            let replace = UploadOptions::default();
+            let replace = UploadOptions {
+                exclusive: false,
+                ..options.clone()
+            };
             let result = sftp
                 .upload_with(&path, &b""[..], &replace, &mut other_policy)
                 .await;
@@ -661,11 +672,13 @@ fn an_exclusive_upload_finds_the_file_that_a_dropped_call_made() {
             assert!(!before.created(), "a clone made before it");
             if made {
                 assert_eq!(result.unwrap(), 0);
-                // The second open is an ordinary one that creates nothing.
-                assert_eq!(*opens.lock().unwrap(), [0x2a, 0x02]);
+                // The second open is an ordinary one that creates nothing, so it
+                // has no permissions either.
+                let resuming = (0x02, vec![0; 4]);
+                assert_eq!(*opens.lock().unwrap(), [creating, resuming]);
             } else {
                 assert_eq!(result.unwrap_err().status(), Some(StatusCode::Failure));
-                assert_eq!(*opens.lock().unwrap(), [0x2a, 0x2a]);
+                assert_eq!(*opens.lock().unwrap(), [creating.clone(), creating]);
             }
 
             // One that was never used is free for a file that exists.

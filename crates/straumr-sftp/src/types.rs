@@ -123,12 +123,68 @@ pub struct DownloadOptions {
     pub allow_changes: bool,
 }
 
+/// The permissions of an uploaded file.
+///
+/// An attempt that resumes opens the file that is there, and that open asks for
+/// none. Any other can create the file again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UploadMode {
+    /// The server decides for a new file. Nothing is asked for.
+    #[default]
+    ServerDefault,
+    /// The bits to create a new file with. The server's umask applies, or the
+    /// default ACL of the directory. No change is asked for if the file exists.
+    ///
+    /// A new file has them from the start. Without write permission for its owner, a file
+    /// whose upload was cut off can usually not be opened again to resume, nor to
+    /// start over.
+    OnCreate(Mode),
+    /// Set these bits at the end, past the umask and whether or not the file
+    /// existed.
+    ///
+    /// They are asked for once all data is written and the size, if the server
+    /// states one, is right. Until then no change is asked for if the file
+    /// existed, and a new one is created with `0600`, to which the umask applies.
+    /// If the upload is cut off and the file stays, it stays like that. One that fails later, in
+    /// the answer to this request, the flush or the close, can leave a file with
+    /// the final bits, which can usually not be resumed if its owner may not write
+    /// to it.
+    ///
+    /// The server has to confirm the request. Whether it dropped some of the bits,
+    /// as a system may do with set-group-ID, is not checked.
+    Exact(Mode),
+}
+
+impl UploadMode {
+    /// What to ask for with an open that can create the file.
+    pub(crate) fn creation_attrs(self) -> Attrs {
+        match self {
+            Self::ServerDefault => Attrs::default(),
+            Self::OnCreate(mode) => Attrs::with_permissions(mode),
+            Self::Exact(_) => Attrs::with_permissions(Mode::new(0o600)),
+        }
+    }
+
+    /// What to set on the complete file.
+    pub(crate) fn final_attrs(self) -> Option<Attrs> {
+        match self {
+            Self::ServerDefault | Self::OnCreate(_) => None,
+            Self::Exact(mode) => Some(Attrs::with_permissions(mode)),
+        }
+    }
+}
+
 /// Options for an upload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UploadOptions {
-    /// Permission bits for the file. Without this the server decides.
-    pub mode: Option<Mode>,
-    /// Fail if the file exists.
+    /// The permissions of the file.
+    pub mode: UploadMode,
+    /// Do not replace a file that exists.
+    ///
+    /// A direct upload creates the file with an exclusive open, and fails if there
+    /// is one, unless it resumes the upload that made it. An atomic one asks the
+    /// server for a rename that refuses, which can be a weaker promise: see
+    /// [`upload_atomic`](crate::Sftp::upload_atomic).
     pub exclusive: bool,
     /// Ask the server to flush the file to storage before it is closed. Fails
     /// with [`Error::Unsupported`] if the server cannot. This does not flush
@@ -172,7 +228,9 @@ pub struct DownloadCheckpoint {
 /// is done with the old one.
 ///
 /// It is bound to one path and one [`UploadOptions::exclusive`] by its first
-/// use. Anything else is [`Error::CheckpointMismatch`] from then on.
+/// use. Anything else is [`Error::CheckpointMismatch`] from then on. It does not
+/// hold the permissions: a later attempt with another [`UploadMode`] changes only
+/// what that attempt asks for.
 ///
 /// An exclusive upload knows the file it made, even if the server's answer came
 /// after the call was dropped: the session tells every clone of the checkpoint
@@ -266,9 +324,9 @@ impl Eq for UploadCheckpoint {}
 pub enum Publication {
     /// The target has the new contents.
     Published,
-    /// The target was not touched.
+    /// The rename was never sent, or the server reported that it failed.
     NotPublished,
-    /// The connection ended before the server answered the rename.
+    /// The server has not answered the rename, or never will.
     Unknown,
 }
 

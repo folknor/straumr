@@ -73,13 +73,12 @@ impl<T: Transport> Client<T> {
         // an open whose call was dropped. One without an answer counts for
         // nothing: the file may be somebody else's.
         let resumed = checkpoint.offset() > 0 || (options.exclusive && checkpoint.created());
-        let attrs = options
-            .mode
-            .map(Attrs::with_permissions)
-            .unwrap_or_default();
+        let attrs = options.mode.creation_attrs();
         let access = OpenOptions::write();
         if resumed {
-            match self.call(calls::open(path, access, &attrs)).await? {
+            // It creates nothing that attributes could be for.
+            let none = Attrs::default();
+            match self.call(calls::open(path, access, &none)).await? {
                 (_, Ok(handle)) => self.transient.push(handle),
                 (op, Err(status)) => return Err(refused(op, &status, path)),
             }
@@ -157,16 +156,6 @@ impl<T: Transport> Client<T> {
         }
         let next = writes.next;
 
-        if let Some(mode) = options.mode {
-            // The mode given with the open is subject to the server's umask,
-            // and ignored for a file that existed.
-            self.set_handle_attrs(path, handle, Attrs::with_permissions(mode))
-                .await?;
-        }
-        if options.fsync {
-            let change = Mutation::SyncFile { path: path.clone() };
-            self.change(change, calls::fsync(handle)).await?;
-        }
         let after = self.fstat_if_possible(handle, path).await?;
         if let Some(actual) = after.size
             && actual != next
@@ -176,6 +165,15 @@ impl<T: Transport> Client<T> {
                 actual,
             }
             .into());
+        }
+        // Only now, since the final mode can allow others to read the file, and
+        // forbid its owner to open it again. Before the flush, which covers it.
+        if let Some(attrs) = options.mode.final_attrs() {
+            self.set_handle_attrs(path, handle, attrs).await?;
+        }
+        if options.fsync {
+            let change = Mutation::SyncFile { path: path.clone() };
+            self.change(change, calls::fsync(handle)).await?;
         }
         // Some servers report a full disk or quota only here.
         let change = Mutation::CloseFile { path: path.clone() };

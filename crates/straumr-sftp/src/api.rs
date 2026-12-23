@@ -131,8 +131,13 @@ macro_rules! shared_methods {
             $run!(self.client, create_dir_all(path.borrow()))
         }
 
-        /// Rename a file. The protocol says this fails if `to` exists, and
-        /// OpenSSH does that. Other servers may replace it.
+        /// Rename a file. The protocol says this fails if `to` exists. Other
+        /// servers than OpenSSH may replace it.
+        ///
+        /// OpenSSH gives a regular file its new name as a hard link and removes the
+        /// old one, which cannot replace anything. For anything else, and where the
+        /// file system has no hard links, it looks for `to` and then renames. That
+        /// can replace a file made in between, and a symbolic link that leads nowhere.
         pub $($async)? fn rename(
             &mut self,
             paths: $crate::PathPair<'_>,
@@ -319,24 +324,32 @@ macro_rules! shared_methods {
         }
 
         /// Upload to a temporary name in the same directory and then rename it to
-        /// `path`, so that nobody sees part of the file.
+        /// `path`, so that nobody who opens `path` sees part of the file, if the
+        /// server renames in one step.
         ///
-        /// Replaces `path`, or with [`UploadOptions::exclusive`] fails if it
-        /// exists. The latter uses the protocol's plain rename. OpenSSH checks and
-        /// renames in one step; another server may let two uploads race.
+        /// Replaces `path`. With [`UploadOptions::exclusive`] it relies on the
+        /// protocol's plain rename to refuse a `path` that exists, and promises no
+        /// more than [`Sftp::rename`] does: some servers replace it, and OpenSSH, on
+        /// a file system without hard links, can replace a file that was made at the
+        /// last moment, or a symbolic link that leads nowhere. If that must not happen, use [`Sftp::upload_with`] with
+        /// `exclusive`. It creates `path` itself, and readers can see it grow.
         ///
-        /// Nobody else may rename or replace the temporary file, whose name begins
-        /// with `.straumr-` and ends in `.part`. The protocol renames and removes
-        /// by name, so it cannot notice.
+        /// Nobody else may write to, rename or replace the temporary file, whose
+        /// name begins with `.straumr-` and ends in `.part`. The protocol renames
+        /// and removes by name, so it cannot notice.
         ///
-        /// With [`UploadOptions::mode`] the file is private until it is complete.
-        /// Without it the server's default permissions hold from the start.
+        /// This always makes a new file, so `path` does not keep the permissions it
+        /// had. With [`UploadMode::Exact`](crate::UploadMode::Exact) the temporary
+        /// file is private until its data is complete. With any other
+        /// [`UploadOptions::mode`] its permissions hold from the start, and others
+        /// may be able to read it during the transfer.
+        ///
         /// On failure the temporary file is removed if possible. In the Tokio
         /// driver, the next operation cleans up after a dropped future.
         /// [`Sftp::interrupted_upload`]
         /// tells what is left. If the connection is lost during the rename the
-        /// error is [`Error::CommitUnknown`]. Any other error means that `path`
-        /// was not touched.
+        /// error is [`Error::CommitUnknown`]. With any other error the rename was
+        /// not sent, or the server reported that it failed.
         pub $($async)? fn upload_atomic(
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,

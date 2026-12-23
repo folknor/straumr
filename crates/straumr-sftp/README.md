@@ -169,11 +169,26 @@ A checkpoint counts only bytes delivered or acknowledged in order. The caller
 must know that the file behind the path is still the same one, and that nobody
 else writes to it: the protocol cannot show that.
 
-`upload_atomic` writes to a temporary name and renames it. If the connection is
+`UploadOptions::mode` says which permissions to ask for. `ServerDefault` asks for
+none. `OnCreate` gives the bits with an open that can create the file, as `put` without `-p` does in
+OpenSSH's `sftp`: the server uses them for a new file, with its umask applied, and
+leaves those of a file that exists. `Exact` asks for `0600` with such an open, and for
+the bits once the data is complete, past the umask and whether or not the file existed.
+A file whose owner may not write to it usually cannot be opened again to resume. One
+that `OnCreate(0444)` made is like that from the start, and one of `Exact(0444)` after
+the bits were asked for, if then the answer is lost or the flush or the close fails.
+
+`upload_atomic` writes to a temporary name and renames it. The target is then a new
+file, without the permissions of the one it replaced. If the connection is
 lost during the rename, nobody can tell whether it happened. That is
-`Error::CommitUnknown`. After any other error the target was not touched. Nobody
-else may rename or replace the temporary file meanwhile, since the protocol only
-knows names.
+`Error::CommitUnknown`. With any other error the rename was not sent, or the server
+reported that it failed. Nobody else may write to, rename or replace the temporary file
+meanwhile, since the protocol only knows names.
+
+With `exclusive`, `upload_atomic` depends on the server's plain rename to refuse a
+target that exists. OpenSSH does so without a race only where the file system has hard
+links. `upload_with` with `exclusive` creates the target itself with an exclusive open,
+for when no file may ever be replaced. Readers can then see it grow.
 
 A Tokio `download_file` that was dropped, or returned because its time ran out, can
 leave one step going on that opens the local file or writes to it. Any later `download_file` or
