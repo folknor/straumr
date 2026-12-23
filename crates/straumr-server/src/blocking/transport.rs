@@ -16,7 +16,7 @@ pub(crate) struct Conn {
     /// What the connection is doing. A slot says so to other threads too.
     phase: Cell<Phase>,
     discarded: Cell<bool>,
-    /// A read has failed for good, so there is nothing more to read.
+    /// The stream returned EOF or a permanent read error.
     ended: Cell<bool>,
 }
 
@@ -70,22 +70,31 @@ impl Conn {
         self.whose.upload_failure(error);
     }
 
-    pub(crate) fn remaining(&self) -> Result<Duration, Cancelled> {
+    /// Take one clock sample for all the deadlines on an operation.
+    fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
         let drain = match self.slot() {
-            Some(slot) => slot.remaining(self.drain)?,
-            None => Duration::MAX,
+            Some(slot) => slot.drain_end(self.drain)?,
+            None => Deadline::NEVER,
         };
         let now = self.now();
+        if drain.passed(now) {
+            return Err(Cancelled::DrainExpired);
+        }
         if self.total.passed(now) {
             self.phase(Phase::Connection);
             return Err(Cancelled::ConnectionDeadline);
         }
-        Ok(self.total.left(now).min(drain))
+        Ok((now, self.total.min(drain)))
+    }
+
+    pub(crate) fn remaining(&self) -> Result<Duration, Cancelled> {
+        let (now, end) = self.budget()?;
+        Ok(end.left(now))
     }
 
     pub(crate) fn left(&self, deadline: Deadline) -> io::Result<Duration> {
-        let outer = self.remaining()?;
-        Ok(outer.min(left(deadline, self.now())?))
+        let (now, end) = self.budget()?;
+        left(deadline.min(end), now)
     }
 
     /// Budget every attempt including flush and retries, and recheck after
@@ -156,10 +165,12 @@ impl Conn {
         self.attempt(deadline, stop, |left| {
             use io::ErrorKind::{Interrupted, WouldBlock};
             let result = stream.read_within(buf, left.min(slice), left);
-            if let Err(error) = &result
-                && !matches!(error.kind(), WouldBlock | Interrupted)
-            {
-                self.ended.set(true);
+            match &result {
+                Ok(0) if !buf.is_empty() => self.ended.set(true),
+                Err(error) if !matches!(error.kind(), WouldBlock | Interrupted) => {
+                    self.ended.set(true);
+                }
+                _ => {}
             }
             result
         })
@@ -201,20 +212,20 @@ impl Conn {
     pub(crate) fn close(&self, stream: &mut impl Stream, unread: bool) -> io::Result<()> {
         self.phase(Phase::Linger);
         let shut = self.slot().is_some_and(Slot::closing);
-        let outer = self.remaining()?;
+        let (now, outer) = self.budget()?;
         if shut {
             return Ok(());
         }
-        let now = self.now();
         let policy = Closing::new(
             self.config,
             now,
-            Deadline::after(now, outer),
+            outer,
             (unread || self.discarded.get()) && !self.ended.get(),
         );
         stream
             .finish_writing(policy.end.left(now))
             .map_err(|error| self.blame(error))?;
+        self.left(policy.end)?;
         let Some((deadline, mut left)) = policy.discard else {
             return Ok(());
         };
@@ -403,7 +414,11 @@ impl Conn {
         let end = self.write_deadline();
         let mut reads = crate::PROBE_READS;
         for _ in 0..crate::PROBE_READS {
-            match stream.try_read(&mut buf, self.left(end)?, &mut reads) {
+            // This is a nonblocking read. Only output it triggers (TLS)
+            // spends the write budget. Its expiry is no evidence of EOF.
+            let (now, outer) = self.budget()?;
+            let write = end.min(outer).left(now);
+            match stream.try_read(&mut buf, write, &mut reads) {
                 Ok(Some(0)) => return Err(io::ErrorKind::ConnectionAborted.into()),
                 Ok(Some(_)) => self.discarded.set(true),
                 Ok(None) => break,

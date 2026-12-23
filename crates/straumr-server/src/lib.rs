@@ -257,13 +257,16 @@ impl Default for HeadTimeouts {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpOptions {
     /// Enable keepalive after this much idle time. `None` and
-    /// [`Duration::MAX`] keep the socket default. The probes follow each other
-    /// as the system has it by default, on Windows after a second.
+    /// [`Duration::MAX`] keep the socket default. Rounded up to a positive
+    /// whole second on Unix or millisecond on Windows. A time the kernel
+    /// refuses fails connection setup. The interval between probes is the
+    /// system default on Unix and one second on Windows.
     pub keepalive: Option<Duration>,
     /// On Linux, bound unacknowledged data using the larger of this floor
     /// and the HTTP write timeout, or 24 days, the longest the kernel takes,
     /// if that is longer or there is none. `None` and [`Duration::MAX`] keep
     /// the kernel default, which gives up after a quarter of an hour or so.
+    /// A configured bound rounds up to at least one millisecond.
     pub user_timeout_floor: Option<Duration>,
 }
 impl TcpOptions {
@@ -278,7 +281,14 @@ impl TcpOptions {
     fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
         socket.set_tcp_nodelay(true)?;
         if let Some(idle) = self.keepalive.and_then(straumr_time::limit) {
-            let keepalive = socket2::TcpKeepalive::new().with_time(idle);
+            // socket2 truncates to the platform unit. Zero is not a
+            // usable idle time on Linux.
+            let tick = if cfg!(windows) {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_secs(1)
+            };
+            let keepalive = socket2::TcpKeepalive::new().with_time(socket_timer(idle, tick));
             // Windows takes the time and the interval between probes together,
             // and socket2 gives zero for one that is not named. Without a pause
             // between the probes a distant peer's answer to the first can come
@@ -292,14 +302,20 @@ impl TcpOptions {
         if let Some(floor) = self.user_timeout_floor.and_then(straumr_time::limit) {
             // A signed count of milliseconds, where zero is the default.
             const LONGEST: Duration = Duration::from_millis(i32::MAX as u64);
-            let bound = floor.max(write_timeout).min(LONGEST);
-            let round = Duration::from_nanos(999_999);
-            socket.set_tcp_user_timeout(Some(bound.saturating_add(round).min(LONGEST)))?;
+            let bound = socket_timer(floor.max(write_timeout), Duration::from_millis(1));
+            socket.set_tcp_user_timeout(Some(bound.min(LONGEST)))?;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = write_timeout;
         Ok(())
     }
+}
+
+/// Bias the value so socket2's truncation to whole ticks rounds up.
+/// Zero gets the shortest explicit timer, never the kernel default.
+fn socket_timer(time: Duration, tick: Duration) -> Duration {
+    time.max(Duration::from_nanos(1))
+        .saturating_add(tick - Duration::from_nanos(1))
 }
 
 mod admission;
@@ -319,6 +335,7 @@ fn tcp_timers_take_every_budget() {
         (Some(ms(9)), ms(5), Some(ms(9))),
         (Some(ms(5)), ms(9), Some(ms(9))),
         (Some(ms(5)), Duration::from_micros(9100), Some(ms(10))),
+        (Some(Duration::ZERO), Duration::ZERO, Some(ms(1))),
         (Some(Duration::ZERO), Duration::from_nanos(1), Some(ms(1))),
         (Some(ms(5)), longest + ms(1), Some(longest)),
         (Some(ms(5)), Duration::MAX, Some(longest)),
@@ -337,6 +354,27 @@ fn tcp_timers_take_every_budget() {
             "{floor:?} {write:?}"
         );
         assert!(!socket.keepalive().unwrap());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn tcp_keepalive_never_rounds_down() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = socket2::SockRef::from(&stream);
+    for (millis, seconds) in [(0, 1), (1, 1), (1000, 1), (1001, 2)] {
+        TcpOptions {
+            keepalive: Some(Duration::from_millis(millis)),
+            ..TcpOptions::default()
+        }
+        .apply(&socket, DEFAULT_WRITE_TIMEOUT)
+        .unwrap();
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(seconds)
+        );
     }
 }
 

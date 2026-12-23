@@ -71,17 +71,30 @@ impl<T> AdmissionQueue<T> {
         end.instant().map(|_| end.left(now).min(MAX_WAIT))
     }
 
-    pub(crate) fn expire(&mut self, now: Instant) -> impl Iterator<Item = T> + '_ {
-        std::iter::from_fn(move || {
-            if self.waiting.front().is_some_and(|(end, _)| end.passed(now)) {
-                return self.waiting.pop_front().map(|(_, peer)| peer);
-            }
-            None
-        })
+    /// Releasing a socket and reporting its rejection can take time. Check
+    /// the next peer on a fresh clock sample before admitting it or arming
+    /// its timer. The returned sample belongs to the new front.
+    pub(crate) fn expire(
+        &mut self,
+        mut clock: impl FnMut() -> Instant,
+        mut reject: impl FnMut(T),
+    ) -> Instant {
+        let mut now = clock();
+        while self.waiting.front().is_some_and(|(end, _)| end.passed(now)) {
+            let (_, peer) = self.waiting.pop_front().expect("checked the front");
+            reject(peer);
+            now = clock();
+        }
+        now
     }
 
-    /// Call after expiring waiters at the same clock sample.
-    pub(crate) fn admit(&mut self, slots_free: usize) -> Option<T> {
+    pub(crate) fn admit(
+        &mut self,
+        slots_free: usize,
+        clock: impl FnMut() -> Instant,
+        reject: impl FnMut(T),
+    ) -> Option<T> {
+        self.expire(clock, reject);
         if slots_free == 0 {
             return None;
         }
@@ -136,13 +149,43 @@ mod tests {
             assert_eq!(queue.push(now + step, 2), Ok(()));
             assert_eq!(queue.push(now + step, 3), Err(3));
             assert_eq!(queue.evict_wanted(1), 1);
-            assert_eq!(queue.admit(0), None);
+            assert_eq!(queue.admit(0, || now, |_| panic!()), None);
             assert_eq!(queue.next_deadline(now + step), Some(step));
-            assert_eq!(queue.expire(now + step * 2).collect::<Vec<_>>(), [1]);
-            assert_eq!(queue.admit(1), Some(2));
+            let mut rejected = Vec::new();
+            let next = queue.admit(1, || now + step * 2, |peer| rejected.push(peer));
+            assert_eq!(rejected, [1]);
+            assert_eq!(next, Some(2));
         }
         let mut queue = AdmissionQueue::new(Admission::default(), Some(Duration::ZERO));
         assert_eq!(queue.push(now, 1), Err(1));
+    }
+
+    #[test]
+    fn admission_never_uses_a_stale_deadline_check_after_rejection() {
+        let step = Duration::from_millis(1);
+        let mut queue = AdmissionQueue::new(
+            Admission {
+                admission_timeout: step * 3,
+                ..Admission::default()
+            },
+            None,
+        );
+        let start = Instant::now();
+        for i in 0..3 {
+            queue.push(start + step * i, i).unwrap();
+        }
+        let now = std::cell::Cell::new(start + step * 3);
+        let mut rejected = Vec::new();
+        let next = queue.admit(
+            1,
+            || now.get(),
+            |peer| {
+                rejected.push(peer);
+                now.set(start + step * 4);
+            },
+        );
+        assert_eq!(rejected, [0, 1]);
+        assert_eq!(next, Some(2));
     }
 
     #[test]
@@ -157,7 +200,7 @@ mod tests {
             let mut queue = AdmissionQueue::new(config, Some(Duration::MAX));
             assert_eq!(queue.push(now, 1), Ok(()));
             assert_eq!(queue.next_deadline(now), step);
-            assert_eq!(queue.expire(now + MAX_WAIT * 9).count(), 0);
+            queue.expire(|| now + MAX_WAIT * 9, |_| panic!("expired early"));
         }
         let mut backoff = AcceptBackoff::default();
         assert!(backoff.fail(now, Duration::MAX));

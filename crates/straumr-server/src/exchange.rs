@@ -493,9 +493,19 @@ impl UploadState {
     /// After a read into a nonempty buffer. Bytes that lost the race against
     /// the end of the exchange are not delivered.
     pub fn delivered(&self, n: usize) -> Result<(), BodyError> {
+        // The source can block after open(), including on the final read.
+        // Sample the caller's clock outside the lock, then settle delivery,
+        // failure and close under the same lock.
+        let expired = self.total.is_some_and(|(end, now)| end.passed(now()));
         let mut flow = self.flow();
-        if flow.closed {
+        if flow.closed || self.failure().is_some() {
             return Err(self.gone());
+        }
+        if expired {
+            return Err(self
+                .failure
+                .get_or_init(|| BodyError::Timeout(UploadLimit::Total))
+                .clone());
         }
         if let Some(left) = &mut flow.left {
             *left = left.saturating_sub(n as u64);
@@ -652,6 +662,30 @@ mod tests {
         },
         task::Wake,
     };
+
+    #[test]
+    fn an_upload_never_delivers_after_its_budget_or_first_failure() {
+        for n in [0, 1] {
+            let state = UploadState::wire(BodyFraming::Chunked, Deadline::NEVER, Instant::now);
+            assert!(state.open(true).unwrap());
+            drop(state.fail(BodyError::TooLarge));
+            assert!(matches!(state.delivered(n), Err(BodyError::TooLarge)));
+
+            let state = UploadState::wire(
+                BodyFraming::Chunked,
+                Deadline::at(Instant::now()),
+                Instant::now,
+            );
+            assert!(matches!(
+                state.delivered(n),
+                Err(BodyError::Timeout(UploadLimit::Total))
+            ));
+            assert!(matches!(
+                state.failure(),
+                Some(BodyError::Timeout(UploadLimit::Total))
+            ));
+        }
+    }
 
     #[derive(Default)]
     struct Count(AtomicUsize);

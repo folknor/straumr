@@ -32,6 +32,7 @@ struct Script<'a> {
     read_size: usize,
     write_size: usize,
     finished: bool,
+    finish_delay: Duration,
     attempts: Vec<Duration>,
 }
 
@@ -44,6 +45,7 @@ impl<'a> Script<'a> {
             read_size: usize::MAX,
             write_size: usize::MAX,
             finished: false,
+            finish_delay: Duration::ZERO,
             attempts: Vec::new(),
         }
     }
@@ -75,6 +77,7 @@ impl Stream for Script<'_> {
         self.tick(2, left)
     }
     fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        CLOCK.set(clock() + self.finish_delay);
         self.finished = true;
         Ok(())
     }
@@ -562,4 +565,82 @@ fn standalone_web_socket_uses_one_connection_deadline() {
     assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
     let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn an_incomplete_request_never_reads_past_eof() {
+    for input in [
+        b"GET / HTTP/1.1\r\n".as_slice(),
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\na",
+    ] {
+        let mut stream = Script::new(input);
+        driver(Config::default(), Instant::now())
+            .drive(&mut stream, &|_, _| -> Answer {
+                Decision::ReadBody(|body, _| {
+                    assert!(matches!(
+                        body,
+                        Err(BodyError::Malformed(crate::PeerError::UnexpectedEof))
+                    ));
+                    Ok(Response::new(crate::FinalStatus::BAD_REQUEST))
+                })
+            })
+            .unwrap();
+        assert!(stream.output.starts_with(b"HTTP/1.1 400 "));
+        assert!(stream.finished);
+        // One read of the request, one EOF, one write and one flush.
+        assert_eq!(stream.attempts.len(), 4);
+    }
+}
+
+#[test]
+fn half_close_never_outlives_the_write_or_connection_budget_unnoticed() {
+    for total in [None, Some(ms(5))] {
+        let mut stream = Script::new(GET);
+        stream.finish_delay = ms(5);
+        let config = Config {
+            transport: crate::TransportConfig {
+                clocks: clocks(),
+                connection_timeout: total,
+                write_timeout: ms(5),
+                linger_timeout: Duration::ZERO,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let driver = driver(config, clock());
+        let failed = driver.drive(&mut stream, &reject).unwrap_err();
+        assert!(stream.finished);
+        if total.is_some() {
+            assert_eq!(driver.io.current(), Phase::Connection);
+            assert_eq!(
+                failed.cause,
+                crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline)
+            );
+        } else {
+            assert_eq!(driver.io.current(), Phase::Linger);
+            assert_eq!(failed.cause, crate::FailureCause::Timeout);
+        }
+    }
+}
+
+#[test]
+fn a_zero_write_budget_never_counts_as_a_disconnect() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = listener.accept().unwrap().0;
+    socket.set_nonblocking(true).unwrap();
+    let config = Config {
+        cancel_on_disconnect: true,
+        transport: crate::TransportConfig {
+            write_timeout: Duration::ZERO,
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let mut driver = driver(config, Instant::now());
+    driver.transport = Some(Transport::Plain(endpoint::Endpoint::Tcp(
+        std::sync::Arc::new(socket),
+        endpoint::Security::Plain,
+    )));
+    Context::new(&driver, true).check().unwrap();
 }

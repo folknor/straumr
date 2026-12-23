@@ -121,13 +121,15 @@ impl ShutdownHandle {
     }
 
     fn stop(&self, force: bool) -> Instant {
+        // The application's clock can itself ask how many slots are taken.
+        let now = self.now();
         let mut state = self.lock();
         if let Some(start) = state.stopped
             && (state.forced || !force)
         {
             return start;
         }
-        let start = *state.stopped.get_or_insert_with(|| self.now());
+        let start = *state.stopped.get_or_insert(now);
         state.forced = force;
         for entry in state.active.values_mut() {
             if force || entry.reading_head {
@@ -247,20 +249,21 @@ impl ShutdownHandle {
     }
 
     fn wait_until(&self, deadline: Deadline, draining: bool) -> usize {
-        let mut state = self.lock();
-        while !state.active.is_empty() && !(draining && state.forced) {
+        loop {
             let left = deadline.left(self.now());
-            if left.is_zero() {
-                break;
+            let state = self.lock();
+            if state.active.is_empty() || (draining && state.forced) || left.is_zero() {
+                return state.active.len();
             }
-            state = self
-                .0
-                .changed
-                .wait_timeout(state, left.min(MAX_WAIT))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            // Test and sleep under one lock, then release it before sampling
+            // the clock again.
+            drop(
+                self.0
+                    .changed
+                    .wait_timeout(state, left.min(MAX_WAIT))
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
         }
-        state.active.len()
     }
 
     /// Sleep until a stop, `delay` or a day at most.
@@ -439,8 +442,13 @@ impl Slot {
         self.stop().lock().stopped.is_some()
     }
 
+    pub(super) fn drain_end(&self, drain: Duration) -> Result<Deadline, Cancelled> {
+        self.stop().end(drain)
+    }
+
+    #[cfg(any(feature = "tls", feature = "web"))]
     pub fn remaining(&self, drain: Duration) -> Result<Duration, Cancelled> {
-        let end = self.stop().end(drain)?;
+        let end = self.drain_end(drain)?;
         crate::time::left(end, self.stop().now()).map_err(|_| Cancelled::DrainExpired)
     }
 }
@@ -729,10 +737,11 @@ impl Listen {
                 // Counted first: that may wait for a lock, and nobody whose
                 // time is up meanwhile may be let in.
                 let free = self.admission.max_connections.saturating_sub(stop.active());
-                for peer in waiting.expire(stop.now()) {
-                    self.reject(peer.id, &peer.origin);
-                }
-                let Some(peer) = waiting.admit(free) else {
+                let Some(peer) = waiting.admit(
+                    free,
+                    || stop.now(),
+                    |peer| self.reject(peer.id, &peer.origin),
+                ) else {
                     break;
                 };
                 // Only this loop adds slots. Workers can only release them.
@@ -1004,4 +1013,32 @@ fn linux_retries_pending_errors_and_resource_pressure() {
     for errno in [Errno::BADF, Errno::INVAL, Errno::NOTSOCK] {
         assert!(!retryable_accept(&errno.into()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_listener_never_calls_the_clock_under_the_registry_lock() {
+    thread_local! {
+        static HANDLE: std::cell::OnceCell<ShutdownHandle> = const { std::cell::OnceCell::new() };
+    }
+    fn clock() -> Instant {
+        HANDLE.with(|handle| assert!(handle.get().unwrap().0.state.try_lock().is_ok()));
+        Instant::now()
+    }
+    let stop = ShutdownHandle::with_clock(clock);
+    HANDLE.with(|handle| assert!(handle.set(stop.clone()).is_ok()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    stop.lock().active.insert(
+        1,
+        Entry {
+            socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
+            reading_head: false,
+            idle: None,
+            evicted: false,
+            shut: false,
+        },
+    );
+    stop.shutdown();
+    assert_eq!(stop.wait(Duration::ZERO), 1);
 }

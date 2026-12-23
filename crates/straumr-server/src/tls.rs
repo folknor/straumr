@@ -133,6 +133,7 @@ impl From<Identity> for tls::Identity {
 impl Identity {
     /// Read every certificate in `chain` and one unencrypted private key in
     /// PKCS#8, SEC1 or PKCS#1 form. Fails if the key is not the leaf's.
+    /// Multiple private key blocks are ambiguous, even in different formats.
     /// The [`IdentityError`] in the error names the part at fault.
     pub fn from_pem(chain: &str, key: &str) -> io::Result<Self> {
         const END: &str = "-----END CERTIFICATE-----";
@@ -151,19 +152,31 @@ impl Identity {
                 "unterminated PEM block",
             ));
         }
-        let key = if key.contains("-----BEGIN EC PRIVATE KEY-----") {
-            AnyPrivateKey::Ecdsa(
+        // Each decoder checks only its own label. Select the format once,
+        // without letting a second key in a different format go unnoticed.
+        let mut labels = key
+            .split("-----BEGIN ")
+            .skip(1)
+            .filter_map(|part| part.split_once("-----").map(|(label, _)| label))
+            .filter(|label| *label == "PRIVATE KEY" || label.ends_with(" PRIVATE KEY"));
+        let label = labels.next();
+        if labels.next().is_some() {
+            return Err(identity_input(
+                IdentityField::PrivateKey,
+                "more than one private key in the PEM input",
+            ));
+        }
+        let key = match label {
+            Some("EC PRIVATE KEY") => AnyPrivateKey::Ecdsa(
                 BoxedEcdsaPrivateKey::from_sec1_pem(key)
                     .map_err(|error| identity_input(IdentityField::PrivateKey, error))?,
-            )
-        } else if key.contains("-----BEGIN RSA PRIVATE KEY-----") {
-            AnyPrivateKey::Rsa(
+            ),
+            Some("RSA PRIVATE KEY") => AnyPrivateKey::Rsa(
                 BoxedRsaPrivateKey::from_pkcs1_pem(key)
                     .map_err(|error| identity_input(IdentityField::PrivateKey, error))?,
-            )
-        } else {
-            AnyPrivateKey::from_pkcs8_pem(key, Pkcs8ReadOptions::new())
-                .map_err(|error| identity_input(IdentityField::PrivateKey, error))?
+            ),
+            _ => AnyPrivateKey::from_pkcs8_pem(key, Pkcs8ReadOptions::new())
+                .map_err(|error| identity_input(IdentityField::PrivateKey, error))?,
         };
         Self::checked(certs, key)
     }
@@ -390,6 +403,28 @@ fn prepare(config: &ServerConfig) -> io::Result<Arc<ServerConfig>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_file_never_selects_between_private_keys() {
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2044, 1, 1, 0, 0, 0),
+        );
+        let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+        let cert = leaf.to_pem();
+        let sec1 = key.to_sec1_pem();
+        let pkcs8 = key.to_pkcs8_pem();
+        for key in [&sec1, &pkcs8] {
+            Identity::from_pem(&cert, key).unwrap();
+        }
+        for keys in [format!("{sec1}{pkcs8}"), format!("{pkcs8}{sec1}")] {
+            let error = Identity::from_pem(&cert, &keys).err().unwrap();
+            assert_eq!(
+                IdentityError::of(&error).unwrap().field(),
+                IdentityField::PrivateKey
+            );
+        }
+    }
 
     fn config_error(error: &io::Error) -> Option<&tls::ConfigError> {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);

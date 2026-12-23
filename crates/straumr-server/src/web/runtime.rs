@@ -157,6 +157,7 @@ struct Socket<'a, S> {
     /// Another peer waits for the place.
     evicted: bool,
     head: bool,
+    eof: bool,
     whose: Whose,
     phase: &'a mut Phase,
 }
@@ -249,13 +250,25 @@ async fn bounded<T>(
 async fn stopped(stop: &mut watch::Receiver<bool>) {
     drop(stop.wait_for(|v| *v).await);
 }
+// Record EOF even if the deadline expires just as the read returns.
+// Closing must not ask the stream for more input then.
+async fn input(
+    stream: &mut (impl AsyncRead + Unpin),
+    buf: &mut [u8],
+    eof: &mut bool,
+) -> io::Result<usize> {
+    let n = stream.read(buf).await?;
+    *eof |= n == 0 && !buf.is_empty();
+    Ok(n)
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
         let result = tokio::select! {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, d, self.stream.read(b)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, d, input(&mut self.stream, b, &mut self.eof)) => r,
         };
         self.finish_read(result)
     }
@@ -280,7 +293,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, d, self.stream.read(b)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, d, input(&mut self.stream, b, &mut self.eof)) => r,
             _ = release => {
                 shrink();
                 return self.read(b, d).await;
@@ -309,7 +322,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             self.cfg.transport,
             start,
             Deadline::NEVER,
-            unread,
+            unread && !self.eof,
         );
         timed(
             self.cfg.transport.clocks.monotonic,
@@ -403,6 +416,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         idle: false,
         evicted: false,
         head: true,
+        eof: false,
         whose: host.whose.clone(),
         phase: host.phase,
     };
@@ -745,11 +759,10 @@ impl Server {
             AdmissionQueue::new(self.admission, self.config.transport.connection_timeout);
         let mut retries = vec![AcceptBackoff::default(); listeners.len()];
         let mut cursor = 0;
+        let clock = self.config.transport.clocks.monotonic;
+        let reject = |(_, peer, listener, id, _)| self.reject(id, peer, listener);
         let result = loop {
-            let now = (self.config.transport.clocks.monotonic)();
-            for (_, peer, listener, id, _) in pending.expire(now) {
-                self.reject(id, peer, listener);
-            }
+            let now = pending.expire(clock, reject);
             let wait = pending.next_deadline(now);
             evict.evict(pending.evict_wanted(slots.available_permits()));
             let backoff = retries.iter().filter_map(|r| r.remaining(now)).min();
@@ -764,10 +777,7 @@ impl Server {
                 },
                 _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
                 _ = std::future::ready(()), if !pending.is_empty() && slots.available_permits() != 0 => {
-                    for (_, peer, listener, id, _) in pending.expire((self.config.transport.clocks.monotonic)()) {
-                        self.reject(id, peer, listener);
-                    }
-                    let Some((stream, peer, listener, id, start)) = pending.admit(slots.available_permits()) else {
+                    let Some((stream, peer, listener, id, start)) = pending.admit(slots.available_permits(), clock, reject) else {
                         continue;
                     };
                     (stream, peer, listener, id, start, Arc::clone(&slots).try_acquire_owned().expect("sole admission loop"))
@@ -880,7 +890,6 @@ impl Server {
         }
         stop.send_replace(true);
         report!(Diagnostic::ServerStopping { forced: false });
-        let clock = self.config.transport.clocks.monotonic;
         let drained = Deadline::after(clock(), self.admission.drain_timeout);
         let ended = |result: Result<(), tokio::task::JoinError>| {
             if result.is_err() {
@@ -969,4 +978,38 @@ impl Local {
         // `_file` outlives the listener.
         server.unix(self.listener, stop).await
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn lingering_never_reads_past_eof() {
+    struct Input(&'static [u8], bool);
+    impl AsyncRead for Input {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            assert!(!self.1, "read past EOF");
+            self.1 = self.0.is_empty();
+            let n = buf.remaining().min(self.0.len());
+            buf.put_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    let input = Input(b"GET / HTTP/1.1\r\n", false);
+    let mut response = Vec::new();
+    let upgrade = serve_connection(
+        tokio::io::join(input, &mut response),
+        &App::default(),
+        Config::default(),
+        ContextInfo::default(),
+        EventSink::default(),
+    )
+    .await
+    .unwrap();
+    assert!(upgrade.is_none());
+    drop(upgrade);
+    assert!(response.starts_with(b"HTTP/1.1 400 "));
 }
