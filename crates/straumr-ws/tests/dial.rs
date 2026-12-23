@@ -792,12 +792,13 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
     assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
     clock.leaping.store(true, Ordering::SeqCst);
     // The stream's timeouts and the keepalive are on the same clock.
-    ws.get_mut().set_read_timeout(Some(HOUR / 2));
-    // The first tick only notes when the message came, so the hour begins there.
+    ws.get_mut().set_read_timeout(Some(HOUR / 3));
+    let received = clock.now();
     for _ in 0..2 {
         assert!(ws.read().unwrap_err().is_timeout());
     }
     let e = ws.read().unwrap_err();
+    assert_eq!(clock.now() - received, HOUR);
     assert!(
         matches!(e, Error::Protocol(WsError::IdleTimeout)),
         "blocking {e:?}"

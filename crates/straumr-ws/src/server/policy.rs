@@ -284,10 +284,18 @@ pub struct AcceptPolicy {
 /// }
 /// ```
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Decision<'a> {
     accept: &'a AcceptKey,
     protocol: Option<&'a str>,
+}
+
+impl core::fmt::Debug for Decision<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Decision")
+            .field("protocol_bytes", &self.protocol.map(str::len))
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Decision<'a> {
@@ -425,11 +433,19 @@ impl<'a> Decision<'a> {
 /// # Examples
 ///
 /// See [`Decision::response_fields`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ResponseFields<'s> {
     accept: &'s [u8],
     protocol: Option<&'s str>,
     next: u8,
+}
+
+impl core::fmt::Debug for ResponseFields<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ResponseFields")
+            .field("protocol_bytes", &self.protocol.map(str::len))
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'s> Iterator for ResponseFields<'s> {

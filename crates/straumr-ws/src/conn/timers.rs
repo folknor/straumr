@@ -159,11 +159,15 @@ impl ProgressTimer {
             self.started = None;
             return false;
         }
+        self.start(seq, ClockMillis::new(now));
+        due(self.started, limit).is_some_and(|d| d <= now)
+    }
+
+    fn start(&mut self, seq: u64, at: ClockMillis) {
         if self.starts_over(seq) {
-            self.started = Some(ClockMillis::new(now));
+            self.started = Some(at);
             self.seq = seq;
         }
-        due(self.started, limit).is_some_and(|d| d <= now)
     }
 
     /// When the unit in progress becomes overdue, as [`observe`](Self::observe)
@@ -244,11 +248,21 @@ impl Connection {
     /// Establish the idle baseline without judging the peer. Even a zero
     /// timeout has to let the driver poll buffered input before it ticks.
     pub(crate) fn start_driver(&mut self) {
-        self.clock
-            .last_rx
-            .get_or_insert(ClockMillis::new(self.clock.now));
+        self.record_input(Duration::ZERO);
         if !self.is_open() {
             self.start_ending(Duration::ZERO);
+        }
+    }
+
+    /// A driver knows when the bytes arrived, even when it returns an
+    /// event and the next read that finds silence comes much later.
+    pub(crate) fn record_input(&mut self, elapsed: Duration) {
+        if self.reader.arrived || self.clock.last_rx.is_none() {
+            self.reader.arrived = false;
+            let now = Millis::from_duration(elapsed).max(self.clock.now);
+            self.clock.now = now;
+            self.clock.last_rx = Some(ClockMillis::new(now));
+            self.clock.ping_sent = false;
         }
     }
 
@@ -274,14 +288,10 @@ impl Connection {
         if self.state() == State::Closed {
             return Ok(Tick::Nothing);
         }
+        self.record_input(elapsed);
         let clock = &mut self.clock;
         let reader = &mut self.reader;
         let writer = &mut self.writer;
-        if reader.arrived || clock.last_rx.is_none() {
-            reader.arrived = false;
-            clock.last_rx = Some(ClockMillis::new(now));
-            clock.ping_sent = false;
-        }
         let is_due = |at, after| due(at, after).is_some_and(|d| d <= now);
         if is_due(clock.last_rx, clock.idle) {
             clock.start_ending(elapsed);
@@ -306,6 +316,22 @@ impl Connection {
         Ok(Tick::Nothing)
     }
 
+    /// Parsing bytes from the upgrade or behind a previous event can
+    /// leave a partial unit before this call has done any I/O. Count the
+    /// wait for the next read, but let that read complete the message.
+    pub(crate) fn before_read(&mut self) {
+        let Some(at) = self.clock.last_rx else {
+            return;
+        };
+        let reader = &self.reader;
+        if reader.in_message() {
+            self.clock.message_timer.start(reader.messages_in, at);
+        }
+        if reader.in_partial() {
+            self.clock.partial_timer.start(reader.frames_in, at);
+        }
+    }
+
     /// Runs only the clocks that bound an unfinished message and an
     /// unfinished frame header or control frame. A driver calls it
     /// after an event, where [`on_time`](Self::on_time) would be wrong: an
@@ -317,7 +343,7 @@ impl Connection {
         }
         let now = Millis::from_duration(elapsed).max(self.clock.now);
         self.clock.now = now;
-        if progress_overdue(&mut self.clock, &self.reader, now) {
+        if progress_overdue(&mut self.clock, &mut self.reader, now) {
             self.start_ending(elapsed);
             return Err(self.writer.fail(WsError::MessageTimeout));
         }
@@ -371,9 +397,9 @@ impl Connection {
         };
         let idle = due(c.last_rx, c.idle);
         let r = &self.reader;
-        let message = c
-            .message_timer
-            .deadline(r.in_message(), r.messages_in, c.now, c.message);
+        let message =
+            c.message_timer
+                .deadline(r.needs_message_input(), r.messages_in, c.now, c.message);
         let partial = c
             .partial_timer
             .deadline(r.in_partial(), r.frames_in, c.now, c.message);
@@ -389,12 +415,13 @@ impl Connection {
 /// clock runs from its first frame to its last, whatever comes between. The
 /// other starts over with every frame completed, so it catches a peer that
 /// trickles one frame and not one that keeps sending whole ones.
-fn progress_overdue(clock: &mut Clock, reader: &Reader, now: Millis) -> bool {
+fn progress_overdue(clock: &mut Clock, reader: &mut Reader, now: Millis) -> bool {
     let limit = clock.message;
     // Both are observed: each records its start even when the other is due.
-    let message = clock
-        .message_timer
-        .observe(reader.in_message(), reader.messages_in, now, limit);
+    let message =
+        clock
+            .message_timer
+            .observe(reader.observe_message(), reader.messages_in, now, limit);
     let partial = clock
         .partial_timer
         .observe(reader.in_partial(), reader.frames_in, now, limit);

@@ -2199,3 +2199,125 @@ async fn feed_admits_exact_wire_size_without_writing() {
         assert!(once(pin!(ws.feed(""))).await.is_pending());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_driver_clock_final_fragment_arrives_during_wait() {
+    let (stream, mut peer) = duplex(4096);
+    let (mut recv, mut send) = client(stream).split();
+    peer.write_all(&server_frame(1, false, b"a")).await.unwrap();
+    assert!(once(pin!(recv.recv())).await.is_pending());
+    sleep(Duration::from_secs(61)).await;
+    let rest = [
+        server_frame(9, true, b"ping"),
+        server_frame(0, true, b"b"),
+        server_frame(1, false, b"later"),
+    ]
+    .concat();
+    peer.write_all(&rest).await.unwrap();
+    assert!(matches!(recv.recv().await, Some(Ok(Message::Ping(_)))));
+    send.feed("still open").await.unwrap();
+    assert_eq!(recv.recv().await.unwrap().unwrap(), Message::text("ab"));
+    assert!(matches!(
+        recv.recv().await,
+        Some(Err(Error::Protocol(WsError::MessageTimeout)))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_driver_clock_lingering_read_error_reaches_finish() {
+    let stream = Eager::default();
+    let mut ws = WebSocket::from_upgraded(
+        stream.clone(),
+        &[0x88, 0],
+        Connection::try_client().unwrap(),
+    );
+    assert_eq!(next(&mut ws).await, Message::Close(None));
+    stream.set(|s| s.fail_read = true);
+    assert!(matches!(
+        ws.finish().await,
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset
+    ));
+    ws.finish().await.unwrap();
+    assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
+}
+
+#[tokio::test]
+async fn test_driver_opening_yields_during_interrupted_reads() {
+    let stream = Eager::default();
+    stream.set(|s| s.read_interrupts = 256);
+    let policy = AcceptPolicy::new();
+    let mut accept = pin!(ws::accept_with(stream.clone(), &policy));
+    assert!(once(accept.as_mut()).await.is_pending());
+    assert!(stream.0.lock().unwrap().read_interrupts > 0);
+    let mut request = Vec::new();
+    ClientHandshake::with_nonce([0; 16])
+        .write_request("example.com", "/", &mut request)
+        .unwrap();
+    stream.set(|s| s.input = request);
+    accept.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_driver_opening_no_switch_after_deadline() {
+    use straumr_test_support::HandClock;
+    struct LateRead(Eager, Arc<HandClock>);
+    impl AsyncRead for LateRead {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.1.advance(Duration::from_secs(1));
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for LateRead {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+    }
+    let stream = Eager::default();
+    stream.set(|s| {
+        ClientHandshake::with_nonce([0; 16])
+            .write_request("example.com", "/", &mut s.input)
+            .unwrap();
+    });
+    let clock = HandClock::new();
+    let deadline = straumr_ws::Cutoff::after(clock.handle(), Duration::from_secs(1));
+    let result = ws::accept_until(
+        LateRead(stream.clone(), clock),
+        &AcceptPolicy::new(),
+        &deadline,
+    )
+    .await;
+    assert!(result.err().unwrap().is_timeout());
+    assert!(stream.output().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_driver_clock_interrupted_shutdown_at_expiry() {
+    let stream = Eager::default();
+    let mut ws = WebSocket::from_upgraded(
+        stream.clone(),
+        &[0x88, 0],
+        Connection::try_client().unwrap(),
+    );
+    assert_eq!(next(&mut ws).await, Message::Close(None));
+    sleep(Duration::from_secs(6)).await;
+    stream.set(|s| s.interrupts = 1);
+    assert!(matches!(
+        ws.finish().await,
+        Err(Error::Protocol(WsError::CloseTimeout))
+    ));
+    ws.finish().await.unwrap();
+}

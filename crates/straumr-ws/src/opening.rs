@@ -7,11 +7,34 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use straumr_time::Cutoff;
+
 use crate::{AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error};
 
 pub(crate) trait OpeningIo {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>>;
-    async fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>;
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+
+    /// Pollable transports run under this cutoff. Blocking sockets enforce
+    /// their own deadline at each call and must complete in a single poll.
+    fn cutoff(&self) -> Option<&Cutoff> {
+        None
+    }
+}
+
+/// Return control to the enclosing cutoff race before starting another
+/// operation after expiry, and periodically even on a stream that always
+/// returns Interrupted. The race owns the timeout and its error type.
+fn permit(io: &impl OpeningIo, cx: &Context<'_>, calls: &mut usize) -> Poll<()> {
+    if let Some(end) = io.cutoff() {
+        if *calls >= 64 || end.expired() {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        *calls += 1;
+    }
+    Poll::Ready(())
 }
 
 /// What is read is parsed before the poll ends, so the buffer is on the stack
@@ -23,7 +46,9 @@ async fn receive<T>(
 ) -> io::Result<T> {
     poll_fn(|cx| {
         let mut chunk = [0; 4096];
+        let mut calls = 0;
         loop {
+            ready!(permit(io, cx, &mut calls));
             let n = match ready!(io.poll_read(cx, &mut chunk)) {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
                 Ok(n) => n,
@@ -52,12 +77,12 @@ pub(crate) async fn accept(
     .await?;
     match answer {
         Ok(accepted) => {
-            io.send(&accepted.response).await?;
+            send(io, &accepted.response).await?;
             Ok(accepted)
         }
         Err((refused, response)) => {
             // The refusal takes precedence over a failed best-effort write.
-            if let Err(error) = io.send(&response).await {
+            if let Err(error) = send(io, &response).await {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::WsRefusalWriteFailed {
                     kind: error.kind()
                 });
@@ -80,7 +105,7 @@ pub(crate) async fn drive_client(
     io: &mut impl OpeningIo,
     mut opening: ClientOpening,
 ) -> Result<(Connection, Option<String>), Error> {
-    io.send(opening.request()).await?;
+    send(io, opening.request()).await?;
     receive(io, |chunk| {
         let answer = opening.feed(chunk).transpose()?;
         Some(answer.map(|mut opened| {
@@ -91,35 +116,24 @@ pub(crate) async fn drive_client(
     .await?
 }
 
-pub(crate) async fn send<S>(
-    stream: &mut S,
-    mut bytes: &[u8],
-    mut write: impl FnMut(
-        &mut S,
-        &mut core::task::Context<'_>,
-        &[u8],
-    ) -> core::task::Poll<std::io::Result<usize>>,
-    mut flush: impl FnMut(&mut S, &mut core::task::Context<'_>) -> core::task::Poll<std::io::Result<()>>,
-) -> std::io::Result<()> {
-    use core::{
-        future::poll_fn,
-        task::{Poll, ready},
-    };
-    use std::io::ErrorKind;
+async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Result<()> {
+    use io::ErrorKind;
 
     poll_fn(|cx| {
-        while !bytes.is_empty() {
-            match ready!(write(stream, cx, bytes)) {
+        let mut calls = 0;
+        loop {
+            ready!(permit(io, cx, &mut calls));
+            if bytes.is_empty() {
+                match io.poll_flush(cx) {
+                    Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => continue,
+                    result => return result,
+                }
+            }
+            match ready!(io.poll_write(cx, bytes)) {
                 Ok(0) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
                 Ok(n) => bytes = bytes.get(n..).ok_or(ErrorKind::InvalidData)?,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Poll::Ready(Err(error)),
-            }
-        }
-        loop {
-            match flush(stream, cx) {
-                Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {}
-                result => return result,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Poll::Ready(Err(e)),
             }
         }
     })

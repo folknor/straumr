@@ -397,16 +397,16 @@ impl ClientHandshake {
     }
 }
 /// Header names only: extra headers carry credentials (`Authorization`,
-/// `Cookie`). The key is public on the wire.
+/// `Cookie`).
 impl fmt::Debug for ClientHandshake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // budget: caller: the header names the caller configured
         let names: Vec<&str> = self.headers.iter().map(|h| h.name.as_str()).collect();
         f.debug_struct("ClientHandshake")
-            .field("key", &self.key())
+            .field("has_nonce", &self.opening.is_some())
             // Their number: some servers take a token that way.
             .field("protocols", &self.protocols.len())
-            .field("origin", &self.origin)
+            .field("origin_bytes", &self.origin.as_ref().map(|o| o.0.len()))
             .field("headers", &names)
             .finish_non_exhaustive()
     }

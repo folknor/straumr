@@ -107,7 +107,7 @@ pub struct Opened<'a> {
 impl core::fmt::Debug for Opened<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Opened")
-            .field("protocol", &self.protocol)
+            .field("protocol_bytes", &self.protocol.as_deref().map(str::len))
             .field("leftover_bytes", &self.leftover.len())
             .finish_non_exhaustive()
     }

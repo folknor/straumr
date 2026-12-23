@@ -179,7 +179,7 @@ impl ClientHandshake {
 
 /// A complete HTTP answer to the opening request. A malformed response
 /// instead yields [`ResponseRejected`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum OpeningResponse<'a> {
     /// A verified `101 Switching Protocols`.
     Opened {
@@ -188,6 +188,18 @@ pub enum OpeningResponse<'a> {
     },
     /// A final HTTP response declining the upgrade, with all its headers.
     Refused(Refusal),
+}
+
+impl core::fmt::Debug for OpeningResponse<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Opened { protocol } => f
+                .debug_struct("Opened")
+                .field("protocol_bytes", &protocol.map(str::len))
+                .finish(),
+            Self::Refused(r) => f.debug_tuple("Refused").field(r).finish(),
+        }
+    }
 }
 
 #[cfg(test)]

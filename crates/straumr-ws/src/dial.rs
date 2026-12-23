@@ -280,7 +280,7 @@ impl Dialer {
             )));
         }
         let (tls_peer, handshake) = (transport.tls_peer, transport.origin_handshake);
-        let mut io = DialIo(transport.io);
+        let mut io = DialIo(transport.io, &deadline);
         let upgrade = async {
             opening::drive_client(&mut io, client)
                 .await
@@ -330,21 +330,23 @@ struct Opening {
     client: ClientOpening,
 }
 
-struct DialIo(Box<dyn Duplex>);
+struct DialIo<'a>(Box<dyn Duplex>, &'a Cutoff);
 
-impl OpeningIo for DialIo {
+impl OpeningIo for DialIo<'_> {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.0).poll_read(cx, chunk)
     }
 
-    async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        opening::send(
-            &mut self.0,
-            bytes,
-            |io, cx, bytes| Pin::new(io).poll_write(cx, bytes),
-            |io, cx| Pin::new(io).poll_flush(cx),
-        )
-        .await
+    fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn cutoff(&self) -> Option<&Cutoff> {
+        Some(self.1)
     }
 }
 
@@ -742,9 +744,17 @@ pub(crate) mod blocking {
         clock: &Arc<dyn Clock>,
         timeout: Option<Duration>,
         expired: io::ErrorKind,
-        poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
+        mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> io::Result<T> {
-        let work = async { poll_fn(poll).await.map_err(straumr_time::over) };
+        let work = poll_fn(|cx| match poll(cx) {
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                // Retry within this call's original timeout, giving the
+                // timer a turn even on repeated interruptions.
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            result => result.map_err(straumr_time::over),
+        });
         match timeout {
             None => future::block_on(work),
             Some(timeout) => {
@@ -822,6 +832,12 @@ pub(crate) mod blocking {
         for (says, read, write, close) in [
             (
                 None,
+                Some(ErrorKind::TimedOut),
+                Some(ErrorKind::WouldBlock),
+                Some(ErrorKind::WouldBlock),
+            ),
+            (
+                Some(ErrorKind::Interrupted),
                 Some(ErrorKind::TimedOut),
                 Some(ErrorKind::WouldBlock),
                 Some(ErrorKind::WouldBlock),

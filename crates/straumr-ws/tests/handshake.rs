@@ -902,3 +902,48 @@ fn test_client_upgrade_must_be_websocket_alone() {
         Err(ResponseRejected::MissingUpgrade)
     );
 }
+
+#[test]
+fn test_driver_opening_debug_omits_wire_values() {
+    let client = ClientHandshake::with_nonce(*b"the sample nonce")
+        .with_origin("https://private.example")
+        .unwrap()
+        .with_protocols(&["token42"])
+        .unwrap();
+    let mut opening =
+        straumr_ws::ClientOpening::new(client.clone(), "private.example", "/").unwrap();
+    let policy = AcceptPolicy::new().with_protocols(&["token42"]).unwrap();
+    let accepted = straumr_ws::Acceptor::with_policy(policy.clone())
+        .accept(opening.request())
+        .unwrap()
+        .unwrap();
+    let decision = policy.check(&accepted.handshake).unwrap();
+    let (answer, _) = client.verify_head(&accepted.response).unwrap().unwrap();
+    let opened = opening.feed(&accepted.response).unwrap().unwrap();
+    assert_eq!(opened.protocol.as_deref(), Some("token42"));
+    for text in [
+        format!("{client:?}"),
+        format!("{accepted:?}"),
+        format!("{decision:?}"),
+        format!("{:?}", decision.response_fields()),
+        format!("{answer:?}"),
+        format!("{opened:?}"),
+    ] {
+        for value in [
+            "private.example",
+            "token42",
+            client.key(),
+            accepted.handshake.accept_key().as_str(),
+        ] {
+            assert!(!text.contains(value), "{text}");
+        }
+        assert!(
+            !text.contains(&format!("{:?}", accepted.response)),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("{:?}", accepted.handshake.accept_key().as_bytes())),
+            "{text}"
+        );
+    }
+}

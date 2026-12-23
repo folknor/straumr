@@ -150,7 +150,7 @@ pub enum WsError {
     /// (Going Away) was queued; flush it with a short write deadline, then
     /// close the transport.
     IdleTimeout,
-    /// The peer did not answer this end's Close within the close timeout.
+    /// The closing handshake, a final write or transport shutdown ran out of time.
     /// Nothing more is sent (1006 is reported, never sent); close the
     /// transport.
     CloseTimeout,
@@ -231,7 +231,7 @@ impl fmt::Display for WsError {
             Self::ReplyMaskUnavailable => "could not mask a mandatory reply",
             Self::OutputFull => "the send would exceed the output budget",
             Self::IdleTimeout => "no input within the idle timeout",
-            Self::CloseTimeout => "the peer did not answer the Close within the close timeout",
+            Self::CloseTimeout => "the connection did not finish closing within the close timeout",
             Self::MessageTimeout => "a message stayed incomplete past the message timeout",
             Self::AllocationFailed => "memory for an incoming message could not be allocated",
         };

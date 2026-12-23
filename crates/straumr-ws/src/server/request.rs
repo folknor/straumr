@@ -57,8 +57,8 @@ impl fmt::Debug for ServerHandshake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerHandshake")
             .field("target_bytes", &self.target().len())
-            .field("host", &self.host())
-            .field("origin", &self.origin())
+            .field("host_bytes", &self.host().len())
+            .field("origin_bytes", &self.origin().map(str::len))
             .field("protocols", &self.protocol_count)
             .finish_non_exhaustive()
     }

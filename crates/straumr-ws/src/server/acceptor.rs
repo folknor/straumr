@@ -41,7 +41,6 @@ pub fn write_refusal(
 /// transport, then drive [`connection`](Self::connection), which holds
 /// every byte that followed the head.
 #[non_exhaustive]
-#[derive(Debug)]
 pub struct Accepted {
     /// The `101 Switching Protocols` response.
     pub response: Vec<u8>,
@@ -49,6 +48,16 @@ pub struct Accepted {
     pub connection: Connection,
     /// The request, for routing on its target.
     pub handshake: ServerHandshake,
+}
+
+impl core::fmt::Debug for Accepted {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Accepted")
+            .field("response_bytes", &self.response.len())
+            .field("connection", &self.connection)
+            .field("handshake", &self.handshake)
+            .finish()
+    }
 }
 
 /// Accepts a WebSocket from a socket's first bytes, in one call.

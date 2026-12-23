@@ -613,3 +613,110 @@ fn test_blocking_client_head_cut_anywhere() {
         Err(Error::Refused(ref reply)) if reply.status() == 503
     ));
 }
+
+#[test]
+fn test_driver_clock_buffered_continuations_and_controls() {
+    let ending = client_frame(0, true, &[b'c'; 126]);
+    for cut in 0..=ending.len() {
+        let input = [
+            client_frame(1, false, b"a"),
+            client_frame(9, true, b"1"),
+            client_frame(9, true, b"2"),
+            client_frame(0, false, b"b"),
+            client_frame(10, true, b"3"),
+            ending[..cut].to_vec(),
+        ]
+        .concat();
+        let (mut ws, clock) = closing(Script::reads([input]));
+        assert!(matches!(ws.read(), Ok(Message::Ping(_))));
+        clock.advance(Duration::from_secs(61));
+        assert!(matches!(ws.read(), Ok(Message::Ping(_))));
+        if cut < ending.len() {
+            assert!(matches!(
+                ws.read(),
+                Err(Error::Protocol(WsError::MessageTimeout))
+            ));
+        } else {
+            assert!(matches!(ws.read(), Ok(Message::Pong(_))));
+            let mut bytes = Vec::new();
+            ws.read_into(&mut bytes).unwrap();
+            assert_eq!(bytes, [b"ab".as_slice(), &[b'c'; 126]].concat());
+        }
+    }
+}
+
+#[test]
+fn test_driver_clock_counts_silence_from_last_byte() {
+    let mut script = Script::reads([client_frame(1, true, b"here")]);
+    script
+        .reads
+        .push_back(Err(io::ErrorKind::WouldBlock.into()));
+    let (ws, clock) = closing(script);
+    let mut ws = ws.with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
+    clock.advance(Duration::from_secs(30));
+    assert_eq!(ws.read().unwrap(), Message::text("here"));
+    clock.advance(Duration::from_secs(5));
+    assert!(matches!(
+        ws.read(),
+        Err(Error::Protocol(WsError::IdleTimeout))
+    ));
+}
+
+#[test]
+fn test_driver_finish_retries_close_before_blocking_read() {
+    let mut script = Script::reads([client_frame(8, true, b"")]);
+    script.writes.push_back(1);
+    script.then = Some(io::ErrorKind::WouldBlock);
+    let mut ws = server(script);
+    for _ in 0..2 {
+        assert!(ws.finish().unwrap_err().is_timeout());
+        assert_eq!(ws.get_ref().reads.len(), 1);
+    }
+    ws.get_mut().then = None;
+    ws.finish().unwrap();
+    assert_eq!(
+        ws.get_ref().written,
+        server_frame(8, true, &close_payload(1000, ""))
+    );
+}
+
+#[test]
+fn test_driver_clock_includes_first_wait_after_upgrade() {
+    struct SlowRead(Arc<HandClock>, Vec<u8>);
+    impl Read for SlowRead {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.0.advance(Duration::from_secs(61));
+            if self.1.is_empty() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::mem::take(&mut self.1).as_slice().read(bytes)
+        }
+    }
+    impl Write for SlowRead {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for tail in [vec![], client_frame(0, true, b"b")] {
+        let clock = HandClock::new();
+        let complete = !tail.is_empty();
+        let mut ws = WebSocket::from_upgraded_with_clock(
+            SlowRead(Arc::clone(&clock), tail),
+            &client_frame(1, false, b"a"),
+            Connection::server(),
+            move || clock.time(),
+        );
+        if complete {
+            assert_eq!(ws.read().unwrap(), Message::text("ab"));
+        } else {
+            assert!(matches!(
+                ws.read(),
+                Err(Error::Protocol(WsError::MessageTimeout))
+            ));
+        }
+    }
+}

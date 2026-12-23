@@ -731,7 +731,7 @@ impl Item<'_> {
 // ---------------------------------------------------------------------------
 // Opening
 
-struct TokioIo<'a, S>(&'a mut S);
+struct TokioIo<'a, S>(&'a mut S, &'a Cutoff);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
@@ -740,14 +740,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
         Poll::Ready(Ok(buf.filled().len()))
     }
 
-    async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        opening::send(
-            self.0,
-            bytes,
-            |stream, cx, bytes| Pin::new(stream).poll_write(cx, bytes),
-            |stream, cx| Pin::new(stream).poll_flush(cx),
-        )
-        .await
+    fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.0).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0).poll_flush(cx)
+    }
+
+    fn cutoff(&self) -> Option<&Cutoff> {
+        Some(self.1)
     }
 }
 
@@ -810,19 +812,24 @@ pub async fn accept_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    accept_on(stream, policy, own_clock()).await
+    accept_on(stream, policy, &Cutoff::after(own_clock(), Duration::MAX)).await
 }
 
 async fn accept_on<S>(
     mut stream: S,
     policy: &AcceptPolicy,
-    clock: Arc<dyn Clock>,
+    deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let accepted = opening::accept(&mut TokioIo(&mut stream), policy).await?;
-    let ws = WebSocket::from_upgraded_with_clock(stream, &[], accepted.connection, clock);
+    let accepted = opening::accept(&mut TokioIo(&mut stream, deadline), policy).await?;
+    let ws = WebSocket::from_upgraded_with_clock(
+        stream,
+        &[],
+        accepted.connection,
+        Arc::clone(deadline.clock()),
+    );
     Ok((ws, accepted.handshake))
 }
 
@@ -872,7 +879,14 @@ pub async fn connect_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    connect_on(stream, host, path, handshake, own_clock()).await
+    connect_on(
+        stream,
+        host,
+        path,
+        handshake,
+        &Cutoff::after(own_clock(), Duration::MAX),
+    )
+    .await
 }
 
 async fn connect_on<S>(
@@ -880,14 +894,15 @@ async fn connect_on<S>(
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
-    clock: Arc<dyn Clock>,
+    deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, Option<String>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (connection, protocol) =
-        opening::connect(&mut TokioIo(&mut stream), host, path, handshake).await?;
-    let ws = WebSocket::from_upgraded_with_clock(stream, &[], connection, clock);
+        opening::connect(&mut TokioIo(&mut stream, deadline), host, path, handshake).await?;
+    let ws =
+        WebSocket::from_upgraded_with_clock(stream, &[], connection, Arc::clone(deadline.clock()));
     Ok((ws, protocol))
 }
 
@@ -921,9 +936,8 @@ pub async fn accept_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let clock = Arc::clone(deadline.clock());
     deadline
-        .race(accept_on(stream, policy, clock), too_late())
+        .race(accept_on(stream, policy, deadline), too_late())
         .await
 }
 
@@ -947,9 +961,11 @@ pub async fn connect_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let clock = Arc::clone(deadline.clock());
     deadline
-        .race(connect_on(stream, host, path, handshake, clock), too_late())
+        .race(
+            connect_on(stream, host, path, handshake, deadline),
+            too_late(),
+        )
         .await
 }
 
@@ -1212,7 +1228,8 @@ macro_rules! receiving {
     ($type:ident) => {
         impl<S: AsyncRead + AsyncWrite + Unpin> $type<S> {
             /// The next message, Ping, Pong, or Close; `None` once the
-            /// connection is over. Pings are already answered.
+            /// connection is over. A Ping queues its Pong immediately. If
+            /// the stream is busy, the next receive or flush resumes it.
             ///
             /// An error is returned once and ends the connection. The peer's
             /// Close arrives like a message; if the echo could not be written,
@@ -1258,7 +1275,8 @@ macro_rules! receiving {
             /// of it within the close timeout of the
             /// [`Keepalive`](crate::Keepalive), 5 s by default. It waits for
             /// the peer as long as that and no longer: a stream the peer never
-            /// closes is no error.
+            /// closes is no error. A failed read while waiting for EOF is
+            /// reported as [`Error::Io`].
             ///
             /// # Errors
             ///

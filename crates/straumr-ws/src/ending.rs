@@ -84,7 +84,6 @@ pub(crate) enum ReadFeedback {
 #[derive(Default)]
 pub(crate) struct Attempts {
     blocking: bool,
-    starting_close: bool,
     /// An explicit blocking flush also flushes a clean stream.
     flush_stream: bool,
     pub(crate) write_pending: bool,
@@ -162,8 +161,8 @@ pub(crate) struct Driver {
 
 impl Driver {
     pub(crate) fn new(mut conn: Connection, leftover: &[u8]) -> Self {
-        conn.start_driver();
         conn.feed_all(leftover);
+        conn.start_driver();
         Self {
             search: Ending::new(conn.limits().close_search()),
             conn,
@@ -387,12 +386,17 @@ impl Driver {
                 self.read_done = true;
                 if lingering {
                     self.conn.give_up(GiveUp::Transport);
+                    // The Close has already been delivered. Only finish
+                    // is still reading, and it owns this failure.
+                    // budget: fixed: one error
+                    self.cut_short = Some(Arc::new(over(e)));
                 } else {
                     // A blocking timeout is a `Timeout`, so this is the end.
                     self.give_up(now, over(e).into());
                 }
             }
             ReadFeedback::Bytes(_) => {
+                self.conn.record_input(now);
                 turn.write_timeout = None;
                 turn.write_pending = false;
                 turn.read = Some(result);
@@ -500,6 +504,9 @@ impl Driver {
                         break;
                     }
                     let request = self.input(late, turn);
+                    if !fresh && !late && matches!(request, Request::Read { .. }) {
+                        self.conn.before_read();
+                    }
                     if turn.blocking
                         && matches!(request, Request::Wait(_))
                         && let Some(ReadFeedback::Timeout(e)) = turn.read.take()
@@ -574,8 +581,12 @@ impl Driver {
             None => Err(Request::Shutdown),
             Some(Poll::Pending) if late => Ok(Err(WsError::CloseTimeout.into())),
             Some(Poll::Pending) => Err(Request::Wait(self.conn.close_deadline())),
-            Some(Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::Interrupted && !late => {
-                Err(Request::Shutdown)
+            Some(Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::Interrupted => {
+                if late {
+                    Ok(Err(WsError::CloseTimeout.into()))
+                } else {
+                    Err(Request::Shutdown)
+                }
             }
             Some(Poll::Ready(Err(e))) => Ok(Err(over(e).into())),
             Some(Poll::Ready(Ok(()))) => {
@@ -593,15 +604,17 @@ impl Driver {
                 return Ok(Err(Error::refused(e)));
             }
             self.conn.start_ending(now);
-            turn.starting_close = turn.blocking;
         }
-        if turn.starting_close {
-            if let Err(e) = self.drain(now, turn)?
-                && !matches!(self.abandoned, Some(Abandoned::Deadline))
-            {
-                return Ok(Err(e));
-            }
-            turn.starting_close = false;
+        // A blocking read could wait forever for the answer to a Close
+        // still waiting to leave. This also holds when finish is retried
+        // after the stream returned WouldBlock on a write or flush.
+        if turn.blocking
+            && self.conn.state() == State::Closing
+            && self.abandoned.is_none()
+            && let Err(e) = self.drain(now, turn)?
+            && !matches!(self.abandoned, Some(Abandoned::Deadline))
+        {
+            return Ok(Err(e));
         }
         loop {
             match self.receive(now, turn, Connection::poll_close_search, drop)? {

@@ -109,14 +109,12 @@ impl<S: Read + Write> OpeningIo for Blocking<'_, S> {
         Poll::Ready(self.0.read(chunk))
     }
 
-    async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        opening::send(
-            self.0,
-            bytes,
-            |stream, _, bytes| Poll::Ready(stream.write(bytes)),
-            |stream, _| Poll::Ready(stream.flush()),
-        )
-        .await
+    fn poll_write(&mut self, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.0.write(bytes))
+    }
+
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.0.flush())
     }
 }
 
@@ -508,8 +506,10 @@ impl<S: Read + Write> WebSocket<S> {
         }
     }
 
-    /// Reads until a message, Ping, Pong, or Close arrives. Pings are
-    /// answered and a Close is echoed before this returns.
+    /// Reads until a message, Ping, Pong, or Close arrives. A Ping queues
+    /// its Pong immediately. If writing it would block, the Ping is still
+    /// returned and the next read or flush resumes the write. A Close
+    /// waits for its echo or the end of the connection.
     ///
     /// # Errors
     ///

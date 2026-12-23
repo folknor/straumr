@@ -36,6 +36,28 @@ enum Lent {
     Input(MessageKind, usize, usize),
 }
 
+/// Control frames interrupt delivery, so remember whether the rest of the
+/// message is buffered. The timer scans each batch once, even if it holds
+/// many Pings. Delivered bytes remain available until the next poll.
+#[derive(Clone, Copy, Default)]
+enum Reassembly {
+    #[default]
+    Idle,
+    Unchecked(MessageKind),
+    Incomplete(MessageKind),
+    Buffered(MessageKind),
+    Delivered,
+}
+
+impl Reassembly {
+    fn kind(self) -> Option<MessageKind> {
+        match self {
+            Self::Idle | Self::Delivered => None,
+            Self::Unchecked(k) | Self::Incomplete(k) | Self::Buffered(k) => Some(k),
+        }
+    }
+}
+
 /// Input side: buffer, frame in progress, message reassembly.
 #[derive(Default)]
 pub(super) struct Reader {
@@ -43,13 +65,12 @@ pub(super) struct Reader {
     pos: usize,
     filled: usize,
     frame: Option<Streaming>,
-    message: Option<MessageKind>,
+    message: Reassembly,
     pub(super) msg: WipedVec,
     /// A text message being reassembled: every byte in it was validated
     /// once, as it arrived, so delivering it needs no second pass.
     text: WipedText,
     utf8: Utf8Stream,
-    delivered: bool,
     /// Input arrived since the last `on_time`.
     pub(super) arrived: bool,
     lent: Option<Lent>,
@@ -120,9 +141,19 @@ impl Reader {
         self.input.replace(fresh);
         self.filled = size;
         self.pos = 0;
-        self.lent = None;
+        self.appended(rest.len());
+    }
+
+    fn appended(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if let Reassembly::Incomplete(kind) = self.message {
+            self.message = Reassembly::Unchecked(kind);
+        }
         self.arrived = true;
-        self.bytes_in = self.bytes_in.saturating_add(rest.len() as u64);
+        self.bytes_in = self.bytes_in.saturating_add(n as u64);
+        self.lent = None;
     }
 
     /// Bytes of the message in progress.
@@ -138,7 +169,58 @@ impl Reader {
     }
     /// Whether a data message is partly received.
     pub(super) fn in_message(&self) -> bool {
-        self.message.is_some() || self.frame.is_some()
+        self.message.kind().is_some()
+    }
+
+    /// Look only at frame boundaries. Normal polling still validates every
+    /// header and payload, unmasks, and delivers events in wire order.
+    fn has_message_end(&self) -> bool {
+        let mut unread = &self.input[self.pos..self.filled];
+        if let Some(frame) = self.frame {
+            let Some(rest) = usize::try_from(frame.remaining)
+                .ok()
+                .and_then(|len| unread.get(len..))
+            else {
+                return false;
+            };
+            unread = rest;
+            if frame.fin {
+                return true;
+            }
+        }
+        while let Ok(Some((header, len))) = FrameHeader::decode(unread) {
+            let Ok(size) = usize::try_from(header.payload_len) else {
+                return false;
+            };
+            let Some(rest) = unread[len..].get(size..) else {
+                return false;
+            };
+            match header.opcode {
+                Opcode::Continuation if header.fin => return true,
+                Opcode::Continuation | Opcode::Ping | Opcode::Pong => unread = rest,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub(super) fn needs_message_input(&self) -> bool {
+        match self.message {
+            Reassembly::Unchecked(_) => !self.has_message_end(),
+            Reassembly::Incomplete(_) => true,
+            Reassembly::Idle | Reassembly::Buffered(_) | Reassembly::Delivered => false,
+        }
+    }
+
+    pub(super) fn observe_message(&mut self) -> bool {
+        if let Reassembly::Unchecked(kind) = self.message {
+            self.message = if self.has_message_end() {
+                Reassembly::Buffered(kind)
+            } else {
+                Reassembly::Incomplete(kind)
+            };
+        }
+        matches!(self.message, Reassembly::Incomplete(_))
     }
 
     /// Whether input is held that is not yet a whole frame header or control
@@ -172,7 +254,7 @@ impl Reader {
         self.msg = WipedVec::default();
         self.text = WipedText::default();
         self.utf8 = Utf8Stream::default();
-        self.delivered = false;
+        self.message = Reassembly::Idle;
         self.lent = None;
     }
 
@@ -191,7 +273,6 @@ impl Reader {
 
     pub(super) fn wipe(&mut self) {
         self.frame = None;
-        self.message = None;
         self.release_input();
         self.release_message();
     }
@@ -354,12 +435,7 @@ impl Connection {
             taken += n;
             bytes = &bytes[n..];
         }
-        if taken > 0 {
-            self.reader.arrived = true;
-            self.reader.bytes_in = self.reader.bytes_in.saturating_add(taken as u64);
-            // `detach_message` gives nothing once input was fed.
-            self.reader.lent = None;
-        }
+        self.reader.appended(taken);
         taken
     }
 
@@ -446,12 +522,7 @@ impl Connection {
         }
         let before = self.reader.filled;
         self.reader.filled = before.saturating_add(n).min(self.reader.input.len());
-        let added = self.reader.filled - before;
-        if added > 0 {
-            self.reader.arrived = true;
-            self.reader.bytes_in = self.reader.bytes_in.saturating_add(added as u64);
-            self.reader.lent = None;
-        }
+        self.reader.appended(self.reader.filled - before);
     }
 
     /// Records that the transport closed. Before the closing handshake
@@ -536,8 +607,8 @@ fn poll_inner<'r>(
     limits: &Limits,
 ) -> Result<Event<'r>, WsError> {
     reader.lent = None;
-    if reader.delivered {
-        reader.delivered = false;
+    if matches!(reader.message, Reassembly::Delivered) {
+        reader.message = Reassembly::Idle;
         reader.reclaim_text();
         if reader.msg.capacity() > limits.retain() {
             reader.msg = WipedVec::default();
@@ -613,8 +684,7 @@ fn poll_inner<'r>(
                 if !f.fin {
                     continue;
                 }
-                reader.message = None;
-                reader.delivered = true;
+                reader.message = Reassembly::Delivered;
                 reader.messages_in = reader.messages_in.saturating_add(1);
                 reader.lent = Some(Lent::Reassembled(f.kind));
                 return Ok(match f.kind {
@@ -706,7 +776,7 @@ fn poll_inner<'r>(
             }
 
             reader.frames_in = reader.frames_in.saturating_add(1);
-            let kind = match (header.opcode, reader.message) {
+            let kind = match (header.opcode, reader.message.kind()) {
                 (Opcode::Continuation, Some(kind)) => kind,
                 (Opcode::Continuation, None) => {
                     return Err(writer.fail(WsError::UnexpectedContinuation));
@@ -751,12 +821,13 @@ fn poll_inner<'r>(
             }
 
             reader.pos += header_len;
-            if reader.message.is_none() && kind == MessageKind::Text {
-                // Reuse the binary buffer's allocation; it is empty here, so
-                // the conversion checks nothing.
-                reader.text.reuse(reader.msg.take());
+            if !reader.in_message() {
+                if kind == MessageKind::Text {
+                    // Reuse the empty binary buffer without revalidating it.
+                    reader.text.reuse(reader.msg.take());
+                }
+                reader.message = Reassembly::Unchecked(kind);
             }
-            reader.message = Some(kind);
             // Nothing is reserved for the announced length: it is the
             // peer's claim, so 14 bytes of header could hold a frame budget
             // of memory. The buffer grows as payload bytes arrive, to at
