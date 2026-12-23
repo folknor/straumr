@@ -50,6 +50,8 @@ REQUIRED = {
         "straumr-sftp::openssh a_key_opens_a_working_session",
     ],
     "darwin": EVERYWHERE + VERIFIERS + [
+        # Only CFNetwork itself can say what an exception to the proxy covers.
+        "straumr-proxy system::cfnetwork::tests::exceptions_cover_what_cfnetwork_says",
         # The Arm instructions themselves. Elsewhere the kernel runs over a model.
         "straumr-tls hash::sha512_arm::tests::instructions_match_the_model_and_the_standard",
         "straumr-tls hash::sha512::tests::every_kernel_matches_the_textbook_loop",

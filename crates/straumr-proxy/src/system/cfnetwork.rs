@@ -528,6 +528,143 @@ mod tests {
         );
     }
 
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFCopyDescription(value: Ref) -> Ref;
+        fn CFDataCreate(allocator: Ref, bytes: *const u8, len: isize) -> Ref;
+        fn CFPropertyListCreateWithData(
+            allocator: Ref,
+            data: Ref,
+            options: usize,
+            format: *mut isize,
+            error: *mut Ref,
+        ) -> Ref;
+    }
+
+    /// The port of the proxy for `http`. The one for `https` is the next.
+    const PORT: u16 = 3128;
+
+    /// Where CFNetwork sends a target under settings with one exception, and
+    /// all that it said. The settings are only handed to the call: those of
+    /// the machine are neither read nor changed.
+    fn with_exception(exception: &str, target: &str, proxy: &Route) -> (&'static str, String) {
+        let settings = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+             <key>HTTPEnable</key><integer>1</integer>\
+             <key>HTTPProxy</key><string>proxy.test</string>\
+             <key>HTTPPort</key><integer>{PORT}</integer>\
+             <key>HTTPSEnable</key><integer>1</integer>\
+             <key>HTTPSProxy</key><string>proxy.test</string>\
+             <key>HTTPSPort</key><integer>{}</integer>\
+             <key>ExceptionsList</key><array><string>{exception}</string></array>\
+             </dict></plist>",
+            PORT + 1
+        );
+        let len = isize::try_from(settings.len()).unwrap();
+        // SAFETY: the bytes outlive the call, which copies them.
+        let data = Owned::new(unsafe { CFDataCreate(ptr::null(), settings.as_ptr(), len) });
+        let Some(data) = data else {
+            return ("unclear", "no data for the settings".into());
+        };
+        let mut error = ptr::null();
+        // SAFETY: the data is live, the format may be null, and the error is
+        // written to a local.
+        let settings = Owned::new(unsafe {
+            CFPropertyListCreateWithData(ptr::null(), data.0, 0, ptr::null_mut(), &mut error)
+        });
+        // An error is ours to release.
+        let error = Owned::new(error);
+        let Some(settings) = settings else {
+            let why = error.map(|error| description(&error));
+            return ("unclear", format!("the settings were not read: {why:?}"));
+        };
+        let Some(target) = url(target) else {
+            return ("unclear", "no URL for the target".into());
+        };
+        // SAFETY: the URL is live, and so is the dictionary.
+        let list = Owned::new(unsafe { CFNetworkCopyProxiesForURL(target.0, settings.0) });
+        let Some(list) = list else {
+            return ("unclear", "no list of proxies".into());
+        };
+        // SAFETY: the list is a live array of proxy dictionaries.
+        let routes = unsafe { routes(list.0) };
+        let way = match routes.as_slice() {
+            [Some(Route::Direct)] => "direct",
+            // What follows is for when the proxy cannot be reached.
+            [Some(first), ..] if first == proxy => "proxy",
+            _ => "unclear",
+        };
+        (way, format!("{routes:?} from {}", description(&list)))
+    }
+    /// What Core Foundation prints for a value, on one line.
+    fn description(value: &Owned) -> String {
+        // SAFETY: the value is live, and the description is owned.
+        let said = Owned::new(unsafe { CFCopyDescription(value.0) });
+        // SAFETY: the description is live.
+        let said = said.and_then(|said| unsafe { text(said.0) });
+        said.map_or_else(
+            || "<no description>".into(),
+            |said| said.split_whitespace().collect::<Vec<_>>().join(" "),
+        )
+    }
+
+    /// Which hosts a name in the `ExceptionsList` covers, `example.com` under
+    /// `*.example.com` above all. Every case is asked before any is judged, so
+    /// the output holds the whole answer of this macOS.
+    #[test]
+    fn exceptions_cover_what_cfnetwork_says() {
+        let mut controls = Vec::new();
+        let mut differences = Vec::new();
+        for (scheme, port) in [("http", PORT), ("https", PORT + 1)] {
+            let proxy = Route::Proxy(Proxy::new(Scheme::Http, "proxy.test", port).unwrap());
+            for exception in [
+                "*.example.com",
+                ".example.com",
+                "example.com",
+                "unrelated.test",
+            ] {
+                let ours = crate::Bypass::from_entries([exception], crate::Dialect::MacOs);
+                for host in [
+                    "example.com",
+                    "a.example.com",
+                    "a.b.example.com",
+                    "notexample.com",
+                ] {
+                    let target = format!("{scheme}://{host}/");
+                    let (macos, said) = with_exception(exception, &target, &proxy);
+                    let straumr = if ours.matches(&Target::parse(&target).unwrap()) {
+                        "direct"
+                    } else {
+                        "proxy"
+                    };
+                    let case = format!("{exception} {target}: macOS {macos}, straumr {straumr}");
+                    // At once, in case the next call ends the process.
+                    println!("{case}; {said}");
+                    // The first two say that the settings and the exceptions
+                    // take effect here, the third that a wildcard is one.
+                    let known = match (exception, host) {
+                        ("unrelated.test", "example.com") => Some("proxy"),
+                        ("example.com", "example.com") => Some("direct"),
+                        ("*.example.com", "a.example.com") => Some("direct"),
+                        _ => None,
+                    };
+                    if known.is_some_and(|known| known != macos) {
+                        controls.push(case.clone());
+                    }
+                    if macos != straumr {
+                        differences.push(case);
+                    }
+                }
+            }
+        }
+        assert!(
+            controls.is_empty() && differences.is_empty(),
+            "macOS has to answer otherwise for the rest to count: {controls:#?}\n\
+             straumr differs from macOS: {differences:#?}\n\
+             The output has every case and what CFNetwork said."
+        );
+    }
+
     /// A machine can have no settings at all.
     #[test]
     fn discovery_names_a_script() {

@@ -15,6 +15,8 @@ pub enum Dialect {
     /// Windows `ProxyOverride`, with `<local>` for a name without a dot.
     /// `*.example.com` leaves out `example.com` itself.
     WinInet,
+    /// The `ExceptionsList` of macOS. `*.example.com` and `.example.com` leave
+    /// out `example.com` itself.
     MacOs,
     /// GNOME and MATE `ignore-hosts`.
     GSettings,
@@ -181,7 +183,9 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
             Rule::Host(HostPattern::Domain {
                 name: idna(name)?,
                 // To Windows this is a wildcard before a dot like any other.
-                apex: dialect != Dialect::WinInet,
+                // The CFNetwork that Apple published wants a label there too,
+                // and a test in `system::cfnetwork` asks the present one.
+                apex: !matches!(dialect, Dialect::WinInet | Dialect::MacOs),
             }),
             port,
         ));
@@ -593,9 +597,13 @@ mod tests {
             (Kde, "http://10.0.0.0/8", "http://10.1.1.1/", true),
             (Kde, "http://10.0.0.0/8", "https://10.1.1.1/", false),
             (NoProxy, "a b://h.x", "https://h.x/", false),
-            // Only the wildcard of Windows leaves out the domain itself.
+            // The wildcard of Windows and macOS leaves out the domain itself.
             (WinInet, "*.corp.x", "http://a.b.corp.x/", true),
             (WinInet, "*.corp.x", "http://corp.x/", false),
+            (MacOs, "*.corp.x", "http://a.b.corp.x/", true),
+            (MacOs, "*.corp.x", "http://corp.x/", false),
+            (MacOs, ".corp.x", "http://a.b.corp.x/", true),
+            (MacOs, ".corp.x", "http://corp.x/", false),
             (GSettings, "*.corp.x", "http://corp.x/", true),
             (WinInet, "w?w.x", "http://wow.x/", true),
             (GSettings, "a.x", "http://b.a.x/", false),

@@ -162,8 +162,9 @@ per-interface nested dictionaries (`__SCOPED__`) are ignored.
   `HTTPSEnable`/`HTTPSProxy`/`HTTPSPort`, and
   `SOCKSEnable`/`SOCKSProxy`/`SOCKSPort` (fallback, defaulting to `socks5h`).
 - Bypass reads `ExceptionsList`, plus `<local>` when `ExcludeSimpleHostnames`
-  is non-zero (`Dialect::MacOs`: bare names are exact, `*.example.com` includes
-  the apex, and short CIDRs such as `169.254/16` are accepted).
+  is non-zero (`Dialect::MacOs`: bare names are exact, `*.example.com` and
+  `.example.com` match subdomains only, not `example.com` itself, and short
+  CIDRs such as `169.254/16` are accepted).
 - While `ProxyAutoDiscoveryEnable` is on, macOS `configd` publishes the
   discovered URL in `ProxyAutoConfigURLString` with `ProxyAutoConfigEnable`
   set. `straumr-proxy` treats that as discovery only, not a configured PAC
