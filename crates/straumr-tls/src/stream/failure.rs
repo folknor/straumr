@@ -1,10 +1,15 @@
 //! Why a stream is over, kept so that every operation after it can say so.
 //! `io::Error` is not `Clone`, and rebuilding one from its kind and text
 //! would lose its cause.
+//!
+//! Only this module can set a [`Latch`], so whoever does ends the session with it once
+//! the stream is over.
+use super::{Goodbye, TlsStream};
 use crate::tls::Error;
 use alloc::sync::Arc;
 use core::fmt;
 use std::io::{self, ErrorKind};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// The payload of an error that is about the transport under TLS. Its source
 /// is what the transport said.
@@ -116,7 +121,7 @@ pub(super) fn unmistaken(error: io::Error) -> io::Error {
 pub(super) struct Latch(Option<Failure>);
 
 impl Latch {
-    pub(super) fn set(&mut self, failure: Failure) {
+    fn set(&mut self, failure: Failure) {
         self.0.get_or_insert(failure);
     }
     pub(super) fn is_set(&self) -> bool {
@@ -133,6 +138,48 @@ impl Latch {
     }
     pub(super) fn into_failure(self) -> Option<Failure> {
         self.0
+    }
+}
+
+impl<S> TlsStream<S> {
+    /// No more input is taken in. The first failure stays.
+    pub(super) fn end_input(&mut self, failure: Failure) {
+        self.input.set(failure);
+        self.forget_if_over();
+    }
+    /// The caller can send no more. The first failure stays.
+    pub(super) fn end_output(&mut self, failure: Failure) {
+        self.output.set(failure);
+        self.forget_if_over();
+    }
+    /// Has the session forget its secrets once no record will be opened or sealed any more and
+    /// something failed (RFC 8446 §6). To be called after everything that ends a direction: a
+    /// failure, the peer's close_notify, ours.
+    ///
+    /// One direction alone is not enough: writes go on after a failed read, and input is
+    /// taken after a failed write. After two goodbyes and no failure the session stays as
+    /// it is, for an exporter.
+    ///
+    /// What the caller could read before can still be read, and records that were sealed can still be
+    /// sent, such as our goodbye. An engine drops things of the caller's, and if one panics that is no reason to
+    /// take the transport for lost.
+    pub(super) fn forget_if_over(&mut self) {
+        let failed = self.input.is_set() || self.output.is_set();
+        let no_input = self.input.is_set() || self.conn.received_close_notify();
+        let no_output = self.output.is_set() || self.goodbye == Goodbye::Said;
+        if failed && no_input && no_output {
+            contain(|| self.conn.forget());
+        }
+    }
+}
+
+/// Run what may panic where nobody waits for the panic. If a hook tells of it, it
+/// has by the time it is stopped here.
+pub(super) fn contain(work: impl FnOnce()) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(work))
+        && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
+    {
+        core::mem::forget(again);
     }
 }
 

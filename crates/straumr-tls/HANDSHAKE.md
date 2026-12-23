@@ -44,6 +44,13 @@ closed connection. A blocking `read` does not look, since it could wait for a pe
 that waits for the lost output. A transport that
 only has no room (`WouldBlock`) has not failed: the next call sends the rest.
 
+A connection that failed forgets its secrets
+([RFC 8446 section 6](https://www.rfc-editor.org/rfc/rfc8446.html#section-6)), and exporters are
+refused from then on. A `TlsStream` that loses its transport or gives its peer up does the same once
+no record is to be opened or sealed any more. A failed read alone does not count, since writes go on after it, nor
+does a failed write while input may still come. Data that could be read before still can, and so
+can what was negotiated. Two goodbyes without a failure change nothing for an exporter.
+
 ## Negotiation
 
 One policy per role decides versions, groups, suites and signatures. It starts from a
@@ -347,6 +354,7 @@ examples and the code responsible for each rule.
 | A client sends its certificate only with its signature, and one that cannot sign says no more than `internal_error` | both client engines, `connection/mod.rs`, `../stream.rs` | `a_client_shows_its_certificate_only_with_a_signature`, `a_client_whose_own_key_fails_shows_no_certificate`, `a_wrong_signature_stays_here`, `a_blocking_handshake_that_is_not_signed_says_so` |
 | Each direction has its own time: a server is read under its application key from its Finished on, also while a client waits for a signature, and what it sent is given out after completion | `conn/client.rs`, `conn/record13.rs`, `conn/common.rs` | `a_server_goes_on_while_the_client_waits_for_a_signature`, `a_server_that_gives_up_withdraws_the_request`, `provide_signature_after_failure_does_not_resurrect_connection` |
 | Nobody who has said goodbye during the handshake sends more of it | `conn/common.rs`, `conn/record12.rs` | `tls12_no_flight_follows_an_early_close_notify`, `a_goodbye_withdraws_the_request` |
+| [Secrets are forgotten](https://www.rfc-editor.org/rfc/rfc8446.html#section-6) with a connection that failed, whoever noticed | `connection/session.rs`, `../stream/failure.rs` | `a_failed_handshake_leaves_no_engine`, `a_connection_that_fails_later_keeps_what_was_settled`, `a_stream_that_failed_and_is_over_has_no_secrets_left`, `a_goodbye_after_a_failed_read_needs_no_secrets_once_it_is_said` |
 | Nothing goes to a peer that has ended the connection with an alert | `connection/mod.rs` | `a_client_that_gives_up_early_is_heard_and_sent_nothing`, `an_alert_of_the_peer_drops_what_was_queued` |
 | Ed25519 authenticates nobody | `signature_registry/`, `conn/peer.rs`, `crypto/sign.rs` | `ed25519_is_refused_from_either_role`, `openssl_ed25519_identities_find_no_scheme`, `verifiers_refuse_by_cause` |
 

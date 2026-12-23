@@ -3,9 +3,9 @@ use crate::{
     signature_registry::SignatureScheme,
     tls::{
         AlertDescription, CertificateVerifier, ClientAuth, ClientConfig, ClientPolicy,
-        EntropySource, HandshakeSigner, Identity, LocalSigner, PeerCertificates, ProtocolVersion,
-        RootCertStore, ServerConfig, ServerPolicy, SignOp, SignProgress, SignerFailure, SigningKey,
-        VerifierError,
+        EntropySource, HandshakeSigner, Identity, KeyLog, LocalSigner, PeerCertificates,
+        ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, SignOp, SignProgress,
+        SignerFailure, SigningKey, VerifierError,
     },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
@@ -183,6 +183,10 @@ impl Write for Pipe {
 }
 
 fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
+    open_logged(version, Arc::new(Silent))
+}
+/// The session is the only one that keeps `log`.
+fn open_logged(version: ProtocolVersion, log: Arc<dyn KeyLog>) -> TlsStream<Pipe> {
     let valid = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2045, 1, 1, 0, 0, 0),
@@ -199,6 +203,7 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
         .policy(|p| p.between(version, version))
         .server_name("localhost")
         .dangerously_accept_invalid_certificates()
+        .key_log(log)
         .build()
         .unwrap();
     let pipe = Pipe::new(Connection::server(&server));
@@ -207,6 +212,31 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
     let error = stream.read(&mut [0]).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WouldBlock);
     stream
+}
+
+struct Silent;
+impl KeyLog for Silent {
+    fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+}
+/// Counts that it is dropped, and panics there.
+struct Brittle(Arc<AtomicUsize>);
+impl KeyLog for Brittle {
+    fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+}
+impl Drop for Brittle {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        std::panic::panic_any("the key log");
+    }
+}
+
+/// Whether the session still has its secrets.
+fn remembers<S>(stream: &TlsStream<S>) -> bool {
+    let exported = stream
+        .connection()
+        .tls_exporter(b"EXPORTER-test", b"", &mut [0; 16]);
+    assert!(matches!(exported, Ok(()) | Err(Error::InappropriateState)));
+    exported.is_ok()
 }
 
 #[cfg(feature = "ureq")]
@@ -1195,9 +1225,194 @@ fn an_end_that_was_told_does_not_wait_for_later_writes() {
     assert_eq!(stream.write(b"x").unwrap(), 1);
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     assert!(stream.output_owed());
+    assert!(remembers(&stream));
     stream.get_mut().full = ErrorKind::BrokenPipe;
     assert_eq!(kind(stream.flush()), ErrorKind::BrokenPipe);
+    assert!(!remembers(&stream));
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+}
+
+/// The transport is gone for whoever writes.
+fn hang_up(stream: &mut TlsStream<Pipe>) {
+    stream.get_mut().room = 0;
+    stream.get_mut().full = ErrorKind::BrokenPipe;
+}
+fn say_goodbye(stream: &mut TlsStream<Pipe>) {
+    stream.get_mut().peer.close().unwrap();
+    stream.get_mut().collect();
+}
+
+/// The secrets go with the last direction, whichever that is, and not before: the other
+/// one still needs them.
+#[test]
+fn a_stream_that_failed_and_is_over_has_no_secrets_left() {
+    let mut out = [0; 8];
+    for version in [TLS12, TLS13] {
+        let mut s = open(version);
+        s.get_mut().ended = true;
+        let error = s.read(&mut out).unwrap_err();
+        assert_eq!(Error::of(&error), Some(&Error::Truncated));
+        assert!(!remembers(&s));
+        assert_eq!(s.connection().pending_output(), 0, "nobody is told");
+
+        let mut s = open(version);
+        s.quiet = MAX_QUIET;
+        s.get_mut().say(b"a");
+        let error = s.read(&mut out).unwrap_err();
+        assert_eq!(Error::of(&error), Some(&Error::QuietLimit));
+        assert!(!remembers(&s));
+        assert_eq!(s.connection().pending_output(), 0, "nobody is told");
+
+        // First the input, then the output.
+        let mut s = open(version);
+        s.get_mut().silence = ErrorKind::ConnectionReset;
+        assert_eq!(kind(s.read(&mut out)), ErrorKind::ConnectionReset);
+        assert_eq!(s.write(b"on").unwrap(), 2);
+        assert_eq!(s.get_mut().peer.recv().unwrap(), b"on");
+        assert!(remembers(&s));
+        hang_up(&mut s);
+        assert_eq!(s.write(b"x").unwrap(), 1);
+        assert!(!remembers(&s));
+        assert_eq!(kind(s.read(&mut out)), ErrorKind::ConnectionReset);
+        assert_eq!(kind(s.write(b"x")), ErrorKind::BrokenPipe);
+
+        // The other way round.
+        let mut s = open(version);
+        s.get_mut().say(b"answer");
+        hang_up(&mut s);
+        assert_eq!(s.write(b"x").unwrap(), 1);
+        assert_eq!(kind(s.read(&mut out)), ErrorKind::BrokenPipe);
+        assert!(remembers(&s));
+        assert_eq!(s.read_past_output(&mut out).unwrap(), 6);
+        assert_eq!(&out[..6], b"answer");
+        assert!(remembers(&s));
+        assert_eq!(kind(s.read_past_output(&mut out)), ErrorKind::BrokenPipe);
+        assert!(!remembers(&s));
+
+        // The peer had said its last, and that is still read, piece by piece.
+        let mut s = open(version);
+        s.get_mut().say(b"theirs");
+        say_goodbye(&mut s);
+        hang_up(&mut s);
+        assert_eq!(s.write(b"x").unwrap(), 1);
+        assert!(remembers(&s));
+        assert_eq!(s.read_past_output(&mut out[..4]).unwrap(), 4);
+        assert!(!remembers(&s));
+        assert_eq!(s.read_past_output(&mut out[4..]).unwrap(), 2);
+        assert_eq!(&out[..6], b"theirs");
+        for _ in 0..2 {
+            assert_eq!(s.read_past_output(&mut out).unwrap(), 0);
+        }
+        assert_eq!(kind(s.close()), ErrorKind::BrokenPipe);
+    }
+}
+
+/// Our own goodbye is the last thing that needs a key. It still goes out.
+#[test]
+fn a_goodbye_after_a_failed_read_needs_no_secrets_once_it_is_said() {
+    for version in [TLS12, TLS13] {
+        let mut s = open(version);
+        s.get_mut().silence = ErrorKind::ConnectionReset;
+        assert_eq!(kind(s.read(&mut [0])), ErrorKind::ConnectionReset);
+        s.get_mut().room = 9;
+        assert_eq!(s.write(b"last").unwrap(), 4);
+        assert_eq!(kind(s.close()), ErrorKind::WouldBlock);
+        assert!(remembers(&s), "it is asked for and not said");
+        // Room for the rest of the record and a part of the goodbye.
+        s.get_mut().room = s.wire.pending().len() + 3;
+        assert_eq!(kind(s.close()), ErrorKind::WouldBlock);
+        assert!(!remembers(&s));
+        assert!(s.output_owed());
+        s.get_mut().room = usize::MAX;
+        s.close().unwrap();
+        assert!(!s.output_owed());
+        assert_eq!(s.get_mut().peer.recv().unwrap(), b"last");
+        assert!(s.get_ref().peer.received_close_notify());
+
+        // The read fails while the goodbye is still to be sealed.
+        let mut s = open(version);
+        s.get_mut().room = 9;
+        assert_eq!(s.write(b"last").unwrap(), 4);
+        assert_eq!(kind(s.close()), ErrorKind::WouldBlock);
+        s.get_mut().silence = ErrorKind::ConnectionReset;
+        assert_eq!(
+            kind(s.read_past_output(&mut [0])),
+            ErrorKind::ConnectionReset
+        );
+        assert!(remembers(&s));
+        s.get_mut().room = usize::MAX;
+        s.close().unwrap();
+        assert!(!remembers(&s));
+        assert_eq!(s.get_mut().peer.recv().unwrap(), b"last");
+        assert!(s.get_ref().peer.received_close_notify());
+    }
+}
+
+/// Two goodbyes are no failure, unless ours or a flush behind it is lost.
+#[test]
+fn a_stream_that_ended_well_can_still_export() {
+    for version in [TLS12, TLS13] {
+        let mut s = open(version);
+        say_goodbye(&mut s);
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+        s.close().unwrap();
+        assert!(remembers(&s));
+        s.get_mut().flushes = VecDeque::from([ErrorKind::BrokenPipe]);
+        assert_eq!(kind(s.flush()), ErrorKind::BrokenPipe);
+        assert!(!remembers(&s));
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+
+        let mut s = open(version);
+        say_goodbye(&mut s);
+        hang_up(&mut s);
+        // Before TLS 1.3 the read tries to answer.
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+        assert_eq!(remembers(&s), version == TLS13);
+        assert_eq!(kind(s.close()), ErrorKind::BrokenPipe);
+        assert!(!remembers(&s));
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+    }
+}
+
+/// The next driver knows that nothing more can be written.
+#[test]
+fn a_goodbye_is_remembered_across_drivers() {
+    for version in [TLS12, TLS13] {
+        let mut s = open(version);
+        s.close().unwrap();
+        let (pipe, conn, rest) = s.into_parts().unwrap();
+        assert!(rest.is_empty());
+        let mut s = TlsStream::new(pipe, conn).unwrap();
+        assert_eq!(kind(s.write(b"x")), ErrorKind::BrokenPipe);
+        // Before TLS 1.3 the peer may send nothing after it.
+        if version == TLS13 {
+            s.get_mut().say(b"!");
+            assert_eq!(s.read(&mut [0]).unwrap(), 1);
+        }
+        assert!(remembers(&s));
+        s.get_mut().silence = ErrorKind::ConnectionReset;
+        assert_eq!(kind(s.read(&mut [0])), ErrorKind::ConnectionReset);
+        assert!(!remembers(&s));
+        s.close().unwrap();
+    }
+}
+
+/// The session drops what is the caller's, and the transport has no part in a panic there.
+#[test]
+fn a_panic_as_the_secrets_go_changes_nothing() {
+    for version in [TLS12, TLS13] {
+        let dropped = Arc::default();
+        let mut s = open_logged(version, Arc::new(Brittle(Arc::clone(&dropped))));
+        s.get_mut().silence = ErrorKind::ConnectionReset;
+        assert_eq!(kind(s.read(&mut [0])), ErrorKind::ConnectionReset);
+        s.get_mut().room = 0;
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(kind(s.close()), ErrorKind::WouldBlock);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        s.get_mut().room = usize::MAX;
+        s.close().unwrap();
+        assert!(s.get_ref().peer.received_close_notify());
+    }
 }
 
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -1618,6 +1833,7 @@ mod sides {
             assert_eq!(failed(tasks.close(&mut s)), ErrorKind::Other);
         }
         assert_eq!(s.get_ref().closes, 0);
+        assert!(!remembers(&s));
 
         // The reader panics as it sends for the writer, or as it reads, while the
         // writer waits for a flush of the transport's own.
@@ -1653,7 +1869,9 @@ mod sides {
             assert!(s.poll_plain::<Lone>(&mut cx, |_| 1).is_ready());
             assert!(s.connection().received_close_notify());
             s.get_mut().broken = true;
+            assert!(remembers(&s));
             panics(|| tasks.close(&mut s));
+            assert!(!remembers(&s));
             let mut rest = Vec::new();
             for _ in 0..3 {
                 let read = s.poll_plain::<Lone>(&mut cx, |data| {
@@ -1664,6 +1882,52 @@ mod sides {
             }
             assert_eq!(rest, b"ata");
         }
+    }
+
+    /// The transport is as good as before, so the goodbye still goes out.
+    #[test]
+    fn a_panic_as_the_secrets_go_is_not_one_of_the_transport() {
+        let dropped = Arc::default();
+        let log = Arc::new(Brittle(Arc::clone(&dropped)));
+        let (tasks, mut s) = (Tasks::new(), open_logged(TLS13, log));
+        s.get_mut().silence = ErrorKind::ConnectionReset;
+        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::ConnectionReset);
+        room(&mut s, 0);
+        assert!(tasks.close(&mut s).is_pending());
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        room(&mut s, usize::MAX);
+        assert!(matches!(tasks.close(&mut s), Poll::Ready(Ok(()))));
+        assert!(s.get_ref().peer.received_close_notify());
+
+        // One of the transport itself goes on, and the other side hears of it.
+        let log = Arc::new(Brittle(Arc::clone(&dropped)));
+        let (tasks, mut s) = (Tasks::new(), open_logged(TLS13, log));
+        assert!(tasks.read(&mut s).is_pending());
+        s.get_mut().broken = true;
+        panics(|| tasks.flush(&mut s));
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(tasks.woken(), (true, false));
+    }
+
+    /// A read that fails and a write that does, in either order.
+    #[test]
+    fn an_asynchronous_stream_that_is_over_has_no_secrets_left() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        s.get_mut().silence = ErrorKind::TimedOut;
+        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::ConnectionAborted);
+        assert!(matches!(tasks.write(&mut s, b"on"), Poll::Ready(Ok(2))));
+        assert!(remembers(&s));
+        hang_up(&mut s);
+        assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+        assert!(!remembers(&s));
+
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        hang_up(&mut s);
+        assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+        assert!(tasks.read(&mut s).is_pending());
+        assert!(remembers(&s), "an answer may still come");
+        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+        assert!(!remembers(&s));
     }
 
     /// Nothing leaves and nothing fails, but no write is possible any more.

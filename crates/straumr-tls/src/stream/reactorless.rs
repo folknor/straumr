@@ -6,6 +6,7 @@
 //! Both threads answer a task through a [`Promise`]. A waker is the executor's
 //! code and what a job leaves behind is the caller's, so neither is touched with
 //! a lock held, nor where its panic would take one of the threads along.
+use super::failure::contain;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -15,16 +16,6 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
-
-/// Run what may panic where nobody waits for the panic. If a hook tells of it, it
-/// has by the time it is stopped here.
-pub(super) fn contain(work: impl FnOnce()) {
-    if let Err(panic) = catch_unwind(AssertUnwindSafe(work))
-        && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
-    {
-        core::mem::forget(again);
-    }
-}
 
 /// Drop something of somebody else's, perhaps in the middle of a panic, where a
 /// second one would end the process.

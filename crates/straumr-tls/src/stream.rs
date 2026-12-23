@@ -156,8 +156,8 @@ enum Goodbye {
     /// Asked for. Nothing else is taken any more, and what was taken before
     /// goes out first.
     Asked,
-    /// The engine has queued it, behind nothing. Output that fails from here
-    /// on is the goodbye and costs no application data.
+    /// The engine has queued it, behind nothing unless another driver had it do so. Output
+    /// that fails from here on is the goodbye and costs an open stream no application data.
     Said,
 }
 
@@ -206,10 +206,15 @@ impl<S> TlsStream<S> {
     fn start(io: S, conn: Connection) -> Self {
         Self {
             io,
-            conn,
             plain: Vec::new(),
             offset: 0,
-            goodbye: Goodbye::Unsaid,
+            // The session may come from another driver.
+            goodbye: if conn.said_goodbye() {
+                Goodbye::Said
+            } else {
+                Goodbye::Unsaid
+            },
+            conn,
             eof: false,
             answering: false,
             input: Latch::default(),
@@ -233,17 +238,17 @@ impl<S> TlsStream<S> {
     /// resume, in either direction.
     fn fail(&mut self, kind: ErrorKind, error: Error) -> io::Error {
         let failure = Failure::Own(kind, error);
-        self.output.set(failure.clone());
-        self.input.set(failure);
+        self.end_output(failure.clone());
+        self.end_input(failure);
         self.input.check().expect_err("latched above")
     }
     fn fail_input(&mut self, error: io::Error) -> io::Error {
-        self.input.set(Failure::input(error));
+        self.end_input(Failure::input(error));
         self.input.check().expect_err("latched above")
     }
     /// Part of a record may be gone, so no other can follow.
     fn fail_output(&mut self, error: io::Error) -> io::Error {
-        self.output.set(Failure::output(error));
+        self.end_output(Failure::output(error));
         self.output.check().expect_err("latched above")
     }
     /// The error of a constructor, which nobody can ask for again.
@@ -263,8 +268,8 @@ impl<S> TlsStream<S> {
     /// it reports that failure for good. A blocking read that never tried the
     /// transport still leaves the caller free to try `read_past_output`.
     fn no_input_ready(&mut self) -> io::Result<()> {
-        if let Some(lost) = self.lost_output() {
-            self.input.set(lost.clone());
+        if let Some(lost) = self.lost_output().cloned() {
+            self.end_input(lost);
         }
         self.input.check()
     }
@@ -334,7 +339,11 @@ impl<S> TlsStream<S> {
     }
     fn fed<T>(&mut self, feed: impl FnOnce(&mut Connection) -> Result<T, Error>) -> io::Result<()> {
         match feed(&mut self.conn) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                // The peer's goodbye may have come after the output was lost.
+                self.forget_if_over();
+                Ok(())
+            }
             Err(error) => Err(self.fail(ErrorKind::InvalidData, error)),
         }
     }
@@ -373,6 +382,12 @@ impl<S> TlsStream<S> {
     fn tells_unsigned(error: &Error) -> bool {
         *error != Error::ManualSignatureRequired
     }
+    /// The TLS session, for what was negotiated and what became of it.
+    ///
+    /// Once the stream is over in both directions and any of it failed, its secrets are
+    /// gone (RFC 8446 §6), and [`tls_exporter`](Connection::tls_exporter) is refused. That also
+    /// holds if the last thing to fail was the delivery of our close_notify, or a flush after
+    /// it. Two goodbyes without a failure leave the exporter as it is.
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -479,10 +494,11 @@ impl<S> TlsStream<S> {
             return Ok(false);
         }
         if let Err(error) = self.conn.close() {
-            self.output.set(Failure::Own(ErrorKind::InvalidData, error));
+            self.end_output(Failure::Own(ErrorKind::InvalidData, error));
             self.output.check()?;
         }
         self.goodbye = Goodbye::Said;
+        self.forget_if_over();
         Ok(true)
     }
     /// Called once no decrypted data is left. Whether the stream has ended:

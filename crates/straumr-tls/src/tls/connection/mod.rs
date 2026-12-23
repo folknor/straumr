@@ -142,6 +142,8 @@ pub struct Connection {
     received: usize,
     /// A verifier may wait on disk or network inside `feed`.
     blocks: bool,
+    /// Our close_notify was queued.
+    said_goodbye: bool,
 }
 
 impl Connection {
@@ -176,6 +178,7 @@ impl Connection {
             active_sign: None,
             received: 0,
             blocks: blocks.is_some_and(|v| v.blocks()),
+            said_goodbye: false,
         })
     }
 
@@ -226,6 +229,7 @@ impl Connection {
             active_sign: None,
             received: 0,
             blocks: verifier.is_some_and(|v| v.blocks()),
+            said_goodbye: false,
         }
     }
 
@@ -550,7 +554,8 @@ impl Connection {
     /// connection's master/exporter secret. An empty `context` means no
     /// context on TLS 1.2, matching TLS 1.3, which always carries one.
     /// Returns an error before handshake completion, and once the connection has
-    /// failed or was aborted, for its secrets are gone then (RFC 8446 §6). After a
+    /// failed or was aborted, for its secrets are gone then (RFC 8446 §6). A
+    /// [`TlsStream`](crate::TlsStream) that failed and is over gives them up as well. After a
     /// [`close`](Self::close) it still answers. TLS 1.3 requires a
     /// label of 1 to 249 bytes and allows up to 255 times the suite's
     /// hash length in output bytes. TLS 1.2 refuses the labels of its own
@@ -579,8 +584,23 @@ impl Connection {
         }
         let op = self.active_sign.take();
         let r = self.session.advance(|engine| engine.close_notify());
+        self.said_goodbye = r.is_ok();
         drop(op);
         r
+    }
+
+    /// Whether [`close`](Self::close) has queued a close_notify, by whatever driver it was called.
+    pub(crate) fn said_goodbye(&self) -> bool {
+        self.said_goodbye
+    }
+
+    /// Forgets the secrets of a connection that its driver knows to be over, although
+    /// nothing in here failed: there is no transport any more, say. No alert is queued. What
+    /// was queued, received and negotiated stays, as after [`abort`](Self::abort).
+    pub(crate) fn forget(&mut self) {
+        let op = self.active_sign.take();
+        self.session.forget();
+        drop(op);
     }
 
     /// Aborts the connection with a fatal alert of `description` - e.g.

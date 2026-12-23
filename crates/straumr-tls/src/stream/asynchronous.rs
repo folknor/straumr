@@ -2,7 +2,8 @@
 //! written once against [`Wire`], and tokio's and futures-io's traits are
 //! thin shells over it, so a stream built over a tokio transport implements
 //! tokio's traits and one over a futures-io transport implements those.
-use super::reactorless::{Worker, contain, pause};
+use super::failure::contain;
+use super::reactorless::{Worker, pause};
 use super::*;
 use crate::tls::Readiness;
 use crate::tls::limits::SIGNER_WAIT_SLICE;
@@ -502,9 +503,9 @@ impl<S> TlsStream<S> {
     /// before it.
     fn lose_transport(&mut self) {
         let failure = Failure::output(io::Error::other("the transport panicked"));
-        self.output.set(failure.clone());
+        self.end_output(failure.clone());
         if !self.conn.received_close_notify() {
-            self.input.set(failure);
+            self.end_input(failure);
         }
     }
 
@@ -555,7 +556,7 @@ impl<S> TlsStream<S> {
             // the end of its connection, and is kept like that of a write.
             Poll::Ready(Err(error)) => {
                 self.no_input_ready()?;
-                self.input.set(Failure::output(error));
+                self.end_input(Failure::output(error));
                 return Poll::Ready(self.input.check());
             }
             Poll::Ready(result) => result,

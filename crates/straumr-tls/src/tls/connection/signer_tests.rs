@@ -87,6 +87,14 @@ fn suspended(identity: Identity, at_server: bool) -> (Connection, Connection) {
 
 /// A client and a server that has its hello.
 fn greeted(identity: Identity, at_server: bool) -> (Connection, Connection) {
+    greeted_logged(identity, at_server, None)
+}
+/// The server is the only one that keeps `log`.
+fn greeted_logged(
+    identity: Identity,
+    at_server: bool,
+    log: Option<Arc<dyn crate::tls::KeyLog>>,
+) -> (Connection, Connection) {
     let local = Identity::new(vec![leaf()], SigningKey::Ecdsa(key())).unwrap();
     let (own, other) = if at_server {
         (identity, None)
@@ -102,6 +110,9 @@ fn greeted(identity: Identity, at_server: bool) -> (Connection, Connection) {
     if let Some(identity) = other {
         server = server.client_auth(ClientAuth::new(roots, true));
         client = client.identity(identity);
+    }
+    if let Some(log) = log {
+        server = server.key_log(log);
     }
     let mut server = Connection::server(&server.build().unwrap());
     let mut client = Connection::client(&client.build().unwrap()).unwrap();
@@ -370,7 +381,7 @@ fn a_client_that_waits_for_a_signature_has_no_key_schedule() {
     assert!(client.signature_request().is_some() && !holds(&client));
 }
 
-/// An operation whose destructor panics.
+/// An operation, or a key log, whose destructor panics.
 struct Brittle;
 impl SignOp for Brittle {
     fn resume(&mut self) -> Result<SignProgress, Error> {
@@ -383,25 +394,55 @@ impl Drop for Brittle {
     }
 }
 
+impl crate::tls::KeyLog for Brittle {
+    fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+}
+
+/// The other way round: no operation is left in a connection whose engine panics as it goes.
+#[test]
+fn an_engine_that_panics_on_drop_leaves_no_operation() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for forgets in [true, false] {
+        let (identity, _) = device(Does::Waits);
+        let (_, mut server) = greeted_logged(identity, true, Some(Arc::new(Brittle)));
+        assert!(matches!(server.drive(), Ok(Step::WantSigner(None))));
+        assert!(server.active_sign.is_some());
+        let end = AssertUnwindSafe(|| {
+            if forgets {
+                server.forget();
+            } else {
+                server.abort(AlertDescription::InternalError);
+            }
+        });
+        catch_unwind(end).unwrap_err();
+        assert!(server.active_sign.is_none() && !server.session.is_live());
+    }
+}
+
 /// The connection has ended, or said goodbye, before the operation is dropped, and does not
 /// keep it either.
 #[test]
 fn an_operation_that_panics_on_drop_revives_nothing() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     for at_server in [true, false] {
-        for closes in [true, false] {
+        let ends: [fn(&mut Connection); 3] = [
+            |conn| conn.close().unwrap(),
+            |conn| {
+                conn.abort_with_alert(AlertDescription::InternalError)
+                    .unwrap();
+            },
+            Connection::forget,
+        ];
+        for (way, end) in ends.into_iter().enumerate() {
+            let (closes, forgets) = (way == 0, way == 2);
             let (mut conn, _) = suspended(manual(), at_server);
+            let queued = conn.pending_output();
             conn.active_sign = Some(Box::new(Brittle));
-            let end = AssertUnwindSafe(|| {
-                if closes {
-                    conn.close()
-                } else {
-                    conn.abort_with_alert(AlertDescription::InternalError)
-                }
-            });
-            catch_unwind(end).unwrap_err();
+            catch_unwind(AssertUnwindSafe(|| end(&mut conn))).unwrap_err();
             assert!(conn.active_sign.is_none() && conn.signature_request().is_none());
             assert_eq!(conn.session.is_live(), closes);
+            assert_eq!(conn.said_goodbye(), closes);
+            assert_eq!(conn.pending_output() == queued, forgets);
             let late = conn.provide_signature(vec![0; 64]);
             assert_eq!(late, Err(Error::InappropriateState));
         }

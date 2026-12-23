@@ -15,7 +15,7 @@ use super::engine::{Negotiated, Observed, SessionEngine};
 
 pub(super) struct Session {
     /// The engine, or the version selector standing in for one. Taken away for good once
-    /// the connection has failed or was aborted.
+    /// the connection has failed, was aborted or was given up.
     engine: Option<Box<dyn SessionEngine>>,
     /// Empty as long as there is an engine.
     remains: Remains,
@@ -84,6 +84,13 @@ impl Session {
         }
     }
 
+    /// Ends the session and tells nobody. What was queued stays. Nothing happens if it has ended.
+    pub(super) fn forget(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            self.end(engine);
+        }
+    }
+
     /// What remains is in its place before the engine is dropped: that can run
     /// destructors of the caller, which may panic.
     fn end(&mut self, mut engine: Box<dyn SessionEngine>) {
@@ -92,7 +99,7 @@ impl Session {
     }
 }
 
-/// What a connection that failed or was aborted still answers for: the output that was
+/// What a connection without an engine still answers for: the output that was
 /// queued, the data that came after a complete handshake, and what was negotiated.
 #[derive(Default)]
 struct Remains {
