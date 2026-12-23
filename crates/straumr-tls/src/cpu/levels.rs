@@ -86,24 +86,25 @@ const LEVELS: &[Level] = &[
     HOST,
 ];
 
-/// The bench masks name x86 CPUs; here they all mean the portable paths.
-#[cfg(target_arch = "aarch64")]
+/// The workspace sweeps and benches use x86 profile names on every
+/// target. Elsewhere those profiles select the portable paths.
+#[cfg(not(target_arch = "x86_64"))]
 const LEVELS: &[Level] = &[
     level("portable", &[]),
     level("westmere", &[]),
     level("sandybridge", &[]),
     level("haswell", &[]),
     level("alderlake", &[]),
+    #[cfg(target_arch = "aarch64")]
     level("neon-only", &["neon"]),
+    #[cfg(target_arch = "aarch64")]
     level("armv8-crypto", &["aes", "sha2"]),
+    #[cfg(target_arch = "aarch64")]
     level("sha512-only", &["sha3"]),
+    #[cfg(target_arch = "aarch64")]
     level("armv8-sha512", &["aes", "sha3"]),
     HOST,
 ];
-
-/// There is nothing to take away.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const LEVELS: &[Level] = &[HOST];
 
 pub(super) fn named(name: &str) -> Level {
     match LEVELS.iter().find(|l| l.name == name) {
@@ -206,7 +207,9 @@ mod harness {
                 .iter()
                 .find(|(l, _)| l.name == level)
                 .unwrap_or_else(|| panic!("no capability level {level:?}"));
-            let can_run = host().contains(*features);
+            // HOST is an unrestricted mask, including bits with no feature
+            // assigned. It always stands for this process's actual CPU.
+            let can_run = level == super::HOST.name || host().contains(*features);
             report_kernel(self.what, &format_args!("{kernel} at {level}"), can_run);
             let entered = &self.runs[*run].entered;
             assert!(
@@ -271,6 +274,18 @@ mod harness {
             runs.push(trace);
         }
         Coverage { what, levels, runs }
+    }
+
+    /// The workspace invokes both CPU sweeps on every architecture.
+    #[test]
+    fn workspace_cpu_masks_resolve() {
+        let portable = super::named("portable").features;
+        assert_eq!(portable, Features(0));
+        let sandy = super::named("sandybridge").features;
+        #[cfg(target_arch = "x86_64")]
+        assert!(sandy.contains(super::super::WideXmm::REQUIRED));
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(sandy, portable);
     }
 
     /// The process cap reaches the detector.
@@ -338,17 +353,6 @@ mod harness {
     #[should_panic(expected = "host did not reach sha256::nothing")]
     fn an_unreached_kernel_fails() {
         // Every host has everything it has, so this cannot be skipped.
-        let ran = at_every_level("harness: coverage", || ());
-        let host = Coverage {
-            levels: std::vec![(
-                Level {
-                    name: "host",
-                    features: Features(0),
-                },
-                0,
-            )],
-            ..ran
-        };
-        host.expect("host", "sha256::nothing");
+        at_every_level("harness: coverage", || ()).expect("host", "sha256::nothing");
     }
 }

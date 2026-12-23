@@ -231,7 +231,8 @@ fn table_from(isa: WideXmm, k1: u128) -> HTable {
 #[inline(always)]
 fn ghash_table_body(isa: WideXmm, h: u128) -> HTable {
     // mulX in POLYVAL's field: shift, and reduce by x¹²⁸ = x¹²⁷+x¹²⁶+x¹²¹+1.
-    let hx = (h << 1) ^ (0u128.wrapping_sub(h >> 127) & 0xc200_0000_0000_0000_0000_0000_0000_0001);
+    let mask = crate::ct::barrier::mask_from_bit_u128(h >> 127);
+    let hx = (h << 1) ^ (mask & 0xc200_0000_0000_0000_0000_0000_0000_0001);
     table_from(isa, hx)
 }
 
@@ -265,5 +266,15 @@ pub(super) fn hash_blocks(t: Tier, htab: &HTable, x: u128, data: &[u8]) -> u128 
         Tier::Xmm(isa) => xmm::ghash(isa, htab, x, data),
         Tier::Ymm(isa) => ymm::ghash(isa, htab, x, data),
         Tier::Zmm(isa) => zmm::ghash(isa, htab, x, data),
+    }
+}
+
+#[test]
+fn table_reduction_uses_shared_mask() {
+    if let Some(isa) = WideXmm::get() {
+        let masks = crate::ct::barrier::count_masks(|| {
+            let _ = ghash_table(isa, 1 << 127);
+        });
+        assert_eq!(masks, 1);
     }
 }

@@ -3,10 +3,9 @@
 //! Poly1305 evaluates a polynomial in the secret evaluation point `r` modulo
 //! the prime `2¹³⁰ − 5`, then adds the secret pad `s` modulo `2¹²⁸`. The
 //! 130-bit arithmetic is carried in the "donna" limb layouts: three 44-bit
-//! limbs with `u128` products on 64-bit targets (two interleaved Horner
-//! stripes hide the carry-chain latency on long inputs), five 26-bit limbs
-//! with `u64` products on 32-bit targets. Both use a branchless final
-//! reduction - there are no secret-dependent branches or table lookups.
+//! limbs with `u128` products on 64-bit targets (including x86-64 with
+//! 32-bit pointers), five 26-bit limbs with `u64` products elsewhere.
+//! Both use a branchless final reduction without table lookups.
 //! On x86_64, long runs of blocks go through a vector kernel instead: AVX-512
 //! IFMA (32 blocks per step, in the same radix 2⁴⁴) or AVX2 (eight blocks per
 //! step, radix 2²⁶), each evaluating the polynomial with precomputed powers
@@ -106,7 +105,7 @@ impl Poly1305 {
         // the fold amortise, two (`r²`) over runs of at least four blocks;
         // the odd blocks, if any, and anything shorter go through the
         // single-stripe step.
-        #[cfg(target_pointer_width = "64")]
+        #[cfg(any(target_arch = "x86_64", target_pointer_width = "64"))]
         {
             let quad_len = data.len() & !63;
             if quad_len >= 512 {
@@ -196,7 +195,9 @@ impl Drop for Poly1305 {
 /// lazily reduced - a multiplication leaves `h0 < 2⁴⁴`, `h1 ≤ 2⁴⁴`,
 /// `h2 < 2⁴²`, and adding a message block or a second stripe stays under
 /// 2⁴⁶ - which every product sum (`< 3 · 2⁴⁶ · 2⁴⁹`) fits comfortably.
-#[cfg(target_pointer_width = "64")]
+/// Both x86-64 vector kernels use this state's conversion methods, even
+/// on the x32 ABI where pointers are only 32 bits wide.
+#[cfg(any(target_arch = "x86_64", target_pointer_width = "64"))]
 mod imp {
     use crate::zeroize::Zeroize;
 
@@ -412,9 +413,7 @@ mod imp {
             let g2 = (h2 + c).wrapping_sub(1 << 42);
 
             // mask = 0 when h < p (g2 borrowed, high bit set), else all-ones.
-            // `black_box` keeps the optimizer from turning the masked
-            // selects into a branch on the secret comparison result.
-            let mask = core::hint::black_box((g2 >> 63).wrapping_sub(1));
+            let mask = !crate::ct::barrier::mask_from_bit(g2 >> 63);
             let nmask = !mask;
             h0 = (h0 & nmask) | (g0 & mask);
             h1 = (h1 & nmask) | (g1 & mask);
@@ -510,11 +509,14 @@ mod imp {
     }
 }
 
+#[cfg(not(any(target_arch = "x86_64", target_pointer_width = "64")))]
+use radix26 as imp;
+
 /// Radix-2²⁶ polynomial state (poly1305-donna-32): `r` and `h` in five
 /// 26-bit limbs, partial products as `u64`, for targets without a fast
 /// 64×64→128 multiply.
-#[cfg(not(target_pointer_width = "64"))]
-mod imp {
+#[cfg(any(test, not(any(target_arch = "x86_64", target_pointer_width = "64"))))]
+mod radix26 {
     use crate::zeroize::Zeroize;
 
     /// Reads four bytes as a little-endian `u32`.
@@ -632,9 +634,7 @@ mod imp {
             let g4 = (h4 + c).wrapping_sub(1 << 26);
 
             // mask = 0 when h < p (g4 borrowed, high bit set), else all-ones.
-            // `black_box` keeps the optimizer from turning the masked selects
-            // below into a branch on the secret comparison result.
-            let mask = core::hint::black_box((g4 >> 31).wrapping_sub(1));
+            let mask = !crate::ct::barrier::mask_from_bit(u64::from(g4 >> 31)) as u32;
             g0 &= mask;
             g1 &= mask;
             g2 &= mask;
@@ -1348,6 +1348,17 @@ mod tests {
     use crate::test_util::from_hex;
 
     #[test]
+    fn final_reduction_uses_shared_mask() {
+        let mac = Poly1305::new(OneTimeKey::from_test_vector(&[0; 32]));
+        let masks = crate::ct::barrier::count_masks(|| assert_eq!(mac.finish(), [0; 16]));
+        assert_eq!(masks, 1);
+        let mut small = radix26::State::new(&[0; 16]);
+        let masks = crate::ct::barrier::count_masks(|| assert_eq!(small.reduce(), 0));
+        assert_eq!(masks, 1);
+        small.wipe();
+    }
+
+    #[test]
     fn rfc8439_tag() {
         // RFC 8439 §2.5.2.
         let key =
@@ -1500,6 +1511,24 @@ mod tests {
         }
     }
 
+    /// Exercise both x86-64 state conversions even on CPUs without SIMD
+    /// acceleration and on builds with 32-bit pointers.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_state_roundtrips_both_vector_formats() {
+        let mut st = imp::State::new(&[0xff; 16]);
+        st.block(&[0xff; 16], true);
+        let expected = st.reduce();
+        let mut copy = imp::State::new(&[0xff; 16]);
+        copy.set_h26(st.h26());
+        assert_eq!(copy.reduce(), expected);
+        st.block(&[0x55; 16], true);
+        copy.set_h44(st.h44());
+        assert_eq!(copy.reduce(), st.reduce());
+        st.wipe();
+        copy.wipe();
+    }
+
     /// Each x86_64 vector tier, driven directly (so an IFMA host still tests
     /// the AVX2 kernel at lengths where the dispatcher would not pick it), must
     /// produce the exact scalar tag for every length in `0..=1100`, for
@@ -1634,7 +1663,19 @@ mod tests {
         fn tag(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
             let mut p = Poly1305::new(OneTimeKey::from_test_vector(key));
             p.update(msg);
-            p.finish()
+            let tag = p.finish();
+
+            // Run the 32-bit reduction against the same vectors on every host.
+            let mut small = radix26::State::new(key[..16].try_into().unwrap());
+            let (blocks, tail) = msg.as_chunks::<16>();
+            assert!(tail.is_empty());
+            for block in blocks {
+                small.block(block, true);
+            }
+            let pad = u128::from_le_bytes(key[16..].try_into().unwrap());
+            assert_eq!(small.reduce().wrapping_add(pad).to_le_bytes(), tag);
+            small.wipe();
+            tag
         }
         let r2 = from_hex::<16>("02000000000000000000000000000000");
         let r1 = from_hex::<16>("01000000000000000000000000000000");

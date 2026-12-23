@@ -1,3 +1,5 @@
+use crate::ct::barrier::mask_from_bit_u128;
+
 /// GF(2¹²⁸) reduction constant `R = 11100001 ‖ 0¹²⁰` in the GCM bit ordering.
 const R: u128 = 0xe1000000000000000000000000000000;
 
@@ -10,12 +12,22 @@ pub(in crate::cipher) fn gf_mul(x: u128, y: u128) -> u128 {
     while i < 128 {
         // GCM bit i of x is u128 bit (127 - i): process from the left.
         let xi = (x >> (127 - i)) & 1;
-        z ^= 0u128.wrapping_sub(xi) & v;
+        z ^= mask_from_bit_u128(xi) & v;
         // Shift v right (toward GCM bit 127); reduce if the bit shifted out set.
         let lsb = v & 1;
         v >>= 1;
-        v ^= 0u128.wrapping_sub(lsb) & R;
+        v ^= mask_from_bit_u128(lsb) & R;
         i += 1;
     }
     z
+}
+
+#[test]
+fn product_and_reduction_use_shared_masks() {
+    for x in [0, u128::MAX] {
+        let masks = crate::ct::barrier::count_masks(|| {
+            assert_eq!(gf_mul(x, 1 << 127), x);
+        });
+        assert_eq!(masks, 2 * 128);
+    }
 }

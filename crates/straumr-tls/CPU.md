@@ -46,8 +46,8 @@ compiler's check, and on building for the baseline.
 |---|---|
 | cipher/aes/{mod,soft,x86,x86_wide,arm} | The private backend comes from AES plus SSE2 on x86 or AES plus NEON on Arm. The sealed schedules store 11 or 15 round keys of 16 bytes each. The round count is fixed by the schedule type. Batch entry points check for whole blocks. Single blocks and round inputs have fixed array sizes. |
 | cipher/wide_x86 | XMM requires AES, PCLMULQDQ, SSE2 and SSSE3. YMM adds AVX2, VAES and VPCLMULQDQ. ZMM adds AVX-512F and BW. Key expansion captures the supported tier for ECB, CBC, GHASH and fused GCM. Loads and stores are unaligned, with 1, 2 or 4 blocks per vector. Groups shrink for the tail, down to one XMM block. The power table covers eight vectors at the widest width. |
-| cipher/{ghash,gcm} | The key's tier builds the reflected key table and runs GHASH. The Arm path needs AES including PMULL and NEON. Whole blocks go to bulk kernels. Tails use bounded local blocks. Fused GCM takes the same typed AES schedule as the block kernels. |
-| cipher/{chacha20,poly1305,chacha20poly1305} | ChaCha uses AVX-512F, AVX2, a four-block XMM kernel that requires AVX or SSSE3, or NEON. Short buffers and short tails take the scalar loop. Poly1305 requires IFMA or AVX2 and nonempty multiples of 128 bytes for vector batches. Stitching requires IFMA, an empty MAC buffer and complete 1024-byte groups. The remainder uses the ordinary streaming path. |
+| cipher/{ghash,gcm} | The key's tier builds the reflected key table and runs GHASH. The Arm path needs AES including PMULL and NEON. GCM checks the payload and associated data limits before entering either backend. Whole blocks go to bulk kernels. Tails use bounded local blocks. Fused GCM takes the same typed AES schedule as the block kernels. |
+| cipher/{chacha20,poly1305,chacha20poly1305} | ChaCha uses AVX-512F, AVX2, a four-block XMM kernel that requires AVX or SSSE3, or NEON. Short buffers and short tails take the scalar loop. Poly1305 uses the same scalar state on both x86-64 pointer widths. Its vector batches require IFMA or AVX2 and nonempty multiples of 128 bytes. Stitching requires IFMA, an empty MAC buffer and complete 1024-byte groups. The remainder uses the ordinary streaming path. |
 | hash/{sha1,sha256,sha512,sha512_arm,sha_hw} | SHA-1/256 require SHA and SSE through SSE4.1, or Arm SHA2 and NEON; without SHA, SHA-256 schedules in XMM and requires AVX or SSSE3. SHA-512 requires AVX2 and both BMI features, plus F and VL for the wider schedule, or Arm SHA3 including SHA2; its XMM schedule requires AVX. Whole 64/128-byte blocks, fixed state arrays and a separate final single block bound the loads. |
 | hash/keccak_x4 | AVX2 or AVX-512F. The interleaved permutation borrows exactly 25 × 4 or 25 × 8 words. Absorption checks the rate and leaves room for padding. |
 | bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers copy fixed arrays of eight or four u64 lanes respectively. |
@@ -62,7 +62,8 @@ The Sandy Bridge record path uses AES-NI and carryless multiplication,
 ChaCha add/XOR/rotate rounds (four blocks at a time in XMM, scalar for short
 input) and fixed-width scalar Poly1305 arithmetic.
 Software AES uses Boolean S-box circuits and software GHASH uses 128
-masked steps. Tag comparisons scan the full fixed tag. SHA-2 and Keccak
+masked steps. GHASH and Poly1305 use the shared mask barrier in
+`src/ct/barrier.rs`. Tag comparisons scan the full fixed tag. SHA-2 and Keccak
 index by round and message position. ML-KEM uses reciprocal arithmetic,
 re-encryption and masked selection on decapsulation.
 

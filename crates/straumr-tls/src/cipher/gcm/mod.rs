@@ -225,41 +225,23 @@ impl Gcm {
         Some(Ok(()))
     }
 
-    /// NIST SP 800-38D §5.2.1.1: |IV| ∈ [1, 2^64−1] bits. We surface the
-    /// upper end as a byte cap; the lower end forbids zero-length nonces.
-    ///
-    /// Computed in `u64` and saturated to `usize::MAX` so 16/32-bit targets
-    /// (where `1usize << 61` would not even compile) keep a valid bound: any
-    /// slice they can address is shorter than 2^61 − 1 bytes anyway.
-    #[cfg(test)]
-    const MAX_NONCE_LEN: usize = {
-        const CAP: u64 = (1u64 << 61) - 1;
-        if CAP > usize::MAX as u64 {
-            usize::MAX
-        } else {
-            CAP as usize
-        }
-    };
-    /// NIST SP 800-38D §5.2.1.1: |P| ≤ 2^39 − 256 bits, i.e. `(1<<36) − 32`
-    /// bytes. Above this, the 32-bit GCTR counter wraps and reuses keystream.
+    /// NIST SP 800-38D §5.2.1.1 limits AAD and IV to 2^64 − 1 bits.
+    /// Use byte counts in u64 so the bound also works on 32-bit targets.
+    const MAX_AAD_LEN: u64 = u64::MAX / 8;
+
+    /// NIST SP 800-38D §5.2.1.1 limits the payload to 2^39 − 256 bits.
     pub const MAX_PLAINTEXT_LEN: u64 = (1u64 << 36) - 32;
 
     #[cfg(test)]
     fn validate_nonce(nonce: &[u8]) -> Result<(), AeadError> {
-        // On 16/32-bit targets (e.g. `wasm32`) `MAX_NONCE_LEN` saturates to
-        // `usize::MAX`, so `nonce.len() <= MAX_NONCE_LEN` is trivially true -
-        // no addressable slice can reach 2^61 bytes there. The check is kept
-        // for its meaning on 64-bit targets; silence the vacuous-comparison
-        // lint that only fires where `usize` is narrower than 61 bits.
-        #[allow(clippy::absurd_extreme_comparisons)]
-        if nonce.is_empty() || nonce.len() > Self::MAX_NONCE_LEN {
+        if nonce.is_empty() || nonce.len() as u64 > Self::MAX_AAD_LEN {
             return Err(AeadError::InvalidNonceLength);
         }
         Ok(())
     }
 
-    fn validate_buffer(buffer: &[u8]) -> Result<(), AeadError> {
-        if (buffer.len() as u64) > Self::MAX_PLAINTEXT_LEN {
+    fn validate_lengths(aad_len: u64, payload_len: u64) -> Result<(), AeadError> {
+        if aad_len > Self::MAX_AAD_LEN || payload_len > Self::MAX_PLAINTEXT_LEN {
             return Err(AeadError::InputTooLong);
         }
         Ok(())
@@ -269,8 +251,8 @@ impl Gcm {
     /// binding the optional `aad`.
     ///
     /// # Panics
-    /// Panics if `buffer.len()` exceeds the NIST
-    /// SP 800-38D plaintext cap (`2^39 − 256` bits). Callers handling untrusted input sizes should use
+    /// Panics if the payload exceeds `2^39 − 256` bits or the associated
+    /// data exceeds `2^64 − 1` bits. For untrusted input sizes use
     /// [`try_encrypt`](Self::try_encrypt).
     pub fn encrypt(&self, nonce: Nonce96, aad: &[u8], buffer: &mut [u8]) -> AeadTag {
         self.try_encrypt(nonce, aad, buffer)
@@ -278,16 +260,15 @@ impl Gcm {
     }
 
     /// Fallible [`encrypt`](Self::encrypt): returns
-    /// [`AeadError::InputTooLong`] past the NIST plaintext cap,
-    /// instead of panicking. `buffer` is untouched on error.
+    /// [`AeadError::InputTooLong`] past either length limit.
+    /// `buffer` is untouched on error.
     pub fn try_encrypt(
         &self,
         nonce: Nonce96,
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<AeadTag, AeadError> {
-        Self::validate_buffer(buffer)?;
-        Ok(self.encrypt_j0(Self::j0_96(nonce), aad, buffer))
+        self.encrypt_j0(Self::j0_96(nonce), aad, buffer)
     }
 
     /// Encrypts in place with a variable-length nonce.
@@ -300,17 +281,17 @@ impl Gcm {
         buffer: &mut [u8],
     ) -> Result<AeadTag, AeadError> {
         Self::validate_nonce(nonce)?;
-        Self::validate_buffer(buffer)?;
-        Ok(self.encrypt_j0(self.j0(nonce), aad, buffer))
+        self.encrypt_j0(self.j0(nonce), aad, buffer)
     }
 
-    fn encrypt_j0(&self, j0: u128, aad: &[u8], buffer: &mut [u8]) -> AeadTag {
+    fn encrypt_j0(&self, j0: u128, aad: &[u8], buffer: &mut [u8]) -> Result<AeadTag, AeadError> {
+        Self::validate_lengths(aad.len() as u64, buffer.len() as u64)?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(tag) = self.seal_fused(j0, aad, buffer) {
-            return AeadTag(tag);
+            return Ok(AeadTag(tag));
         }
         self.gctr(GcmCounter(j0).advance(1), buffer);
-        AeadTag(self.tag(j0, aad, buffer))
+        Ok(AeadTag(self.tag(j0, aad, buffer)))
     }
 
     /// Verifies `tag` and, only if it matches, decrypts `buffer` in place.
@@ -343,7 +324,6 @@ impl Gcm {
         buffer: &mut [u8],
         tag: &AeadTag,
     ) -> Result<(), AeadError> {
-        Self::validate_buffer(buffer)?;
         self.decrypt_j0(Self::j0_96(nonce), aad, buffer, tag)
     }
 
@@ -358,7 +338,6 @@ impl Gcm {
         tag: &AeadTag,
     ) -> Result<(), AeadError> {
         Self::validate_nonce(nonce)?;
-        Self::validate_buffer(buffer)?;
         self.decrypt_j0(self.j0(nonce), aad, buffer, tag)
     }
 
@@ -369,6 +348,7 @@ impl Gcm {
         buffer: &mut [u8],
         tag: &AeadTag,
     ) -> Result<(), AeadError> {
+        Self::validate_lengths(aad.len() as u64, buffer.len() as u64)?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(verdict) = self.open_fused(j0, aad, buffer, tag) {
             return verdict;
@@ -396,6 +376,18 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     use crate::cipher::Aes256;
     use crate::test_util::from_hex;
+
+    // Exercise the byte limits without constructing outsize slices.
+    #[test]
+    fn gcm_input_length_limits() {
+        let aad = (1_u64 << 61) - 1;
+        let payload = (1_u64 << 36) - 32;
+        assert_eq!(Gcm::validate_lengths(aad, payload), Ok(()));
+        assert_eq!(Gcm::validate_lengths(0, 0), Ok(()));
+        for (a, p) in [(aad + 1, 0), (0, payload + 1), (u64::MAX, 0), (0, u64::MAX)] {
+            assert_eq!(Gcm::validate_lengths(a, p), Err(AeadError::InputTooLong));
+        }
+    }
 
     #[test]
     fn counter_wrap_keeps_nonce_bytes() {

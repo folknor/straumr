@@ -42,7 +42,30 @@ pub(crate) fn opaque(x: u64) -> u64 {
 /// [`opaque`].
 #[inline(always)]
 pub(crate) fn mask_from_bit(bit: u64) -> u64 {
+    #[cfg(test)]
+    MASKS.set(MASKS.get().wrapping_add(1));
     opaque(0u64.wrapping_sub(bit & 1))
+}
+
+/// Duplicate the opaque mask into both halves of a field element.
+#[inline(always)]
+pub(crate) fn mask_from_bit_u128(bit: u128) -> u128 {
+    let half = u128::from(mask_from_bit((bit & 1) as u64));
+    half | (half << 64)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static MASKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Count uses of the shared mask constructor on this thread. Known answers
+/// alone cannot distinguish it from an unprotected subtraction.
+#[cfg(test)]
+pub(crate) fn count_masks(f: impl FnOnce()) -> usize {
+    let before = MASKS.get();
+    f();
+    MASKS.get().wrapping_sub(before)
 }
 
 #[cfg(test)]
@@ -54,6 +77,8 @@ mod tests {
         assert_eq!(mask_from_bit(0), 0);
         assert_eq!(mask_from_bit(1), u64::MAX);
         assert_eq!(mask_from_bit(3), u64::MAX);
+        assert_eq!(mask_from_bit_u128(u128::MAX - 1), 0);
+        assert_eq!(mask_from_bit_u128(u128::MAX), u128::MAX);
         assert_eq!(opaque(0x1234), 0x1234);
     }
 }
