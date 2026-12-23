@@ -227,7 +227,7 @@ Basic goes with the first request; once a proxy asks for Digest (RFC 7616,
 SHA-256 preferred over MD5, `qop=auth` only) its nonce is kept with the login
 and answers later tunnels and forwarded requests directly, counting `nc` up.
 Once that count reaches `ffffffff`, further answers with that nonce fail
-with `DigestCountExhausted`.
+with `DigestCountExhausted`, until `clear_refusals`.
 A nonce can be renewed once before the login must succeed, even across
 requests and connections, with or without a `LoginProvider`. A proxy that calls
 the renewed one stale as well has refused the login, unless a Digest answer
@@ -236,9 +236,10 @@ later requests do not fall back to Basic: if it takes only Basic by then, the
 login fails until `clear_refusals`. At most 1024 logins are kept. To make room,
 some that are not in use are forgotten and begin anew, those whose proxy asked
 for Digest last. One that was refused or has used up its renewal is never
-forgotten. A forwarded request that meets the first
-Digest challenge fails with `ProxyAuthenticationRequired`, and the next one
-answers it, since retries are the application's. A login Basic cannot carry
+forgotten. A tunnel that was going to begin with Basic when another request
+learns of Digest begins with Digest. A forwarded request in that place, and one
+that meets the first Digest challenge, fails with `ProxyAuthenticationRequired`,
+and the next one answers it, since retries are the application's. A login Basic cannot carry
 (a `:` in the user, a control byte) is not sent first; it waits for the
 challenge, and fails there only if Basic is what the proxy asks for. A SOCKS
 login is checked when the proxy is named: SOCKS 4 takes a user with no NUL
@@ -254,7 +255,10 @@ to tell a refusal that the proxy has just given from one that is only recalled. 
 count refusals, count the fresh ones in `on_failure`. A forwarded
 request that is answered before all of its head had gone out proves and refuses
 nothing. Until a password is known to work,
-one connection at a time tries it. A 2xx reply after credentials were sent
+one connection at a time tries it, and each attempt that got no answer makes the
+next one wait longer. Once it is, no connection waits for another. Neither does
+one through a SOCKS 5 proxy that asks for no login, or with the user of SOCKS 4,
+which is no password. A 2xx reply after credentials were sent
 counts as success on both CONNECT and forwarded requests, even if the proxy
 never checked them. Other final replies apart from 407 leave the password
 verdict unchanged.
@@ -273,7 +277,9 @@ credentials of the proxy, which `LoginProvider::uses_credentials` says.
 `Ntlm` computes NTLMv2 in Rust on every platform, from the proxy's
 credentials written `DOMAIN\user`; it never sends NTLMv1 or LM. Both log in
 only to the proxies their policy names. Plain HTTP needs explicit permission
-except at literal loopback addresses.
+except at literal loopback addresses. A policy that says no to a proxy keeps it
+from these logins alone: credentials in its URL are then sent as without a
+provider, so Basic goes with the first request, over plain HTTP too.
 These prove the user to the proxy, while only TLS proves the proxy.
 Negotiate (Kerberos) is Windows only: there is no Kerberos client here, and
 `Ntlm` answers a proxy that offers both with NTLM.

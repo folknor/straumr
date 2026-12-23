@@ -52,6 +52,7 @@ impl Challenges {
         if self.malformed {
             return Err(invalid());
         }
+        let bare = |c: &Challenge| c.params.is_empty() && c.token68.is_none();
         let mut matches = self
             .list
             .iter()
@@ -60,8 +61,9 @@ impl Challenges {
             return Ok(None);
         };
         // An exchange has one continuation. A bare challenge must not
-        // hide a second challenge carrying a final token.
-        if matches.next().is_some() || !offer.params.is_empty() {
+        // hide a second challenge carrying a final token. Bare ones alone
+        // are one refusal, however often the proxy repeats it.
+        if !offer.params.is_empty() || matches.any(|other| !bare(offer) || !bare(other)) {
             return Err(invalid());
         }
         offer
@@ -208,6 +210,26 @@ mod tests {
         assert_eq!(list[3].param("qop"), Some("auth"));
         assert!(parse(b"Basic realm=\"open").is_none());
         assert!(parse(b"=").is_none());
+    }
+
+    #[test]
+    fn an_exchange_goes_on_with_one_token_or_is_refused() {
+        // One field on each line.
+        let token = |fields: &str| {
+            Challenges::new(fields.lines().map(str::as_bytes)).token(LoginScheme::Ntlm)
+        };
+        assert_eq!(token("NTLM YQ==").unwrap(), Some(b"a".to_vec()));
+        for refusal in ["NTLM", "NTLM\nNTLM", "ntlm, NTLM", "Basic realm=x"] {
+            assert_eq!(token(refusal).unwrap(), None, "{refusal}");
+        }
+        for ambiguous in [
+            "NTLM\nNTLM YQ==",
+            "NTLM YQ==\nNTLM",
+            "NTLM YQ==, NTLM YQ==",
+            "NTLM, NTLM realm=x",
+        ] {
+            assert!(token(ambiguous).is_err(), "{ambiguous}");
+        }
     }
 
     #[test]

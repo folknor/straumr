@@ -1062,6 +1062,22 @@ fn socks5_invalid_reply_fields_never_open_or_judge_a_login() {
     }
 }
 
+/// Some servers answer the login with the version of SOCKS. The status decides.
+#[test]
+fn socks5_login_replies_of_either_version_are_read() {
+    for version in [1, 5] {
+        let mut io = Script::new([5, 2, version, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let mut login = shake("socks5h://u:p@p", "https://o.x/");
+        assert_eq!(drive(&mut io, &mut login).unwrap(), Progress::Open);
+        assert!(login.accepted());
+
+        let mut io = Script::new([5, 2, version, 1]);
+        let mut login = shake("socks5h://u:p@p", "https://o.x/");
+        assert!(drive(&mut io, &mut login).is_err());
+        assert!(!login.accepted());
+    }
+}
+
 #[test]
 fn socks4a_marker_addresses_include_the_name_after_the_user() {
     for ip in ["0.0.0.1", "0.0.0.255"] {

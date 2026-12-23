@@ -450,7 +450,8 @@ impl ProxyConnector {
         self
     }
 
-    /// Maximum wait after password attempts that received no verdict.
+    /// Maximum wait after attempts with a password that is not known to work and
+    /// received no verdict.
     pub fn with_login_backoff(mut self, maximum: Duration) -> Self {
         self.login_backoff = maximum;
         self
@@ -736,11 +737,16 @@ impl ProxyConnector {
             Some(permit) => permit.nonces(),
             None => self.shared.logins.nonces(proxy),
         };
-        let mut left = targets.len();
-        for target in &targets {
-            left -= 1;
+        for (index, target) in targets.iter().enumerate() {
+            let left = targets.len() - index - 1;
             // Before the request is made: that can use up a Digest nonce count.
             attempt.start(ConnectStep::Login)?;
+            // The connection before gave up its turn, and the proxy can ask this one
+            // for the password.
+            if index > 0 && permit.as_ref().is_some_and(|p| !p.has_turn()) {
+                permit = self.admit(proxy).await?;
+                attempt.start(ConnectStep::Login)?;
+            }
             let mut handshake = Handshake::selected(
                 proxy,
                 target,
@@ -936,6 +942,11 @@ impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, F> {
             }
             if let Some(news) = handshake.news() {
                 permit.record(news);
+            }
+            // Only the origin is waited for now. Without a password there is no
+            // verdict that would end the turn.
+            if handshake.past_login() {
+                permit.pass_turn();
             }
         }
         // For the rest of a reply it is the proxy that is waited for again.

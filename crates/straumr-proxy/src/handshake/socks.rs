@@ -122,6 +122,10 @@ impl Socks5 {
         matches!(self.state, State::Login)
     }
 
+    pub fn past_login(&self) -> bool {
+        matches!(self.state, State::Reply)
+    }
+
     fn request(target: &Target) -> Vec<u8> {
         let mut out = vec![5, 1, 0];
         match (target.ip(), &target.host) {
@@ -164,9 +168,14 @@ impl Socks5 {
 
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
         self.buf.extend_from_slice(bytes);
-        // The login has its own subnegotiation version (RFC 1929 section 2).
-        let version = if self.login() { 1 } else { 5 };
-        if self.buf[0] != version {
+        // The login has its own subnegotiation version (RFC 1929 section 2), but
+        // some servers put that of SOCKS there. Only the status says how it went.
+        let known = match self.buf[0] {
+            5 => true,
+            1 => self.login(),
+            _ => false,
+        };
+        if !known {
             return Err(Error::Protocol(crate::ProxyViolation::Socks(
                 crate::SocksViolation::NotAReply,
             )));

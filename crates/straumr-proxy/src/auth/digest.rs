@@ -5,7 +5,7 @@
 use super::Challenges;
 use crate::{Credentials, Error, Result};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 use straumr_tls::{
@@ -34,6 +34,16 @@ impl Hash {
     }
 }
 
+/// What the requests with one nonce have in common.
+#[derive(Default)]
+struct Shared {
+    /// The last `nc`.
+    count: AtomicU32,
+    /// The client nonce of a `-sess` algorithm. A proxy can compute the key of the
+    /// session once, from the first request, so the later ones have to use the same.
+    cnonce: OnceLock<String>,
+}
+
 /// One nonce of one proxy.
 pub(crate) struct Session {
     realm: String,
@@ -44,7 +54,7 @@ pub(crate) struct Session {
     userhash: bool,
     /// Goes on in the next session if that has the same nonce. One that the proxy
     /// comes back to after another begins again.
-    nc: Arc<AtomicU32>,
+    shared: Arc<Shared>,
     /// A request answered with it was let through, so the password is right
     /// and a later 407 only means the nonce has gone.
     proven: AtomicBool,
@@ -97,7 +107,7 @@ impl Session {
                 userhash: c
                     .param("userhash")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true")),
-                nc: Arc::default(),
+                shared: Arc::default(),
                 proven: AtomicBool::new(false),
             };
             let stale = c
@@ -115,7 +125,7 @@ impl Session {
     /// Go on with the count of `known` if that has the same nonce.
     pub fn counting_with(mut self, known: &Self) -> Self {
         if self.nonce == known.nonce {
-            self.nc = Arc::clone(&known.nc);
+            self.shared = Arc::clone(&known.shared);
         }
         self
     }
@@ -128,7 +138,7 @@ impl Session {
             hash: self.hash,
             sess: self.sess,
             userhash: self.userhash,
-            nc: Arc::clone(&self.nc),
+            shared: Arc::clone(&self.shared),
             proven: AtomicBool::new(false),
         }
     }
@@ -161,13 +171,19 @@ impl Session {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
             })
             .map_err(Error::Entropy)?;
-        let cnonce = crate::util::hex(&cnonce);
+        let fresh = crate::util::hex(&cnonce);
+        let cnonce = if self.sess {
+            self.shared.cnonce.get_or_init(|| fresh).clone()
+        } else {
+            fresh
+        };
         // A shared session assigns unique counts, but concurrent requests can
         // arrive out of order. Squid with nonce_strictness enabled rejects them.
         // RFC 7616 gives nc eight hex digits. Once exhausted, no request
         // with this nonce can be numbered again.
         let previous = self
-            .nc
+            .shared
+            .count
             .try_update(Relaxed, Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::DigestCountExhausted)?;
         let nc = previous + 1;
@@ -382,6 +398,23 @@ mod tests {
             .unwrap();
         assert_eq!(field(&v, "nc"), "00000002");
     }
+    /// Whether a proxy keeps the key of the first request or computes it anew.
+    #[test]
+    fn a_session_key_has_one_client_nonce() {
+        let login = Credentials::new("u", "p");
+        for (algorithm, same) in [("MD5-sess", true), ("SHA-256-sess", true), ("MD5", false)] {
+            let c = format!("Digest realm=r, nonce=n, qop=auth, algorithm={algorithm}");
+            let pick = || Session::pick(&Challenges::new([c.as_bytes()])).unwrap().0;
+            let first = pick();
+            let again = pick().counting_with(&first);
+            let [a, b] = [&first, &again].map(|s| {
+                let value = s.authorization(&login, "GET", "/", &straumr_tls::rng::OsRng);
+                value.unwrap()
+            });
+            assert_eq!(field(&a, "cnonce") == field(&b, "cnonce"), same);
+            assert_eq!(field(&b, "nc"), "00000002");
+        }
+    }
     #[test]
     fn unusable_digest_is_not_offered() {
         for c in [
@@ -404,7 +437,7 @@ mod tests {
     fn nonce_count_never_wraps() {
         let offers = Challenges::new([&b"Digest realm=r, nonce=n, qop=auth"[..]]);
         let (session, _) = Session::pick(&offers).unwrap();
-        session.nc.store(u32::MAX - 1, Relaxed);
+        session.shared.count.store(u32::MAX - 1, Relaxed);
         let login = Credentials::new("u", "p");
         let header = || session.authorization(&login, "GET", "/", &straumr_tls::rng::OsRng);
         assert!(header().unwrap().to_str().unwrap().contains("nc=ffffffff"));

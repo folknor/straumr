@@ -337,17 +337,34 @@ impl Handshake {
     }
 
     /// The bytes to send next are made of the proxy's credentials.
-    pub(crate) fn sends_credentials(&self) -> Result<bool> {
-        Ok(self.holds_secret()
+    pub(crate) fn sends_credentials(&self) -> bool {
+        self.holds_secret()
             && match &self.protocol {
-                Protocol::Connect(h) => {
-                    h.before_write()?;
-                    h.login.sends_credentials()
-                }
+                Protocol::Connect(h) => h.login.sends_credentials(),
                 // A SOCKS 4 user ID is private but never a password proof.
                 Protocol::Socks4(_) => false,
                 Protocol::Socks5(_) => true,
-            })
+            }
+    }
+
+    /// Asked right before a write. What is to be sent can have been made before
+    /// another request learned something of this login.
+    pub(crate) fn before_write(&mut self) -> Result<()> {
+        let untouched = match &self.phase {
+            Phase::Send { offset, .. } => *offset == 0,
+            _ => return Ok(()),
+        };
+        if let Protocol::Connect(h) = &mut self.protocol
+            && let Some(bytes) = h.before_write(untouched)?
+        {
+            self.phase = Phase::send(bytes);
+        }
+        Ok(())
+    }
+
+    /// The proxy has settled how to log in, and no password goes out any more.
+    pub(crate) fn past_login(&self) -> bool {
+        matches!(&self.protocol, Protocol::Socks5(h) if h.past_login())
     }
 
     /// An HTTP proxy may open a tunnel without examining the credentials,

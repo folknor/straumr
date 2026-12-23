@@ -183,10 +183,23 @@ impl Exchange for Client {
     }
 }
 
+/// Windows maps one UTF-16 unit to one. A letter whose uppercase is longer, such as
+/// the German sharp s, stays as it is, or the proxy would compute another key.
+fn uppercase(user: &str) -> String {
+    let one = |c: char| {
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(u), None) if c.len_utf16() == 1 && u.len_utf16() == 1 => u,
+            _ => c,
+        }
+    };
+    user.chars().map(one).collect()
+}
+
 /// NTOWFv2, MS-NLMP section 3.3.2.
 fn ntowf_v2(user: &str, domain: &str, password: &str) -> [u8; 16] {
     let nt = Zeroizing::new(Md4::digest(&utf16(password)));
-    let who = utf16(&format!("{}{domain}", user.to_uppercase()));
+    let who = utf16(&format!("{}{domain}", uppercase(user)));
     hmac_md5(&*nt, &[&who])
 }
 
@@ -279,13 +292,14 @@ fn unicode_name(bytes: &[u8]) -> bool {
             .all(|ch| matches!(ch, Ok(c) if c != '\0'))
 }
 
-/// MS-NLMP 2.2.2.1. Validate the whole list before using or echoing a pair.
+/// MS-NLMP 2.2.2.1. Validate the whole list before using or echoing a pair. A server
+/// has to give its NetBIOS names, but a client fails without them only if it wants
+/// integrity or confidentiality (section 3.1.5.1.2), of which HTTP uses neither.
 fn pairs(info: &[u8]) -> Result<Vec<(u16, &[u8])>> {
     use crate::NtlmViolation::{AvPairLength, TargetInfo, Timestamp};
     let invalid = |why| Error::Protocol(crate::ProxyViolation::Ntlm(why));
     let mut out = Vec::new();
     let mut rest = info;
-    let (mut computer, mut domain) = (false, false);
     loop {
         let [a, b, c, d, tail @ ..] = rest else {
             return Err(invalid(TargetInfo));
@@ -297,14 +311,12 @@ fn pairs(info: &[u8]) -> Result<Vec<(u16, &[u8])>> {
             .ok_or_else(|| invalid(TargetInfo))?;
         match id {
             AV_EOL => {
-                if len != 0 || !next.is_empty() || !computer || !domain {
+                if len != 0 || !next.is_empty() {
                     return Err(invalid(TargetInfo));
                 }
                 return Ok(out);
             }
             1..=5 | 9 if !unicode_name(value) => return Err(invalid(TargetInfo)),
-            1 => computer = true,
-            2 => domain = true,
             AV_FLAGS if len != 4 => return Err(invalid(AvPairLength)),
             AV_TIMESTAMP if len != 8 => return Err(invalid(Timestamp)),
             10 if len != 16 => return Err(invalid(AvPairLength)),
@@ -561,8 +573,36 @@ mod tests {
                 "{bytes}"
             );
         }
-        assert!(pairs(&unhex("0100 0200 6100 00000000")).is_err());
-        assert!(pairs(&unhex("0200 0200 6200 00000000")).is_err());
+        assert!(pairs(&[]).is_err());
+    }
+
+    /// Nothing is signed or sealed here, so a name that is missing is no reason to
+    /// fail. What came is echoed.
+    #[test]
+    fn a_challenge_without_both_names_is_answered() {
+        let list = unhex("0200 0200 6200 00000000");
+        assert_eq!(pairs(&list).unwrap(), [(2, &b"b\0"[..])]);
+        assert!(pairs(&unhex("0100 0200 6100 00000000")).is_ok());
+        let mut ch = spec_challenge();
+        ch.truncate(68);
+        ch.extend_from_slice(&list);
+        (ch[40], ch[42]) = (10, 10);
+        let message = authenticate(&spec_client(), &ch, [0; 8], 0).unwrap();
+        assert!(message.windows(list.len()).any(|w| w == list));
+    }
+
+    #[test]
+    fn the_user_is_uppercased_unit_by_unit() {
+        for (user, upper) in [
+            ("J\u{f8}rgen", "J\u{d8}RGEN"),
+            ("wei\u{df}", "WEI\u{df}"),
+            ("\u{10428}x", "\u{10428}X"),
+        ] {
+            assert_eq!(uppercase(user), upper);
+        }
+        let key = ntowf_v2("wei\u{df}", "Domain", "Password");
+        let nt = Md4::digest(&utf16("Password"));
+        assert_eq!(key, hmac_md5(&nt[..], &[&utf16("WEI\u{df}Domain")]));
     }
 
     #[test]

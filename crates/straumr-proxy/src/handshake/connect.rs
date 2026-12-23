@@ -2,7 +2,7 @@
 //! must get it back at exactly the first byte of the tunnel.
 use crate::{
     Error, HttpViolation, Invariant, Limits, Proxy, ProxyViolation, Result, Target,
-    auth::{Attempt, Challenges, LoginVerdict, News, Nonces, Plan, Seen, Selected},
+    auth::{Attempt, Challenges, LoginVerdict, News, Next, Nonces, Plan, Seen, Selected},
     handshake::{HANDSHAKE_READ_SIZE, Phase},
 };
 use std::sync::Arc;
@@ -223,11 +223,27 @@ impl Connect {
         }
     }
 
-    pub fn before_write(&self) -> Result<()> {
-        if matches!(self.login, Attempt::Basic) {
-            self.nonces.allow_basic()?;
+    /// Basic does not go out to a proxy that has asked another request for Digest
+    /// since this one was made. If nothing of it was sent, this is the same request
+    /// with an answer to that challenge.
+    pub fn before_write(&mut self, untouched: bool) -> Result<Option<Vec<u8>>> {
+        if !matches!(self.login, Attempt::Basic) || !self.nonces.wants_digest() {
+            return Ok(None);
         }
-        Ok(())
+        if !untouched {
+            return Err(Error::AuthenticationRequired);
+        }
+        self.seen = self.nonces.look();
+        let answer = self.login.carry_out(
+            Plan::Digest(Next::Current),
+            &self.proxy,
+            self.authority.view().as_str(),
+            &self.nonces,
+            self.entropy.as_ref(),
+        )?;
+        let answer = answer.ok_or(Error::Internal(Invariant::LoginPlan))?;
+        self.conn.reset();
+        self.request(Some(&answer)).map(Some)
     }
 
     pub fn needs_credentials(&self) -> bool {

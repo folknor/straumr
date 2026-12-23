@@ -265,23 +265,25 @@ mod tests {
             futures_lite::future::block_on(Mode::Forward.prepare(&routes, &proxy, None))
                 .unwrap()
                 .unwrap();
-        let entropy = Arc::new(straumr_tls::rng::OsRng);
         let header = forward
-            .authorization(&http::Method::GET, "http://o/", entropy.as_ref())
+            .authorization(&http::Method::GET, "http://o/", &straumr_tls::rng::OsRng)
             .unwrap()
             .unwrap();
         assert!(header.as_bytes().starts_with(b"Basic "));
-        let mut connect = Handshake::selected(
-            &proxy,
-            &Target::parse("http://o/").unwrap(),
-            Limits::default(),
-            None,
-            entropy,
-            Arc::clone(&forward.nonces),
-        )
-        .unwrap();
+        let [mut connect, mut begun] = [(); 2].map(|()| {
+            Handshake::selected(
+                &proxy,
+                &Target::parse("http://o/").unwrap(),
+                Limits::default(),
+                None,
+                Arc::new(straumr_tls::rng::OsRng),
+                Arc::clone(&forward.nonces),
+            )
+            .unwrap()
+        });
+        begun.sent(1);
 
-        // While both wait for their sockets, another reply teaches the login Digest.
+        // While they wait for their sockets, another reply teaches the login Digest.
         let challenge = Challenges::new([&b"Digest realm=r, nonce=n, qop=auth"[..]]);
         crate::auth::LoginVerdict::judge(
             straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
@@ -294,9 +296,19 @@ mod tests {
             forward.before_write(),
             Err(Error::AuthenticationRequired)
         ));
+        // A tunnel can answer that at once, unless a part of the password is out. The
+        // cursor has no reply.
         let mut io = std::io::Cursor::new(Vec::new());
         assert!(matches!(
             crate::drive(&mut io, &mut connect),
+            Err(Error::Closed)
+        ));
+        let sent = String::from_utf8(io.into_inner()).unwrap();
+        assert_eq!(sent.matches("CONNECT ").count(), 1, "{sent}");
+        assert!(sent.contains("Proxy-Authorization: Digest ") && !sent.contains("Basic"));
+        let mut io = std::io::Cursor::new(Vec::new());
+        assert!(matches!(
+            crate::drive(&mut io, &mut begun),
             Err(Error::AuthenticationRequired)
         ));
         assert!(io.into_inner().is_empty());

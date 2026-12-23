@@ -1636,6 +1636,31 @@ fn provider_selection_and_password_admission_use_one_decision() {
     ));
 }
 
+/// A SOCKS proxy that asks for no password has none to judge. A connection whose origin
+/// is slow keeps nobody else waiting.
+#[test]
+fn a_proxy_that_wants_no_password_keeps_nobody_waiting() {
+    let asked = Asked::default();
+    let count = Arc::clone(&asked);
+    let addr = serve(move |mut s| {
+        socks_greeting(&mut s);
+        s.write_all(&[5, 0]).unwrap();
+        // The request for an IPv4 address.
+        s.read_exact(&mut [0; 10]).unwrap();
+        if count.fetch_add(1, SeqCst) == 0 {
+            drop(std::io::copy(&mut s, &mut std::io::sink()));
+        } else {
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        }
+    });
+    let c = through(&[&format!("socks5://u:p@{addr}")]);
+    let target = Target::new("x", "192.0.2.1", 1).unwrap();
+    let mut slow = Attempt::new(c.connect(&target));
+    slow.waits_after(|| asked.load(SeqCst) == 1);
+    drop(c.connect_blocking(&target).unwrap());
+    assert_eq!(asked.load(SeqCst), 2);
+}
+
 #[test]
 fn a_late_read_does_not_start_more_reads_to_finish_a_head() {
     let clock = HandClock::new();

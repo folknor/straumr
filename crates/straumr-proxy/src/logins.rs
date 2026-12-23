@@ -1,6 +1,6 @@
 //! Keeps a rejected password from being sent again until the account locks.
 use crate::{
-    Credentials, Error, Proxy, Result,
+    Credentials, Error, Proxy, Result, Scheme,
     auth::{LoginVerdict, Nonces},
     proxy::ProxyAddress,
 };
@@ -24,6 +24,7 @@ const REMEMBERED: Error = Error::AuthenticationRejected { remembered: true };
 pub(crate) enum State {
     /// Never seen to work. Attempts go one at a time.
     Unknown,
+    /// Seen to work. Nobody waits for a turn or a backoff.
     Proven,
     Refused,
 }
@@ -69,6 +70,17 @@ impl Entry {
     }
 }
 
+/// The credentials, if what becomes of them is remembered. Nothing does of the user
+/// that SOCKS 4 sends: there is no password, and no reply says that it was right.
+/// Attempts with one would take turns for ever.
+fn remembered(proxy: &Proxy) -> Option<&Credentials> {
+    if proxy.has_custom_authorization() || matches!(proxy.scheme, Scheme::Socks4 | Scheme::Socks4a)
+    {
+        return None;
+    }
+    proxy.credentials.as_ref()
+}
+
 pub(crate) struct Logins {
     /// Times every backoff. Each is made by one attempt and waited for by
     /// another, whose own clocks may differ.
@@ -83,10 +95,7 @@ impl Logins {
         }
     }
     fn entry(&self, proxy: &Proxy) -> Result<Option<Arc<Entry>>> {
-        if proxy.has_custom_authorization() {
-            return Ok(None);
-        }
-        let Some(login) = &proxy.credentials else {
+        let Some(login) = remembered(proxy) else {
             return Ok(None);
         };
         let key = Key {
@@ -122,10 +131,7 @@ impl Logins {
         Ok(Some(entry))
     }
     pub fn refused(&self, proxy: &Proxy) -> bool {
-        if proxy.has_custom_authorization() {
-            return false;
-        }
-        let Some(credentials) = &proxy.credentials else {
+        let Some(credentials) = remembered(proxy) else {
             return false;
         };
         crate::util::lock(&self.list)
@@ -148,7 +154,7 @@ impl Logins {
         crate::util::lock(&self.list).clear();
     }
     /// Wait for permission to send the credentials of a proxy. None when it
-    /// has no credentials.
+    /// has none that need one.
     pub async fn admit(&self, proxy: &Proxy, max_backoff: Duration) -> Result<Option<Permit>> {
         loop {
             let Some(entry) = self.entry(proxy)? else {
@@ -175,21 +181,25 @@ impl Logins {
                     entry: Arc::clone(entry),
                     clock: Arc::clone(&self.clock),
                     max_backoff,
-                    _gate: gate,
+                    gate,
                     pending: false,
                 },
             ))
         };
-        let (state, not_before, permit) = open(None)?;
-        if state == State::Proven && not_before.is_none() {
+        let (state, _, permit) = open(None)?;
+        if state == State::Proven {
             return Ok(permit);
         }
         drop(permit);
         // The async gate admits one unproven password attempt at a time,
         // including its backoff. The state mutex is released before waiting.
         let gate = entry.gate.lock_arc().await;
-        let (_, not_before, permit) = open(Some(gate))?;
-        if let Some(end) = not_before {
+        let (state, not_before, mut permit) = open(Some(gate))?;
+        if state == State::Proven {
+            // It was shown to work while this one waited. Those behind it need not
+            // wait for this one's connection as well.
+            permit.pass_turn();
+        } else if let Some(end) = not_before {
             end.wait().await;
         }
         Ok(permit)
@@ -197,22 +207,30 @@ impl Logins {
 }
 
 /// Held for one route attempt. Dropping it while the proxy owes an answer to
-/// the password makes the next attempt wait longer.
+/// a password that never worked makes the next attempt wait longer.
 pub(crate) struct Permit {
     /// That of the list. The permit of a forwarded request ends in the task
     /// of its connection.
     clock: Arc<dyn Clock>,
     max_backoff: Duration,
     entry: Arc<Entry>,
-    _gate: Option<MutexGuardArc<()>>,
+    /// The turn, while nobody else may try this password.
+    gate: Option<MutexGuardArc<()>>,
     /// The password was sent and nothing has come back yet.
     pending: bool,
 }
 impl Permit {
     /// Asked right before the password goes out, as another attempt may have
     /// been refused since this one was admitted.
-    pub fn check(&self) -> Result<State> {
-        Ok(self.entry.usable()?.state)
+    pub fn check(&self) -> Result<()> {
+        self.entry.usable().map(drop)
+    }
+    /// This attempt sends the password no more, or it is known to work.
+    pub fn pass_turn(&mut self) {
+        self.gate = None;
+    }
+    pub fn has_turn(&self) -> bool {
+        self.gate.is_some()
     }
     /// Count the first byte of a message carrying the password. TLS reports
     /// accepted plaintext even when pushing the record out stalls or fails.
@@ -232,8 +250,8 @@ impl Permit {
     }
     #[cfg(feature = "http-connector")]
     pub fn forwarding(&mut self, sends_credentials: bool) -> Result<()> {
-        // Silence after a proven login may just mean a slow origin.
-        self.pending = self.check()? == State::Unknown && sends_credentials;
+        self.check()?;
+        self.pending = sends_credentials;
         Ok(())
     }
     /// Nothing of a message with the password was handed to the transport.
@@ -246,7 +264,7 @@ impl Permit {
     pub fn answered(&mut self) {
         self.pending = false;
     }
-    pub fn record(&self, verdict: LoginVerdict) {
+    pub fn record(&mut self, verdict: LoginVerdict) {
         match verdict {
             LoginVerdict::Accepted => self.accepted(),
             LoginVerdict::Refused => self.refused(),
@@ -257,13 +275,15 @@ impl Permit {
             LoginVerdict::Unknown => {}
         }
     }
-    fn accepted(&self) {
+    fn accepted(&mut self) {
         let mut login = self.entry.lock();
         if login.state == State::Unknown {
             login.state = State::Proven;
         }
         login.doubts = 0;
         login.not_before = None;
+        drop(login);
+        self.pass_turn();
     }
     fn refused(&self) {
         self.entry.lock().state = State::Refused;
@@ -277,6 +297,11 @@ impl Drop for Permit {
     fn drop(&mut self) {
         if self.pending {
             let mut login = self.entry.lock();
+            // A login that has worked is not in doubt: silence after it is that of a
+            // slow origin, and must not hold up every other connection.
+            if login.state != State::Unknown {
+                return;
+            }
             login.doubts = login.doubts.saturating_add(1);
             // Always finite, whatever the maximum: a login is slowed, never
             // shut out for good.
@@ -382,7 +407,7 @@ mod tests {
             ));
             logins.clear();
 
-            let a = logins.ask(&proxy).await.unwrap().unwrap();
+            let mut a = logins.ask(&proxy).await.unwrap().unwrap();
             a.accepted();
             let b = logins.ask(&proxy).await.unwrap().unwrap();
             let mut c = logins.ask(&proxy).await.unwrap().unwrap();
@@ -408,6 +433,62 @@ mod tests {
             old.refused();
             drop(old);
             assert!(waiting.await.unwrap().is_some());
+        });
+    }
+
+    /// Whoever waited behind the first goes on with it, and not one after the other's
+    /// connection.
+    #[test]
+    fn a_password_that_works_ends_the_queue() {
+        let logins = system();
+        let proxy = Proxy::parse("http://u:p@p").unwrap();
+        block_on(async {
+            let mut first = logins.ask(&proxy).await.unwrap().unwrap();
+            let mut queue: Vec<_> = (0..3).map(|_| Box::pin(logins.ask(&proxy))).collect();
+            for waiting in &mut queue {
+                assert!(poll_once(waiting).await.is_none());
+            }
+            first.accepted();
+            let mut held = Vec::new();
+            for waiting in &mut queue {
+                let permit = poll_once(waiting).await.expect("still in the queue");
+                held.push(permit.unwrap().unwrap());
+            }
+            assert!(held.iter().all(|permit| !permit.has_turn()));
+        });
+    }
+
+    /// The origin behind the proxy is slow, or the caller gave up. The password is
+    /// known to work, so nobody else waits for that.
+    #[test]
+    fn silence_after_a_login_that_worked_slows_nobody() {
+        let logins = system();
+        let proxy = Proxy::parse("http://u:p@p").unwrap();
+        block_on(async {
+            logins.ask(&proxy).await.unwrap().unwrap().accepted();
+            for _ in 0..3 {
+                let mut silent = logins.ask(&proxy).await.unwrap().unwrap();
+                send_byte(&mut silent);
+                drop(silent);
+                assert!(matches!(
+                    poll_once(logins.ask(&proxy)).await,
+                    Some(Ok(Some(_)))
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn a_socks4_user_takes_no_turns() {
+        let logins = system();
+        block_on(async {
+            for scheme in ["socks4", "socks4a"] {
+                let proxy = Proxy::parse(&format!("{scheme}://u@p")).unwrap();
+                assert!(logins.ask(&proxy).await.unwrap().is_none());
+                assert!(!logins.refused(&proxy));
+            }
+            let proxy = Proxy::parse("socks5h://u:p@p").unwrap();
+            assert!(logins.ask(&proxy).await.unwrap().is_some());
         });
     }
 
