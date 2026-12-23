@@ -1,0 +1,730 @@
+//! The connector over a network of the caller's. Only the last test has sockets.
+#![cfg(feature = "http-connector")]
+mod support;
+use futures_lite::{
+    AsyncRead, AsyncWrite,
+    future::{block_on, poll_once},
+};
+use std::{
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+use straumr_http::{BlockingClient, Config, ConnectStage, ErrorKind, Request};
+use straumr_proxy::{
+    Dial, DialError, DialStep, DialTarget, Dialling, Error, Found, HttpConnector, Looking, Lookup,
+    Network, NetworkStream, Proxy, ProxyConnector, Resolver, Route, RouteTaken, SystemNetwork,
+    Target, UnsupportedFeature,
+};
+use straumr_test_support::HandClock;
+
+const OPEN: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
+const REFUSED: &[u8] = b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=p\r\n\
+    X-Why: this\r\nContent-Length: 4\r\n\r\npage";
+
+type Heard = Arc<Mutex<Vec<u8>>>;
+
+/// A peer that answers once it has heard a whole head, or `takes` bytes.
+struct Peer {
+    heard: Heard,
+    takes: usize,
+    reply: io::Cursor<Vec<u8>>,
+    /// What reads fail with first.
+    trouble: Vec<io::ErrorKind>,
+    reader: Option<Waker>,
+}
+impl Peer {
+    fn new(reply: &[u8]) -> Self {
+        Self {
+            heard: Heard::default(),
+            takes: usize::MAX,
+            reply: io::Cursor::new(reply.to_vec()),
+            trouble: Vec::new(),
+            reader: None,
+        }
+    }
+}
+impl AsyncRead for Peer {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let heard = self.heard.lock().unwrap();
+        let ready = heard.len() == self.takes || heard.ends_with(b"\r\n\r\n");
+        drop(heard);
+        if !ready {
+            self.reader = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        if let Some(kind) = self.trouble.pop() {
+            return Poll::Ready(Err(kind.into()));
+        }
+        Poll::Ready(io::Read::read(&mut self.reply, buf))
+    }
+}
+impl AsyncWrite for Peer {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut heard = self.heard.lock().unwrap();
+        let n = buf.len().min(self.takes - heard.len());
+        heard.extend_from_slice(&buf[..n]);
+        drop(heard);
+        if let Some(reader) = self.reader.take() {
+            reader.wake();
+        }
+        if n == 0 {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(n))
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Connects by name, unless told otherwise, and keeps the hosts it was asked for.
+struct Fake {
+    dialled: Mutex<Vec<String>>,
+    lookup: Box<dyn Fn(Lookup) -> Looking + Send + Sync>,
+    connect: Box<dyn Fn(Dial) -> Dialling + Send + Sync>,
+}
+impl Fake {
+    fn new(connect: impl Fn(Dial) -> Dialling + Send + Sync + 'static) -> Arc<Self> {
+        Self::with(|_| Box::pin(async { Ok(Found::ByName) }), connect)
+    }
+    fn with(
+        lookup: impl Fn(Lookup) -> Looking + Send + Sync + 'static,
+        connect: impl Fn(Dial) -> Dialling + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            dialled: Mutex::default(),
+            lookup: Box::new(lookup),
+            connect: Box::new(connect),
+        })
+    }
+    /// Every connection is to such a peer. What they hear is in one place.
+    fn peers(make: impl Fn() -> Peer + Send + Sync + 'static) -> (Arc<Self>, Heard) {
+        let heard = Heard::default();
+        let log = Arc::clone(&heard);
+        let fake = Self::new(move |_| {
+            log.lock().unwrap().clear();
+            let heard = Arc::clone(&log);
+            open(Peer { heard, ..make() })
+        });
+        (fake, heard)
+    }
+    fn dialled(&self) -> Vec<String> {
+        std::mem::take(&mut *self.dialled.lock().unwrap())
+    }
+}
+impl Network for Fake {
+    fn lookup(&self, ask: Lookup) -> Looking {
+        (self.lookup)(ask)
+    }
+    fn connect(&self, ask: Dial) -> Dialling {
+        let place = format!("{}:{}", ask.host(), ask.port());
+        self.dialled.lock().unwrap().push(place);
+        (self.connect)(ask)
+    }
+}
+fn open(peer: Peer) -> Dialling {
+    Box::pin(async { Ok(NetworkStream::new(peer)) })
+}
+fn fails(error: DialError) -> Dialling {
+    Box::pin(async { Err(error) })
+}
+fn through(proxies: &[&str], network: &Arc<Fake>) -> ProxyConnector {
+    let routes = proxies.iter().map(|p| match *p {
+        "direct" => Route::Direct,
+        p => Route::Proxy(Proxy::parse(p).unwrap()),
+    });
+    let network: Arc<dyn Network> = Arc::<Fake>::clone(network);
+    ProxyConnector::new(Resolver::routes(routes.collect())).with_network(network)
+}
+fn origin() -> Target {
+    Target::new("x", "o.test", 25).unwrap()
+}
+fn why<T>(result: Result<T, straumr_proxy::ConnectError>) -> Error {
+    match result {
+        Ok(_) => panic!("it connected"),
+        Err(e) => e.into_error(),
+    }
+}
+fn client(connector: HttpConnector) -> BlockingClient {
+    BlockingClient::new(Config {
+        connector: Arc::new(connector),
+        ..Config::default()
+    })
+}
+fn get(url: &str) -> Request {
+    Request::get(url).unwrap()
+}
+fn own(error: &straumr_http::Error) -> &Error {
+    let source = std::error::Error::source(error).unwrap();
+    let source = source.downcast_ref::<straumr_proxy::ConnectError>();
+    source.unwrap().error()
+}
+
+/// All of a configured connector under a client: what the proxy hears, the response, and
+/// what is remembered of the login.
+#[test]
+fn a_forwarded_refusal_without_a_socket() {
+    let (fake, heard) = Fake::peers(|| Peer::new(REFUSED));
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&told);
+    let routes = through(&["http://u:p@proxy.test:8080"], &fake)
+        .on_failure(move |_, e| log.lock().unwrap().push(format!("{:?}", e.error())));
+    let connector = HttpConnector::new(routes).forward_http();
+    let c = client(connector.clone().refusals_as_responses());
+    let response = c.send(get("http://o.test/a?b")).unwrap();
+    assert_eq!(response.status, 407);
+    assert_eq!(response.headers["x-why"], "this");
+    assert_eq!(response.text().unwrap(), "page");
+    let head = String::from_utf8(heard.lock().unwrap().clone()).unwrap();
+    assert!(head.starts_with("GET http://o.test/a?b HTTP/1.1\r\n"));
+    let mut logins = head
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"));
+    assert_eq!(logins.next().unwrap().1, "Basic dTpw");
+    assert_eq!(fake.dialled(), ["proxy.test:8080"]);
+    let fresh = "AuthenticationRejected { remembered: false }";
+    assert_eq!(*told.lock().unwrap(), [fresh]);
+
+    let error = c.send(get("http://o.test/")).err().unwrap();
+    assert!(matches!(
+        own(&error),
+        Error::AuthenticationRejected { remembered: true }
+    ));
+    assert!(fake.dialled().is_empty());
+
+    // Without the option the same reply is an error.
+    let c = client(HttpConnector::new(through(&["http://u:p@p.test"], &fake)).forward_http());
+    let error = c.send(get("http://o.test/")).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRejected);
+}
+
+/// A proxy that did not wait for the login has not refused it.
+#[test]
+fn an_early_refusal_is_not_remembered() {
+    let (fake, _) = Fake::peers(|| Peer {
+        takes: 5,
+        ..Peer::new(REFUSED)
+    });
+    let routes = through(&["http://u:p@proxy.test"], &fake).with_login_backoff(Duration::ZERO);
+    let c = client(
+        HttpConnector::new(routes)
+            .forward_http()
+            .refusals_as_responses(),
+    );
+    for _ in 0..2 {
+        assert_eq!(c.send(get("http://o.test/")).unwrap().status, 407);
+        assert_eq!(fake.dialled().len(), 1);
+    }
+}
+
+#[test]
+fn a_refused_tunnel_is_an_error_whatever_the_option() {
+    let (fake, heard) = Fake::peers(|| Peer::new(REFUSED));
+    let routes = through(&["http://u:p@proxy.test"], &fake);
+    let c = client(HttpConnector::new(routes).refusals_as_responses());
+    let error = c.send(get("http://o.test/")).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRejected);
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
+    assert!(heard.lock().unwrap().starts_with(b"CONNECT o.test:80 "));
+}
+
+/// A failure keeps its step on the way through the client.
+#[test]
+fn failures_of_the_network_have_their_stage() {
+    let refused = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
+    let lookup = Fake::with(
+        move |_| Box::pin(async move { Err(refused()) }),
+        |_| panic!("nothing was found"),
+    );
+    let nothing = Fake::with(
+        |_| Box::pin(async { Ok(Found::Addresses(Vec::new())) }),
+        |_| panic!("nothing was found"),
+    );
+    let connect = Fake::new(move |_| fails(refused()));
+    for (fake, stage) in [
+        (lookup, ConnectStage::Resolve),
+        (nothing, ConnectStage::Resolve),
+        (connect, ConnectStage::Dial),
+    ] {
+        for route in ["direct", "http://proxy.test"] {
+            let c = client(HttpConnector::new(through(&[route], &fake)));
+            let error = c.send(get("http://o.test/")).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::Connect);
+            assert_eq!(error.connect_stage(), Some(stage));
+        }
+    }
+}
+
+/// SOCKS 5 is told an address, which is looked up on this side and has the port that was
+/// asked for. A network that knows only names cannot give one.
+#[test]
+fn a_local_socks_lookup_goes_through_the_network() {
+    let make = |found: Found| {
+        let heard = Heard::default();
+        let log = Arc::clone(&heard);
+        let fake = Fake::with(
+            move |ask| {
+                let origin = ask.target() == DialTarget::Origin;
+                assert_eq!(ask.needs_address(), origin);
+                assert_eq!(ask.host(), if origin { "o.test" } else { "s.test" });
+                let found = if origin { found.clone() } else { Found::ByName };
+                Box::pin(async { Ok(found) })
+            },
+            move |ask| {
+                assert!(ask.addresses().is_empty());
+                let mut peer = Peer::new(&[5, 0]);
+                peer.takes = 3;
+                peer.heard = Arc::clone(&log);
+                open(peer)
+            },
+        );
+        (fake, heard)
+    };
+    let (fake, _) = make(Found::ByName);
+    let c = through(&["socks5://s.test"], &fake);
+    assert!(matches!(
+        why(block_on(c.connect(&origin()))),
+        Error::Dial {
+            target: DialTarget::Origin,
+            step: DialStep::Lookup,
+            source: DialError::Local(_)
+        }
+    ));
+    assert!(fake.dialled().is_empty());
+
+    // The greeting alone, as this peer hears no more.
+    let wrong_port = Found::Addresses(vec!["192.0.2.7:9".parse().unwrap()]);
+    let (fake, heard) = make(wrong_port);
+    let c = through(&["socks5://s.test"], &fake);
+    let target = origin();
+    let mut connect = Box::pin(c.connect(&target));
+    assert!(block_on(poll_once(&mut connect)).is_none());
+    assert_eq!(*heard.lock().unwrap(), [5, 1, 0]);
+    drop(connect);
+
+    // All of the exchange.
+    let found = Found::Addresses(vec!["192.0.2.7:9".parse().unwrap()]);
+    let heard = Heard::default();
+    let log = Arc::clone(&heard);
+    let fake = Fake::with(
+        move |ask| {
+            let found = if ask.needs_address() {
+                found.clone()
+            } else {
+                Found::ByName
+            };
+            Box::pin(async { Ok(found) })
+        },
+        move |_| open_socks(&log),
+    );
+    let c = through(&["socks5://s.test"], &fake);
+    block_on(c.connect(&target)).unwrap();
+    let request = [5, 1, 0, 1, 192, 0, 2, 7, 0, 25];
+    assert_eq!(heard.lock().unwrap()[3..], request);
+}
+/// Answers each message of an open SOCKS 5 proxy.
+fn open_socks(heard: &Heard) -> Dialling {
+    struct Socks(Heard, usize);
+    impl AsyncRead for Socks {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let all = [5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            let ready = if self.0.lock().unwrap().len() > 3 {
+                12
+            } else {
+                2
+            };
+            let n = buf.len().min(ready - self.1);
+            buf[..n].copy_from_slice(&all[self.1..self.1 + n]);
+            self.1 += n;
+            Poll::Ready(Ok(n))
+        }
+    }
+    impl AsyncWrite for Socks {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let stream = Socks(Arc::clone(heard), 0);
+    Box::pin(async { Ok(NetworkStream::new(stream)) })
+}
+
+/// This host is not looked up anywhere else, and an address not at all.
+#[test]
+fn what_is_known_is_not_looked_up() {
+    let fake = Fake::with(
+        |_| panic!("a lookup"),
+        |ask| {
+            let found: Vec<_> = ask.addresses().iter().map(ToString::to_string).collect();
+            let expected: &[&str] = match ask.host() {
+                "::1" => &["[::1]:25"],
+                "192.0.2.1" => &["192.0.2.1:25"],
+                "app.localhost" => &["127.0.0.1:25", "[::1]:25"],
+                host => panic!("{host}"),
+            };
+            assert_eq!(found, expected);
+            open(Peer::new(b""))
+        },
+    );
+    let c = through(&["direct"], &fake);
+    for host in ["[::1]", "192.0.2.1", "app.localhost"] {
+        block_on(c.connect(&Target::new("x", host, 25).unwrap())).unwrap();
+    }
+}
+
+/// What the first of two proxies was waited on when its share of the time ran out.
+/// Whether the second is tried, and whether the first one goes behind it afterwards.
+#[test]
+fn time_that_runs_out_is_judged_by_what_the_network_said() {
+    fn never<T>() -> std::future::Pending<T> {
+        std::future::pending()
+    }
+    /// Pending until the time is up, and then polled once more.
+    async fn late(ask: &Dial) {
+        std::future::poll_fn(|_| match ask.cutoff().expired() {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        })
+        .await;
+    }
+    static REFUSALS: AtomicUsize = AtomicUsize::new(0);
+    type Wait = fn(Dial) -> Dialling;
+    let looking: fn(Lookup) -> Looking = |ask| {
+        Box::pin(async move {
+            ask.asking()?;
+            never().await
+        })
+    };
+    let queued: fn(Lookup) -> Looking = |ask| {
+        Box::pin(async move {
+            ask.asking()?;
+            ask.waiting_here();
+            never().await
+        })
+    };
+    let silent: Wait = |ask| {
+        Box::pin(async move {
+            ask.trying(true)?;
+            never().await
+        })
+    };
+    let unreported: Wait = |_| Box::pin(never());
+    let partial: Wait = |ask| {
+        Box::pin(async move {
+            ask.trying(false)?;
+            never().await
+        })
+    };
+    let refused_the_next: Wait = |ask| {
+        Box::pin(async move {
+            ask.trying(false)?;
+            late(&ask).await;
+            assert!(matches!(ask.trying(true), Err(DialError::Expired)));
+            REFUSALS.fetch_add(1, SeqCst);
+            Err(DialError::Expired)
+        })
+    };
+    let began_late: Wait = |ask| {
+        Box::pin(async move {
+            late(&ask).await;
+            ask.trying(true)?;
+            never().await
+        })
+    };
+    let queued_before: Wait = |ask| {
+        Box::pin(async move {
+            ask.trying(true)?;
+            ask.waiting_here();
+            ask.trying(false)?;
+            never().await
+        })
+    };
+    let queued_after: Wait = |ask| {
+        Box::pin(async move {
+            let clone = ask.clone();
+            clone.trying(true)?;
+            ask.waiting_here();
+            never().await
+        })
+    };
+    for (case, lookup, connect, next, down) in [
+        ("looking", Some(looking), silent, true, true),
+        ("queued", Some(queued), silent, false, false),
+        ("silent", None, silent, true, true),
+        ("unreported", None, unreported, false, false),
+        ("partial", None, partial, true, false),
+        ("refused the next", None, refused_the_next, true, false),
+        ("began late", None, began_late, false, false),
+        ("queued before", None, queued_before, true, false),
+        ("queued after", None, queued_after, false, false),
+    ] {
+        let fake = Fake::with(
+            move |ask| match lookup {
+                Some(lookup) if ask.host() == "a.test" => lookup(ask),
+                _ => Box::pin(async { Ok(Found::ByName) }),
+            },
+            move |ask| match ask.host() {
+                "a.test" => connect(ask),
+                _ => open(Peer::new(OPEN)),
+            },
+        );
+        let clock = HandClock::new();
+        let routes = ["http://a.test", "http://b.test"].map(|p| Proxy::parse(p).unwrap());
+        let routes = Resolver::routes(routes.map(Route::Proxy).to_vec());
+        let network: Arc<dyn Network> = Arc::<Fake>::clone(&fake);
+        let c = ProxyConnector::new_with_clock(routes, clock.handle())
+            .with_timeout(Duration::from_secs(10))
+            .with_network(network);
+        let target = origin();
+        let mut connect = Box::pin(c.connect(&target));
+        assert!(block_on(poll_once(&mut connect)).is_none(), "{case}");
+        clock.advance(Duration::from_secs(5));
+        let done = block_on(poll_once(&mut connect)).expect(case);
+        drop(connect);
+        match done {
+            Ok(tunnel) => {
+                let RouteTaken::Proxy(proxy) = tunnel.route() else {
+                    panic!("{case}: no proxy");
+                };
+                assert!(next && format!("{proxy:?}").contains("b.test"), "{case}");
+                assert!(matches!(tunnel.earlier()[0].error, Error::Timeout { .. }));
+            }
+            Err(e) => {
+                assert!(!next, "{case}: {e:?}");
+                assert!(matches!(e.error(), Error::Timeout { .. }), "{case}");
+            }
+        }
+        // Whoever comes first now.
+        fake.dialled();
+        let again = block_on(poll_once(Box::pin(c.connect(&target))));
+        assert_eq!(again.is_some(), down, "{case}");
+    }
+    assert_eq!(REFUSALS.load(SeqCst), 1);
+}
+
+/// A network that says the time is up while there is some has failed in a way of its own.
+#[test]
+fn time_that_is_left_has_not_run_out() {
+    let fake = Fake::new(|ask| {
+        ask.trying(true).unwrap();
+        fails(DialError::Expired)
+    });
+    let c = through(&["http://a.test", "http://b.test"], &fake);
+    assert!(matches!(
+        why(block_on(c.connect(&origin()))),
+        Error::Dial {
+            target: DialTarget::Proxy,
+            step: DialStep::Connect,
+            source: DialError::Local(_)
+        }
+    ));
+    assert_eq!(fake.dialled(), ["a.test:80"]);
+}
+
+/// A stream is read as a socket is.
+#[test]
+fn troubles_of_a_stream_are_those_of_a_socket() {
+    use io::ErrorKind::{ConnectionAborted, Interrupted, TimedOut};
+    let with = |trouble: &'static [io::ErrorKind]| {
+        let (fake, _) = Fake::peers(|| Peer {
+            trouble: trouble.to_vec(),
+            ..Peer::new(OPEN)
+        });
+        let (c, target) = (through(&["http://a.test"], &fake), origin());
+        let mut connect = Box::pin(c.connect(&target));
+        let mut polls = 0;
+        loop {
+            polls += 1;
+            if let Some(done) = block_on(poll_once(&mut connect)) {
+                return (polls, done);
+            }
+        }
+    };
+    // Each lets others have a turn.
+    let (polls, tunnel) = with(&[Interrupted, Interrupted]);
+    assert!(tunnel.is_ok() && polls == 3, "{polls}");
+    let error = why(with(&[TimedOut]).1);
+    assert!(matches!(&error, Error::Io(e) if e.kind() == ConnectionAborted));
+}
+
+/// Blocking code gets a socket or nothing. The proxy is not asked for a tunnel that
+/// nobody could use, and is not taken for one that is down.
+#[test]
+fn blocking_code_needs_a_socket() {
+    let (fake, heard) = Fake::peers(|| Peer::new(OPEN));
+    for (routes, first) in [
+        (&["direct"][..], "o.test:25"),
+        (&["http://u:p@a.test", "http://b.test"], "a.test:80"),
+    ] {
+        let c = through(routes, &fake);
+        for _ in 0..2 {
+            assert!(matches!(
+                why(c.connect_blocking(&origin())),
+                Error::Unsupported(UnsupportedFeature::BlockingStream)
+            ));
+            assert_eq!(fake.dialled(), [first]);
+            assert!(heard.lock().unwrap().is_empty());
+        }
+        let tunnel = block_on(c.connect(&origin())).unwrap();
+        let error = tunnel.into_blocking().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        fake.dialled();
+    }
+}
+
+/// What a proxy says on one network is not held against it on another.
+#[test]
+fn another_network_begins_with_no_memory() {
+    let fake = Fake::new(|ask| match ask.host() {
+        "a.test" => fails(DialError::Unreachable(
+            io::ErrorKind::ConnectionRefused.into(),
+        )),
+        _ => open(Peer::new(REFUSED)),
+    });
+    let c = through(&["http://a.test", "http://u:p@b.test"], &fake);
+    let anew = || {
+        let network: Arc<dyn Network> = Arc::<Fake>::clone(&fake);
+        c.clone().with_network(network)
+    };
+    // The first is down and the second refuses the login. A clone knows it too: it has the
+    // second in front now, whose login it does not send.
+    let learn = |c: &ProxyConnector| {
+        assert!(matches!(
+            why(block_on(c.connect(&origin()))),
+            Error::AuthenticationRejected { remembered: false }
+        ));
+        assert_eq!(fake.dialled(), ["a.test:80", "b.test:80"]);
+        assert!(block_on(c.clone().check(&origin())).is_err());
+    };
+    let before = anew();
+    learn(&c);
+    // Neither one made before nor one made after knows any of it.
+    for other in [before, anew()] {
+        learn(&other);
+    }
+}
+
+/// A stream can hold what it took. What it holds of a TLS handshake when the time is up
+/// stays there.
+#[test]
+fn nothing_held_back_is_sent_too_late() {
+    struct Slow(Arc<AtomicUsize>);
+    impl AsyncRead for Slow {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+    }
+    impl AsyncWrite for Slow {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.0.fetch_add(1, SeqCst);
+            Poll::Pending
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::clone(&flushes);
+    let fake = Fake::new(move |_| {
+        let stream = Slow(Arc::clone(&asked));
+        Box::pin(async { Ok(NetworkStream::new(stream)) })
+    });
+    let clock = HandClock::new();
+    let second = Duration::from_secs(1);
+    let route = Route::Proxy(Proxy::parse("https://localhost").unwrap());
+    let c = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
+        .with_timeout(second)
+        .with_proxy_tls(support::identity(&[]).1)
+        .with_network(fake);
+    let target = origin();
+    let mut connect = Box::pin(c.connect(&target));
+    assert!(block_on(poll_once(&mut connect)).is_none());
+    let before = flushes.load(SeqCst);
+    assert!(before > 0);
+    clock.advance(second);
+    let error = why(block_on(poll_once(&mut connect)).unwrap());
+    assert!(matches!(error, Error::Timeout { .. }));
+    assert_eq!(flushes.load(SeqCst), before);
+}
+
+/// A network around that of the system, with real sockets.
+#[test]
+fn a_request_can_be_passed_on_to_the_system() {
+    struct Around;
+    impl Network for Around {
+        fn lookup(&self, ask: Lookup) -> Looking {
+            SystemNetwork.lookup(ask)
+        }
+        fn connect(&self, ask: Dial) -> Dialling {
+            Box::pin(async move {
+                assert!(ask.needs_socket());
+                futures_lite::future::yield_now().await;
+                SystemNetwork.connect(ask.clone()).await
+            })
+        }
+    }
+    let at = support::greeter();
+    let target = Target::new("x", &at.ip().to_string(), at.port()).unwrap();
+    let c = ProxyConnector::new(Resolver::routes(vec![Route::Direct]));
+    let mut tunnel = c
+        .with_network(Arc::new(Around))
+        .connect_blocking(&target)
+        .unwrap();
+    let mut hello = [0; 6];
+    io::Read::read_exact(&mut tunnel, &mut hello).unwrap();
+    assert_eq!(&hello, b"hello\n");
+    // It connects by name only for whoever does so itself.
+    let by_name = Fake::new(|ask| SystemNetwork.connect(ask));
+    let c = through(&["direct"], &by_name);
+    assert!(matches!(
+        why(block_on(c.connect(&origin()))),
+        Error::Dial {
+            source: DialError::Local(_),
+            ..
+        }
+    ));
+}

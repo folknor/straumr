@@ -364,6 +364,9 @@ pub enum UnsupportedFeature {
     /// A `LoginProvider` was asked for a scheme it does not offer.
     ProviderScheme,
     NtlmWithoutUnicode,
+    /// Blocking code needs a socket, and a [`Network`](crate::Network) gave a stream that
+    /// is none.
+    BlockingStream,
 }
 impl fmt::Display for UnsupportedFeature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -373,6 +376,7 @@ impl fmt::Display for UnsupportedFeature {
             Self::Ipv6ThroughSocks4 => "an IPv6 target through SOCKS 4",
             Self::ProviderScheme => "a login scheme the provider does not offer",
             Self::NtlmWithoutUnicode => "an NTLM proxy without Unicode",
+            Self::BlockingStream => "a stream without a socket for blocking code",
         })
     }
 }

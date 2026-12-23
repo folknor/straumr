@@ -72,6 +72,13 @@ let stream = ProxyConnector::default().connect_blocking(&target)?;
 `connect` gives the same as an async stream for any executor. With the
 `tokio` feature `connect_tokio` uses the sockets of the runtime.
 
+`ProxyConnector::with_network` takes a `Network`, which makes every lookup and every
+connection of the connector, also under an `HttpConnector`. It can hand out streams that are
+no sockets, so a test can run a configured connector against a proxy in memory: forwarding,
+CONNECT, logins, failover and all errors are those of the real one. What a `Resolver` does to
+find the routes does not go through it. Use `Resolver::routes` or `Resolver::explicit`, which
+ask nobody. `connect_blocking` takes only the sockets of `SystemNetwork`.
+
 | Feature | What it adds |
 | --- | --- |
 | `http-connector`, on by default | `HttpConnector`, for the client of straumr-http |
@@ -354,7 +361,9 @@ session (`Error::ProxyTlsSetup` and, under an HTTP client,
 `Error::OriginTlsSetup`, before the dial that it is for, as when the roots fail
 to load), a TLS handshake that fails here before the proxy sends
 anything, and a deadline that runs out while this side is still working, such
-as waiting for a login slot or verifying a certificate. An address that there
+as waiting for a login slot or verifying a certificate. A stream that a `Network` has
+opened is the way to the peer, though: what it waits for or fails with counts as the
+connection's doing. An address that there
 was no time left to try counts for nothing: a dial that the time cut short
 only marks a proxy as down once all its addresses were tried. Nor is a proxy
 marked that this host has no route to. A direct route is used only where the list

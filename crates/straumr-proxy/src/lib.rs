@@ -13,6 +13,7 @@ mod host;
 #[cfg(feature = "http-connector")]
 mod http;
 mod logins;
+mod network;
 mod pac;
 mod proxy;
 mod resolver;
@@ -44,6 +45,9 @@ pub use crate::error::{
 pub use crate::handshake::{Handshake, Limits, Step};
 #[cfg(feature = "http-connector")]
 pub use crate::http::HttpConnector;
+pub use crate::network::{
+    Dial, Dialling, Found, Looking, Lookup, Network, NetworkStream, SystemNetwork,
+};
 #[cfg(feature = "pac")]
 pub use crate::pac::PacScript;
 pub use crate::pac::parse_pac_result;
@@ -53,6 +57,8 @@ pub use crate::route::{ConnectError, FailedRoute, RouteTaken};
 pub use crate::system::{Origin, PacSource, SystemSettings};
 pub use crate::target::{Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
+/// Which sockets a [`Dial`] is for.
+pub use straumr_http::Driver;
 /// Whose failure an [`Error::Dial`] is.
 pub use straumr_http::socket::DialError;
 /// What a time limit or a clock given to this crate is made of.

@@ -3,6 +3,7 @@ use crate::{
     ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TargetScheme, TimeLimit,
     connector::Plan,
     forward::{Forward, Mode},
+    network::Means,
     route::Way,
 };
 use straumr_http::{
@@ -90,16 +91,13 @@ impl HttpConnector {
             session.await
         };
         let session = session.map_err(ConnectError::without_route)?;
-        let (tunnel, forward) = self
-            .routes
-            .open(
-                target,
-                request.address,
-                request.driver,
-                request.keepalive,
-                plan,
-            )
-            .await?;
+        let means = Means {
+            driver: request.driver,
+            keepalive: request.keepalive,
+            needs_socket: false,
+        };
+        let opened = self.routes.open(target, request.address, means, plan);
+        let (tunnel, forward) = opened.await?;
         let way = tunnel.way().clone();
         let tls_peer = tunnel.is_tls().then_some(TlsPeer::Proxy);
         if let Some(login) = forward {

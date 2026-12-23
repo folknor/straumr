@@ -1,14 +1,16 @@
 //! Takes a target through its routes to an open stream.
 use crate::{
-    ConnectError, ConnectStep, DialStep, DialTarget, Error, FailedRoute, Handshake, Limits,
-    LoginProvider, Proxy, Resolver, Result, Route, RouteTaken, Target, TimeLimit, TlsPolicy,
+    ConnectError, ConnectStep, DialStep, DialTarget, Error, FailedRoute, Found, Handshake, Limits,
+    LoginProvider, Network, NetworkStream, Proxy, Resolver, Result, Route, RouteTaken,
+    SystemNetwork, Target, TimeLimit, TlsPolicy,
     down::DownList,
     drive::{Line, Progress, poll_drive},
     forward::{Forward, Mode},
     host::bare,
     logins::{Logins, Permit},
+    network::{self, Dial, Lookup, Means, News, Term},
     route::Way,
-    socket::{DialError, Driver, Socket, Wait, Waits, dial, resolve},
+    socket::{DialError, Driver},
     tls::TlsStream,
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
@@ -30,8 +32,18 @@ type Connected<T> = std::result::Result<T, ConnectError>;
 /// Both lists keep the one clock they were made with. An attempt can be on
 /// any other, which nobody else could compare with.
 struct Shared {
+    clock: Arc<dyn Clock>,
     logins: Logins,
     down: DownList,
+}
+impl Shared {
+    fn new(clock: Arc<dyn Clock>) -> Arc<Self> {
+        Arc::new(Self {
+            logins: Logins::new(Arc::clone(&clock)),
+            down: DownList::new(Arc::clone(&clock)),
+            clock,
+        })
+    }
 }
 
 /// Opens connections along the routes a `Resolver` chooses. Clones share what
@@ -56,6 +68,7 @@ pub struct ProxyConnector {
     pub(crate) origin_tls: TlsPolicy,
     provider: Option<Arc<dyn LoginProvider>>,
     observer: Option<Arc<Observer>>,
+    network: Arc<dyn Network>,
     shared: Arc<Shared>,
 }
 impl fmt::Debug for ProxyConnector {
@@ -211,15 +224,20 @@ impl Attempt {
         Ok(())
     }
     /// A failed lookup or dial. One that ran out of time did so at the end of this
-    /// attempt.
+    /// attempt. It cannot have if there is time left: then a [`Network`] has given up for
+    /// a reason that it does not tell.
     fn undialled(&self, target: DialTarget, step: DialStep) -> impl Fn(DialError) -> Error {
-        move |source| match source {
-            DialError::Expired => self.timeout(),
-            source => Error::Dial {
+        move |source| {
+            let source = match source {
+                DialError::Expired if self.expired() => return self.timeout(),
+                DialError::Expired => DialError::Local(DialError::Expired.into()),
+                source => source,
+            };
+            Error::Dial {
                 target,
                 step,
                 source,
-            },
+            }
         }
     }
     /// Asked before more of a message is offered. What it waited on until now
@@ -237,13 +255,12 @@ impl Attempt {
     /// A wait that already is on the network goes on, whatever the time.
     fn network(&self) {
         if self.waiting.load(Relaxed) == Self::LOCAL {
-            let next = if self.expired() {
-                Self::LATE
-            } else {
-                Self::NETWORK
-            };
-            self.change(Self::LOCAL, next);
+            self.begun(self.expired());
         }
+    }
+    fn begun(&self, late: bool) {
+        let next = if late { Self::LATE } else { Self::NETWORK };
+        self.change(Self::LOCAL, next);
     }
     /// The first address of a dial was tried, or the last. The dial had found
     /// that it was not too late, and a second look could only contradict it.
@@ -253,42 +270,85 @@ impl Attempt {
         } else {
             Self::PARTIAL
         };
-        self.change(Self::LOCAL, next);
-        self.change(Self::PARTIAL, next);
+        if self.waiting.load(Relaxed) != Self::LATE {
+            self.waiting.store(next, Relaxed);
+        }
     }
-    /// A lookup's worker thread and the attempt never write at the same time:
-    /// the attempt waits for the worker.
+    /// Two threads never write at the same time: a [`Network`] is heard under the lock of
+    /// its [`Term`], and the attempt writes nothing itself during one.
     fn change(&self, from: u8, to: u8) {
         if self.waiting.load(Relaxed) == from {
             self.waiting.store(to, Relaxed);
         }
     }
     /// Has a lookup or a dial say what it waits on while it runs.
-    fn waits(self: &Arc<Self>) -> Waits {
+    fn term(self: &Arc<Self>) -> Term {
         let this = Arc::clone(self);
-        Waits::new(move |wait| match wait {
-            Wait::Local => this.local(),
-            Wait::Resolver => this.network(),
-            Wait::Peer { all_tried } => this.peer(all_tried),
+        Term::new(move |news| match news {
+            News::Here => this.local(),
+            News::Resolver { late } => this.begun(late),
+            News::Asked => this.peer(true),
+            News::Peer { all_tried } => this.peer(all_tried),
         })
+    }
+    /// The addresses of a host. None, unless one is needed, if the network connects by name.
+    async fn lookup(
+        self: &Arc<Self>,
+        network: &dyn Network,
+        target: DialTarget,
+        (host, port): (&str, u16),
+        needs_address: bool,
+    ) -> Result<Vec<SocketAddr>> {
+        let step = DialStep::Lookup;
+        self.start(ConnectStep::Dial(target, step))?;
+        let found = if network::is_known(host) {
+            network::known(host, port).await
+        } else {
+            let term = self.term();
+            let end = self.plan.end.clone();
+            let ask = Lookup::new(target, (host, port), needs_address, end, term.report());
+            network.lookup(ask).await
+        };
+        let list = match found {
+            Ok(Found::Addresses(list)) if list.is_empty() => {
+                Err(DialError::Unreachable(io::ErrorKind::NotFound.into()))
+            }
+            Ok(Found::Addresses(mut list)) => {
+                list.iter_mut().for_each(|address| address.set_port(port));
+                Ok(list)
+            }
+            Ok(Found::ByName) if needs_address => {
+                Err(DialError::Local(io::ErrorKind::InvalidData.into()))
+            }
+            Ok(Found::ByName) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        };
+        list.map_err(self.undialled(target, step))
     }
     /// Look the host up and connect to it.
     async fn dial(
         self: &Arc<Self>,
+        network: &dyn Network,
         target: DialTarget,
-        (host, port): (&str, u16),
-        reactor: Driver,
-        keepalive: Option<Duration>,
-    ) -> Result<Socket> {
-        let waits = self.waits();
-        let step = DialStep::Lookup;
-        self.start(ConnectStep::Dial(target, step))?;
-        let list = resolve(host, port, &waits).await;
-        let list = list.map_err(self.undialled(target, step))?;
+        peer: (&str, u16),
+        means: Means,
+    ) -> Result<NetworkStream> {
+        let list = self.lookup(network, target, peer, false).await?;
         let step = DialStep::Connect;
         self.start(ConnectStep::Dial(target, step))?;
-        let socket = dial(list, reactor, keepalive, &self.plan.end, &waits).await;
-        socket.map_err(self.undialled(target, step))
+        let term = self.term();
+        let end = self.plan.end.clone();
+        let ask = Dial::new(target, peer, list, means, end, term.report());
+        let stream = network.connect(ask).await;
+        drop(term);
+        let stream = stream.map_err(self.undialled(target, step))?;
+        if means.needs_socket && !stream.is_socket() {
+            // Now, and not once a proxy has heard the login.
+            return Err(Error::Unsupported(
+                crate::UnsupportedFeature::BlockingStream,
+            ));
+        }
+        Ok(stream)
     }
     /// An error with what it interrupted. The result of an operation that
     /// began too late is not used, whatever it was.
@@ -407,11 +467,20 @@ impl ProxyConnector {
             origin_tls: TlsPolicy::default(),
             provider: None,
             observer: None,
-            shared: Arc::new(Shared {
-                logins: Logins::new(Arc::clone(&lists)),
-                down: DownList::new(lists),
-            }),
+            network: Arc::new(SystemNetwork),
+            shared: Shared::new(lists),
         }
+    }
+    /// Make every lookup and every connection of this connector through `network`, also
+    /// under an [`HttpConnector`](crate::HttpConnector). See [`Network`] for what that
+    /// covers. What is known of refused logins and of proxies that are down begins anew,
+    /// since it was found out on another network.
+    ///
+    /// Under [`Self::connect_blocking`] only the sockets of [`SystemNetwork`] will do.
+    pub fn with_network(mut self, network: Arc<dyn Network>) -> Self {
+        self.network = network;
+        self.shared = Shared::new(Arc::clone(&self.shared.clock));
+        self
     }
     /// Supplies entropy for tunnel and forwarding Digest authentication.
     pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::tls::EntropySource>) -> Self {
@@ -521,7 +590,7 @@ impl ProxyConnector {
     /// Open a stream to the target on async-io sockets. It works under any
     /// executor. TLS to the origin is up to the caller.
     pub async fn connect(&self, target: &Target) -> std::result::Result<Tunnel, ConnectError> {
-        self.tunnel(target, Driver::Blocking).await
+        self.tunnel(target, Driver::Blocking, false).await
     }
     /// The same on sockets of the tokio runtime this is called in.
     #[cfg(feature = "tokio")]
@@ -529,25 +598,37 @@ impl ProxyConnector {
         &self,
         target: &Target,
     ) -> std::result::Result<Tunnel, ConnectError> {
-        self.tunnel(target, Driver::Tokio).await
+        self.tunnel(target, Driver::Tokio, false).await
     }
-    async fn tunnel(&self, target: &Target, reactor: Driver) -> Connected<Tunnel> {
-        let clock = self.clock.clone().unwrap_or_else(|| reactor.clock());
+    async fn tunnel(
+        &self,
+        target: &Target,
+        driver: Driver,
+        needs_socket: bool,
+    ) -> Connected<Tunnel> {
+        let clock = self.clock.clone().unwrap_or_else(|| driver.clock());
         let plan = Plan {
             end: Cutoff::after(clock, self.timeout),
             limit: TimeLimit::Connector,
             shared_out: false,
             mode: Mode::Tunnel,
         };
-        let opened = self.open(target, None, reactor, self.keepalive, plan);
+        let means = Means {
+            driver,
+            keepalive: self.keepalive,
+            needs_socket,
+        };
+        let opened = self.open(target, None, means, plan);
         self.report(target, opened.await.map(|(t, _)| t))
     }
-    /// The same for blocking code. The socket has no timeouts set.
+    /// The same for blocking code. The socket has no timeouts set. Fails with
+    /// [`UnsupportedFeature::BlockingStream`](crate::UnsupportedFeature::BlockingStream) if a
+    /// [`Network`] has given a stream of its own, which is told nothing.
     pub fn connect_blocking(
         &self,
         target: &Target,
     ) -> std::result::Result<BlockingTunnel, ConnectError> {
-        let tunnel = future::block_on(self.connect(target))?;
+        let tunnel = future::block_on(self.tunnel(target, Driver::Blocking, true))?;
         let way = tunnel.way.clone();
         let blocking = tunnel.into_blocking();
         self.report(target, blocking.map_err(|e| way.failed(Error::Io(e))))
@@ -575,8 +656,7 @@ impl ProxyConnector {
         &self,
         target: &Target,
         address: Option<SocketAddr>,
-        reactor: Driver,
-        keepalive: Option<Duration>,
+        means: Means,
         plan: Plan,
     ) -> Connected<Opened> {
         let lookup = self.resolver.lookup_async(target);
@@ -601,7 +681,7 @@ impl ProxyConnector {
                 let error = if whole { &plan } else { &share }.timeout(ConnectStep::Routes);
                 return Err(ConnectError::new(error, None, Arc::new(earlier)));
             }
-            let failure = match self.attempt(route, &asked, reactor, keepalive, share).await {
+            let failure = match self.attempt(route, &asked, means, share).await {
                 Ok((inner, forward)) => {
                     let way = Way {
                         route: route.into(),
@@ -641,8 +721,7 @@ impl ProxyConnector {
         &self,
         route: &Route,
         target: &Target,
-        reactor: Driver,
-        keepalive: Option<Duration>,
+        means: Means,
         plan: Plan,
     ) -> std::result::Result<Reached, Failure> {
         let (limit, mode) = (plan.limit, plan.mode);
@@ -650,10 +729,9 @@ impl ProxyConnector {
         let Route::Proxy(proxy) = route else {
             let work = async {
                 let peer = (&*target.host(), target.port);
-                let socket = current
-                    .dial(DialTarget::Origin, peer, reactor, keepalive)
-                    .await?;
-                Ok((Inner::Tcp(socket), None))
+                let network = self.network.as_ref();
+                let stream = current.dial(network, DialTarget::Origin, peer, means);
+                Ok((Inner::Plain(stream.await?), None))
             };
             return current
                 .run(work)
@@ -666,7 +744,7 @@ impl ProxyConnector {
             reach: Arc::default(),
             refusal: None,
         };
-        let work = self.via_proxy(proxy, target, reactor, keepalive, mode, &mut seen);
+        let work = self.via_proxy(proxy, target, means, mode, &mut seen);
         match current.run(work).await {
             Ok(opened) => {
                 self.shared.down.recovered(proxy);
@@ -691,8 +769,7 @@ impl ProxyConnector {
         &self,
         proxy: &Proxy,
         target: &Target,
-        reactor: Driver,
-        keepalive: Option<Duration>,
+        means: Means,
         mode: Mode,
         seen: &mut AttemptProgress,
     ) -> Result<Reached> {
@@ -700,16 +777,15 @@ impl ProxyConnector {
         attempt.start(ConnectStep::Login)?;
         let provider = crate::auth::provider_for(proxy, self.provider.clone());
         if let Some(forward) = mode.prepare(self, proxy, provider.as_ref()).await? {
-            let io = self.reach(proxy, reactor, keepalive, seen).await?;
+            let io = self.reach(proxy, means, seen).await?;
             return Ok((io, Some(forward)));
         }
         let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let v4 = proxy.scheme == crate::Scheme::Socks4;
-            let lookup = DialStep::Lookup;
-            attempt.start(ConnectStep::Dial(DialTarget::Origin, lookup))?;
-            let list = resolve(&bare(&target.host), target.port, &attempt.waits())
-                .await
-                .map_err(attempt.undialled(DialTarget::Origin, lookup))?;
+            let peer = (&*bare(&target.host), target.port);
+            let list = attempt
+                .lookup(self.network.as_ref(), DialTarget::Origin, peer, true)
+                .await?;
             attempt.start(ConnectStep::Login)?;
             let list: Vec<_> = list
                 .into_iter()
@@ -756,7 +832,7 @@ impl ProxyConnector {
                 Arc::clone(&nonces),
             )?;
             let result = loop {
-                let mut tunnel = self.reach(proxy, reactor, keepalive, seen).await?;
+                let mut tunnel = self.reach(proxy, means, seen).await?;
                 match negotiate(&mut tunnel, &mut handshake, seen, &mut permit, || {
                     self.admit(proxy)
                 })
@@ -785,13 +861,7 @@ impl ProxyConnector {
         Err(Error::Invalid(crate::InvalidInput::TargetHost))
     }
     /// A stream to the proxy itself.
-    async fn reach(
-        &self,
-        proxy: &Proxy,
-        reactor: Driver,
-        keepalive: Option<Duration>,
-        seen: &AttemptProgress,
-    ) -> Result<Inner> {
+    async fn reach(&self, proxy: &Proxy, means: Means, seen: &AttemptProgress) -> Result<Inner> {
         let host = bare(&proxy.host);
         let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
         // Built before the proxy is dialled, so a TLS setting that cannot be
@@ -807,12 +877,13 @@ impl ProxyConnector {
         };
         attempt.start(ConnectStep::Dial(DialTarget::Proxy, DialStep::Lookup))?;
         seen.reach.advance(Reach::Dialing);
+        let (network, peer) = (self.network.as_ref(), (&*host, proxy.port));
         let socket = attempt
-            .dial(DialTarget::Proxy, (&host, proxy.port), reactor, keepalive)
+            .dial(network, DialTarget::Proxy, peer, means)
             .await?;
         let Some(session) = session else {
             seen.reach.advance(Reach::ProxyReady);
-            return Ok(Inner::Tcp(socket));
+            return Ok(Inner::Plain(socket));
         };
         attempt.start(ConnectStep::ProxyTls)?;
         let socket = Heard {
@@ -1014,12 +1085,18 @@ fn fault(e: &io::Error) -> crate::ProxyTlsFault {
 /// before any byte arrives (a worker thread, the engine), and only the
 /// transport's failures may fall through to the next route.
 struct Heard {
-    socket: Socket,
+    socket: NetworkStream,
     first_byte: Option<Arc<ProgressMark>>,
     /// Set until the handshake ends.
     handshake: Option<Arc<Attempt>>,
 }
 impl Heard {
+    /// A handshake is polled once more after its time is up, to see whether the
+    /// proxy has answered, but sends nothing more. The timer that ended it is
+    /// polled next, so nobody has to be woken.
+    fn is_late(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|a| a.expired())
+    }
     fn observe<T>(&self, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         let Some(attempt) = &self.handshake else {
             return poll;
@@ -1062,14 +1139,7 @@ impl AsyncWrite for Heard {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // A handshake is polled once more after its time is up, to see whether the
-        // proxy has answered, but sends nothing more. The timer that ended it is
-        // polled next, so nobody has to be woken.
-        if this
-            .handshake
-            .as_ref()
-            .is_some_and(|attempt| attempt.expired())
-        {
+        if this.is_late() {
             return Poll::Pending;
         }
         let written = match Pin::new(&mut this.socket).poll_write(cx, buf) {
@@ -1084,6 +1154,10 @@ impl AsyncWrite for Heard {
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // A stream can still hold what it took.
+        if this.is_late() {
+            return Poll::Pending;
+        }
         match Pin::new(&mut this.socket).poll_flush(cx) {
             // The driver flushes on every poll, with nothing written too. That
             // does not end the wait for the proxy's answer.
@@ -1099,7 +1173,7 @@ impl AsyncWrite for Heard {
 }
 
 enum Inner {
-    Tcp(Socket),
+    Plain(NetworkStream),
     Tls(Box<TlsStream<Heard>>),
 }
 /// An open stream to a target, direct or through a proxy. It implements the
@@ -1136,11 +1210,12 @@ impl Tunnel {
     pub fn earlier(&self) -> &[FailedRoute] {
         &self.way.earlier
     }
-    /// Hand an idle stream to blocking code.
+    /// Hand an idle stream to blocking code. One that a [`Network`] made of anything but a
+    /// socket gives `ErrorKind::Unsupported`.
     pub fn into_blocking(self) -> io::Result<BlockingTunnel> {
         let way = self.way;
         let stream = match self.inner {
-            Inner::Tcp(socket) => Blocking::Tcp(Timed(socket.into_std()?)),
+            Inner::Plain(socket) => Blocking::Tcp(Timed(socket.into_std()?)),
             Inner::Tls(tls) => {
                 let (socket, conn, rest) = tls.into_parts()?;
                 Blocking::Tls {
@@ -1162,7 +1237,7 @@ impl AsyncRead for Inner {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -1174,19 +1249,19 @@ impl AsyncWrite for Inner {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s).poll_flush(cx),
         }
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_close(cx),
+            Self::Plain(s) => Pin::new(s).poll_close(cx),
             Self::Tls(s) => Pin::new(s).poll_close(cx),
         }
     }
@@ -1761,13 +1836,23 @@ mod tests {
     /// it was in is kept.
     #[test]
     fn a_dial_without_time_is_a_timeout() {
-        let clock = Arc::new(straumr_http::SystemClock);
-        let attempt = attempt_until(Cutoff::after(clock, Duration::from_secs(60)));
+        let minute = Duration::from_secs(60);
         for target in [DialTarget::Proxy, DialTarget::Origin] {
+            let clock = straumr_test_support::HandClock::new();
+            let attempt = attempt_until(Cutoff::after(clock.handle(), minute));
             let expected = ConnectStep::Dial(target, DialStep::Connect);
             attempt.start(expected).unwrap();
-            let error = attempt.undialled(target, DialStep::Connect)(DialError::Expired);
-            assert!(matches!(error, Error::Timeout { step, .. } if step == expected));
+            let expired = || attempt.undialled(target, DialStep::Connect)(DialError::Expired);
+            // Whoever says so while there is time left has some other trouble.
+            assert!(matches!(
+                expired(),
+                Error::Dial {
+                    source: DialError::Local(_),
+                    ..
+                }
+            ));
+            clock.advance(minute);
+            assert!(matches!(expired(), Error::Timeout { step, .. } if step == expected));
         }
     }
 
