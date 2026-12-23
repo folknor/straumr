@@ -49,19 +49,41 @@ at once without losing the answer in the usual case, or whether the server asks 
 `received_close_notify` beside the read, for which its generic socket has no way now. If the wait is to stay, the
 documentation of `TlsStream` and `OnDisconnect` should say so. From reading, not reproduced.
 
-## STR-877 - An `RngCore` need not say that it can fail
+## STR-877 - An `EntropySource` need not say that it can fail
 
-In `straumr-tls/src/rng/mod.rs` the method that an implementor has to write is `fill_bytes`, which
-cannot fail. `try_fill_bytes` has a default body that calls it and returns `Ok(())`. The generators and
-signers draw through `try_fill_bytes`, so as to report a source that fails as an `RngError`. Somebody
-who implements the trait for such a source and writes only what the compiler asks for can panic or
-give bad bytes, and the documentation does not say which of the two is called. Every source in the
-production code here has both methods, so this is about implementors outside. Move: require
-`try_fill_bytes`, and make `fill_bytes` from it, with a panic on failure as `OsRng` has. Then a few
-sources in the tests that have only `fill_bytes` change too: in `ec/boxed.rs`, `rng/nist_kat.rs`,
-`bignum/prime.rs` and `tls/conn/server.rs`. `next_u32` and `next_u64` draw through the
-infallible one and need a look. It breaks implementors, so it is cheapest before the first release.
-From reading.
+In `straumr-tls/src/tls/config.rs` the method of `EntropySource` that an implementor has to write is
+`fill`, which cannot fail. `try_fill` has a default body that calls it and returns `Ok(())`. TLS, on both
+sides and in `LocalSigner`, and the Digest and NTLM logins of straumr-proxy draw through
+`try_fill`, and nothing in a library calls `fill`. Somebody who implements the trait for a source that can fail,
+such as a TPM or an HSM, and writes only what the compiler asks for, can panic or give bad bytes. Move:
+delete `fill` and require `try_fill`, as `RngCore` has only `try_fill_bytes`, and say in its
+documentation what that one says. Two sources have only `fill`: `Prepared` in
+`straumr-proxy/tests/tunnel.rs`, whose crate somebody else was changing when `RngCore` was done, and
+`Fixed` in `devtools/fuzz/src/pq.rs`. Those in the tests of straumr-tls have both, and lose a `fill` that
+mostly just panics. It breaks implementors, so it is cheapest before the first release.
+
+## STR-881 - A name read from a certificate is not the same name when it is used to issue
+
+`DistinguishedName` in `straumr-tls/src/x509/name.rs` holds five attributes, the last value of each.
+`Certificate::subject()`, `CertificateRevocationList::issuer()` and `CertificationRequest::subject()`
+return it. Everything that issues takes it for the issuer and encodes it anew: `Certificate::issue*`
+and `prepare` (`x509/cert/build.rs`) and `CrlBuilder::new` (`x509/crl.rs`). So `ca.subject()`, given
+as the issuer, is another name than the CA's own if that has any other attribute (L, ST, DC, serialNumber),
+two of one kind, another order, or several attributes in one RDN. The string types are lost as well:
+O, OU and CN are always written as UTF8String, so a CA with a PrintableString there is enough.
+The anchors are looked up by the bytes of the subject (`anchors_with_subject` in
+`tls/pki/store.rs`), so such a certificate does not chain to its CA. A CRL is looked up by a normalized name
+(`name_key`), which forgives the string type but not a missing attribute: the store then has no CRL
+for that CA. Nothing says so when issuing. The README says of the view that it leaves
+attributes out, but only for reviewing a request.
+
+The same type is behind a second gap. `issue_from_csr` copies the complete subject of the request, and its
+documentation tells the caller to authorize every attribute, those outside the view included. There
+is no public way to list them: `CertificationRequest::subject_der` is `pub(super)`.
+
+Move: a name type that keeps the DER and lists its RDNs and attributes, returned by the readers and
+taken by the builders, with `DistinguishedName` as the view of it and as a way to make one. It
+changes public signatures, so it is cheapest before the first release. From reading, not run.
 
 ## HTTP
 
@@ -109,6 +131,64 @@ in it. Open: whether that is safe. Either error can mean that somebody else has 
 or put another in its place, although the caller has to rule that out. If the reset stays, the
 documentation of `UploadCheckpoint` and `invalidates_checkpoint` should say what it means for an exclusive upload. From
 reading.
+
+## STR-882 - On Tokio a process can be left running after `Error::Spawn`
+
+`from_process` in `straumr-sftp/src/driver/tokio.rs` starts the process with Tokio's `Command::spawn`
+and `kill_on_drop(true)`. Tokio (1.55.0) starts it with the standard library first, and only then
+registers its pipes and, on Unix, the wait for its end (`build_child` in its `process/unix/mod.rs`
+and `process/windows.rs`). The guard that kills on drop is made after that. If a registration fails, for
+which it takes something like no file descriptors left, Tokio on Unix leaves the process to its queue of
+orphans, which reaps it but does not kill it, and on Windows it just lets go of it. The caller gets
+`Error::Spawn`, and a process that does not end when its pipes close runs on. The blocking
+driver owns its child before anything else can fail. Move: spawn with the standard library here too, own the
+child at once, and adapt the pipes afterwards. Open: how to wait for its end then, since Tokio's `Child` comes only from
+Tokio's own spawn. From reading, not reproduced.
+
+## STR-883 - On Windows the end of a process can lock up an executor that polls inside `wake`
+
+The driver in `straumr-sftp/src/driver/tokio.rs` polls Tokio's `child.wait()` in the task of the
+caller (`poll_failure` and `poll_close`). On Windows Tokio (1.55.0, `process/windows.rs`) waits with
+`RegisterWaitForSingleObject`, and the callback of that sends on a oneshot channel, which wakes the
+task. If the executor polls the task right there, the wait is over and Tokio drops it, with a call to
+`UnregisterWaitEx` that waits for running callbacks to finish. It is inside that callback, so it
+waits for itself. Tokio's own executor never polls inside `wake`, so it takes another one inside an entered
+Tokio runtime, as in STR-795, which is about another library. The test
+`an_executor_that_polls_while_it_is_woken_gets_the_last_words` in `tests/tokio.rs` has such an
+executor and runs on Unix only. The fault is Tokio's and has not been reported there. Here the driver could
+wait for the process in a task on the runtime, as `Pipes::stop` does for reaping, and hear of the end from that. First: run
+that test's case on Windows. From reading, not reproduced.
+
+## Server
+
+## STR-884 - The outbox of a parked session asks the application's clock under its lock
+
+`record`, `room`, `push` and `advance` in `straumr-server/src/web/outbox.rs` call the configured
+monotonic clock while they hold the lock of the outbox. The head of the module names that as its one
+exception, but `Clocks` in `clock.rs`, where the application would look, says nothing about what a clock
+may not do. A clock that comes back to the same outbox waits for itself. It can get there by
+`Stream::set_write_timeout` on a stream that the session shares with it, by a mutex of the application's that
+another thread holds while it uses the stream, or by a stop that drops the waiting pump of this
+outbox on this thread, for which the poller has to be finished and no thread to be had. A plain stop
+from the clock is harmless. The poller and the registry of the listener sample the clock before
+they lock. Doing so here needs thought: `advance` judges the peer's time only after it has offered the socket the
+queue, and the first failure is recorded under the lock that found it. If it stays, `Clocks` should say that a
+clock must not touch a connection or wait for anything. From reading, not reproduced.
+
+## STR-885 - An expired budget of one connection can pass for that of another
+
+`Expired` in `straumr-server/src/time.rs` marks an error as a budget of the server's own that ran out, and
+`exchange::phase_timeout` goes by it alone. The type is private, but errors that carry it reach the
+application: a read timeout of an upgraded `web::blocking::Stream` keeps it (`for_application`), and
+so does a `ConnectionError` made into an `io::Error`. If a stream of the caller's, given to one
+of the `serve_connection` functions or returned by the accept hook of `tcp_with`, returns such an error from
+its own read, the server takes it for its own timeout. A half-sent head is answered with a 408, and an upload is a
+`BodyError::Timeout`, although the stream has failed and no budget here was up. It takes an
+application that passes the error of one connection on through the stream of another, such as a tunnel
+over an upgraded connection. Move: take the mark off, or wrap the error, where a read of the
+stream returns it, in `Conn::read_unless` (`blocking/transport.rs`) and `Inlet::poll_stream`
+(`web/runtime.rs`). The crate's own TLS and outbox streams give marked errors of their own on purpose and
+must keep them. From reading, not reproduced.
 
 ## Channels, locks and wakes
 

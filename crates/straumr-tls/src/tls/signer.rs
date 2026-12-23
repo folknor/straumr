@@ -321,7 +321,7 @@ impl std::os::fd::AsFd for Readiness {
 #[cfg(unix)]
 mod sys {
     //! Minimal direct `poll(2)` binding. Declared inline rather than via a
-    //! foreign crate, matching the `arc4random_buf` extern in `crate::rng`. The
+    //! foreign crate, matching the `getentropy` extern in `crate::rng`. The
     //! `#![allow(unsafe_code)]` scope is local - the rest of the module stays
     //! safe.
     #![allow(unsafe_code)]
@@ -413,10 +413,6 @@ impl HandshakeSigner for LocalSigner {
         // EntropySource requires a cryptographically secure source.
         impl crate::rng::CryptoRng for Source<'_> {}
         impl crate::rng::RngCore for Source<'_> {
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
-                self.0.fill(dest);
-            }
-
             fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
                 self.0.try_fill(dest)
             }

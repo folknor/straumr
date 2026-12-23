@@ -253,9 +253,6 @@ mod tests {
         }
     }
     impl RngCore for Source {
-        fn fill_bytes(&mut self, _: &mut [u8]) {
-            panic!("generation must use the fallible interface");
-        }
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
             self.asked.push(dest.len());
             if self.good > 0 {

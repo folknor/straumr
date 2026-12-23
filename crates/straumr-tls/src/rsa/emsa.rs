@@ -699,7 +699,7 @@ mod tests {
 
             // By hand.
             let mut salt = alloc::vec![0u8; s_len];
-            drbg().fill_bytes(&mut salt);
+            drbg().try_fill_bytes(&mut salt).unwrap();
             let mut m_hash = alloc::vec![0u8; h_len];
             X::xof(msg, &mut m_hash);
             let mut h = alloc::vec![0u8; h_len];

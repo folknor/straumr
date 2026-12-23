@@ -310,7 +310,9 @@ fn mlkem1024_checked_imports() {
         let value = if i == 1023 {
             3328
         } else {
-            rng.next_u32() as u16 & 4095
+            let mut drawn = [0; 4];
+            rng.try_fill_bytes(&mut drawn).unwrap();
+            u16::from_le_bytes([drawn[0], drawn[1]]) & 4095
         };
         let offset = i * 12 / 8;
         let shift = i % 2 * 4;
@@ -349,9 +351,6 @@ fn mlkem1024_rng_errors() {
     struct FailAfter(usize);
     impl CryptoRng for FailAfter {}
     impl RngCore for FailAfter {
-        fn fill_bytes(&mut self, _: &mut [u8]) {
-            panic!("must use fallible draw")
-        }
         fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
             out.fill(0x55);
             self.0 = self.0.checked_sub(1).ok_or(RngError::Unavailable)?;

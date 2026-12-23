@@ -356,12 +356,12 @@ mod tests {
         us[8] = BASE_POINT;
         let mut rng = HmacDrbg::<Sha256>::new(b"x25519-ifma-differential", b"nonce", &[]);
         for u in &mut us[9..] {
-            rng.fill_bytes(u);
+            rng.try_fill_bytes(u).unwrap();
         }
         let mut ks = [[0u8; 32]; 24];
         ks[1] = [0xff; 32];
         for k in &mut ks[2..] {
-            rng.fill_bytes(k);
+            rng.try_fill_bytes(k).unwrap();
         }
         for u in &us {
             let mut ub = *u;

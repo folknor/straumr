@@ -668,9 +668,6 @@ mod tests {
         struct FailsAfter(usize);
         impl CryptoRng for FailsAfter {}
         impl RngCore for FailsAfter {
-            fn fill_bytes(&mut self, _: &mut [u8]) {
-                panic!("encryption must use the fallible interface");
-            }
             fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
                 if self.0 == 0 {
                     dest[0] = 1;

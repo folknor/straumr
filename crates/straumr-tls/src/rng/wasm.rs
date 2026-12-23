@@ -85,10 +85,6 @@ mod backend {
 }
 
 impl RngCore for OsRng {
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.try_fill_bytes(dest).expect("host entropy failed");
-    }
-
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), super::RngError> {
         backend::fill(dest)
     }

@@ -140,9 +140,6 @@ fn entropy_failure() {
     struct Fail;
     impl CryptoRng for Fail {}
     impl RngCore for Fail {
-        fn fill_bytes(&mut self, _: &mut [u8]) {
-            panic!()
-        }
         fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
             out[0] = 1;
             Err(RngError::Unavailable)
@@ -229,8 +226,9 @@ fn openssl() {
     struct OneDraw(Option<[u8; 32]>);
     impl CryptoRng for OneDraw {}
     impl RngCore for OneDraw {
-        fn fill_bytes(&mut self, out: &mut [u8]) {
+        fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
             out.copy_from_slice(&self.0.take().expect("exactly one draw"));
+            Ok(())
         }
     }
     let dir = Scratch::new("mldsa");

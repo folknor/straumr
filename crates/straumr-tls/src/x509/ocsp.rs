@@ -2801,10 +2801,6 @@ mod tests {
         struct Interrupted;
         impl CryptoRng for Interrupted {}
         impl RngCore for Interrupted {
-            fn fill_bytes(&mut self, _: &mut [u8]) {
-                panic!("infallible draw");
-            }
-
             fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
                 dest[0] = 42;
                 Err(RngError::Unavailable)

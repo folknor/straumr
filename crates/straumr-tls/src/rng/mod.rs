@@ -106,31 +106,17 @@ impl core::fmt::Display for RngError {
 impl core::error::Error for RngError {}
 
 /// A source of random bytes.
+///
+/// There is one way to draw, and it can fail, so a source that fails has to say
+/// so. Whoever has no use for the error unwraps it.
 pub trait RngCore {
-    /// Fills `dest` entirely with random bytes.
-    fn fill_bytes(&mut self, dest: &mut [u8]);
-
-    /// Fills the entire buffer or reports a failure. Discard the buffer on error.
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
-
-    /// Returns the next random `u32` (little-endian from [`Self::fill_bytes`]).
-    #[inline]
-    fn next_u32(&mut self) -> u32 {
-        let mut b = [0u8; 4];
-        self.fill_bytes(&mut b);
-        u32::from_le_bytes(b)
-    }
-
-    /// Returns the next random `u64` (little-endian from [`Self::fill_bytes`]).
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        let mut b = [0u8; 8];
-        self.fill_bytes(&mut b);
-        u64::from_le_bytes(b)
-    }
+    /// Fills all of `dest` with random bytes.
+    ///
+    /// An implementation returns `Ok` only once every byte is written. If it
+    /// cannot do that, it returns an error, and does not panic or pass off
+    /// other bytes as random. After an error `dest` can hold anything, and the
+    /// caller discards it.
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError>;
 }
 
 /// Marker for generators that are cryptographically secure - suitable for keys,
@@ -144,20 +130,8 @@ pub trait CryptoRng {}
 // used anywhere an `R: RngCore` is expected by value. Generic primitives in the
 // crate take a sized RNG, including a mutable reference to a trait object.
 impl<R: RngCore + ?Sized> RngCore for &mut R {
-    #[inline]
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        (**self).fill_bytes(dest);
-    }
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
         (**self).try_fill_bytes(dest)
-    }
-    #[inline]
-    fn next_u32(&mut self) -> u32 {
-        (**self).next_u32()
-    }
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        (**self).next_u64()
     }
 }
 
@@ -233,10 +207,6 @@ mod os_apple {
 
 #[cfg(unix)]
 impl RngCore for OsRng {
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.try_fill_bytes(dest).expect("OS entropy failed");
-    }
-
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
         if dest.is_empty() {
             return Ok(());
@@ -339,10 +309,6 @@ mod os_windows {
     pub struct OsRng;
 
     impl RngCore for OsRng {
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            self.try_fill_bytes(dest).expect("OS entropy failed");
-        }
-
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
             if dest.is_empty() {
                 return Ok(());
@@ -370,11 +336,31 @@ mod tests {
         let mut rng = OsRng;
         let mut a = [0u8; 32];
         let mut b = [0u8; 32];
-        rng.fill_bytes(&mut a);
-        rng.fill_bytes(&mut b);
+        rng.try_fill_bytes(&mut a).unwrap();
+        rng.try_fill_bytes(&mut b).unwrap();
         // Astronomically unlikely to be all-zero or identical.
         assert_ne!(a, [0u8; 32]);
         assert_ne!(a, b);
+    }
+
+    /// What a source says reaches a generic caller through a trait object.
+    #[test]
+    fn a_borrowed_source_passes_its_error_on() {
+        struct Dry(usize);
+        impl RngCore for Dry {
+            fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
+                self.0 += 1;
+                Err(RngError::Os(5))
+            }
+        }
+        fn draw<R: RngCore>(mut source: R) -> Result<(), RngError> {
+            source.try_fill_bytes(&mut [0; 4])
+        }
+
+        let mut dry = Dry(0);
+        let source: &mut dyn RngCore = &mut dry;
+        assert_eq!(draw(source), Err(RngError::Os(5)));
+        assert_eq!(dry.0, 1);
     }
 
     /// The fallback device is not opened until the waiting one has given a

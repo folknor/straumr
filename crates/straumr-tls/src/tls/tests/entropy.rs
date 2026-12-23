@@ -123,15 +123,22 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
 }
 
 /// A caller-supplied [`EntropySource`] (here an HMAC-DRBG behind a mutex)
-/// must feed every server-side random draw - server random, ephemeral
-/// (EC)DHE key, signature salts - so a full TLS 1.3 handshake completes
-/// with `rng` set instead of the default `OsRng`.
+/// feeds the server in place of the default `OsRng`: its random is the first
+/// thing drawn, and the handshake completes.
 #[test]
 fn server_drives_handshake_from_injected_entropy_source() {
     struct DrbgSource(std::sync::Mutex<HmacDrbg<Sha256>>);
     impl EntropySource for DrbgSource {
         fn fill(&self, dest: &mut [u8]) {
-            self.0.lock().unwrap().fill_bytes(dest);
+            self.try_fill(dest).unwrap();
+        }
+
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "a poisoned lock is a bug of the test"
+        )]
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+            self.0.lock().unwrap().try_fill_bytes(dest)
         }
     }
 
@@ -152,9 +159,10 @@ fn server_drives_handshake_from_injected_entropy_source() {
     )
     .unwrap();
 
-    let source: alloc::sync::Arc<dyn EntropySource> = alloc::sync::Arc::new(DrbgSource(
-        std::sync::Mutex::new(HmacDrbg::<Sha256>::new(b"entropy-source", b"nonce", &[])),
-    ));
+    let mut drbg = HmacDrbg::<Sha256>::new(b"entropy-source", b"nonce", &[]);
+    let source = Arc::new(DrbgSource(std::sync::Mutex::new(drbg.clone())));
+    let mut server_random = [0; 32];
+    drbg.try_fill_bytes(&mut server_random).unwrap();
     let server_cfg = ServerConfig::builder(
         ServerPolicy::public(),
         Identity::new(
@@ -177,6 +185,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
+    let mut sent = alloc::vec::Vec::new();
     // Pump client <-> server until both sides finish (TLS 1.3 is 1-RTT, so
     // a handful of iterations is plenty).
     for _ in 0..16 {
@@ -192,6 +201,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
             if out.is_empty() {
                 break;
             }
+            sent.extend_from_slice(&out);
             client.feed(&out).unwrap();
         }
         if client.is_handshake_complete() && server.is_handshake_complete() {
@@ -202,4 +212,8 @@ fn server_drives_handshake_from_injected_entropy_source() {
         client.is_handshake_complete() && server.is_handshake_complete(),
         "TLS 1.3 handshake must complete using the injected EntropySource"
     );
+    // A HelloRetryRequest has a fixed value in the place of the random.
+    assert!(!server.hello_retry_request_used());
+    // After the record header, the handshake header and the legacy version.
+    assert_eq!(sent[11..43], server_random);
 }

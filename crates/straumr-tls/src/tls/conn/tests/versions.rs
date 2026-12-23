@@ -15,7 +15,7 @@ fn tls12_server_writes_downgrade_sentinel() {
     // A version-spanning offer must actually permit TLS 1.2.
     let mut crng = HmacDrbg::<Sha256>::new(b"dg-sentinel-c", b"nonce", &[]);
     let mut random = [0u8; 32];
-    crng.fill_bytes(&mut random);
+    crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
         legacy_version: 0x0303,
         random,
@@ -72,7 +72,7 @@ fn tls12_server_echoes_renegotiation_info_for_the_scsv() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"scsv-echo-c", b"nonce", &[]);
     let mut random = [0u8; 32];
-    crng.fill_bytes(&mut random);
+    crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
         legacy_version: 0x0303,
         random,

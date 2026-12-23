@@ -49,10 +49,6 @@ impl ConfigRng {
 }
 
 impl RngCore for ConfigRng {
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.0.fill(dest);
-    }
-
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
         self.0.try_fill(dest).inspect_err(|_| {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);

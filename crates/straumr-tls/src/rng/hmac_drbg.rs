@@ -233,18 +233,8 @@ pub(crate) fn rfc6979<D: Digest, T>(
 impl<D: Digest> crate::zeroize::ZeroizeOnDrop for HmacDrbg<D> {}
 
 impl<D: Digest> RngCore for HmacDrbg<D> {
-    /// The trait's infallible draw, which like every [`RngCore`] source
-    /// panics when it cannot deliver: here, past the reseed interval.
-    /// [`try_fill_bytes`](RngCore::try_fill_bytes) reports it instead.
-    #[inline]
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.generate(dest, &[]).expect(
-            "HMAC-DRBG reseed interval exceeded (SP 800-90A §10.1.2.4); call reseed() first",
-        );
-    }
-
-    /// The fallible draw: an exhausted reseed interval is
-    /// [`RngError::ReseedRequired`].
+    /// [`generate`](HmacDrbg::generate) without additional input. An
+    /// exhausted reseed interval is [`RngError::ReseedRequired`].
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
         self.generate(dest, &[])
     }
@@ -408,7 +398,7 @@ mod tests {
         let mk = |seed: &[u8]| {
             let mut d = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
             let mut o = [0u8; 48];
-            d.fill_bytes(&mut o);
+            d.try_fill_bytes(&mut o).unwrap();
             o
         };
         assert_eq!(mk(b"seed-a"), mk(b"seed-a"));
@@ -424,8 +414,8 @@ mod tests {
         let mut b = HmacDrbg::<Sha256>::new(b"entropy-source", b"nonce", &[]);
         let mut whole = [0u8; 100];
         let mut whole2 = [0u8; 100];
-        a.fill_bytes(&mut whole);
-        b.fill_bytes(&mut whole2);
+        a.try_fill_bytes(&mut whole).unwrap();
+        b.try_fill_bytes(&mut whole2).unwrap();
         assert_ne!(whole, [0u8; 100]);
         assert_eq!(whole, whole2);
     }
@@ -436,8 +426,8 @@ mod tests {
         let mut b = HmacDrbg::<Sha256>::new(b"seed", b"nonce", &[]);
         b.reseed(b"more-entropy", &[]);
         let (mut x, mut y) = ([0u8; 32], [0u8; 32]);
-        a.fill_bytes(&mut x);
-        b.fill_bytes(&mut y);
+        a.try_fill_bytes(&mut x).unwrap();
+        b.try_fill_bytes(&mut y).unwrap();
         assert_ne!(x, y);
     }
 
@@ -577,7 +567,7 @@ mod tests {
         // itself cannot be observed once the memory is freed.
         let mut d = HmacDrbg::<Sha256>::new(b"entropy", b"nonce", b"pers");
         let mut o = [0u8; 32];
-        d.fill_bytes(&mut o);
+        d.try_fill_bytes(&mut o).unwrap();
         drop(d);
     }
 }

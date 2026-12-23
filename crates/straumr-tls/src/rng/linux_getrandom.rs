@@ -1,6 +1,6 @@
 //! Linux `getrandom(2)` via raw syscall - no `libc` dependency.
 //!
-//! On a supported Linux architecture, [`OsRng::fill_bytes`](super::OsRng) prefers
+//! On a supported Linux architecture, [`OsRng`](super::OsRng) prefers
 //! `getrandom(2)` over reading `/dev/urandom`. The two relevant differences
 //! versus `/dev/urandom`:
 //!

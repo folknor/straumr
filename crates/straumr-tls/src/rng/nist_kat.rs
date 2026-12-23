@@ -10,7 +10,7 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::{CryptoRng, RngCore};
+use super::{CryptoRng, RngCore, RngError};
 use crate::cipher::{Aes256, AesKey};
 
 /// NIST PQC KAT deterministic generator (AES-256 CTR_DRBG, no derivation
@@ -63,7 +63,7 @@ impl RngCore for NistKatDrbg {
     /// `randombytes(x, xlen)`: one call = one generate + update, so callers
     /// must request bytes in exactly the same call pattern as the reference
     /// implementation to reproduce its outputs.
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
         let aes = AesKey::from(Aes256::new(&crate::Zeroizing::new(self.key)));
         for chunk in dest.chunks_mut(16) {
             self.increment_v();
@@ -72,6 +72,7 @@ impl RngCore for NistKatDrbg {
             chunk.copy_from_slice(&block[..chunk.len()]);
         }
         self.update(None);
+        Ok(())
     }
 }
 
@@ -91,7 +92,7 @@ mod tests {
         }
         let mut drbg = NistKatDrbg::new(&entropy);
         let mut seed0 = [0u8; 48];
-        drbg.fill_bytes(&mut seed0);
+        drbg.try_fill_bytes(&mut seed0).unwrap();
         let expected: [u8; 48] = [
             0x06, 0x15, 0x50, 0x23, 0x4D, 0x15, 0x8C, 0x5E, 0xC9, 0x55, 0x95, 0xFE, 0x04, 0xEF,
             0x7A, 0x25, 0x76, 0x7F, 0x2E, 0x24, 0xCC, 0x2B, 0xC4, 0x79, 0xD0, 0x9D, 0x86, 0xDC,
@@ -100,7 +101,7 @@ mod tests {
         ];
         assert_eq!(seed0, expected);
         let mut seed1 = [0u8; 48];
-        drbg.fill_bytes(&mut seed1);
+        drbg.try_fill_bytes(&mut seed1).unwrap();
         assert_eq!(
             &seed1[..4],
             &[0xD8, 0x1C, 0x4D, 0x8D],

@@ -759,14 +759,12 @@ pub trait EntropySource: Send + Sync {
         all(target_arch = "wasm32", target_os = "unknown")))]
 impl EntropySource for crate::rng::OsRng {
     fn fill(&self, dest: &mut [u8]) {
-        use crate::rng::RngCore;
-        // `OsRng` is a stateless ZST; a fresh value is equivalent.
-        let mut r = crate::rng::OsRng;
-        r.fill_bytes(dest);
+        self.try_fill(dest).expect("OS entropy failed");
     }
 
     fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
         use crate::rng::RngCore;
+        // `OsRng` is a stateless ZST; a fresh value is equivalent.
         crate::rng::OsRng.try_fill_bytes(dest)
     }
 }

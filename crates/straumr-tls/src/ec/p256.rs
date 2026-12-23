@@ -938,6 +938,15 @@ mod tests {
     use super::*;
     use crate::rng::RngCore;
 
+    /// Any 256 bits, not reduced.
+    fn random_fe(rng: &mut impl RngCore) -> Fe {
+        Fe::from_limbs(core::array::from_fn(|_| {
+            let mut limb = [0; 8];
+            rng.try_fill_bytes(&mut limb).unwrap();
+            u64::from_le_bytes(limb)
+        }))
+    }
+
     #[test]
     fn generator_on_curve() {
         let curve = P256::new();
@@ -1081,11 +1090,7 @@ mod tests {
 
         let mut rng = HmacDrbg::<Sha256>::new(b"p256-comb-differential", b"nonce", &[]);
         for _ in 0..32 {
-            let mut limbs = [0u64; 4];
-            for l in &mut limbs {
-                *l = rng.next_u64();
-            }
-            check(&Fe::from_limbs(limbs));
+            check(&random_fe(&mut rng));
         }
     }
 
@@ -1100,16 +1105,9 @@ mod tests {
         let n = P256::order();
 
         let mut rng = HmacDrbg::<Sha256>::new(b"p256-vartime-differential", b"nonce", &[]);
-        let rand_fe = |rng: &mut HmacDrbg<Sha256>| {
-            let mut limbs = [0u64; 4];
-            for l in &mut limbs {
-                *l = rng.next_u64();
-            }
-            Fe::from_limbs(limbs)
-        };
 
         // A "random" public point Q = t·G.
-        let t = rand_fe(&mut rng).reduce(&n);
+        let t = random_fe(&mut rng).reduce(&n);
         let (qx, qy) = curve.to_affine(&curve.mul_generator(&t)).unwrap();
         let q = curve.lift_affine(&qx, &qy);
 
@@ -1143,8 +1141,8 @@ mod tests {
         }
 
         for _ in 0..48 {
-            let u1 = rand_fe(&mut rng).reduce(&n);
-            let u2 = rand_fe(&mut rng).reduce(&n);
+            let u1 = random_fe(&mut rng).reduce(&n);
+            let u2 = random_fe(&mut rng).reduce(&n);
             check(&u1, &u2);
         }
     }
@@ -1248,13 +1246,7 @@ mod tests {
         let n = P256::order();
         let g = curve.generator();
         let mut rng = HmacDrbg::<Sha256>::new(b"p256-ladder-reference", b"nonce", &[]);
-        let mut rand_fe = || {
-            let mut limbs = [0u64; 4];
-            for l in &mut limbs {
-                *l = rng.next_u64();
-            }
-            Fe::from_limbs(limbs)
-        };
+        let mut rand_fe = || random_fe(&mut rng);
         let (qx, qy) = curve
             .to_affine(&curve.mul_generator(&rand_fe().reduce(&n)))
             .unwrap();
@@ -1309,11 +1301,7 @@ mod tests {
         let n = P256::order();
         let g = curve.generator();
         let mut rng = HmacDrbg::<Sha256>::new(b"p256-final-window", b"nonce", &[]);
-        let mut limbs = [0u64; 4];
-        for l in &mut limbs {
-            *l = rng.next_u64();
-        }
-        let t = Fe::from_limbs(limbs).reduce(&n);
+        let t = random_fe(&mut rng).reduce(&n);
         let (qx, qy) = curve.to_affine(&curve.mul_generator(&t)).unwrap();
         let q = curve.lift_affine(&qx, &qy);
         let small = |v: u64| Fe::from_u64(v);
@@ -1364,11 +1352,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"p256-odd-recoding-w", b"nonce", &[]);
         let mut scalars = recoding_edge_scalars().to_vec();
         for _ in 0..32 {
-            let mut limbs = [0u64; 4];
-            for l in &mut limbs {
-                *l = rng.next_u64();
-            }
-            scalars.push(Fe::from_limbs(limbs));
+            scalars.push(random_fe(&mut rng));
         }
         for w in 2..=8usize {
             let windows = 256usize.div_ceil(w);
@@ -1440,11 +1424,7 @@ mod tests {
             check(k);
         }
         for _ in 0..64 {
-            let mut limbs = [0u64; 4];
-            for l in &mut limbs {
-                *l = rng.next_u64();
-            }
-            check(&Fe::from_limbs(limbs));
+            check(&random_fe(&mut rng));
         }
     }
 
@@ -1600,13 +1580,7 @@ mod tests {
         let curve = P256::new();
         let n = P256::order();
         let mut rng = HmacDrbg::<Sha256>::new(b"p256-microbench", b"nonce", &[]);
-        let mut rand_fe = || {
-            let mut limbs = [0u64; 4];
-            for l in &mut limbs {
-                *l = rng.next_u64();
-            }
-            Fe::from_limbs(limbs).reduce(&n)
-        };
+        let mut rand_fe = || random_fe(&mut rng).reduce(&n);
         let k1 = rand_fe();
         let k2 = rand_fe();
         let (qx, qy) = curve.to_affine(&curve.mul_generator(&k2)).unwrap();

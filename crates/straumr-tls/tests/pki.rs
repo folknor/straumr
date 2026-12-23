@@ -382,7 +382,7 @@ fn pki_alternate_paths_and_mutations() {
     // One random bit in a signed certificate. Any accepted mutation would
     // need the original signature to authenticate the changed encoding.
     let mut random = [0u8; 1024];
-    OsRng.fill_bytes(&mut random);
+    OsRng.try_fill_bytes(&mut random).unwrap();
     for bytes in random.as_chunks::<4>().0 {
         let n = u32::from_le_bytes(*bytes) as usize;
         let index = n % leaf.len();

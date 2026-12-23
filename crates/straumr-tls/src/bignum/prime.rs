@@ -350,9 +350,9 @@ mod tests {
     fn a_prime_goes_through_every_round() {
         struct Counted(HmacDrbg<Sha256>, usize);
         impl RngCore for Counted {
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
                 self.1 += 1;
-                self.0.fill_bytes(dest);
+                self.0.try_fill_bytes(dest)
             }
         }
         let mut limbs = alloc::vec![u64::MAX; 9];

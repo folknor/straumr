@@ -129,9 +129,6 @@ fn loopback_draws_signing_randomness_from_the_supplied_rng() {
     struct LastDraw(usize);
     impl CryptoRng for LastDraw {}
     impl RngCore for LastDraw {
-        fn fill_bytes(&mut self, _: &mut [u8]) {
-            panic!()
-        }
         fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
             self.0 += 1;
             if self.0 == 3 {

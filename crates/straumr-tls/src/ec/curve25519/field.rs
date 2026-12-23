@@ -597,7 +597,7 @@ mod tests {
         let mut values = [[0u8; 32]; 74];
         values[..edges.len()].copy_from_slice(&edges);
         for slot in &mut values[edges.len()..] {
-            rng.fill_bytes(slot);
+            rng.try_fill_bytes(slot).unwrap();
         }
 
         for a_bytes in &values {
@@ -697,7 +697,7 @@ mod tests {
             let mut l = [0u64; 5];
             for v in &mut l {
                 let mut b = [0u8; 8];
-                rng.fill_bytes(&mut b);
+                rng.try_fill_bytes(&mut b).unwrap();
                 *v = u64::from_le_bytes(b) & ((1u64 << bits) - 1);
             }
             l

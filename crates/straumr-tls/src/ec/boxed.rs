@@ -718,10 +718,11 @@ mod tests {
         struct StuckRng(usize);
 
         impl RngCore for StuckRng {
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
                 self.0 += 1;
                 assert!(self.0 <= 128);
                 dest.fill(0);
+                Ok(())
             }
         }
 

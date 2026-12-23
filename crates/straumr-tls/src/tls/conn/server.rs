@@ -1542,11 +1542,12 @@ mod tests {
     }
     impl crate::rng::CryptoRng for ScriptedRng {}
     impl RngCore for ScriptedRng {
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
             for b in dest.iter_mut() {
                 *b = self.data.get(self.pos).copied().unwrap_or(0);
                 self.pos += 1;
             }
+            Ok(())
         }
     }
 

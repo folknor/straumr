@@ -1344,7 +1344,7 @@ mod tests {
         // Build a synthetic CH that lists only TLS_NULL_WITH_NULL_NULL.
         let mut crng = HmacDrbg::<Sha256>::new(b"s12-bad-c", b"nonce", &[]);
         let mut random = [0u8; 32];
-        crng.fill_bytes(&mut random);
+        crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
             legacy_version: 0x0303,
             random,
@@ -1415,7 +1415,7 @@ mod tests {
 
         let mut crng = HmacDrbg::<Sha256>::new(b"s12-nosig-c", b"nonce", &[]);
         let mut random = [0u8; 32];
-        crng.fill_bytes(&mut random);
+        crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
             legacy_version: 0x0303,
             random,
@@ -1458,7 +1458,7 @@ mod tests {
 
         let mut crng = HmacDrbg::<Sha256>::new(b"s12-noems-c", b"nonce", &[]);
         let mut random = [0u8; 32];
-        crng.fill_bytes(&mut random);
+        crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
             legacy_version: 0x0303,
             random,
@@ -1499,7 +1499,7 @@ mod tests {
 
         let mut crng = HmacDrbg::<Sha256>::new(b"s12-noems-ok-c", b"nonce", &[]);
         let mut random = [0u8; 32];
-        crng.fill_bytes(&mut random);
+        crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
             legacy_version: 0x0303,
             random,
@@ -1539,7 +1539,7 @@ mod tests {
         let build_ch = || {
             let mut crng = HmacDrbg::<Sha256>::new(b"s12-dgrd-c", b"nonce", &[]);
             let mut random = [0u8; 32];
-            crng.fill_bytes(&mut random);
+            crng.try_fill_bytes(&mut random).unwrap();
             let ch = ClientHello {
                 legacy_version: 0x0303,
                 random,
@@ -1594,7 +1594,7 @@ mod tests {
 
         let mut crng = HmacDrbg::<Sha256>::new(b"s12-flight-c", b"nonce", &[]);
         let mut random = [0u8; 32];
-        crng.fill_bytes(&mut random);
+        crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
             legacy_version: 0x0303,
             random,
@@ -1831,7 +1831,7 @@ mod tests {
 
         let mut crng = HmacDrbg::<Sha256>::new(b"s12-sid-c", b"nonce", &[]);
         let mut random = [0u8; 32];
-        crng.fill_bytes(&mut random);
+        crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
             legacy_version: 0x0303,
             random,
@@ -1865,7 +1865,7 @@ mod tests {
         fn hello_with_limit(limit: u16) -> Vec<u8> {
             let mut crng = HmacDrbg::<Sha256>::new(b"s12-rsl-c", b"nonce", &[]);
             let mut random = [0u8; 32];
-            crng.fill_bytes(&mut random);
+            crng.try_fill_bytes(&mut random).unwrap();
             let ch = ClientHello {
                 legacy_version: 0x0303,
                 random,

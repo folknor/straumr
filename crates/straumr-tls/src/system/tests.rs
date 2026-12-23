@@ -404,7 +404,7 @@ fn system_failures_name_the_operation() {
 fn names() -> (alloc::string::String, alloc::string::String) {
     use crate::rng::RngCore;
     let mut id = [0; 8];
-    OsRng.fill_bytes(&mut id);
+    OsRng.try_fill_bytes(&mut id).unwrap();
     let id = u64::from_le_bytes(id);
     (
         std::format!("straumr test CA {id:x}"),

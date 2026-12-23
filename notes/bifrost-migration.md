@@ -248,6 +248,8 @@ bifrost needs none of these to compile.
     `pbkdf2::Error::EmptyOutput` are new.
   - `PssSpec::sign`, `sign_pkcs1v15_with_rng`, `pbes2::{encrypt, encrypt_pem}` and
     `to_pkcs8_{der, pem}_encrypted` of the RSA and EC keys need a `CryptoRng`.
+  - `RngCore` has only `try_fill_bytes`, which an implementation has to write. `fill_bytes`,
+    `next_u32` and `next_u64` are gone.
   - `rsa::Ps256Verifier`, `Ps256Signer::{new, public_key}` and its `Debug`, and
     `BoxedRsaPrivateKey::try_generate`.
   - `HandshakeSigner::is_local`, false unless a signer says otherwise. `Identity::is_external` is
@@ -535,6 +537,9 @@ What changed since, by the old name. The entries themselves are below.
   place of the test that reads its `Debug`. `UnsupportedFeature::BlockingStream`.
 - `ResolverBuilder::settings_reader` and `SystemSettings::read` have a `&Cutoff` where they had a
   `Duration`.
+- `Error::KdeSettings` holds a `SettingsFileFailure` where it held an `io::Error`.
+  `SettingsProgramFailure::{WorkerStart, Stopped}`; `PacFetchFailure::ReaderCapacity`;
+  `WpadFailure::{LeaseDeadline, DomainDeadline, ReaderCapacity}`, and its `Deadline` is gone.
 - `Clock`, `Cutoff`, `Sleep`, `SystemClock`, `DialError`, `TlsPeer` and the three SOCKS replies
   can be had from here as well.
 
@@ -616,3 +621,7 @@ What changed since, by the old name. The entries themselves are below.
 - `Sftp::from_command_with_stderr`, in both drivers, leaves the standard error of the process to a
   file of the caller. The `interrupt` of the blocking `from_io` has a thread from the start, so it is
   called however few threads are left at the end. `PipeOp::StartReaper` is gone.
+- `Error::HostKey` and `Error::Authentication` are only about the server asked for, before the
+  login. A refusal at a jump host is `Error::Connect`, and so is every refusal with OpenSSH before
+  8.7 or through a script that does not `exec` its `ssh`. `HostKeyPolicy::AcceptNew` needs no
+  temporary directory any more.
