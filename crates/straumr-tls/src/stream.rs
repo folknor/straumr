@@ -6,6 +6,7 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     time::Instant,
 };
+use straumr_time::without_waiting;
 
 mod failure;
 pub use failure::transport_error;
@@ -60,9 +61,13 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 ///
 /// A blocking read that can be made again gives `WouldBlock` or `TimedOut`, whichever
 /// the transport said. An asynchronous one waits instead, so a timeout of its
-/// transport has ended that, and is `ConnectionAborted` as for a write. A read sends what is owed before it waits for input, so a
-/// blocking read can give `WouldBlock` for want of room as well: see
-/// [`output_owed`](Self::output_owed). A read that failed otherwise fails the
+/// transport has ended that, and is `ConnectionAborted` as for a write. A read sends what is owed before it waits for input. If a
+/// blocking one finds no room for that in the time that the transport gives a write, it takes
+/// what input there is, and does not wait for more while the output is stuck. That takes a transport that can be
+/// asked so, as a `straumr_time::TimedSocket` can, also with another blocking `TlsStream`
+/// between: see `straumr_time::without_waiting`. `WouldBlock` then says that what has come holds
+/// no data and no end. Over any other transport it can be for want of room, and nobody has looked for input:
+/// see [`output_owed`](Self::output_owed). A read that failed otherwise fails the
 /// same way from then on, after the data that was decrypted before. Unless TLS
 /// itself failed, writes still work after that.
 ///
@@ -400,7 +405,8 @@ impl<S> TlsStream<S> {
     /// Whether the transport has still to take or flush something: the rest of
     /// a write that returned its count, an answer to the peer, a close_notify.
     /// The next call sends it, a flush for one. After a `WouldBlock` this tells
-    /// whether to wait for room or for input. False once the output has failed,
+    /// whether to wait for room or for input, unless the transport is TLS as well and
+    /// owes something itself. False once the output has failed,
     /// since nothing is sent then.
     pub fn output_owed(&self) -> bool {
         !self.output.is_set()
@@ -724,6 +730,9 @@ impl<S: Read + Write> TlsStream<S> {
     /// sends first, so two peers that both write until neither has room would
     /// wait for each other for ever. This is the way out.
     ///
+    /// Over a `straumr_time::TimedSocket` a plain read does that by itself, once
+    /// there was no room in time.
+    ///
     /// A transport that waits for input would do so while the peer waits for
     /// the rest of a record. One that sends something of its own before it
     /// reads, like another blocking `TlsStream`, is no better off than before.
@@ -742,25 +751,20 @@ impl<S: Read + Write> TlsStream<S> {
         // is already decrypted comes first.
         let mut sent = None;
         loop {
-            if self.eof || !self.fill()? && self.reached_end() {
-                // Our answering close_notify is a courtesy to a peer that
-                // may have gone already; the stream ended either way. What is
-                // owed apart from that is no reader's business any more.
-                if send_first && self.answering {
-                    drop(self.push_owed());
-                }
-                return Ok(0);
+            // One wait for room is enough, also at the end.
+            let answer = send_first && !matches!(sent, Some(Err(_)));
+            if let Some(read) = self.hand_out(out, answer) {
+                return read;
             }
-            if self.offset < self.plain.len() {
-                let n = out.len().min(self.plain.len() - self.offset);
-                out[..n].copy_from_slice(&self.plain[self.offset..self.offset + n]);
-                self.offset += n;
-                return Ok(n);
-            }
-            if send_first {
-                let sent = sent.take().unwrap_or_else(|| self.push_owed());
-                if !self.output.is_set() {
-                    sent?;
+            if send_first
+                && let Err(no_room) = sent.take().unwrap_or_else(|| self.push_owed())
+                && !self.output.is_set()
+            {
+                let read = without_waiting(&no_room, || self.read_without_room(out));
+                match read.unwrap_or(Some(Err(no_room))) {
+                    Some(read) => return read,
+                    // There is nothing to send any more.
+                    None => continue,
                 }
             }
             // The transport may wait.
@@ -772,6 +776,46 @@ impl<S: Read + Write> TlsStream<S> {
             // Answers the engine owes (a key update, an alert) go out now.
             if send_first {
                 sent = Some(self.push_owed());
+            }
+        }
+    }
+    /// What a read gives without the transport: decrypted data, the end, or why there is
+    /// no more.
+    fn hand_out(&mut self, out: &mut [u8], answer: bool) -> Option<io::Result<usize>> {
+        let filled = if self.eof { Ok(false) } else { self.fill() };
+        match filled {
+            Err(error) => Some(Err(error)),
+            Ok(true) => {
+                let n = out.len().min(self.plain.len() - self.offset);
+                out[..n].copy_from_slice(&self.plain[self.offset..self.offset + n]);
+                self.offset += n;
+                Some(Ok(n))
+            }
+            Ok(false) if self.reached_end() => {
+                // Our answering close_notify is a courtesy to a peer that
+                // may have gone already; the stream ended either way. What is
+                // owed apart from that is no reader's business any more.
+                if answer && self.answering {
+                    drop(self.push_owed());
+                }
+                Some(Ok(0))
+            }
+            Ok(false) => None,
+        }
+    }
+    /// Reads on while output finds no room, over a transport that does not wait now. None
+    /// once nothing is owed any more, because it was sent or has failed: the read may
+    /// wait again then, if there is reason to.
+    fn read_without_room(&mut self, out: &mut [u8]) -> Option<io::Result<usize>> {
+        loop {
+            let received = self.receive();
+            if let Err(error) = self.received(received) {
+                return Some(Err(error));
+            }
+            let sent = self.push_owed();
+            let read = self.hand_out(out, true);
+            if read.is_some() || sent.is_ok() || self.output.is_set() {
+                return read;
             }
         }
     }

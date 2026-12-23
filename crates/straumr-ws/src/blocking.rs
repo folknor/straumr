@@ -55,7 +55,12 @@
 //!
 //! So put a socket that has timeouts into a [`TimedSocket`], with a blocking
 //! `straumr_tls::TlsStream` over that if there is one. Its timeouts hold, and it survives
-//! them. The stream that `dial` returns does the same. For the opening there are
+//! them. A read whose timeout passes also says that no message had come, which the
+//! [`Keepalive`](crate::Keepalive) goes by. TLS sends before it reads, and only over a
+//! `TimedSocket`, or a transport with `straumr_time::Waits`, does it look for input if there is no
+//! room for that. Over anything else a peer that takes nothing can be taken for one that is
+//! silent. The stream that `dial` returns keeps its timeouts too, and reads whether or not there is
+//! room. For the opening there are
 //! [`accept_until`] and [`connect_until`]. Any other stream has to keep the time across
 //! interruptions itself.
 //!
@@ -63,8 +68,9 @@
 //! the connection was given another clock, around every read. While a read
 //! waits, nothing ticks: to have pings and an idle timeout, give the stream a
 //! read timeout and call [`read`](WebSocket::read) again after each one. A Ping can go
-//! out later than its interval by as much as the read timeout. So let the idle timeout be
-//! longer than both and the time for an answer together, or it ends the connection before
+//! out later than its interval by as much as the read timeout, or by the write timeout, more than
+//! once even, while the peer takes nothing. So let the idle timeout be
+//! longer than all of these and the time for an answer together, or it ends the connection before
 //! a Ping could keep it. Give the stream a write timeout too, since a Ping has to
 //! be written.
 //!
@@ -724,7 +730,8 @@ impl<S: Read + Write> WebSocket<S> {
     /// Nothing is read before this end's Close is written, or the close
     /// timeout has passed. If the peer may be waiting for room itself, with
     /// a message that nobody takes, call [`read`](Self::read) until it
-    /// returns the Close: that reads on while a write would block.
+    /// returns the Close: that reads on while a write would block. Under TLS that takes
+    /// the right transport, see [Timeouts](self#timeouts).
     ///
     /// # Errors
     ///

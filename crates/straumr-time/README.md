@@ -27,4 +27,6 @@ always from the same clock, and between parts that are known to share one.
 their own. The one clock here is `TokioClock`, with the feature `tokio`.
 With the feature `socket` there is `TimedSocket`, a `TcpStream` or `UnixStream` for
 blocking code. Its timeouts hold whatever signals come, and it is still good after one.
+`without_waiting` lets a stream above it, such as a TLS one, look for input although its
+output has no room. `Waits` is for a transport of your own that is to allow that.
 Without these two features the crate has no dependencies.

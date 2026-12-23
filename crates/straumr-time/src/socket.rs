@@ -1,4 +1,4 @@
-use crate::{Deadline, MAX_WAIT, over};
+use crate::{Deadline, MAX_WAIT, Waits, over};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     net::sockopt::{set_socket_linger, socket_linger},
@@ -112,6 +112,11 @@ fn no_linger(socket: &TcpStream) -> io::Result<()> {
 /// the time that it was stopped may not count. A connection that the system has given
 /// up is [`ConnectionAborted`](ErrorKind::ConnectionAborted), see [`over`].
 ///
+/// A write that found no room says so in a way that lets a stream above look for input
+/// all the same. Whoever puts a stream of their own in between and passes that error on
+/// makes a promise with it: see [`without_waiting`](crate::without_waiting). In there no call
+/// waits, whatever its timeout or deadline, and `WouldBlock` is said at once.
+///
 /// ```
 /// use std::{io::{ErrorKind, Read}, net::{TcpListener, TcpStream}, time::Duration};
 /// use straumr_time::TimedSocket;
@@ -139,6 +144,7 @@ pub struct TimedSocket<S = TcpStream> {
     socket: S,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    waits: Waits,
 }
 
 impl<S> fmt::Debug for TimedSocket<S> {
@@ -161,6 +167,7 @@ impl<S: Socket> TimedSocket<S> {
             socket,
             read_timeout,
             write_timeout,
+            waits: Waits::default(),
         })
     }
 
@@ -220,7 +227,11 @@ impl<S: Socket> TimedSocket<S> {
             return Ok(0);
         }
         let data = data.chunks(MOST).next().unwrap_or(data);
-        self.call(PollFlags::OUT, end, look_again, |socket| socket.write(data))
+        let written = self.call(PollFlags::OUT, end, look_again, |socket| socket.write(data));
+        written.map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock => self.waits.no_room(),
+            _ => error,
+        })
     }
 
     fn call(
@@ -235,7 +246,7 @@ impl<S: Socket> TimedSocket<S> {
             flags,
             op,
         };
-        complete(steps, end, look_again)
+        complete(steps, end, look_again, !self.waits.suspended())
     }
 }
 
@@ -277,8 +288,14 @@ trait Steps<T> {
 ///
 /// "Not now" is only said of an attempt that began after `end`: the process can have
 /// been stopped at any point, and what came meanwhile is no silence. Without
-/// `look_again` no attempt is begun once `end` was seen to have passed.
-fn complete<T>(mut steps: impl Steps<T>, end: Deadline, look_again: bool) -> io::Result<T> {
+/// `look_again` no attempt is begun once `end` was seen to have passed. If it `may_wait`
+/// not, the first "not now" is the answer.
+fn complete<T>(
+    mut steps: impl Steps<T>,
+    end: Deadline,
+    look_again: bool,
+    may_wait: bool,
+) -> io::Result<T> {
     let not_now = || Err(ErrorKind::WouldBlock.into());
     // Readiness is no promise: another reader can be faster, and an error queue that
     // nobody empties says it for ever. The second time in a row costs a pause.
@@ -293,7 +310,7 @@ fn complete<T>(mut steps: impl Steps<T>, end: Deadline, look_again: bool) -> io:
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             result => return result.map_err(over),
         }
-        if end.passed(began) {
+        if !may_wait || end.passed(began) {
             return not_now();
         }
         if at_once {
@@ -431,6 +448,14 @@ mod tests {
 
     /// The result and the limits of the waits, in milliseconds. Every step is used.
     fn run(timeout: u32, look_again: bool, steps: &[Does]) -> (Result<u8, ErrorKind>, Vec<u128>) {
+        run_as(timeout, look_again, true, steps)
+    }
+    fn run_as(
+        timeout: u32,
+        look_again: bool,
+        may_wait: bool,
+        steps: &[Does],
+    ) -> (Result<u8, ErrorKind>, Vec<u128>) {
         let start = Instant::now();
         let now = Cell::new(start);
         let mut steps = steps.iter().copied().collect();
@@ -441,7 +466,7 @@ mod tests {
             limits: &mut limits,
         };
         let end = Deadline::after(start, MS * timeout);
-        let result = complete(script, end, look_again).map_err(|error| error.kind());
+        let result = complete(script, end, look_again, may_wait).map_err(|error| error.kind());
         assert!(steps.is_empty(), "left over: {steps:?}");
         (result, limits.iter().map(Duration::as_millis).collect())
     }
@@ -504,6 +529,17 @@ mod tests {
         assert_eq!(run(100, false, &steps).0, Err(WouldBlock));
         // What was begun in time counts, however late it ends.
         assert_eq!(run(100, false, &[Attempt(5000, Ok(3))]).0, Ok(3));
+    }
+
+    #[test]
+    fn without_waits_there_is_one_attempt() {
+        let cut = Attempt(1, Err(Interrupted));
+        for look_again in [false, true] {
+            let once = |steps: &[Does]| run_as(100, look_again, false, steps).0;
+            assert_eq!(once(&[cut, NOT_NOW]), Err(WouldBlock));
+            assert_eq!(once(&[cut, Attempt(0, Ok(1))]), Ok(1));
+        }
+        assert_eq!(run_as(0, false, false, &[]).0, Err(WouldBlock));
     }
 
     #[test]
@@ -599,6 +635,62 @@ mod tests {
                 .all(|part| data.starts_with(part))
         );
         assert_eq!(&all[sent..], b"the end");
+    }
+
+    /// No timeout is set, and the deadlines given are far away.
+    #[test]
+    fn a_socket_without_room_can_be_read_without_waiting() {
+        let (mut near, mut far) = pair();
+        near.set_write_timeout(Some(MS));
+        let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
+        near.set_write_timeout(None);
+        far.write_all(b"x").unwrap();
+        // A wrong wait would be for ever.
+        let clone = near.get_ref().try_clone().unwrap();
+        let (done, end) = std::sync::mpsc::channel::<()>();
+        let guard = thread::spawn(move || {
+            if end.recv_timeout(MS * 10_000) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                clone.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+        });
+        crate::without_waiting(&full, || {
+            let mut byte = [0];
+            loop {
+                match near.read(&mut byte) {
+                    Err(error) if error.kind() == WouldBlock => {}
+                    read => break assert_eq!(read.unwrap(), 1),
+                }
+                thread::sleep(MS);
+            }
+            for _ in 0..2 {
+                assert_eq!(near.read(&mut byte).unwrap_err().kind(), WouldBlock);
+            }
+            let error = near.read_until(&mut byte, Deadline::NEVER).unwrap_err();
+            assert_eq!(error.kind(), WouldBlock);
+            // The system may still find room for a little.
+            let mut until = false;
+            for _ in 0..2 {
+                let error = loop {
+                    let written = if until {
+                        near.write_until(&[0; 1 << 16], Deadline::NEVER)
+                    } else {
+                        near.write(&[0; 1 << 16])
+                    };
+                    if let Err(error) = written {
+                        break error;
+                    }
+                };
+                assert!(crate::without_waiting(&error, || ()).is_some());
+                until = true;
+            }
+        })
+        .unwrap();
+        drop(done);
+        guard.join().unwrap();
+        near.set_read_timeout(Some(MS * 20));
+        let start = Instant::now();
+        assert_eq!(near.read(&mut [0]).unwrap_err().kind(), WouldBlock);
+        assert!(start.elapsed() >= MS * 20, "it waits again");
     }
 
     #[test]

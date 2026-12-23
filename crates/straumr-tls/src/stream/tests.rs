@@ -15,6 +15,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::{format, string::ToString, vec};
+use straumr_time::Waits;
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
 const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
@@ -28,6 +29,9 @@ struct Pipe {
     /// How much it still takes, and what it says after that.
     room: usize,
     full: ErrorKind,
+    /// What becomes of these two with the next read that gives something.
+    room_after_read: Option<usize>,
+    full_after_read: Option<ErrorKind>,
     /// What the next flushes say.
     flushes: VecDeque<ErrorKind>,
     /// Every flush takes two calls. Whether one has begun.
@@ -55,6 +59,10 @@ struct Pipe {
     refused: bool,
     /// The fatal alert that the peer got.
     alert: Option<AlertDescription>,
+    /// With it a driver can have this wait for nothing.
+    waits: Option<Waits>,
+    /// How often a read and a write found nothing to do and could have waited.
+    waited: [usize; 2],
 }
 
 impl Pipe {
@@ -65,6 +73,8 @@ impl Pipe {
             inbox: Vec::new(),
             room: usize::MAX,
             full: ErrorKind::WouldBlock,
+            room_after_read: None,
+            full_after_read: None,
             flushes: VecDeque::new(),
             slow: None,
             silence: ErrorKind::WouldBlock,
@@ -83,6 +93,8 @@ impl Pipe {
             wakers: [None, None],
             refused: false,
             alert: None,
+            waits: None,
+            waited: [0; 2],
         }
     }
     fn say(&mut self, data: &[u8]) {
@@ -96,6 +108,11 @@ impl Pipe {
         }
         self.collect();
     }
+    fn wait(&mut self, way: usize) {
+        if !self.waits.as_ref().is_some_and(Waits::suspended) {
+            self.waited[way] += 1;
+        }
+    }
     fn collect(&mut self) {
         self.peer.pop_into(&mut self.inbox).unwrap();
     }
@@ -108,11 +125,14 @@ impl Read for Pipe {
             if self.ended {
                 return Ok(0);
             }
+            self.wait(0);
             return Err(self.silence.into());
         }
         let n = out.len().min(self.inbox.len()).min(self.piece);
         out[..n].copy_from_slice(&self.inbox[..n]);
         self.inbox.drain(..n);
+        self.room = self.room_after_read.take().unwrap_or(self.room);
+        self.full = self.full_after_read.take().unwrap_or(self.full);
         Ok(n)
     }
 }
@@ -120,6 +140,14 @@ impl Write for Pipe {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.room == 0 {
             self.refused = true;
+            self.wait(1);
+            if let Some(waits) = self
+                .waits
+                .as_ref()
+                .filter(|_| self.full == ErrorKind::WouldBlock)
+            {
+                return Err(waits.no_room());
+            }
             return Err(self.full.into());
         }
         let n = data.len().min(self.room);
@@ -1037,6 +1065,123 @@ fn input_can_be_read_past_blocked_output() {
     let peer = &mut stream.get_mut().peer;
     assert_eq!(peer.recv().unwrap().len(), 1002);
     assert!(peer.peer_key_updates() <= 2);
+}
+
+/// Whatever the peer sends, one wait for room is all there is, and none for input.
+#[test]
+fn a_read_without_room_takes_what_is_there_and_does_not_wait() {
+    let mut stream = open(TLS13);
+    stream.get_mut().waits = Some(Waits::default());
+    stream.get_mut().room = 100;
+    stream.get_mut().piece = 3;
+    assert_eq!(stream.write(&[7; 1000]).unwrap(), 1000);
+    let mut out = [0; 8];
+    let mut read = |stream: &mut TlsStream<Pipe>| {
+        stream.get_mut().waited = [0; 2];
+        let read = stream.read(&mut out);
+        assert_eq!(stream.get_ref().waited, [0, 1]);
+        read.map(|n| out[..n].to_vec())
+            .map_err(|error| error.kind())
+    };
+    assert_eq!(read(&mut stream), Err(ErrorKind::WouldBlock));
+    for _ in 0..3 {
+        // New keys to answer for, in records that hold no data.
+        stream.get_mut().peer.insist_on_key_update().unwrap();
+        stream.get_mut().collect();
+    }
+    assert_eq!(read(&mut stream), Err(ErrorKind::WouldBlock));
+    // A record of which the end is still missing.
+    stream.get_mut().say(b"theirs");
+    let missing = stream.get_mut().inbox.split_off(9);
+    assert_eq!(read(&mut stream), Err(ErrorKind::WouldBlock));
+    stream.get_mut().inbox = missing;
+    assert_eq!(read(&mut stream).unwrap(), b"theirs");
+    stream.get_mut().room = usize::MAX;
+    stream.flush().unwrap();
+    assert_eq!(stream.get_mut().peer.recv().unwrap().len(), 1000);
+}
+
+/// Then the peer may answer to what it got, and the read is one like any other.
+#[test]
+fn a_read_waits_again_once_there_was_room() {
+    let mut stream = open(TLS13);
+    stream.get_mut().waits = Some(Waits::default());
+    stream.get_mut().room = 0;
+    assert_eq!(stream.write(b"x").unwrap(), 1);
+    stream.get_mut().peer.insist_on_key_update().unwrap();
+    stream.get_mut().collect();
+    stream.get_mut().waited = [0; 2];
+    stream.get_mut().room_after_read = Some(usize::MAX);
+    assert_eq!(kind(stream.read(&mut [0])), ErrorKind::WouldBlock);
+    assert_eq!(stream.get_ref().waited, [1, 1]);
+    assert!(!stream.output_owed());
+    assert_eq!(stream.get_mut().peer.recv().unwrap(), b"x");
+}
+
+/// As if a TLS stream above had no room: that all is sent here frees nobody to wait.
+#[test]
+fn a_read_for_a_stream_without_room_does_not_wait() {
+    let mut stream = open(TLS13);
+    let waits = Waits::default();
+    let above = waits.no_room();
+    stream.get_mut().waits = Some(waits);
+    stream.get_mut().room = 0;
+    assert_eq!(stream.write(b"x").unwrap(), 1);
+    stream.get_mut().peer.insist_on_key_update().unwrap();
+    stream.get_mut().collect();
+    stream.get_mut().waited = [0; 2];
+    stream.get_mut().room_after_read = Some(usize::MAX);
+    let reads = stream.get_ref().reads;
+    let read = straumr_time::without_waiting(&above, || kind(stream.read(&mut [0])));
+    assert_eq!(read, Some(ErrorKind::WouldBlock));
+    assert_eq!(stream.get_ref().reads, reads + 2, "it looked again");
+    assert!(!stream.output_owed());
+    assert_eq!(stream.get_ref().waited, [0; 2]);
+    assert_eq!(kind(stream.read(&mut [0])), ErrorKind::WouldBlock);
+    assert_eq!(stream.get_ref().waited, [1, 0]);
+}
+
+/// Nothing was owed when the read began.
+#[test]
+fn an_answer_without_room_does_not_hide_what_comes_after_the_question() {
+    let mut stream = open(TLS13);
+    stream.get_mut().waits = Some(Waits::default());
+    stream.get_mut().room = 0;
+    stream.get_mut().peer.insist_on_key_update().unwrap();
+    stream.get_mut().collect();
+    stream.get_mut().piece = stream.get_ref().inbox.len();
+    stream.get_mut().say(b"theirs");
+    stream.get_mut().waited = [0; 2];
+    let mut out = [0; 8];
+    assert!(!stream.output_owed());
+    assert_eq!(stream.read(&mut out).unwrap(), 6);
+    assert!(stream.output_owed());
+    assert_eq!(stream.get_ref().waited, [0, 1]);
+}
+
+/// What has gone wrong for good is said as before.
+#[test]
+fn a_failure_ends_a_read_without_room() {
+    for input in [false, true] {
+        let mut stream = open(TLS13);
+        stream.get_mut().waits = Some(Waits::default());
+        stream.get_mut().room = 0;
+        assert_eq!(stream.write(b"x").unwrap(), 1);
+        stream.get_mut().waited = [0; 2];
+        let expected = if input {
+            stream.get_mut().ended = true;
+            ErrorKind::UnexpectedEof
+        } else {
+            stream.get_mut().peer.insist_on_key_update().unwrap();
+            stream.get_mut().collect();
+            stream.get_mut().full_after_read = Some(ErrorKind::BrokenPipe);
+            ErrorKind::BrokenPipe
+        };
+        for _ in 0..2 {
+            assert_eq!(kind(stream.read(&mut [0])), expected);
+        }
+        assert_eq!(stream.get_ref().waited[0], 0);
+    }
 }
 
 /// TLS 1.3 leaves our side open, and the end of theirs stays the end.

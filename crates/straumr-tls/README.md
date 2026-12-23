@@ -100,9 +100,12 @@ on where it stopped. A transport that fails otherwise ends the output for good,
 with a timeout too: that is then `ConnectionAborted`, with the timeout as its source.
 A blocking read can be made again after `WouldBlock` and `TimedOut`. For an
 asynchronous one a timeout of the transport is the end, as for a write. A read sends what is
-owed first, so it can give `WouldBlock` for want of room. `output_owed()` tells
-which it was, and `read_past_output` reads all the same if the transport never
-waits.
+owed first. If there is no room for that within the write timeout, a blocking read over a
+`TimedSocket` takes what input there is, without waiting for more while the output is stuck,
+and its `WouldBlock` says that no data and no end had come. Over any other transport it can
+be for want of room, with nobody having looked for input. There `output_owed()` tells which it
+was, unless there is TLS below too, and `read_past_output` reads all the same if the transport
+never waits.
 
 With the `tokio` feature, `TlsStream::new_async(transport, connection).await?`
 does the same for either role over a Tokio transport, and the stream
@@ -562,7 +565,7 @@ be another one. `DistinguishedName` is for writing the name of somebody new:
 
 ```rust
 use straumr_tls::x509::{
-    CertSigner, Certificate, CertificationRequest, Error, NameValue, Validity, oid,
+    CertSigner, Certificate, CertificationRequest, Error, GeneralName, NameValue, Validity, oid,
 };
 
 fn issue(
@@ -579,18 +582,24 @@ fn issue(
             _ => return Err(Error::NameMismatch),
         }
     }
-    if request.subject_alt_names()? != ["host.example"] {
+    if request.requested_alt_names()? != [GeneralName::Dns("host.example".into())] {
         return Err(Error::NameMismatch);
     }
     Certificate::issue_from_csr(ca_key, &ca.subject()?, request, validity, serial, false)
 }
 ```
 
-`Certificate::issue_from_csr` copies the complete subject and the DNS names of the request.
-If the subject is empty, the `subjectAltName` is critical. Issuing fails for
-an identity that verifiers would refuse, such as an empty issuer, a serial
+`Certificate::issue_from_csr` copies the complete subject and every name that
+`requested_alt_names` lists: DNS names, addresses, mailboxes, URIs and directory names. A request
+with a name of another form, such as an `otherName`, is refused. No other extension of the request is
+taken over, also none by which a CA would be restricted.
+The `subjectAltName` is critical if the subject is empty and only then, whatever the request says.
+
+Issuing fails for an identity that verifiers would refuse, such as an empty issuer, a serial
 number of zero, a control character in a name, a CA without a subject or an empty entry in
-the `subjectAltName`.
+the `subjectAltName`. It also fails for a name with nothing but white space, although one can be
+read, and `DistinguishedName` refuses each part that is blank. `CertificationRequest::create` and
+`create_with_extensions` do not sign such names either.
 
 Use `Certificate::parse_der` to check structure before reading the issuer,
 subject, SANs, validity, SPKI or SHA-256 and legacy SHA-1 thumbprints.
@@ -602,7 +611,8 @@ does not know, such as your own from an authority that you do not judge. Parsing
 does not establish trust.
 
 `x509::Error::LimitExceeded` and `UnsupportedName` say that this crate reads no further, and
-nothing about whether the certificate is sound.
+nothing about whether the certificate is sound. `UnsupportedName` also comes for a critical
+`subjectAltName` with an `otherName`, `x400Address`, `ediPartyName` or `registeredID`.
 
 For PS256, as in a JWT client assertion, `rsa::Ps256Signer::from_pem` accepts
 unencrypted RSA PKCS#1 or PKCS#8 keys, `from_pkcs8_der` binary PKCS#8, and `new`

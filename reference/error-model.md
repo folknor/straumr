@@ -85,6 +85,17 @@ the socket that began when the time was up, since the process can have been stop
 and what came by then is no silence. Whatever timeout the system reports of such a socket is the
 end of the connection, as with one that is polled.
 
+A stream that sends before it reads, as a blocking `TlsStream` does, may find no room. It must
+not wait for input then, since the peer may wait for the rest, and a timeout from its read would
+say that nothing had come although nobody had looked. So the `WouldBlock` of a write to a
+`TimedSocket` carries a mark, and `straumr_time::without_waiting` lets the read look for input
+with a transport that does not wait meanwhile. In there `WouldBlock` is said at once, of an attempt
+that was made, or of a `write_until` whose time had passed before. A stream that passes that error on promises that its
+own calls wait nowhere else, that its read looks for input before it says `WouldBlock`,
+whatever output is stuck, and that every write and flush without room passes the error on. One that
+cannot promise it always gives a bare `WouldBlock`. Over a
+transport without the mark a timeout from a read of a blocking `TlsStream` can be one for want of room.
+
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of
 straumr-http and the drivers of straumr-ws report it as above. So it is no limit of ours
