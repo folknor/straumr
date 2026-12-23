@@ -55,6 +55,14 @@ as long as its stream does, and nothing ticks in the meantime. Pings and an idle
 which `Keepalive` turns on, need a read timeout of at most the ping interval and another
 `read` after each. The Tokio driver has a timer of its own.
 
+If writing or flushing the opening request fails with `BrokenPipe`,
+`ConnectionReset` or `ConnectionAborted`, the client still checks for an
+HTTP refusal or a TLS alert. Either can explain why the server closed.
+Otherwise the write error stands, even if the server sent a 101. A reset
+can discard the reply. Pollable streams are read only while ready. On a
+blocking stream supplied to `connect_with`, the stream's own read timeout
+applies to this check too.
+
 ## A server
 
 ```rust,no_run

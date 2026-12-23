@@ -486,3 +486,134 @@ fn client_opening_terminal_results_and_budget() {
         ));
     }
 }
+
+#[derive(Debug)]
+struct Ended<'a> {
+    kind: std::io::ErrorKind,
+    flush: bool,
+    reply: &'a [u8],
+    read_error: Option<std::io::Error>,
+}
+impl Read for Ended<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        assert_ne!(self.kind, std::io::ErrorKind::TimedOut);
+        if let Some(error) = self.read_error.take() {
+            return Err(error);
+        }
+        self.reply.read(&mut buf[..7])
+    }
+}
+impl Write for Ended<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.flush {
+            Ok(buf.len())
+        } else {
+            Err(std::io::Error::new(self.kind, "write"))
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(self.kind, "flush"))
+    }
+}
+
+#[test]
+fn failed_opening_write_checks_for_a_reply() {
+    use std::io::{self, ErrorKind};
+    use straumr_tls::tls::{AlertDescription, Error as TlsError};
+
+    let client = ClientHandshake::with_nonce(*b"the sample nonce");
+    let connect = |kind, flush, reply: &[u8], read_error| {
+        let io = Ended {
+            kind,
+            flush,
+            reply,
+            read_error,
+        };
+        blocking::connect_with(io, "example.com", "/", &client).unwrap_err()
+    };
+    for kind in [
+        ErrorKind::BrokenPipe,
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+    ] {
+        for flush in [false, true] {
+            assert_refused(connect(kind, flush, &[INTERIM, REFUSAL].concat(), None));
+            for reply in [INTERIM, SWITCH, &REFUSAL[..10], b""] {
+                let error = connect(kind, flush, reply, None);
+                assert!(matches!(error, Error::Io(e) if e.kind() == kind &&
+                    e.to_string() == if flush { "flush" } else { "write" }));
+            }
+        }
+    }
+    let timeout = connect(ErrorKind::TimedOut, false, REFUSAL, None);
+    assert!(timeout.is_timeout());
+    let alert = TlsError::AlertReceived(AlertDescription::CertificateRequired);
+    let read = io::Error::new(ErrorKind::InvalidData, alert);
+    let error = connect(ErrorKind::BrokenPipe, false, b"", Some(read));
+    assert!(matches!(error, Error::Io(e) if matches!(TlsError::of(&e),
+        Some(TlsError::AlertReceived(AlertDescription::CertificateRequired)))));
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn failed_opening_write_reads_ready_bytes_only() {
+    use tokio::io::{AsyncWriteExt, duplex, join, split};
+
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    for reply in [REFUSAL, INTERIM] {
+        let (client, mut server) = duplex(4096);
+        server.write_all(reply).await.unwrap();
+        let (reader, _) = split(client);
+        let (writer, peer) = duplex(1);
+        drop(peer);
+        let stream = join(reader, writer);
+        let result = straumr_ws::tokio::connect_with(stream, "a.example", "/", &handshake);
+        let error = futures_util::FutureExt::now_or_never(result)
+            .expect("must not wait for more response bytes")
+            .unwrap_err();
+        if reply == REFUSAL {
+            assert_refused(error);
+        } else {
+            assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
+        }
+    }
+}
+
+#[cfg(feature = "dial")]
+#[test]
+fn failed_opening_write_preserves_the_diallers_tls_peer() {
+    use std::io::{self, ErrorKind};
+    use straumr_http::{Connect, Connector, Protocol, Target, TlsPeer, Transport};
+    use straumr_tls::tls::{AlertDescription, Error as TlsError};
+    use straumr_ws::{DialError, Dialer};
+
+    struct Alert;
+    impl Connector for Alert {
+        fn connect(&self, _: Target) -> Connect {
+            Box::pin(async {
+                let alert = TlsError::AlertReceived(AlertDescription::CertificateRequired);
+                let stream = Ended {
+                    kind: ErrorKind::ConnectionReset,
+                    flush: true,
+                    reply: b"",
+                    read_error: Some(io::Error::new(ErrorKind::InvalidData, alert)),
+                };
+                let mut transport =
+                    Transport::origin(futures_lite::io::AssertAsync::new(stream), Protocol::Http1);
+                transport.tls_peer = Some(TlsPeer::Origin);
+                Ok(transport)
+            })
+        }
+    }
+    let dialer = Dialer::new().with_connector(std::sync::Arc::new(Alert));
+    let error =
+        blocking::dial("wss://a.example/", &ClientHandshake::template(), &dialer).unwrap_err();
+    assert!(matches!(error, DialError::Tls(_)), "{error:?}");
+    assert!(matches!(
+        error.tls(),
+        Some((
+            TlsPeer::Origin,
+            TlsError::AlertReceived(AlertDescription::CertificateRequired)
+        ))
+    ));
+}

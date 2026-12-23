@@ -37,11 +37,17 @@ fn permit(io: &impl OpeningIo, cx: &Context<'_>, calls: &mut usize) -> Poll<()> 
     Poll::Ready(())
 }
 
+enum ReadMode {
+    Wait,
+    AfterWriteFailure(io::Error),
+}
+
 /// What is read is parsed before the poll ends, so the buffer is on the stack
 /// and not in the future. A task that opens a connection and then serves it
 /// would keep that room for as long as it runs.
 async fn receive<T>(
     io: &mut impl OpeningIo,
+    mode: &ReadMode,
     mut parse: impl FnMut(&[u8]) -> Option<T>,
 ) -> io::Result<T> {
     poll_fn(|cx| {
@@ -49,7 +55,13 @@ async fn receive<T>(
         let mut calls = 0;
         loop {
             ready!(permit(io, cx, &mut calls));
-            let n = match ready!(io.poll_read(cx, &mut chunk)) {
+            // Only the transport's Pending ends a search for an early
+            // reply. A yield from permit can leave ready bytes unread.
+            let read = io.poll_read(cx, &mut chunk);
+            if read.is_pending() && matches!(mode, ReadMode::AfterWriteFailure(_)) {
+                return Poll::Ready(Err(io::ErrorKind::WouldBlock.into()));
+            }
+            let n = match ready!(read) {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -69,7 +81,7 @@ pub(crate) async fn accept(
 ) -> Result<Accepted, Error> {
     let mut acceptor = Acceptor::with_policy(policy.clone());
     let mut bytes = Vec::new();
-    let answer = receive(io, |chunk| {
+    let answer = receive(io, &ReadMode::Wait, |chunk| {
         // budget: max_head: at most one read beyond the head.
         bytes.extend_from_slice(chunk);
         acceptor.reply(&bytes).transpose()
@@ -105,15 +117,41 @@ pub(crate) async fn drive_client(
     io: &mut impl OpeningIo,
     mut opening: ClientOpening,
 ) -> Result<(Connection, Option<String>), Error> {
-    send(io, opening.request()).await?;
-    receive(io, |chunk| {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    use straumr_tls::tls::Error as TlsError;
+
+    // The server may have answered and closed before the request went out.
+    // An unrelated failure gives no reason to attempt a blocking read.
+    let mode = match send(io, opening.request()).await {
+        Ok(()) => ReadMode::Wait,
+        Err(e) => {
+            if !matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted)
+                || TlsError::of(&e).is_some()
+            {
+                return Err(e.into());
+            }
+            ReadMode::AfterWriteFailure(e)
+        }
+    };
+    let reply = receive(io, &mode, |chunk| {
         let answer = opening.feed(chunk).transpose()?;
         Some(answer.map(|mut opened| {
             opened.connection.feed_all(opened.leftover);
             (opened.connection, opened.protocol)
         }))
     })
-    .await?
+    .await;
+
+    // Even a verified 101 cannot make the stream writable again. Keep the
+    // original cause unless the peer explains why the connection ended.
+    match (mode, reply) {
+        (ReadMode::Wait, reply) => reply?,
+        (_, Ok(Err(refusal @ Error::Refused(_)))) => Err(refusal),
+        (_, Err(read)) if TlsError::of(&read).and_then(TlsError::peer_alert).is_some() => {
+            Err(read.into())
+        }
+        (ReadMode::AfterWriteFailure(write), _) => Err(write.into()),
+    }
 }
 
 async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Result<()> {
