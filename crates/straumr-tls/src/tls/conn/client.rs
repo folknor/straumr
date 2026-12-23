@@ -32,6 +32,7 @@ use crate::tls::{
     RootCertStore,
     crypto::{HashAlg, default_suites},
 };
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -101,6 +102,11 @@ enum State {
     /// client `CertificateVerify` signature. Nothing of our flight has been
     /// emitted, our Certificate included.
     AwaitingCertVerifySignature,
+    /// We said goodbye before the handshake was complete, and it never will be. What only
+    /// served to complete it is gone. The keys of the record layer stay: that for the
+    /// peer's records to hear how it ends, and ours because a record layer without one
+    /// writes plaintext.
+    Cancelled,
     Connected,
     Closed(Closed),
 }
@@ -143,9 +149,13 @@ pub struct ClientConnection {
     /// The group of the server's `key_share`, once the ServerHello fixed it.
     negotiated_group: Option<NamedGroup>,
 
-    /// What the ServerHello settles, set together: the suite, the key
-    /// schedule and both handshake traffic secrets.
-    hs: Option<HandshakeKeys>,
+    /// Fixed by the ServerHello.
+    suite: Option<SuiteParams>,
+    /// What the server's Finished is checked with and the application secrets come from.
+    /// Set by the ServerHello and dropped by that Finished.
+    hs: Option<Box<HandshakeKeys>>,
+    /// `client_handshake_traffic_secret`, set with `hs` and dropped by our Finished.
+    client_hs_secret: Option<Box<Secret>>,
 
     /// `exporter_master_secret` for [`Self::tls_exporter`] (RFC 8446 §7.5).
     exporter_secret: Option<Secret>,
@@ -204,13 +214,13 @@ impl ClientConnection {
     /// `TLS_AES_128_GCM_SHA256`), available once the `ServerHello` has been
     /// processed.
     pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
-        self.suite().map(|s| s.id)
+        self.suite.map(|s| s.id)
     }
 
     /// The negotiated protocol version string (always `"TLSv1.3"` here),
     /// available once the `ServerHello` has been processed.
     pub fn protocol_version(&self) -> Option<&'static str> {
-        self.suite().map(|_| "TLSv1.3")
+        self.suite.map(|_| "TLSv1.3")
     }
 
     /// The peer's certificate chain in wire order (DER), leaf first. Empty until
@@ -286,9 +296,9 @@ impl ClientConnection {
     /// The negotiated client_handshake_traffic_secret, available after
     /// `ServerHello` is processed. Intended for keylogfile output.
     pub fn client_handshake_traffic_secret(&self) -> Option<Vec<u8>> {
-        self.hs
+        self.client_hs_secret
             .as_ref()
-            .map(|h| h.client_secret.as_slice().to_vec())
+            .map(|s| s.as_slice().to_vec())
     }
 
     /// The negotiated server_handshake_traffic_secret. See
@@ -320,25 +330,18 @@ impl ClientConnection {
             .exporter_secret
             .as_ref()
             .ok_or(Error::InappropriateState)?;
-        let suite = self.suite().ok_or(Error::InappropriateState)?;
+        let suite = self.suite.ok_or(Error::InappropriateState)?;
         tls_exporter(suite.hash, ems, label, context, out)
     }
 }
 
-/// What a TLS 1.3 ServerHello settles, kept together so the suite never
-/// exists without the key schedule and handshake secrets derived under it.
-pub(super) struct HandshakeKeys {
-    pub(super) suite: SuiteParams,
-    pub(super) ks: KeySchedule,
-    pub(super) client_secret: Secret,
-    pub(super) server_secret: Secret,
-}
-
-impl ClientConnection {
-    /// The negotiated suite, once the ServerHello is in.
-    fn suite(&self) -> Option<SuiteParams> {
-        self.hs.as_ref().map(|h| h.suite)
-    }
+/// The key schedule and `server_handshake_traffic_secret`. RFC 8446 §7.1 has a secret
+/// erased once everything that comes from it was derived: the master secret would give the
+/// first application keys back, which key updates are there to prevent. Kept in a box and
+/// used where it is, since a secret that is moved away stays behind as well.
+struct HandshakeKeys {
+    ks: KeySchedule,
+    server_secret: Secret,
 }
 
 impl ClientConnection {
@@ -418,7 +421,9 @@ impl ClientConnection {
             hrr: None,
             negotiated_group: None,
 
+            suite: None,
             hs: None,
+            client_hs_secret: None,
             exporter_secret: None,
             cert_chain: None,
             peer_stapled_crl: None,
@@ -674,8 +679,14 @@ impl ClientConnection {
         }
         // The rest of a flight that waits for a signature could not follow it.
         self.pending_flight = None;
-        if !self.is_handshake_complete() {
+        if self.is_handshaking() {
+            // Drops the ephemeral keys, if they are still there.
+            self.state = State::Cancelled;
+            self.hs = None;
+            self.client_hs_secret = None;
             self.exporter_secret = None;
+            self.signing_seed = None;
+            self.core.forget_unused_write_secret();
         }
         if self.core.received_close_notify() {
             self.close(CloseReason::Graceful);
@@ -696,19 +707,14 @@ impl ClientConnection {
         drive13(self)
     }
 
-    /// Parks the engine in [`State::Closed`] for good. If the handshake had not
-    /// completed, the application secrets go and so does any data that came
-    /// early. A suspended mTLS flight (`pending_flight`) is
-    /// dropped with it: left in place, a later
+    /// Parks the engine in [`State::Closed`] for good. The secrets go with the
+    /// engine, which a connection drops when it fails. A suspended mTLS flight
+    /// (`pending_flight`) is dropped at once: left in place, a later
     /// [`provide_signature`](Self::provide_signature) would emit
     /// CertificateVerify + Finished, install the application keys and mark
     /// the handshake complete on a connection that had already failed.
     fn close(&mut self, reason: CloseReason) {
         let completed = self.is_handshake_complete();
-        if !completed {
-            self.core.abandon();
-            self.exporter_secret = None;
-        }
         if !matches!(self.state, State::Closed(_)) {
             self.state = State::Closed(Closed { reason, completed });
         }
@@ -725,9 +731,10 @@ impl ClientConnection {
             State::WaitCertificate => self.on_certificate(msg_type, body, msg),
             State::WaitCertificateVerify => self.on_certificate_verify(msg_type, body, msg),
             State::WaitFinished => self.on_finished(msg_type, body, msg),
-            // The server does not know that we wait for our own signature, and is
-            // past its Finished.
-            State::AwaitingCertVerifySignature | State::Connected => {
+            // The server does not know that we wait for our own signature, or have
+            // given up doing so, and is past its Finished. Before that nothing gets
+            // here behind our goodbye.
+            State::AwaitingCertVerifySignature | State::Cancelled | State::Connected => {
                 self.on_post_handshake(msg_type, body)
             }
             State::Closed(_) => Err(Error::UnexpectedMessage),
@@ -892,12 +899,12 @@ impl ClientConnection {
         self.core.set_write(suite.crypter(&chts));
         self.core.emit_ccs(); // middlebox compatibility
 
-        self.hs = Some(HandshakeKeys {
-            suite,
+        self.suite = Some(suite);
+        self.client_hs_secret = Some(Box::new(chts));
+        self.hs = Some(Box::new(HandshakeKeys {
             ks,
-            client_secret: chts,
             server_secret: shts,
-        });
+        }));
         Ok(())
     }
 
@@ -1004,6 +1011,16 @@ impl ClientConnection {
     #[cfg(test)]
     pub(crate) fn holds_ephemeral_keys(&self) -> bool {
         matches!(self.state, State::WaitServerHello(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_key_schedule(&self) -> bool {
+        self.hs.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_handshake_secrets(&self) -> bool {
+        self.hs.is_some() || self.client_hs_secret.is_some() || self.signing_seed.is_some()
     }
 
     pub(crate) fn on_encrypted_extensions(
@@ -1192,8 +1209,9 @@ impl ClientConnection {
         if msg_type != hs_type::FINISHED {
             return Err(Error::UnexpectedMessage);
         }
-        let hs = self.hs.as_mut().ok_or(Error::InappropriateState)?;
-        let suite = hs.suite;
+        // A failure here ends the connection, and nothing after this needs them.
+        let mut hs = self.hs.take().ok_or(Error::InappropriateState)?;
+        let suite = self.suite.ok_or(Error::InappropriateState)?;
         let shts = &hs.server_secret;
 
         // Verify the server Finished over Hash(CH..CertificateVerify).
@@ -1207,8 +1225,7 @@ impl ClientConnection {
         self.core.require_handshake_boundary()?;
 
         // Derive the application traffic secrets over Hash(CH..server
-        // Finished). Borrow ks just long enough to compute, then drop so
-        // we can call other &mut self methods below.
+        // Finished).
         let (cats, sats, ems) = {
             let ks = &mut hs.ks;
             ks.enter_master();
@@ -1218,6 +1235,7 @@ impl ClientConnection {
             let ems = ks.exporter_master_secret(th_app.as_slice());
             (cats, sats, ems)
         };
+        drop(hs);
         if let Some(kl) = self.config.common.key_log.as_ref() {
             kl.log(
                 "CLIENT_TRAFFIC_SECRET_0",
@@ -1298,11 +1316,13 @@ impl ClientConnection {
     /// The end of every client flight: the client `Finished`, and our 1-RTT
     /// application key.
     fn finish_client_flight(&mut self) -> Result<(), Error> {
-        let hs = self.hs.as_ref().ok_or(Error::InappropriateState)?;
-        let suite = hs.suite;
-        let chts = &hs.client_secret;
+        let suite = self.suite.ok_or(Error::InappropriateState)?;
+        let chts = self
+            .client_hs_secret
+            .take()
+            .ok_or(Error::InappropriateState)?;
         let th_for_cfin = self.core.transcript.current_hash();
-        let verify_data = finished_verify_data(suite.hash, chts, th_for_cfin.as_slice());
+        let verify_data = finished_verify_data(suite.hash, &chts, th_for_cfin.as_slice());
         let finished = build_finished(verify_data.as_slice());
         self.core.emit_handshake(&finished);
 
@@ -1314,6 +1334,8 @@ impl ClientConnection {
         // the life of the connection.
         self.core.transcript.seal();
         self.core.open_application_write()?;
+        // Unused if the server asked for no certificate.
+        self.signing_seed = None;
         self.state = State::Connected;
         Ok(())
     }
@@ -2410,12 +2432,8 @@ mod tests {
             TrafficSecrets::before_our_finished(suite, sats, cats),
         )
         .unwrap();
-        client.hs = Some(HandshakeKeys {
-            suite,
-            ks: KeySchedule::new(HashAlg::Sha256),
-            client_secret: Secret::new(&CLIENT_HANDSHAKE),
-            server_secret,
-        });
+        client.suite = Some(suite);
+        client.client_hs_secret = Some(Box::new(Secret::new(&CLIENT_HANDSHAKE)));
         client.exporter_secret = Some(Secret::new(&[0x66; 32]));
         client.state = State::AwaitingCertVerifySignature;
         client.pending_flight = Some(PendingClientFlight {
@@ -2450,7 +2468,6 @@ mod tests {
                 }) if reason == expected
             ));
             assert!(client.send_application_data(b"x").is_err());
-            assert!(client.core.is_abandoned() && client.exporter_secret.is_none());
             assert!(client.write_tls().is_empty(), "nothing may be emitted");
         };
 
@@ -2517,6 +2534,7 @@ mod tests {
 
         let (mut client, mut server) = waiting();
         client.provide_signature(&[0x33; 64]).unwrap();
+        assert!(client.client_hs_secret.is_none());
         let mut wire = client.write_tls();
         let mut handshake = Direction::new(Secret::new(&CLIENT_HANDSHAKE));
         for message in [11, 15, 20] {
@@ -2562,7 +2580,7 @@ mod tests {
         assert_eq!(client.peer_key_updates(), 1);
         assert!(client.write_tls().is_empty());
 
-        // Given up: one alert under the handshake key, and the data is gone.
+        // Given up: one alert under the handshake key, and the data is not given out.
         let (mut client, _) = waiting();
         client.abort(AlertDescription::InternalError);
         let mut wire = client.write_tls();
@@ -2570,7 +2588,6 @@ mod tests {
         let alert = (ContentType::Alert, vec![2, 80]);
         assert_eq!(handshake.open(&mut wire), alert);
         assert!(wire.is_empty() && client.take_received_plaintext().is_empty());
-        assert!(client.core.is_abandoned());
 
         // Closed: the client still follows the server as far as its last alert, and keeps
         // and answers nothing.
@@ -2582,7 +2599,8 @@ mod tests {
         let mut handshake = Direction::new(Secret::new(&CLIENT_HANDSHAKE));
         let goodbye = (ContentType::Alert, vec![1, 0]);
         assert_eq!(handshake.open(&mut wire), goodbye);
-        assert!(client.exporter_secret.is_none());
+        assert!(client.exporter_secret.is_none() && client.client_hs_secret.is_none());
+        assert!(client.core.traffic().unwrap().write_secret().is_empty());
         client.read_tls(&server.seal(ContentType::Handshake, &[0, 1, 1]));
         server.step();
         client.read_tls(&server.seal(ContentType::ApplicationData, b"three"));

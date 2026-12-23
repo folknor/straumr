@@ -37,8 +37,9 @@ fn x25519mlkem768_hybrid_kex() {
 
 /// The client drops its ephemeral key-exchange secrets (EC keys,
 /// ML-KEM keys and their seeds) once the ServerHello's key
-/// agreement is done, rather than holding them for the connection's
-/// lifetime.
+/// agreement is done, and the key schedule and the handshake secrets with
+/// the end of the handshake, rather than holding them for the
+/// connection's lifetime.
 #[test]
 fn client_discards_ephemeral_keys_after_server_hello() {
     let (server_config, cert_der) = rsa_server();
@@ -56,6 +57,7 @@ fn client_discards_ephemeral_keys_after_server_hello() {
     client.process_new_packets().unwrap();
     assert!(client.is_handshake_complete());
     assert!(!client.holds_ephemeral_keys());
+    assert!(!client.holds_handshake_secrets());
 }
 
 #[test]

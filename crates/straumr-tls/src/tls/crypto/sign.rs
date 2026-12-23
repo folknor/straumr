@@ -20,6 +20,7 @@ use crate::tls::codec::SignatureScheme;
 use crate::tls::{ProtocolVersion, SigningKey};
 use crate::x509::{AnyPublicKey, Certificate, Error as X509Error, PssRestriction};
 use crate::zeroize::Zeroizing;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// The 64 `0x20` (space) octets that prefix the signed content (RFC 8446
@@ -133,8 +134,9 @@ fn sign_rsa_tls12<R: RngCore + CryptoRng>(
 
 /// The client borrows the configured entropy source only while creating
 /// the connection. Reserve signing entropy for local RSA and ML-DSA identities.
-/// A version handoff transfers ownership and signing consumes it once.
-pub(crate) struct SigningSeed(Zeroizing<[u8; 32]>);
+/// A version handoff transfers ownership and signing consumes it once. Boxed, so that
+/// handing it on leaves no copy behind.
+pub(crate) struct SigningSeed(Box<Zeroizing<[u8; 32]>>);
 
 impl SigningSeed {
     pub(crate) fn reserve(
@@ -144,7 +146,7 @@ impl SigningSeed {
         if !cert.is_some_and(|cert| matches!(cert.key, SigningKey::Rsa(_) | SigningKey::MlDsa(_))) {
             return Ok(None);
         }
-        let mut seed = Zeroizing::new([0; 32]);
+        let mut seed = Box::new(Zeroizing::new([0; 32]));
         rng.try_fill_bytes(&mut seed[..]).map_err(Error::Entropy)?;
         Ok(Some(Self(seed)))
     }
@@ -679,7 +681,7 @@ mod tests {
                     &key,
                     pss,
                     msg,
-                    Some(SigningSeed(Zeroizing::new([byte; 32]))),
+                    Some(SigningSeed(Box::new(Zeroizing::new([byte; 32])))),
                     crate::tls::ProtocolVersion::TLSv1_3,
                 )
                 .unwrap()
@@ -1093,7 +1095,7 @@ mod tests {
                 &SigningKey::Rsa(rsa.clone()),
                 scheme,
                 msg,
-                Some(SigningSeed(Zeroizing::new([1; 32]))),
+                Some(SigningSeed(Box::new(Zeroizing::new([1; 32])))),
                 crate::tls::ProtocolVersion::TLSv1_2,
             )
             .unwrap();

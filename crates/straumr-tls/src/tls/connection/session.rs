@@ -1,0 +1,192 @@
+//! Whether a connection can still go on, which is the same as whether it has an engine.
+//!
+//! RFC 8446 §6 has both sides forget the secrets of a connection that failed. They are all
+//! in the engine, so a failure takes from it what the caller may still ask for and drops
+//! the rest. Nothing here knows what the secrets are, and none can be forgotten when an
+//! engine gets another one.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::super::conn::drain_into;
+use super::super::error::{AlertDescription, Error};
+use super::engine::{Negotiated, Observed, SessionEngine};
+
+pub(super) struct Session {
+    /// The engine, or the version selector standing in for one. Taken away for good once
+    /// the connection has failed or was aborted.
+    engine: Option<Box<dyn SessionEngine>>,
+    /// Empty as long as there is an engine.
+    remains: Remains,
+}
+
+impl Session {
+    pub(super) fn new(engine: Box<dyn SessionEngine>) -> Self {
+        Self {
+            engine: Some(engine),
+            remains: Remains::default(),
+        }
+    }
+
+    pub(super) fn is_live(&self) -> bool {
+        self.engine.is_some()
+    }
+
+    /// The engine, for what only a connection that has not failed does.
+    pub(super) fn live(&self) -> Result<&dyn SessionEngine, Error> {
+        self.engine.as_deref().ok_or(Error::InappropriateState)
+    }
+
+    pub(super) fn live_mut(&mut self) -> Result<&mut Box<dyn SessionEngine>, Error> {
+        self.engine.as_mut().ok_or(Error::InappropriateState)
+    }
+
+    /// What can be asked in every state.
+    pub(super) fn seen(&self) -> &dyn Observed {
+        match &self.engine {
+            Some(engine) => engine.as_ref(),
+            None => &self.remains,
+        }
+    }
+
+    pub(super) fn seen_mut(&mut self) -> &mut dyn Observed {
+        match &mut self.engine {
+            Some(engine) => engine.as_mut(),
+            None => &mut self.remains,
+        }
+    }
+
+    /// Does what cannot be resumed if it fails part way. An error ends the session.
+    ///
+    /// The engine is out of the session meanwhile. The caller's verifier, key log and
+    /// source of randomness run in here, and if one of them panics, the engine is dropped
+    /// and not left half way for whoever catches that. Nothing remains to be asked then.
+    pub(super) fn advance(
+        &mut self,
+        step: impl FnOnce(&mut Box<dyn SessionEngine>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut engine = self.engine.take().ok_or(Error::InappropriateState)?;
+        let done = step(&mut engine);
+        if done.is_ok() {
+            self.engine = Some(engine);
+        } else {
+            self.end(engine);
+        }
+        done
+    }
+
+    /// Ends the session with a fatal alert. Nothing happens if it has ended.
+    pub(super) fn abort(&mut self, description: AlertDescription) {
+        if let Some(mut engine) = self.engine.take() {
+            engine.abort(description);
+            self.end(engine);
+        }
+    }
+
+    /// What remains is in its place before the engine is dropped: that can run
+    /// destructors of the caller, which may panic.
+    fn end(&mut self, mut engine: Box<dyn SessionEngine>) {
+        self.remains = Remains::of(engine.as_mut());
+        drop(engine);
+    }
+}
+
+/// What a connection that failed or was aborted still answers for: the output that was
+/// queued, the data that came after a complete handshake, and what was negotiated.
+#[derive(Default)]
+struct Remains {
+    output: Vec<u8>,
+    received: Vec<u8>,
+    /// Without what it would borrow, which follows.
+    settled: Negotiated<'static>,
+    alpn: Option<Vec<u8>>,
+    peer_certificates: Option<crate::tls::CertChain>,
+    peer_ocsp_responses: Vec<Option<Vec<u8>>>,
+    peer_server_name: Option<String>,
+    complete: bool,
+    received_close_notify: bool,
+}
+
+impl Remains {
+    fn of(engine: &mut dyn SessionEngine) -> Self {
+        let mut remains = Self {
+            complete: engine.is_handshake_complete(),
+            received_close_notify: engine.received_close_notify(),
+            peer_server_name: engine.peer_server_name().map(String::from),
+            ..Self::default()
+        };
+        engine.write_into(&mut remains.output);
+        // What the peer sent and what it showed are given out only after the end of the
+        // handshake, here as before.
+        if remains.complete {
+            engine.take_received_into(&mut remains.received);
+        }
+        let Negotiated {
+            cipher_suite,
+            group,
+            alpn,
+            peer_certificates,
+            peer_signature_scheme,
+            hello_retry_request,
+            retry_request,
+            peer_key_updates,
+            sent_key_updates,
+            extended_master_secret,
+            peer_ocsp_responses,
+            record_size_limit,
+        } = engine.negotiated();
+        remains.alpn = alpn.map(<[u8]>::to_vec);
+        if remains.complete {
+            remains.peer_certificates = peer_certificates.cloned();
+            remains.peer_ocsp_responses = peer_ocsp_responses.to_vec();
+        }
+        remains.settled = Negotiated {
+            cipher_suite,
+            group,
+            alpn: None,
+            peer_certificates: None,
+            peer_signature_scheme,
+            hello_retry_request,
+            retry_request,
+            peer_key_updates,
+            sent_key_updates,
+            extended_master_secret,
+            peer_ocsp_responses: &[],
+            record_size_limit,
+        };
+        remains
+    }
+}
+
+impl Observed for Remains {
+    fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
+        drain_into(&mut self.output, out)
+    }
+    fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        drain_into(&mut self.received, out)
+    }
+    fn pending_output(&self) -> usize {
+        self.output.len()
+    }
+    fn wants_write(&self) -> bool {
+        !self.output.is_empty()
+    }
+    fn is_handshake_complete(&self) -> bool {
+        self.complete
+    }
+    fn received_close_notify(&self) -> bool {
+        self.received_close_notify
+    }
+    fn negotiated(&self) -> Negotiated<'_> {
+        Negotiated {
+            alpn: self.alpn.as_deref(),
+            peer_certificates: self.peer_certificates.as_ref(),
+            peer_ocsp_responses: &self.peer_ocsp_responses,
+            ..self.settled
+        }
+    }
+    fn peer_server_name(&self) -> Option<&str> {
+        self.peer_server_name.as_deref()
+    }
+}

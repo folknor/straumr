@@ -1202,7 +1202,8 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
                         response.filter(|_| done),
                         "{v:?}: {case}"
                     );
-                    withheld[to] |= !done && end.engine.negotiated().peer_certificates.is_some();
+                    withheld[to] |=
+                        !done && end.session.seen().negotiated().peer_certificates.is_some();
                 }
             }
             assert_eq!(first_error, refused, "{v:?}: {case}");

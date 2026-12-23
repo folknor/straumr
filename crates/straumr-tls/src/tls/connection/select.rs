@@ -14,7 +14,7 @@ use super::super::error::{AlertDescription, Error};
 use super::super::limits::MAX_HS_PEEK;
 use super::super::version::ProtocolVersion;
 use super::ConfigRng;
-use super::engine::{Negotiated, SessionEngine};
+use super::engine::{Negotiated, Observed, SessionEngine};
 use super::translate::Downgrade;
 
 /// What a version-spanning server builds its engine from once the
@@ -111,6 +111,30 @@ impl ServerSelector {
     }
 }
 
+impl Observed for ServerSelector {
+    fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
+        super::super::conn::drain_into(&mut self.early_out, out)
+    }
+    fn take_received_into(&mut self, _out: &mut Vec<u8>) -> usize {
+        0
+    }
+    fn pending_output(&self) -> usize {
+        self.early_out.len()
+    }
+    fn wants_write(&self) -> bool {
+        !self.early_out.is_empty()
+    }
+    fn is_handshake_complete(&self) -> bool {
+        false
+    }
+    fn received_close_notify(&self) -> bool {
+        false
+    }
+    fn negotiated(&self) -> Negotiated<'_> {
+        Negotiated::default()
+    }
+}
+
 impl SessionEngine for ServerSelector {
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
         // Ended before, by a goodbye of ours, which nothing may follow.
@@ -135,20 +159,8 @@ impl SessionEngine for ServerSelector {
             }
         }
     }
-    fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
-        super::super::conn::drain_into(&mut self.early_out, out)
-    }
-    fn take_received_into(&mut self, _out: &mut Vec<u8>) -> usize {
-        0
-    }
     fn send(&mut self, _app: &[u8]) -> Result<(), Error> {
         Err(Error::InappropriateState)
-    }
-    fn pending_output(&self) -> usize {
-        self.early_out.len()
-    }
-    fn wants_write(&self) -> bool {
-        !self.early_out.is_empty()
     }
     /// Closed before any ClientHello chose the version: there is no engine
     /// to carry on, so none is ever built.
@@ -171,17 +183,8 @@ impl SessionEngine for ServerSelector {
         // Only a selector that can still build an engine can take input.
         self.pending.is_some()
     }
-    fn is_handshake_complete(&self) -> bool {
-        false
-    }
-    fn received_close_notify(&self) -> bool {
-        false
-    }
     fn exporter(&self, _label: &[u8], _context: &[u8], _out: &mut [u8]) -> Result<(), Error> {
         Err(Error::InappropriateState)
-    }
-    fn negotiated(&self) -> Negotiated<'_> {
-        Negotiated::default()
     }
     fn resolve(&mut self) -> Option<Box<dyn SessionEngine>> {
         self.resolved.take()
@@ -253,6 +256,30 @@ impl ClientSelector {
     }
 }
 
+impl Observed for ClientSelector {
+    fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.live_mut().write_into(out)
+    }
+    fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.live_mut().take_received_into(out)
+    }
+    fn pending_output(&self) -> usize {
+        self.live().pending_output()
+    }
+    fn wants_write(&self) -> bool {
+        self.live().wants_write()
+    }
+    fn is_handshake_complete(&self) -> bool {
+        self.live().is_handshake_complete()
+    }
+    fn received_close_notify(&self) -> bool {
+        self.live().received_close_notify()
+    }
+    fn negotiated(&self) -> Negotiated<'_> {
+        self.live().negotiated()
+    }
+}
+
 impl SessionEngine for ClientSelector {
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
         if let Some(engine) = &mut self.decided {
@@ -310,20 +337,8 @@ impl SessionEngine for ClientSelector {
         self.recv_buffer.extend_from_slice(wire);
         Ok(())
     }
-    fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
-        self.live_mut().write_into(out)
-    }
-    fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        self.live_mut().take_received_into(out)
-    }
     fn send(&mut self, app: &[u8]) -> Result<(), Error> {
         self.live_mut().send(app)
-    }
-    fn pending_output(&self) -> usize {
-        self.live().pending_output()
-    }
-    fn wants_write(&self) -> bool {
-        self.live().wants_write()
     }
     fn close_notify(&mut self) -> Result<(), Error> {
         self.live_mut().close_notify()
@@ -338,17 +353,8 @@ impl SessionEngine for ClientSelector {
     fn is_handshaking(&self) -> bool {
         self.live().is_handshaking()
     }
-    fn is_handshake_complete(&self) -> bool {
-        self.live().is_handshake_complete()
-    }
-    fn received_close_notify(&self) -> bool {
-        self.live().received_close_notify()
-    }
     fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.live().exporter(label, context, out)
-    }
-    fn negotiated(&self) -> Negotiated<'_> {
-        self.live().negotiated()
     }
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         self.live().pending_signature()

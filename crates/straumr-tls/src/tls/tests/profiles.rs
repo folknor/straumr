@@ -455,7 +455,7 @@ fn lying_client(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> 
 }
 
 fn accepted(end: &Connection) -> Option<u16> {
-    let scheme = end.engine.negotiated().peer_signature_scheme;
+    let scheme = end.session.seen().negotiated().peer_signature_scheme;
     scheme.map(|scheme| scheme.0)
 }
 

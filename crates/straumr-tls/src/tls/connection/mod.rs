@@ -6,7 +6,7 @@
 //! [`recv`](Connection::recv). The facade drives them through one
 //! interface (`engine`); a version-spanning connection starts on a version
 //! selector (`select`) that hands over the engine the peer's hello decides
-//! on. `translate` has what the connections of one configuration share.
+//! on. A connection that fails gives its engine up (`session`). `translate` has what the connections of one configuration share.
 
 use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
@@ -25,6 +25,7 @@ mod engine;
 #[cfg(test)]
 mod opening_tests;
 mod select;
+mod session;
 #[cfg(test)]
 mod signer_tests;
 #[cfg(test)]
@@ -33,6 +34,7 @@ mod tests;
 pub(crate) mod translate;
 
 use engine::SessionEngine;
+use session::Session;
 
 /// Type-erased RNG the public [`Connection`] hands to its engines: the
 /// caller-supplied [`EntropySource`](super::config::EntropySource), wrapped so
@@ -124,8 +126,9 @@ pub struct HandshakeInfo {
 /// Construct via [`Connection::client`] or [`Connection::server`], passing the shared
 /// configuration of that role.
 pub struct Connection {
-    /// The engine, or the version selector standing in for one.
-    engine: Box<dyn SessionEngine>,
+    /// The engine, until the connection fails. Handshaking and established are
+    /// facts of the engine, and completion stays true across a later failure.
+    session: Session,
     /// Transparent pluggable signer (from [`Identity::with_signer`](super::Identity::with_signer)),
     /// brokered by [`Connection::drive`]. Absent for built-in keys and manual signing.
     signer: Option<alloc::sync::Arc<dyn super::signer::HandshakeSigner>>,
@@ -135,33 +138,10 @@ pub struct Connection {
     /// The in-flight external signing operation, while [`Connection::drive`] is
     /// waiting on the signer's device.
     active_sign: Option<Box<dyn super::signer::SignOp>>,
-    /// Whether the connection still accepts work; see [`Lifecycle`].
-    lifecycle: Lifecycle,
     /// How many wire bytes it was fed.
     received: usize,
     /// A verifier may wait on disk or network inside `feed`.
     blocks: bool,
-}
-
-/// Whether a [`Connection`] still accepts work. Handshaking and established
-/// are not stored here: the engine owns those facts, and completion stays
-/// true across a later failure. A connection that is not `Open` only lets
-/// the caller drain what is queued (its fatal alert, if one was queued):
-/// [`Connection::feed`], [`send`](Connection::send),
-/// [`drive`](Connection::drive) and the other entry points that would
-/// advance the engine fail with [`Error::InappropriateState`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lifecycle {
-    Open,
-    /// An operation failed part way - a feed whose records did not all
-    /// process, a signature that could not be produced or applied - so
-    /// nothing sound is left to resume. `feed` enters this state before it
-    /// processes anything and leaves it only on success, so an error on any
-    /// path, however it returns, is never forgotten.
-    Failed,
-    /// The caller aborted with a fatal alert
-    /// ([`Connection::abort_with_alert`]).
-    Aborted,
 }
 
 impl Connection {
@@ -189,12 +169,11 @@ impl Connection {
             Versions::Tls12 => Box::new(engines.tls12(name)?),
         };
         Ok(Connection {
-            engine,
+            session: Session::new(engine),
             signer: engines.signer.clone(),
             signer_entropy: Arc::clone(&engines.rng),
             offer: Some(Arc::clone(&engines.offer)),
             active_sign: None,
-            lifecycle: Lifecycle::Open,
             received: 0,
             blocks: blocks.is_some_and(|v| v.blocks()),
         })
@@ -240,12 +219,11 @@ impl Connection {
             )),
         };
         Connection {
-            engine,
+            session: Session::new(engine),
             signer: engines.signer.clone(),
             signer_entropy: Arc::clone(&engines.rng),
             offer: None,
             active_sign: None,
-            lifecycle: Lifecycle::Open,
             received: 0,
             blocks: verifier.is_some_and(|v| v.blocks()),
         }
@@ -327,8 +305,8 @@ impl Connection {
     /// ```
     pub fn drive(&mut self) -> Result<Step, Error> {
         // A failed or aborted connection only flushes what it queued.
-        if self.lifecycle != Lifecycle::Open {
-            return if self.engine.wants_write() {
+        if !self.session.is_live() {
+            return if self.session.seen().wants_write() {
                 Ok(Step::WantWrite)
             } else {
                 Err(Error::InappropriateState)
@@ -345,17 +323,18 @@ impl Connection {
             // A signature that could not be started, produced or applied
             // leaves no flight to resume.
             Err(e) => {
-                self.give_up_signing();
+                self.abort(AlertDescription::InternalError);
                 return Err(e);
             }
         }
         // The engine marks the handshake complete when it builds its final
         // flight. Give the caller a chance to send that flight first.
-        if self.engine.wants_write() {
+        let engine = self.session.live()?;
+        if engine.wants_write() {
             Ok(Step::WantWrite)
-        } else if self.engine.is_handshake_complete() {
+        } else if engine.is_handshake_complete() {
             Ok(Step::Complete)
-        } else if !self.engine.is_handshaking() {
+        } else if !engine.is_handshaking() {
             // Closed without ever completing: the handshake failed.
             Err(Error::InappropriateState)
         } else {
@@ -363,18 +342,25 @@ impl Connection {
         }
     }
 
-    /// Marks the connection failed and drops any signing operation in
-    /// flight; only queued output can still be drained.
-    fn fail(&mut self) {
-        self.lifecycle = Lifecycle::Failed;
-        self.active_sign = None;
+    /// Ends the connection with a fatal alert, and drops any signing operation in flight.
+    /// Nothing happens if it has ended.
+    ///
+    /// Here and wherever else an operation is let go of, it leaves the connection first
+    /// and is dropped last. Neither a panic of the caller's code in the engine nor one of
+    /// the operation's own destructor then leaves the other behind.
+    fn abort(&mut self, description: AlertDescription) {
+        let op = self.active_sign.take();
+        self.session.abort(description);
+        drop(op);
     }
 
-    /// There will be no signature, so the handshake is over. The peer hears of a fault here
-    /// and not what it was.
-    fn give_up_signing(&mut self) {
-        self.engine.abort(AlertDescription::InternalError);
-        self.fail();
+    /// The signature for the flight that waits for it. Without one the handshake is over,
+    /// and the peer hears of a fault here but not what it was.
+    fn apply_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
+        self.session.advance(|engine| {
+            let applied = engine.provide_signature(signature);
+            applied.inspect_err(|_| engine.abort(AlertDescription::InternalError))
+        })
     }
 
     /// Brokers the identity signature the engine is parked on, if any:
@@ -399,8 +385,9 @@ impl Connection {
                     return Ok(Some(Step::WantSigner(op.readiness())));
                 }
                 super::signer::SignProgress::Done(sig) => {
-                    self.active_sign = None;
-                    self.engine.provide_signature(&sig)?;
+                    let op = self.active_sign.take();
+                    self.apply_signature(&sig)?;
+                    drop(op);
                     // That drove the engine, so the
                     // CertificateVerify + Finished records are now pending.
                 }
@@ -421,10 +408,8 @@ impl Connection {
     /// engine then emits the rest of its flight. At a client that is all of it, the
     /// certificate included.
     pub fn signature_request(&self) -> Option<SignatureRequest> {
-        if self.lifecycle != Lifecycle::Open {
-            return None;
-        }
-        self.engine
+        let engine = self.session.live().ok()?;
+        engine
             .pending_signature()
             .map(|(scheme, message)| SignatureRequest { scheme, message })
     }
@@ -445,13 +430,11 @@ impl Connection {
         if self.signature_request().is_none() {
             return Err(Error::InappropriateState);
         }
-        let r = self.engine.provide_signature(&signature);
-        if r.is_err() {
-            self.give_up_signing();
-        }
         // A brokered signing operation for this flight has nothing left to
         // deliver.
-        self.active_sign = None;
+        let op = self.active_sign.take();
+        let r = self.apply_signature(&signature);
+        drop(op);
         r
     }
 
@@ -460,13 +443,9 @@ impl Connection {
     /// Do not retry the slice. Drain any pending alert with `pop`. If it was the peer that
     /// ended the connection with an alert, nothing is pending any more, and what was is lost.
     pub fn feed(&mut self, wire_in: &[u8]) -> Result<usize, Error> {
-        if self.lifecycle != Lifecycle::Open {
+        if !self.session.is_live() {
             return Err(Error::InappropriateState);
         }
-        // Keep a large caller-owned slice out of the record and version
-        // selection buffers. Preserve empty feeds used to drive pending work.
-        // Latch failure before processing. On a protocol error the caller
-        // must still be able to drain any queued alert.
         if self.received == 0
             && let Some(first) = wire_in.first()
         {
@@ -478,41 +457,13 @@ impl Connection {
             }
         }
         self.received = self.received.saturating_add(wire_in.len());
-        // Failed until every chunk processed: any early return below leaves
-        // the connection drain-only.
-        self.lifecycle = Lifecycle::Failed;
-        let mut rest = wire_in;
-        loop {
-            let (chunk, tail) = rest.split_at(rest.len().min(super::limits::FEED_CHUNK));
-            if let Err(e) = self.feed_chunk(chunk) {
-                // An alert that ends the connection is not answered, nor
-                // followed by what was meant for a peer that goes on, such as
-                // the flight for a hello in the same chunk. That leaves a gap
-                // in the records, behind which nothing is sent any more.
-                if e.peer_alert().is_some() {
-                    self.engine.write_into(&mut Vec::new());
-                }
-                self.fail();
-                return Err(e);
-            }
-            rest = tail;
-            if rest.is_empty() {
-                break;
-            }
+        let op = self.active_sign.take();
+        if let Err(error) = self.session.advance(|engine| feed_engine(engine, wire_in)) {
+            drop(op);
+            return Err(self.explained(error));
         }
-        self.lifecycle = Lifecycle::Open;
+        self.active_sign = op;
         Ok(wire_in.len())
-    }
-
-    /// One chunk into the engine. A selector that decided during it hands
-    /// over its engine whether or not the chunk processed: that engine owns
-    /// the alert it queued and any data it already authenticated.
-    fn feed_chunk(&mut self, wire_in: &[u8]) -> Result<(), Error> {
-        let r = self.engine.feed(wire_in);
-        if let Some(engine) = self.engine.resolve() {
-            self.engine = engine;
-        }
-        r.map_err(|error| self.explained(error))
     }
 
     /// Says what was offered beside an alert that came before the server's hello. The engine
@@ -522,9 +473,9 @@ impl Connection {
     fn explained(&self, error: Error) -> Error {
         match (error, &self.offer) {
             (Error::AlertReceived(alert), Some(offer))
-                if self.engine.negotiated().cipher_suite.is_none() =>
+                if self.session.seen().negotiated().cipher_suite.is_none() =>
             {
-                let retry = self.engine.negotiated().retry_request;
+                let retry = self.session.seen().negotiated().retry_request;
                 Error::OfferRefused(OfferRefused::new(alert, Arc::clone(offer), retry))
             }
             (error, _) => error,
@@ -535,7 +486,7 @@ impl Connection {
     /// contiguous stream slice.
     pub fn pop(&mut self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
-        self.engine.write_into(&mut out);
+        self.session.seen_mut().write_into(&mut out);
         Ok(out)
     }
 
@@ -547,10 +498,7 @@ impl Connection {
     /// queued and [`Error::OutputBufferFull`] is returned. Drain the queue
     /// and send again. An empty queue can take one larger write.
     pub fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        if self.lifecycle != Lifecycle::Open {
-            return Err(Error::InappropriateState);
-        }
-        self.engine.send(app)
+        self.session.live_mut()?.send(app)
     }
 
     /// The wire bytes it was ever fed. Before the handshake is complete nothing
@@ -562,18 +510,20 @@ impl Connection {
     /// Wire bytes queued for the peer and not yet drained by
     /// [`pop`](Self::pop).
     pub fn pending_output(&self) -> usize {
-        self.engine.pending_output()
+        self.session.seen().pending_output()
     }
 
     #[cfg(feature = "ureq")]
     pub(crate) fn client_input_drained(&self) -> bool {
-        self.engine.client_input_drained()
+        self.session
+            .live()
+            .is_ok_and(SessionEngine::client_input_drained)
     }
 
     /// App bytes out (post-handshake).
     pub fn recv(&mut self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
-        self.engine.take_received_into(&mut out);
+        self.session.seen_mut().take_received_into(&mut out);
         Ok(out)
     }
 
@@ -582,7 +532,7 @@ impl Connection {
     /// engine's buffer and `out` trade places, so a caller that empties and
     /// reuses one buffer reads records without allocating or freeing.
     pub fn recv_into(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
-        Ok(self.engine.take_received_into(out))
+        Ok(self.session.seen_mut().take_received_into(out))
     }
 
     /// [`pop`](Self::pop) appending to `out` instead of returning a new
@@ -591,7 +541,7 @@ impl Connection {
     /// [`recv_into`](Self::recv_into), so the engine keeps an allocation to
     /// seal the next records into.
     pub fn pop_into(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
-        Ok(self.engine.write_into(out))
+        Ok(self.session.seen_mut().write_into(out))
     }
 
     /// Exports keying material bound to this connection (RFC 8446 §7.5 for
@@ -599,12 +549,14 @@ impl Connection {
     /// the output; `out` is filled with `out.len()` bytes derived from the
     /// connection's master/exporter secret. An empty `context` means no
     /// context on TLS 1.2, matching TLS 1.3, which always carries one.
-    /// Returns an error before handshake completion. TLS 1.3 requires a
+    /// Returns an error before handshake completion, and once the connection has
+    /// failed or was aborted, for its secrets are gone then (RFC 8446 §6). After a
+    /// [`close`](Self::close) it still answers. TLS 1.3 requires a
     /// label of 1 to 249 bytes and allows up to 255 times the suite's
     /// hash length in output bytes. TLS 1.2 refuses the labels of its own
     /// handshake, such as `key expansion`, and a context past 65,535 bytes.
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.engine.exporter(label, context, out)
+        self.session.live()?.exporter(label, context, out)
     }
 
     /// Close the connection, emitting a close_notify alert (RFC 8446 §6.1 /
@@ -617,12 +569,18 @@ impl Connection {
     ///
     /// A signature that the handshake waits for is not needed any more: the request for it
     /// is withdrawn, and an operation of the signer is dropped.
+    ///
+    /// # Errors
+    /// The alert could not be sealed, because the key has reached its limit of records.
+    /// The connection is failed.
     pub fn close(&mut self) -> Result<(), Error> {
-        if self.lifecycle != Lifecycle::Open {
+        if !self.session.is_live() {
             return Ok(());
         }
-        self.active_sign = None;
-        self.engine.close_notify()
+        let op = self.active_sign.take();
+        let r = self.session.advance(|engine| engine.close_notify());
+        drop(op);
+        r
     }
 
     /// Aborts the connection with a fatal alert of `description` - e.g.
@@ -658,12 +616,7 @@ impl Connection {
     pub fn abort_with_alert(&mut self, description: AlertDescription) -> Result<(), Error> {
         // A failed connection already queued its fatal alert, if it could;
         // a second one would follow it.
-        if self.lifecycle != Lifecycle::Open {
-            return Ok(());
-        }
-        self.engine.abort(description.for_abort());
-        self.lifecycle = Lifecycle::Aborted;
-        self.active_sign = None;
+        self.abort(description.for_abort());
         Ok(())
     }
 
@@ -674,7 +627,7 @@ impl Connection {
     /// handshake that really finished, so an attacker cannot make an
     /// unauthenticated connection look established.
     pub fn is_handshake_complete(&self) -> bool {
-        self.engine.is_handshake_complete()
+        self.session.seen().is_handshake_complete()
     }
 
     /// True once the peer's close_notify alert has been processed.
@@ -686,14 +639,14 @@ impl Connection {
     /// EOF-delimited application framing should treat that as a
     /// truncation attack and reject the data.
     pub fn received_close_notify(&self) -> bool {
-        self.engine.received_close_notify()
+        self.session.seen().received_close_notify()
     }
 
     /// The wire version once a hello fixes the suite or a HelloRetryRequest
     /// commits both peers to TLS 1.3. Before that even a connection configured
     /// for a single version returns `None`.
     pub fn negotiated_version(&self) -> Option<ProtocolVersion> {
-        self.engine.negotiated().version()
+        self.session.seen().negotiated().version()
     }
 
     /// IANA cipher-suite identifier of the negotiated suite. `None`
@@ -701,7 +654,7 @@ impl Connection {
     /// (ServerHello processed on the client, ClientHello processed on
     /// the server).
     pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
-        self.engine.negotiated().cipher_suite
+        self.session.seen().negotiated().cipher_suite
     }
 
     /// The IANA name of the negotiated cipher suite, or `None` until the
@@ -715,14 +668,14 @@ impl Connection {
     /// queues the selection or the client accepts the message carrying it.
     /// A HelloRetryRequest alone leaves this unset.
     pub fn alpn_selected(&self) -> Option<&[u8]> {
-        self.engine.negotiated().alpn
+        self.session.seen().negotiated().alpn
     }
 
     /// Server-side: the SNI host_name the client offered in the ClientHello
     /// `server_name` extension (RFC 6066 §3). `None` for client engines,
     /// or when the peer offered no host name. Available once the ClientHello has been processed.
     pub fn peer_server_name(&self) -> Option<&str> {
-        self.engine.peer_server_name()
+        self.session.seen().peer_server_name()
     }
 
     /// The peer's certificate chain (leaf first, DER).
@@ -741,7 +694,8 @@ impl Connection {
     /// ServerHello `key_share` on TLS 1.3, the `ServerKeyExchange` curve
     /// on TLS 1.2. `None` until the handshake has fixed it.
     pub fn negotiated_group(&self) -> Option<NamedGroup> {
-        self.engine
+        self.session
+            .seen()
             .negotiated()
             .group
             .and_then(NamedGroup::from_wire)
@@ -767,13 +721,13 @@ impl Connection {
     /// client authentication. `None` before that signature was verified, and on
     /// a server the client did not authenticate to.
     pub fn peer_signature_scheme(&self) -> Option<SignatureScheme> {
-        self.engine.negotiated().peer_signature_scheme
+        self.session.seen().negotiated().peer_signature_scheme
     }
 
     /// `true` when a TLS 1.3 HelloRetryRequest was part of this handshake
     /// (received, on a client; sent, on a server) - RFC 8446 §4.1.4.
     pub fn hello_retry_request_used(&self) -> bool {
-        self.engine.negotiated().hello_retry_request
+        self.session.seen().negotiated().hello_retry_request
     }
 
     /// TLS 1.3 post-handshake rekey (RFC 9846 §4.7.3): rolls this side's write key
@@ -790,30 +744,27 @@ impl Connection {
     /// Errors with [`Error::InappropriateState`] before the handshake completes,
     /// on a TLS 1.2 connection or after closure.
     pub fn request_key_update(&mut self) -> Result<(), Error> {
-        if self.lifecycle != Lifecycle::Open {
-            return Err(Error::InappropriateState);
-        }
-        self.engine.request_key_update()
+        self.session.live_mut()?.request_key_update()
     }
 
     /// Test hook: a TLS 1.3 server that asks again and again, which
     /// [`request_key_update`](Self::request_key_update) does not.
     #[cfg(test)]
     pub(crate) fn insist_on_key_update(&mut self) -> Result<(), Error> {
-        self.engine.insist_on_key_update()
+        self.session.live_mut()?.insist_on_key_update()
     }
 
     /// Test hook: a TLS 1.3 server that sends a record of data behind its Finished,
     /// without waiting for the client's as [`send`](Self::send) does.
     #[cfg(test)]
     pub(crate) fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.engine.send_early(data)
+        self.session.live_mut()?.send_early(data)
     }
 
     /// Number of TLS 1.3 `KeyUpdate` messages received from the peer so
     /// far.
     pub fn peer_key_updates(&self) -> u64 {
-        self.engine.negotiated().peer_key_updates
+        self.session.seen().negotiated().peer_key_updates
     }
 
     /// Number of TLS 1.3 `KeyUpdate` messages this side has sent so far:
@@ -821,13 +772,13 @@ impl Connection {
     /// replies to the peer's `update_requested`, and the engine's automatic
     /// pre-limit rekeys alike.
     pub fn sent_key_updates(&self) -> u64 {
-        self.engine.negotiated().sent_key_updates
+        self.session.seen().negotiated().sent_key_updates
     }
 
     /// Whether the completed TLS 1.2 handshake negotiated RFC 7627.
     /// Returns None before completion and for TLS 1.3.
     pub fn extended_master_secret(&self) -> Option<bool> {
-        self.engine.negotiated().extended_master_secret
+        self.session.seen().negotiated().extended_master_secret
     }
 
     /// Client: the DER `OCSPResponse` the server stapled (RFC 6066 §8 / RFC
@@ -846,7 +797,7 @@ impl Connection {
     /// RFC 8449: `true` when both sides sent `record_size_limit`, so the
     /// negotiated limits bind this connection. TLS 1.3 only.
     pub fn record_size_limit_negotiated(&self) -> bool {
-        self.engine.negotiated().record_size_limit
+        self.session.seen().negotiated().record_size_limit
     }
 
     /// The engine's report once the handshake has completed. What the peer
@@ -854,6 +805,36 @@ impl Connection {
     /// it from before it is judged and still has it after refusing it.
     fn established(&self) -> Option<engine::Negotiated<'_>> {
         self.is_handshake_complete()
-            .then(|| self.engine.negotiated())
+            .then(|| self.session.seen().negotiated())
+    }
+}
+
+/// Wire bytes into the engine, by the chunk: a large slice of the caller stays out of the
+/// buffers for records and version selection. An empty one still drives what is pending.
+fn feed_engine(engine: &mut Box<dyn SessionEngine>, wire_in: &[u8]) -> Result<(), Error> {
+    let mut rest = wire_in;
+    loop {
+        let (chunk, tail) = rest.split_at(rest.len().min(super::limits::FEED_CHUNK));
+        let r = engine.feed(chunk);
+        // A selector that decided hands over its engine whether or not the chunk
+        // processed: that engine owns the alert it queued and any data it already
+        // authenticated.
+        if let Some(decided) = engine.resolve() {
+            *engine = decided;
+        }
+        if let Err(e) = r {
+            // An alert that ends the connection is not answered, nor
+            // followed by what was meant for a peer that goes on, such as
+            // the flight for a hello in the same chunk. That leaves a gap
+            // in the records, behind which nothing is sent any more.
+            if e.peer_alert().is_some() {
+                engine.write_into(&mut Vec::new());
+            }
+            return Err(e);
+        }
+        rest = tail;
+        if rest.is_empty() {
+            return Ok(());
+        }
     }
 }

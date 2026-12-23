@@ -271,6 +271,11 @@ impl TrafficSecrets {
         self.write_installed && self.reply_pending && !self.replies_wait
     }
 
+    #[cfg(test)]
+    pub(super) fn write_secret(&self) -> &[u8] {
+        self.write.as_slice()
+    }
+
     pub(crate) fn received(&self) -> u64 {
         self.received
     }
@@ -501,22 +506,15 @@ impl ConnectionCore {
         matches!(self.read, ReadEpoch::Application { .. })
     }
 
-    /// The handshake ends without completing. What the peer sent behind its
-    /// Finished is never handed out, and nothing needs the traffic secrets. The
-    /// counts of key updates are still reported.
-    pub(super) fn abandon(&mut self) {
-        self.io.app_in = Vec::new();
-        if let Some(traffic) = &mut self.traffic {
-            traffic.read = Secret::new(&[]);
+    /// The handshake will not complete, so our application key is never installed. The
+    /// secret of the peer stays: its key updates have to be followed as far as its last
+    /// alert.
+    pub(super) fn forget_unused_write_secret(&mut self) {
+        if let Some(traffic) = &mut self.traffic
+            && !traffic.write_installed
+        {
             traffic.write = Secret::new(&[]);
         }
-    }
-
-    /// Whether [`abandon`](Self::abandon) left nothing behind.
-    #[cfg(test)]
-    pub(super) fn is_abandoned(&self) -> bool {
-        let secrets = |t: &TrafficSecrets| [&t.read, &t.write].map(|s| s.as_slice().len());
-        self.io.app_in.is_empty() && self.traffic.as_ref().map(secrets) == Some([0, 0])
     }
 
     /// Whether data of the peer has a reader: the handshake is complete, or can

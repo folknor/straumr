@@ -355,3 +355,55 @@ fn a_wrong_signature_stays_here() {
         told_internal_error(&mut conn, &mut peer, at_server);
     }
 }
+
+/// The key schedule goes with the server's Finished, however long a device then takes to
+/// sign: the master secret would undo the key updates of the server meanwhile.
+#[test]
+fn a_client_that_waits_for_a_signature_has_no_key_schedule() {
+    let (mut client, mut server) = greeted(manual(), false);
+    let flight = server.pop().unwrap();
+    let (most, last) = flight.split_at(flight.len() - 1);
+    let holds = |client: &Connection| client.session.live().unwrap().holds_key_schedule();
+    client.feed(most).unwrap();
+    assert!(client.signature_request().is_none() && holds(&client));
+    client.feed(last).unwrap();
+    assert!(client.signature_request().is_some() && !holds(&client));
+}
+
+/// An operation whose destructor panics.
+struct Brittle;
+impl SignOp for Brittle {
+    fn resume(&mut self) -> Result<SignProgress, Error> {
+        Ok(SignProgress::Pending)
+    }
+}
+impl Drop for Brittle {
+    fn drop(&mut self) {
+        panic!("asked for");
+    }
+}
+
+/// The connection has ended, or said goodbye, before the operation is dropped, and does not
+/// keep it either.
+#[test]
+fn an_operation_that_panics_on_drop_revives_nothing() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for at_server in [true, false] {
+        for closes in [true, false] {
+            let (mut conn, _) = suspended(manual(), at_server);
+            conn.active_sign = Some(Box::new(Brittle));
+            let end = AssertUnwindSafe(|| {
+                if closes {
+                    conn.close()
+                } else {
+                    conn.abort_with_alert(AlertDescription::InternalError)
+                }
+            });
+            catch_unwind(end).unwrap_err();
+            assert!(conn.active_sign.is_none() && conn.signature_request().is_none());
+            assert_eq!(conn.session.is_live(), closes);
+            let late = conn.provide_signature(vec![0; 64]);
+            assert_eq!(late, Err(Error::InappropriateState));
+        }
+    }
+}

@@ -5,8 +5,8 @@
 //! Each version's own rules live in its impl, once: TLS 1.2 maps an empty
 //! exporter context to "no context". Only TLS 1.3 has external signing
 //! and key updates.
-//! The facade keeps what is not the engine's: lifecycle and
-//! the signing broker.
+//! The facade keeps what is not the engine's: whether there still is one
+//! (`session`), and the signing broker.
 
 use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
@@ -53,40 +53,45 @@ impl Negotiated<'_> {
     }
 }
 
-/// One TLS engine as the facade sees it. Methods with a default are those
-/// only some versions or roles have; the default is what the others answer.
-pub(super) trait SessionEngine: Send {
-    /// Takes wire bytes from the peer and processes every complete record.
-    fn feed(&mut self, wire: &[u8]) -> Result<(), Error>;
+/// What can be asked of a connection in every state, also when it has failed
+/// and there is no engine any more.
+pub(super) trait Observed: Send {
     /// Appends what is queued for the peer to `out` (trading buffers into an
     /// empty `out`); returns the number of bytes.
     fn write_into(&mut self, out: &mut Vec<u8>) -> usize;
     /// Appends received application data to `out`, as `write_into` does.
     fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize;
-    fn send(&mut self, app: &[u8]) -> Result<(), Error>;
     fn pending_output(&self) -> usize;
+    fn wants_write(&self) -> bool;
+    /// Only a handshake that really finished, never one that closed first.
+    fn is_handshake_complete(&self) -> bool;
+    fn received_close_notify(&self) -> bool;
+    fn negotiated(&self) -> Negotiated<'_>;
+    fn peer_server_name(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// One TLS engine as the facade sees it. Methods with a default are those
+/// only some versions or roles have; the default is what the others answer.
+pub(super) trait SessionEngine: Observed {
+    /// Takes wire bytes from the peer and processes every complete record.
+    fn feed(&mut self, wire: &[u8]) -> Result<(), Error>;
+    fn send(&mut self, app: &[u8]) -> Result<(), Error>;
     /// Only a client past version selection can go back into a client pool.
     #[cfg(feature = "ureq")]
     fn client_input_drained(&self) -> bool {
         false
     }
-    fn wants_write(&self) -> bool;
     /// Queues close_notify; nothing more is sent afterwards.
     fn close_notify(&mut self) -> Result<(), Error>;
     /// Queues a fatal alert and closes.
     fn abort(&mut self, description: AlertDescription);
     fn is_handshaking(&self) -> bool;
-    /// Only a handshake that really finished, never one that closed first.
-    fn is_handshake_complete(&self) -> bool;
-    fn received_close_notify(&self) -> bool;
     /// RFC 8446 §7.5 / RFC 5705 keying material; an empty `context` is
     /// "no context".
     fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error>;
-    fn negotiated(&self) -> Negotiated<'_>;
 
-    fn peer_server_name(&self) -> Option<&str> {
-        None
-    }
     /// The external `CertificateVerify` the engine is parked on: scheme and
     /// signature input.
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
@@ -107,6 +112,11 @@ pub(super) trait SessionEngine: Send {
     fn send_early(&mut self, _: &[u8]) -> Result<(), Error> {
         Err(Error::InappropriateState)
     }
+    /// Whether a TLS 1.3 client could still derive application secrets again.
+    #[cfg(test)]
+    fn holds_key_schedule(&self) -> bool {
+        false
+    }
     /// A version selector that has decided hands over the engine it built;
     /// the facade swaps it in, so nothing dispatches twice afterwards.
     /// Asked after every feed, failed ones included: the engine owns the
@@ -122,47 +132,24 @@ fn context12(context: &[u8]) -> Option<&[u8]> {
     (!context.is_empty()).then_some(context)
 }
 
-impl SessionEngine for ClientConnection {
-    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
-        self.read_tls(wire);
-        self.process_new_packets()
-    }
+impl Observed for ClientConnection {
     fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
         self.write_tls_into(out)
     }
     fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
         ClientConnection::take_received_into(self, out)
     }
-    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        self.send_application_data(app)
-    }
     fn pending_output(&self) -> usize {
         ClientConnection::pending_output(self)
     }
-    #[cfg(feature = "ureq")]
-    fn client_input_drained(&self) -> bool {
-        self.input_drained()
-    }
     fn wants_write(&self) -> bool {
         ClientConnection::wants_write(self)
-    }
-    fn close_notify(&mut self) -> Result<(), Error> {
-        self.send_close_notify()
-    }
-    fn abort(&mut self, description: AlertDescription) {
-        ClientConnection::abort(self, description);
-    }
-    fn is_handshaking(&self) -> bool {
-        ClientConnection::is_handshaking(self)
     }
     fn is_handshake_complete(&self) -> bool {
         ClientConnection::is_handshake_complete(self)
     }
     fn received_close_notify(&self) -> bool {
         ClientConnection::received_close_notify(self)
-    }
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.tls_exporter(label, context, out)
     }
     fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
@@ -180,6 +167,32 @@ impl SessionEngine for ClientConnection {
             record_size_limit: self.record_size_limit_negotiated(),
         }
     }
+}
+
+impl SessionEngine for ClientConnection {
+    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
+        self.read_tls(wire);
+        self.process_new_packets()
+    }
+    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
+        self.send_application_data(app)
+    }
+    #[cfg(feature = "ureq")]
+    fn client_input_drained(&self) -> bool {
+        self.input_drained()
+    }
+    fn close_notify(&mut self) -> Result<(), Error> {
+        self.send_close_notify()
+    }
+    fn abort(&mut self, description: AlertDescription) {
+        ClientConnection::abort(self, description);
+    }
+    fn is_handshaking(&self) -> bool {
+        ClientConnection::is_handshaking(self)
+    }
+    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        self.tls_exporter(label, context, out)
+    }
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         ClientConnection::pending_signature(self)
     }
@@ -189,21 +202,18 @@ impl SessionEngine for ClientConnection {
     fn request_key_update(&mut self) -> Result<(), Error> {
         ClientConnection::request_key_update(self)
     }
+    #[cfg(test)]
+    fn holds_key_schedule(&self) -> bool {
+        ClientConnection::holds_key_schedule(self)
+    }
 }
 
-impl SessionEngine for ServerConnection<ConfigRng> {
-    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
-        self.read_tls(wire);
-        self.process_new_packets()
-    }
+impl Observed for ServerConnection<ConfigRng> {
     fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
         self.write_tls_into(out)
     }
     fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
         ServerConnection::take_received_into(self, out)
-    }
-    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        self.send_application_data(app)
     }
     fn pending_output(&self) -> usize {
         ServerConnection::pending_output(self)
@@ -211,23 +221,11 @@ impl SessionEngine for ServerConnection<ConfigRng> {
     fn wants_write(&self) -> bool {
         ServerConnection::wants_write(self)
     }
-    fn close_notify(&mut self) -> Result<(), Error> {
-        self.send_close_notify()
-    }
-    fn abort(&mut self, description: AlertDescription) {
-        ServerConnection::abort(self, description);
-    }
-    fn is_handshaking(&self) -> bool {
-        ServerConnection::is_handshaking(self)
-    }
     fn is_handshake_complete(&self) -> bool {
         ServerConnection::is_handshake_complete(self)
     }
     fn received_close_notify(&self) -> bool {
         ServerConnection::received_close_notify(self)
-    }
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.tls_exporter(label, context, out)
     }
     fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
@@ -247,6 +245,28 @@ impl SessionEngine for ServerConnection<ConfigRng> {
     }
     fn peer_server_name(&self) -> Option<&str> {
         ServerConnection::peer_server_name(self)
+    }
+}
+
+impl SessionEngine for ServerConnection<ConfigRng> {
+    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
+        self.read_tls(wire);
+        self.process_new_packets()
+    }
+    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
+        self.send_application_data(app)
+    }
+    fn close_notify(&mut self) -> Result<(), Error> {
+        self.send_close_notify()
+    }
+    fn abort(&mut self, description: AlertDescription) {
+        ServerConnection::abort(self, description);
+    }
+    fn is_handshaking(&self) -> bool {
+        ServerConnection::is_handshaking(self)
+    }
+    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        self.tls_exporter(label, context, out)
     }
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         ServerConnection::pending_signature(self)
@@ -268,48 +288,24 @@ impl SessionEngine for ServerConnection<ConfigRng> {
     }
 }
 
-impl SessionEngine for ClientConnection12 {
-    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
-        self.read_tls(wire);
-        self.process_new_packets()
-    }
+impl Observed for ClientConnection12 {
     fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
         self.write_tls_into(out)
     }
     fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
         ClientConnection12::take_received_into(self, out)
     }
-    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        self.send_application_data(app)
-    }
     fn pending_output(&self) -> usize {
         ClientConnection12::pending_output(self)
     }
-    #[cfg(feature = "ureq")]
-    fn client_input_drained(&self) -> bool {
-        self.input_drained()
-    }
     fn wants_write(&self) -> bool {
         ClientConnection12::wants_write(self)
-    }
-    fn close_notify(&mut self) -> Result<(), Error> {
-        self.send_close_notify();
-        self.check_write_error()
-    }
-    fn abort(&mut self, description: AlertDescription) {
-        ClientConnection12::abort(self, description);
-    }
-    fn is_handshaking(&self) -> bool {
-        ClientConnection12::is_handshaking(self)
     }
     fn is_handshake_complete(&self) -> bool {
         ClientConnection12::is_handshake_complete(self)
     }
     fn received_close_notify(&self) -> bool {
         ClientConnection12::received_close_notify(self)
-    }
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.tls_exporter(label, context12(context), out)
     }
     fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
@@ -325,19 +321,39 @@ impl SessionEngine for ClientConnection12 {
     }
 }
 
-impl SessionEngine for ServerConnection12<ConfigRng> {
+impl SessionEngine for ClientConnection12 {
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
         self.read_tls(wire);
         self.process_new_packets()
     }
+    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
+        self.send_application_data(app)
+    }
+    #[cfg(feature = "ureq")]
+    fn client_input_drained(&self) -> bool {
+        self.input_drained()
+    }
+    fn close_notify(&mut self) -> Result<(), Error> {
+        self.send_close_notify();
+        self.check_write_error()
+    }
+    fn abort(&mut self, description: AlertDescription) {
+        ClientConnection12::abort(self, description);
+    }
+    fn is_handshaking(&self) -> bool {
+        ClientConnection12::is_handshaking(self)
+    }
+    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        self.tls_exporter(label, context12(context), out)
+    }
+}
+
+impl Observed for ServerConnection12<ConfigRng> {
     fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
         self.write_tls_into(out)
     }
     fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
         ServerConnection12::take_received_into(self, out)
-    }
-    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        self.send_application_data(app)
     }
     fn pending_output(&self) -> usize {
         ServerConnection12::pending_output(self)
@@ -345,24 +361,11 @@ impl SessionEngine for ServerConnection12<ConfigRng> {
     fn wants_write(&self) -> bool {
         ServerConnection12::wants_write(self)
     }
-    fn close_notify(&mut self) -> Result<(), Error> {
-        self.send_close_notify();
-        self.check_write_error()
-    }
-    fn abort(&mut self, description: AlertDescription) {
-        ServerConnection12::abort(self, description);
-    }
-    fn is_handshaking(&self) -> bool {
-        ServerConnection12::is_handshaking(self)
-    }
     fn is_handshake_complete(&self) -> bool {
         ServerConnection12::is_handshake_complete(self)
     }
     fn received_close_notify(&self) -> bool {
         ServerConnection12::received_close_notify(self)
-    }
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.tls_exporter(label, context12(context), out)
     }
     fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
@@ -377,5 +380,28 @@ impl SessionEngine for ServerConnection12<ConfigRng> {
     }
     fn peer_server_name(&self) -> Option<&str> {
         ServerConnection12::peer_server_name(self)
+    }
+}
+
+impl SessionEngine for ServerConnection12<ConfigRng> {
+    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
+        self.read_tls(wire);
+        self.process_new_packets()
+    }
+    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
+        self.send_application_data(app)
+    }
+    fn close_notify(&mut self) -> Result<(), Error> {
+        self.send_close_notify();
+        self.check_write_error()
+    }
+    fn abort(&mut self, description: AlertDescription) {
+        ServerConnection12::abort(self, description);
+    }
+    fn is_handshaking(&self) -> bool {
+        ServerConnection12::is_handshaking(self)
+    }
+    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        self.tls_exporter(label, context12(context), out)
     }
 }

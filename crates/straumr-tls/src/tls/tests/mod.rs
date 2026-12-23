@@ -241,6 +241,7 @@ mod alerts;
 mod authentication;
 mod client_auth;
 mod configs;
+mod endings;
 mod entropy;
 mod exporters;
 mod key_update;

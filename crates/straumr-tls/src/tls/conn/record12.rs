@@ -126,6 +126,12 @@ impl Records12 {
         self.pending_write = Some(write);
     }
 
+    /// The handshake will not complete, so our staged key is never put to use. The
+    /// peer's stays: it can still send its `ChangeCipherSpec` and a last alert.
+    pub(super) fn forget_staged_write_key(&mut self) {
+        self.pending_write = None;
+    }
+
     /// Parks the peer's key until its `ChangeCipherSpec`.
     pub(super) fn stage_read(&mut self, read: RecordProtection) {
         self.pending_read = Some(read);
@@ -434,6 +440,13 @@ impl Session12 {
         let h = *h;
         *self = Session12::Keyed(h, master);
         Ok(())
+    }
+
+    /// Drops the master secret. What the hellos settled stays known.
+    pub(super) fn forget_master(&mut self) {
+        if let Session12::Keyed(h, _) = self {
+            *self = Session12::Hello(*h);
+        }
     }
 }
 

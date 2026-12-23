@@ -65,6 +65,7 @@ use crate::tls::crypto::verify_signature;
 use crate::tls::plan::CertificateRequestPlan;
 use crate::tls::{Alert, AlertDescription, ContentType, Error, Negotiated, ProtocolVersion};
 use crate::x509::AnyPublicKey;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -180,6 +181,12 @@ enum State {
     Closed(Closed),
 }
 
+/// Our ephemeral private key, on the group that was picked.
+enum Ephemeral {
+    X25519(X25519PrivateKey),
+    Nist(CurveId, BoxedEcdhPrivateKey),
+}
+
 /// A TLS 1.2 server connection.
 pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     config: alloc::sync::Arc<ServerConfig12>,
@@ -193,12 +200,8 @@ pub struct ServerConnection12<R: RngCore + crate::rng::CryptoRng> {
     /// Buffered handshake transcript hash (RFC 5246 §7.4.9).
     transcript: Transcript,
 
-    /// Ephemeral X25519 private key (used when we pick X25519).
-    x25519: Option<X25519PrivateKey>,
-    /// Ephemeral P-256 ECDH private key (used when we pick SECP256R1).
-    p256: Option<BoxedEcdhPrivateKey>,
-    /// Ephemeral P-384 ECDH private key (used when we pick SECP384R1).
-    p384: Option<BoxedEcdhPrivateKey>,
+    /// Set by our `ServerKeyExchange`, dropped once the master secret is derived.
+    ephemeral: Option<Box<Ephemeral>>,
     /// Negotiated group (one of `ServerConfig12::groups`).
     group: Option<NamedGroup>,
 
@@ -270,9 +273,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             declined_hello: false,
             transcript: Transcript::new(),
 
-            x25519: None,
-            p256: None,
-            p384: None,
+            ephemeral: None,
             group: None,
             session: Session12::Unnegotiated,
             alpn_negotiated: None,
@@ -482,6 +483,13 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     /// `send_application_data`.
     pub fn send_close_notify(&mut self) {
         self.rec.send_close_notify();
+        // A handshake that is not complete never will be. What is left is to hear how it
+        // ends.
+        if self.is_handshaking() {
+            self.session.forget_master();
+            self.ephemeral = None;
+            self.rec.forget_staged_write_key();
+        }
     }
 
     pub(crate) fn check_write_error(&self) -> Result<(), Error> {
@@ -960,29 +968,23 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         let sr = hello.server_random;
 
         // Generate our ephemeral key and capture the on-wire share.
-        let point: Vec<u8> = match group {
-            NamedGroup::X25519 => {
-                let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
-                let pk = sk.public_key().as_bytes().to_vec();
-                self.x25519 = Some(sk);
-                pk
-            }
-            NamedGroup::SECP256R1 => {
-                let sk = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut self.rng)
-                    .map_err(Error::Entropy)?;
-                let pk = sk.public_key().to_sec1();
-                self.p256 = Some(sk);
-                pk
-            }
-            NamedGroup::SECP384R1 => {
-                let sk = BoxedEcdhPrivateKey::try_generate(CurveId::P384, &mut self.rng)
-                    .map_err(Error::Entropy)?;
-                let pk = sk.public_key().to_sec1();
-                self.p384 = Some(sk);
-                pk
-            }
+        let nist = match group {
+            NamedGroup::X25519 => None,
+            NamedGroup::SECP256R1 => Some(CurveId::P256),
+            NamedGroup::SECP384R1 => Some(CurveId::P384),
             _ => return Err(Error::HandshakeFailure),
         };
+        let (own, point) = if let Some(curve) = nist {
+            let sk =
+                BoxedEcdhPrivateKey::try_generate(curve, &mut self.rng).map_err(Error::Entropy)?;
+            let point = sk.public_key().to_sec1();
+            (Ephemeral::Nist(curve, sk), point)
+        } else {
+            let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
+            let point = sk.public_key().as_bytes().to_vec();
+            (Ephemeral::X25519(sk), point)
+        };
+        self.ephemeral = Some(Box::new(own));
 
         let to_sign = signed_message(&cr, &sr, group, &point);
         // Settled against the client's offer on the ClientHello.
@@ -1022,15 +1024,13 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             return Err(Error::UnexpectedMessage);
         }
         let cke = ClientKeyExchange::decode(body)?;
-        // The group is fixed with the hello.
-        let group = self.group.ok_or(Error::UnexpectedMessage)?;
         let hello = self.session.negotiated()?;
         let suite = hello.suite;
 
-        // Complete ECDHE and derive the premaster.
-        let premaster: crate::Zeroizing<Vec<u8>> = match group {
-            NamedGroup::X25519 => {
-                let sk = self.x25519.as_ref().ok_or(Error::InappropriateState)?;
+        // Complete ECDHE and derive the premaster. Our key is of no use after that.
+        let own = self.ephemeral.take().ok_or(Error::InappropriateState)?;
+        let premaster: crate::Zeroizing<Vec<u8>> = match &*own {
+            Ephemeral::X25519(sk) => {
                 let peer: [u8; 32] = cke.point.as_slice().try_into().map_err(|_| Error::Decode)?;
                 let peer = X25519PublicKey::from_bytes(peer);
                 // RFC 7748 §6.1: reject the all-zero (small-order) DH output.
@@ -1039,20 +1039,13 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
                     .to_vec()
                     .into()
             }
-            NamedGroup::SECP256R1 => {
-                let sk = self.p256.as_ref().ok_or(Error::InappropriateState)?;
-                let peer = super::client12::peer_uncompressed_point(CurveId::P256, &cke.point)?;
+            Ephemeral::Nist(curve, sk) => {
+                let peer = super::client12::peer_uncompressed_point(*curve, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
             }
-            NamedGroup::SECP384R1 => {
-                let sk = self.p384.as_ref().ok_or(Error::InappropriateState)?;
-                let peer = super::client12::peer_uncompressed_point(CurveId::P384, &cke.point)?;
-                sk.diffie_hellman(&peer)
-                    .map_err(|_| Error::PeerMisbehaved)?
-            }
-            _ => return Err(Error::HandshakeFailure),
         };
+        drop(own);
 
         // master_secret + key_block. The transcript at this point covers
         // CH .. SH .. Cert .. SKE .. (CertReq?) .. SHDone, and we are
@@ -1159,6 +1152,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         self.rec.emit_encrypted(ContentType::Handshake, &finished)?;
 
         self.rec.close_ccs_window();
+        // Kept for exporters alone, and those need the extension.
+        if !self.ems_negotiated {
+            self.session.forget_master();
+        }
         self.state = State::Connected;
         Ok(())
     }

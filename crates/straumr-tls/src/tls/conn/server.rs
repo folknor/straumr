@@ -40,6 +40,7 @@ use crate::tls::crypto::{
 };
 use crate::tls::plan::CertificateRequestPlan;
 use crate::tls::{AlertDescription, Error, Negotiated, ProtocolVersion, SigningKey};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use std::sync::Arc;
@@ -306,7 +307,9 @@ mod retry_tests {
 /// What checking the client's Finished needs, derived together at the end
 /// of our flight: the client handshake and application traffic
 /// secrets, and our application traffic secret (whose key our Finished already
-/// installed for writing).
+/// installed for writing). Kept in a box and used where it is, like
+/// [`PendingServerFlight`]: a secret that is moved away stays behind as well, in a
+/// connection that can live long.
 struct ClientFinishKeys {
     handshake_secret: Secret,
     application_secret: Secret,
@@ -344,7 +347,7 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     suite: Option<SuiteParams>,
     /// What checking the client's Finished needs, set together once our
     /// flight is out and consumed by that check.
-    client_finish: Option<ClientFinishKeys>,
+    client_finish: Option<Box<ClientFinishKeys>>,
     /// `exporter_master_secret` for the application-layer Exporter API.
     exporter_secret: Option<Secret>,
     /// ALPN protocol the server picked from the client's offer.
@@ -362,7 +365,7 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     /// use, the server flight is built through Certificate, the
     /// `CertificateVerify` input + the state needed to finish the flight is
     /// stashed here, and the engine yields. `provide_signature` consumes it.
-    pending_flight: Option<PendingServerFlight>,
+    pending_flight: Option<Box<PendingServerFlight>>,
     /// mTLS: the client's certificate chain (leaf first) after parsing its
     /// `Certificate` message. Empty if the client offered no cert.
     client_cert_chain: Option<crate::tls::CertChain>,
@@ -702,8 +705,14 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             self.close(CloseReason::Failed);
             return Err(error);
         }
-        // The rest of a flight that waits for a signature could not follow it.
+        // The rest of a flight that waits for a signature could not follow it, and a
+        // handshake that is not complete never will be. Only the key for the client's
+        // records is still of use, to hear how it ends.
         self.pending_flight = None;
+        if self.is_handshaking() {
+            self.client_finish = None;
+            self.exporter_secret = None;
+        }
         if self.core.received_close_notify() {
             self.close(CloseReason::Graceful);
         }
@@ -729,7 +738,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     }
 
     /// Parks the connection in [`State::Closed`]: every failure, fatal
-    /// alert and `close_notify` path funnels through here. A server flight
+    /// alert and `close_notify` path funnels through here. The secrets go with
+    /// the engine, which a connection drops when it fails. A server flight
     /// suspended for an external `CertificateVerify` signature is dropped
     /// with it - once the connection is dead, a late `provide_signature`
     /// must not be able to emit CertificateVerify + Finished and revive
@@ -1134,14 +1144,14 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             .negotiated_sig_scheme
             .expect("signature scheme negotiated during ClientHello");
         if matches!(self.config.identity.key, SigningKey::External { .. }) {
-            self.pending_flight = Some(PendingServerFlight {
+            self.pending_flight = Some(Box::new(PendingServerFlight {
                 scheme,
                 content,
                 shts,
                 chts,
                 ks,
                 ch_random: ch.random,
-            });
+            }));
             self.state = State::AwaitingCertVerifySignature;
             return Ok(());
         }
@@ -1152,7 +1162,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             Some(&mut self.rng),
         )?;
         self.emit_certificate_verify(scheme, &sig);
-        self.finish_server_flight(shts, chts, ks, ch.random)
+        self.finish_server_flight(&shts, &chts, &mut ks, ch.random)
     }
 
     /// RFC 8446 §4.2.10: a client that offers early data is already sending it,
@@ -1182,22 +1192,15 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     /// the server `Finished`, derives the 1-RTT application secrets over
     /// `Hash(CH..server Finished)`, installs the server write key, stores the
     /// per-connection secrets/schedule, and advances the handshake state.
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::needless_pass_by_value,
-            reason = "Test engines retain the server handshake secret for assertions"
-        )
-    )]
     fn finish_server_flight(
         &mut self,
-        shts: Secret,
-        chts: Secret,
-        mut ks: KeySchedule,
+        shts: &Secret,
+        chts: &Secret,
+        ks: &mut KeySchedule,
         ch_random: [u8; 32],
     ) -> Result<(), Error> {
         let suite = self.suite.ok_or(Error::InappropriateState)?;
-        self.send_finished(suite, &shts);
+        self.send_finished(suite, shts);
         // CertificateVerify and Finished must be queued before the flight
         // counts as sent.
         self.core.check_write_error()?;
@@ -1217,14 +1220,14 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
 
         self.core.set_write(suite.crypter(&sats));
 
-        self.client_finish = Some(ClientFinishKeys {
-            handshake_secret: chts,
+        self.client_finish = Some(Box::new(ClientFinishKeys {
+            handshake_secret: chts.clone(),
             application_secret: cats,
             server_application_secret: sats,
-        });
+        }));
         #[cfg(test)]
         {
-            self.server_hs_secret = Some(shts);
+            self.server_hs_secret = Some(shts.clone());
         }
         // mTLS: expect Certificate next instead of Finished.
         self.state = if self.config.common.client_auth.is_some() {
@@ -1251,14 +1254,14 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         if self.state != State::AwaitingCertVerifySignature || self.core.sent_close_notify() {
             return Err(Error::InappropriateState);
         }
-        let pf = self
+        let mut pf = self
             .pending_flight
             .take()
             .ok_or(Error::InappropriateState)?;
         let identity = &self.config.identity;
         identity.check_own_signature(pf.scheme, &pf.content, signature)?;
         self.emit_certificate_verify(pf.scheme, signature);
-        self.finish_server_flight(pf.shts, pf.chts, pf.ks, pf.ch_random)
+        self.finish_server_flight(&pf.shts, &pf.chts, &mut pf.ks, pf.ch_random)
     }
 
     /// If the flight is suspended awaiting an external signature, returns the
@@ -1483,8 +1486,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             inbound_limit,
             TrafficSecrets::new(
                 suite,
-                keys.application_secret,
-                keys.server_application_secret,
+                keys.application_secret.clone(),
+                keys.server_application_secret.clone(),
             ),
         )?;
         // No further transcript hash is needed, so stop buffering handshake
