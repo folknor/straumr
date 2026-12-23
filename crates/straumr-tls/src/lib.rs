@@ -53,7 +53,7 @@ pub use stream::{TlsStream, transport_error};
 mod connector;
 mod roots;
 #[cfg(feature = "ureq")]
-pub use connector::{Secured, TlsConnector};
+pub use connector::{Secured, TlsConnector, UreqFailure};
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub use roots::{NativeRoots, RootSetting, RootsError, SkipReason, Skipped};
 #[cfg(feature = "webpki-roots")]

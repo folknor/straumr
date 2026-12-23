@@ -133,7 +133,7 @@ mod http {
     use super::*;
     use std::sync::Arc;
     use straumr_tls::{
-        TlsConnector,
+        TlsConnector, UreqFailure,
         tls::{CertificateVerifier, ClientConfigBuilder, PeerCertificates, VerifierError},
     };
     use ureq::{
@@ -163,8 +163,9 @@ mod http {
             .read_to_string()
     }
     fn refusal(result: Result<String, ureq::Error>) -> Error {
-        match result {
-            Err(ureq::Error::Io(e)) => reason(&e).clone(),
+        let error = result.unwrap_err();
+        match UreqFailure::of(&error) {
+            Some(UreqFailure::Peer(e) | UreqFailure::Local(e)) => e.clone(),
             other => panic!("{other:?}"),
         }
     }

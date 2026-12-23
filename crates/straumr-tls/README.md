@@ -138,6 +138,9 @@ fn agent() -> Result<Agent, ConfigError> {
 }
 ```
 
+Without a proxy `TlsConnector::agent` makes the whole agent. Prefer it there: it also marks a
+lookup or a dial that failed as such, which nobody does in the chain above.
+
 The `ClientConfig` has every setting, so one that cannot be used is known before
 there is an agent. It trusts nobody that it was not given. The connector takes the
 server's name from each URL and speaks HTTP/1.1 alone. It refuses a configuration
@@ -160,32 +163,39 @@ for verification in there change anything here.
 
 A response body without a length ends with the server's close_notify. If the connection is
 cut before that, reading the body fails, also where ureq over another TLS would take it for
-complete. An error after the first bytes of an answer has the kind `Other` instead of
-`UnexpectedEof`, `ConnectionReset` or `ConnectionAborted` for that reason. `Error::of` and
-`transport_error` still tell what it was.
+complete. A decoder that stops at the end of its own data hears of no cut after that.
 
-A TLS failure arrives as `ureq::Error::Io`, and a timeout of ureq as its own:
+`UreqFailure::of` tells from the `ureq::Error` of a call which layer failed, and
+`UreqFailure::of_body` from the `io::Error` of a body's reader. Where TLS or the connection under
+it fails, a timeout apart, that is a `ureq::Error::Other`, which only these two can read:
 
 ```rust
-use straumr_tls::tls::{CertificateReason as Reason, Error};
+use straumr_tls::{UreqFailure, tls::{CertificateReason as Reason, Error}};
 
 fn explain(error: &ureq::Error) -> &'static str {
-    let ureq::Error::Io(io) = error else {
-        return "not about TLS";
-    };
-    match Error::of(io) {
-        Some(Error::Certificate(refusal)) => match refusal.reason() {
+    match UreqFailure::of(error) {
+        Some(UreqFailure::Timeout(_)) => "it took too long",
+        Some(UreqFailure::ServerName) => "no certificate can be checked for this host",
+        Some(UreqFailure::Lookup(_)) => "the lookup gave no address to use",
+        Some(UreqFailure::Connection(_)) => "the connection could not be made, or broke",
+        Some(UreqFailure::Peer(Error::Certificate(refusal))) => match refusal.reason() {
             Reason::NameMismatch => "issued for another name",
             Reason::Expired => "expired or not yet valid",
             Reason::SelfSigned => "self-signed and not trusted",
             Reason::UnknownIssuer => "issued by an unknown CA",
             _ => "refused for another reason",
         },
-        Some(Error::NotTls) => "the server does not speak TLS",
-        _ => "not about the certificate",
+        Some(UreqFailure::Peer(Error::NotTls)) => "the server does not speak TLS",
+        Some(UreqFailure::Peer(_)) => "TLS with the server failed",
+        Some(UreqFailure::Local(_)) => "TLS cannot go on here",
+        Some(UreqFailure::Io(_)) => "an I/O error, and nobody knows of what",
+        _ => "for ureq to say",
     }
 }
 ```
+
+It names a layer and does not say whether to try again. Its documentation has what it cannot
+tell, such as whose failure it is when the response of another request is the body of this one.
 
 ## What a refusal says
 

@@ -34,6 +34,82 @@ drivers poll the transport beside the signer. A blocking one can only do that wh
 is a descriptor and so is the transport, or look at the transport between slices of the wait, for
 which it would have to be non-blocking. From reading.
 
+## STR-876 - The end of an asynchronous TLS 1.2 stream waits until our answer to it is sent
+
+After the peer's close_notify, `read_plain_async` in `straumr-tls/src/stream/asynchronous.rs` returns
+`Pending` until our own close_notify is written and flushed. That is on purpose, as its comment says:
+nobody may poll the stream again after its end, and the peer waits for the answer. But if the peer keeps its TCP
+connection open and has stopped reading, so that the send buffer is full, the reader does not
+learn that the peer has left until something else ends the wait. TLS 1.3 needs no such answer. The
+blocking stream gives the end even if the answer cannot be sent. straumr-server depends on this
+read: `poll_gone` in `web/runtime.rs` looks for a client that has left, for `Config::on_disconnect`,
+and then drops the work only when a limit such as `Config::silence` or a request timeout does. Found
+while that option was written, and left out of it. Open: whether the end can be told
+at once without losing the answer in the usual case, or whether the server asks the connection for
+`received_close_notify` beside the read, for which its generic socket has no way now. If the wait is to stay, the
+documentation of `TlsStream` and `OnDisconnect` should say so. From reading, not reproduced.
+
+## STR-877 - An `RngCore` need not say that it can fail
+
+In `straumr-tls/src/rng/mod.rs` the method that an implementor has to write is `fill_bytes`, which
+cannot fail. `try_fill_bytes` has a default body that calls it and returns `Ok(())`. The generators and
+signers draw through `try_fill_bytes`, so as to report a source that fails as an `RngError`. Somebody
+who implements the trait for such a source and writes only what the compiler asks for can panic or
+give bad bytes, and the documentation does not say which of the two is called. Every source in the
+production code here has both methods, so this is about implementors outside. Move: require
+`try_fill_bytes`, and make `fill_bytes` from it, with a panic on failure as `OsRng` has. Then a few
+sources in the tests that have only `fill_bytes` change too: in `ec/boxed.rs`, `rng/nist_kat.rs`,
+`bignum/prime.rs` and `tls/conn/server.rs`. `next_u32` and `next_u64` draw through the
+infallible one and need a look. It breaks implementors, so it is cheapest before the first release.
+From reading.
+
+## HTTP
+
+## STR-878 - `?` can give a response's caller the error of another request
+
+`From<io::Error> for Error` in `straumr-http/src/error.rs` gives back any `Error` that is the direct
+payload, and cannot tell whether a `Response` put it there. If a writer that a response is copied to
+uses straumr-http itself and fails with the error of its own request, then after
+`io::copy(&mut response, &mut sink)?` the kind, `origin()`, `stream()`, `dispatch()` and
+`connection_reused()` are those of the sink's request. The dangerous case is closed: an error that is
+`unprocessed()` becomes `Io` with the other as its source, so no answered request is said to be
+untouched. What is left names the wrong request. Move: mark privately what a `Response` gives as a
+reader and recover only that. The conversions inside the client and the decoder (`client.rs`,
+`decode.rs`, `session.rs`) also go through `From` and have to be handled apart, and the rule in
+`reference/error-model.md`, under "What may be repeated", changes with it. No such writer is in this
+repository. From reading.
+
+## SFTP
+
+## STR-879 - A refused rename whose temporary file is gone counts as not published
+
+When the server refuses the rename of an atomic upload, the client removes the temporary file.
+`move_on` in `straumr-sftp/src/atomic.rs` takes "no such file" for that REMOVE as a successful cleanup and
+records `Publication::NotPublished` with `Leftover::None`. `is_settled` in `types.rs` is true of that,
+so `close` does not report such an upload if its call was dropped. But the server had confirmed that it
+made the file. If it is gone, either somebody else removed it or the rename took effect although
+the server said that it failed. The two answers contradict each other, and the state of the target is not known. It takes a faulty
+server, somebody who interferes, or a system that reports a failure for a rename that was done. Move: remember
+that a rename was refused, and record `Publication::Unknown` if the REMOVE then finds nothing. Where no
+rename was sent, `NotPublished` stays right. That a refusal alone counts as `NotPublished`, on the
+server's word, is decided and is not in question here. To settle with it: whether the call then fails with
+`CommitUnknown`, which `commit_unknown` would make of it, and the words of `Publication` and the README, which speak
+only of a rename that was not answered. A scripted server that refuses the rename and answers the
+REMOVE with status 2 would show it. From reading.
+
+## STR-880 - An exclusive upload forgets which file it made when the size is wrong
+
+After `Error::SizeMismatch` or `Error::Changed`, `Client::upload` in `straumr-sftp/src/client.rs`
+replaces the whole `UploadCheckpoint` with a new one, and `created()` is false again. The next attempt of an
+exclusive upload asks for a new file and is refused, because the file of the first one is there. The
+caller has to remove it, and can no longer tell from the checkpoint that it is its own. It takes a
+file whose size at the end is not what was written, or one that is shorter than the checkpoint when
+the upload resumes. Resetting the offset alone would let the next attempt cut the file back to nothing and go on
+in it. Open: whether that is safe. Either error can mean that somebody else has written to the file
+or put another in its place, although the caller has to rule that out. If the reset stays, the
+documentation of `UploadCheckpoint` and `invalidates_checkpoint` should say what it means for an exclusive upload. From
+reading.
+
 ## Channels, locks and wakes
 
 ## STR-795 - Require the event-listener that wakes outside its lock, once there is one

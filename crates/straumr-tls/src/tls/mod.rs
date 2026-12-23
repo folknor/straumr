@@ -39,6 +39,8 @@ pub use config::{
 };
 pub use connection::{Connection, HandshakeInfo, SignatureRequest, Step};
 pub use crypto::SupportedCipherSuite;
+#[cfg(feature = "ureq")]
+pub(crate) use error::ClientFault;
 pub use error::{
     Alert, AlertDescription, AlertLevel, Error, Negotiated, OfferRefused, RetryRequest,
 };

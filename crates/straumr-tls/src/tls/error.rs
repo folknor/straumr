@@ -495,6 +495,17 @@ impl From<super::pki::Fault> for Error {
     }
 }
 
+/// See [`Error::client_fault`].
+#[cfg(feature = "ureq")]
+pub(crate) enum ClientFault {
+    /// The connection ended under TLS.
+    Connection,
+    /// The server's TLS, or what this side's policy says of it.
+    Peer,
+    /// This side could not go on.
+    Local,
+}
+
 impl Error {
     /// The alert that the peer ended the connection with, whether it had read more
     /// than the first hello ([`AlertReceived`](Self::AlertReceived)) or not
@@ -568,6 +579,55 @@ impl Error {
             | Self::UnsupportedKeyType
             | Self::PlaintextBufferFull
             | Self::OutputBufferFull => A::InternalError,
+        }
+    }
+
+    /// What failed when a client's stream without an identity gave this error. Elsewhere the
+    /// same variant can be about something else: [`IllegalParameter`](Self::IllegalParameter)
+    /// is also an exporter's answer to its caller, and
+    /// [`HandshakeFailure`](Self::HandshakeFailure) a signer's.
+    #[cfg(feature = "ureq")]
+    pub(crate) fn client_fault(&self) -> ClientFault {
+        match self {
+            Self::Truncated => ClientFault::Connection,
+            Self::Decode
+            | Self::UnexpectedMessage
+            | Self::BadRecordMac
+            | Self::HandshakeFailure
+            | Self::NothingInCommon(_)
+            | Self::OfferRefused(_)
+            | Self::UnsupportedVersion
+            | Self::Certificate(_)
+            | Self::DisallowedSignature { .. }
+            | Self::QuietLimit
+            | Self::PeerFlood
+            | Self::PeerMisbehaved
+            | Self::AlertReceived(_)
+            | Self::IllegalParameter
+            | Self::RecordOverflow
+            | Self::InappropriateFallback
+            | Self::NoApplicationProtocol
+            | Self::UnsupportedExtension
+            | Self::MissingExtension
+            | Self::DecryptError
+            | Self::CertificateRequired
+            | Self::ExtendedMasterSecretRequired
+            | Self::NotTls => ClientFault::Peer,
+            // The keys can be used up in either direction.
+            Self::TooManyRecords
+            | Self::VerifierUnavailable(_)
+            | Self::OutputQueued
+            | Self::InappropriateState
+            | Self::NoVerificationTime
+            | Self::MissingServerName
+            | Self::Entropy(_)
+            | Self::SignerFailed(_)
+            | Self::OwnSignatureInvalid
+            | Self::ManualSignatureRequired
+            | Self::UnsupportedKeyType
+            | Self::UnsupportedSignatureScheme(_)
+            | Self::PlaintextBufferFull
+            | Self::OutputBufferFull => ClientFault::Local,
         }
     }
 

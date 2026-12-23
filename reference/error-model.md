@@ -102,6 +102,14 @@ transport below that would look the same is wrapped first, and `transport_error`
 back. So the TLS of a proxy under the TLS of an origin is never taken for the origin's. An
 `io::Error` from anywhere else can hold any TLS error and proves nothing.
 
+ureq passes on what its transport says, but takes some kinds of `io::Error` for the end of a
+body and rewraps others. So the connector for it gives a failure of TLS or of the connection
+under it, at whatever moment, in a type that ureq does not look into, and `UreqFailure` reads
+that. Only a timeout goes back as ureq's own, unless ureq would go on after it on a stream that is
+over. An `io::Error` without the mark is nobody's: it can come from the reader of a request body.
+An I/O error of the lookup, and what the system says to a dial, are marked only where the
+connector makes the agent itself.
+
 An HTTP error keeps the `tls::Error` and its `TlsPeer` beside its source, and `tls()` gives
 both, also on the errors of straumr-proxy and on the dial errors of straumr-ws. `None` means
 that it is not known. A login provider, a body's reader or a TLS factory can fail with the

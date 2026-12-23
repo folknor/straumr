@@ -254,6 +254,17 @@ bifrost needs none of these to compile.
     false for a signer that is local.
   - An empty entry in a chain is `ConfigError::IdentityCertificate` with its index, and no longer
     `IdentityChainEmpty`. `ClientConfig::server_name`. The exporter of TLS 1.3 refuses an empty label.
+  - `RootCertStore::add_webpki_roots` returns `WebpkiRoots`, with the count in `loaded` and what was
+    left out in `skipped`, each a `SkippedRoot`. straumr-diagnostics has `TlsBundledRootsSkipped`.
+  - `x509::Error::{LimitExceeded(ParseLimit), UnsupportedName}`, for a certificate or CRL that goes
+    beyond what is read, in place of `Malformed`. `Certificate::check_well_formed` checks more, and a
+    name can have an `x500UniqueIdentifier` that is a BIT STRING.
+  - A server name can have an underscore, as in `mail_internal.example`, which was
+    `ConfigError::InvalidServerName` (straumr#34).
+  - ureq: `UreqFailure::{of, of_body}` tell which layer failed under a call. Where TLS or the
+    connection under it fails, `TlsConnector` gives a `ureq::Error::Other` in place of an
+    `Error::Io`, which only `UreqFailure` reads: `tls::Error::of` and `transport_error` have
+    nothing to look at any more (straumr#51).
 - straumr-http: `tls::WrongServerName`, `InvalidRequest::{TraceBody, TraceCredentials}`. A key of
   `Config::addresses` that no URL can have is an invalid setting. An empty body with a
   `Content-Encoding` is an empty body and no longer an error. An error of making a request, from
@@ -575,6 +586,10 @@ What changed since, by the old name. The entries themselves are below.
 - `web::Config::on_disconnect` with `web::OnDisconnect::{Ignore, EndReply, EndRequest}`: a quiet
   source of a reply, and on Tokio a pending handler, can end when the client leaves. `Ignore`,
   the default, is what was before.
+- `Reply::chunks` and `Reply::sse_chunks` take a `Stream` of pieces. `web::Config::heartbeat`, 15
+  seconds, is how often a quiet stream of `Reply::sse`, `Reply::sse_chunks` or `runtime::sse` gets a
+  heartbeat from the server. Such a stream was cut off after `silence`. `Duration::MAX` is what was
+  before.
 
 ### straumr-sftp, not used by bifrost
 
@@ -598,3 +613,6 @@ What changed since, by the old name. The entries themselves are below.
 - `UploadOptions::mode` is an `UploadMode`: `ServerDefault`, `OnCreate(Mode)` or `Exact(Mode)`
   in place of `None` and `Some(mode)`, which was `Exact`. A new file has `0600` until `Exact` sets
   its bits, now also in a direct upload.
+- `Sftp::from_command_with_stderr`, in both drivers, leaves the standard error of the process to a
+  file of the caller. The `interrupt` of the blocking `from_io` has a thread from the start, so it is
+  called however few threads are left at the end. `PipeOp::StartReaper` is gone.

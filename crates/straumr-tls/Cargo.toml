@@ -61,7 +61,8 @@ tokio = { workspace = true, features = ["io-util", "rt", "time"]}
 serde_json.workspace = true
 # json loads serde_json, whose impls for integers and strings break inference
 # that only works while the standard library has the sole impl.
-ureq = { workspace = true, features = ["json"]}
+# gzip shows that a cut under a compressed body is still told as one.
+ureq = { workspace = true, features = ["gzip", "json"]}
 
 [[example]]
 name = "https_get"

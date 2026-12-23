@@ -1,0 +1,374 @@
+//! What failed under ureq, said by whoever saw it and carried past ureq to the caller.
+use crate::{
+    stream::transport_error,
+    tls::{ClientFault, ConfigError, Error},
+};
+use alloc::boxed::Box;
+use core::fmt;
+use std::io;
+
+/// The payload of every `ureq::Error::Other` that comes from this module.
+///
+/// `Error::Io` would not do. ureq takes three of its kinds for the end of a body without a
+/// length, so whoever cuts the connection could shorten one unnoticed, and its decompression
+/// makes any I/O error one of its own that nobody can open. An error of its own type ureq
+/// passes on as it is, also through the `io::Error` of a body's reader.
+pub(super) enum Failure {
+    /// The host in the URL is no name or address that a certificate can be checked for.
+    ServerName,
+    Lookup(io::Error),
+    Dial(io::Error),
+    /// As the [`TlsStream`](crate::TlsStream) returned it.
+    Stream(io::Error),
+}
+
+impl From<Failure> for ureq::Error {
+    fn from(failure: Failure) -> Self {
+        Self::Other(Box::new(failure))
+    }
+}
+
+/// The error of ureq that `error` carries.
+pub(super) fn carried(error: &io::Error) -> Option<&ureq::Error> {
+    error.get_ref()?.downcast_ref()
+}
+
+impl Failure {
+    /// Somebody else's error goes no further than `source()`: it may quote anything.
+    fn cause(&self) -> Option<&io::Error> {
+        match self {
+            Self::ServerName => None,
+            Self::Lookup(error) | Self::Dial(error) => Some(error),
+            Self::Stream(error) => Some(transport_error(error).unwrap_or(error)),
+        }
+    }
+
+    /// The error of the TLS over this very connection.
+    fn tls(&self) -> Option<&Error> {
+        match self {
+            Self::Stream(error) => Error::of(error),
+            _ => None,
+        }
+    }
+
+    fn view(&self) -> UreqFailure<'_> {
+        match self {
+            Self::ServerName => UreqFailure::ServerName,
+            Self::Lookup(error) => UreqFailure::Lookup(Some(error)),
+            Self::Dial(error) => UreqFailure::Connection(error),
+            Self::Stream(error) => match Error::of(error) {
+                Some(tls) => match tls.client_fault() {
+                    ClientFault::Connection => UreqFailure::Connection(error),
+                    ClientFault::Peer => UreqFailure::Peer(tls),
+                    ClientFault::Local => UreqFailure::Local(tls),
+                },
+                None => below(transport_error(error).unwrap_or(error)),
+            },
+        }
+    }
+}
+
+/// What the transport under TLS said. It can be a tunnel through a proxy over TLS of this
+/// connector, which has judged its own failure. What others say of another layer is not
+/// known to be about the connection.
+fn below(said: &io::Error) -> UreqFailure<'_> {
+    match carried(said) {
+        Some(ureq::Error::Timeout(reason)) => UreqFailure::Timeout(*reason),
+        // Wrapped by the connector, so that no write is tried twice.
+        Some(ureq::Error::Io(error)) => below(error),
+        Some(ureq::Error::Other(other)) => match other.downcast_ref::<Failure>() {
+            Some(failure) => failure.view(),
+            None => UreqFailure::Io(said),
+        },
+        Some(_) => UreqFailure::Io(said),
+        None if Error::of(said).is_some() => UreqFailure::Io(said),
+        None => UreqFailure::Connection(said),
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ServerName => ConfigError::InvalidServerName.fmt(f),
+            Self::Lookup(_) => f.write_str("the lookup of the host failed"),
+            Self::Dial(_) => f.write_str("the connection could not be set up"),
+            Self::Stream(_) => match self.tls() {
+                Some(tls) => tls.fmt(f),
+                None => f.write_str("the connection under TLS failed"),
+            },
+        }
+    }
+}
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.view().fmt(f)
+    }
+}
+impl core::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self.tls() {
+            Some(tls) => tls.source(),
+            None => self.cause().map(|error| error as _),
+        }
+    }
+}
+
+/// Which layer failed under a call of ureq with a [`TlsConnector`](crate::TlsConnector).
+///
+/// ```
+/// use straumr_tls::UreqFailure;
+/// fn is_worth_another_try(error: &ureq::Error) -> bool {
+///     match UreqFailure::of(error) {
+///         Some(UreqFailure::Timeout(_) | UreqFailure::Connection(_) | UreqFailure::Lookup(_)) => true,
+///         // Nobody here knows whose it is, but this caller sends no body from a reader.
+///         Some(UreqFailure::Io(io)) => io.kind() == std::io::ErrorKind::UnexpectedEof,
+///         _ => false,
+///     }
+/// }
+/// ```
+///
+/// This names a layer and gives no advice. Whether the server has acted on the request, or
+/// may get it twice, is for the caller to know.
+///
+/// With a proxy over TLS each of these can be about the way to the proxy as well.
+///
+/// # What it cannot tell
+///
+/// A request body that is read from the response of another request fails with the failure of
+/// that one, and is taken for one of this request. A reader keeps out of this by giving its
+/// errors as `io::Error::other(ureq::Error::Other(..))`, for which there is `None` here.
+///
+/// ureq hides what broke the connection behind `Error::Json`, if it reads the JSON right off
+/// the connection. If `is_io()` of the error in there is true, `io::Error::from` gives the
+/// error back, for [`of_body`](Self::of_body). Any other error about the JSON says nothing
+/// about the connection, though the conversion makes an `io::Error` of it too.
+///
+/// `Agent::shutdown` ends a call that waits for TLS as a cut connection would.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub enum UreqFailure<'a> {
+    /// The timeout as ureq names it. As a rule a limit from its configuration has run out, but
+    /// ureq says it also where the system gave up on a connection.
+    Timeout(ureq::Timeout),
+    /// The host is no name or address that a certificate can be checked for.
+    ServerName,
+    /// The host was not found, or has no address of the family that ureq is to use, which is
+    /// `None`. An error of the lookup itself is here with an agent from
+    /// [`TlsConnector::agent`](crate::TlsConnector::agent), and is [`Io`](Self::Io) in a chain
+    /// made by hand.
+    Lookup(Option<&'a io::Error>),
+    /// The connection could not be set up, or it broke. A socket that this machine cannot
+    /// have is here too, so look at the error.
+    ///
+    /// The kind is what the system or the transport said, also after the first bytes of an
+    /// answer. For a connection that ended, where the transport calls that no error, it is
+    /// `UnexpectedEof`, and [`tls::Error::of`](Error::of) gives
+    /// [`Truncated`](Error::Truncated).
+    ///
+    /// A refused connection is here only with an agent from
+    /// [`TlsConnector::agent`](crate::TlsConnector::agent), and is [`Io`](Self::Io) in a chain
+    /// made by hand.
+    Connection(&'a io::Error),
+    /// The peer's TLS: its certificate was refused, it sent an alert, or something that TLS or
+    /// the policy does not permit.
+    Peer(&'a Error),
+    /// TLS on this side: no entropy, no time to check a certificate at, a verifier that could
+    /// not check, or a key that is used up.
+    Local(&'a Error),
+    /// An I/O error of which nobody knows what it is about. The connection is not ruled out.
+    ///
+    /// The reader of a request body can fail with it, a TLS error included, and one that
+    /// reads text can find a body that is no UTF-8. With a connector chain made by hand it is
+    /// also what the lookup and TCP say, and a transport of others under this TLS can fail
+    /// with something that only it understands. ureq itself gives `UnexpectedEof` for an answer
+    /// that is not complete though the server closed TLS as it should, which its decompression
+    /// can turn into an error of its own, and `NotConnected` for an agent that was shut down.
+    Io(&'a io::Error),
+}
+
+impl<'a> UreqFailure<'a> {
+    /// What failed, or `None` for what only ureq has a name for: a status, a broken rule of
+    /// HTTP, a limit on sizes, a refusal by a proxy, a chain that gave no connection.
+    ///
+    /// ```
+    /// # use straumr_tls::UreqFailure;
+    /// assert!(UreqFailure::of(&ureq::Error::StatusCode(500)).is_none());
+    /// ```
+    pub fn of(error: &'a ureq::Error) -> Option<Self> {
+        match error {
+            ureq::Error::Timeout(reason) => Some(Self::Timeout(*reason)),
+            ureq::Error::HostNotFound => Some(Self::Lookup(None)),
+            ureq::Error::Io(error) => Self::of_body(error),
+            ureq::Error::Other(other) => other.downcast_ref().map(Failure::view),
+            _ => None,
+        }
+    }
+
+    /// As [`of`](Self::of), for what the reader of a response body gave.
+    pub fn of_body(error: &'a io::Error) -> Option<Self> {
+        match carried(error) {
+            Some(error) => Self::of(error),
+            None => Some(Self::Io(error)),
+        }
+    }
+}
+
+/// An error that somebody else made may quote anything, so only its kind is shown.
+impl fmt::Debug for UreqFailure<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Shown<'a>(&'a io::Error);
+        impl fmt::Debug for Shown<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                if self.0.get_ref().is_none() || Error::of(self.0).is_some() {
+                    self.0.fmt(f)
+                } else {
+                    self.0.kind().fmt(f)
+                }
+            }
+        }
+        match self {
+            Self::Timeout(reason) => f.debug_tuple("Timeout").field(reason).finish(),
+            Self::ServerName => f.write_str("ServerName"),
+            Self::Lookup(error) => f.debug_tuple("Lookup").field(&error.map(Shown)).finish(),
+            Self::Connection(error) => f.debug_tuple("Connection").field(&Shown(error)).finish(),
+            Self::Peer(error) => f.debug_tuple("Peer").field(error).finish(),
+            Self::Local(error) => f.debug_tuple("Local").field(error).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(&Shown(error)).finish(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::{AlertDescription, CertificateReason};
+    use alloc::{format, string::ToString};
+    use core::error::Error as _;
+    use io::ErrorKind;
+    use ureq::Timeout;
+
+    /// As it reaches the caller, straight and by way of a body's reader, whose error is of
+    /// the kind that ends no body and goes back to what it was.
+    fn told(error: ureq::Error, check: impl Fn(Option<UreqFailure<'_>>)) {
+        check(UreqFailure::of(&error));
+        let read = error.into_io();
+        check(UreqFailure::of_body(&read));
+        check(UreqFailure::of(&read.into()));
+    }
+
+    #[test]
+    fn every_failure_of_a_stream_has_its_layer() {
+        for (error, peer) in [
+            (Error::Certificate(CertificateReason::Expired.into()), true),
+            (Error::AlertReceived(AlertDescription::InternalError), true),
+            (Error::AlertReceived(AlertDescription::CloseNotify), true),
+            (Error::BadRecordMac, true),
+            (Error::NotTls, true),
+            (Error::QuietLimit, true),
+            (Error::ExtendedMasterSecretRequired, true),
+            (Error::Entropy(crate::rng::RngError::Unavailable), false),
+            (Error::NoVerificationTime, false),
+            (
+                Error::VerifierUnavailable(crate::tls::VerifierUnavailable::new("busy")),
+                false,
+            ),
+            (Error::TooManyRecords, false),
+        ] {
+            let stream = Failure::Stream(crate::stream::invalid(error.clone()));
+            told(stream.into(), |failure| match failure {
+                Some(UreqFailure::Peer(found)) if peer => assert_eq!(*found, error),
+                Some(UreqFailure::Local(found)) if !peer => assert_eq!(*found, error),
+                other => panic!("{error:?}: {other:?}"),
+            });
+        }
+        let end = || io::Error::new(ErrorKind::UnexpectedEof, Error::Truncated);
+        told(Failure::Stream(end()).into(), |failure| {
+            let Some(UreqFailure::Connection(found)) = failure else {
+                panic!("{failure:?}");
+            };
+            assert_eq!(found.kind(), ErrorKind::UnexpectedEof);
+            assert_eq!(Error::of(found), Some(&Error::Truncated));
+        });
+    }
+
+    #[test]
+    fn what_a_transport_says_is_as_good_as_its_evidence() {
+        let kind = |error: ureq::Error| {
+            let said = error.into_io();
+            match below(&said) {
+                UreqFailure::Connection(error) => Ok(error.kind()),
+                other => Err(format!("{other:?}")),
+            }
+        };
+        let reset = || io::Error::from(ErrorKind::ConnectionReset);
+        assert_eq!(kind(reset().into()), Ok(ErrorKind::ConnectionReset));
+        // As the adapter for TLS wraps what a block's second try could repeat.
+        let whole = ureq::Error::Other(Box::new(io::Error::other("secret")));
+        let wrapped = io::Error::other(ureq::Error::Io(ErrorKind::WouldBlock.into()));
+        assert!(matches!(below(&wrapped),
+            UreqFailure::Connection(e) if e.kind() == ErrorKind::WouldBlock));
+        let foreign = io::Error::new(ErrorKind::Interrupted, Error::BadRecordMac);
+        let wrapped = io::Error::other(ureq::Error::Io(foreign));
+        assert!(matches!(below(&wrapped), UreqFailure::Io(_)));
+        // The layer below was a connector of ours, and knows.
+        let mac = || crate::stream::invalid(Error::BadRecordMac);
+        assert_eq!(
+            kind(Failure::Stream(mac()).into()).unwrap_err(),
+            "Peer(BadRecordMac)"
+        );
+        // One of others knows, and cannot tell us.
+        assert_eq!(kind(whole).unwrap_err(), "Io(Other)");
+        assert_eq!(kind(ureq::Error::Tls("t")).unwrap_err(), "Io(Other)");
+        assert!(kind(mac().into()).unwrap_err().starts_with("Io("));
+        let late = kind(ureq::Error::Timeout(Timeout::Await100));
+        assert_eq!(late.unwrap_err(), "Timeout(Await100)");
+    }
+
+    #[test]
+    fn what_is_not_ours_is_not_judged() {
+        for error in [
+            crate::stream::invalid(Error::BadRecordMac),
+            io::Error::new(ErrorKind::InvalidInput, ConfigError::InvalidServerName),
+            ErrorKind::ConnectionReset.into(),
+        ] {
+            told(error.into(), |failure| {
+                assert!(matches!(failure, Some(UreqFailure::Io(_))), "{failure:?}");
+            });
+        }
+        for error in [
+            ureq::Error::StatusCode(500),
+            ureq::Error::ConnectionFailed,
+            ureq::Error::BodyExceedsLimit(1),
+            ureq::Error::Other("a reader's own".into()),
+        ] {
+            told(error, |failure| assert!(failure.is_none(), "{failure:?}"));
+        }
+        told(ureq::Error::HostNotFound, |failure| {
+            assert!(matches!(failure, Some(UreqFailure::Lookup(None))));
+        });
+    }
+
+    /// `source()` alone has the words of others.
+    #[test]
+    fn nobody_else_is_quoted() {
+        let secret = || io::Error::other("secret");
+        for failure in [
+            Failure::Lookup(secret()),
+            Failure::Dial(secret()),
+            Failure::Stream(secret()),
+        ] {
+            assert_eq!(failure.source().unwrap().to_string(), "secret");
+            let error = ureq::Error::from(failure);
+            let shown = format!("{error} {error:?} {:?}", UreqFailure::of(&error));
+            assert!(!shown.contains("secret"), "{shown}");
+        }
+        // One that only passes a TLS error on is no link of its own.
+        let tls = Error::Entropy(crate::rng::RngError::Unavailable);
+        let failure = Failure::Stream(crate::stream::invalid(tls.clone()));
+        assert_eq!(failure.to_string(), tls.to_string());
+        assert_eq!(
+            failure.source().unwrap().to_string(),
+            tls.source().unwrap().to_string()
+        );
+    }
+}

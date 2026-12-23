@@ -2,7 +2,7 @@
 use crate::tls::config::{NameCheck, ServerAuth};
 use crate::{
     TlsStream,
-    stream::{invalid, transport_error, with_kind},
+    stream::{invalid, transport_error},
     tls::{ClientConfig, ConfigError, Connection, HandshakeInfo, ReferenceName},
 };
 use alloc::{boxed::Box, sync::Arc, vec};
@@ -21,6 +21,10 @@ use ureq::{
     },
 };
 
+mod failure;
+use failure::Failure;
+pub use failure::UreqFailure;
+
 /// TLS for ureq, as the last of a chain of connectors.
 ///
 /// Everything about it is in the [`ClientConfig`]: whom it trusts, what it offers, its clock.
@@ -30,6 +34,9 @@ use ureq::{
 ///
 /// A body without a length that is cut off before the server's close_notify is an error, and
 /// not the end that ureq would make of it.
+///
+/// If TLS or the connection under it fails, that is a `ureq::Error::Timeout`, or an
+/// `Error::Other` that [`UreqFailure::of`] reads.
 ///
 /// It goes to every server that a URL, a redirect or a proxy leads to, and so do an exemption
 /// or a verifier in the configuration.
@@ -102,11 +109,12 @@ impl TlsConnector {
     /// Set `config` with `proxy(None)` for direct requests. For proxy tunnels
     /// or custom transports, chain this connector after the appropriate
     /// transport and construct the agent with `Agent::with_parts`. Such a host is then
-    /// refused once the chain comes to this connector.
+    /// refused once the chain comes to this connector, and [`UreqFailure`] knows less
+    /// about a lookup or a dial that failed.
     pub fn agent(self, config: ureq::config::Config) -> Agent {
         Agent::with_parts(
             config,
-            ().chain(TcpConnector::default()).chain(self),
+            ().chain(Dialler(TcpConnector::default())).chain(self),
             NamedHosts(DefaultResolver::default()),
         )
     }
@@ -125,10 +133,8 @@ impl TlsConnector {
 }
 
 /// Whom the server at `uri` has to be.
-fn reference_name(uri: &ureq::http::Uri) -> Result<ReferenceName, Error> {
-    let host = uri
-        .host()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+fn reference_name(uri: &ureq::http::Uri) -> Result<ReferenceName, Failure> {
+    let host = uri.host().ok_or(Failure::ServerName)?;
     // URI brackets denote IPv6 only. Never turn bracketed input into DNS.
     match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         Some(ip) => ip
@@ -137,9 +143,7 @@ fn reference_name(uri: &ureq::http::Uri) -> Result<ReferenceName, Error> {
             .map(|ip| ReferenceName::Ip(ip.into())),
         None => ReferenceName::parse(host),
     }
-    .ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, ConfigError::InvalidServerName).into()
-    })
+    .ok_or(Failure::ServerName)
 }
 
 /// Looks up no host for TLS that could not be verified afterwards.
@@ -155,7 +159,35 @@ impl Resolver for NamedHosts {
         if uri.scheme() == Some(&ureq::http::uri::Scheme::HTTPS) {
             reference_name(uri)?;
         }
-        self.0.resolve(uri, config, timeout)
+        self.0.resolve(uri, config, timeout).map_err(looked_up)
+    }
+}
+fn looked_up(error: Error) -> Error {
+    match error {
+        Error::Io(error) => Failure::Lookup(error).into(),
+        error => error,
+    }
+}
+
+/// TCP that says of what the system refused that it was the connection.
+#[derive(Debug)]
+struct Dialler(TcpConnector);
+impl<In: Transport> Connector<In> for Dialler {
+    type Out = <TcpConnector as Connector<In>>::Out;
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        previous: Option<In>,
+    ) -> Result<Option<Self::Out>, Error> {
+        self.0.connect(details, previous).map_err(dialled)
+    }
+}
+/// What has no code of the system stays as it is, since ureq says two things of its own
+/// here: that the agent was shut down, and a refusal where there was no address to try.
+fn dialled(error: Error) -> Error {
+    match error {
+        Error::Io(error) if error.raw_os_error().is_some() => Failure::Dial(error).into(),
+        error => error,
     }
 }
 
@@ -172,10 +204,8 @@ impl<T: Transport> Connector<T> for TlsConnector {
         }
         let name = reference_name(d.uri)?;
         let cfg = self.config.with_server_name(name.clone());
-        // Errors stay as ureq and callers recognise them (a timeout, a
-        // certificate error to downcast); wrapping them to add the host
-        // would hide both, so the host is the caller's to add.
-        let conn = Connection::client(&cfg).map_err(invalid)?;
+        // The host is the caller's to add to an error.
+        let conn = Connection::client(&cfg).map_err(|error| Failure::Stream(invalid(error)))?;
         let mut adapter = Wire(TransportAdapter::new(
             t.boxed(),
             std::sync::Arc::<
@@ -195,7 +225,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
             timeout.after = Duration::Exact(left);
         }
         adapter.0.set_timeout(timeout);
-        let stream = TlsStream::new(adapter, conn)?;
+        let stream = TlsStream::new(adapter, conn).map_err(reported)?;
         if let Some(observer) = &self.observer
             && let Some(handshake) = stream.connection().handshake_info()
         {
@@ -208,7 +238,6 @@ impl<T: Transport> Connector<T> for TlsConnector {
         Ok(Some(Box::new(Secure {
             stream: Mutex::new(stream),
             buffers: LazyBuffers::new(d.config.input_buffer_size(), d.config.output_buffer_size()),
-            answered: false,
         })))
     }
 }
@@ -218,7 +247,7 @@ struct Wire(TransportAdapter);
 
 /// The limit that ureq's `error` says has run out.
 fn timeout(error: &io::Error) -> Option<Timeout> {
-    match error.get_ref()?.downcast_ref()? {
+    match failure::carried(error)? {
         Error::Timeout(reason) => Some(*reason),
         _ => None,
     }
@@ -250,25 +279,18 @@ impl Write for Wire {
     }
 }
 
-/// The error for ureq, which knows its own timeouts by their type.
+/// The error for ureq, which knows its own timeouts by their type and looks into nothing else
+/// that is here.
 fn reported(error: io::Error) -> Error {
+    // Of a read, which can be made again.
+    if let Some(reason) = timeout(&error) {
+        return Error::Timeout(reason);
+    }
     match transport_error(&error).and_then(timeout) {
         // An answer to the peer could not be sent in that time. For ureq this
         // limit would be the signal to send the body, on a stream that is over.
-        Some(Timeout::Await100) | None => Error::from(error),
+        Some(Timeout::Await100) | None => Failure::Stream(error).into(),
         Some(reason) => Error::Timeout(reason),
-    }
-}
-
-/// A failure after the first bytes of an answer. ureq takes three kinds for the end of a
-/// body that has no length, so whoever cuts the connection could shorten one unnoticed.
-/// The server ends it with its close_notify, which is no error here.
-fn cut_off(error: io::Error) -> io::Error {
-    match error.kind() {
-        io::ErrorKind::UnexpectedEof
-        | io::ErrorKind::ConnectionAborted
-        | io::ErrorKind::ConnectionReset => with_kind(error, io::ErrorKind::Other),
-        _ => error,
     }
 }
 
@@ -277,9 +299,6 @@ fn cut_off(error: io::Error) -> io::Error {
 struct Secure {
     stream: Mutex<TlsStream<Wire>>,
     buffers: LazyBuffers,
-    /// Something has arrived since the last output. Before that there is no body, and a
-    /// failure keeps its kind, by which a caller knows a pooled connection that was closed.
-    answered: bool,
 }
 impl fmt::Debug for Secure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -291,7 +310,6 @@ impl Transport for Secure {
         &mut self.buffers
     }
     fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
-        self.answered = false;
         let s = self
             .stream
             .get_mut()
@@ -314,12 +332,7 @@ impl Transport for Secure {
             .get_mut()
             .map_err(|_| io::Error::other("TLS stream lock poisoned"))?;
         s.get_mut().0.set_timeout(timeout);
-        let n = match s.read(self.buffers.input_append_buf()) {
-            Ok(n) => n,
-            Err(error) if self.answered => return Err(reported(cut_off(error))),
-            Err(error) => return Err(reported(error)),
-        };
-        self.answered |= n > 0;
+        let n = s.read(self.buffers.input_append_buf()).map_err(reported)?;
         self.buffers.input_appended(n);
         Ok(n > 0)
     }
@@ -406,6 +419,28 @@ mod tests {
         assert_eq!(refusal(trusting_nobody().identity(own)), expected);
     }
 
+    #[test]
+    fn a_lookup_and_a_dial_are_marked_on_the_word_of_the_system() {
+        let own = || io::Error::new(io::ErrorKind::ConnectionRefused, "ureq's own");
+        let system = || io::Error::from_raw_os_error(1);
+        assert!(matches!(
+            UreqFailure::of(&looked_up(own().into())),
+            Some(UreqFailure::Lookup(Some(_)))
+        ));
+        assert!(matches!(
+            UreqFailure::of(&dialled(system().into())),
+            Some(UreqFailure::Connection(e)) if e.raw_os_error() == Some(1)
+        ));
+        assert!(matches!(
+            UreqFailure::of(&dialled(own().into())),
+            Some(UreqFailure::Io(_))
+        ));
+        for mark in [looked_up, dialled] {
+            let error = mark(Error::Timeout(Timeout::Global));
+            assert!(matches!(error, Error::Timeout(Timeout::Global)));
+        }
+    }
+
     /// Known before the lookup, which would say something else or find somebody.
     #[test]
     fn a_host_that_cannot_be_verified_is_not_looked_up() {
@@ -413,12 +448,9 @@ mod tests {
         let config = Agent::config_builder().proxy(None).build();
         for url in ["https://1.2.3/", "https://0x7f000001/"] {
             let error = connector.clone().agent(config.clone()).get(url).call();
-            let Err(Error::Io(error)) = error else {
-                panic!("{url}: {error:?}")
-            };
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            let cause = error.get_ref().unwrap().downcast_ref();
-            assert_eq!(cause, Some(&ConfigError::InvalidServerName), "{url}");
+            let error = error.unwrap_err();
+            let failure = UreqFailure::of(&error);
+            assert!(matches!(failure, Some(UreqFailure::ServerName)), "{url}");
         }
     }
 }

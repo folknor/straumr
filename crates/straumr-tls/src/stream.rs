@@ -6,8 +6,6 @@ use std::io::{self, ErrorKind, Read, Write};
 
 mod failure;
 pub use failure::transport_error;
-#[cfg(feature = "ureq")]
-pub(crate) use failure::with_kind;
 use failure::{Failure, Latch, unmistaken};
 
 pub(crate) fn invalid(e: Error) -> io::Error {

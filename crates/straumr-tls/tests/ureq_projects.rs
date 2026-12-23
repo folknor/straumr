@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_tls::{
-    TlsConnector, TlsStream,
+    TlsConnector, TlsStream, UreqFailure,
     tls::{
         ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity, NamedGroup,
         RootCertStore, ServerConfig, ServerPolicy,
@@ -416,6 +416,8 @@ fn ureq_projects_upload_without_a_100() {
 #[derive(Clone, Copy, Debug)]
 enum Stuck {
     Slow,
+    /// Under the limit after which ureq would send the body.
+    Impatient,
     Broken,
     /// It may have sent some of it.
     Interrupted,
@@ -448,13 +450,18 @@ impl<T: Transport> Transport for WithSticky<T> {
         match stuck(&self.1) {
             None => self.0.transmit_output(n, timeout),
             Some(Stuck::Slow) => Err(Error::Timeout(Timeout::PerWrite)),
+            Some(Stuck::Impatient) => Err(Error::Timeout(Timeout::Await100)),
             Some(Stuck::Broken) => Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),
             Some(Stuck::Interrupted) => Err(io::Error::from(io::ErrorKind::Interrupted).into()),
         }
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         let stuck = stuck(&self.1);
-        assert!(stuck.is_none(), "it waits for the answer to {stuck:?}");
+        // That one can be told while a read waits.
+        assert!(
+            matches!(stuck, None | Some(Stuck::Impatient)),
+            "it waits for the answer to {stuck:?}"
+        );
         self.0.await_input(timeout)
     }
     fn is_open(&mut self) -> bool {
@@ -466,7 +473,12 @@ impl<T: Transport> Transport for WithSticky<T> {
 /// not is told while sending, and not under the clock of the answer.
 #[test]
 fn ureq_projects_hear_of_a_record_that_was_not_sent() {
-    for stuck in [Stuck::Slow, Stuck::Broken, Stuck::Interrupted] {
+    for stuck in [
+        Stuck::Slow,
+        Stuck::Impatient,
+        Stuck::Broken,
+        Stuck::Interrupted,
+    ] {
         let (url, roots, _, task) = peer(|listener, cfg| {
             let mut tls = secure(accept(listener), cfg).unwrap();
             head(&mut tls);
@@ -492,18 +504,66 @@ fn ureq_projects_hear_of_a_record_that_was_not_sent() {
             .send(SendBody::from_reader(&mut body))
             .unwrap_err();
         assert_eq!(body.position(), 0, "{stuck:?}");
-        match stuck {
-            Stuck::Slow => assert!(
-                matches!(error, Error::Timeout(Timeout::PerWrite)),
-                "{error:?}"
-            ),
-            Stuck::Broken | Stuck::Interrupted => {
-                assert!(matches!(error, Error::Io(_)), "{error:?}");
+        // To ureq only the first is a limit that ran out.
+        assert_eq!(
+            matches!(error, Error::Timeout(_)),
+            matches!(stuck, Stuck::Slow),
+            "{error:?}"
+        );
+        match (stuck, UreqFailure::of(&error)) {
+            (Stuck::Slow, Some(UreqFailure::Timeout(Timeout::PerWrite)))
+            | (Stuck::Impatient, Some(UreqFailure::Timeout(Timeout::Await100))) => {}
+            (Stuck::Broken, Some(UreqFailure::Connection(said))) => {
+                assert_eq!(said.kind(), io::ErrorKind::BrokenPipe);
             }
+            (Stuck::Interrupted, Some(UreqFailure::Connection(said))) => {
+                assert_eq!(said.kind(), io::ErrorKind::Interrupted);
+            }
+            (_, other) => panic!("{stuck:?}: {other:?}"),
         }
         drop(client);
         task.join().unwrap();
     }
+}
+
+/// The end of the wait for a `100 Continue` is no reason to upload if it came while TLS was
+/// answering the server, since nothing can be sent any more.
+#[test]
+fn ureq_sends_no_body_over_a_stream_that_ended_in_the_wait_for_a_100() {
+    let told = Told::default();
+    let tell = Arc::clone(&told);
+    let (url, roots, _, task) = peer(move |listener, cfg| {
+        let mut tls = secure(accept(listener), cfg).unwrap();
+        head(&mut tls);
+        *tell.lock().unwrap() = Some(Stuck::Impatient);
+        // The client has to answer this with an update of its own.
+        tls.request_key_update().unwrap();
+        tls.flush().unwrap();
+        assert!(tls.read(&mut [0; 1]).is_err());
+    });
+    let client = Agent::with_parts(
+        config().timeout_await_100(Some(GUARD)).build(),
+        ().chain(TcpConnector::default())
+            .chain(Sticky(told))
+            .chain(trusting(roots)),
+        DefaultResolver::default(),
+    );
+    let mut body = Cursor::new(b"body");
+    let error = client
+        .post(&url)
+        .header("expect", "100-continue")
+        .send(SendBody::from_reader(&mut body))
+        .unwrap_err();
+    assert_eq!(body.position(), 0);
+    assert!(
+        matches!(
+            UreqFailure::of(&error),
+            Some(UreqFailure::Timeout(Timeout::Await100))
+        ),
+        "{error:?}"
+    );
+    drop(client);
+    task.join().unwrap();
 }
 
 #[test]
@@ -613,6 +673,15 @@ fn ureq_does_not_pool_a_stream_with_unread_plaintext() {
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
+fn was_cut(error: &Error) -> bool {
+    cut_off(UreqFailure::of(error))
+}
+fn cut_off(failure: Option<UreqFailure<'_>>) -> bool {
+    matches!(failure, Some(UreqFailure::Connection(io))
+        if TlsError::of(io) == Some(&TlsError::Truncated)
+            && io.kind() == io::ErrorKind::UnexpectedEof)
+}
+
 /// Says that the connection failed where the socket says that it ended.
 #[derive(Clone, Copy, Debug)]
 struct EndsWith(Option<io::ErrorKind>);
@@ -687,35 +756,205 @@ fn ureq_does_not_take_a_cut_for_the_end_of_a_body() {
                 continue;
             }
             let error = body.expect_err("a part was taken for the whole");
-            let Error::Io(error) = error else {
-                panic!("{error:?}");
-            };
-            match end {
-                None => assert_eq!(TlsError::of(&error), Some(&TlsError::Truncated)),
-                Some(kind) => {
-                    let said = straumr_tls::transport_error(&error).unwrap();
+            match (end, UreqFailure::of(&error)) {
+                (None, _) => assert!(was_cut(&error), "{error:?}"),
+                (Some(kind), Some(UreqFailure::Connection(said))) => {
                     assert_eq!(said.kind(), kind);
                 }
+                (_, other) => panic!("{other:?}"),
             }
         }
     }
 }
 
-/// Before an answer there is no body to shorten, and the kind says what happened to the
-/// connection.
+/// The whole answer can have come with the `100 Continue`, ahead of the upload. The cut is
+/// then all that is ever read after it.
 #[test]
-fn ureq_hears_of_a_closed_connection_by_its_kind() {
+fn ureq_does_not_take_a_cut_behind_a_100_for_the_end_of_a_body() {
     let (url, roots, _, task) = peer(|listener, cfg| {
         let mut tls = secure(accept(listener), cfg).unwrap();
         head(&mut tls);
+        let early = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\npart";
+        assert_eq!(tls.write(early).unwrap(), early.len());
+        tls.flush().unwrap();
+        let mut body = [0; 4];
+        tls.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"body");
     });
-    let error = agent(config().build(), trusting(roots)).get(&url).call();
+    let config = config().timeout_await_100(Some(GUARD)).build();
+    let request = agent(config, trusting(roots))
+        .post(&url)
+        .header("expect", "100-continue");
+    let body = request.send("body").unwrap().body_mut().read_to_string();
     task.join().unwrap();
-    let Err(Error::Io(error)) = error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-    assert_eq!(TlsError::of(&error), Some(&TlsError::Truncated));
+    let error = body.expect_err("a part was taken for the whole");
+    assert!(was_cut(&error), "{error:?}");
+}
+
+/// A record that nobody made with the keys of the connection.
+fn forge(mut socket: &TcpStream) {
+    let mut record = [0; 5 + 32];
+    record[..5].copy_from_slice(&[23, 3, 3, 0, 32]);
+    socket.write_all(&record).unwrap();
+}
+fn forged(failure: Option<UreqFailure<'_>>) -> bool {
+    matches!(failure, Some(UreqFailure::Peer(TlsError::BadRecordMac)))
+}
+
+/// However far the answer has come, a cut is one of the connection and a forged record is not.
+#[test]
+fn ureq_tells_a_cut_from_a_forgery_at_every_point() {
+    // And whether that is a head for the caller.
+    for (answer, whole) in [
+        (&b""[..], false),
+        (b"HTTP/1.1 200 OK\r\nContent", false),
+        (
+            b"HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 9\r\n\r\npart",
+            false,
+        ),
+        (b"HTTP/1.1 200 OK\r\n\r\npart", true),
+        // A gzip member that has begun.
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n\
+              \x1f\x8b\x08\0\0\0\0\0\x02\xff\xcb\x48",
+            true,
+        ),
+    ] {
+        for forgery in [false, true] {
+            let (url, roots, _, task) = peer(move |listener, cfg| {
+                let mut tls = secure(accept(listener), cfg).unwrap();
+                head(&mut tls);
+                tls.write_all(answer).unwrap();
+                if forgery {
+                    forge(tls.get_ref());
+                }
+            });
+            let response = agent(config().build(), trusting(roots)).get(&url).call();
+            assert_eq!(response.is_ok(), whole, "{response:?}");
+            let error = match response {
+                Err(error) => error,
+                Ok(response) => {
+                    // ureq takes it away if it decompresses the body.
+                    assert!(!response.headers().contains_key("content-encoding"));
+                    let mut reader = response.into_body().into_reader();
+                    let error = reader.read_to_end(&mut Vec::new()).unwrap_err();
+                    // The reader's own error says it, and so does what ureq makes of it.
+                    let read = UreqFailure::of_body(&error);
+                    assert_eq!(forged(read), forgery, "{error:?}");
+                    assert_eq!(cut_off(read), !forgery, "{error:?}");
+                    error.into()
+                }
+            };
+            task.join().unwrap();
+            assert_eq!(forged(UreqFailure::of(&error)), forgery, "{error:?}");
+            assert_eq!(was_cut(&error), !forgery, "{error:?}");
+        }
+    }
+}
+
+/// These are not about the connection, or nobody can tell.
+#[test]
+fn ureq_failures_of_others_are_not_the_connections() {
+    struct Failing;
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            // Of some other connection, for all that anybody knows.
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                TlsError::BadRecordMac,
+            ))
+        }
+    }
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let mut tls = secure(accept(listener), cfg).unwrap();
+        head(&mut tls);
+        assert!(tls.read(&mut [0; 1]).is_err());
+    });
+    let client = agent(config().build(), trusting(roots));
+    let mut body = Failing;
+    let error = client
+        .post(&url)
+        .send(SendBody::from_reader(&mut body))
+        .unwrap_err();
+    task.join().unwrap();
+    assert!(
+        matches!(UreqFailure::of(&error), Some(UreqFailure::Io(e)) if TlsError::of(e).is_some()),
+        "{error:?}"
+    );
+
+    // One that is no text, one that does not decompress, and one that the server ends too
+    // early but properly.
+    for (answer, kind) in [
+        (
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xff"[..],
+            Some(io::ErrorKind::InvalidData),
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nno",
+            None,
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart",
+            Some(io::ErrorKind::UnexpectedEof),
+        ),
+    ] {
+        let (url, roots, _, task) = peer(move |listener, cfg| {
+            let mut tls = secure(accept(listener), cfg).unwrap();
+            head(&mut tls);
+            tls.write_all(answer).unwrap();
+            tls.close().unwrap();
+        });
+        let client = agent(config().build(), trusting(roots));
+        let mut response = client.get(&url).call().unwrap();
+        let body = response.body_mut().with_config().read_to_string();
+        task.join().unwrap();
+        let error = body.unwrap_err();
+        let found = match UreqFailure::of(&error) {
+            Some(UreqFailure::Io(error)) => Some(error.kind()),
+            None => {
+                assert!(matches!(error, Error::Decompress("gzip", _)), "{error:?}");
+                None
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(found, kind, "{error:?}");
+    }
+}
+
+/// The TLS of a proxy is under that of the origin, and the connector has judged it.
+#[test]
+fn ureq_tells_what_failed_below_the_tunnel() {
+    for origin in [false, true] {
+        for forgery in [false, true] {
+            let (url, roots, _, task) = peer(move |listener, cfg| {
+                let mut proxy = secure(accept(listener), cfg).unwrap();
+                assert!(head(&mut proxy).starts_with("CONNECT localhost:443 "));
+                proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                if origin {
+                    let mut tls = TlsStream::new(proxy, Connection::server(cfg)).unwrap();
+                    head(&mut tls);
+                    if forgery {
+                        forge(tls.get_ref().get_ref());
+                    }
+                } else {
+                    // All of the first hello, so that closing resets nothing.
+                    let mut start = [0; 5];
+                    proxy.read_exact(&mut start).unwrap();
+                    let length = usize::from(u16::from_be_bytes([start[3], start[4]]));
+                    proxy.read_exact(&mut vec![0; length]).unwrap();
+                    if forgery {
+                        forge(proxy.get_ref());
+                    }
+                }
+            });
+            let proxy = ureq::Proxy::new(&url).unwrap();
+            let client = agent(config().proxy(Some(proxy)).build(), trusting(roots));
+            let error = client.get("https://localhost/").call().unwrap_err();
+            task.join().unwrap();
+            assert_eq!(forged(UreqFailure::of(&error)), forgery, "{error:?}");
+            assert_eq!(was_cut(&error), !forgery, "{error:?}");
+        }
+    }
 }
 
 /// The port of the URL and a retry are reported as they were.
@@ -778,8 +1017,8 @@ fn ureq_projects_proxy_connect() {
 }
 
 fn tls_error(error: &ureq::Error) -> Option<&TlsError> {
-    match error {
-        ureq::Error::Io(io) => TlsError::of(io),
+    match UreqFailure::of(error) {
+        Some(UreqFailure::Peer(error)) => Some(error),
         _ => None,
     }
 }
@@ -813,7 +1052,7 @@ fn ureq_projects_errors_and_trust() {
             .get(url)
             .call()
             .unwrap_err();
-        let error = tls_error(&error).expect("TLS error in ureq IO error");
+        let error = tls_error(&error).expect("a refusal");
         assert_eq!(error.certificate().unwrap().reason(), &expected);
         task.join().unwrap();
     }
@@ -845,7 +1084,31 @@ fn ureq_projects_errors_and_trust() {
         matches!(error, Error::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused),
         "{error:?}"
     );
-    assert!(tls_error(&error).is_none());
+    assert!(matches!(UreqFailure::of(&error), Some(UreqFailure::Io(_))));
+
+    // An agent of the connector's own says that it was the connection, or the lookup.
+    let client = trusting(RootCertStore::new()).agent(config().build());
+    let url = format!("https://{addr}/");
+    let error = client.get(&url).call().unwrap_err();
+    assert!(
+        matches!(UreqFailure::of(&error), Some(UreqFailure::Connection(e))
+            if e.kind() == io::ErrorKind::ConnectionRefused),
+        "{error:?}"
+    );
+    let family = config().ip_family(ureq::config::IpFamily::Ipv6Only);
+    let elsewhere = trusting(RootCertStore::new()).agent(family.build());
+    let error = elsewhere.get(&url).call().unwrap_err();
+    assert!(
+        matches!(UreqFailure::of(&error), Some(UreqFailure::Lookup(None))),
+        "{error:?}"
+    );
+    client.clone().shutdown();
+    let error = client.get(&url).call().unwrap_err();
+    assert!(
+        matches!(UreqFailure::of(&error), Some(UreqFailure::Io(e))
+            if e.kind() == io::ErrorKind::NotConnected),
+        "{error:?}"
+    );
 }
 
 #[cfg(all(feature = "system-trust", target_os = "linux"))]
