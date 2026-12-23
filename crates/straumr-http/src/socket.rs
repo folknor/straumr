@@ -167,7 +167,8 @@ fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// The first address to accept wins. Another attempt joins whenever one fails
 /// or 250 ms pass, as in RFC 8305. If none does, a [`DialError::Local`] among
 /// the failures is the result, then a [`DialError::Expired`], then a
-/// [`DialError::Silent`], then a [`DialError::Unreachable`]. Neither the order
+/// [`DialError::Silent`], then a [`DialError::Unreachable`], and finally
+/// [`DialError::NoRoute`]. Neither the order
 /// of the addresses nor that of their failures changes which of these it is.
 ///
 /// Past `cutoff` no further address is tried. It does not end the tries under
@@ -213,7 +214,6 @@ async fn race<T>(
     let mut waiting = interleave(list).into_iter();
     let mut running: Vec<Attempt<T>> = Vec::new();
     let mut stagger: Option<Alarm> = None;
-    let mut next = true;
     let mut started = false;
     let mut failed: Option<DialError> = None;
     let worse = |failed: &mut Option<DialError>, e| {
@@ -226,23 +226,29 @@ async fn race<T>(
         });
     };
     std::future::poll_fn(|cx| {
-        loop {
-            let mut i = 0;
-            while i < running.len() {
-                match running[i].poll(cx) {
-                    Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
-                    Poll::Ready(Err(e)) => {
-                        worse(&mut failed, e);
-                        next = true;
-                        drop(running.swap_remove(i));
-                    }
-                    Poll::Pending => i += 1,
+        // Each failure admits a replacement, including when several
+        // attempts complete in the same poll. Poll each live attempt once.
+        let mut starts = usize::from(!started);
+        let mut i = 0;
+        while i < running.len() {
+            match running[i].poll(cx) {
+                Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
+                Poll::Ready(Err(e)) => {
+                    worse(&mut failed, e);
+                    starts += 1;
+                    drop(running.swap_remove(i));
                 }
+                Poll::Pending => i += 1,
             }
-            if !next && stagger.as_mut().is_none_or(|s| s.poll(cx).is_pending()) {
-                return Poll::Pending;
+        }
+        loop {
+            if starts == 0 {
+                if stagger.as_mut().is_none_or(|s| s.poll(cx).is_pending()) {
+                    return Poll::Pending;
+                }
+            } else {
+                starts -= 1;
             }
-            next = false;
             stagger = None;
             if waiting.len() > 0 && cutoff.expired() {
                 waiting = Vec::new().into_iter();
@@ -265,16 +271,19 @@ async fn race<T>(
                     Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
                     Poll::Ready(Err(e)) => {
                         worse(&mut failed, e);
-                        next = true;
+                        starts += 1;
                     }
                     Poll::Pending => running.push(attempt),
                 }
                 // Nothing to start after the last one, so nothing to wake for.
-                if !next && waiting.len() > 0 {
+                if starts == 0 && waiting.len() > 0 {
                     let clock = std::sync::Arc::clone(cutoff.clock());
                     stagger = Some(Cutoff::after(clock, delay).alarm());
                 }
-            } else if running.is_empty() {
+            } else {
+                if !running.is_empty() {
+                    return Poll::Pending;
+                }
                 return Poll::Ready(Err(failed
                     .take()
                     .unwrap_or_else(|| DialError::Unreachable(io::ErrorKind::NotFound.into()))));
@@ -548,6 +557,42 @@ mod tests {
                 Some(&Wait::Peer { all_tried })
             );
         }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn simultaneous_failures_each_start_a_replacement() {
+        use futures_lite::future::{pending, poll_once, ready};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failed = Arc::new(AtomicBool::new(false));
+        let connect = |addr: SocketAddr| -> Attempt<()> {
+            let failed = Arc::clone(&failed);
+            match addr.port() {
+                1 | 2 => Box::pin(std::future::poll_fn(move |_| {
+                    if failed.load(Ordering::Relaxed) {
+                        Poll::Ready(Err(DialError::Unreachable(
+                            io::ErrorKind::ConnectionRefused.into(),
+                        )))
+                    } else {
+                        Poll::Pending
+                    }
+                })),
+                3 => Box::pin(pending()),
+                _ => Box::pin(ready(Ok(()))),
+            }
+        };
+        let list = (1..=4)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let delay = Duration::from_secs(1);
+        let cutoff = Cutoff::after(Driver::Tokio.clock(), Duration::from_millis(1500));
+        let waits = Waits::default();
+        let mut dial = Box::pin(race(list, delay, &cutoff, &waits, connect));
+        assert!(poll_once(&mut dial).await.is_none());
+        tokio::time::advance(delay).await;
+        assert!(poll_once(&mut dial).await.is_none());
+        failed.store(true, Ordering::Relaxed);
+        assert!(matches!(poll_once(dial).await, Some(Ok(()))));
     }
 
     #[test]
