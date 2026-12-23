@@ -164,13 +164,16 @@ The standard proxy variables still take precedence. An empty field names
 no variable. Chromium drops a name that resolves to nothing. Here a
 missing, empty or unreadable named proxy variable fails the destinations
 it covers. A missing or empty exceptions variable
-bypasses nothing, even with `ReversedException`. In CGI, variables beginning
+bypasses nothing. `ReversedException` counts for manual proxies only, as on
+Plasma's settings page and in KIO as long as it read these settings itself.
+Chromium reverses the list in this mode too. In CGI, variables beginning
 with `HTTP_` are unavailable to these settings because request headers can
 supply them.
 
 A proxy URL can have a login, in which `/`, `?`, `#` and `%` have to be
 percent-encoded. A path after an HTTP proxy is ignored, but one with an `@`
-is refused: it is the rest of a login that was not encoded.
+is refused: it is the rest of a login that was not encoded. In the Windows list
+`;` and whitespace have to be encoded too, since they end an entry.
 
 `NO_PROXY` takes names, which cover their subdomains, addresses, CIDR ranges,
 each with an optional port, `*`, and globs. The forms `example.com`,

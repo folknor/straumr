@@ -227,25 +227,28 @@ fn kde(files: &[impl AsRef<str>], env: &KdeEnvironment) -> Option<SystemSettings
                     s.set_at(key, Some(endpoint), Vocabulary::Kde);
                 }
             }
-            // KConfig takes for true whatever does not say false. The wrong
-            // way round, the list would send its hosts past the proxy.
-            let reversed = get("reversedexception").to_ascii_lowercase();
-            let dialect = match reversed.as_str() {
-                "" | "false" | "no" | "off" | "0" => Dialect::Kde,
-                _ => Dialect::KdeReversed,
-            };
             let exceptions = get("noproxyfor");
             if indirect {
                 if !s.configured() {
                     return None;
                 }
-                // A missing list confers no exceptions, even when reversed.
+                // Only manual proxies can have a reversed list: the settings
+                // page offers it for no other mode, and KIO ignored it in
+                // this one. The key stays in the file when the mode changes,
+                // and would send every host but the exceptions past the proxy.
                 if !exceptions.is_empty()
                     && let Some(list) = lookup(exceptions)
                 {
-                    s.bypass = Bypass::parse(list, dialect);
+                    s.bypass = Bypass::parse(list, Dialect::Kde);
                 }
             } else {
+                // KConfig takes for true whatever does not say false. The wrong
+                // way round, the list would send its hosts past the proxy.
+                let reversed = get("reversedexception").to_ascii_lowercase();
+                let dialect = match reversed.as_str() {
+                    "" | "false" | "no" | "off" | "0" => Dialect::Kde,
+                    _ => Dialect::KdeReversed,
+                };
                 s.bypass = Bypass::parse(exceptions, dialect);
             }
         }
@@ -338,8 +341,11 @@ impl DesktopEnvironment {
                 .unwrap_or_default()
                 .to_owned(),
             config_dirs,
+            // The map keeps the last of two with one name, and everything
+            // else that reads an environment the first.
             variables: vars
                 .into_iter()
+                .rev()
                 .filter_map(|(key, value)| {
                     Some((
                         key.into_string().ok()?,
@@ -507,9 +513,21 @@ mod tests {
             assert!(!direct(&s, "http://outside.example/"));
             assert_eq!(s.proxies.https, crate::ProxySlot::Unreadable);
         }
+        // ReversedException is left over from the manual mode, and is not
+        // taken for a list of the only hosts that use the proxy.
         let s = settings("ONLY");
-        assert!(!direct(&s, "http://inside.example/"));
-        assert!(direct(&s, "http://outside.example/"));
+        assert!(direct(&s, "http://inside.example/"));
+        assert!(!direct(&s, "http://outside.example/"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_first_of_two_variables_with_one_name_counts() {
+        let env = DesktopEnvironment::from_vars(vec![
+            ("Office".into(), "first".into()),
+            ("Office".into(), "second".into()),
+        ]);
+        assert_eq!(env.variables["Office"].as_slice(), b"first");
     }
 
     #[test]

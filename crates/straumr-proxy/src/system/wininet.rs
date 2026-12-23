@@ -10,16 +10,26 @@ pub(crate) struct InternetOptions {
     pub bypass: Option<String>,
 }
 
+/// The protocols that Internet Options has a field for, or had.
+const PROTOCOLS: [&str; 5] = ["http", "https", "socks", "ftp", "gopher"];
+
 fn entries(list: &str) -> impl Iterator<Item = (String, &str)> {
     list.split(|c: char| c == ';' || c.is_ascii_whitespace())
         .filter(|e| !e.is_empty())
-        .map(|e| match e.split_once('=') {
-            Some((scheme, server)) if crate::target::valid_scheme(scheme) => {
-                (scheme.to_ascii_lowercase(), server)
+        .map(|e| {
+            if let Some((name, server)) = e.split_once('=') {
+                let name = name.to_ascii_lowercase();
+                // An entry for a protocol nobody knows is passed over. With a
+                // login in it, it can as well be `us=er:password@proxy`, and
+                // then the traffic would go past the proxy.
+                if PROTOCOLS.contains(&name.as_str())
+                    || crate::target::valid_scheme(&name) && !server.contains('@')
+                {
+                    return (name, server);
+                }
             }
-            // The `=` is one of a login, or the entry cannot be read. Taken for
-            // a protocol nobody knows it would be passed over.
-            _ => (String::new(), e),
+            // The `=` is one of a login, or the entry cannot be read.
+            (String::new(), e)
         })
 }
 
@@ -173,8 +183,18 @@ mod tests {
         let s = read("https=user:pa=ss@proxy.corp:8080", "");
         assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
         assert_eq!(via(&s, "http://a.x/"), "direct");
+        let s = read("us=er:pw@proxy.corp:8080", "");
+        assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
+        assert_eq!(
+            s.proxies.fallback.expect_proxy().credentials,
+            Some(crate::Credentials::new("us=er", "pw"))
+        );
         let s = read("proxy:80=x", "");
         assert!(s.manual(&Target::parse("http://a.x/").unwrap()).is_err());
+        // Protocols of no concern here, known and unknown.
+        for other in ["ftp=u:p@c:21", "gopher=c:70", "news=c:119"] {
+            assert_eq!(via(&read(other, ""), "http://a.x/"), "direct", "{other}");
+        }
     }
 
     #[test]
