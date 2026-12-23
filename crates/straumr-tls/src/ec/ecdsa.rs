@@ -131,27 +131,6 @@ fn octets<const L: usize>(v: &Uint<L>) -> Zeroizing<[u8; MAX_BYTES]> {
     buf
 }
 
-fn generate_k<D: Digest, const L: usize>(
-    d: &Uint<L>,
-    z: &Uint<L>,
-    n: &Uint<L>,
-    bits: usize,
-) -> Result<Uint<L>, Error> {
-    let start = MAX_BYTES - bits.div_ceil(8);
-    let mut scratch = Zeroizing::new([0; MAX_BYTES]);
-    crate::rng::rfc6979::<D, _>(
-        &octets(d)[start..],
-        &octets(z)[start..],
-        &mut scratch[start..],
-        |bytes| {
-            let candidate = Zeroizing::new(bits2int(bytes, bits));
-            // The accept/retry decision is public.
-            in_range(&candidate, n).then_some(*candidate)
-        },
-    )
-    .map_err(|_| Error::InvalidInput)
-}
-
 fn public_pair<const L: usize>(x: &Uint<L>, y: &Uint<L>) -> (BoxedUint, BoxedUint) {
     crate::ct::declassify_val(x.as_limbs());
     crate::ct::declassify_val(y.as_limbs());
@@ -194,22 +173,40 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
     let bits = C::Params::N_BITS;
     let d = Zeroizing::new(narrow(d));
     let z = bits2int(hash, bits).reduce_once(&n);
-    let k = Zeroizing::new(generate_k::<D, L>(&d, &z, &n, bits)?);
-    let (x, mut y) = c.generator_mul(&k).ok_or(Error::InvalidInput)?;
-    y.zeroize();
-    // On every supported curve p < 2n, so one masked subtraction suffices.
-    let r = x.reduce_once(&n);
-    if r.is_zero().declassify() {
-        return Err(Error::InvalidInput);
-    }
-    let inverse = Zeroizing::new(c.inverse(&k));
-    let rd = Zeroizing::new(c.product(&r, &d));
-    let sum = Zeroizing::new(weierstrass::add_mod(&z, &rd, &n));
-    let s = c.product(&inverse, &sum);
-    if s.is_zero().declassify() {
-        return Err(Error::InvalidInput);
-    }
-    Ok(public_pair(&r, &s))
+    let start = MAX_BYTES - bits.div_ceil(8);
+    let mut scratch = Zeroizing::new([0; MAX_BYTES]);
+    // RFC 6979 §§3.2, 3.4 and SEC 1 §4.1.3. Keep the same DRBG until
+    // both signature components are usable. Restarting repeats the nonce.
+    crate::rng::rfc6979::<D, _>(
+        &octets(&d)[start..],
+        &octets(&z)[start..],
+        &mut scratch[start..],
+        |bytes| {
+            let k = Zeroizing::new(bits2int(bytes, bits));
+            if !in_range(&k, &n) {
+                return None;
+            }
+            let Some((x, mut y)) = c.generator_mul(&k) else {
+                // An in-range scalar times the generator must be finite.
+                return Some(Err(Error::InvalidInput));
+            };
+            y.zeroize();
+            // On every supported curve p < 2n, so one subtraction suffices.
+            let r = x.reduce_once(&n);
+            if r.is_zero().declassify() {
+                return None;
+            }
+            let inverse = Zeroizing::new(c.inverse(&k));
+            let rd = Zeroizing::new(c.product(&r, &d));
+            let sum = Zeroizing::new(weierstrass::add_mod(&z, &rd, &n));
+            let s = c.product(&inverse, &sum);
+            if s.is_zero().declassify() {
+                return None;
+            }
+            Some(Ok(public_pair(&r, &s)))
+        },
+    )
+    .map_err(|_| Error::InvalidInput)?
 }
 
 /// Inputs have been checked at import and are bound to the same curve.
@@ -269,6 +266,57 @@ mod tests {
         let mut b = [0u8; 32];
         fe_from_hex(RFC6979_X).write_be_bytes(&mut b);
         BoxedEcdsaPrivateKey::from_bytes(CURVE, &b).unwrap()
+    }
+
+    #[test]
+    fn rfc6979_retries_zero_signature_components() {
+        // On this small prime-order curve the exceptional results occur
+        // frequently enough to exercise the real signing loop.
+        struct Small;
+        impl CurveParams<1> for Small {
+            const P: Uint<1> = Uint::from_u64(23);
+            const A: Uint<1> = Uint::from_u64(20);
+            const B: Uint<1> = Uint::ONE;
+            const GX: Uint<1> = Uint::ZERO;
+            const GY: Uint<1> = Uint::ONE;
+            const N: Uint<1> = Uint::from_u64(23);
+        }
+        let curve = Engine::<Small, 1>::new();
+        let mut saw_zero_r = false;
+        let mut saw_zero_s = false;
+        for scalar in 1..23 {
+            let d = BoxedUint::from_be_bytes(&[scalar]);
+            let (x, y) = public_key(&curve, &d);
+            for z in 0..23 {
+                // Check which component would fail with the first in-range
+                // draw. With n = p = 23, r is exactly the x-coordinate.
+                let mut drbg = HmacDrbg::<Sha256>::new(&[scalar], &[z], &[]);
+                let k = loop {
+                    let mut buf = [0];
+                    drbg.generate(&mut buf, &[]).unwrap();
+                    let candidate = buf[0] >> 3;
+                    if (1..23).contains(&candidate) {
+                        break Uint::from_u64(u64::from(candidate));
+                    }
+                };
+                let first_r = curve.generator_mul(&k).unwrap().0.as_limbs()[0];
+                if first_r == 0 {
+                    saw_zero_r = true;
+                } else if (u64::from(z) + u64::from(scalar) * first_r).is_multiple_of(23) {
+                    saw_zero_s = true;
+                } else {
+                    continue;
+                }
+                let hash = [z << 3];
+                let (r, s) = sign::<Sha256, _, _>(&curve, &d, &hash).unwrap();
+                assert!(!r.ct_is_zero().declassify() && !s.ct_is_zero().declassify());
+                verify(&curve, &x, &y, &hash, &r, &s).unwrap();
+                if saw_zero_r && saw_zero_s {
+                    return;
+                }
+            }
+        }
+        panic!("missing retry case: zero r = {saw_zero_r}, zero s = {saw_zero_s}");
     }
 
     #[test]

@@ -74,11 +74,8 @@ fn in_range(v: &BoxedUint, n: &BoxedUint) -> bool {
 
 /// A uniformly random scalar in `[1, n-1]` via rejection sampling.
 ///
-/// Drawing `order_len` bytes and reducing mod `n` is biased when the byte
-/// width exceeds `n.bit_len()`. For P-521 in particular, `order_len = 66`
-/// (528 bits) while `n` is ~521 bits, so naive reduction is biased by
-/// roughly `2^-7` on a band of residues. We instead reject any sample `≥ n`
-/// (and zero) and resample - bias collapses to zero.
+/// Reducing a uniform byte string modulo `n` would give some scalars
+/// more preimages than others. Instead reject zero and every sample ≥ n.
 ///
 /// Stop after 128 rejected draws. For supported curves, independent uniform
 /// draws are each accepted with probability above 1/2.
@@ -90,7 +87,7 @@ fn random_scalar<R: RngCore>(
     let bytes = curve.order_len();
     // Mask the high byte to `n.bit_len()` bits so the draw is uniform over
     // `[0, 2^n.bit_len())` rather than `[0, 2^(8*order_len))` - without this
-    // step P-521's rejection rate would be ~50%.
+    // step only about 1 in 128 draws would be accepted on P-521.
     let nbits = n.bit_len();
     let high_keep_bits = ((nbits - 1) % 8) + 1;
     let high_mask = if high_keep_bits == 8 {
@@ -125,8 +122,7 @@ impl BoxedEcPublicKey {
     /// (`0x04 || X || Y`, `1 + 2·field_len` bytes) and the **compressed** form
     /// (`0x02`/`0x03 || X`, `1 + field_len` bytes), where the tag's low bit is
     /// the parity of `Y`. Compressed decoding recovers `Y` via the field square
-    /// root (a "lift_x" of the abscissa); a bare 32-byte BIP340 x-only key is
-    /// the compressed even-`Y` point `0x02 || X`.
+    /// root. Both forms require the tag byte.
     ///
     /// Rejects a bad length/tag, an out-of-range coordinate, an off-curve point,
     /// or an abscissa with no square root. All supported curves have cofactor one.
@@ -441,30 +437,44 @@ impl BoxedEcdsaPrivateKey {
     /// Parses a SEC1 `ECPrivateKey` DER structure. The parameters are a
     /// supported named curve, or explicit ones (see [`CurveId::from_ec_parameters_der`]).
     ///
-    /// The version must be `ecPrivkeyVer1` (1). The OPTIONAL `[1]` publicKey
-    /// is checked against the private scalar when present (a key that
-    /// disagrees with itself is rejected), and trailing data after the
-    /// structure is rejected.
+    /// The version must be `ecPrivkeyVer1` (1) and the private scalar must
+    /// occupy exactly [the curve's order width](CurveId::order_len).
+    /// The optional `[1]` publicKey must match the scalar. Trailing data
+    /// after the structure is rejected.
     pub fn from_sec1_der(der: &[u8]) -> Result<Self, Error> {
+        Self::parse_sec1(der, None)
+    }
+
+    // PKCS#8 can supply the curve when the inner ECPrivateKey omits it.
+    fn parse_sec1(der: &[u8], outer_curve: Option<CurveId>) -> Result<Self, Error> {
         use crate::der::{Reader, tag};
         let mut outer = Reader::new(der);
         let mut seq = outer.read_sequence().map_err(|_| Error::Malformed)?;
+        outer.finish().map_err(|_| Error::Malformed)?;
         // version: ecPrivkeyVer1 (RFC 5915 §3).
         if seq.read_integer_bytes().map_err(|_| Error::Malformed)? != [1] {
             return Err(Error::Malformed);
         }
         let priv_bytes = seq.read_octet_string().map_err(|_| Error::Malformed)?;
-        if seq.peek_tag() != Some(tag::context(0)) {
+        let curve = if seq.peek_tag() == Some(tag::context(0)) {
+            let params = seq
+                .read_tlv(tag::context(0))
+                .map_err(|_| Error::Malformed)?;
+            let inner = CurveId::from_ec_parameters_der(params)?;
+            if outer_curve.is_some_and(|outer| outer != inner) {
+                return Err(Error::Malformed);
+            }
+            inner
+        } else {
+            outer_curve.ok_or(Error::Malformed)?
+        };
+        // RFC 5915 §3 fixes the OCTET STRING width even for small scalars.
+        if priv_bytes.len() != curve.order_len() {
             return Err(Error::Malformed);
         }
-        let params = seq
-            .read_tlv(tag::context(0))
-            .map_err(|_| Error::Malformed)?;
-        let curve = CurveId::from_ec_parameters_der(params)?;
         let key = Self::from_bytes(curve, priv_bytes)?;
         check_embedded_public_key(&mut seq, &key)?;
         seq.finish().map_err(|_| Error::Malformed)?;
-        outer.finish().map_err(|_| Error::Malformed)?;
         Ok(key)
     }
 
@@ -515,8 +525,8 @@ impl BoxedEcdsaPrivateKey {
     /// [`CurveId::from_ec_parameters_der`]). The version must be 0 (v1) or 1 (v2,
     /// `OneAsymmetricKey`), and the inner SEC1 version 1.
     ///
-    /// The inner SEC1 structure's OPTIONAL fields are no longer skipped
-    /// blindly: a `[0]` namedCurve must name the same curve as the PKCS#8
+    /// The inner SEC1 private scalar must occupy the curve's order width.
+    /// An optional `[0]` parameter must name the same curve as the PKCS#8
     /// algorithm parameter, and a `[1]` publicKey must be the public key of
     /// the private scalar. Trailing data after either structure is rejected;
     /// outer public key, if present, must also match the scalar.
@@ -528,37 +538,11 @@ impl BoxedEcdsaPrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, Error> {
-        use crate::der::{Reader, tag};
         if info.alg_oid != EC_PUBLIC_KEY_OID {
             return Err(Error::Malformed);
         }
         let curve = CurveId::from_ec_parameters_der(info.alg_params.ok_or(Error::Malformed)?)?;
-        let inner = info.private_key;
-        // inner = SEC1 ECPrivateKey { version, privateKey OCTET STRING,
-        //                             [0] parameters OPTIONAL,
-        //                             [1] publicKey OPTIONAL }.
-        let mut ir = Reader::new(inner);
-        let mut iseq = ir.read_sequence().map_err(|_| Error::Malformed)?;
-        // SEC1 version: ecPrivkeyVer1.
-        if iseq.read_integer_bytes().map_err(|_| Error::Malformed)? != [1] {
-            return Err(Error::Malformed);
-        }
-        let priv_bytes = iseq.read_octet_string().map_err(|_| Error::Malformed)?;
-        if iseq.peek_tag() == Some(tag::context(0)) {
-            // RFC 5915 §3 requires this to be omitted inside PKCS#8; if it is
-            // there anyway it must agree with the outer parameter, otherwise
-            // the two halves of the file describe different curves.
-            let params = iseq
-                .read_tlv(tag::context(0))
-                .map_err(|_| Error::Malformed)?;
-            if CurveId::from_ec_parameters_der(params)? != curve {
-                return Err(Error::Malformed);
-            }
-        }
-        let key = Self::from_bytes(curve, priv_bytes)?;
-        check_embedded_public_key(&mut iseq, &key)?;
-        iseq.finish().map_err(|_| Error::Malformed)?;
-        ir.finish().map_err(|_| Error::Malformed)?;
+        let key = Self::parse_sec1(info.private_key, Some(curve))?;
         if let Some(bits) = info.public_key {
             check_public_point(&key, bits)?;
         }
@@ -632,11 +616,8 @@ impl From<BoxedEcdsaPrivateKey> for BoxedEcdhPrivateKey {
 impl BoxedEcdhPrivateKey {
     /// Generates a new ECDH private key on `curve` from `rng`.
     ///
-    /// `rng` must be a cryptographically secure CSPRNG (see [`CryptoRng`]).
-    /// The bound is left at [`RngCore`] only so the TLS handshake
-    /// layers can thread a single shared RNG type through ephemeral
-    /// key-share generation; production callers should pass `OsRng` or an
-    /// HMAC-DRBG seeded from one.
+    /// `rng` must implement [`CryptoRng`]. Production callers should pass
+    /// `OsRng` or an HMAC-DRBG seeded from one.
     ///
     /// Returns the entropy source's error on failure.
     /// Returns [`RngError::RetryLimitExceeded`] if all 128 draws are rejected.
@@ -922,6 +903,40 @@ mod tests {
             // DER round-trip too.
             let parsed_der = BoxedEcdsaPrivateKey::from_pkcs8_der(&sk.to_pkcs8_der()).unwrap();
             assert_eq!(parsed_der.public_key().to_sec1(), sk.public_key().to_sec1());
+        }
+    }
+
+    #[test]
+    fn ec_private_key_requires_order_width_in_both_containers() {
+        use crate::der::{
+            encode_context, encode_integer, encode_octet_string, encode_sequence, oid_tlv,
+        };
+        for &curve in CurveId::ALL {
+            let params = curve.to_ec_parameters_der();
+            let alg = encode_sequence(&[oid_tlv(EC_PUBLIC_KEY_OID), params.clone()].concat());
+            let width = curve.order_len();
+            for len in [width - 1, width, width + 1] {
+                // All three encodings represent the same valid raw scalar.
+                let mut d = vec![0; len];
+                d[len - 1] = 1;
+                BoxedEcdsaPrivateKey::from_bytes(curve, &d).unwrap();
+                let mut body = encode_integer(&[1]);
+                body.extend(encode_octet_string(&d));
+                let inner = encode_octet_string(&encode_sequence(&body));
+                let wrapped = encode_sequence(&[encode_integer(&[0]), alg.clone(), inner].concat());
+                body.extend(encode_context(0, &params));
+                let standalone = encode_sequence(&body);
+                for parsed in [
+                    BoxedEcdsaPrivateKey::from_sec1_der(&standalone),
+                    BoxedEcdsaPrivateKey::from_pkcs8_der(&wrapped),
+                ] {
+                    if len == width {
+                        assert_eq!(*parsed.unwrap().to_bytes(), d);
+                    } else {
+                        assert_eq!(parsed.err(), Some(Error::Malformed), "{curve:?} {len}");
+                    }
+                }
+            }
         }
     }
 

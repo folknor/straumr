@@ -366,8 +366,8 @@ impl P256 {
 
     /// Constant-time scalar multiplication `scalar * point` by a fixed
     /// signed base-16 window over the odd recoding of [`OddScalar::new`]:
-    /// the accumulator starts at `[16⁶⁴]P = P` (the recoding's implicit top
-    /// digit), then each of the 64 windows, most significant first, is 4
+    /// the accumulator starts at `P` (the recoding's implicit top digit
+    /// +1), then each of the 64 windows, most significant first, is 4
     /// doublings and one *unconditional* addition of `[dᵢ]P`, `dᵢ ∈ {±1, ±3,
     /// ..., ±15}`. The operand is fetched by a masked scan of the 8 odd
     /// multiples (one opaque mask per entry, no secret-indexed memory

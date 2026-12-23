@@ -20,9 +20,10 @@ impl CurveId {
     }
 
     /// Parses a DER `ECParameters`: a `namedCurve` OID this crate knows, or
-    /// a `specifiedCurve` over a prime field (versions 1-3; the optional
-    /// seed is ignored; the base point must be uncompressed). Explicit
-    /// parameters must match a named curve.
+    /// a `specifiedCurve` over a prime field (versions 1-3). Coefficients
+    /// occupy the full field width and the base point must be uncompressed.
+    /// Versions 2 and 3 require a seed. Its BIT STRING encoding is checked
+    /// but its value is ignored when matching a named curve.
     /// Every supported curve has cofactor one. If present it must agree.
     /// Field and order widths are bounded before constructing bignums.
     ///
@@ -54,10 +55,26 @@ impl CurveId {
         field.finish().map_err(mal)?;
         let flen = p.bit_len().div_ceil(8);
         let mut curve = seq.read_sequence().map_err(mal)?;
-        let a = bounded_uint(curve.read_octet_string().map_err(mal)?, p.bit_len())?;
-        let b = bounded_uint(curve.read_octet_string().map_err(mal)?, p.bit_len())?;
+        // SEC 1 §§C.1, 2.3.5 encode FieldElement at a fixed octet width.
+        let coefficient = |bytes: &[u8]| {
+            if bytes.len() != flen {
+                return Err(Error::Malformed);
+            }
+            bounded_uint(bytes, p.bit_len())
+        };
+        let a = coefficient(curve.read_octet_string().map_err(mal)?)?;
+        let b = coefficient(curve.read_octet_string().map_err(mal)?)?;
         if curve.peek_tag() == Some(tag::BIT_STRING) {
-            curve.read_any().map_err(mal)?; // seed
+            // A seed may end partway through an octet. DER requires the
+            // unused low bits to be zero (X.690 §§8.6, 11.2).
+            match curve.read_tlv(tag::BIT_STRING).map_err(mal)? {
+                [0, ..] => {}
+                [unused @ 1..=7, .., last] if last & ((1u8 << unused) - 1) == 0 => {}
+                _ => return Err(Error::Malformed),
+            }
+        } else if version != [1] {
+            // SEC 1 §C.2 requires curve.seed for ecdpVer2 and ecdpVer3.
+            return Err(Error::Malformed);
         }
         curve.finish().map_err(mal)?;
         let base = seq.read_octet_string().map_err(mal)?;
@@ -108,10 +125,9 @@ const TABLE: [[Parameter; 6]; CurveId::ALL.len()] = {
 const MAX_BITS: usize = 64 * MAX_LIMBS;
 
 /// The integer of the big-endian `bytes`, or [`Error::InvalidInput`] if it
-/// is wider than `max_bits`. Leading zero octets (a DER sign octet, octet
-/// string padding) are dropped by a linear scan and the width is checked
-/// before the `Parameter` is built, so neither an oversized value nor an
-/// oversized limb vector ever reaches the bignum arithmetic.
+/// is wider than `max_bits`. Strip leading zero octets and check the bit
+/// width before building a `Parameter`. The caller checks the encoded
+/// width of field elements separately.
 fn bounded_uint(bytes: &[u8], max_bits: usize) -> Result<Parameter, Error> {
     let (magnitude, bits) = crate::der::unsigned_magnitude(bytes);
     if bits > max_bits {
@@ -202,6 +218,63 @@ mod tests {
             CurveId::from_ec_parameters_der(&bad),
             Err(Error::InvalidInput)
         );
+    }
+
+    fn explicit_p521(version: u8, b: &[u8], seed: Option<&[u8]>) -> Vec<u8> {
+        use crate::der::{
+            encode_integer, encode_octet_string, encode_sequence, encode_tlv, oid_tlv, tag,
+        };
+        use crate::test_util::from_hex_vec as hex;
+        let c = CurveId::P521.params();
+        let field =
+            encode_sequence(&[oid_tlv(PRIME_FIELD_OID), encode_integer(&hex(c.p))].concat());
+        let mut curve = encode_octet_string(&hex(c.a));
+        curve.extend(encode_octet_string(b));
+        if let Some(bits) = seed {
+            curve.extend(encode_tlv(tag::BIT_STRING, bits));
+        }
+        let base = [alloc::vec![4], hex(c.gx), hex(c.gy)].concat();
+        encode_sequence(
+            &[
+                encode_integer(&[version]),
+                field,
+                encode_sequence(&curve),
+                encode_octet_string(&base),
+                encode_integer(&hex(c.n)),
+            ]
+            .concat(),
+        )
+    }
+
+    #[test]
+    fn explicit_coefficients_have_field_width() {
+        let b = crate::test_util::from_hex_vec(CurveId::P521.params().b);
+        assert_eq!(b[0], 0);
+        let parse = |b: &[u8]| CurveId::from_ec_parameters_der(&explicit_p521(1, b, None));
+        assert_eq!(parse(&b), Ok(CurveId::P521));
+        assert_eq!(parse(&b[1..]), Err(Error::Malformed));
+        assert_eq!(parse(&[&[0][..], &b].concat()), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn explicit_seed_is_a_der_bit_string() {
+        let b = crate::test_util::from_hex_vec(CurveId::P521.params().b);
+        let parse =
+            |seed: &[u8]| CurveId::from_ec_parameters_der(&explicit_p521(1, &b, Some(seed)));
+        assert_eq!(parse(&[3, 0xf8]), Ok(CurveId::P521));
+        for bad in [&[][..], &[1], &[8, 0], &[3, 0xf9]] {
+            assert_eq!(parse(bad), Err(Error::Malformed), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_versions_two_and_three_require_a_seed() {
+        let b = crate::test_util::from_hex_vec(CurveId::P521.params().b);
+        for version in [2, 3] {
+            let parse = |seed| CurveId::from_ec_parameters_der(&explicit_p521(version, &b, seed));
+            assert_eq!(parse(Some(&[0, 42])), Ok(CurveId::P521));
+            assert_eq!(parse(None), Err(Error::Malformed));
+        }
     }
 
     /// A `specifiedCurve` over `p` with order `n` (both given as values;
