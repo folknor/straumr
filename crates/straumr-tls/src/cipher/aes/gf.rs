@@ -11,9 +11,7 @@
 )]
 
 // The scalar byte-at-a-time S-box below is the oracle the bitsliced circuit
-// is tested against (here and in `cipher::sbox_bitsliced`, whose ARIA /
-// Camellia / SM4 / SEED conjugates are derived from it); every production
-// path goes through `sub_words`, so outside the tests it is unused.
+// is tested against; every production path goes through `sub_words`.
 
 /// Multiplies two field elements in constant time (branchless Russian-peasant
 /// multiplication with reduction by `0x11b`).

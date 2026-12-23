@@ -604,12 +604,28 @@ impl<V: Vector, const N: usize> WordBuffer<V, N> {
 /// `Drop` can call it.
 #[inline(always)]
 pub(crate) fn wipe<V: Vector>(vectors: &mut [V]) {
+    #[cfg(test)]
+    WIPED.set(WIPED.get().wrapping_add(vectors.len()));
     for v in vectors {
         // SAFETY: `v` is a live exclusive reference, and all-zero bytes are
         // a value of every `Vector`.
         unsafe { core::ptr::write_volatile(v, core::mem::zeroed()) };
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static WIPED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts the vectors that `f` wipes on this thread. A kernel's result does
+/// not show whether it left its copies of the key behind.
+#[cfg(test)]
+pub(crate) fn count_wiped(f: impl FnOnce()) -> usize {
+    let before = WIPED.get();
+    f();
+    WIPED.get().wrapping_sub(before)
 }
 
 /// The one report of which accelerated kernels a differential test ran

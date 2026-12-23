@@ -158,6 +158,12 @@ impl core::fmt::Display for TagMismatch {
 impl core::error::Error for TagMismatch {}
 
 /// A 96-bit nonce for AES-GCM and ChaCha20-Poly1305.
+///
+/// Whoever makes one guarantees that it seals at most one message under its
+/// key. The ciphers keep no record and cannot notice a repeat, which shows
+/// the XOR of the two plaintexts and lets an attacker forge. The TLS record
+/// layer counts records and refuses to pass the last sequence number, and
+/// PBES2 derives a key from a fresh random salt for every envelope.
 #[derive(Clone, Copy)]
 pub struct Nonce96(pub [u8; 12]);
 

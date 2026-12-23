@@ -205,7 +205,11 @@ pub(super) fn hmac_iterate_with<H, const B: usize>(
 
 // Parts may alias, so their total can exceed usize even though every
 // slice is individually addressable (in particular on 32-bit targets).
-fn short_len(buffered: usize, mut lengths: impl Iterator<Item = usize>, max: usize) -> Option<usize> {
+fn short_len(
+    buffered: usize,
+    mut lengths: impl Iterator<Item = usize>,
+    max: usize,
+) -> Option<usize> {
     let total = lengths.try_fold(buffered, usize::checked_add)?;
     (total <= max).then_some(total)
 }

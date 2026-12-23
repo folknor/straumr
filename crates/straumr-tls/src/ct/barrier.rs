@@ -8,8 +8,10 @@
 //! [`core::hint::black_box`], which std documents as best-effort and which
 //! costs a memory round-trip (on the safegcd divstep chain that nearly
 //! doubles the inversion time). Every mask built from a secret bit goes
-//! through [`mask_from_bit`] or [`opaque`]; a `brokkr.toml` text rule keeps
-//! the `asm!` barrier from being re-spelled outside this module.
+//! through [`mask_from_bit`] or [`opaque`], except in the `const fn`s of
+//! `bignum::montgomery`, which cannot call them and use `black_box` on every
+//! target. A `brokkr.toml` text rule keeps the `asm!` barrier from being
+//! re-spelled outside this module.
 //!
 //! The `unsafe` opt-in is scoped to this module, per the crate's
 //! `unsafe_code = "deny"` policy.

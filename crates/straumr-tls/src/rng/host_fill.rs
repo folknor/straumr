@@ -65,9 +65,11 @@ fn check(chunk: &[u8]) -> Result<(), Unwritten> {
     if output.iter().all(|&b| b == 0) {
         return Err(Unwritten::AllZero);
     }
-    // A nonzero memset overwrites the sentinel too. Check across the whole
-    // request, including the guard, even if the caller only needs one byte.
-    if chunk.iter().all(|&b| b == chunk[0]) {
+    // A nonzero memset overwrites the sentinel too. Look at the output alone:
+    // one that stops inside the guard leaves the request as a whole mixed. The
+    // output is at least a full window, whatever the caller needs, so a random
+    // draw is constant with probability 2^-120 at most.
+    if output.iter().all(|&b| b == output[0]) {
         return Err(Unwritten::Constant);
     }
     Ok(())
@@ -315,6 +317,30 @@ mod tests {
             let mut dest = vec![0; len];
             let result = fill_chunked(&mut dest, |chunk| chunk.fill(0x55));
             assert_eq!(result, Err(FillError::Unwritten(Unwritten::Constant)));
+        }
+    }
+
+    /// A constant fill that stops short, but inside the guard, covers every
+    /// byte the caller would get. It is as predictable as a complete one.
+    #[test]
+    fn host_that_memsets_up_to_the_guard_is_rejected() {
+        // Neither byte is the sentinel where a guard below begins, or the
+        // guard would rightly count as unchanged.
+        for (byte, sign) in [(0x5a, Unwritten::Constant), (0, Unwritten::AllZero)] {
+            for len in [1, 16, 32, 257, MAX_CHUNK] {
+                for missing in 1..TAIL_WINDOW {
+                    let mut dest = vec![0; len];
+                    let result = fill_chunked(&mut dest, |chunk| {
+                        let end = chunk.len() - missing;
+                        chunk[..end].fill(byte);
+                    });
+                    assert_eq!(
+                        result,
+                        Err(FillError::Unwritten(sign)),
+                        "{len} bytes of {byte:#x}, {missing} missing"
+                    );
+                }
+            }
         }
     }
 

@@ -19,6 +19,8 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
+use crate::ct::barrier::mask_from_bit;
+
 /// The polynomial degree (number of coefficients).
 pub(super) const N: usize = 256;
 /// The modulus `q`.
@@ -251,11 +253,16 @@ pub(super) fn from_bytes(a: &[u8; 384]) -> Poly {
 }
 
 /// `Decompress₁`: expands a 32-byte message to a polynomial (0 or ⌈q/2⌋).
+///
+/// The message is secret, also when decapsulation encrypts it again. Without
+/// the barrier LLVM can see that each coefficient is one of two constants and
+/// branch on the message bit, as it does with the C reference code at some
+/// optimization levels.
 pub(super) fn from_msg(msg: &[u8; 32]) -> Poly {
     let mut p = Poly::zero();
     for (i, &byte) in msg.iter().enumerate() {
         for j in 0..8 {
-            let mask = 0i16.wrapping_sub(((byte >> j) & 1) as i16);
+            let mask = mask_from_bit(u64::from(byte >> j)) as i16;
             p.c[8 * i + j] = mask & ((Q + 1) / 2);
         }
     }
@@ -428,6 +435,20 @@ mod tests {
             *b = (i * 9 + 1) as u8;
         }
         assert_eq!(to_msg(&from_msg(&msg)), msg);
+    }
+
+    /// Every message bit takes its mask from the shared barrier, and gives
+    /// 0 or (q + 1) / 2 = 1665. The values alone cannot show the barrier.
+    #[test]
+    fn message_bits_go_through_the_barrier() {
+        let msg: [u8; 32] = core::array::from_fn(|i| (i * 37 + 11) as u8);
+        let mut p = Poly::zero();
+        let masks = crate::ct::barrier::count_masks(|| p = from_msg(&msg));
+        assert_eq!(masks, N);
+        for (i, &c) in p.c.iter().enumerate() {
+            let bit = i16::from((msg[i / 8] >> (i % 8)) & 1);
+            assert_eq!(c, 1665 * bit, "coefficient {i}");
+        }
     }
 
     #[test]

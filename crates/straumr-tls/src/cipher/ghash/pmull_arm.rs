@@ -211,5 +211,7 @@ fn ghash_blocks_kernel(x: u128, hpow: &HTable, blocks: &[u8]) -> u128 {
 
     let mut out = [0u8; 16];
     cpu::to_array(&mut out, acc);
+    // A second copy of the powers of H, which forge tags.
+    cpu::wipe(&mut h);
     u128::from_le_bytes(out)
 }

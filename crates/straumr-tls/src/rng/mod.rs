@@ -14,6 +14,10 @@
 //!   process-wide `/dev/urandom` file descriptor. Other syscall errors are
 //!   returned by [`RngCore::try_fill_bytes`].
 //! * **Other Unix** (FreeBSD, OpenBSD, NetBSD, etc.): `/dev/urandom`.
+//!
+//! On Linux, Android and NetBSD `/dev/urandom` answers even before the kernel
+//! has seeded its generator. There the first use reads a byte from
+//! `/dev/random`, which waits for the seed, and fails if it cannot.
 
 mod hmac_drbg;
 #[cfg(target_os = "linux")]
@@ -68,7 +72,7 @@ pub enum Unwritten {
     UnchangedTail,
     /// Every byte of the output was zero.
     AllZero,
-    /// The host filled the request with a single nonzero byte repeated throughout.
+    /// Every byte of the output was the same nonzero one.
     Constant,
 }
 
@@ -269,6 +273,27 @@ impl RngCore for OsRng {
     }
 }
 
+/// Opens the device `urandom`. Where it does not wait for the kernel to seed
+/// its generator, a byte is read from the device `random` first, which does.
+/// Bytes from before that can be the same on every boot of an image.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn open_seeded(random: &str, urandom: &str) -> std::io::Result<std::fs::File> {
+    use std::io::Read;
+
+    // The byte is discarded. An old kernel counts what it hands out here, so
+    // ask for no more than one.
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "netbsd"
+    )) {
+        std::fs::File::open(random)?.read_exact(&mut [0])?;
+    }
+    // File::open sets close-on-exec with the target's own flags.
+    // Even within Linux the O_CLOEXEC bit differs on SPARC.
+    std::fs::File::open(urandom)
+}
+
 #[cfg(all(unix, not(target_vendor = "apple")))]
 fn urandom_fill(dest: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read;
@@ -276,9 +301,7 @@ fn urandom_fill(dest: &mut [u8]) -> std::io::Result<()> {
     let file = match URANDOM.get() {
         Some(file) => file,
         None => {
-            // File::open sets close-on-exec with the target's own flags.
-            // Even within Linux the O_CLOEXEC bit differs on SPARC.
-            let opened = std::fs::File::open("/dev/urandom")?;
+            let opened = open_seeded("/dev/random", "/dev/urandom")?;
             // A racing thread may have set it first; either handle serves,
             // and the loser's is closed here.
             URANDOM.get_or_init(|| opened)
@@ -352,6 +375,24 @@ mod tests {
         // Astronomically unlikely to be all-zero or identical.
         assert_ne!(a, [0u8; 32]);
         assert_ne!(a, b);
+    }
+
+    /// The fallback device is not opened until the waiting one has given a
+    /// byte. Stand-ins show it: one that has a byte, one at its end, and one
+    /// that is not there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_fallback_waits_for_a_seeded_kernel() {
+        use std::io::Read;
+
+        let mut byte = [0xff];
+        let mut opened = open_seeded("/dev/zero", "/dev/zero").unwrap();
+        opened.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        let error = open_seeded("/dev/null", "/dev/zero").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        let error = open_seeded("/dev/straumr-no-such-device", "/dev/zero").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
 
     // Open via the fallback even on Linux hosts with getrandom support.

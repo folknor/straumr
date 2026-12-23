@@ -3,9 +3,12 @@
 
 use super::Digest;
 use super::block::{Compress, MdBuffer};
+use crate::zeroize::Zeroize;
 
 const IV: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
 
+/// The message words. In proxy authentication they are the password or an
+/// HMAC key, so both compression functions wipe them when they are done.
 fn words(block: &[u8; 64]) -> [u32; 16] {
     let mut x = [0u32; 16];
     for (w, c) in x.iter_mut().zip(block.as_chunks::<4>().0) {
@@ -15,7 +18,7 @@ fn words(block: &[u8; 64]) -> [u32; 16] {
 }
 
 fn md4_block(s: &mut [u32; 4], block: &[u8; 64]) {
-    let x = words(block);
+    let mut x = words(block);
     let [mut a, mut b, mut c, mut d] = *s;
     let f = |x: u32, y: u32, z: u32| (x & y) | (!x & z);
     let g = |x: u32, y: u32, z: u32| (x & y) | (x & z) | (y & z);
@@ -84,6 +87,7 @@ fn md4_block(s: &mut [u32; 4], block: &[u8; 64]) {
     for (s, v) in s.iter_mut().zip([a, b, c, d]) {
         *s = s.wrapping_add(v);
     }
+    x.zeroize();
 }
 
 const MD5_K: [u32; 64] = {
@@ -104,7 +108,7 @@ const MD5_K: [u32; 64] = {
 const MD5_R: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 
 fn md5_block(s: &mut [u32; 4], block: &[u8; 64]) {
-    let x = words(block);
+    let mut x = words(block);
     let [mut a, mut b, mut c, mut d] = *s;
     for i in 0..64 {
         let (f, g) = match i / 16 {
@@ -124,6 +128,7 @@ fn md5_block(s: &mut [u32; 4], block: &[u8; 64]) {
     for (s, v) in s.iter_mut().zip([a, b, c, d]) {
         *s = s.wrapping_add(v);
     }
+    x.zeroize();
 }
 
 macro_rules! digest {

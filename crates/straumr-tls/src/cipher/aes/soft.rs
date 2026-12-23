@@ -1,5 +1,6 @@
 //! Table-free portable AES.
 use super::{Schedule, gf::sub_words};
+use crate::zeroize::Zeroize;
 
 // The state is one little-endian `u128` per block (byte `4·col + row` at bits
 // `8·(4·col + row)`), so ShiftRows, MixColumns and AddRoundKey are a handful of
@@ -32,6 +33,10 @@ pub(super) fn sub_layer(s: &mut [u128], inv: bool) {
     for (pair, x) in w.chunks_exact(2).zip(s.iter_mut()) {
         *x = pair[0] as u128 | (pair[1] as u128) << 64;
     }
+    // `sub_words` is never inlined, so this copy is in memory. What the last
+    // round leaves in it gives the last round key to whoever knows the
+    // ciphertext block, and in the key schedule it is a schedule word.
+    w.zeroize();
 }
 
 /// ShiftRows: row `r` moves left by `r` columns, i.e. byte `4c + r` takes
@@ -125,6 +130,7 @@ pub(super) fn encrypt<S: Schedule>(rk: &S, block: &mut [u8; 16]) {
     let mut s = [u128::from_le_bytes(*block)];
     encrypt_n(rk, &mut s);
     *block = s[0].to_le_bytes();
+    s.zeroize();
 }
 
 /// Decrypts one block using the expanded round keys.
@@ -132,6 +138,7 @@ pub(super) fn decrypt<S: Schedule>(rk: &S, block: &mut [u8; 16]) {
     let mut s = [u128::from_le_bytes(*block)];
     decrypt_n(rk, &mut s);
     *block = s[0].to_le_bytes();
+    s.zeroize();
 }
 
 /// Applies the software cipher to every 16-byte block of `blocks`, two at a
@@ -151,6 +158,9 @@ pub(super) fn crypt_blocks<S: Schedule, const INV: bool>(rk: &S, blocks: &mut [u
         }
         a.copy_from_slice(&s[0].to_le_bytes());
         b.copy_from_slice(&s[1].to_le_bytes());
+        // Raw keystream when the caller is a CTR mode, plaintext when it is
+        // CBC decryption.
+        s.zeroize();
     }
     for block in pairs.into_remainder().chunks_exact_mut(16) {
         let b: &mut [u8; 16] = block.try_into().expect("16-byte chunk");

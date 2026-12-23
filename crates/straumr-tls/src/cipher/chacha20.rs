@@ -200,9 +200,8 @@ impl ChaCha20 {
         // discarded blocks (measured: slower than the scalar loop up to 128
         // bytes, faster from three blocks on).
         //
-        // The scalar loop is also the whole path in the constant-time
-        // harness's forced-portable mode. Every choice here depends only on
-        // the public buffer length.
+        // The scalar loop is the whole path on every other CPU. Every choice
+        // here depends only on the CPU and the public buffer length.
         #[cfg(target_arch = "x86_64")]
         let (done, mut block_counter) = if buf.len() > 64
             && let Some(isa) = Avx512f::get()

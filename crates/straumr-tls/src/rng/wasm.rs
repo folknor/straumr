@@ -27,9 +27,10 @@
 //!     random_get(ptr, len) {
 //!       // `len` is always 32..=65536 (the crypto.getRandomValues per-call
 //!       // cap): the library chunks larger requests, and pads shorter ones,
-//!       // on its side.
+//!       // on its side. `ptr` arrives as a signed number, so an address above
+//!       // 2 GiB is negative until `>>> 0`.
 //!       try {
-//!         crypto.getRandomValues(new Uint8Array(memory.buffer, ptr, len));
+//!         crypto.getRandomValues(new Uint8Array(memory.buffer, ptr >>> 0, len));
 //!         return 0;
 //!       } catch {
 //!         return 1;

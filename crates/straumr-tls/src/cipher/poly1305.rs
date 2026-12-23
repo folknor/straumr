@@ -192,9 +192,9 @@ impl Drop for Poly1305 {
 
 /// Radix-2⁴⁴ polynomial state (poly1305-donna-64): `r` and `h` in three
 /// limbs of 44, 44 and 42 bits, partial products as `u128`. Limbs are kept
-/// lazily reduced - a multiplication leaves `h0 < 2⁴⁴`, `h1 ≤ 2⁴⁴`,
-/// `h2 < 2⁴²`, and adding a message block or a second stripe stays under
-/// 2⁴⁶ - which every product sum (`< 3 · 2⁴⁶ · 2⁴⁹`) fits comfortably.
+/// lazily reduced - a multiplication leaves `h0 < 2⁴⁴`, `h1 < 2⁴⁴ + 2⁹`,
+/// `h2 < 2⁴²`, and the sum of four stripes and a message block stays under
+/// 2⁴⁷ - which every product sum (`< 3 · 2⁴⁷ · 2⁴⁹`) fits comfortably.
 /// Both x86-64 vector kernels use this state's conversion methods, even
 /// on the x32 ABI where pointers are only 32 bits wide.
 #[cfg(any(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -379,7 +379,7 @@ mod imp {
             let _ = core::hint::black_box(&hb);
         }
 
-        /// Fully carries the lazy limbs (input limbs up to 2⁴⁶) so that
+        /// Fully carries the lazy limbs (input limbs up to 2⁴⁷) so that
         /// `h0, h1 < 2⁴⁴`, `h2 < 2⁴²`, i.e. `h < 2¹³⁰`.
         #[inline(always)]
         fn carry(&self) -> [u64; 3] {
@@ -951,7 +951,7 @@ pub(super) mod ifma {
         fold(isa, st, &pow, &acc, groups.len());
         // The powers of `r` forge tags for this key and the chains are
         // the running hash: do not leave them in the dead frame (the
-        // AVX2 kernel and the scalar paths wipe theirs likewise).
+        // AVX2 kernel and the scalar paths wipe their powers likewise).
         pow.wipe();
         cpu::wipe(acc.as_flattened_mut());
     }
@@ -1247,7 +1247,8 @@ mod simd {
 
         // Powers of the evaluation point: r¹..r⁸. Every one of these is
         // key-derived (r is half the Poly1305 one-time key), so they are
-        // wiped at the end of the function alongside `sum`/`lanes`.
+        // wiped at the end of the function, and so are the vectors that
+        // `multiplier` makes of them.
         let mut r1 = st.r26();
         let mut r2 = mul_mod(&r1, &r1);
         let mut r3 = mul_mod(&r2, &r1);
@@ -1258,7 +1259,7 @@ mod simd {
         let mut r8 = mul_mod(&r4, &r4);
 
         // r⁸ broadcast to every lane, for the striped Horner loop.
-        let (rr, ss) = multiplier(isa, [&r8, &r8, &r8, &r8]);
+        let (mut rr, mut ss) = multiplier(isa, [&r8, &r8, &r8, &r8]);
 
         // Two independent accumulators, blocks 0..4 and 4..8 of each
         // 128-byte stripe; h_in joins lane 0 of the first (the stream of
@@ -1286,8 +1287,8 @@ mod simd {
 
         // Fold: lane k of the first accumulator still owes a factor
         // r⁸⁻ᵏ, lane k of the second r⁴⁻ᵏ; then sum all eight lanes.
-        let (rpa, spa) = multiplier(isa, [&r8, &r7, &r6, &r5]);
-        let (rpb, spb) = multiplier(isa, [&r4, &r3, &r2, &r1]);
+        let (mut rpa, mut spa) = multiplier(isa, [&r8, &r7, &r6, &r5]);
+        let (mut rpb, mut spb) = multiplier(isa, [&r4, &r3, &r2, &r1]);
         let ha = mul_carry(isa, &ha, &rpa, &spa);
         let hb = mul_carry(isa, &hb, &rpb, &spb);
 
@@ -1338,6 +1339,12 @@ mod simd {
         ] {
             *p = [0u32; 5];
             let _ = core::hint::black_box(&*p);
+        }
+        for limbs in [&mut rr, &mut rpa, &mut rpb] {
+            cpu::wipe(limbs);
+        }
+        for wrapped in [&mut ss, &mut spa, &mut spb] {
+            cpu::wipe(wrapped);
         }
     }
 }
@@ -1509,6 +1516,23 @@ mod tests {
             p.update(rest);
             assert_eq!(p.finish(), expected, "chunked len={len}");
         }
+    }
+
+    /// The AVX2 kernel makes three multipliers of the powers of `r` (r⁸ in
+    /// every lane, r⁸ to r⁵, and r⁴ to r¹), each five limbs and four
+    /// wrap-around limbs, and must wipe them all.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_kernel_wipes_its_powers() {
+        let isa = Avx2::get();
+        crate::cpu::report_kernel("poly1305", &"avx2 kernel wipes its powers", isa.is_some());
+        let Some(isa) = isa else { return };
+        let mut st = imp::State::new(&[0xff; 16]);
+        let wiped = crate::cpu::count_wiped(|| {
+            super::simd::blocks(isa, &mut st, &[[0x55; 128]; 2]);
+        });
+        st.wipe();
+        assert_eq!(wiped, 3 * (5 + 4));
     }
 
     /// Exercise both x86-64 state conversions even on CPUs without SIMD

@@ -6,9 +6,8 @@
 //!
 //! * **Early-boot blocking.** `getrandom(2)` with `flags = 0` blocks until
 //!   the kernel CSPRNG is initialised (RDRAND-seeded or sufficient entropy
-//!   harvested). `/dev/urandom` historically returned bytes from a
-//!   not-yet-seeded pool - fine on a long-running process, occasionally
-//!   weak on a freshly-booted ephemeral container.
+//!   harvested). `/dev/urandom` returns bytes from a not-yet-seeded pool, so
+//!   the fallback has to wait on `/dev/random` before its first use.
 //! * **No file descriptor.** Saves one open fd per process and one
 //!   read-from-`/dev/urandom` VFS traversal per call.
 //!
@@ -51,7 +50,7 @@
 /// Reasons [`try_getrandom`] can fail. The caller (in `super::OsRng`)
 /// distinguishes between `NotImplemented` (definitely fall back to
 /// `/dev/urandom`) and `Other` or `BadCount` (the syscall failed for a reason that
-/// should panic, because falling back to `/dev/urandom` would hide a
+/// is reported as an error, because falling back to `/dev/urandom` would hide a
 /// kernel-level entropy failure).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Error {

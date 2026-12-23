@@ -10,6 +10,7 @@
 
 use super::Digest;
 use super::block::{Compress, MdBuffer};
+use crate::zeroize::Zeroize;
 
 const IV: [u32; 5] = [
     0x6745_2301,
@@ -52,7 +53,9 @@ fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
     }
 }
 
-/// Portable software SHA-1 compression (the constant-time fallback).
+/// Portable software SHA-1 compression (the constant-time fallback). The
+/// schedule holds message words (key material under HMAC) and is wiped;
+/// register copies and compiler spills are not covered.
 fn compress_soft(state: &mut [u32; 5], block: &[u8; 64]) {
     let mut w = [0u32; 80];
     for (word, chunk) in w.iter_mut().take(16).zip(block.chunks_exact(4)) {
@@ -125,6 +128,7 @@ fn compress_soft(state: &mut [u32; 5], block: &[u8; 64]) {
     state[2] = state[2].wrapping_add(c);
     state[3] = state[3].wrapping_add(d);
     state[4] = state[4].wrapping_add(e);
+    w.zeroize();
 }
 
 #[derive(Clone)]

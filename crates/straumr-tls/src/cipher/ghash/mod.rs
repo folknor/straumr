@@ -181,6 +181,31 @@ mod tests {
             assert_eq!(hw, gf_mul(x, y), "rand x={x:032x} y={y:032x}");
         }
     }
+
+    /// The bulk kernels load the powers of H into vectors of their own, which
+    /// the wipe in `Ghash`'s `Drop` does not reach. The Arm kernel loads all
+    /// eight whatever the length, the x86 ones have eight slots or more.
+    #[test]
+    fn bulk_kernel_wipes_its_powers() {
+        use crate::cipher::{Aes128, AesKey};
+        let key = AesKey::from(Aes128::new(&crate::Zeroizing::new([7; 16])));
+        let ghash = super::Ghash::new(&key);
+        if !crate::cpu::report_kernel(
+            "ghash",
+            &"carryless-multiply kernel wipes its powers",
+            !matches!(ghash.0, super::Engine::Soft(_)),
+        ) {
+            return;
+        }
+        for blocks in [1usize, 4, 8, 13] {
+            let data = std::vec![0x5a_u8; 16 * blocks];
+            let wiped = crate::cpu::count_wiped(|| {
+                ghash.update(0, &data);
+            });
+            assert!(wiped >= 8, "{blocks} blocks: only {wiped} vectors wiped");
+        }
+    }
+
     /// The wide GHASH kernel of every tier the host supports against the
     /// serial software multiply, over every chunk / vector remainder (chunks
     /// are 8, 16 or 32 blocks) and a non-zero starting accumulator.

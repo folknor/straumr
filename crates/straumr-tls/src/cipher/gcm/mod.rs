@@ -162,11 +162,14 @@ impl Gcm {
         Some((x, fused))
     }
 
-    /// The tag mask `E_K(J0)`.
+    /// The tag mask `E_K(J0)`. With the tag it gives the GHASH of the message,
+    /// an equation in `H`, so its buffer is wiped like other keystream.
     fn tag_mask(&self, j0: u128) -> u128 {
         let mut ej0 = j0.to_be_bytes();
         self.cipher.encrypt_block(&mut ej0);
-        u128::from_be_bytes(ej0)
+        let mask = u128::from_be_bytes(ej0);
+        crate::zeroize::Zeroize::zeroize(&mut ej0);
+        mask
     }
 
     /// GHASH's final length block, `[len(aad)]₆₄ ‖ [len(ct)]₆₄` in bits.
