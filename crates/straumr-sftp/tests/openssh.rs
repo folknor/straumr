@@ -469,6 +469,11 @@ fn the_caller_cannot_undo_the_fixed_options() {
         .known_hosts(world.dir.path("wrong"))
         .option("StrictHostKeyChecking", "no");
     assert!(matches!(connect(&config), Err(Error::HostKey(_))));
+    // Nor log in as somebody else, which this sshd would refuse.
+    let config = world
+        .config(world.key("key", None))
+        .option("User", "straumr-nobody");
+    connect(&config).unwrap();
 }
 
 #[test]

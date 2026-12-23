@@ -423,7 +423,19 @@ impl SshConfig {
                 ]);
             }
         }
-        // Options in front win, so these hold against everything after them.
+        // Options in front win, so these hold against everything after them. That
+        // goes for `-p` and `-l` too, which an earlier `-o Port` or `-o User`
+        // would silently replace.
+        if let Some(port) = self.port {
+            if port == 0 {
+                return Err(Error::config(Setting::Port, SettingFault::OutOfRange));
+            }
+            args.extend([OsString::from("-p"), OsString::from(port.to_string())]);
+        }
+        if let Some(user) = &self.user {
+            check_user(user)?;
+            args.extend(["-l", user].map(OsString::from));
+        }
         let mut set = |name: &str, value: &str| {
             args.extend([
                 OsString::from("-o"),
@@ -522,16 +534,6 @@ impl SshConfig {
             set(name, value);
         }
 
-        if let Some(port) = self.port {
-            if port == 0 {
-                return Err(Error::config(Setting::Port, SettingFault::OutOfRange));
-            }
-            args.extend([OsString::from("-p"), OsString::from(port.to_string())]);
-        }
-        if let Some(user) = &self.user {
-            check_user(user)?;
-            args.extend(["-l", user].map(OsString::from));
-        }
         args.extend(["-s", "--", &self.host, "sftp"].map(OsString::from));
         let mut overrides = Vec::new();
         self.set_askpass(&mut overrides, secret, &prompts, isolated)?;
@@ -1158,6 +1160,26 @@ mod tests {
         tail.push(&vec![b'x'; crate::process::STDERR_TAIL]);
         tail.push(b"\nlast\x1b[2J\n");
         assert_eq!(tail.failure().message.to_string(), "last\\u{1b}[2J");
+    }
+
+    /// `ssh` keeps the first port and the first user it is given, whether by `-p`
+    /// and `-l` or by `-o`.
+    #[test]
+    fn an_extra_option_replaces_neither_the_port_nor_the_user() {
+        let command = SshConfig::new("example.invalid")
+            .port(2222)
+            .user("alice")
+            .option("Port", "22")
+            .option("User", "mallory")
+            .command(SessionTimeout::new(Duration::from_secs(1)).unwrap())
+            .unwrap()
+            .into_command();
+        let args: Vec<_> = command.get_args().collect();
+        let at = |wanted: &str| args.iter().position(|arg| *arg == wanted).unwrap();
+        assert!(at("-p") < at("Port=22"));
+        assert!(at("-l") < at("User=mallory"));
+        assert_eq!(args[at("-p") + 1], "2222");
+        assert_eq!(args[at("-l") + 1], "alice");
     }
 
     #[test]

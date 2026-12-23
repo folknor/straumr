@@ -134,6 +134,15 @@ pub(crate) fn checked_write(count: usize, offered: usize) -> io::Result<usize> {
     Ok(count)
 }
 
+/// A count beyond the buffer says nothing about what is in it, which can be left
+/// over from earlier reads.
+pub(crate) fn checked_read(count: usize, room: usize) -> io::Result<usize> {
+    if count > room {
+        return Err(io::Error::other("the reader gave more bytes than asked"));
+    }
+    Ok(count)
+}
+
 pub(crate) fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match call() {

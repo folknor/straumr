@@ -33,7 +33,7 @@ use crate::change::{
 use crate::error::{
     Capability, Change, Error, Failure, Fault, Limit, LocalOp, Op, Res, Result, Timeout, Violation,
 };
-use crate::model::{Attrs, Handle, Limits, Mode, OpenOptions, StatVfs};
+use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, StatVfs};
 use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
 use crate::session::{Answer, CLOSE_RESERVE, Call, MAX_OUTSTANDING, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport};
@@ -941,8 +941,12 @@ impl<T: Transport> Client<T> {
 
     async fn is_directory(&mut self, path: &RemotePath) -> Res<Option<bool>> {
         let result = match self.stat(path).await {
-            Ok(attrs) if attrs.file_type.is_some() => return Ok(Some(attrs.is_dir())),
-            Ok(_) => self.probe_directory(path).await,
+            // The draft asks for permission bits only, so none for the type say
+            // nothing about it.
+            Ok(attrs) => match attrs.file_type {
+                None | Some(FileType::Other(0)) => self.probe_directory(path).await,
+                Some(_) => return Ok(Some(attrs.is_dir())),
+            },
             Err(fault) => Err(fault),
         };
         match result {

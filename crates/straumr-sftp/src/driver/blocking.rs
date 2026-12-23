@@ -28,7 +28,7 @@ use crate::local::{BlockingFile, open_blocking_upload};
 use crate::process::ProcessFailure;
 use crate::session::Session;
 use crate::ssh::{SshConfig, Startup, ValidatedSshConfig};
-use crate::transport::{Blocking, StepError, Transport, retry};
+use crate::transport::{Blocking, StepError, Transport, checked_read, checked_write, retry};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
@@ -160,6 +160,7 @@ impl Shared {
         loop {
             let mut failure = None;
             let count = retry(|| from.read(&mut buf))
+                .and_then(|count| checked_read(count, buf.len()))
                 .unwrap_or_else(|error| {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
                         stderr: false,
@@ -167,8 +168,7 @@ impl Shared {
                     });
                     failure = Some(PipeFailure::new(PipeOp::ReadOutput, error));
                     0
-                })
-                .min(buf.len());
+                });
             let mut state = self.lock();
             while state.received.len() >= RECEIVE_BUFFER && !state.stop {
                 state = self.wait(state);
@@ -247,7 +247,7 @@ impl Shared {
                 continue;
             }
             let count = result
-                .and_then(|n| crate::transport::checked_write(n, part.len()))
+                .and_then(|n| checked_write(n, part.len()))
                 .map_err(|error| PipeFailure::new(PipeOp::WriteInput, error))?;
             rest = &rest[count..];
             self.tell(|state| {

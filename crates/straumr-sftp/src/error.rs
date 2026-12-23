@@ -870,7 +870,7 @@ impl fmt::Display for Error {
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
             Error::WorkerSpawn { name, .. } => write!(f, "cannot start the thread {name}"),
             Error::ForeignHandle => f.write_str("the file belongs to another session"),
-            Error::CheckpointMismatch => f.write_str("the checkpoint is for another transfer"),
+            Error::CheckpointMismatch => f.write_str("the checkpoint does not fit this transfer"),
             Error::NotReady => f.write_str("the SFTP session has not begun yet"),
             Error::Internal(text) => write!(f, "internal SFTP error: {text}"),
             Error::Spawn { .. } => f.write_str("cannot start the SFTP process"),

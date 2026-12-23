@@ -37,6 +37,26 @@ fn pipe_read_error_keeps_its_subject() {
     assert_eq!(error.source.kind(), io::ErrorKind::PermissionDenied);
 }
 
+/// What is in the buffer behind the real bytes is old, and no message of the
+/// server.
+#[test]
+fn a_reader_that_claims_more_than_the_buffer_holds_is_not_believed() {
+    struct Boastful;
+    impl Read for Boastful {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let version = version(&[]);
+            buf[..version.len()].copy_from_slice(&version);
+            Ok(buf.len() + 1)
+        }
+    }
+
+    let result = straumr_sftp::Sftp::from_io(Boastful, io::sink(), None, impatient());
+    let Err(Error::Connect(failure)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(failure.io.unwrap().operation, PipeOp::ReadOutput);
+}
+
 const POSIX_RENAME: &[(&str, &str)] = &[("posix-rename@openssh.com", "1")];
 
 fn impatient() -> SessionOptions {
@@ -1093,6 +1113,28 @@ fn mkdir_all_checks_directory_type_when_stat_omits_it() {
             STAT => fields().u32(r.id).u32(0).message(kind::ATTRS),
             OPENDIR if r.field().0 == b"/parent" => handle(r.id, b"d"),
             OPENDIR => status(r.id, StatusCode::NoSuchFile.as_raw()),
+            CLOSE | MKDIR => status(r.id, StatusCode::Ok.as_raw()),
+            _ => panic!("unexpected request {}", r.kind),
+        })
+    });
+    sftp.create_dir_all(common::remote("/parent/child"))
+        .unwrap();
+}
+
+/// Permission bits alone are all that the draft asks for. They do not say that
+/// a directory is none.
+#[test]
+fn mkdir_all_takes_a_mode_without_a_type_for_no_answer() {
+    let mut sftp = answering(quick(), &[], |r| {
+        Some(match r.kind {
+            STAT if r.field().0 == b"/parent" => {
+                fields().u32(r.id).u32(4).u32(0o755).message(kind::ATTRS)
+            }
+            STAT => status(r.id, StatusCode::NoSuchFile.as_raw()),
+            OPENDIR => {
+                assert_eq!(r.field().0, b"/parent");
+                handle(r.id, b"d")
+            }
             CLOSE | MKDIR => status(r.id, StatusCode::Ok.as_raw()),
             _ => panic!("unexpected request {}", r.kind),
         })
