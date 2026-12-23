@@ -284,7 +284,6 @@ impl SessionEngine for ClientConnection12 {
     }
     fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
-            // The 1.2 engine also drives the opt-in legacy versions.
             version: self.negotiated_protocol_version(),
             cipher_suite: self.negotiated_cipher_suite(),
             group: ClientConnection12::negotiated_group(self),

@@ -658,7 +658,9 @@ impl Connection {
             .map(SupportedCipherSuite::name)
     }
 
-    /// The negotiated ALPN protocol, if any.
+    /// The negotiated ALPN protocol, if any. Available once the server
+    /// queues the selection or the client accepts the message carrying it.
+    /// A HelloRetryRequest alone leaves this unset.
     pub fn alpn_selected(&self) -> Option<&[u8]> {
         self.engine.negotiated().alpn
     }

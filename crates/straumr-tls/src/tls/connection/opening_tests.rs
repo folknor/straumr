@@ -233,3 +233,53 @@ fn a_client_that_gives_up_has_no_version() {
         assert_eq!(client.negotiated_version(), None);
     }
 }
+
+#[test]
+fn tls12_plaintext_records_have_no_room_for_ciphertext_expansion() {
+    for mut peer in [client(&[TLSv1_2]), server(&[TLSv1_2])] {
+        peer.pop().unwrap();
+        assert_eq!(peer.feed(&[22, 3, 3, 0x40, 1]), Err(Error::RecordOverflow));
+        assert_eq!(answers(&mut peer), [[2, 22]]);
+    }
+}
+
+#[test]
+fn tls12_alerts_after_version_selection() {
+    for chunk in [1, usize::MAX] {
+        let mut client = client(BOTH);
+        let mut server = server(&[TLSv1_2]);
+        server.feed(&client.pop().unwrap()).unwrap();
+        let flight = server.pop().unwrap();
+        let hello = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
+        let mut wire = flight[..hello].to_vec();
+        wire.extend(record(ContentType::Alert, &[1, 90, 2]));
+        wire.extend(record(ContentType::Alert, &[80]));
+        let error = wire.chunks(chunk).find_map(|part| client.feed(part).err());
+        assert_eq!(error, Some(Error::AlertReceived(A::InternalError)));
+        assert_eq!(client.negotiated_version(), Some(TLSv1_2));
+        assert!(client.pop().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn tls12_alerts_do_not_span_a_change_of_keys() {
+    let mut client = client(BOTH);
+    let mut server = server(&[TLSv1_2]);
+    server.feed(&client.pop().unwrap()).unwrap();
+    client.feed(&server.pop().unwrap()).unwrap();
+    client.pop().unwrap();
+    client.feed(&record(ContentType::Alert, &[1])).unwrap();
+    let change = record(ContentType::ChangeCipherSpec, &[1]);
+    assert_eq!(client.feed(&change), Err(Error::UnexpectedMessage));
+    assert!(!client.is_handshake_complete());
+}
+
+#[test]
+fn tls12_alerts_check_each_level_and_reject_empty_records() {
+    for body in [&[][..], &[7], &[1, 90, 7], &[1, 90, 7, 0]] {
+        assert_eq!(
+            ends(&[TLSv1_2], &record(ContentType::Alert, body)),
+            (Error::Decode, vec![[2, 50]])
+        );
+    }
+}

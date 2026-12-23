@@ -1,6 +1,8 @@
-//! Handshake dispatch, SNI and terminal states.
+//! Handshake dispatch, SNI, ALPN and terminal states.
 use super::record13::{ConnectionCore, Incoming};
-use crate::tls::{AlertDescription, Error};
+use crate::tls::codec::{ClientHello, ExtensionType, extension as ext};
+use crate::tls::{AlertDescription, Error, ProtocolVersion};
+use alloc::vec::Vec;
 
 /// The `server_name` extension's host name for a connection to
 /// `server_name`, or `None` when the ClientHello must omit the extension.
@@ -13,6 +15,43 @@ pub(crate) fn sni_host_name(server_name: Option<&crate::tls::ReferenceName>) -> 
         Some(crate::tls::ReferenceName::Dns(name)) => Some(name.as_str()),
         Some(crate::tls::ReferenceName::Ip(_)) | None => None,
     }
+}
+
+/// Choose the server's preferred common protocol. The choice stays local
+/// until the server can send its answer, including across a TLS 1.3 retry.
+pub(super) fn select_alpn(
+    hello: &ClientHello,
+    protocols: &[Vec<u8>],
+    version: ProtocolVersion,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some(body) = ext::find(&hello.extensions, ExtensionType::ALPN) else {
+        return Ok(None);
+    };
+    let offered = ext::parse_alpn(body)?;
+    if protocols.is_empty() {
+        return Ok(None);
+    }
+    protocols
+        .iter()
+        // HTTP/2 restricts the suites and groups in TLS 1.2.
+        .filter(|p| version == ProtocolVersion::TLSv1_3 || *p != crate::tls::config::H2)
+        .find(|p| offered.contains(p))
+        .cloned()
+        .map(Some)
+        .ok_or(Error::NoApplicationProtocol)
+}
+
+/// RFC 7301 section 3.1. A server that answers ALPN names exactly one
+/// protocol from our offer.
+pub(super) fn check_alpn(body: &[u8], offered: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+    let mut names = ext::parse_alpn(body)?;
+    if names.len() != 1 {
+        return Err(Error::IllegalParameter);
+    }
+    names
+        .pop()
+        .filter(|p| offered.contains(p))
+        .ok_or(Error::IllegalParameter)
 }
 
 /// Only a terminal state needs to remember whether authentication

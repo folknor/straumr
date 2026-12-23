@@ -455,3 +455,56 @@ fn tls12_no_flight_follows_an_early_close_notify() {
     assert_eq!(server.write_tls(), goodbye);
     assert!(!server.is_handshaking() && !server.is_handshake_complete());
 }
+
+/// RFC 5246 section 6.2.1 permits both coalescing and fragmentation.
+#[test]
+fn tls12_alerts_follow_message_boundaries() {
+    use crate::tls::{Alert, AlertDescription};
+
+    let canceled = Alert::warning(AlertDescription::UserCanceled).encode();
+    let close = Alert::warning(AlertDescription::CloseNotify).encode();
+    let fatal = Alert::fatal(AlertDescription::InternalError).encode();
+    let (mut client, mut server) = drive_ems_handshake();
+    server
+        .test_emit_encrypted(ContentType::Alert, &[canceled, close].concat())
+        .unwrap();
+    client.read_tls(&server.write_tls());
+    client.process_new_packets().unwrap();
+    assert!(client.received_close_notify());
+
+    let (mut client, mut server) = drive_ems_handshake();
+    for fragment in [&canceled[..1], &[canceled[1], fatal[0]]] {
+        client
+            .test_emit_encrypted(ContentType::Alert, fragment)
+            .unwrap();
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        assert!(!server.received_close_notify());
+    }
+    client
+        .test_emit_encrypted(ContentType::Alert, &fatal[1..])
+        .unwrap();
+    server.read_tls(&client.write_tls());
+    assert_eq!(
+        server.process_new_packets(),
+        Err(Error::AlertReceived(AlertDescription::InternalError))
+    );
+    assert!(server.write_tls().is_empty());
+}
+
+#[test]
+fn tls12_alerts_count_each_warning_in_a_record() {
+    let (mut client, mut server) = drive_ems_handshake();
+    server.send_application_data(b"ready").unwrap();
+    let warnings = [1, 90].repeat(usize::from(crate::tls::limits::MAX_QUIET_MESSAGES));
+    server
+        .test_emit_encrypted(ContentType::Alert, &warnings)
+        .unwrap();
+    client.read_tls(&server.write_tls());
+    client.process_new_packets().unwrap();
+    server
+        .test_emit_encrypted(ContentType::Alert, &[1, 90])
+        .unwrap();
+    client.read_tls(&server.write_tls());
+    assert_eq!(client.process_new_packets(), Err(Error::PeerFlood));
+}

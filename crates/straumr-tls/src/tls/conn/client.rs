@@ -770,13 +770,9 @@ impl ClientConnection {
         if msg_type != hs_type::SERVER_HELLO {
             return Err(Error::UnexpectedMessage);
         }
-        let (sh, legacy_selected) = (ServerHello::decode(body)?, false);
+        let sh = ServerHello::decode(body)?;
         if is_hello_retry_request(&sh.random) {
             self.core.require_handshake_boundary()?;
-            // RFC 8446 §4.1.4: a HelloRetryRequest carries 0x0303.
-            if legacy_selected {
-                return Err(Error::Decode);
-            }
             return self.on_hello_retry_request(&sh, raw);
         }
 
@@ -811,11 +807,6 @@ impl ClientConnection {
             Some(sv) => ext::parse_selected_version(sv)? == ProtocolVersion::TLSv1_3,
             None => false,
         };
-        // A pre-1.2 `server_version` next to `supported_versions = 1.3` is
-        // contradictory (RFC 8446 §4.1.3 fixes 0x0303 for TLS 1.3).
-        if legacy_selected && selected_tls13 {
-            return Err(Error::IllegalParameter);
-        }
         if !selected_tls13 {
             // RFC 8446 §4.1.4: the server "MUST NOT change" its selected
             // version between the HelloRetryRequest and the ServerHello -
@@ -1048,6 +1039,7 @@ impl ClientConnection {
         c.expect_empty()?;
         let extensions = crate::tls::codec::parse_extensions(block)?;
         self.check_responses(&extensions, ext::ServerMessage::EncryptedExtensions)?;
+        let mut alpn = None;
         for (ty, ext_body) in &extensions {
             match *ty {
                 // RFC 6066 §3: the acknowledgement is empty.
@@ -1062,22 +1054,10 @@ impl ClientConnection {
                     ext::parse_supported_groups(ext_body)?;
                 }
                 ExtensionType::ALPN => {
-                    let names = ext::parse_alpn(ext_body)?;
-                    if names.len() != 1 {
-                        // RFC 7301: server MUST select exactly one protocol.
-                        return Err(Error::IllegalParameter);
-                    }
-                    // The picked protocol must have been in our offer.
-                    if !self
-                        .config
-                        .common
-                        .alpn_protocols
-                        .iter()
-                        .any(|p| p == &names[0])
-                    {
-                        return Err(Error::IllegalParameter);
-                    }
-                    self.alpn_negotiated = Some(names.into_iter().next().unwrap());
+                    alpn = Some(super::common::check_alpn(
+                        ext_body,
+                        &self.config.common.alpn_protocols,
+                    )?);
                 }
                 ExtensionType::RECORD_SIZE_LIMIT => {
                     let limit = ext::parse_record_size_limit(ext_body)?;
@@ -1094,6 +1074,7 @@ impl ClientConnection {
             }
         }
 
+        self.alpn_negotiated = alpn;
         self.core.transcript.update(raw);
 
         self.state = State::WaitCertificate;
@@ -1608,6 +1589,32 @@ mod tests {
             .on_server_hello(hs_type::SERVER_HELLO, body, &raw)
             .unwrap_err();
         assert!(matches!(err, Error::IllegalParameter));
+    }
+
+    #[test]
+    fn alpn_is_unsettled_when_encrypted_extensions_are_refused() {
+        let mut rng = HmacDrbg::<Sha256>::new(b"alpn13", b"nonce", &[]);
+        let mut config = ClientConfig::trusting(RootCertStore::new());
+        config.options().alpn_protocols.push(b"h2".to_vec());
+        let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
+        let mut raw = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS];
+        with_len_u24(&mut raw, |body| {
+            with_len_u16(body, |extensions| {
+                // ALPN selects h2, but the SNI acknowledgement must be empty.
+                for (ty, bytes) in [
+                    ext::alpn_protocols(&[b"h2"]),
+                    (ExtensionType::SERVER_NAME, alloc::vec![0]),
+                ] {
+                    extensions.extend_from_slice(&ty.0.to_be_bytes());
+                    with_len_u16(extensions, |out| out.extend_from_slice(&bytes));
+                }
+            });
+        });
+        assert_eq!(
+            client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &raw),
+            Err(Error::Decode)
+        );
+        assert_eq!(client.alpn_protocol(), None);
     }
 
     // RFC 8446 §4.2: a TLS 1.3 handshake message must not contain two

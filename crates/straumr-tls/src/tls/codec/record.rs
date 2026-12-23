@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 /// record layer never carries more plaintext than this in one record.
 pub(crate) const MAX_PLAINTEXT_FRAGMENT: usize = 1 << 14;
 
-/// Maximum plaintext/ciphertext fragment length (`2^14 + 256`, the TLS 1.3
+/// Maximum ciphertext fragment length (`2^14 + 256`, the TLS 1.3
 /// ciphertext cap, RFC 8446 §5.2). Also the bound applied to TLS 1.2 AEAD
 /// records: their expansion is at most 24 bytes (RFC 5288 §3), so the
 /// tighter cap costs nothing and rejects garbage sooner.
@@ -52,9 +52,8 @@ pub(crate) fn read_record(buf: &[u8]) -> Result<Option<ParsedRecord<'_>>, Error>
 }
 
 /// [`read_record`] with an explicit fragment-length ceiling. The TLS 1.2
-/// engines pass the bound their negotiated record protection permits -
-/// [`MAX_FRAGMENT_BLOCK`] once a CBC suite's read key is installed,
-/// [`MAX_FRAGMENT`] otherwise; the TLS 1.3 core always uses the latter.
+/// engines use [`MAX_PLAINTEXT_FRAGMENT`] until the peer changes cipher
+/// spec, then the bound for the negotiated protection.
 pub(crate) fn read_record_with_max(
     buf: &[u8],
     max_fragment: usize,

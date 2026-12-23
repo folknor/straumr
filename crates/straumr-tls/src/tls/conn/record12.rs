@@ -13,12 +13,12 @@
 use super::common::CloseReason;
 use super::records::RecordBuffers;
 use crate::tls::codec::{
-    AlertAction, InboundAlertPolicy, MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, Random,
-    fragments, is_legal_record_version, read_record_with_max, write_record,
+    AlertAction, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, Random, fragments,
+    is_legal_record_version, read_record_with_max, write_record,
 };
 use crate::tls::crypto::SuiteParams;
 use crate::tls::crypto::record_prot::RecordProtection;
-use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
+use crate::tls::{Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -28,7 +28,7 @@ pub(super) enum Incoming12 {
     Handshake(Vec<u8>),
     /// Application data arrived and is buffered for the reader.
     ApplicationData,
-    Alert(Alert),
+    Alerts(AlertAction),
 }
 
 /// Which `legacy_record_version` an inbound record may carry.
@@ -73,6 +73,8 @@ pub(crate) struct Records12 {
     ccs_window_open: bool,
     /// The peer's `ChangeCipherSpec` was processed; RFC 5246 §7.1 allows one.
     ccs_received: bool,
+    /// The first byte of a two-byte alert split across records.
+    alert_level: Option<AlertLevel>,
     /// First failure to queue a record from an infallible send operation.
     write_error: Option<Error>,
     /// We queued our `close_notify`; nothing but it follows (RFC 5246 §7.2.1).
@@ -97,6 +99,7 @@ impl Records12 {
             pending_write: None,
             ccs_window_open: true,
             ccs_received: false,
+            alert_level: None,
             write_error: None,
             sent_close_notify: false,
             peer_record_size_limit: None,
@@ -251,6 +254,31 @@ impl Records12 {
         Ok(frag.start + r.start..frag.start + r.end)
     }
 
+    /// RFC 5246 sections 6.2.1 and 7.2. An alert record can hold several
+    /// messages or part of one. Charge each complete alert once and stop
+    /// at the first one that ends the connection.
+    fn alerts(&mut self, plain: Range<usize>, connected: bool) -> Result<AlertAction, Error> {
+        if plain.is_empty() {
+            return Err(Error::Decode);
+        }
+        for &byte in &self.io.inbuf[plain] {
+            let Some(level) = self.alert_level.take() else {
+                self.alert_level = Some(AlertLevel::decode(byte)?);
+                continue;
+            };
+            let alert = Alert {
+                level,
+                description: AlertDescription::from_u8(byte),
+            };
+            self.io.budget.control()?;
+            let action = InboundAlertPolicy::Tls12.classify(alert, connected);
+            if action != AlertAction::Continue {
+                return Ok(action);
+            }
+        }
+        Ok(AlertAction::Continue)
+    }
+
     /// Pulls the next decoded message from the inbound buffer, or `Ok(None)`
     /// if more bytes are needed. The read cursor moves past each record
     /// before it is looked at, so an error leaves nothing to re-read.
@@ -261,12 +289,11 @@ impl Records12 {
                 return Ok(Some(Incoming12::Handshake(msg)));
             }
 
-            // The largest fragment the read key's protection allows, or the
-            // `2^14 + 256` bound for plaintext records.
+            // Only protected records have room for ciphertext expansion.
             let max_fragment = self
                 .read
                 .as_ref()
-                .map_or(MAX_FRAGMENT, RecordProtection::max_fragment_len);
+                .map_or(MAX_PLAINTEXT_FRAGMENT, RecordProtection::max_fragment_len);
             let Some(ParsedRecord {
                 content_type,
                 version,
@@ -305,6 +332,7 @@ impl Records12 {
                         || self.ccs_received
                         || !at.awaiting_finished
                         || !self.io.hs_pending.is_empty()
+                        || self.alert_level.is_some()
                     {
                         return Err(Error::UnexpectedMessage);
                     }
@@ -343,9 +371,7 @@ impl Records12 {
                 }
                 ContentType::Alert => {
                     let plain = self.open(&header, frag)?;
-                    return Ok(Some(Incoming12::Alert(Alert::decode(
-                        &self.io.inbuf[plain],
-                    )?)));
+                    return Ok(Some(Incoming12::Alerts(self.alerts(plain, at.connected)?)));
                 }
                 _ => return Err(Error::UnexpectedMessage),
             }
@@ -466,7 +492,7 @@ pub(super) fn drive<E: Engine12>(engine: &mut E) -> Result<(), Error> {
 fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
     loop {
         let at = engine.inbound();
-        let alert = match engine.records().next_message(at) {
+        match engine.records().next_message(at) {
             Ok(Some(Incoming12::Handshake(msg))) => {
                 // Our close_notify went out before the handshake completed:
                 // the flight this message may call for cannot follow it (RFC
@@ -475,41 +501,28 @@ fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
                     engine.close(CloseReason::Failed);
                     return Err(Error::InappropriateState);
                 }
-                match engine.handle_handshake(&msg) {
-                    Ok(()) => {
-                        engine.records().check_write_error()?;
-                        continue;
-                    }
-                    Err(e) => {
-                        fail(engine, &e);
-                        return Err(e);
-                    }
+                if let Err(e) = engine.handle_handshake(&msg) {
+                    fail(engine, &e);
+                    return Err(e);
                 }
+                engine.records().check_write_error()?;
             }
             // `next_message` refuses application data before the
             // handshake completes, so what arrives here is readable.
-            Ok(Some(Incoming12::ApplicationData)) => continue,
-            Ok(Some(Incoming12::Alert(alert))) => alert,
+            Ok(Some(Incoming12::ApplicationData | Incoming12::Alerts(AlertAction::Continue))) => {}
+            Ok(Some(Incoming12::Alerts(AlertAction::Close))) => {
+                engine.close(CloseReason::Graceful);
+                return Ok(());
+            }
+            Ok(Some(Incoming12::Alerts(AlertAction::Fatal(description)))) => {
+                engine.close(CloseReason::PeerAlert(description));
+                engine.records().close_ccs_window();
+                return Err(Error::AlertReceived(description));
+            }
             Ok(None) => return Ok(()),
             Err(e) => {
                 fail(engine, &e);
                 return Err(e);
-            }
-        };
-        if let Err(e) = engine.records().io.budget.control() {
-            fail(engine, &e);
-            return Err(e);
-        }
-        match InboundAlertPolicy::Tls12.classify(alert, engine.handshake_completed()) {
-            AlertAction::Continue => {}
-            AlertAction::Close => {
-                engine.close(CloseReason::Graceful);
-                return Ok(());
-            }
-            AlertAction::Fatal(description) => {
-                engine.close(CloseReason::PeerAlert(description));
-                engine.records().close_ccs_window();
-                return Err(Error::AlertReceived(description));
             }
         }
     }

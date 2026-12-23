@@ -857,3 +857,63 @@ fn the_offer_is_blamed_only_before_the_servers_hello() {
         }
     }
 }
+
+/// A common application protocol alone does not settle ALPN. The server must
+/// be able to send the selection, in ServerHello or EncryptedExtensions.
+#[test]
+fn tls12_and_tls13_withhold_alpn_when_the_server_cannot_answer() {
+    let protocols = || vec![b"http/1.1".to_vec()];
+    let policy = ServerPolicy::public().key_exchange_groups(&[X25519]);
+    let config = ServerConfig::builder(policy, ecdsa(CurveId::P384))
+        .alpn(protocols())
+        .build()
+        .unwrap();
+    for version in [TLSv1_2, TLSv1_3] {
+        let offer = unverifying_client(version, version)
+            .policy(|p| p.key_exchange_groups(&[Secp384r1]))
+            .alpn(protocols())
+            .build()
+            .unwrap();
+        let mut client = Connection::client(&offer).unwrap();
+        let mut server = Connection::server(&config);
+        assert_eq!(
+            server.feed(&client.pop().unwrap()),
+            Err(Error::NothingInCommon(Negotiated::Group))
+        );
+        assert_eq!(server.alpn_selected(), None, "{version:?}");
+    }
+}
+
+#[test]
+fn tls12_and_tls13_report_alpn_with_the_servers_answer() {
+    let protocols = || vec![b"http/1.1".to_vec()];
+    let chosen = Some(&b"http/1.1"[..]);
+    let offer = unverifying_client(TLSv1_2, TLSv1_3)
+        .alpn(protocols())
+        .build()
+        .unwrap();
+    for version in [TLSv1_2, TLSv1_3] {
+        let policy = ServerPolicy::public()
+            .versions(&[version])
+            .key_exchange_groups(&[X25519]);
+        let config = ServerConfig::builder(policy, ecdsa(CurveId::P384))
+            .alpn(protocols())
+            .build()
+            .unwrap();
+        let mut server = Connection::server(&config);
+        let mut client = Connection::client(&offer).unwrap();
+        server.feed(&client.pop().unwrap()).unwrap();
+        if version == TLSv1_3 {
+            assert!(server.hello_retry_request_used());
+            assert_eq!(server.alpn_selected(), None);
+            client.feed(&server.pop().unwrap()).unwrap();
+            server.feed(&client.pop().unwrap()).unwrap();
+        }
+        assert_eq!(server.alpn_selected(), chosen);
+        assert_eq!(client.alpn_selected(), None);
+        client.feed(&server.pop().unwrap()).unwrap();
+        assert_eq!(client.alpn_selected(), chosen);
+        let result = run(&mut client, &mut server);
+        assert_eq!((result.client, result.server), (Ok(()), Ok(())));
+    }
+}

@@ -120,6 +120,11 @@ key of the leaf before it is sent.
 Check `peer_certificates()` for the credentials presented, once the handshake has
 completed.
 
+`Connection::alpn_selected` reports the protocol when the server queues
+its selection or the client accepts the message carrying it. TLS 1.2
+carries it in ServerHello and TLS 1.3 in EncryptedExtensions. A retry
+leaves it undecided.
+
 HTTP/2 has demands of its own on TLS 1.2
 ([RFC 9113 section 9.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-9.2.2)).
 A client that offers `h2` and TLS 1.2 without P-256 or without
@@ -299,6 +304,7 @@ examples and the code responsible for each rule.
 | [Key updates](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3): who is silent answers once, one request at a time, and the limit of a sender | `conn/record13.rs` | `a_silent_endpoint_answers_once_and_again_before_its_data`, `a_request_waits_for_the_one_before_it`, `there_is_a_last_key_update` |
 | An offer that says only what is accepted, and a request that names the keys that can answer | `plan.rs`, all engines | `every_choice_of_a_server_is_acceptable`, `tls12_offers_ecdsa_only_if_every_answer_is_acceptable`, `what_tls12_cannot_have_is_still_offered_in_tls13`, `a_request_names_the_kinds_of_keys_that_can_answer`, `a_client_sends_no_chain_that_the_server_cannot_take` |
 | What a [signature scheme](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.3) stands for in each version, in offers and checks alike, and no empty lists | `../signature_registry/`, `config.rs`, `crypto/sign.rs`, `codec/handshake12.rs` | `a_tls_scheme_has_one_meaning_for_a_version_and_use`, `a_policy_means_the_same_in_both_versions`, `a_version_without_permitted_signatures_is_off`, `certificate_request_12_has_no_empty_vectors` |
+| [TLS 1.2 record boundaries](https://www.rfc-editor.org/rfc/rfc5246.html#section-6.2.1), plaintext length and alert reassembly | `conn/record12.rs`, `codec/alert.rs` | `tls12_plaintext_records_have_no_room_for_ciphertext_expansion`, `tls12_alerts_follow_message_boundaries`, `tls12_alerts_after_version_selection` |
 | [Record size limits](https://www.rfc-editor.org/rfc/rfc8449.html#section-4) as the version has them | `config.rs`, both TLS 1.2 engines | `a_record_size_limit_is_announced_as_its_version_has_it` |
 | TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, `conn/record13.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes` |
 | [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/records.rs`, `conn/record12.rs`, `conn/record13.rs`, `connection/` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |

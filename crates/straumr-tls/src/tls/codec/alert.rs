@@ -15,6 +15,16 @@ pub(crate) enum AlertAction {
     Fatal(AlertDescription),
 }
 
+impl AlertLevel {
+    pub(crate) fn decode(byte: u8) -> Result<Self, Error> {
+        match byte {
+            1 => Ok(Self::Warning),
+            2 => Ok(Self::Fatal),
+            _ => Err(Error::Decode),
+        }
+    }
+}
+
 impl Alert {
     pub(crate) fn warning(description: AlertDescription) -> Self {
         Self {
@@ -38,13 +48,8 @@ impl Alert {
         let &[level, description] = body else {
             return Err(Error::Decode);
         };
-        let level = match level {
-            1 => AlertLevel::Warning,
-            2 => AlertLevel::Fatal,
-            _ => return Err(Error::Decode),
-        };
         Ok(Self {
-            level,
+            level: AlertLevel::decode(level)?,
             description: AlertDescription::from_u8(description),
         })
     }

@@ -1,6 +1,6 @@
 //! TLS 1.2 client state machine (RFC 5246) - ECDHE-AEAD.
 //!
-//! [`ClientConnection12`] drives a full 1-RTT TLS 1.2 client handshake using
+//! [`ClientConnection12`] drives a full two-round-trip TLS 1.2 client handshake using
 //! the AEAD-ECDHE suites only:
 //!
 //! * `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` / `AES_256_GCM_SHA384` /
@@ -10,8 +10,8 @@
 //!
 //! The state machine is a separate type from [`super::client::ClientConnection`]
 //! (TLS 1.3): the wire formats, key schedule (PRF vs HKDF), and record-protection
-//! semantics (TLS 1.2 has no `TLSInnerPlaintext` byte and uses an explicit
-//! 8-byte nonce per record) are different enough that sharing a single type
+//! semantics differ. TLS 1.2 carries the content type in the record header.
+//! Only AES-GCM carries an explicit eight-byte nonce. Sharing a single type
 //! would obscure both paths.
 //!
 //! Supports mTLS via [`crate::tls::ClientConfigBuilder::identity`] (sharing the same
@@ -346,13 +346,8 @@ pub struct ClientConnection12 {
 
 impl ClientConnection12 {
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
-    /// `rng` supplies the ephemeral key shares and the client random. Offers
-    /// all six AEAD-ECDHE suites and both supported groups.
-    ///
-    /// Errors with [`ConfigError::NoUsableCipherSuites`](crate::tls::ConfigError::NoUsableCipherSuites) when a non-empty
-    /// [`ClientConfig12::cipher_suites`] restriction excludes every suite
-    /// this engine supports - failing closed at construction instead of
-    /// silently widening the offer back to the defaults.
+    /// The configuration plan supplies the suites and groups. Entropy
+    /// for the client random and ephemeral keys comes from `rng`.
     pub fn new<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
@@ -559,21 +554,12 @@ impl ClientConnection12 {
         suites: &[CipherSuite],
         groups: &[NamedGroup],
     ) -> Result<Vec<u8>, Error> {
-        // A client that tops out below TLS 1.2 (opt-in legacy) emits a clean
-        // pre-1.2 ClientHello: no `signature_algorithms` (1.2+ only).
-
-        let pure_legacy = false;
-
-        let mut extensions: Vec<(crate::tls::codec::ExtensionType, Vec<u8>)> = Vec::new();
+        let mut extensions: Vec<(ExtensionType, Vec<u8>)> = Vec::new();
         extensions.push(ext::supported_groups_list(groups));
-        if !pure_legacy {
-            extensions.push(ext::signature_algorithms_list(
-                &self.config.tls12_signature_schemes(),
-            ));
-            let chain = ext::certificate_schemes(&self.config.plan.certificate_schemes);
-            extensions.extend(chain);
-        }
-        // RFC 4492 §5.1.2: TLS 1.0+ ECDHE peers REQUIRE ec_point_formats.
+        extensions.push(ext::signature_algorithms_list(&self.offered_sig_schemes));
+        extensions.extend(ext::certificate_schemes(
+            &self.config.plan.certificate_schemes,
+        ));
         extensions.push(ext::ec_point_formats());
         extensions.push(ext::renegotiation_info_empty());
         // RFC 7627 §5.1: offer `extended_master_secret` - on every version,
@@ -618,13 +604,8 @@ impl ClientConnection12 {
         }
         cipher_suites_wire.extend_from_slice(suites);
 
-        // RFC 5246 §7.4.1.2: the ClientHello `legacy_version` is the client's
-        // maximum (0x0303 for TLS 1.2; lowered to 0x0302/0x0301 by an opt-in
-        // legacy-only client so a pre-1.2 server negotiates that version).
-
-        let legacy_version = 0x0303u16;
         ClientHello {
-            legacy_version,
+            legacy_version: 0x0303,
             random: self.client_random,
             // Empty: this client resumes nothing.
             session_id: Vec::new(),
@@ -661,7 +642,6 @@ impl ClientConnection12 {
 
     /// The negotiated record-layer protocol version once it is fixed (after the
     /// ServerHello is processed). `None` while still in the initial state.
-    /// Always `TLSv1_2` on the modern path; the real legacy version otherwise.
     pub(crate) fn negotiated_protocol_version(&self) -> Option<ProtocolVersion> {
         self.visible_suite().map(|_| self.rec.version())
     }
@@ -963,9 +943,6 @@ impl ClientConnection12 {
         if msg_type != hs_type::SERVER_HELLO {
             return Err(Error::UnexpectedMessage);
         }
-        // The legacy build accepts a pre-1.2 `server_version` (0x0301/0x0302)
-        // here; the modern decoder keeps the strict 0x0303 check.
-
         let sh = ServerHello::decode(body)?;
 
         // What we still need to guard against is the server selecting TLS 1.3
@@ -1035,23 +1012,9 @@ impl ClientConnection12 {
             return Err(Error::HandshakeFailure);
         }
 
-        // ALPN echo: at most one protocol, drawn from our offer.
-        if let Some(alpn_body) = ext::find(&sh.extensions, ExtensionType::ALPN) {
-            let names = ext::parse_alpn(alpn_body)?;
-            if names.len() != 1 {
-                return Err(Error::IllegalParameter);
-            }
-            if !self
-                .config
-                .common
-                .alpn_protocols
-                .iter()
-                .any(|p| p == &names[0])
-            {
-                return Err(Error::IllegalParameter);
-            }
-            self.alpn_negotiated = Some(names.into_iter().next().unwrap());
-        }
+        let alpn = ext::find(&sh.extensions, ExtensionType::ALPN)
+            .map(|body| super::common::check_alpn(body, &self.config.common.alpn_protocols))
+            .transpose()?;
         // Optional record_size_limit echo (RFC 8449): the server's value
         // bounds what we send; the value we offered now binds what the server
         // sends under the keys this handshake establishes. An echo we never
@@ -1101,6 +1064,7 @@ impl ClientConnection12 {
         self.transcript.set_alg(suite.hash);
         self.transcript.update(raw);
 
+        self.alpn_negotiated = alpn;
         self.session = Session12::Hello(Hello12 {
             suite,
             client_random: self.client_random,
@@ -1246,10 +1210,6 @@ impl ClientConnection12 {
     }
 
     fn on_server_hello_done(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
-        // Legacy TLS 1.0/1.1: no CertificateRequest/mTLS on this path; the only
-        // message we accept here is ServerHelloDone, which triggers the client
-        // final flight.
-
         // mTLS: a `CertificateRequest` (RFC 5246 §7.4.4) MAY appear between
         // ServerKeyExchange and ServerHelloDone. Parse for structure, record
         // the request, and stay in `WaitServerHelloDone`.
@@ -1651,6 +1611,27 @@ mod tests {
         )
         .unwrap();
         rec
+    }
+
+    #[test]
+    fn tls12_alpn_is_unsettled_when_the_server_hello_is_refused() {
+        let mut rng = HmacDrbg::<Sha256>::new(b"alpn12", b"nonce", &[]);
+        let config = ClientConfig12::trusting(RootCertStore::new())
+            .configure(|opts| opts.alpn_protocols.push(b"http/1.1".to_vec()));
+        let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
+        let hello = synth_sh_record(
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            alloc::vec![
+                ext::renegotiation_info_empty(),
+                ext::alpn_protocols(&[b"http/1.1"]),
+            ],
+        );
+        client.read_tls(&hello);
+        assert_eq!(
+            client.process_new_packets(),
+            Err(Error::ExtendedMasterSecretRequired)
+        );
+        assert_eq!(client.alpn_protocol(), None);
     }
 
     /// A peer that claims a giant handshake-message length and then dribbles

@@ -612,23 +612,11 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
             self.peer_server_name = ext::parse_server_name(sni_body)?;
         }
 
-        // ALPN: if both sides have a non-empty offer, pick the first of OUR
-        // preferences that's in the client's list. No overlap => fail.
-        if let Some(alpn_body) = ext::find(&ch.extensions, ExtensionType::ALPN) {
-            let offered_alpn = ext::parse_alpn(alpn_body)?;
-            if !self.config.common.alpn_protocols.is_empty() {
-                let pick = self
-                    .config
-                    .common
-                    .alpn_protocols
-                    .iter()
-                    // Not in TLS 1.2, whose suites and groups HTTP/2 restricts.
-                    .filter(|p| *p != crate::tls::config::H2)
-                    .find(|p| offered_alpn.iter().any(|o| o == *p))
-                    .ok_or(Error::NoApplicationProtocol)?;
-                self.alpn_negotiated = Some(pick.clone());
-            }
-        }
+        let alpn = super::common::select_alpn(
+            &ch,
+            &self.config.common.alpn_protocols,
+            ProtocolVersion::TLSv1_2,
+        )?;
 
         // record_size_limit (RFC 8449): the client's value bounds what we
         // send; when we echo our own (configured) value it binds what the
@@ -766,6 +754,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         // Emit the server flight: SH, Certificate, SKE, [CertificateRequest],
         // ServerHelloDone. Per RFC 5246 §7.3, CertificateRequest comes
         // AFTER ServerKeyExchange and BEFORE ServerHelloDone.
+        self.alpn_negotiated = alpn;
         self.send_server_hello(&hello);
         self.send_certificate();
         // RFC 6066 §8: `CertificateStatus` (type 22) is sent right after
@@ -939,10 +928,6 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         if msg_type != hs_type::CERTIFICATE_VERIFY {
             return Err(Error::UnexpectedMessage);
         }
-        // Legacy TLS 1.0/1.1: the CertificateVerify body is a bare
-        // `opaque signature<0..2^16-1>` (no SignatureAndHashAlgorithm); RSA
-        // signs raw PKCS#1 v1.5 over `MD5(tr)||SHA1(tr)`, ECDSA over `SHA1(tr)`.
-
         let mut c = ReadCursor::new(body);
         let scheme = SignatureScheme(c.u16()?);
         let signature = c.vec_u16()?.to_vec();

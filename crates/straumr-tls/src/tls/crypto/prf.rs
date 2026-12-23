@@ -52,10 +52,8 @@ pub(crate) fn p_hash(hash: HashAlg, secret: &[u8], seed: &[u8], out: &mut [u8]) 
 /// (48 bytes for the master secret, the key-block size for key expansion,
 /// 12 bytes for Finished verify_data).
 pub(crate) fn prf(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) {
-    // Build label || seed in a contiguous buffer. The labels we use ("master
-    // secret", "key expansion", "client finished", "server finished") are all
-    // short, and the seeds are at most 64 bytes (two 32-byte randoms) or 48
-    // bytes (a SHA-384 transcript hash). A single heap allocation is fine.
+    // The handshake uses short labels and at most two randoms as the seed.
+    // Exporters can also have a caller-supplied label and context.
     let mut combined = alloc::vec::Vec::with_capacity(label.len() + seed.len());
     combined.extend_from_slice(label);
     combined.extend_from_slice(seed);
@@ -119,8 +117,8 @@ pub(crate) fn extended_master_secret(
 ///
 /// Note the seed order is `server_random || client_random` - the opposite of
 /// `master_secret`. `out.len()` is the total number of key-block bytes the
-/// caller wants; for our AEAD-only suites that is `2 * (key_len + 4)` (two
-/// AEAD keys + two 4-byte implicit-nonce salts).
+/// caller wants. Each direction takes a key and a fixed IV. The IV is
+/// four bytes for AES-GCM and twelve for ChaCha20-Poly1305.
 pub(crate) fn key_block(
     hash: HashAlg,
     master: &[u8; 48],

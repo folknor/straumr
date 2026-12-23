@@ -1000,22 +1000,11 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             self.peer_server_name = ext::parse_server_name(sni_body)?;
         }
 
-        // ALPN: pick our first preference that appears in the client's offer.
-        // If the client offered ALPN but there's no overlap *and* we have any
-        // protocols configured, fail with `no_application_protocol`.
-        if let Some(client_alpn_body) = ext::find(&ch.extensions, ExtensionType::ALPN) {
-            let offered = ext::parse_alpn(client_alpn_body)?;
-            if !self.config.common.alpn_protocols.is_empty() {
-                let pick = self
-                    .config
-                    .common
-                    .alpn_protocols
-                    .iter()
-                    .find(|p| offered.iter().any(|o| o == *p))
-                    .ok_or(Error::NoApplicationProtocol)?;
-                self.alpn_negotiated = Some(pick.clone());
-            }
-        }
+        let alpn = super::common::select_alpn(
+            &ch,
+            &self.config.common.alpn_protocols,
+            ProtocolVersion::TLSv1_3,
+        )?;
 
         // record_size_limit: parse the peer's advertisement. RFC 8449 §4: a
         // server MUST NOT reject a value above the protocol maximum (the
@@ -1140,6 +1129,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
 
         // Encrypted server flight. With mTLS we also emit CertificateRequest
         // after EE (RFC 8446 §4.3.2).
+        self.alpn_negotiated = alpn;
         self.send_encrypted_extensions();
         if self.config.common.client_auth.is_some() {
             self.send_certificate_request();

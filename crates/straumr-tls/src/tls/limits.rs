@@ -76,7 +76,7 @@ pub(crate) const MAX_SENT_KEY_UPDATES: u64 = (1 << 48) - 1;
 
 /// Maximum bytes the handshake-message reassembly buffer is allowed to hold
 /// at once. The TLS record layer caps a single record's plaintext at
-/// 2¹⁴ + 256 bytes, but a handshake message may legally span many records -
+/// 2¹⁴ bytes, but a handshake message may legally span many records -
 /// its own 3-byte length field allows up to 2²⁴ − 1 ≈ 16 MiB. Without a
 /// ceiling, a peer that streams a giant length-claim or a slow drip of
 /// fragments can grow `hs_pending` without bound and pin memory.
