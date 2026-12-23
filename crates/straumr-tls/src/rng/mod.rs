@@ -66,8 +66,10 @@ pub enum Unwritten {
     Unchanged,
     /// The end of the buffer was as it had been before the call.
     UnchangedTail,
-    /// Every byte was zero.
+    /// Every byte of the output was zero.
     AllZero,
+    /// The host filled the request with a single nonzero byte repeated throughout.
+    Constant,
 }
 
 impl core::fmt::Display for Unwritten {
@@ -76,6 +78,7 @@ impl core::fmt::Display for Unwritten {
             Self::Unchanged => "it is as it was before the call",
             Self::UnchangedTail => "its end is as it was before the call",
             Self::AllZero => "it holds only zeros",
+            Self::Constant => "it holds only one repeated byte",
         })
     }
 }
@@ -269,48 +272,13 @@ impl RngCore for OsRng {
 #[cfg(all(unix, not(target_vendor = "apple")))]
 fn urandom_fill(dest: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    // O_CLOEXEC ensures the fd is not inherited across `execve(2)`, so a
-    // child process forked-then-exec'd by the host application cannot end
-    // up holding a stray fd to /dev/urandom. Stdlib's `File::open` adds
-    // O_CLOEXEC on modern Rust/Linux, but pinning it here makes the
-    // property local to this file rather than implicit in the toolchain
-    // version. The numeric value differs across Unix variants:
-    //   Linux        - O_CLOEXEC = 0o2_000_000
-    //   FreeBSD      - O_CLOEXEC = 0x0010_0000
-    //   OpenBSD      - O_CLOEXEC = 0x0001_0000
-    //   NetBSD       - O_CLOEXEC = 0x0040_0000
-    //   illumos/Sol. - O_CLOEXEC = 0x80_0000
-    // On other Unix targets we leave `custom_flags` at zero and rely on
-    // the stdlib default (no regression from the previous behaviour).
-    #[cfg(target_os = "linux")]
-    const O_CLOEXEC: i32 = 0o2_000_000;
-    #[cfg(target_os = "freebsd")]
-    const O_CLOEXEC: i32 = 0x0010_0000;
-    #[cfg(target_os = "openbsd")]
-    const O_CLOEXEC: i32 = 0x0001_0000;
-    #[cfg(target_os = "netbsd")]
-    const O_CLOEXEC: i32 = 0x0040_0000;
-    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
-    const O_CLOEXEC: i32 = 0x80_0000;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "illumos",
-        target_os = "solaris"
-    )))]
-    const O_CLOEXEC: i32 = 0;
 
     let file = match URANDOM.get() {
         Some(file) => file,
         None => {
-            let opened = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(O_CLOEXEC)
-                .open("/dev/urandom")?;
+            // File::open sets close-on-exec with the target's own flags.
+            // Even within Linux the O_CLOEXEC bit differs on SPARC.
+            let opened = std::fs::File::open("/dev/urandom")?;
             // A racing thread may have set it first; either handle serves,
             // and the loser's is closed here.
             URANDOM.get_or_init(|| opened)

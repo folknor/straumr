@@ -222,37 +222,30 @@ pub(super) fn encode(p: &Poly, r: &mut [u8; 384]) {
     }
 }
 
-/// FIPS 203 §7.2 modulus check: returns `true` iff every 12-bit
-/// coefficient of the 384-byte encoding is canonical, i.e. in `[0, q)`.
-/// Equivalent to the `ByteEncode₁₂(ByteDecode₁₂(t)) == t` round-trip of
-/// the standard (whose `ByteDecode₁₂` reduces mod q); checking directly
-/// avoids relying on [`from_bytes`] / [`encode`], which do not reduce
-/// coefficients in `[q, 4096)` and would round-trip them unchanged.
-pub(super) fn is_canonical(a: &[u8]) -> bool {
-    debug_assert_eq!(a.len(), 384);
-    for i in 0..N / 2 {
-        let b0 = a[3 * i] as u16;
-        let b1 = a[3 * i + 1] as u16;
-        let b2 = a[3 * i + 2] as u16;
-        let c0 = (b0 | (b1 << 8)) & 0xfff;
-        let c1 = ((b1 >> 4) | (b2 << 4)) & 0xfff;
-        if c0 >= Q as u16 || c1 >= Q as u16 {
-            return false;
-        }
-    }
-    true
+/// Two raw 12-bit fields, before reduction.
+#[inline]
+fn unpack_pair(&[a, b, c]: &[u8; 3]) -> [i16; 2] {
+    [
+        i16::from(a) | (i16::from(b & 15) << 8),
+        i16::from(b >> 4) | (i16::from(c) << 4),
+    ]
 }
 
-/// `ByteDecode₁₂`: parses a 384-byte polynomial (12 bits/coefficient).
-pub(super) fn from_bytes(a: &[u8]) -> Poly {
-    debug_assert_eq!(a.len(), 384);
+/// FIPS 203 §7.2 checks the original encoding of the public key.
+/// Checking after reduction would lose the distinction between 0 and q.
+pub(super) fn is_canonical(a: &[u8; 384]) -> bool {
+    a.as_chunks::<3>().0.iter().all(|pair| {
+        let [x, y] = unpack_pair(pair);
+        x < Q && y < Q
+    })
+}
+
+/// FIPS 203 Algorithm 6, `ByteDecode₁₂`. A 12-bit field is below 2q,
+/// so one subtraction and a masked add-back suffice even for imported keys.
+pub(super) fn from_bytes(a: &[u8; 384]) -> Poly {
     let mut p = Poly::zero();
-    for (bytes, out) in a.chunks_exact(3).zip(p.c.chunks_exact_mut(2)) {
-        let b0 = bytes[0] as u16;
-        let b1 = bytes[1] as u16;
-        let b2 = bytes[2] as u16;
-        out[0] = (b0 | (b1 << 8)) as i16 & 0xfff;
-        out[1] = ((b1 >> 4) | (b2 << 4)) as i16 & 0xfff;
+    for (bytes, out) in a.as_chunks::<3>().0.iter().zip(p.c.as_chunks_mut::<2>().0) {
+        *out = unpack_pair(bytes).map(|x| freeze(x - Q));
     }
     p
 }
@@ -378,6 +371,23 @@ mod tests {
             r[k] = acc[k].rem_euclid(Q as i64) as i16;
         }
         r
+    }
+
+    #[test]
+    fn byte_decode_12_reduces_both_fields_but_validation_checks_raw_values() {
+        for low in 0..4096i16 {
+            let high = 4095 - low;
+            let mut bytes = [0; 384];
+            let packed = i32::from(low) | (i32::from(high) << 12);
+            bytes[..3].copy_from_slice(&packed.to_le_bytes()[..3]);
+            let p = from_bytes(&bytes);
+            assert_eq!(p.c[..2], [low % Q, high % Q]);
+            assert_eq!(is_canonical(&bytes), low < Q && high < Q);
+            let mut canonical = [0; 384];
+            encode(&p, &mut canonical);
+            assert!(is_canonical(&canonical));
+            assert_eq!(canonical == bytes, is_canonical(&bytes));
+        }
     }
 
     #[test]

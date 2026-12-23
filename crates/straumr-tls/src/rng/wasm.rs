@@ -13,16 +13,11 @@
 //!   [`RngError::Os`](super::RngError::Os) carrying that value. If the
 //!   import is absent the module fails to instantiate.
 //!
-//!   A host can still report success without writing, so the buffer is
-//!   requested in chunks of at most 65536 bytes (the
-//!   `crypto.getRandomValues` per-call cap) and at least 16 bytes (shorter
-//!   draws are served from a 16-byte scratch buffer), each pre-poisoned
-//!   with a sentinel pattern and checked afterwards - including its final
-//!   bytes - so glue that silently no-ops, or fills only the first
-//!   `getRandomValues`-sized chunk, is an error instead of yielding keys
-//!   derived from stale linear memory. See [`host_fill`](super::host_fill).
-//!   Do not rely on this as a randomness check - it only rejects "the host
-//!   did not write (all of) the bytes".
+//!   Host requests are 32..=65536 bytes. Each includes a 16-byte guard
+//!   after the output. A host writing a contiguous prefix must reach that
+//!   guard for the draw to succeed. This detects no-ops and prevents short
+//!   writes from returning stale bytes. It cannot detect arbitrary gaps or
+//!   assess the randomness of the host's output.
 //!
 //! Example browser wiring (JS), given the instance's linear `memory`:
 //!
@@ -30,7 +25,7 @@
 //! const imports = {
 //!   straumr_tls: {
 //!     random_get(ptr, len) {
-//!       // `len` is always 16..=65536 (the crypto.getRandomValues per-call
+//!       // `len` is always 32..=65536 (the crypto.getRandomValues per-call
 //!       // cap): the library chunks larger requests, and pads shorter ones,
 //!       // on its side.
 //!       try {
@@ -64,7 +59,7 @@ mod backend {
     unsafe extern "C" {
         /// Fills `len` bytes starting at `ptr` with CSPRNG output and returns
         /// `0`, or returns a nonzero status when it cannot. Supplied by the
-        /// embedder. `len` is between `host_fill::TAIL_WINDOW` (16) and
+        /// embedder. `len` is between `host_fill::MIN_CHUNK` (32) and
         /// `host_fill::MAX_CHUNK` (65536) bytes per call.
         pub(super) fn random_get(ptr: *mut u8, len: usize) -> i32;
     }
@@ -73,7 +68,7 @@ mod backend {
         use crate::rng::host_fill::{FillError, try_fill_chunked};
         // `host_fill` chunks the request, pre-poisons each chunk with a
         // sentinel pattern and reports failure if the host returned a
-        // nonzero status or did not overwrite all of it. See that module's
+        // nonzero status or left the guard unchanged. See that module's
         // docs for the failure modes this guards against.
         try_fill_chunked(dest, |chunk| {
             // SAFETY: `chunk` is a valid, uniquely-borrowed slice of

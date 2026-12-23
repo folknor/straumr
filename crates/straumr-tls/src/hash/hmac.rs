@@ -203,6 +203,13 @@ pub(super) fn hmac_iterate_with<H, const B: usize>(
     u.copy_from_slice(&block[..n]);
 }
 
+// Parts may alias, so their total can exceed usize even though every
+// slice is individually addressable (in particular on 32-bit targets).
+fn short_len(buffered: usize, mut lengths: impl Iterator<Item = usize>, max: usize) -> Option<usize> {
+    let total = lengths.try_fold(buffered, usize::checked_add)?;
+    (total <= max).then_some(total)
+}
+
 /// The shared raw-compression path behind the [`Digest::hmac_short`] fast
 /// paths of the Merkle-Damgård hashes.
 ///
@@ -228,8 +235,8 @@ pub(super) fn hmac_short_with<H, const B: usize, const N: usize>(
 where
     H: Copy + crate::zeroize::Zeroize,
 {
-    let total = buffered.len() + parts.iter().map(|p| p.len()).sum::<usize>();
-    if total > max_msg || N > max_msg {
+    let total = short_len(buffered.len(), parts.iter().map(|p| p.len()), max_msg)?;
+    if N > max_msg {
         return None;
     }
     let mut block = crate::Zeroizing::new([0u8; B]);
@@ -271,6 +278,14 @@ pub type HmacSha256 = Hmac<super::Sha256>;
 mod tests {
     use super::*;
     use crate::test_util::from_hex;
+
+    #[test]
+    fn request_boundary_oversized_parts_fall_back_to_streaming() {
+        let half = usize::MAX / 2;
+        assert_eq!(short_len(0, [half, half, 2].into_iter(), 55), None);
+        assert_eq!(short_len(2, [half, half].into_iter(), 55), None);
+        assert_eq!(short_len(2, [50, 3].into_iter(), 55), Some(55));
+    }
 
     /// The raw-compression `hmac_iterate` fast paths must equal the generic
     /// clone-and-finalize loop bit for bit, for short and over-long keys,

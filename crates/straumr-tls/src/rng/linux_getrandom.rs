@@ -9,7 +9,7 @@
 //!   harvested). `/dev/urandom` historically returned bytes from a
 //!   not-yet-seeded pool - fine on a long-running process, occasionally
 //!   weak on a freshly-booted ephemeral container.
-//! * **No file descriptor.** Saves one open fd per thread and one
+//! * **No file descriptor.** Saves one open fd per process and one
 //!   read-from-`/dev/urandom` VFS traversal per call.
 //!
 //! Architectures supported: x86_64, aarch64, armv7 (EABI, both ARM and Thumb

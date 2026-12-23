@@ -10,6 +10,8 @@ pub enum Error {
     /// (`c` is a positive integer); with zero rounds no output block would
     /// be derived at all.
     ZeroIterations,
+    /// RFC 8018 §5.2 requires a positive derived key length.
+    EmptyOutput,
     /// `out.len()` would need more than `2^32 - 1` output blocks, which the
     /// RFC 8018 §5.2 32-bit block counter cannot address.
     OutputTooLong,
@@ -19,6 +21,7 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::ZeroIterations => f.write_str("PBKDF2 requires at least one iteration"),
+            Error::EmptyOutput => f.write_str("PBKDF2 requires a nonempty output"),
             Error::OutputTooLong => {
                 f.write_str("PBKDF2 output length exceeds RFC 8018 §5.2 limit (2^32 - 1 blocks)")
             }
@@ -34,7 +37,8 @@ impl core::error::Error for Error {}
 /// Higher iteration counts increase the cost of brute-force guessing; pick the
 /// largest value tolerable for your latency budget.
 ///
-/// Returns [`Error::ZeroIterations`] when `iterations == 0` and
+/// Returns [`Error::ZeroIterations`] when `iterations == 0`,
+/// [`Error::EmptyOutput`] when `out` is empty, and
 /// [`Error::OutputTooLong`] when `out.len()` exceeds the RFC 8018 §5.2
 /// block-counter limit (`(2^32 - 1) * hlen` bytes); `out` is left untouched
 /// on error.
@@ -58,6 +62,9 @@ pub fn pbkdf2<D: Digest>(
 ) -> Result<(), Error> {
     if iterations == 0 {
         return Err(Error::ZeroIterations);
+    }
+    if out.is_empty() {
+        return Err(Error::EmptyOutput);
     }
 
     let hlen = D::OUTPUT_LEN;
@@ -193,6 +200,17 @@ mod tests {
                  c635518c7dac47e9"
             )
         );
+    }
+
+    #[test]
+    fn request_boundary_requires_positive_key_length() {
+        assert_eq!(
+            pbkdf2::<Sha256>(b"pw", b"salt", 1, &mut []),
+            Err(Error::EmptyOutput)
+        );
+        let mut byte = [0];
+        pbkdf2::<Sha256>(b"password", b"salt", 1, &mut byte).unwrap();
+        assert_eq!(byte, [0x12]);
     }
 
     #[test]

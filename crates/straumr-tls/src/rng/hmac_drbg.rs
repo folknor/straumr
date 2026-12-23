@@ -16,9 +16,9 @@ use crate::zeroize::{DigestBuffer, Zeroizing};
 /// seed it is fully deterministic, which is what makes it testable against the
 /// NIST known-answer vectors.
 ///
-/// SP 800-90A §10.1.2.4 mandates reseeding before the counter exceeds `2^48`
-/// ([`RESEED_INTERVAL`](Self::RESEED_INTERVAL)). This implementation
-/// enforces the limit: once reached, [`generate`](Self::generate) and
+/// SP 800-90A §10.1.2.4 permits up to `2^48` requests per seed
+/// ([`RESEED_INTERVAL`](Self::RESEED_INTERVAL)). After the last request,
+/// [`generate`](Self::generate) and
 /// `try_fill_bytes` report [`RngError::ReseedRequired`] until
 /// [`reseed`](Self::reseed) is called.
 ///
@@ -42,7 +42,7 @@ use crate::zeroize::{DigestBuffer, Zeroizing};
 ///   anyone who can guess the seed. Production callers MUST seed from
 ///   the operating system CSPRNG, typically [`OsRng`][super::OsRng].
 /// * **Long-running processes.** Per SP 800-90A §10.1.2.4 the DRBG must
-///   be reseeded before the counter exceeds `2^48` draws; this type
+///   be reseeded after at most `2^48` requests. This type
 ///   refuses to draw past it, but the caller is responsible for *invoking*
 ///   [`reseed`](Self::reseed) with fresh entropy before that point.
 ///
@@ -171,7 +171,9 @@ impl<D: Digest> HmacDrbg<D> {
     /// that happens.
     pub fn generate(&mut self, out: &mut [u8], additional: &[u8]) -> Result<(), RngError> {
         let requests = out.len().div_ceil(MAX_BYTES_PER_REQUEST).max(1) as u64;
-        if self.reseed_counter.saturating_add(requests) > Self::RESEED_INTERVAL {
+        // The counter starts at one and names the next request. Check the
+        // last request in this fill before writing any of its chunks.
+        if self.reseed_counter.saturating_add(requests - 1) > Self::RESEED_INTERVAL {
             return Err(RngError::ReseedRequired);
         }
         if out.len() <= MAX_BYTES_PER_REQUEST {
@@ -191,7 +193,7 @@ impl<D: Digest> HmacDrbg<D> {
     /// room; [`generate`](Self::generate) checks both).
     fn generate_request(&mut self, out: &mut [u8], additional: &[u8]) {
         debug_assert!(out.len() <= MAX_BYTES_PER_REQUEST);
-        debug_assert!(self.reseed_counter < Self::RESEED_INTERVAL);
+        debug_assert!(self.reseed_counter <= Self::RESEED_INTERVAL);
         if !additional.is_empty() {
             self.update(&[additional]);
         }
@@ -256,10 +258,33 @@ mod tests {
     use crate::hash::Sha256;
 
     #[test]
+    fn request_boundary_preflights_the_whole_fill() {
+        let mut d = HmacDrbg::<Sha256>::new(b"entropy", b"nonce", &[]);
+        d.reseed_counter = HmacDrbg::<Sha256>::RESEED_INTERVAL - 1;
+        let mut control = d.clone();
+        let mut out = alloc::vec![0x5a; 2 * MAX_BYTES_PER_REQUEST + 1];
+        assert_eq!(
+            d.generate(&mut out, b"discard"),
+            Err(RngError::ReseedRequired)
+        );
+        assert!(out.iter().all(|&b| b == 0x5a));
+        out.pop();
+        d.generate(&mut out, b"accepted").unwrap();
+        let mut expected = [0; MAX_BYTES_PER_REQUEST];
+        control.generate(&mut expected, b"accepted").unwrap();
+        assert_eq!(&out[..MAX_BYTES_PER_REQUEST], &expected);
+        control.try_fill_bytes(&mut expected).unwrap();
+        assert_eq!(&out[MAX_BYTES_PER_REQUEST..], &expected);
+        assert_eq!(d.try_fill_bytes(&mut [0]), Err(RngError::ReseedRequired));
+    }
+
+    #[test]
     fn try_fill_reports_exhausted_reseed_interval() {
         let mut d = HmacDrbg::<Sha256>::new(b"entropy-entropy-entropy", b"nonce", &[]);
         d.reseed_counter = HmacDrbg::<Sha256>::RESEED_INTERVAL - 1;
         let mut out = [0u8; 16];
+        assert_eq!(d.try_fill_bytes(&mut out), Ok(()));
+        assert_eq!(d.reseed_counter, HmacDrbg::<Sha256>::RESEED_INTERVAL);
         assert_eq!(d.try_fill_bytes(&mut out), Ok(()));
         assert_eq!(d.try_fill_bytes(&mut out), Err(RngError::ReseedRequired));
         // `generate` reports it too, and leaves the buffer alone.

@@ -10,19 +10,12 @@
 //! fresh allocation). Every sibling backend fails closed, so this one must
 //! too.
 //!
-//! The defence is to never ask the host for more than [`MAX_CHUNK`] bytes at
-//! once (nor fewer than `TAIL_WINDOW`, so an honest short draw cannot match
-//! the sentinel by chance), pre-poison each chunk with a position-dependent
-//! sentinel pattern, and verify after the call that the pattern is gone -
-//! including from the final bytes of the chunk, so "wrote only a prefix" is
-//! caught as well as "wrote nothing". Chunking on this side matters: `crypto.getRandomValues`
-//! rejects requests above 65536 bytes, so host glue typically loops over
-//! chunks of that size, and glue whose loop stops after the first chunk
-//! would otherwise pass a single whole-buffer "did anything change?" check
-//! while leaving the tail as the deterministic sentinel.
-//!
-//! None of this is a randomness test: it cannot detect a weak or repeated
-//! stream, only a host that did not write (all of) the bytes it was asked for.
+//! Each call requests at most 65536 bytes and reserves the last 16 as a
+//! guard. We fill the buffer with a sentinel first and require the guard
+//! to change. For a host writing a contiguous prefix this proves that it
+//! wrote every byte we return. A partial write inside the guard is harmless.
+//! We also reject constant fills. These checks cannot prove that the host
+//! wrote every interior byte or that its output is random.
 //!
 //! The logic is pure so it can be unit-tested natively with mock hosts; the
 //! module is compiled on the wasm target that uses it and under `test`.
@@ -37,54 +30,45 @@ use super::Unwritten;
 /// of `crypto.getRandomValues`, so glue need not chunk on its side.
 pub(super) const MAX_CHUNK: usize = 65536;
 
-/// Number of trailing bytes of each chunk that must no longer hold the
-/// sentinel. A genuine random draw matches the sentinel there with
-/// probability 2^-128, so the check cannot false-positive in practice.
-///
-/// This is also the smallest request ever handed to the host: a shorter
-/// `dest` is served through a `TAIL_WINDOW`-byte scratch buffer and the
-/// prefix copied out. Checking a short chunk directly would fail closed on an
-/// honest host whenever its output happened to equal the sentinel - for a
-/// one-byte draw that is one call in 256.
+/// A genuine random draw matches a full sentinel window with probability
+/// 2^-128. Keep at least this many bytes on each side of the split so both
+/// the guard and the output can be checked even for one-byte draws.
 const TAIL_WINDOW: usize = 16;
+const MIN_CHUNK: usize = 2 * TAIL_WINDOW;
 
-/// Byte written at index `i` before calling the host, so that "the host
-/// wrote nothing" is distinguishable from a legitimate result. Position-
-/// dependent so a host that memsets a constant is caught too.
+/// Position-dependent pattern written before the host call.
 #[inline]
 fn sentinel(i: usize) -> u8 {
     0xA5 ^ (i as u8)
 }
 
 /// Overwrites `chunk` with the sentinel pattern ahead of the host call.
-pub(super) fn poison(chunk: &mut [u8]) {
+fn poison(chunk: &mut [u8]) {
     for (i, b) in chunk.iter_mut().enumerate() {
         *b = sentinel(i);
     }
 }
 
-/// Verifies, after the host call, that `chunk` (previously [`poison`]ed) was
-/// actually written. Not a randomness test.
-pub(super) fn check(chunk: &[u8]) -> Result<(), Unwritten> {
-    if chunk.iter().enumerate().all(|(i, &b)| b == sentinel(i)) {
+/// The host must overwrite the output and reach the trailing guard.
+fn check(chunk: &[u8]) -> Result<(), Unwritten> {
+    let (output, guard) = chunk.split_at(chunk.len() - TAIL_WINDOW);
+    if output.iter().enumerate().all(|(i, &b)| b == sentinel(i)) {
         return Err(Unwritten::Unchanged);
     }
-    if chunk.len() >= TAIL_WINDOW {
-        let start = chunk.len() - TAIL_WINDOW;
-        if chunk[start..]
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| b == sentinel(start + i))
-        {
-            return Err(Unwritten::UnchangedTail);
-        }
-        // A host that zeroes the buffer instead of filling it is the other
-        // common failure. Only check where a genuine all-zero draw is
-        // impossible in practice (2^-128 at 16 bytes); shorter draws would
-        // false-positive.
-        if chunk.iter().all(|&b| b == 0) {
-            return Err(Unwritten::AllZero);
-        }
+    if guard
+        .iter()
+        .enumerate()
+        .all(|(i, &b)| b == sentinel(output.len() + i))
+    {
+        return Err(Unwritten::UnchangedTail);
+    }
+    if output.iter().all(|&b| b == 0) {
+        return Err(Unwritten::AllZero);
+    }
+    // A nonzero memset overwrites the sentinel too. Check across the whole
+    // request, including the guard, even if the caller only needs one byte.
+    if chunk.iter().all(|&b| b == chunk[0]) {
+        return Err(Unwritten::Constant);
     }
     Ok(())
 }
@@ -99,20 +83,24 @@ pub(super) enum FillError {
 }
 
 /// Fills `dest` through `host`, which returns the import's status (`0` for
-/// success). Each call draws at least one full sentinel window; the first
-/// failure stops the fill.
+/// success). The first failure stops the fill.
 pub(super) fn try_fill_chunked(
-    dest: &mut [u8],
+    mut dest: &mut [u8],
     mut host: impl FnMut(&mut [u8]) -> i32,
 ) -> Result<(), FillError> {
-    for chunk in dest.chunks_mut(MAX_CHUNK) {
-        if chunk.len() < TAIL_WINDOW {
-            let mut scratch = crate::zeroize::Zeroizing::new([0u8; TAIL_WINDOW]);
-            fill_one(&mut *scratch, &mut host)?;
-            chunk.copy_from_slice(&scratch[..chunk.len()]);
-        } else {
-            fill_one(chunk, &mut host)?;
-        }
+    // Draw large chunks in place. The next draw overwrites the guard
+    // before any of those bytes can be returned to the caller.
+    const SCRATCH: usize = 256;
+    while dest.len() > SCRATCH {
+        let len = dest.len().min(MAX_CHUNK);
+        fill_one(&mut dest[..len], &mut host)?;
+        dest = &mut dest[len - TAIL_WINDOW..];
+    }
+    if !dest.is_empty() {
+        let mut scratch = crate::Zeroizing::new([0; SCRATCH + TAIL_WINDOW]);
+        let len = (dest.len() + TAIL_WINDOW).max(MIN_CHUNK);
+        fill_one(&mut scratch[..len], &mut host)?;
+        dest.copy_from_slice(&scratch[..dest.len()]);
     }
     Ok(())
 }
@@ -127,7 +115,7 @@ fn fill_chunked(dest: &mut [u8], mut host: impl FnMut(&mut [u8])) -> Result<(), 
 }
 
 fn fill_one(chunk: &mut [u8], host: &mut impl FnMut(&mut [u8]) -> i32) -> Result<(), FillError> {
-    debug_assert!((TAIL_WINDOW..=MAX_CHUNK).contains(&chunk.len()));
+    debug_assert!((MIN_CHUNK..=MAX_CHUNK).contains(&chunk.len()));
     poison(chunk);
     match host(chunk) {
         0 => check(chunk).map_err(FillError::Unwritten),
@@ -191,7 +179,7 @@ mod tests {
             host.write_prefix(chunk, n);
         })
         .unwrap();
-        assert_eq!(host.requests, [MAX_CHUNK, MAX_CHUNK, 100]);
+        assert_eq!(host.requests, [MAX_CHUNK, MAX_CHUNK, 100 + 3 * TAIL_WINDOW]);
         // No chunk still carries the sentinel; in particular the tail of
         // every chunk was written.
         for chunk in dest.chunks(MAX_CHUNK) {
@@ -200,9 +188,8 @@ mod tests {
         }
     }
 
-    /// A request shorter than the check window is served from one full-window
-    /// draw: the host sees `TAIL_WINDOW` bytes, and `dest` gets the prefix of
-    /// what it wrote.
+    /// Short requests use one full window plus a guard. The host sees
+    /// `MIN_CHUNK` bytes and `dest` gets the prefix of what it wrote.
     #[test]
     fn short_requests_draw_a_full_window() {
         for len in 1..TAIL_WINDOW {
@@ -212,7 +199,7 @@ mod tests {
             let mut expect = MockHost::new();
             fill_chunked(&mut dest, |chunk| {
                 calls += 1;
-                assert_eq!(chunk.len(), TAIL_WINDOW, "len {len}");
+                assert_eq!(chunk.len(), MIN_CHUNK, "len {len}");
                 let n = chunk.len();
                 host.write_prefix(chunk, n);
             })
@@ -247,8 +234,7 @@ mod tests {
         }
     }
 
-    /// A trailing chunk shorter than the window (a `dest` just past a chunk
-    /// boundary) takes the same padded path as a short request.
+    /// The final draw replaces the previous guard and supplies the tail.
     #[test]
     fn trailing_short_chunk_draws_a_full_window() {
         let mut dest = vec![0u8; MAX_CHUNK + 3];
@@ -259,7 +245,7 @@ mod tests {
             host.write_prefix(chunk, n);
         })
         .unwrap();
-        assert_eq!(host.requests, [MAX_CHUNK, TAIL_WINDOW]);
+        assert_eq!(host.requests, [MAX_CHUNK, 2 * TAIL_WINDOW + 3]);
         assert!(!holds_sentinel(&dest[MAX_CHUNK..]));
     }
 
@@ -281,8 +267,7 @@ mod tests {
         assert_eq!(result, Err(FillError::Unwritten(Unwritten::Unchanged)));
     }
 
-    /// A host that writes only part of each request (an off-by-one in the
-    /// glue's chunk loop, say) is caught by the tail-window check.
+    /// A host that writes only half a request never reaches the guard.
     #[test]
     fn host_that_writes_a_partial_chunk_is_rejected() {
         let mut dest = vec![0u8; 4096];
@@ -295,10 +280,42 @@ mod tests {
     }
 
     #[test]
+    fn request_boundary_never_returns_an_unwritten_suffix() {
+        for len in [1, 15, 16, 17, 32, 256, 257, MAX_CHUNK, MAX_CHUNK + 1] {
+            for missing in 1..=TAIL_WINDOW {
+                let mut dest = vec![0; len];
+                let mut expected = Vec::new();
+                let result = fill_chunked(&mut dest, |chunk| {
+                    let n = chunk.len() - missing;
+                    for (i, b) in chunk[..n].iter_mut().enumerate() {
+                        *b = sentinel(i) ^ 0xff;
+                    }
+                    expected.extend_from_slice(&chunk[..chunk.len() - TAIL_WINDOW]);
+                });
+                if missing == TAIL_WINDOW {
+                    assert_eq!(result, Err(FillError::Unwritten(Unwritten::UnchangedTail)));
+                } else {
+                    result.unwrap();
+                    assert_eq!(dest, expected[..len], "{len} bytes, {missing} missing");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn host_that_writes_nothing_is_rejected() {
         let mut dest = [0u8; 32];
         let result = fill_chunked(&mut dest, |_| {});
         assert_eq!(result, Err(FillError::Unwritten(Unwritten::Unchanged)));
+    }
+
+    #[test]
+    fn host_that_memsets_a_nonzero_constant_is_rejected() {
+        for len in [1, 32, MAX_CHUNK] {
+            let mut dest = vec![0; len];
+            let result = fill_chunked(&mut dest, |chunk| chunk.fill(0x55));
+            assert_eq!(result, Err(FillError::Unwritten(Unwritten::Constant)));
+        }
     }
 
     #[test]

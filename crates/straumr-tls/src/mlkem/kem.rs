@@ -38,7 +38,9 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     pub(super) fn check_ek(ek: &[u8]) -> Result<(), EncapsKeyCheckError> {
         // Only t̂ is a vector of polynomials. The trailing ρ is opaque.
         if ek[..Self::PKE_SECRET_BYTES]
-            .chunks_exact(indcpa::POLYBYTES)
+            .as_chunks::<{ indcpa::POLYBYTES }>()
+            .0
+            .iter()
             .all(poly::is_canonical)
         {
             Ok(())

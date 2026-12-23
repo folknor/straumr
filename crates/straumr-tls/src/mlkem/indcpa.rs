@@ -198,8 +198,8 @@ fn vec_inv_ntt<const K: usize>(v: &mut [Poly; K]) {
 
 /// Accumulated pointwise product `Σ a[i] ∘ b[i]`, Barrett-reduced.
 /// One input has been NTT-reduced (|x| ≤ 1664), the other is at most
-/// 4095 even for imported secret coefficients. Montgomery reduction
-/// bounds each product by 1665 + 4095·1664/65536 < 1770, including
+/// 3328 even for imported secret coefficients. Montgomery reduction
+/// bounds each product by 1665 + 3328·1664/65536 < 1750, including
 /// the second multiplication by a centered twiddle. At most eight
 /// such terms per coefficient (two per component) fit in an i16.
 fn basemul_acc<const K: usize>(a: &[Poly; K], b: &[Poly; K]) -> Poly {
@@ -273,8 +273,8 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         assert_eq!(ct.len(), Self::CIPHERTEXT_BYTES);
 
         let mut t = [Poly::zero(); K];
-        for i in 0..K {
-            t[i] = poly::from_bytes(&ek[i * POLYBYTES..(i + 1) * POLYBYTES]);
+        for (p, bytes) in t.iter_mut().zip(ek.as_chunks::<POLYBYTES>().0) {
+            *p = poly::from_bytes(bytes);
         }
         let mut rho = [0u8; 32];
         rho.copy_from_slice(&ek[Self::PKE_SECRET_BYTES..]);
@@ -328,8 +328,8 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         poly::decompress::<DV>(&ct[du_b * K..], &mut v);
 
         let mut s = Zeroizing::new([Poly::zero(); K]);
-        for i in 0..K {
-            s[i] = poly::from_bytes(&dk[i * POLYBYTES..(i + 1) * POLYBYTES]);
+        for (p, bytes) in s.iter_mut().zip(dk.as_chunks::<POLYBYTES>().0) {
+            *p = poly::from_bytes(bytes);
         }
 
         vec_ntt(&mut u);
