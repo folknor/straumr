@@ -50,18 +50,3 @@ impl Read for ProcessStderr {
         self.0.read(&mut buffer[..count])
     }
 }
-
-#[cfg(feature = "tokio")]
-impl ProcessStderr {
-    pub(crate) async fn read_async(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut backoff = crate::process::Backoff::default();
-        loop {
-            match crate::transport::retry(|| self.read(buffer)) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    ::tokio::time::sleep(backoff.next()).await;
-                }
-                result => return result,
-            }
-        }
-    }
-}

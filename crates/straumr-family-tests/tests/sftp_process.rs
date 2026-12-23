@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use straumr_sftp::{Error, RemotePath, SessionOptions, SessionTimeout, Sftp, tokio as driver};
+use straumr_sftp::{
+    Error, RemotePath, SessionOptions, SessionTimeout, Sftp, Timeout, tokio as driver,
+};
 use straumr_test_support::{HandClock, Scratch};
 
 fn peer(args: &[&str]) -> Command {
@@ -78,6 +80,26 @@ fn a_silent_process_is_given_up_on_time() {
         assert!(matches!(error, Error::TimedOut { .. }), "{error}");
     }
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// Neither driver may be so busy with what the process says that it misses the
+/// time. The peer ends by itself long after the limit here.
+#[test]
+fn a_process_that_never_stops_writing_is_given_up_on_time() {
+    let started = Instant::now();
+    let options = SessionOptions {
+        // The process has to have started by then.
+        connect_timeout: limit(Duration::from_secs(2)),
+        ..patient()
+    };
+    for error in refusals("babble", &options) {
+        let Error::TimedOut { limit, failure } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(limit, Timeout::Connect);
+        assert!(failure.message.to_string().contains("still here"));
+    }
+    assert!(started.elapsed() < Duration::from_secs(12));
 }
 
 /// Real time ends the test if a session whose clock stands still never does.

@@ -43,6 +43,17 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        // Complains until nobody listens, and answers nothing.
+        ["babble"] => {
+            // A write can block for ever.
+            thread::spawn(|| {
+                thread::sleep(LIFE);
+                std::process::exit(1);
+            });
+            let lines = b"\n\n\n\nstill here\n".repeat(1000);
+            while io::stderr().write_all(&lines).is_ok() {}
+            ExitCode::SUCCESS
+        }
         ["silent"] => {
             thread::sleep(LIFE);
             ExitCode::SUCCESS

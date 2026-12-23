@@ -13,6 +13,8 @@
 //!
 //! With a named local file it is the same: see [`local_file_at_rest`].
 
+mod stderr;
+
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -486,8 +488,8 @@ impl Sftp {
             // the parent pipe directly so the reader can be cancelled.
             let (reader, writer) = std::io::pipe().map_err(&spawn_error)?;
             command.stderr(writer);
-            Some(crate::windows_pipe::ProcessStderr(std::fs::File::from(
-                std::os::windows::io::OwnedHandle::from(reader),
+            Some(stderr::Polled::new(crate::windows_pipe::ProcessStderr(
+                std::fs::File::from(std::os::windows::io::OwnedHandle::from(reader)),
             )))
         } else {
             None
@@ -507,25 +509,8 @@ impl Sftp {
         let mut state = ProcessFailure::new(collects, login);
         state.started(child.id());
         let tail = Arc::new(Mutex::new(state));
-        let stderr_task = stderr.map(|mut stderr| {
-            let tail = Arc::clone(&tail);
-            ::tokio::spawn(async move {
-                let mut buf = [0; crate::limits::STDERR_BUFFER];
-                loop {
-                    #[cfg(not(windows))]
-                    let read = ::tokio::io::AsyncReadExt::read(&mut stderr, &mut buf).await;
-                    #[cfg(windows)]
-                    let read = stderr.read_async(&mut buf).await;
-                    if matches!(&read, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
-                        ::tokio::task::yield_now().await;
-                        continue;
-                    }
-                    if crate::process::record(&tail, &buf, read) {
-                        return;
-                    }
-                }
-            })
-        });
+        let stderr_task =
+            stderr.map(|stderr| ::tokio::spawn(stderr::collect(stderr, Arc::clone(&tail))));
         Self::start(
             Box::pin(stdout),
             Box::pin(stdin),
