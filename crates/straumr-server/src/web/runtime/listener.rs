@@ -111,7 +111,8 @@ impl Accepted {
                     let opened = acceptor.accept_async(socket).await;
                     opened.map_err(Failed::wire)
                 };
-                let (stream, info) = _handshake.within(opening).await?;
+                let (mut stream, info) = _handshake.within(opening).await?;
+                stream.end_before_answer();
                 return Ok(Ready {
                     stream: Box::new(stream),
                     tls: Some(info),

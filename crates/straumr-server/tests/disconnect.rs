@@ -582,6 +582,89 @@ fn an_end_that_was_read_is_not_read_again() {
     wait(&mut dropped, "the source");
 }
 
+/// A TLS 1.2 client says goodbye and takes nothing any more, not even the answer, with its
+/// connection still open.
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use straumr_server::tls::{Acceptor, Identity};
+    use straumr_tls::{
+        TlsStream,
+        tls::{ClientConfig, ClientPolicy, Connection, ProtocolVersion, RootCertStore},
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadBuf};
+    struct Gate(DuplexStream, Arc<AtomicBool>);
+    impl tokio::io::AsyncRead for Gate {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl tokio::io::AsyncWrite for Gate {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.1.load(Ordering::Relaxed) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_pem(&identity.certificate_pem()).unwrap();
+    let policy = ClientPolicy::public().versions(&[ProtocolVersion::TLSv1_2]);
+    let client = ClientConfig::builder(policy)
+        .roots(roots)
+        .server_name("localhost")
+        .build()
+        .unwrap();
+    let acceptor = Acceptor::new(identity).unwrap();
+    let (app, _finish, mut dropped) = quiet(None);
+    let mut config = config(OnDisconnect::EndReply);
+    config.silence = Duration::MAX;
+    let full = Arc::new(AtomicBool::new(false));
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let near = Gate(near, Arc::clone(&full));
+    let serving = async {
+        let (mut stream, _) = acceptor.accept_async(near).await.unwrap();
+        stream.end_before_answer();
+        let (info, events) = (ContextInfo::default(), EventSink::default());
+        runtime::serve_connection(stream, &app, config, info, events).await
+    };
+    let leaving = async {
+        let client = Connection::client(&client).unwrap();
+        let mut peer = TlsStream::new_async(far, client).await.unwrap();
+        peer.write_all(GET).await.unwrap();
+        let mut head = [0; 12];
+        peer.read_exact(&mut head).await.unwrap();
+        // The rest of the head is out as well then.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        full.store(true, Ordering::Relaxed);
+        peer.shutdown().await.unwrap();
+        peer
+    };
+    let both = async { tokio::join!(serving, leaving) };
+    let (served, _peer) = tokio::time::timeout(LONG, both)
+        .await
+        .expect("it is not heard");
+    let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
+    assert_eq!(served.err().unwrap().cause, FailureCause::Cancelled(left));
+    dropped.recv().await.unwrap();
+}
+
 /// The end of TLS counts, with its socket still open, and so does that of the
 /// socket under it.
 #[cfg(feature = "tls")]

@@ -6,13 +6,18 @@ use std::{
     net::{SocketAddr, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        mpsc,
     },
     time::Duration,
 };
 use straumr_proxy::{
     Error, LoginPolicy, Ntlm, Proxy, ProxyConnector, Resolver, Route, Target,
-    straumr_tls::hash::{Digest, Sha256},
+    straumr_tls::{
+        hash::{Digest, Sha256},
+        rng::{OsRng, RngError},
+        tls::EntropySource,
+    },
 };
 use support::*;
 
@@ -343,4 +348,111 @@ fn ntlm_on_one_connection() {
     let c = through(&format!("http://Domain%5CUser:Password@{addr}")).with_login(ntlm);
     greet(&mut c.connect_blocking(&at(25)).unwrap());
     assert_eq!(connections.load(SeqCst), 1);
+}
+
+/// Stops halfway through the buffer until it is repaired.
+#[derive(Default)]
+struct Halting(AtomicBool);
+impl EntropySource for Halting {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+        if self.0.load(SeqCst) {
+            return OsRng.try_fill(dest);
+        }
+        let half = dest.len() / 2;
+        dest[..half].fill(7);
+        Err(RngError::Os(5))
+    }
+}
+/// Answers each head with what `reply` makes of it. When the client has gone, it
+/// hands over the heads of that connection, so nothing can follow them.
+fn until_gone(
+    reply: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> (SocketAddr, mpsc::Receiver<Vec<String>>) {
+    let (gone, heads) = mpsc::channel();
+    let addr = serve(move |mut s| {
+        // Only the client ends it, not the time.
+        s.set_read_timeout(None).unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let head = String::from_utf8(head(&mut s)).unwrap();
+            if head.is_empty() {
+                break;
+            }
+            drop(s.write_all(reply(&head).as_bytes()));
+            seen.push(head);
+        }
+        drop(gone.send(seen));
+    });
+    (addr, heads)
+}
+fn asks(challenge: &str) -> String {
+    format!("HTTP/1.1 407 Login\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n")
+}
+const OPEN: &str = "HTTP/1.1 200 Connection established\r\n\r\n";
+/// The error of the source comes out as it is.
+fn halts(c: &ProxyConnector) {
+    let e = c.connect_blocking(&at(25)).unwrap_err();
+    assert!(
+        matches!(e.error(), Error::Entropy(RngError::Os(5))),
+        "{e:?}"
+    );
+}
+
+/// No answer is made from half a client nonce. That the proxy wants Digest is
+/// remembered, the nonce is not counted as used, and nobody has refused the password.
+#[test]
+fn digest_without_random_numbers_sends_no_answer() {
+    let (addr, heads) = until_gone(|head| {
+        if head.contains("Proxy-Authorization: Digest ") {
+            OPEN.to_owned()
+        } else {
+            asks("Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256")
+        }
+    });
+    let source = Arc::new(Halting::default());
+    let c = through(&format!("http://u:p@{addr}"))
+        .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>);
+    halts(&c);
+    let first = heads.recv_timeout(LIMIT).unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].contains("Proxy-Authorization: Basic "));
+
+    source.0.store(true, SeqCst);
+    drop(c.connect_blocking(&at(25)).unwrap());
+    let second = heads.recv_timeout(LIMIT).unwrap();
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert!(second[0].contains("nonce=\"n\", nc=00000001"));
+}
+
+/// The same for the client challenge of NTLM, which goes into the third message.
+#[test]
+fn ntlm_without_random_numbers_sends_no_answer() {
+    // "NTLMSSP", a zero and the number of the message.
+    const NEGOTIATE: &str = "NTLM TlRMTVNTUAAB";
+    const AUTHENTICATE: &str = "NTLM TlRMTVNTUAAD";
+    let (addr, heads) = until_gone(|head| {
+        if head.contains(AUTHENTICATE) {
+            OPEN.to_owned()
+        } else if head.contains(NEGOTIATE) {
+            asks(&format!("NTLM {}", challenge()))
+        } else {
+            asks("NTLM")
+        }
+    });
+    let source = Arc::new(Halting::default());
+    let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]))
+        .with_sources(Arc::clone(&source) as Arc<dyn EntropySource>, || {
+            std::time::UNIX_EPOCH
+        });
+    let c = through(&format!("http://Domain%5CUser:Password@{addr}")).with_login(Arc::new(ntlm));
+    halts(&c);
+    let first = heads.recv_timeout(LIMIT).unwrap();
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(first[1].contains(NEGOTIATE));
+
+    source.0.store(true, SeqCst);
+    drop(c.connect_blocking(&at(25)).unwrap());
+    let second = heads.recv_timeout(LIMIT).unwrap();
+    assert_eq!(second.len(), 3, "{second:?}");
+    assert!(second[2].contains(AUTHENTICATE));
 }

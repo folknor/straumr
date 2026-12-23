@@ -147,19 +147,37 @@ fn run_both(first: impl FnOnce(), second: impl FnOnce()) {
     }
 }
 
-/// Why the fast handshake loop stopped short of completion: the signer is
-/// still working, with or without a descriptor to wait on.
-enum Held {
-    Done,
-    Signer(Option<Readiness>),
-}
-
-/// What the handshake on another thread goes on with.
+/// What a handshake goes on with.
 enum Next {
     Done,
     /// The output is out, and the engine may have more to say.
     Again,
-    Input(Vec<u8>),
+    /// Something was read.
+    Input,
+}
+
+/// The share of a turn that one poll of a handshake may take.
+#[derive(Default)]
+struct Turn(usize);
+
+impl Turn {
+    /// Before each step. A peer or a signer that is always ready must not keep
+    /// timers from running.
+    async fn step(&mut self) {
+        if self.0 == crate::tls::limits::ASYNC_POLL_BUDGET {
+            self.0 = 0;
+            let mut yielded = false;
+            poll_fn(|cx| {
+                if core::mem::replace(&mut yielded, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+        }
+        self.0 += 1;
+    }
 }
 
 /// The waits a signer imposes on an asynchronous handshake: a pause when it
@@ -167,7 +185,7 @@ enum Next {
 /// (started on first need) when it does.
 #[derive(Default)]
 struct SignerWaits {
-    backoff: SignerWait,
+    backoff: Backoff,
     worker: Option<Worker>,
 }
 
@@ -187,83 +205,165 @@ impl SignerWaits {
 }
 
 impl<S> TlsStream<S> {
+    /// The one handshake loop, whether or not the verifier may run on the executor.
+    ///
+    /// Dropping the future drops the stream, and with it an operation of the signer. A
+    /// session that is on the verifier's thread goes once the check ends.
     pub(super) async fn handshake<W: Wire<S>>(io: S, conn: Connection) -> io::Result<Self> {
         let mut stream = Self::start(io, conn);
-        if stream.conn.verifier_blocks() {
-            return stream.handshake_off_thread::<W>().await;
-        }
+        let verifier = if stream.conn.verifier_blocks() {
+            Some(Worker::new()?)
+        } else {
+            None
+        };
+        let verifier = verifier.as_ref();
         let mut signer = SignerWaits::default();
+        let mut turn = Turn::default();
+        let mut storage = Vec::new();
         loop {
-            match poll_fn(|cx| stream.poll_handshake::<W>(cx)).await {
-                Ok(Held::Done) => return Ok(stream),
-                Ok(Held::Signer(readiness)) => {
-                    if let Err(error) = signer.wait(readiness).await {
-                        let error = stream.signer_lost(error);
-                        return Err(stream.unsigned_async::<W>(error).await);
+            turn.step().await;
+            let step = match stream.conn.drive() {
+                Ok(Step::WantSigner(readiness)) => {
+                    let wait = signer.wait(readiness);
+                    let signed;
+                    (stream, signed) = stream
+                        .await_signer_async::<W>(wait, &mut turn, verifier, &mut storage)
+                        .await?;
+                    match signed {
+                        Ok(()) => continue,
+                        Err(error) => Err(stream.signer_lost(error)),
                     }
+                }
+                step => step,
+            };
+            let step = match step {
+                Ok(step) => step,
+                Err(error) => return Err(stream.unsigned_async::<W>(error).await),
+            };
+            match poll_fn(|cx| stream.poll_input::<W>(cx, &step, &mut storage)).await {
+                Ok(Next::Done) => return Ok(stream),
+                Ok(Next::Again) => {}
+                Ok(Next::Input) => {
+                    stream.hear(storage.len())?;
+                    stream = stream.take_in_async::<W>(verifier, &mut storage).await?;
                 }
                 Err(error) => return Err(stream.never_opened(error)),
             }
         }
     }
 
+    /// Waits until the signer can go on, or for the error of not being able to. Fails
+    /// if the handshake is over first, since the peer is listened to meanwhile.
+    ///
+    /// Both get a turn: whatever was read is taken in before the signer goes on, and one that
+    /// can go on waits for no second read. The wait stays the same across any input. A
+    /// new one would have to queue behind it on the thread that watches the descriptor.
+    ///
+    /// Our output is left alone. A server's flight would otherwise go out in two parts,
+    /// and Nagle's algorithm could hold back the second for the first one's delayed ACK.
+    async fn await_signer_async<W: Wire<S>>(
+        mut self,
+        wait: impl Future<Output = io::Result<()>>,
+        turn: &mut Turn,
+        verifier: Option<&Worker>,
+        storage: &mut Vec<u8>,
+    ) -> io::Result<(Self, io::Result<()>)> {
+        let mut wait = core::pin::pin!(wait);
+        let mut signed = None;
+        loop {
+            turn.step().await;
+            let listens = self.listens();
+            let read = poll_fn(|cx| {
+                if signed.is_none()
+                    && let Poll::Ready(result) = wait.as_mut().poll(cx)
+                {
+                    signed = Some(result);
+                }
+                if listens {
+                    storage.resize(DRIVER_READ_CHUNK, 0);
+                    match W::read(&mut self.io, cx, storage) {
+                        Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
+                            cx.waker().wake_by_ref();
+                        }
+                        Poll::Ready(result) => return Poll::Ready(Some(result)),
+                        Poll::Pending => {}
+                    }
+                }
+                if signed.is_some() {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            if let Some(result) = read {
+                match self.heard(result) {
+                    Ok(n) => storage.truncate(n),
+                    Err(error) => return Err(self.never_opened(error)),
+                }
+                self = self.take_in_async::<W>(verifier, storage).await?;
+            }
+            if let Some(signed) = signed.take() {
+                return Ok((self, signed));
+            }
+        }
+    }
+
+    /// Gives the engine what was read, on the thread of a verifier that blocks. The
+    /// session goes there and comes back.
+    async fn take_in_async<W: Wire<S>>(
+        mut self,
+        verifier: Option<&Worker>,
+        storage: &mut Vec<u8>,
+    ) -> io::Result<Self> {
+        let taken = match verifier {
+            Some(worker) if !storage.is_empty() => {
+                let (mut conn, input) = (self.conn, core::mem::take(storage));
+                let result;
+                (self.conn, *storage, result) = worker
+                    .run(move || {
+                        let result = conn.feed(&input);
+                        (conn, input, result)
+                    })
+                    .await?;
+                self.fed(|_| result)
+            }
+            _ => self.take_in(storage),
+        };
+        if let Err(error) = taken {
+            if Self::tells_peer(&error) {
+                poll_fn(|cx| {
+                    self.send_last_alert::<W>(cx);
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            return Err(error);
+        }
+        Ok(self)
+    }
+
     /// The handshake ends with `error` instead of a signature of ours.
     async fn unsigned_async<W: Wire<S>>(&mut self, error: Error) -> io::Error {
         poll_fn(|cx| {
-            self.tell_unsigned::<W>(cx, &error);
+            if Self::tells_unsigned(&error) {
+                self.send_last_alert::<W>(cx);
+            }
             Poll::Ready(())
         })
         .await;
         invalid(error)
     }
-    fn tell_unsigned<W: Wire<S>>(&mut self, cx: &mut Context<'_>, error: &Error) {
-        if Self::tells_unsigned(error) {
-            self.send_last_alert::<W>(cx);
-        }
-    }
 
-    fn poll_handshake<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Held>> {
-        for _ in 0..crate::tls::limits::ASYNC_POLL_BUDGET {
-            let step = match self.conn.drive() {
-                Ok(Step::WantSigner(readiness)) => {
-                    return Poll::Ready(Ok(Held::Signer(readiness)));
-                }
-                Ok(step) => step,
-                Err(error) => {
-                    self.tell_unsigned::<W>(cx, &error);
-                    return Poll::Ready(Err(invalid(error)));
-                }
-            };
-            // On a small duplex transport both writes can be pending.
-            // CCS and post-handshake tickets can cross other flights.
-            match self.drain_wire::<W>(cx) {
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) if matches!(step, Step::Complete) => {
-                    return Poll::Ready(Ok(Held::Done));
-                }
-                Poll::Ready(Ok(())) if matches!(step, Step::WantWrite) => continue,
-                // The peer has closed, so reading cannot help; only the
-                // pending write can still make progress. Returning Pending
-                // is sound because `drain_wire` returned Pending from the
-                // transport's write or flush, which registered the waker.
-                Poll::Pending if self.conn.received_close_notify() => {
-                    return Poll::Pending;
-                }
-                _ => (),
-            }
-            ready!(self.receive_async::<W>(cx))?;
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-
-    /// The transport's part of [`poll_handshake`](Self::poll_handshake), with the same
-    /// rule: what cannot leave yet does not keep us from reading. The peer can be waiting
-    /// for just that, all the more if its verifier blocks as well.
+    /// Sends what is there, and reads once that is out or cannot leave yet: on a small
+    /// duplex transport both writes can be pending. CCS and post-handshake tickets can
+    /// cross other flights, and the peer can be waiting for just that, all the more if its
+    /// verifier blocks as well.
     fn poll_input<W: Wire<S>>(
         &mut self,
         cx: &mut Context<'_>,
         step: &Step,
+        storage: &mut Vec<u8>,
     ) -> Poll<io::Result<Next>> {
         match self.drain_wire::<W>(cx) {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -273,62 +373,17 @@ impl<S> TlsStream<S> {
             Poll::Ready(Ok(())) if !matches!(step, Step::WantRead) => {
                 return Poll::Ready(Ok(Next::Again));
             }
+            // The peer has closed, so reading cannot help; only the
+            // pending write can still make progress. Returning Pending
+            // is sound because `drain_wire` returned Pending from the
+            // transport's write or flush, which registered the waker.
             Poll::Pending if self.conn.received_close_notify() => return Poll::Pending,
             _ => (),
         }
-        let mut storage = alloc::vec![0; self.read_size()];
-        let result = ready!(read_some::<S, W>(&mut self.io, cx, &mut storage));
-        let input = self.heard(result)?;
-        storage.truncate(input);
-        Poll::Ready(Ok(Next::Input(storage)))
-    }
-
-    async fn handshake_off_thread<W: Wire<S>>(mut self) -> io::Result<Self> {
-        let mut signer = SignerWaits::default();
-        let worker = Worker::new()?;
-        loop {
-            let step = match self.conn.drive() {
-                Ok(Step::WantSigner(readiness)) => match signer.wait(readiness).await {
-                    Ok(()) => continue,
-                    Err(error) => Err(self.signer_lost(error)),
-                },
-                step => step,
-            };
-            let step = match step {
-                Ok(step) => step,
-                Err(error) => return Err(self.unsigned_async::<W>(error).await),
-            };
-            let input = match poll_fn(|cx| self.poll_input::<W>(cx, &step)).await {
-                Ok(Next::Done) => return Ok(self),
-                Ok(Next::Again) => continue,
-                Ok(Next::Input(input)) => input,
-                Err(error) => return Err(self.never_opened(error)),
-            };
-            if input.is_empty() {
-                self.feed(&input)?;
-                continue;
-            }
-            self.hear(input.len())?;
-            // The session goes to the thread and comes back. Cancelling the
-            // future drops the stream and, once the check ends, the session.
-            let conn = self.conn;
-            let (conn, result) = worker
-                .run(move || {
-                    let mut conn = conn;
-                    let result = conn.feed(&input).map(|_| ());
-                    (conn, result)
-                })
-                .await?;
-            self.conn = conn;
-            if let Err(e) = self.fed(|_| result) {
-                poll_fn(|cx| {
-                    self.send_last_alert::<W>(cx);
-                    Poll::Ready(())
-                })
-                .await;
-                return Err(e);
-            }
-        }
+        storage.resize(self.read_size(), 0);
+        let result = ready!(read_some::<S, W>(&mut self.io, cx, storage));
+        storage.truncate(self.heard(result)?);
+        Poll::Ready(Ok(Next::Input))
     }
 
     // Keep the ciphertext and cursor across Pending, including when the
@@ -512,10 +567,24 @@ impl<S> TlsStream<S> {
         self.waiting.retried = false;
         let usable = !self.output.is_set();
         let result = self.feed(&storage[..n]);
-        if result.is_err() && usable {
+        if usable && matches!(&result, Err(error) if Self::tells_peer(error)) {
             self.send_last_alert::<W>(cx);
         }
         Poll::Ready(result)
+    }
+
+    /// Has the asynchronous reads give the end as soon as the peer's close_notify has
+    /// come and its data is read. Before TLS 1.3 they give it only once our answer to
+    /// that is out, for which the peer has to go on reading.
+    ///
+    /// The answer is still offered to the transport once. What that does not take goes out
+    /// with the next flush or shutdown, so from here on the caller has to shut the stream
+    /// down if the peer is to have it. A peer that waits for it otherwise sees its
+    /// connection cut off, though all its data was taken.
+    ///
+    /// It makes no difference to the blocking reads, which try once in any case.
+    pub fn end_before_answer(&mut self) {
+        self.end_first = true;
     }
 
     /// Hand decrypted bytes to `put`, which says how many it took. Ready
@@ -547,9 +616,10 @@ impl<S> TlsStream<S> {
                 // may poll the stream again after its end, and the peer waits
                 // for the answer. If it cannot be sent, that is the peer's
                 // loss, and the stream ended either way.
-                if blocked {
+                if blocked && !self.end_first {
                     return Poll::Pending;
                 }
+                self.answering = false;
                 return Poll::Ready(Ok(()));
             }
             if self.fill()? {

@@ -7,10 +7,6 @@ fn client_reports_entropy_failure_during_key_generation() {
 
     struct Unavailable;
     impl EntropySource for Unavailable {
-        fn fill(&self, _: &mut [u8]) {
-            panic!("handshake called the infallible entropy API");
-        }
-
         fn try_fill(&self, _: &mut [u8]) -> Result<(), RngError> {
             Err(RngError::Unavailable)
         }
@@ -51,9 +47,6 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
         fail_at_seeds: bool,
     }
     impl EntropySource for Script {
-        fn fill(&self, _: &mut [u8]) {
-            panic!("expected fallible entropy");
-        }
         fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
             match self.draws.fetch_add(1, Ordering::Relaxed) {
                 0 => assert_eq!(dest.len(), 48), // P-384 scalar
@@ -129,10 +122,6 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
 fn server_drives_handshake_from_injected_entropy_source() {
     struct DrbgSource(std::sync::Mutex<HmacDrbg<Sha256>>);
     impl EntropySource for DrbgSource {
-        fn fill(&self, dest: &mut [u8]) {
-            self.try_fill(dest).unwrap();
-        }
-
         #[expect(
             clippy::unwrap_in_result,
             reason = "a poisoned lock is a bug of the test"

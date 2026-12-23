@@ -1,12 +1,18 @@
-use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK};
-use crate::tls::{Connection, Error, Step};
+use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK, SIGNER_LISTEN_BYTES};
+use crate::tls::{Connection, Error, Readiness, Step};
 use alloc::vec::Vec;
-use core::fmt;
-use std::io::{self, ErrorKind, Read, Write};
+use core::{fmt, time::Duration};
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    time::Instant,
+};
 
 mod failure;
 pub use failure::transport_error;
 use failure::{Failure, Latch, unmistaken};
+mod signing;
+use signing::Backoff;
+pub use signing::{Awaited, SignerWait};
 
 pub(crate) fn invalid(e: Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, e)
@@ -80,6 +86,18 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// the stream has failed in both directions. What was decrypted before is still
 /// handed out, and an end that the peer had said by then is still the end.
 ///
+/// # The end of the stream
+///
+/// A read gives the end once the peer's close_notify has come and its data is read.
+/// Before TLS 1.3 the peer is owed one of ours then. A blocking read tries to send it, for
+/// as long as the transport's write takes, and gives the end even if that fails. An asynchronous read gives the end only once the answer
+/// is out, since many callers drop the stream there: if the peer goes on with its
+/// connection and takes nothing any more, that is not before its connection ends.
+#[cfg_attr(
+    any(feature = "tokio", feature = "futures-io"),
+    doc = "[`end_before_answer`](Self::end_before_answer) is for those who have to know at once."
+)]
+///
 /// # Two tasks
 ///
 /// One task can read an asynchronous stream while another one writes, each with a
@@ -116,6 +134,9 @@ pub struct TlsStream<S> {
     wire: WireQueue,
     /// The transport took ciphertext and has not flushed it.
     flush_owed: bool,
+    /// The end does not wait for the answer to it.
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    end_first: bool,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     ending: asynchronous::Ending,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -190,6 +211,8 @@ impl<S> TlsStream<S> {
             quiet: 0,
             wire: WireQueue::default(),
             flush_owed: false,
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            end_first: false,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             ending: asynchronous::Ending::Open,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -308,6 +331,26 @@ impl<S> TlsStream<S> {
             Ok(_) => Ok(()),
             Err(error) => Err(self.fail(ErrorKind::InvalidData, error)),
         }
+    }
+    /// Input that is not charged to the quiet limit.
+    fn take_in(&mut self, input: &[u8]) -> io::Result<()> {
+        if input.is_empty() {
+            return self.feed(input);
+        }
+        self.fed(|conn| conn.feed(input))
+    }
+    /// Whether to read what the peer sends while a signer works. It can give up
+    /// meanwhile, and then nobody needs the signature any more.
+    fn listens(&self) -> bool {
+        self.conn.wire_received() < SIGNER_LISTEN_BYTES
+    }
+    /// Whether the peer is told of `error`, which came of its input. If it was told
+    /// of already or is no doing of TLS's, what is queued is only what was
+    /// to go on, such as a flight that waits for its signature.
+    fn tells_peer(error: &io::Error) -> bool {
+        Error::of(error).is_some_and(|error| {
+            error.peer_alert().is_none() && !matches!(error, Error::Truncated | Error::QuietLimit)
+        })
     }
     /// Nobody can wait for the signer, so there will be no signature. That is not
     /// the transport's doing, whose errors a caller may take for a timeout.
@@ -452,23 +495,9 @@ impl<S> TlsStream<S> {
     }
 }
 
-/// Waits for a signer that reports no readiness handle, so the handshake can
-/// only ask again. Backs off from a short first pause so that a fast device
-/// is not slowed down and a slow one (a remote HSM) does not cost a core.
-#[derive(Default)]
-pub(crate) struct SignerWait {
-    next: core::time::Duration,
-}
+/// Waits for a signer and for input: see [`TlsStream::new_awaiting`].
+type Wait<'a, S> = dyn FnMut(&mut S, &SignerWait<'_>, &mut [u8]) -> io::Result<Awaited> + 'a;
 
-impl SignerWait {
-    const FIRST: core::time::Duration = core::time::Duration::from_micros(50);
-    const LONGEST: core::time::Duration = core::time::Duration::from_millis(10);
-
-    pub(crate) fn pause(&mut self) -> core::time::Duration {
-        self.next = (self.next * 2).clamp(Self::FIRST, Self::LONGEST);
-        self.next
-    }
-}
 impl<S: Read + Write> TlsStream<S> {
     /// Complete the handshake, flushing all flights before returning.
     ///
@@ -480,29 +509,116 @@ impl<S: Read + Write> TlsStream<S> {
     /// I/O error and ends the handshake. The timeouts of a socket bound each
     /// read and write by itself, and start over after a signal. Callers with an overall budget, such
     /// as the HTTP connectors, use the asynchronous stream instead.
+    ///
+    /// Nothing bounds the wait for a signer outside of this process, nor does it end if the
+    /// peer gives up: that takes [`new_awaiting`](Self::new_awaiting).
     pub fn new(io: S, conn: Connection) -> io::Result<Self> {
+        Self::new_awaiting(io, conn, |_, signer, _| {
+            let signer = match signer {
+                SignerWait::Descriptor(readiness) => readiness.wait(),
+                SignerWait::Pause(length) => {
+                    std::thread::sleep(*length);
+                    Ok(())
+                }
+            };
+            Ok(Awaited {
+                signer: Some(signer),
+                input: None,
+            })
+        })
+    }
+
+    /// [`new`](Self::new) for a signer that can take its time, such as a device whose owner
+    /// has to touch it. While it works, `wait` is called with the transport to wait for it
+    /// and for the peer at once.
+    ///
+    /// The buffer is for input. If a read of the transport would not wait, `wait` reads
+    /// into it and says how much, and the handshake ends if the peer has given up. The
+    /// operation of the signer is dropped then. A peer that sends much before it has our
+    /// signature is not listened to for ever: with an empty buffer nothing is to be read,
+    /// and only the signer is waited for.
+    ///
+    /// `wait` alone knows what else ends the handshake, such as a deadline or a stop, and
+    /// has to look for that in every call. No timeout of the transport applies here. An
+    /// error of it ends the handshake as one of a read does. It may return early, with
+    /// nothing found.
+    ///
+    /// If both are there it can report both. A `wait` that reports one of them should not
+    /// prefer a signer whose descriptor is always ready.
+    pub fn new_awaiting(
+        io: S,
+        conn: Connection,
+        mut wait: impl FnMut(&mut S, &SignerWait<'_>, &mut [u8]) -> io::Result<Awaited>,
+    ) -> io::Result<Self> {
         let mut stream = Self::start(io, conn);
-        match stream.shake_hands() {
+        match stream.shake_hands(&mut wait) {
             Ok(()) => Ok(stream),
             Err(error) => Err(stream.never_opened(error)),
         }
     }
-    fn shake_hands(&mut self) -> io::Result<()> {
-        let mut signer = SignerWait::default();
+    fn shake_hands(&mut self, wait: &mut Wait<'_, S>) -> io::Result<()> {
+        let mut backoff = Backoff::default();
         loop {
             let step = match self.conn.drive() {
-                Ok(Step::WantSigner(Some(r))) => match r.wait() {
-                    Ok(()) => continue,
-                    Err(error) => Err(self.signer_lost(error)),
-                },
+                Ok(Step::WantSigner(readiness)) => {
+                    match self.await_signer(readiness.as_ref(), &mut backoff, wait)? {
+                        Ok(()) => continue,
+                        Err(error) => Err(self.signer_lost(error)),
+                    }
+                }
                 step => step,
             };
             match step {
                 Ok(Step::WantRead) => self.receive()?,
                 Ok(Step::WantWrite) => self.push()?,
-                Ok(Step::WantSigner(_)) => std::thread::sleep(signer.pause()),
+                Ok(Step::WantSigner(_)) => {}
                 Ok(Step::Complete) => return self.push(),
                 Err(error) => return Err(self.unsigned(error)),
+            }
+        }
+    }
+    /// Waits until the signer can go on, or for the error of not being able to. Fails
+    /// if the handshake is over first.
+    fn await_signer(
+        &mut self,
+        readiness: Option<&Readiness>,
+        backoff: &mut Backoff,
+        wait: &mut Wait<'_, S>,
+    ) -> io::Result<io::Result<()>> {
+        let mut storage = [0; DRIVER_READ_CHUNK];
+        // Input ends a wait early, and is no reason to ask the signer again.
+        let until = match readiness {
+            Some(_) => None,
+            None => Some(Instant::now() + backoff.pause()),
+        };
+        loop {
+            let signer = match (readiness, until) {
+                (Some(readiness), _) => SignerWait::Descriptor(readiness),
+                (None, until) => SignerWait::Pause(until.map_or(Duration::ZERO, |until| {
+                    until.saturating_duration_since(Instant::now())
+                })),
+            };
+            let room = if self.listens() { storage.len() } else { 0 };
+            let awaited = match wait(&mut self.io, &signer, &mut storage[..room]) {
+                Ok(awaited) => awaited,
+                // It has not looked yet whether the handshake may go on.
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return self.heard(Err(error)).map(|_| Ok(())),
+            };
+            if let Some(n) = awaited.input.filter(|_| room > 0) {
+                let Some(input) = storage[..room].get(..n) else {
+                    let error = "more input than the buffer holds";
+                    return Err(io::Error::new(ErrorKind::InvalidInput, error));
+                };
+                let taken = self.take_in(input);
+                self.tell_of(&taken);
+                taken?;
+            }
+            if let Some(signer) = awaited.signer {
+                return Ok(signer);
+            }
+            if until.is_some_and(|until| until <= Instant::now()) {
+                return Ok(Ok(()));
             }
         }
     }
@@ -581,11 +697,15 @@ impl<S: Read + Write> TlsStream<S> {
         let n = self.heard(result)?;
         let usable = !self.output.is_set();
         let result = self.feed(&buf[..n]);
-        // The engine may have queued a fatal alert.
-        if result.is_err() && usable {
-            self.tell_peer();
+        if usable {
+            self.tell_of(&result);
         }
         result
+    }
+    fn tell_of(&mut self, result: &io::Result<()>) {
+        if matches!(result, Err(error) if Self::tells_peer(error)) {
+            self.tell_peer();
+        }
     }
     /// Shut down the write side. Reading remaining peer records is still
     /// possible, also if the goodbye cannot be delivered. After a

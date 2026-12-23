@@ -8,10 +8,18 @@ for either driver. With the optional `tokio` feature, upgrade an existing
 `TlsStream::new_async(transport, connection).await?`. For STARTTLS, finish
 the cleartext exchange first. Pass through any buffered TLS bytes in order.
 Apply the application deadline to the entire upgrade. If the upgrade fails
-or is cancelled, discard the transport. An external signer's readiness
-descriptor is waited on by either driver: the asynchronous one waits on a
-thread of the handshake's own, which a cancelled handshake releases within
-one poll slice.
+or is cancelled, discard the transport.
+
+While an external signer works, the asynchronous driver listens to the peer as well. A
+fatal alert or the end of the connection ends the handshake and drops the operation of the signer,
+so that nobody is asked for a signature that no one wants. A read that is pending must not
+keep the transport from writing. The signer's readiness descriptor is waited on by a
+thread of the handshake's own, which a cancelled handshake releases within one poll slice.
+`TlsStream::new` waits for the signer alone, with no regard to the peer or to any timeout. On a
+thread `TlsStream::new_awaiting` does better: the caller waits for both, with a deadline if there
+is one. Either driver stops listening once the session has taken in 512 KiB, since a TLS 1.3 server
+may send data by then that nobody can read yet. An end behind that is not heard.
+A close_notify counts as giving up as well, a mere `user_canceled` of a server does not, although it ends one direction alone.
 
 Use `AsyncWriteExt::flush` before waiting for a response and
 `AsyncWriteExt::shutdown` for orderly closure. The blocking equivalents
@@ -19,7 +27,10 @@ are `Write::flush` and `TlsStream::close`. The drivers treat transport EOF
 without close_notify as truncation. TLS 1.3 allows the two write sides to
 close independently. Before that a reader that reaches the end owes the peer a
 close_notify: the asynchronous one returns the end once it is out, the blocking
-one tries once and leaves the rest to the next call.
+one tries once and leaves the rest to the next call. A peer that takes nothing any more
+so keeps an asynchronous reader waiting for as long as its connection lasts. After
+`TlsStream::end_before_answer` that reader tries once too, and the caller has to shut the
+stream down if the peer is to have the answer.
 
 A write that returns a count has handed that many bytes to the session,
 even when pushing their records to the transport then failed: the peer may
@@ -255,7 +266,7 @@ the same. A second request may not follow before an update of the peer
 ([RFC 9846 section 4.7.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3)),
 so until then the call changes this side's key alone. Both roles answer a request
 at once, a client not before its own Finished, and further ones, if they sent no application data since, right before
-the next data they send. After its own close_notify, or its last possible update, a side
+the next data they send. So does a client whose Finished waited for a signature, with the first one too. After its own close_notify, or its last possible update, a side
 follows without an answer. So there is no telling when a silent peer follows.
 
 ## Extended Master Secret

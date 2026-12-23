@@ -103,6 +103,10 @@ pub(super) trait SessionEngine: Send {
     fn insist_on_key_update(&mut self) -> Result<(), Error> {
         Err(Error::InappropriateState)
     }
+    #[cfg(test)]
+    fn send_early(&mut self, _: &[u8]) -> Result<(), Error> {
+        Err(Error::InappropriateState)
+    }
     /// A version selector that has decided hands over the engine it built;
     /// the facade swaps it in, so nothing dispatches twice afterwards.
     /// Asked after every feed, failed ones included: the engine owns the
@@ -256,6 +260,11 @@ impl SessionEngine for ServerConnection<ConfigRng> {
     #[cfg(test)]
     fn insist_on_key_update(&mut self) -> Result<(), Error> {
         self.emit_key_update_for_test()
+    }
+    #[cfg(test)]
+    fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.emit_unfragmented_application_data_for_test(data);
+        Ok(())
     }
 }
 

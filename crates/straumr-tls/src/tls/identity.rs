@@ -246,6 +246,14 @@ impl Identity {
         }
     }
 
+    /// Fails if a caller has to sign by hand.
+    pub(super) fn check_automatic(&self) -> Result<(), ConfigError> {
+        if self.signer.is_none() && self.is_external() {
+            return Err(ConfigError::ManualSigner);
+        }
+        Ok(())
+    }
+
     pub(crate) fn key(&self) -> &SigningKey {
         &self.key
     }

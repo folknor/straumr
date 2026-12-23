@@ -2175,9 +2175,6 @@ fn mldsa_signing_entropy_is_fallible_on_either_side() {
     use core::sync::atomic::{AtomicUsize, Ordering};
     struct FailOnSignature(AtomicUsize);
     impl EntropySource for FailOnSignature {
-        fn fill(&self, _: &mut [u8]) {
-            panic!("expected fallible entropy");
-        }
         fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
             // The client draws scalar, seeds, random. The server draws
             // random, scalar and encapsulation randomness. Signing follows.

@@ -45,7 +45,13 @@ use straumr_http_core::BodyLength;
 ///
 /// A connection that ends over this reports [`Cancelled::PeerDisconnected`]. A
 /// read of the request body, or a write, that fails because the client has left
-/// says so itself, as it does without this.
+/// says so itself, as it does without this. A TLS 1.2 client that has said goodbye gets
+/// its answer to that if there is room for it at once.
+///
+#[cfg_attr(
+    all(feature = "tls", feature = "tokio"),
+    doc = "A [`TlsStream`](straumr_tls::TlsStream) of your own, from the hook of [`tcp_with`](super::runtime::Server::tcp_with) or for [`serve_connection`](super::runtime::serve_connection), needs [`end_before_answer`](straumr_tls::TlsStream::end_before_answer). Without it a TLS 1.2 client that reads nothing any more is seen leaving only when its connection ends."
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OnDisconnect {
     /// Nothing. The server finds out when it next has something to send.

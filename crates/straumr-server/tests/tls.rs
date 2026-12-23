@@ -427,6 +427,167 @@ fn a_local_signer_serves_every_listener() {
     }
 }
 
+/// A key in a device, which signs after a while or never.
+struct Device {
+    key: straumr_tls::tls::LocalSigner,
+    signs: bool,
+    /// It has something to wait on. Otherwise it is asked now and then.
+    #[cfg_attr(not(unix), expect(dead_code))]
+    descriptor: bool,
+    /// Told when it is asked, and when nobody wants the signature any more.
+    said: mpsc::Sender<bool>,
+}
+struct Signing {
+    signature: Option<Box<dyn straumr_tls::tls::SignOp>>,
+    at: Option<Instant>,
+    #[cfg(unix)]
+    ends: Option<(straumr_tls::tls::Readiness, std::os::unix::net::UnixStream)>,
+    said: mpsc::Sender<bool>,
+}
+/// A descriptor and the device's end of it.
+#[cfg(unix)]
+fn ready_after(
+    wait: Option<Duration>,
+) -> (straumr_tls::tls::Readiness, std::os::unix::net::UnixStream) {
+    let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+    if let Some(wait) = wait {
+        let mut device = far.try_clone().unwrap();
+        thread::spawn(move || {
+            thread::sleep(wait);
+            device.write_all(b"x")
+        });
+    }
+    (straumr_tls::tls::Readiness::new(near.into()), far)
+}
+impl straumr_tls::tls::HandshakeSigner for Device {
+    fn schemes(&self) -> Vec<straumr_tls::signature_registry::SignatureScheme> {
+        self.key.schemes()
+    }
+    fn start_sign(
+        &self,
+        scheme: straumr_tls::signature_registry::SignatureScheme,
+        message: &[u8],
+        entropy: &dyn straumr_tls::tls::EntropySource,
+    ) -> Result<Box<dyn straumr_tls::tls::SignOp>, straumr_tls::tls::Error> {
+        let signature = Some(self.key.start_sign(scheme, message, entropy)?);
+        let wait = Duration::from_millis(120);
+        #[cfg(unix)]
+        let ends = self
+            .descriptor
+            .then(|| ready_after(self.signs.then_some(wait)));
+        let _heard = self.said.send(true);
+        Ok(Box::new(Signing {
+            signature,
+            at: self.signs.then(|| Instant::now() + wait),
+            #[cfg(unix)]
+            ends,
+            said: self.said.clone(),
+        }))
+    }
+}
+impl straumr_tls::tls::SignOp for Signing {
+    fn resume(&mut self) -> Result<straumr_tls::tls::SignProgress, straumr_tls::tls::Error> {
+        match self.at {
+            Some(at) if at <= Instant::now() => self.signature.as_mut().unwrap().resume(),
+            _ => Ok(straumr_tls::tls::SignProgress::Pending),
+        }
+    }
+    #[cfg(unix)]
+    fn readiness(&self) -> Option<straumr_tls::tls::Readiness> {
+        self.ends.as_ref().map(|(near, _)| near.clone())
+    }
+}
+impl Drop for Signing {
+    fn drop(&mut self) {
+        let _heard = self.said.send(false);
+    }
+}
+
+/// An acceptor whose key is in a device, and what its clients have to trust.
+fn with_device(signs: bool, descriptor: bool) -> (Acceptor, Identity, mpsc::Receiver<bool>) {
+    use straumr_tls::x509::{Certificate, Time, Validity};
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2044, 1, 1, 0, 0, 0),
+    );
+    let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+    let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
+    let (said, heard) = mpsc::channel();
+    let device = Device {
+        key: straumr_tls::tls::LocalSigner::new(SigningKey::Ecdsa(key)),
+        signs,
+        descriptor,
+        said,
+    };
+    let chain = vec![leaf.to_der().to_vec()];
+    let own = straumr_tls::tls::Identity::with_signer(chain, std::sync::Arc::new(device));
+    let config = ServerConfig::builder(ServerPolicy::public(), own.unwrap());
+    let acceptor = Acceptor::with_config(&config.build().unwrap()).unwrap();
+    (acceptor, id, heard)
+}
+
+#[test]
+fn a_device_signs_on_every_listener() {
+    for kind in ALL {
+        for descriptor in [false, true] {
+            let (acceptor, id, _heard) = with_device(true, descriptor);
+            let server = start(kind, acceptor, TIME, 8);
+            ask(&mut connect(server.addr, trust(&id)).unwrap());
+            server.finish();
+        }
+    }
+}
+
+/// Nobody touches the device. It is left alone, and the place is free, as soon as the client
+/// leaves, the time is up or the server stops.
+#[test]
+fn a_device_that_does_not_sign_holds_no_listener() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Over {
+        Fin,
+        Alert,
+        Time,
+        Stop,
+    }
+    for kind in ALL {
+        for descriptor in [false, true] {
+            for over in [Over::Fin, Over::Alert, Over::Time, Over::Stop] {
+                let (acceptor, id, heard) = with_device(false, descriptor);
+                let budget = match over {
+                    Over::Time => Duration::from_millis(300),
+                    _ => Duration::from_secs(60),
+                };
+                let server = start(kind, acceptor, budget, 1);
+                let mut peer = tcp(server.addr);
+                let mut client = Connection::client(&trust(&id).build().unwrap()).unwrap();
+                peer.write_all(&client.pop().unwrap()).unwrap();
+                assert!(heard.recv_timeout(TIME).unwrap());
+                let since = Instant::now();
+                let mut server = Some(server);
+                match over {
+                    Over::Fin => peer.shutdown(std::net::Shutdown::Write).unwrap(),
+                    Over::Alert => peer.write_all(&[21, 3, 3, 0, 2, 2, 40]).unwrap(),
+                    Over::Time => {}
+                    Over::Stop => (server.as_ref().unwrap().stop)(),
+                }
+                let what = format!("{kind:?} {descriptor} {over:?}");
+                let left = heard.recv_timeout(TIME);
+                assert_eq!(left, Ok(false), "{what}");
+                assert!(since.elapsed() < Duration::from_secs(2), "{what}");
+                if over != Over::Stop {
+                    // The only place is another client's now.
+                    let mut next = tcp(server.as_ref().unwrap().addr);
+                    let mut client = Connection::client(&trust(&id).build().unwrap()).unwrap();
+                    next.write_all(&client.pop().unwrap()).unwrap();
+                    assert!(heard.recv_timeout(TIME).unwrap(), "{what}");
+                    drop(next);
+                }
+                server.take().unwrap().finish();
+            }
+        }
+    }
+}
+
 #[test]
 fn swap_affects_only_later_handshakes() {
     for kind in ALL {

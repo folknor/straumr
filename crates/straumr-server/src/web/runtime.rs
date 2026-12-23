@@ -947,7 +947,9 @@ impl Server {
             .await
     }
     /// HTTPS with upgrades. The callback owns the TLS stream and ends it with
-    /// `AsyncWriteExt::shutdown`, or through its WebSocket.
+    /// `AsyncWriteExt::shutdown`, or through its WebSocket. That also answers a
+    /// client that has said goodbye:
+    /// [`end_before_answer`](straumr_tls::TlsStream::end_before_answer) is set.
     #[cfg(feature = "tls")]
     pub async fn tls_with<U, G>(
         self,
@@ -982,7 +984,9 @@ impl Server {
                 let acceptor = acceptor.clone();
                 async move {
                     let opening = async { acceptor.accept_async(s).await.map_err(Failed::wire) };
-                    let (stream, info) = handshake.within(opening).await?;
+                    let (mut stream, info) = handshake.within(opening).await?;
+                    // A client that has left is to be heard of at once.
+                    stream.end_before_answer();
                     Ok(Ready {
                         stream,
                         tls: Some(info),

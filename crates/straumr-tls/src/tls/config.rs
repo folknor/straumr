@@ -414,10 +414,8 @@ impl ClientConfig {
     /// whoever dials for one asks this first.
     pub fn check_automatic_signing(&self) -> Result<(), ConfigError> {
         match &self.settings.identity {
-            Some(identity) if identity.signer().is_none() && identity.is_external() => {
-                Err(ConfigError::ManualSigner)
-            }
-            _ => Ok(()),
+            Some(identity) => identity.check_automatic(),
+            None => Ok(()),
         }
     }
 
@@ -492,6 +490,14 @@ impl ServerConfig {
     /// Who the server is.
     pub fn identity(&self) -> &Identity {
         &self.settings.identity
+    }
+
+    /// Fails with [`ConfigError::ManualSigner`] if somebody has to answer
+    /// [`Connection::signature_request`](super::Connection::signature_request) by hand in
+    /// every TLS 1.3 handshake. A [`TlsStream`](crate::TlsStream) does not, so whoever
+    /// accepts for one asks this first.
+    pub fn check_automatic_signing(&self) -> Result<(), ConfigError> {
+        self.settings.identity.check_automatic()
     }
 
     /// The configured ALPN protocols, in preference order. An empty list
@@ -740,28 +746,26 @@ impl<'a> PeerCertificates<'a> {
 /// `rng` of the builders.
 ///
 /// Implementations MUST be cryptographically secure - the bytes seed keys,
-/// nonces, and signature salts. `fill` takes `&self` (not `&mut self`) so one
-/// source can be shared across connections behind an `Arc`; the implementation
-/// owns any interior synchronization. A successful draw fills the entire buffer.
+/// nonces, and signature salts. There is one way to draw, and it can fail, so a
+/// source that fails has to say so. It takes `&self` (not `&mut self`) so one
+/// source can be shared across connections behind an `Arc`.
 pub trait EntropySource: Send + Sync {
-    /// Fills `dest` entirely with cryptographically secure random bytes.
-    fn fill(&self, dest: &mut [u8]);
-
-    /// Fills the whole buffer or reports failure.
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
-        self.fill(dest);
-        Ok(())
-    }
+    /// Fills all of `dest` with cryptographically secure random bytes.
+    ///
+    /// An implementation returns `Ok` only once every byte is written. If it
+    /// cannot do that, it returns an error, and does not panic or pass off
+    /// other bytes as random. After an error `dest` can hold anything, and the
+    /// caller discards it.
+    ///
+    /// Calls can come from several threads at once. The implementation owns
+    /// any synchronization that its source needs.
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError>;
 }
 
 /// Adapts the platform RNG for shared use by endpoints.
 #[cfg(any(unix, windows, // wasm: matches the targets for which `rng::OsRng` is defined.
         all(target_arch = "wasm32", target_os = "unknown")))]
 impl EntropySource for crate::rng::OsRng {
-    fn fill(&self, dest: &mut [u8]) {
-        self.try_fill(dest).expect("OS entropy failed");
-    }
-
     fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
         use crate::rng::RngCore;
         // `OsRng` is a stateless ZST; a fresh value is equivalent.

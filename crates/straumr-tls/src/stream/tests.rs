@@ -7,10 +7,13 @@ use crate::{
         RootCertStore, ServerConfig, ServerPolicy, SignOp, SignProgress, SignerFailure, SigningKey,
         VerifierError,
     },
-    x509::{Certificate, Time, Validity},
+    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
 use alloc::{boxed::Box, collections::VecDeque, rc::Rc, sync::Arc};
-use core::cell::RefCell;
+use core::{
+    cell::RefCell,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::{format, string::ToString, vec};
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
@@ -84,6 +87,13 @@ impl Pipe {
     }
     fn say(&mut self, data: &[u8]) {
         self.peer.send(data).unwrap();
+        self.collect();
+    }
+    /// The peer is a server that does not wait for the client's Finished.
+    fn go_on(&mut self) {
+        for _ in 0..EARLY / 16384 {
+            self.peer.send_early(&[7; 16384]).unwrap();
+        }
         self.collect();
     }
     fn collect(&mut self) {
@@ -202,15 +212,50 @@ enum Fault {
     Wrong,
     /// The caller has to sign and does not.
     Manual,
+    /// It does nothing before it is told to go on, and then signs well.
+    Waits,
 }
 
 struct Device {
     key: LocalSigner,
     fault: Fault,
+    watch: Arc<Watch>,
+}
+/// What a device is told, and what is known about it.
+#[derive(Default)]
+struct Watch {
+    go: AtomicBool,
+    resumed: AtomicUsize,
+    dropped: AtomicUsize,
+    /// Never ready, so that no timer runs while it is waited for.
+    #[cfg(unix)]
+    idle: Option<(Readiness, std::os::unix::net::UnixStream)>,
+}
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+impl Watch {
+    #[cfg(unix)]
+    fn idle() -> Self {
+        let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+        Self {
+            idle: Some((Readiness::new(near.into()), far)),
+            ..Self::default()
+        }
+    }
+    #[cfg(not(unix))]
+    fn idle() -> Self {
+        Self::default()
+    }
 }
 struct Asked {
     fault: Fault,
     waited: bool,
+    signed: Option<Box<dyn SignOp>>,
+    watch: Arc<Watch>,
+}
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.watch.dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 impl HandshakeSigner for Device {
     fn schemes(&self) -> Vec<SignatureScheme> {
@@ -218,18 +263,31 @@ impl HandshakeSigner for Device {
     }
     fn start_sign(
         &self,
-        _: SignatureScheme,
-        _: &[u8],
-        _: &dyn EntropySource,
+        scheme: SignatureScheme,
+        message: &[u8],
+        entropy: &dyn EntropySource,
     ) -> Result<Box<dyn SignOp>, Error> {
         Ok(Box::new(Asked {
             fault: self.fault,
             waited: false,
+            signed: Some(self.key.start_sign(scheme, message, entropy)?),
+            watch: Arc::clone(&self.watch),
         }))
     }
 }
 impl SignOp for Asked {
+    #[cfg(unix)]
+    fn readiness(&self) -> Option<Readiness> {
+        self.watch.idle.as_ref().map(|(near, _)| near.clone())
+    }
     fn resume(&mut self) -> Result<SignProgress, Error> {
+        self.watch.resumed.fetch_add(1, Ordering::Relaxed);
+        if self.fault == Fault::Waits {
+            return match self.watch.go.load(Ordering::Relaxed) {
+                true => self.signed.as_mut().unwrap().resume(),
+                false => Ok(SignProgress::Pending),
+            };
+        }
         if !core::mem::replace(&mut self.waited, true) {
             return Ok(SignProgress::Pending);
         }
@@ -256,11 +314,24 @@ impl CertificateVerifier for Anyone {
 /// anything, and a transport to its peer. A `blocks` verifier takes the end's handshake off
 /// the executor.
 fn unsigned(fault: Fault, at_server: bool, blocks: bool) -> (Connection, Pipe) {
+    watched(fault, at_server, blocks, &Arc::default())
+}
+fn watched(fault: Fault, at_server: bool, blocks: bool, watch: &Arc<Watch>) -> (Connection, Pipe) {
     let valid = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2045, 1, 1, 0, 0, 0),
     );
-    let (cert, key) = Certificate::loopback_server(&valid, &["localhost"]).unwrap();
+    // For either role.
+    let key = crate::test_util::p384_key(b"device");
+    let cert = Certificate::self_signed_general(
+        &CertSigner::Ecdsa(&key),
+        &DistinguishedName::common_name("localhost"),
+        &valid,
+        1,
+        false,
+        &["localhost"],
+    )
+    .unwrap();
     let chain = vec![cert.to_der().to_vec()];
     let good = Identity::new(chain.clone(), SigningKey::Ecdsa(key.clone())).unwrap();
     let key = LocalSigner::new(SigningKey::Ecdsa(key));
@@ -268,7 +339,15 @@ fn unsigned(fault: Fault, at_server: bool, blocks: bool) -> (Connection, Pipe) {
         let schemes = key.schemes();
         Identity::new(chain, SigningKey::External { schemes }).unwrap()
     } else {
-        Identity::with_signer(chain, Arc::new(Device { key, fault })).unwrap()
+        Identity::with_signer(
+            chain,
+            Arc::new(Device {
+                key,
+                fault,
+                watch: Arc::clone(watch),
+            }),
+        )
+        .unwrap()
     };
     let (own, other) = if at_server { (bad, good) } else { (good, bad) };
     let mut roots = RootCertStore::new();
@@ -359,6 +438,166 @@ fn ends_unsigned(handshake: Handshake, blocks: bool) {
 #[test]
 fn a_blocking_handshake_that_is_not_signed_says_so() {
     ends_unsigned(TlsStream::new, false);
+}
+
+/// How the peer goes away while the device takes its time, and what the handshake then
+/// says: that alert, or an error of this kind.
+type Leaving = (fn(&mut Pipe), Result<AlertDescription, (ErrorKind, bool)>);
+fn leavings() -> [Leaving; 3] {
+    [
+        (
+            // Not under any key if it is a client that has not heard of ours, for whose
+            // server that is no alert any more.
+            |pipe| {
+                let alert = AlertDescription::HandshakeFailure;
+                if pipe.peer.negotiated_version().is_some() {
+                    pipe.peer.abort_with_alert(alert).unwrap();
+                    pipe.collect();
+                } else {
+                    pipe.inbox.extend([21, 3, 3, 0, 2, 2, alert.as_u8()]);
+                }
+            },
+            Ok(AlertDescription::HandshakeFailure),
+        ),
+        (
+            |pipe| pipe.ended = true,
+            Err((ErrorKind::UnexpectedEof, true)),
+        ),
+        (
+            |pipe| pipe.silence = ErrorKind::ConnectionReset,
+            Err((ErrorKind::ConnectionReset, false)),
+        ),
+    ]
+}
+/// Nothing went out since `room` was there, and the device is left alone.
+fn nobody_signed(
+    error: &io::Error,
+    expected: Result<AlertDescription, (ErrorKind, bool)>,
+    watch: &Watch,
+    pipe: &Pipe,
+    room: usize,
+    at_server: bool,
+) {
+    let left = watch.dropped.load(Ordering::Relaxed);
+    if at_server && expected.is_ok() {
+        // See `leavings`.
+        assert_eq!(Error::of(error), Some(&Error::UnexpectedMessage));
+        assert_eq!(
+            (left, pipe.alert),
+            (1, Some(AlertDescription::UnexpectedMessage))
+        );
+        return;
+    }
+    match expected {
+        Ok(alert) => assert_eq!(Error::of(error).unwrap().peer_alert(), Some(alert)),
+        Err(seen) => assert_eq!((error.kind(), Error::of(error).is_some()), seen),
+    }
+    assert_eq!(left, 1, "{error}");
+    assert_eq!((pipe.room, pipe.alert), (room, None), "{error}");
+}
+
+/// Waits for nothing, and reads what is there.
+fn look(pipe: &mut Lent, signer: &SignerWait<'_>, buf: &mut [u8]) -> io::Result<Awaited> {
+    assert!(matches!(signer, SignerWait::Pause(_)));
+    let input = match pipe.read(buf) {
+        _ if buf.is_empty() => None,
+        Err(e) if e.kind() == ErrorKind::WouldBlock => None,
+        read => Some(read?),
+    };
+    Ok(Awaited {
+        signer: None,
+        input,
+    })
+}
+
+#[test]
+fn a_blocking_wait_for_a_signer_hears_the_peer_leave() {
+    for at_server in [true, false] {
+        for (leave, expected) in leavings() {
+            let watch = Arc::default();
+            let (conn, pipe) = watched(Fault::Waits, at_server, false, &watch);
+            let pipe = Lent(Rc::new(RefCell::new(pipe)));
+            let mut room = None;
+            let error = TlsStream::new_awaiting(pipe.clone(), conn, |pipe, signer, buf| {
+                if room.is_none() {
+                    room = Some(pipe.0.borrow().room);
+                    leave(&mut pipe.0.borrow_mut());
+                }
+                look(pipe, signer, buf)
+            });
+            let error = error.unwrap_err();
+            nobody_signed(
+                &error,
+                expected,
+                &watch,
+                &pipe.0.borrow(),
+                room.unwrap(),
+                at_server,
+            );
+        }
+    }
+}
+
+/// The caller's own reason to give up is the error of the handshake.
+#[test]
+fn a_blocking_wait_for_a_signer_can_be_given_up() {
+    let watch = Arc::default();
+    let (conn, pipe) = watched(Fault::Waits, false, false, &watch);
+    let error = TlsStream::new_awaiting(pipe, conn, |_, _, _| {
+        Err(io::Error::new(ErrorKind::TimedOut, "enough"))
+    });
+    let error = error.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "enough");
+    assert_eq!(watch.dropped.load(Ordering::Relaxed), 1);
+
+    let (conn, pipe) = unsigned(Fault::Waits, false, false);
+    let error = TlsStream::new_awaiting(pipe, conn, |_, _, _| {
+        Ok(Awaited {
+            signer: Some(Err(ErrorKind::TimedOut.into())),
+            input: None,
+        })
+    });
+    let error = error.unwrap_err();
+    assert!(matches!(Error::of(&error), Some(Error::SignerFailed(_))));
+}
+
+/// More than can be taken in before the handshake is done.
+const EARLY: usize = 3 << 20;
+
+/// A server that goes on while its client signs is held back by the transport. A byte at
+/// a time does not have the device asked again.
+#[test]
+fn what_comes_beside_a_signer_is_bounded() {
+    let watch: Arc<Watch> = Arc::default();
+    let (conn, pipe) = watched(Fault::Waits, false, false, &watch);
+    let (mut calls, mut pieces) = (0, 0);
+    let mut stream = TlsStream::new_awaiting(Lent(Rc::new(RefCell::new(pipe))), conn, {
+        |pipe, _, buf| {
+            if calls == 0 {
+                pipe.0.borrow_mut().go_on();
+            }
+            calls += 1;
+            if buf.is_empty() {
+                watch.go.store(true, Ordering::Relaxed);
+                return Ok(Awaited::signer());
+            }
+            // The first pause is over sooner or later.
+            pieces += 1;
+            let limit = if pieces < 100 { 1 } else { buf.len() };
+            let input = Some(pipe.read(&mut buf[..limit])?);
+            Ok(Awaited {
+                signer: None,
+                input,
+            })
+        }
+    })
+    .unwrap();
+    assert!(pieces > 100);
+    assert!(watch.resumed.load(Ordering::Relaxed) < pieces);
+    let mut data = vec![0; EARLY];
+    stream.read_exact(&mut data).unwrap();
+    assert!(data.iter().all(|byte| *byte == 7));
 }
 
 /// The peer takes only a part, or is gone. That is not what went wrong.
@@ -842,10 +1081,7 @@ fn an_end_that_was_told_does_not_wait_for_later_writes() {
 mod sides {
     use super::*;
     use crate::stream::asynchronous::Wire;
-    use core::{
-        sync::atomic::{AtomicUsize, Ordering},
-        task::{Context, Poll, Waker},
-    };
+    use core::task::{Context, Poll, Waker};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind, panic_any},
         task::Wake,
@@ -922,6 +1158,109 @@ mod sides {
         }
         for blocks in [false, true] {
             ends_unsigned(handshake, blocks);
+        }
+    }
+
+    /// Polls whenever it is woken until it is done, and has `meanwhile` look now and then.
+    fn finish<T>(shaking: impl Future<Output = T>, mut meanwhile: impl FnMut()) -> T {
+        let mut shaking = core::pin::pin!(shaking);
+        let task = Arc::new(Task(AtomicUsize::new(1)));
+        let waker = Waker::from(Arc::clone(&task));
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..10_000 {
+            if task.0.swap(0, Ordering::Relaxed) > 0
+                && let Poll::Ready(result) = shaking.as_mut().poll(&mut cx)
+            {
+                return result;
+            }
+            meanwhile();
+            std::thread::sleep(core::time::Duration::from_millis(1));
+        }
+        panic!("it goes on");
+    }
+
+    /// The transport tells whoever read last.
+    fn arrived(pipe: &Lent) {
+        let waker = pipe.0.borrow_mut().wakers[0].take();
+        waker.expect("nobody listens").wake();
+    }
+
+    #[test]
+    fn an_asynchronous_wait_for_a_signer_hears_the_peer_leave() {
+        for blocks in [false, true] {
+            for at_server in [true, false] {
+                for (leave, expected) in leavings() {
+                    let watch = Arc::new(Watch::idle());
+                    let (conn, pipe) = watched(Fault::Waits, at_server, blocks, &watch);
+                    let pipe = Lent(Rc::new(RefCell::new(pipe)));
+                    let mut room = None;
+                    let shaking = TlsStream::handshake::<Lone>(pipe.clone(), conn);
+                    let error = finish(shaking, || {
+                        // It has been asked, so the handshake waits for it. Only the
+                        // transport can wake that.
+                        if room.is_none() && watch.resumed.load(Ordering::Relaxed) > 0 {
+                            room = Some(pipe.0.borrow().room);
+                            leave(&mut pipe.0.borrow_mut());
+                            arrived(&pipe);
+                        }
+                    });
+                    let error = error.unwrap_err();
+                    nobody_signed(
+                        &error,
+                        expected,
+                        &watch,
+                        &pipe.0.borrow(),
+                        room.unwrap(),
+                        at_server,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_that_goes_on_is_held_back_until_the_client_has_signed() {
+        for blocks in [false, true] {
+            let watch: Arc<Watch> = Arc::default();
+            let (conn, pipe) = watched(Fault::Waits, false, blocks, &watch);
+            let pipe = Lent(Rc::new(RefCell::new(pipe)));
+            let shaking = TlsStream::handshake::<Lone>(pipe.clone(), conn);
+            let (mut all, mut left, mut still) = (0, 0, 0);
+            let mut s = finish(shaking, || {
+                if watch.resumed.load(Ordering::Relaxed) == 0 {
+                    return;
+                }
+                if all == 0 {
+                    pipe.0.borrow_mut().go_on();
+                    all = pipe.0.borrow().inbox.len();
+                    left = all;
+                    return arrived(&pipe);
+                }
+                let now = pipe.0.borrow().inbox.len();
+                still = if now == left { still + 1 } else { 0 };
+                left = now;
+                // The verifier's thread may take its time over any piece.
+                if all - left >= SIGNER_LISTEN_BYTES / 2 && still >= 50 {
+                    watch.go.store(true, Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+            let taken = all - left;
+            assert!(taken >= SIGNER_LISTEN_BYTES / 2, "{taken}");
+            assert!(taken <= SIGNER_LISTEN_BYTES + DRIVER_READ_CHUNK, "{taken}");
+            let mut got = 0;
+            let mut cx = Context::from_waker(Waker::noop());
+            for _ in 0..10_000 {
+                let read = s.poll_plain::<Lone>(&mut cx, |data| {
+                    got += data.len();
+                    data.len()
+                });
+                assert!(matches!(read, Poll::Ready(Ok(())) | Poll::Pending));
+                if got == EARLY {
+                    break;
+                }
+            }
+            assert_eq!(got, EARLY);
         }
     }
 
@@ -1226,6 +1565,46 @@ mod sides {
         room(&mut s, usize::MAX);
         assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
         assert!(!s.output_owed());
+    }
+
+    /// Whoever asks for that hears of the end although the peer takes nothing, and the
+    /// answer goes with the shutdown.
+    #[test]
+    fn an_end_can_be_told_before_the_answer_to_it() {
+        for written in [false, true] {
+            let (tasks, mut s) = (Tasks::new(), open(TLS12));
+            s.end_before_answer();
+            room(&mut s, 0);
+            if written {
+                assert!(tasks.write(&mut s, b"x").is_ready());
+                assert!(tasks.flush(&mut s).is_pending());
+            }
+            s.get_mut().say(b"!");
+            s.get_mut().peer.close().unwrap();
+            s.get_mut().collect();
+            assert!(tasks.read(&mut s).is_ready());
+            assert_eq!(tasks.woken().1, written, "no more can be written");
+            for _ in 0..2 {
+                assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+            }
+            assert!(s.output_owed());
+            if written {
+                assert!(tasks.flush(&mut s).is_pending());
+            }
+            tasks.woken();
+            room(&mut s, usize::MAX);
+            assert_eq!(tasks.woken().1, written, "the writer sleeps on");
+            assert!(tasks.close(&mut s).is_ready());
+            assert!(!s.output_owed());
+            assert!(s.get_ref().peer.received_close_notify());
+        }
+        // If there is room it is out with the end.
+        let (tasks, mut s) = (Tasks::new(), open(TLS12));
+        s.end_before_answer();
+        s.get_mut().peer.close().unwrap();
+        s.get_mut().collect();
+        assert!(tasks.read(&mut s).is_ready());
+        assert!(s.get_ref().peer.received_close_notify());
     }
 
     #[test]

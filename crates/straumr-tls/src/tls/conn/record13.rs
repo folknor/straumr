@@ -161,16 +161,17 @@ pub(crate) struct TrafficSecrets {
     /// owe it a `KeyUpdate` of our own "prior to sending [our] next
     /// Application Data record", one however many requests arrived. It goes out
     /// at the end of the processing drain, at a client not before its own
-    /// Finished, or, if we have answered already since
-    /// our last application record, only right before the next one. So whoever
-    /// is silent answers once. With an answer for each request a peer could make
+    /// Finished, or, while `replies_wait`, only right before our next
+    /// application record. So whoever is silent answers once. With an answer for each request a peer could make
     /// us queue output without bound while it never reads, and our updates,
     /// with nothing between them, would look like a flood to it. Cleared, and
     /// never set again, once our `close_notify` is queued: a closed write side
     /// sends nothing more.
     reply_pending: bool,
-    /// We sent an update that answers since our last application record.
-    answered: bool,
+    /// No reply goes out before our next application record, since we have
+    /// answered already since the last one, or since our own Finished had to wait
+    /// for a signature: see [`ConnectionCore::hold_replies`].
+    replies_wait: bool,
     /// We asked the peer for an update and have received none since. We may not
     /// ask again before (RFC 9846 §4.7.3).
     asked: bool,
@@ -197,7 +198,7 @@ impl TrafficSecrets {
             received: 0,
             sent: 0,
             reply_pending: false,
-            answered: false,
+            replies_wait: false,
             asked: false,
         }
     }
@@ -240,7 +241,7 @@ impl TrafficSecrets {
 
     /// Whether an answer is owed that does not wait for application data.
     fn reply_is_due(&self) -> bool {
-        self.write_installed && self.reply_pending && !self.answered
+        self.write_installed && self.reply_pending && !self.replies_wait
     }
 
     pub(crate) fn received(&self) -> u64 {
@@ -441,7 +442,7 @@ impl ConnectionCore {
 
     /// Our Finished is queued: everything of ours that follows goes out under the
     /// application key, first of all the answer to a `KeyUpdate` that asked for
-    /// one in the meantime. The read side has its own time and stays as it is,
+    /// one in the meantime, unless [`hold_replies`](Self::hold_replies) keeps it. The read side has its own time and stays as it is,
     /// half a message of the peer included. This happens once, since the key
     /// would start again with the same nonces.
     pub(crate) fn open_application_write(&mut self) -> Result<(), Error> {
@@ -452,6 +453,17 @@ impl ConnectionCore {
         self.write = Some(traffic.suite.crypter(&traffic.write));
         self.discharge_key_update_reply()?;
         self.check_write_error()
+    }
+
+    /// A flight that waited for a signature is followed by no answer to a
+    /// `KeyUpdate` until application data is sent (RFC 9846 §4.7.3 asks for no
+    /// more). A driver that listens during the wait would otherwise have to
+    /// deliver the answer too before its handshake is done, and the peer may
+    /// have room for the flight alone until somebody reads what it sent.
+    pub(super) fn hold_replies(&mut self) {
+        if let Some(traffic) = &mut self.traffic {
+            traffic.replies_wait = true;
+        }
     }
 
     /// Whether the peer's Finished was verified, so that what it sends is no
@@ -638,7 +650,7 @@ impl ConnectionCore {
             self.check_write_error()?;
         }
         if let Some(traffic) = self.traffic.as_mut() {
-            traffic.answered = false;
+            traffic.replies_wait = false;
             traffic.reply_pending = false;
         }
         Ok(())
@@ -654,8 +666,8 @@ impl ConnectionCore {
     }
 
     /// Answers, with one `KeyUpdate`, every request of the drain that just
-    /// ended, unless our own Finished is still to come or we have answered since our last application record: then
-    /// the next one is preceded by the answer.
+    /// ended, unless our own Finished is still to come or replies wait for our next
+    /// application record, which the answer then precedes.
     pub(super) fn discharge_key_update_reply(&mut self) -> Result<(), Error> {
         if self
             .traffic
@@ -731,7 +743,7 @@ impl ConnectionCore {
         } else {
             // Whatever it was sent for, it answers.
             traffic.reply_pending = false;
-            traffic.answered = true;
+            traffic.replies_wait = true;
         }
         Ok(())
     }

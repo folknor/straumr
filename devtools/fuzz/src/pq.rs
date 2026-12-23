@@ -7,7 +7,7 @@ use straumr_tls::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},
     hash::Sha256,
     mldsa::{ParameterSet, PrivateKey, PublicKey},
-    rng::HmacDrbg,
+    rng::{HmacDrbg, RngError},
     tls::{
         ClientConfig, ClientPolicy, Connection, EntropySource, Identity, PrivateAuthentication,
         PrivateExchange, RootCertStore, ServerConfig, ServerPolicy, SigningKey,
@@ -165,8 +165,9 @@ fn der(data: &[u8]) {
 // Reproducible hellos only. No traffic leaves this process.
 struct Fixed;
 impl EntropySource for Fixed {
-    fn fill(&self, dest: &mut [u8]) {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
         dest.fill(1);
+        Ok(())
     }
 }
 

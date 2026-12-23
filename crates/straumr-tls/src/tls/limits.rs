@@ -140,6 +140,15 @@ pub(crate) const DRIVER_READ_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
 /// holds the writer back after at most one record of new output.
 pub(crate) const DRIVER_WRITE_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
 
+/// Wire bytes a session may have been fed before a driver that waits for a
+/// signer stops listening to the peer meanwhile. A TLS 1.3 server may send
+/// application data by then, which nobody can take yet. The transport holds
+/// back the rest, and so an end of the peer behind it is not heard. The total of the
+/// session counts, so it holds for one that was fed before a driver had it. What
+/// is read during the wait is not charged to [`MAX_QUIET_BYTES`]: how much the
+/// rest of the handshake may take must not depend on how long the signer took.
+pub(crate) const SIGNER_LISTEN_BYTES: usize = 512 * 1024;
+
 /// How long one readiness poll of an asynchronous driver's signer wait
 /// lasts before it looks again whether the handshake was dropped: the
 /// bound on how long a cancelled handshake keeps the waiting thread and
@@ -153,6 +162,9 @@ const _: () = assert!(MAX_QUIET_BYTES >= 4 * MAX_HANDSHAKE_REASSEMBLY);
 // The driver's byte budget binds before the core's message count whenever
 // the messages are anywhere near full records.
 const _: () = assert!(MAX_QUIET_BYTES < MAX_QUIET_MESSAGES as usize * MAX_PLAINTEXT_FRAGMENT);
+// All that can be read before a handshake is done fits into the engine.
+const _: () =
+    assert!(SIGNER_LISTEN_BYTES + DRIVER_READ_CHUNK + MAX_QUIET_BYTES < MAX_PENDING_PLAINTEXT);
 // A run of key updates is cut off before the general message count.
 const _: () = assert!(MAX_CONSECUTIVE_KEY_UPDATES < MAX_QUIET_MESSAGES as u32);
 const _: () = assert!((MAX_EMPTY_RECORDS as u16) < MAX_QUIET_MESSAGES);

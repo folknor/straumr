@@ -137,8 +137,8 @@ pub struct Connection {
     active_sign: Option<Box<dyn super::signer::SignOp>>,
     /// Whether the connection still accepts work; see [`Lifecycle`].
     lifecycle: Lifecycle,
-    /// Whether anything has been received yet.
-    heard: bool,
+    /// How many wire bytes it was fed.
+    received: usize,
     /// A verifier may wait on disk or network inside `feed`.
     blocks: bool,
 }
@@ -195,7 +195,7 @@ impl Connection {
             offer: Some(Arc::clone(&engines.offer)),
             active_sign: None,
             lifecycle: Lifecycle::Open,
-            heard: false,
+            received: 0,
             blocks: blocks.is_some_and(|v| v.blocks()),
         })
     }
@@ -246,7 +246,7 @@ impl Connection {
             offer: None,
             active_sign: None,
             lifecycle: Lifecycle::Open,
-            heard: false,
+            received: 0,
             blocks: verifier.is_some_and(|v| v.blocks()),
         }
     }
@@ -466,7 +466,7 @@ impl Connection {
         // selection buffers. Preserve empty feeds used to drive pending work.
         // Latch failure before processing. On a protocol error the caller
         // must still be able to drain any queued alert.
-        if !self.heard
+        if self.received == 0
             && let Some(first) = wire_in.first()
         {
             // Another protocol's text would be taken for a record header and
@@ -475,8 +475,8 @@ impl Connection {
                 self.abort_with_alert(Error::NotTls.alert())?;
                 return Err(Error::NotTls);
             }
-            self.heard = true;
         }
+        self.received = self.received.saturating_add(wire_in.len());
         // Failed until every chunk processed: any early return below leaves
         // the connection drain-only.
         self.lifecycle = Lifecycle::Failed;
@@ -543,6 +543,12 @@ impl Connection {
             return Err(Error::InappropriateState);
         }
         self.engine.send(app)
+    }
+
+    /// The wire bytes it was ever fed. Before the handshake is complete nothing
+    /// is taken out, so it holds no more than that.
+    pub(crate) fn wire_received(&self) -> usize {
+        self.received
     }
 
     /// Wire bytes queued for the peer and not yet drained by
@@ -787,6 +793,13 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn insist_on_key_update(&mut self) -> Result<(), Error> {
         self.engine.insist_on_key_update()
+    }
+
+    /// Test hook: a TLS 1.3 server that sends a record of data behind its Finished,
+    /// without waiting for the client's as [`send`](Self::send) does.
+    #[cfg(test)]
+    pub(crate) fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.engine.send_early(data)
     }
 
     /// Number of TLS 1.3 `KeyUpdate` messages received from the peer so

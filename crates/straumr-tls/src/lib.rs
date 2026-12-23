@@ -48,7 +48,7 @@ mod zeroize;
 pub use zeroize::{SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod stream;
-pub use stream::{TlsStream, transport_error};
+pub use stream::{Awaited, SignerWait, TlsStream, transport_error};
 #[cfg(feature = "ureq")]
 mod connector;
 mod roots;

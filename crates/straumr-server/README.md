@@ -491,8 +491,8 @@ The small blocking server takes it with `with_tls(acceptor)`.
 `Acceptor::new` serves whoever comes. Where all clients are yours, `Acceptor::private`
 takes only a post-quantum hybrid key exchange and P-384 certificates over TLS 1.3, which
 `ClientPolicy::private()` of straumr-tls is made for. Use
-`Acceptor::with_config` with a `ServerConfig` of your own for client certificates or a
-narrower policy. If a chain or a key cannot be used, `IdentityError::of` finds the part at
+`Acceptor::with_config` with a `ServerConfig` of your own for client certificates, a
+narrower policy or a key in a device. If a chain or a key cannot be used, `IdentityError::of` finds the part at
 fault in the error.
 Handlers read the server name, ALPN answer and client certificates from
 `request.info.tls` or `Context::tls()`, and in its `handshake` the version, the

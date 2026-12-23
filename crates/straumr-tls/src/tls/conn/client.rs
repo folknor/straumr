@@ -1341,6 +1341,7 @@ impl ClientConnection {
         identity
             .ok_or(Error::InappropriateState)?
             .check_own_signature(flight.scheme, &flight.content, signature)?;
+        self.core.hold_replies();
         self.finish_signed_flight(&flight, signature)
     }
 
@@ -2522,11 +2523,7 @@ mod tests {
             let (ct, body) = handshake.open(&mut wire);
             assert_eq!((ct, body[0]), (ContentType::Handshake, message));
         }
-        // The one answer that is owed, under the first application key.
-        let mut ours = Direction::new(Secret::new(&CLIENT_APPLICATION));
-        let answer = (ContentType::Handshake, vec![24, 0, 0, 1, 0]);
-        assert_eq!(ours.open(&mut wire), answer);
-        ours.step();
+        // The answer that is owed is no part of the flight.
         assert!(wire.is_empty());
         assert_eq!(client.take_received_plaintext(), b"one two ");
 
@@ -2537,13 +2534,33 @@ mod tests {
         assert_eq!(client.take_received_plaintext(), b"three");
         assert_eq!(
             (client.peer_key_updates(), client.sent_key_updates()),
-            (2, 1)
+            (2, 0)
         );
+        // Nor does what is received later call for it, but our own data does: one
+        // answer, under the first application key.
+        assert!(client.write_tls().is_empty());
         client.send_application_data(b"four").unwrap();
         let mut wire = client.write_tls();
+        let mut ours = Direction::new(Secret::new(&CLIENT_APPLICATION));
+        let answer = (ContentType::Handshake, vec![24, 0, 0, 1, 0]);
+        assert_eq!(ours.open(&mut wire), answer);
+        ours.step();
         let data = (ContentType::ApplicationData, b"four".to_vec());
         assert_eq!(ours.open(&mut wire), data);
         assert!(wire.is_empty());
+
+        // Also if the first request is complete only behind our Finished.
+        let (mut client, mut server) = awaiting_signature(b"straddling");
+        let update = server.key_update(1);
+        let (most, last) = update.split_at(update.len() - 1);
+        client.read_tls(most);
+        client.process_new_packets().unwrap();
+        client.provide_signature(&[0x33; 64]).unwrap();
+        client.write_tls();
+        client.read_tls(last);
+        client.process_new_packets().unwrap();
+        assert_eq!(client.peer_key_updates(), 1);
+        assert!(client.write_tls().is_empty());
 
         // Given up: one alert under the handshake key, and the data is gone.
         let (mut client, _) = waiting();

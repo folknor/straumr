@@ -254,9 +254,6 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
     use crate::tls::{HandshakeSigner, LocalSigner, SigningKey};
     struct Unavailable;
     impl EntropySource for Unavailable {
-        fn fill(&self, _: &mut [u8]) {
-            panic!("unexpected infallible entropy draw")
-        }
         fn try_fill(&self, _: &mut [u8]) -> Result<(), RngError> {
             Err(RngError::Unavailable)
         }

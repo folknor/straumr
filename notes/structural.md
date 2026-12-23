@@ -22,69 +22,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## TLS
 
-## STR-875 - A stream that waits for a signer does not hear its peer
-
-`shake_hands` in `straumr-tls/src/stream.rs` and both handshakes in `stream/asynchronous.rs` wait for
-the signer alone, and leave the transport unread. A device can take as long as its owner needs to
-find it. If the peer gives up meanwhile, or its timeout ends the connection, nobody notices until
-the device has answered, and the owner is asked for a signature that no one wants. A read timeout of
-a blocking transport does not end the wait either. The engine itself is ready for it: fed with an
-alert that ends the connection it withdraws the request and drops the operation of the signer. Move: the asynchronous
-drivers poll the transport beside the signer. A blocking one can only do that where the readiness
-is a descriptor and so is the transport, or look at the transport between slices of the wait, for
-which it would have to be non-blocking. From reading.
-
-## STR-876 - The end of an asynchronous TLS 1.2 stream waits until our answer to it is sent
-
-After the peer's close_notify, `read_plain_async` in `straumr-tls/src/stream/asynchronous.rs` returns
-`Pending` until our own close_notify is written and flushed. That is on purpose, as its comment says:
-nobody may poll the stream again after its end, and the peer waits for the answer. But if the peer keeps its TCP
-connection open and has stopped reading, so that the send buffer is full, the reader does not
-learn that the peer has left until something else ends the wait. TLS 1.3 needs no such answer. The
-blocking stream gives the end even if the answer cannot be sent. straumr-server depends on this
-read: `poll_gone` in `web/runtime.rs` looks for a client that has left, for `Config::on_disconnect`,
-and then drops the work only when a limit such as `Config::silence` or a request timeout does. Found
-while that option was written, and left out of it. Open: whether the end can be told
-at once without losing the answer in the usual case, or whether the server asks the connection for
-`received_close_notify` beside the read, for which its generic socket has no way now. If the wait is to stay, the
-documentation of `TlsStream` and `OnDisconnect` should say so. From reading, not reproduced.
-
-## STR-877 - An `EntropySource` need not say that it can fail
-
-In `straumr-tls/src/tls/config.rs` the method of `EntropySource` that an implementor has to write is
-`fill`, which cannot fail. `try_fill` has a default body that calls it and returns `Ok(())`. TLS, on both
-sides and in `LocalSigner`, and the Digest and NTLM logins of straumr-proxy draw through
-`try_fill`, and nothing in a library calls `fill`. Somebody who implements the trait for a source that can fail,
-such as a TPM or an HSM, and writes only what the compiler asks for, can panic or give bad bytes. Move:
-delete `fill` and require `try_fill`, as `RngCore` has only `try_fill_bytes`, and say in its
-documentation what that one says. Two sources have only `fill`: `Prepared` in
-`straumr-proxy/tests/tunnel.rs`, whose crate somebody else was changing when `RngCore` was done, and
-`Fixed` in `devtools/fuzz/src/pq.rs`. Those in the tests of straumr-tls have both, and lose a `fill` that
-mostly just panics. It breaks implementors, so it is cheapest before the first release.
-
-## STR-881 - A name read from a certificate is not the same name when it is used to issue
-
-`DistinguishedName` in `straumr-tls/src/x509/name.rs` holds five attributes, the last value of each.
-`Certificate::subject()`, `CertificateRevocationList::issuer()` and `CertificationRequest::subject()`
-return it. Everything that issues takes it for the issuer and encodes it anew: `Certificate::issue*`
-and `prepare` (`x509/cert/build.rs`) and `CrlBuilder::new` (`x509/crl.rs`). So `ca.subject()`, given
-as the issuer, is another name than the CA's own if that has any other attribute (L, ST, DC, serialNumber),
-two of one kind, another order, or several attributes in one RDN. The string types are lost as well:
-O, OU and CN are always written as UTF8String, so a CA with a PrintableString there is enough.
-The anchors are looked up by the bytes of the subject (`anchors_with_subject` in
-`tls/pki/store.rs`), so such a certificate does not chain to its CA. A CRL is looked up by a normalized name
-(`name_key`), which forgives the string type but not a missing attribute: the store then has no CRL
-for that CA. Nothing says so when issuing. The README says of the view that it leaves
-attributes out, but only for reviewing a request.
-
-The same type is behind a second gap. `issue_from_csr` copies the complete subject of the request, and its
-documentation tells the caller to authorize every attribute, those outside the view included. There
-is no public way to list them: `CertificationRequest::subject_der` is `pub(super)`.
-
-Move: a name type that keeps the DER and lists its RDNs and attributes, returned by the readers and
-taken by the builders, with `DistinguishedName` as the view of it and as a way to make one. It
-changes public signatures, so it is cheapest before the first release. From reading, not run.
-
 ## HTTP
 
 ## STR-878 - `?` can give a response's caller the error of another request
@@ -189,6 +126,22 @@ over an upgraded connection. Move: take the mark off, or wrap the error, where a
 stream returns it, in `Conn::read_unless` (`blocking/transport.rs`) and `Inlet::poll_stream`
 (`web/runtime.rs`). The crate's own TLS and outbox streams give marked errors of their own on purpose and
 must keep them. From reading, not reproduced.
+
+## STR-886 - What the drain time cuts off on the blocking servers can be reported as aborted
+
+At the end of the drain time `Listen::serve` in `straumr-server/src/blocking/listener.rs` calls
+`ShutdownHandle::abort`, which sets `Registry::forced`, and from then on `ShutdownHandle::end` says
+`Cancelled::Forced`, whoever set it. A connection that looks at the clock before that (`Conn::budget` in
+`blocking/transport.rs`, `Slot::remaining`, `web/outbox.rs`) says `Cancelled::DrainExpired`. One that is woken by
+the abort, or looks later, says `Forced`, although nobody has aborted the server. So the reason is
+decided by chance, on `web::blocking::Server` and on the callback server. The Tokio listener always says
+`DrainExpired`. It takes a server with work in progress at the end of `drain_timeout`, and shows in the
+`FailureCause` of the events, in `Context::check`, and in the errors of upgraded sessions and their queued
+output. Move: keep the reason with the forced stop, where the first one stays, and let the end of the
+drain wait set `DrainExpired`. An `abort()` of the application during that wait has to stay `Forced`, and so has
+the guard in `serve` that aborts when it unwinds. The blocking half of the test
+`an_upload_that_is_cut_off_names_what_was_waited_for` in `tests/failures.rs` accepts both reasons, and can
+then ask for the one. From reading: no run has shown both.
 
 ## Channels, locks and wakes
 

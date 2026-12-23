@@ -18,10 +18,6 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
 
     struct CountingEntropy(AtomicUsize);
     impl EntropySource for CountingEntropy {
-        fn fill(&self, dest: &mut [u8]) {
-            self.try_fill(dest).unwrap();
-        }
-
         fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
             self.0.fetch_add(1, Ordering::Relaxed);
             crate::rng::OsRng.try_fill_bytes(dest)

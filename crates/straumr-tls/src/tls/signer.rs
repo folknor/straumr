@@ -100,6 +100,16 @@ pub trait HandshakeSigner: Send + Sync {
 /// The engine calls [`resume`](Self::resume) repeatedly; while it returns
 /// [`SignProgress::Pending`] the caller waits on [`readiness`](Self::readiness)
 /// before the next call, so a slow device never blocks the engine.
+///
+/// If the signature is not needed any more, since the peer has given up, a deadline has
+/// passed or the handshake was cancelled, the operation is dropped. That is the time to take down a
+/// prompt. It says nothing about the device, which may still be busy. A descriptor can be
+/// held for a moment longer by whoever waits on it.
+///
+/// No method may wait, nor may [`start_sign`](HandshakeSigner::start_sign) or the drop: they
+/// run on an executor, or on a thread whose deadline nobody can keep meanwhile.
+/// [`readiness`](Self::readiness) should mean that a call makes progress. One that is always
+/// ready has the operation called again and again.
 pub trait SignOp: Send {
     /// Advance the operation one non-blocking step.
     fn resume(&mut self) -> Result<SignProgress, Error>;

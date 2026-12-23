@@ -1568,13 +1568,16 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
 /// The rest of a challenge is the proxy's to send, whatever was prepared meanwhile.
 #[test]
 fn the_step_goes_back_to_the_proxy_after_a_login() {
-    use straumr_proxy::straumr_tls::{rng::OsRng, tls::EntropySource};
+    use straumr_proxy::straumr_tls::{
+        rng::{OsRng, RngError},
+        tls::EntropySource,
+    };
     /// Digest asks for some when the login is prepared.
     struct Prepared(Asked);
     impl EntropySource for Prepared {
-        fn fill(&self, dest: &mut [u8]) {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
             self.0.fetch_add(1, SeqCst);
-            EntropySource::fill(&OsRng, dest);
+            OsRng.try_fill(dest)
         }
     }
     let (challenge, _) = silent_after(|s| {

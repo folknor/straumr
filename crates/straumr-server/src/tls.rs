@@ -26,7 +26,8 @@
 //! protocols is refused, and one that offers none is served. Connections close
 //! with a close_notify alert. A peer that cuts the transport without one is
 //! reported as [`std::io::ErrorKind::UnexpectedEof`], and a response this side
-//! had to abandon is never followed by the alert, so the client can tell.
+//! had to abandon is never followed by the alert, so the client can tell. One of TLS 1.2
+//! that has said goodbye itself may get it all the same, as the answer to that.
 use std::{
     error::Error,
     io,
@@ -334,10 +335,14 @@ impl Acceptor {
     }
 
     /// Serve with a policy and settings of your own, such as `ClientAuth`. The identity is
-    /// that of `config`. `config` may name no ALPN protocol but `http/1.1`, and no signer
-    /// outside of this process, which a handshake on a thread would wait for past its
-    /// deadline. One [in this process](straumr_tls::tls::HandshakeSigner::is_local), such as a
-    /// [`LocalSigner`](straumr_tls::tls::LocalSigner), is taken.
+    /// that of `config`. `config` may name no ALPN protocol but `http/1.1`.
+    ///
+    /// The key can be in a device, behind a
+    /// [`HandshakeSigner`](straumr_tls::tls::HandshakeSigner). While it signs, the handshake keeps to
+    /// its time and hears a client that leaves and a stop, on every listener. A signer that
+    /// [waits](straumr_tls::tls::SignOp) in one of its methods holds all of that up, and on Tokio
+    /// whatever else the thread runs. Nobody here would sign by hand for a
+    /// [`SigningKey::External`], so that is an error.
     pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
         Ok(Self(Arc::new(RwLock::new(prepare(config)?))))
     }
@@ -381,6 +386,10 @@ impl Acceptor {
     }
 
     /// Perform the handshake on any Tokio stream. Put a timeout around it.
+    ///
+    /// If you serve the stream with `web::runtime::serve_connection` and an
+    /// `OnDisconnect` that looks for clients that leave, call
+    /// [`end_before_answer`](straumr_tls::TlsStream::end_before_answer) on it first.
     #[cfg(feature = "tokio")]
     pub async fn accept_async<S>(&self, io: S) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
     where
@@ -393,14 +402,7 @@ impl Acceptor {
 }
 
 fn prepare(config: &ServerConfig) -> io::Result<Arc<ServerConfig>> {
-    // An acceptor serves the listeners on threads as well as those on Tokio.
-    // A handshake on a thread waits for a signer outside of this process
-    // without a look at its deadline or at a stop, and would keep the slot for
-    // as long as that takes. A key that is signed for by hand has nobody here
-    // to do so. A signer that says it is local is never waited for.
-    if config.identity().is_external() {
-        return Err(invalid("external signers are not supported"));
-    }
+    config.check_automatic_signing().map_err(invalid)?;
     let alpn = crate::exchange::listener_alpn(config.alpn_protocols())?;
     let config = config.to_builder().alpn(alpn).build().map_err(invalid)?;
     Ok(Arc::new(config))
@@ -508,10 +510,9 @@ mod tests {
         Acceptor::new(p256()).unwrap();
     }
 
-    /// Whoever would have to be asked for the signature, no listener on threads can wait
-    /// for it within its time.
+    /// Nobody is there to sign by hand. A device signs by itself.
     #[test]
-    fn an_external_key_is_refused() {
+    fn a_manual_key_is_refused() {
         let identity = tls::Identity::from(Identity::self_signed(&["localhost"]).unwrap());
         let chain = identity.chain().as_slice().to_vec();
         struct Device;
@@ -529,16 +530,13 @@ mod tests {
             }
         }
         let schemes = tls::HandshakeSigner::schemes(&Device);
-        for identity in [
-            tls::Identity::new(chain.clone(), SigningKey::External { schemes }),
-            tls::Identity::with_signer(chain, Arc::new(Device)),
-        ] {
-            let config = ServerConfig::builder(ServerPolicy::private(), identity.unwrap());
-            let error = Acceptor::with_config(&config.build().unwrap())
-                .err()
-                .unwrap();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(error.to_string(), "external signers are not supported");
-        }
+        let accept = |identity: tls::Identity| {
+            let config = ServerConfig::builder(ServerPolicy::private(), identity);
+            Acceptor::with_config(&config.build().unwrap())
+        };
+        let manual = tls::Identity::new(chain.clone(), SigningKey::External { schemes });
+        let error = accept(manual.unwrap()).err().unwrap();
+        assert_eq!(config_error(&error), Some(&tls::ConfigError::ManualSigner));
+        accept(tls::Identity::with_signer(chain, Arc::new(Device)).unwrap()).unwrap();
     }
 }

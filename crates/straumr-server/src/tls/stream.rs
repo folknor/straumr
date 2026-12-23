@@ -5,14 +5,14 @@ use crate::{
     failure::CutShort,
     time::{Deadline, MAX_WAIT, expired, for_application, left, retry},
 };
-use rustix::event::PollFlags;
+use rustix::event::{PollFd, PollFlags, poll};
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::TcpStream,
     sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_tls::{TlsStream, tls::Connection};
+use straumr_tls::{Awaited, SignerWait, TlsStream, tls::Connection};
 
 /// How long a read may take unless told otherwise.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -95,6 +95,73 @@ impl Wire {
             Some((slot, drain)) => Ok(slot.remaining(*drain)?),
             None => Ok(Duration::MAX),
         }
+    }
+
+    /// What may end a handshake that waits for a signer, or the time it still has.
+    fn may_wait(&self) -> io::Result<Duration> {
+        let drain = self.remaining()?;
+        if self.called_back() {
+            return Err(CutShort.into());
+        }
+        let left = left(self.read_end, (self.clock)());
+        let left = left.map_err(|_| io::Error::new(ErrorKind::WouldBlock, WireTimeout))?;
+        Ok(left.min(drain))
+    }
+
+    /// Wait for the signer and for the peer at once, for a while. Nothing shuts the
+    /// signer's descriptor for a stop or an eviction, so there is a look for them now and
+    /// then. Neither the signer nor the peer goes on once the time is up.
+    fn await_signer(&self, signer: &SignerWait<'_>, buf: &mut [u8]) -> io::Result<Awaited> {
+        let mut step = self.may_wait()?.min(MAX_WAIT);
+        if self.slot.is_some() {
+            step = step.min(endpoint::SAMPLE);
+        }
+        if let SignerWait::Pause(length) = signer {
+            step = step.min(*length);
+        }
+        let mut awaited = Awaited::default();
+        let mut fds = Vec::with_capacity(2);
+        // Without room for input it would only end every wait at once.
+        let listens = !buf.is_empty();
+        if listens {
+            fds.push(PollFd::new(&*self.socket, endpoint::READABLE));
+        }
+        #[cfg(unix)]
+        if let SignerWait::Descriptor(readiness) = signer {
+            // As `Readiness::wait` does.
+            fds.push(PollFd::new(*readiness, PollFlags::IN | PollFlags::PRI));
+        }
+        #[cfg(not(unix))]
+        if let SignerWait::Descriptor(_) = signer {
+            // There are none.
+            awaited.signer = Some(Ok(()));
+        }
+        // Winsock refuses to wait for nothing.
+        if fds.is_empty() {
+            std::thread::sleep(step);
+        } else {
+            match poll(&mut fds, Some(&endpoint::timespec(step))) {
+                Ok(_) => {}
+                // Nothing is known then, and a stop or the end of the time still counts.
+                Err(rustix::io::Errno::INTR) => fds.clear(),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let ready = |fd: Option<&PollFd<'_>>| fd.is_some_and(|fd| !fd.revents().is_empty());
+        if ready(fds.get(usize::from(listens))) {
+            awaited.signer = Some(Ok(()));
+        }
+        if listens && ready(fds.first()) {
+            match (&*self.socket).read(buf) {
+                Ok(n) => awaited.input = Some(n),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Also if the end of the input is that of a stop.
+        self.may_wait()?;
+        Ok(awaited)
     }
 
     /// Do `op` until `end`, which gives `over`. Before each wait, of `step` at
@@ -245,7 +312,10 @@ impl Stream {
             #[cfg(feature = "web")]
             outbox: None,
         };
-        let tls = TlsStream::new(wire, conn).map_err(handshake_error)?;
+        let tls = TlsStream::new_awaiting(wire, conn, |wire, signer, buf| {
+            wire.await_signer(signer, buf)
+        });
+        let tls = tls.map_err(handshake_error)?;
         // The last flight can be done just too late.
         left(end, clock())?;
         let info = Info::new(tls.connection())?;

@@ -249,11 +249,18 @@ bifrost needs none of these to compile.
   - `PssSpec::sign`, `sign_pkcs1v15_with_rng`, `pbes2::{encrypt, encrypt_pem}` and
     `to_pkcs8_{der, pem}_encrypted` of the RSA and EC keys need a `CryptoRng`.
   - `RngCore` has only `try_fill_bytes`, which an implementation has to write. `fill_bytes`,
-    `next_u32` and `next_u64` are gone.
+    `next_u32` and `next_u64` are gone. Likewise `tls::EntropySource` has only `try_fill`, and
+    `fill` is gone.
   - `rsa::Ps256Verifier`, `Ps256Signer::{new, public_key}` and its `Debug`, and
     `BoxedRsaPrivateKey::try_generate`.
   - `HandshakeSigner::is_local`, false unless a signer says otherwise. `Identity::is_external` is
     false for a signer that is local.
+  - While a signer works, an asynchronous `TlsStream` hears the peer give up, ends the handshake with
+    that and drops the `SignOp`. Its methods, its drop and `start_sign` must not wait. For threads there is
+    `TlsStream::new_awaiting`, with `SignerWait` and `Awaited`. A client whose Finished waited for a
+    signature answers a `KeyUpdate` only with its next data.
+  - `TlsStream::end_before_answer`, for asynchronous reads that give the end of a TLS 1.2 stream at
+    once. `ServerConfig::check_automatic_signing`.
   - An empty entry in a chain is `ConfigError::IdentityCertificate` with its index, and no longer
     `IdentityChainEmpty`. `ClientConfig::server_name`. The exporter of TLS 1.3 refuses an empty label.
   - `RootCertStore::add_webpki_roots` returns `WebpkiRoots`, with the count in `loaded` and what was
@@ -288,7 +295,8 @@ bifrost needs none of these to compile.
 - straumr-ws: `CallRefusal::PreparedFrameTooLarge`, `WsError::ReplyMaskUnavailable`.
 - straumr-server: `Stub::calls` returns a `Vec<Arc<Call>>`. `Request::query` fails with a
   `ContentError`, whose `Format::Query` is new. A name that looks like a short name of Windows
-  (`a~1.txt`) is a 404 on every system.
+  (`a~1.txt`) is a 404 on every system. `tls::Acceptor::with_config` takes a key in a device, behind
+  a `HandshakeSigner`, on every listener.
 - straumr-sftp: `PipeOp::ShutdownInput`. As an `io::Error`, a local `Interrupted` or `WouldBlock` is
   `Other`.
 - straumr-time: `poll_stream` and `ended_by`, the timeout behind an error that `over` has made.
