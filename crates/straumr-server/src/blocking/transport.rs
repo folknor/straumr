@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 pub(crate) struct Conn {
     config: TransportConfig,
-    drain: Duration,
     total: Deadline,
     slot: Option<std::sync::Arc<Slot>>,
     /// Whom to report for.
@@ -23,7 +22,6 @@ pub(crate) struct Conn {
 impl Conn {
     pub(crate) fn new(
         config: TransportConfig,
-        drain: Duration,
         start: Instant,
         slot: Option<&std::sync::Arc<Slot>>,
         whose: Whose,
@@ -31,7 +29,6 @@ impl Conn {
         let total = Deadline::after(start, config.connection_timeout.unwrap_or(Duration::MAX));
         Self {
             config,
-            drain,
             total,
             whose: slot.map_or(whose, |slot| slot.whose.clone()),
             slot: slot.cloned(),
@@ -72,14 +69,10 @@ impl Conn {
 
     /// Take one clock sample for all the deadlines on an operation.
     fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
-        let drain = match self.slot() {
-            Some(slot) => slot.drain_end(self.drain)?,
-            None => Deadline::NEVER,
+        let (now, drain) = match self.slot() {
+            Some(slot) => slot.check(|| self.now())?,
+            None => (self.now(), Deadline::NEVER),
         };
-        let now = self.now();
-        if drain.passed(now) {
-            return Err(Cancelled::DrainExpired);
-        }
         if self.total.passed(now) {
             self.phase(Phase::Connection);
             return Err(Cancelled::ConnectionDeadline);
@@ -410,7 +403,7 @@ impl Transport {
             let stream = crate::tls::Stream::accept(
                 acceptor.connection(),
                 tcp.map_err(|kind| Failed::internal(kind.into()))?,
-                Some((Arc::clone(slot), conn.drain)),
+                Some(Arc::clone(slot)),
                 end.min(conn.total),
                 conn.config.clocks.monotonic,
             );
@@ -514,8 +507,7 @@ impl Socket<Transport> {
         start: Instant,
         web: &crate::web::Config,
     ) -> Result<Self, Failed> {
-        let drain = admission.drain_timeout;
-        let io = Conn::new(web.transport, drain, start, Some(slot), Whose::default());
+        let io = Conn::new(web.transport, start, Some(slot), Whose::default());
         let stream = Transport::open(&io, slot, admission.handshake_timeout)?;
         Ok(Self {
             stream,

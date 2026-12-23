@@ -225,7 +225,9 @@ impl From<BodyError> for io::Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Cancelled {
+    /// The server has stopped, and the drain time ended before the work did.
     DrainExpired,
+    /// The server was aborted, or its listener was dropped or panicked.
     Forced,
     ConnectionDeadline,
     PeerDisconnected(io::ErrorKind),

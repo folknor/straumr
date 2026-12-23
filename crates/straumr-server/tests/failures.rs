@@ -1719,8 +1719,122 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
         let failed = failures(events.iter().collect());
         assert_eq!(failed.len(), 1, "{path}: {failed:?}");
         assert_eq!(failed[0].0, Phase::Body, "{path}");
-        // Whoever is first to see the end of the drain time says which.
-        let reasons = [Cancelled::DrainExpired, Cancelled::Forced].map(FailureCause::Cancelled);
-        assert!(reasons.contains(&failed[0].1), "{path}: {failed:?}");
+        let expected = FailureCause::Cancelled(Cancelled::DrainExpired);
+        assert_eq!(failed[0].1, expected, "{path}");
+    }
+}
+
+/// How a blocking server comes to cut off what is left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    /// The drain time ends, and an abort comes after that.
+    Expired,
+    /// An abort comes while it drains.
+    Aborted,
+    /// The listener panics.
+    Unwound,
+}
+
+/// The connection does not look before all that is over, so it cannot find the
+/// end of the drain time by itself.
+#[test]
+fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
+    std::thread_local! {
+        static LISTENS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    static PANIC: AtomicBool = AtomicBool::new(false);
+    fn clock() -> Instant {
+        if LISTENS.get() && PANIC.swap(false, Ordering::SeqCst) {
+            panic!("test clock panic");
+        }
+        Instant::now()
+    }
+    for (cut, web) in [Cut::Expired, Cut::Aborted, Cut::Unwound]
+        .into_iter()
+        .flat_map(|cut| [(cut, false), (cut, true)])
+    {
+        let at = format!("{cut:?} web={web}");
+        let (entered, running) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let (tx, events) = mpsc::sync_channel(8);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = connect(listener.local_addr().unwrap());
+        let drain = if cut == Cut::Expired { SHORT } else { 6 * TIME };
+        let hold = move || {
+            entered.send(()).unwrap();
+            held.lock().unwrap().recv_timeout(TIME).unwrap();
+        };
+        let (stop, serving) = if web {
+            let mut app = App::default();
+            app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
+                let hold = hold.clone();
+                Reply::takeover(Response::switching_protocols("demo"), move |mut up| {
+                    hold();
+                    up.stream.read(&mut [0; 8]).map(drop)
+                })
+            });
+            let mut server = web::blocking::Server::new(app)
+                .tcp(listener)
+                .with_events(tx);
+            server.admission.drain_timeout = drain;
+            server.config.transport.clocks.monotonic = clock;
+            let stop = server.shutdown_handle();
+            let serving = thread::spawn(move || {
+                LISTENS.set(true);
+                server.serve().unwrap()
+            });
+            (stop, serving)
+        } else {
+            let mut config = blocking::Config::default();
+            config.admission.drain_timeout = drain;
+            config.transport.clocks.monotonic = clock;
+            let server = blocking::Server::from_listener(listener, config).unwrap();
+            let server = server.with_events(tx);
+            let stop = server.shutdown_handle();
+            let serving = thread::spawn(move || {
+                LISTENS.set(true);
+                let served = server.serve_with_context(move |_, _| {
+                    let hold = hold.clone();
+                    Decision::ReadBody(move |_, context: &blocking::Context<'_>| {
+                        hold();
+                        context.check().map(|()| ok())
+                    })
+                });
+                served.unwrap()
+            });
+            (stop, serving)
+        };
+        peer.write_all(
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
+        )
+        .unwrap();
+        running.recv_timeout(TIME).expect(&at);
+        PANIC.store(cut == Cut::Unwound, Ordering::SeqCst);
+        stop.shutdown();
+        if cut == Cut::Aborted {
+            thread::sleep(SHORT);
+            assert!(!serving.is_finished(), "{at}");
+            stop.abort();
+        }
+        match serving.join() {
+            Ok(left) => assert!(left == 1 && cut != Cut::Unwound, "{at}: {left}"),
+            Err(panic) => {
+                let said = panic.downcast_ref::<&str>();
+                assert_eq!(said, Some(&"test clock panic"), "{at}");
+            }
+        }
+        if cut == Cut::Expired {
+            stop.abort();
+        }
+        release.send(()).unwrap();
+        let failed = failures(vec![events.recv_timeout(TIME).expect(&at)]);
+        let reason = if cut == Cut::Expired {
+            Cancelled::DrainExpired
+        } else {
+            Cancelled::Forced
+        };
+        assert_eq!(failed[0].1, FailureCause::Cancelled(reason), "{at}");
+        assert_eq!(stop.wait(TIME), 0, "{at}");
     }
 }

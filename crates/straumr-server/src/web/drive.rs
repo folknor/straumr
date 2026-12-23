@@ -273,7 +273,6 @@ impl<S: Stream> Socket<S> {
             stream,
             io: Conn::new(
                 cfg.transport,
-                Duration::MAX,
                 (cfg.transport.clocks.monotonic)(),
                 None,
                 whose,
@@ -1474,7 +1473,7 @@ mod tests {
         transport.clocks.monotonic = || NOW.get();
         let mut socket = Socket {
             stream: (),
-            io: Conn::new(transport, Duration::MAX, NOW.get(), None, Whose::default()),
+            io: Conn::new(transport, NOW.get(), None, Whose::default()),
             silence: cfg.silence,
             heartbeat: None,
             watch: false,
@@ -1515,7 +1514,7 @@ mod tests {
             transport.clocks.monotonic = || NOW.get();
             let mut socket = Socket {
                 stream: (),
-                io: Conn::new(transport, Duration::MAX, NOW.get(), None, Whose::default()),
+                io: Conn::new(transport, NOW.get(), None, Whose::default()),
                 silence: SECOND * 5,
                 heartbeat: Some(SECOND),
                 watch: false,

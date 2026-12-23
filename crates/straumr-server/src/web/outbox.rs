@@ -63,7 +63,6 @@ pub(crate) struct Outbox {
     poller: Weak<Poller>,
     /// Not the slot: a pump that is late to look must not keep it taken.
     stop: ShutdownHandle,
-    drain: Duration,
     total: Deadline,
     clock: fn() -> Instant,
     limit: usize,
@@ -110,7 +109,7 @@ impl Outbox {
     pub fn new(
         (socket, key): (Endpoint, u64),
         poller: &Arc<Poller>,
-        (stop, drain): (ShutdownHandle, Duration),
+        stop: ShutdownHandle,
         total: Deadline,
         clock: fn() -> Instant,
         (limit, timeout): (usize, Duration),
@@ -120,7 +119,6 @@ impl Outbox {
             key,
             poller: Arc::downgrade(poller),
             stop,
-            drain,
             total,
             clock,
             limit: limit.max(BLOCK),
@@ -420,10 +418,7 @@ impl Outbox {
     /// What is left of the time that ends the connection however fast the peer
     /// reads.
     fn cutoff(&self, now: Instant) -> Result<Duration, Cancelled> {
-        let drain = self.stop.end(self.drain)?;
-        if drain.passed(now) {
-            return Err(Cancelled::DrainExpired);
-        }
+        let (now, drain) = self.stop.check(|| now)?;
         if self.total.passed(now) {
             return Err(Cancelled::ConnectionDeadline);
         }
@@ -562,7 +557,7 @@ impl Pump {
         let Some(poller) = outbox.poller.upgrade() else {
             return;
         };
-        let stop = outbox.stop.end(outbox.drain);
+        let stop = outbox.stop.deadline();
         let end = match stop {
             Ok(end) => outbox.lock().end.min(end).min(outbox.total),
             Err(_) => Deadline::at(outbox.now()),
@@ -593,7 +588,7 @@ impl Pump {
             poller.forget(outbox.key);
         } else if failed {
             poller.hurry(outbox.key);
-        } else if outbox.stop.end(outbox.drain) != stop {
+        } else if outbox.stop.deadline() != stop {
             poller.recall(outbox.key, serial);
         }
     }
@@ -660,7 +655,15 @@ impl Drop for Pump {
         let Some(outbox) = self.outbox.upgrade() else {
             return;
         };
+        // If the server has cut the connection off, that is why. No clock is
+        // asked, in what may be an unwinding.
+        let cut = outbox.stop.deadline().err();
         let mut state = outbox.lock();
+        if let Some(reason) = cut
+            && state.usable().is_ok()
+        {
+            state.failed = Some(Failure(Arc::new(reason.into())));
+        }
         state.over = true;
         drop(settle(&outbox, state));
     }
@@ -712,7 +715,7 @@ mod tests {
             let outbox = Outbox::new(
                 (socket.clone(), KEY),
                 &poller,
-                (ShutdownHandle::default(), SOON),
+                ShutdownHandle::default(),
                 Deadline::NEVER,
                 Instant::now,
                 (limit, timeout),
@@ -1042,7 +1045,7 @@ mod tests {
         let outbox = Outbox::new(
             (rig.socket.clone(), KEY),
             &rig.poller,
-            (ShutdownHandle::default(), SOON),
+            ShutdownHandle::default(),
             Deadline::at(Instant::now()),
             Instant::now,
             (usize::MAX, SOON),
@@ -1121,10 +1124,11 @@ mod tests {
     fn a_stop_shortens_the_wait_and_an_abort_ends_it() {
         for force in [false, true] {
             let rig = Rig::new(usize::MAX, Duration::MAX);
+            rig.outbox.stop.set_drain(SHORT);
             let outbox = Outbox::new(
                 (rig.socket.clone(), KEY),
                 &rig.poller,
-                (rig.outbox.stop.clone(), SHORT),
+                rig.outbox.stop.clone(),
                 Deadline::NEVER,
                 Instant::now,
                 (usize::MAX, Duration::MAX),
@@ -1161,7 +1165,7 @@ mod tests {
             let outbox = Outbox::new(
                 (rig.socket.clone(), KEY),
                 &rig.poller,
-                (ShutdownHandle::default(), SOON),
+                ShutdownHandle::default(),
                 Deadline::NEVER,
                 Instant::now,
                 (usize::MAX, Duration::MAX),
@@ -1188,6 +1192,34 @@ mod tests {
             assert!(matches!(outbox.rest(), Rest::Failed(_)));
         }
         rig.finish();
+    }
+
+    /// Its server has cut the connection off and ended the poller by then. The
+    /// stream may be anywhere, and says so.
+    #[test]
+    fn a_pump_that_finds_the_poller_finished_leaves_the_reason() {
+        for reason in [Cancelled::Forced, Cancelled::DrainExpired] {
+            let rig = Rig::new(usize::MAX, SOON);
+            let mut state = rig.outbox.lock();
+            state.pumping = true;
+            state.queue.extend([1; 8]);
+            drop(state);
+            if reason == Cancelled::DrainExpired {
+                rig.outbox.stop.set_drain(Duration::ZERO);
+                rig.outbox.stop.shutdown();
+            }
+            rig.outbox.stop.abort();
+            rig.poller.finish();
+            let pump = Pump {
+                outbox: Arc::downgrade(&rig.outbox),
+                paused: false,
+                done: false,
+            };
+            pump.arm(&rig.outbox);
+            let error = rig.outbox.check().unwrap_err();
+            assert_eq!(cancelled(&error), Some(reason));
+            rig.finish();
+        }
     }
 
     /// The connection that waits holds the outbox, which holds the connection.

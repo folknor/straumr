@@ -351,11 +351,10 @@ impl Worker {
             }
             Upgrade::Session(open) => {
                 let clock = self.config.transport.clocks.monotonic;
-                let drain = self.admission.drain_timeout;
                 let outbox = Outbox::new(
                     (slot.socket().clone(), slot.whose.id),
                     &self.poller,
-                    (slot.handle(), drain),
+                    slot.handle(),
                     total,
                     clock,
                     (self.session_output, stream.write),
@@ -369,7 +368,7 @@ impl Worker {
                     poller: Arc::downgrade(&self.poller),
                 };
                 let open = || open(up(stream), notify);
-                let times = (total, clock, drain);
+                let times = (total, clock);
                 let ended = parked(slot, open, rung, cell, Owner(outbox), times).await;
                 ended.map_err(upgraded)
             }
@@ -403,7 +402,7 @@ async fn parked(
     rung: Arc<AtomicBool>,
     cell: &ParkCell,
     owner: Owner,
-    (end, clock, drain): (Deadline, fn() -> Instant, Duration),
+    (end, clock): (Deadline, fn() -> Instant),
 ) -> Result<(), Failed> {
     let outbox = &owner.0;
     let mut told = false;
@@ -418,7 +417,7 @@ async fn parked(
         }
     };
     let in_time = || {
-        slot.remaining(drain)?;
+        slot.remaining()?;
         if end.passed(clock()) {
             return Err(Cancelled::ConnectionDeadline);
         }

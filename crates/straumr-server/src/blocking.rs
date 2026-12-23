@@ -69,7 +69,7 @@
 //!
 //! To stop, keep a [ShutdownHandle] before entering the serve loop. Stop
 //! and admission share a lock. Once admitted, an exchange may finish until
-//! forced shutdown or the connection deadline. Callback entry is committed
+//! the end of the drain time, forced shutdown or the connection deadline. Callback entry is committed
 //! at the last cancellation check. Running code must cooperate. A forced
 //! read failure, reset, failed interim write or expired connection can drop
 //! a body callback without running it.
@@ -275,13 +275,7 @@ impl Driver {
     ) -> Self {
         Self {
             config,
-            io: Conn::new(
-                config.transport,
-                config.admission.drain_timeout,
-                start,
-                slot,
-                whose,
-            ),
+            io: Conn::new(config.transport, start, slot, whose),
             transport: None,
         }
     }

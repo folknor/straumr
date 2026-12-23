@@ -14,11 +14,78 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-#[derive(Default)]
 struct Registry {
     places: Places<Entry>,
-    stopped: Option<Instant>,
-    forced: bool,
+    /// What a stop leaves the connections, once the server serves.
+    drain: Duration,
+    stop: Stop,
+}
+
+#[derive(Clone, Copy)]
+enum Stop {
+    No,
+    /// Since then.
+    Draining(Instant),
+    /// Whatever is left is cut off, for the `reason` that came first: nobody
+    /// is told of another one. Whoever finds that the drain time has ended
+    /// says so here. The sockets are shut in a step of their own, `cut`, for
+    /// it may be found under other locks.
+    Over {
+        reason: Reason,
+        cut: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Reason {
+    Expired,
+    Forced,
+}
+impl From<Reason> for Cancelled {
+    fn from(reason: Reason) -> Self {
+        match reason {
+            Reason::Expired => Self::DrainExpired,
+            Reason::Forced => Self::Forced,
+        }
+    }
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            places: Places::default(),
+            drain: crate::Admission::default().drain_timeout,
+            stop: Stop::No,
+        }
+    }
+}
+
+impl Registry {
+    fn stopped(&self) -> bool {
+        !matches!(self.stop, Stop::No)
+    }
+
+    /// When the connections that are left have to end, or why they had to.
+    /// Never while there is no stop. This looks at no clock.
+    fn deadline(&self) -> Result<Deadline, Cancelled> {
+        match self.stop {
+            Stop::No => Ok(Deadline::NEVER),
+            Stop::Draining(start) => Ok(Deadline::after(start, self.drain)),
+            Stop::Over { reason, .. } => Err(reason.into()),
+        }
+    }
+
+    /// The same at `now`. An abort that has come since the clock was asked
+    /// counts, and not a time that ended after it.
+    fn check(&mut self, now: Instant) -> Result<Deadline, Cancelled> {
+        let end = self.deadline()?;
+        if end.passed(now) {
+            let reason = Reason::Expired;
+            self.stop = Stop::Over { reason, cut: false };
+            return Err(reason.into());
+        }
+        Ok(end)
+    }
 }
 
 struct Entry {
@@ -108,35 +175,59 @@ impl ShutdownHandle {
     /// Stop admission and wake idle and partial head readers. Admitted
     /// exchanges get the drain budget measured from the first stop.
     pub fn shutdown(&self) {
-        self.stop(false);
-    }
-
-    /// Stop immediately, cancel callbacks cooperatively and shut all sockets.
-    pub fn abort(&self) {
-        self.stop(true);
-    }
-
-    fn stop(&self, force: bool) -> Instant {
         // The application's clock can itself ask how many slots are taken.
         let now = self.now();
         let mut state = self.lock();
-        if let Some(start) = state.stopped
-            && (state.forced || !force)
-        {
-            return start;
+        if state.stopped() {
+            return;
         }
-        let start = *state.stopped.get_or_insert(now);
-        state.forced = force;
+        state.stop = Stop::Draining(now);
         for entry in state.places.holders_mut() {
-            if force || entry.reading_head {
-                entry.wake(force);
+            if entry.reading_head {
+                entry.wake(false);
             }
         }
+        self.tell(state, false);
+    }
+
+    /// Stop immediately, cancel callbacks cooperatively and shut all sockets.
+    /// What is cut off is told [`Cancelled::Forced`], unless the drain time has
+    /// ended before.
+    pub fn abort(&self) {
+        let now = self.now();
+        let mut state = self.lock();
+        // If it has, that is what ended them. One that ends as this comes may
+        // be either, but the same for everybody.
+        let _end = state.check(now);
+        self.cut(state, Reason::Forced);
+    }
+
+    /// Shut all sockets, for `reason` if there is none yet. That is done before
+    /// any code of the application runs, which the server may be unwinding over.
+    fn cut(&self, mut state: MutexGuard<'_, Registry>, reason: Reason) {
+        let late = state.stopped();
+        let reason = match state.stop {
+            Stop::Over { cut: true, .. } => return,
+            Stop::Over { reason, .. } => reason,
+            Stop::No | Stop::Draining(_) => reason,
+        };
+        state.stop = Stop::Over { reason, cut: true };
+        // Nobody is left to cut off, and nobody comes after a stop.
+        if late && state.places.len() == 0 {
+            return;
+        }
+        for entry in state.places.holders_mut() {
+            entry.wake(true);
+        }
+        self.tell(state, true);
+    }
+
+    fn tell(&self, state: MutexGuard<'_, Registry>, forced: bool) {
         self.0.changed.notify_all();
         drop(state);
         #[cfg(any(unix, windows))]
         self.wake_accept();
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStopping { forced: force });
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStopping { forced });
         #[cfg(feature = "web")]
         {
             let hook = self
@@ -149,7 +240,6 @@ impl ShutdownHandle {
                 hook();
             }
         }
-        start
     }
 
     /// Run `hook` on every stop, after the sockets have been woken.
@@ -177,7 +267,7 @@ impl ShutdownHandle {
     /// when to ask again if those are not enough.
     fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (usize, Deadline) {
         let mut state = self.lock();
-        if state.stopped.is_some() {
+        if state.stopped() {
             return (0, Deadline::NEVER);
         }
         let (evicted, next) = state.places.evict(demand, limit, now);
@@ -203,23 +293,48 @@ impl ShutdownHandle {
         (evicted.len(), next)
     }
 
-    /// When a stop ends the connections that are left `drain` for the rest of
-    /// their work. Never while there is none.
-    pub(crate) fn end(&self, drain: Duration) -> Result<Deadline, Cancelled> {
-        let state = self.lock();
-        if state.forced {
-            return Err(Cancelled::Forced);
+    /// Give the connections `drain` for the rest of their work after a stop,
+    /// also after one that has come already.
+    pub(crate) fn set_drain(&self, drain: Duration) {
+        self.lock().drain = drain;
+    }
+
+    /// See [`Registry::deadline`].
+    #[cfg(feature = "web")]
+    pub(crate) fn deadline(&self) -> Result<Deadline, Cancelled> {
+        self.lock().deadline()
+    }
+
+    /// When a stop ends the connections, or why it has, and the time it is by
+    /// `clock`. That is asked last, so whatever else it is held against has
+    /// lost none to a wait for the lock.
+    pub(crate) fn check(
+        &self,
+        clock: impl FnOnce() -> Instant,
+    ) -> Result<(Instant, Deadline), Cancelled> {
+        let end = self.lock().deadline()?;
+        let now = clock();
+        if !end.passed(now) {
+            return Ok((now, end));
         }
-        Ok(state
-            .stopped
-            .map_or(Deadline::NEVER, |start| Deadline::after(start, drain)))
+        // An abort may have come meanwhile. Nobody is told of the end before
+        // it is the reason for everybody.
+        let mut state = self.lock();
+        let first = matches!(state.stop, Stop::Draining(_));
+        let end = state.check(now);
+        if first && end.is_err() {
+            // The listener has yet to shut the sockets, and may think it has
+            // time.
+            self.0.changed.notify_all();
+        }
+        end.map(|end| (now, end))
     }
 
     /// Whether the server stops or wants this connection's place for another.
     /// A connection that reads a head has been woken for that.
     pub(crate) fn woken(&self, id: u64) -> bool {
         let state = self.lock();
-        state.stopped.is_some() || state.places.evicted(id)
+        state.stopped() || state.places.evicted(id)
     }
 
     pub fn active(&self) -> usize {
@@ -238,25 +353,41 @@ impl ShutdownHandle {
     /// Zero is final only after stop. A handler counts itself, so wait from
     /// outside handlers. Application-owned worker threads need their own join.
     pub fn wait(&self, timeout: Duration) -> usize {
-        self.wait_until(Deadline::after(self.now(), timeout), false)
-    }
-
-    fn wait_until(&self, deadline: Deadline, draining: bool) -> usize {
+        let deadline = Deadline::after(self.now(), timeout);
         loop {
             let left = deadline.left(self.now());
             let state = self.lock();
-            if state.places.len() == 0 || (draining && state.forced) || left.is_zero() {
+            if state.places.len() == 0 || left.is_zero() {
                 return state.places.len();
             }
-            // Test and sleep under one lock, then release it before sampling
-            // the clock again.
-            drop(
-                self.0
-                    .changed
-                    .wait_timeout(state, left.min(MAX_WAIT))
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            self.sleep(state, left);
         }
+    }
+
+    /// Wait for the connections after a stop. How many are left once they are
+    /// to be cut off.
+    fn drained(&self) -> usize {
+        loop {
+            let now = self.now();
+            let mut state = self.lock();
+            let count = state.places.len();
+            match state.check(now) {
+                Ok(end) if count > 0 => self.sleep(state, end.left(now)),
+                _ => return count,
+            }
+        }
+    }
+
+    /// Until something changes. Test and sleep under one lock, which is
+    /// released before anybody samples the clock again.
+    fn sleep(&self, state: MutexGuard<'_, Registry>, left: Duration) {
+        let left = left.min(MAX_WAIT);
+        drop(
+            self.0
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 
     /// Sleep until a stop, `delay` or a day at most.
@@ -264,7 +395,7 @@ impl ShutdownHandle {
         let _wait = self
             .0
             .changed
-            .wait_timeout_while(self.lock(), delay.min(MAX_WAIT), |s| s.stopped.is_none())
+            .wait_timeout_while(self.lock(), delay.min(MAX_WAIT), |s| !s.stopped())
             .unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -279,7 +410,7 @@ impl StopToken {
         Self(stop)
     }
     pub fn stopping(&self) -> bool {
-        self.0.lock().stopped.is_some()
+        self.0.lock().stopped()
     }
     /// Sleep for `timeout`, or less when the server stops. True once it does.
     pub fn wait(&self, timeout: Duration) -> bool {
@@ -366,7 +497,7 @@ impl Slot {
         // The application's clock can itself ask how many slots are taken.
         let now = self.stop().now();
         let state = self.stop().lock();
-        if state.stopped.is_some() {
+        if state.stopped() {
             return false;
         }
         let stage = if reading_head {
@@ -452,7 +583,7 @@ impl Slot {
     pub fn called_back(&self) -> bool {
         let (state, id) = (self.stop().lock(), self.whose.id);
         let reads = state.places.holder(id).is_some_and(|e| e.reading_head);
-        reads && (state.stopped.is_some() || state.places.evicted(id))
+        reads && (state.stopped() || state.places.evicted(id))
     }
     /// The handle to ask [`ShutdownHandle::woken`] once the slot may belong to
     /// another thread. Holding on to the slot itself would keep it taken, and
@@ -463,17 +594,21 @@ impl Slot {
     }
 
     pub fn stopping(&self) -> bool {
-        self.stop().lock().stopped.is_some()
+        self.stop().lock().stopped()
     }
 
-    pub(super) fn drain_end(&self, drain: Duration) -> Result<Deadline, Cancelled> {
-        self.stop().end(drain)
+    /// See [`ShutdownHandle::check`].
+    pub(super) fn check(
+        &self,
+        clock: impl FnOnce() -> Instant,
+    ) -> Result<(Instant, Deadline), Cancelled> {
+        self.stop().check(clock)
     }
 
     #[cfg(any(feature = "tls", feature = "web"))]
-    pub fn remaining(&self, drain: Duration) -> Result<Duration, Cancelled> {
-        let end = self.drain_end(drain)?;
-        crate::time::left(end, self.stop().now()).map_err(|_| Cancelled::DrainExpired)
+    pub fn remaining(&self) -> Result<Duration, Cancelled> {
+        let (now, end) = self.check(|| self.stop().now())?;
+        Ok(end.left(now))
     }
 }
 
@@ -509,6 +644,9 @@ impl Slot {
             events,
             phase: Mutex::new(Phase::Setup),
         }
+    }
+    pub fn set_drain(&self, drain: Duration) {
+        self.stop().set_drain(drain);
     }
     pub fn meet(&self, fate: Fate) {
         match fate {
@@ -553,10 +691,11 @@ impl Drop for Registration {
     }
 }
 
+/// Cuts off whoever is left if the listener unwinds.
 struct Guard(ShutdownHandle);
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.0.abort();
+        self.0.cut(self.0.lock(), Reason::Forced);
     }
 }
 
@@ -703,8 +842,8 @@ impl Listen {
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<usize> {
         let stop = self.events.stop.clone();
+        stop.set_drain(self.admission.drain_timeout);
         let _guard = Guard(stop.clone());
-        let drain = self.admission.drain_timeout;
         let result = self.accept(run);
         #[cfg(any(unix, windows))]
         drop(
@@ -714,11 +853,11 @@ impl Listen {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take(),
         );
-        let start = stop.stop(false);
+        stop.shutdown();
         drop(self);
-        let survivors = stop.wait_until(Deadline::after(start, drain), true);
+        let survivors = stop.drained();
+        stop.cut(stop.lock(), Reason::Expired);
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerDrained { survivors });
-        stop.abort();
         result.map(|()| survivors)
     }
 
@@ -761,7 +900,7 @@ impl Listen {
                 .unwrap_or_else(PoisonError::into_inner) = Some(notify);
             (wake, Vec::with_capacity(self.sources.len() + 1))
         };
-        while stop.lock().stopped.is_none() {
+        while !stop.lock().stopped() {
             loop {
                 // Counted first: that may wait for a lock, and nobody whose
                 // time is up meanwhile may be let in.
@@ -909,7 +1048,7 @@ impl Listen {
         {
             let now = self.events.stop.now();
             let mut state = self.events.stop.lock();
-            if state.stopped.is_some() {
+            if state.stopped() {
                 drop(state);
                 self.reject(peer.id, &peer.origin);
                 return None;
@@ -1069,4 +1208,87 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     stop.lock().places.admit(1, Instant::now(), entry);
     stop.shutdown();
     assert_eq!(stop.wait(Duration::ZERO), 1);
+}
+
+#[cfg(test)]
+fn draining() -> (ShutdownHandle, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let socket = listener.accept().unwrap().0;
+    let entry = Entry {
+        socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
+        reading_head: false,
+        shut: false,
+    };
+    let stop = ShutdownHandle::default();
+    stop.lock().places.admit(1, Instant::now(), entry);
+    stop.shutdown();
+    (stop, peer)
+}
+
+#[cfg(test)]
+#[test]
+fn everybody_hears_the_first_reason() {
+    let now = Instant::now();
+    let late = now + Duration::from_secs(3600);
+
+    // An abort comes while a connection asks its clock, which is late.
+    let (stop, _peer) = draining();
+    let aborted = || {
+        stop.abort();
+        late
+    };
+    assert_eq!(stop.check(aborted), Err(Cancelled::Forced));
+
+    // A connection finds the end of the drain time before the listener does,
+    // and an abort has the sockets still to shut.
+    let (stop, mut peer) = draining();
+    assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
+    stop.abort();
+    assert_eq!(stop.check(|| now), Err(Cancelled::DrainExpired));
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+
+    // Nobody has found it before the abort itself.
+    let (stop, _peer) = draining();
+    stop.set_drain(Duration::ZERO);
+    stop.abort();
+    assert_eq!(stop.check(|| now), Err(Cancelled::DrainExpired));
+}
+
+/// By its own reckoning it has time, as after a clock that was asked too early.
+#[cfg(test)]
+#[test]
+fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
+    let (stop, _peer) = draining();
+    let listener = stop.clone();
+    let (tx, told) = mpsc::channel();
+    let _listens = std::thread::spawn(move || {
+        let state = listener.lock();
+        tx.send(None).unwrap();
+        // The lock is free again only once it sleeps.
+        listener.sleep(state, MAX_WAIT);
+        tx.send(Some(listener.drained())).unwrap();
+    });
+    let within = Duration::from_secs(5);
+    assert_eq!(told.recv_timeout(within), Ok(None));
+    let late = Instant::now() + Duration::from_secs(3600);
+    assert!(stop.check(|| late).is_err());
+    assert_eq!(told.recv_timeout(within), Ok(Some(1)));
+}
+
+#[cfg(all(test, feature = "web"))]
+#[test]
+fn nobody_is_cut_off_after_a_clean_drain() {
+    let told = Arc::new(AtomicU64::new(0));
+    let (stop, _peer) = draining();
+    let count = Arc::clone(&told);
+    stop.on_stop(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    drop(stop.lock().places.remove(1));
+    assert_eq!(stop.drained(), 0);
+    stop.cut(stop.lock(), Reason::Expired);
+    stop.abort();
+    assert_eq!(told.load(Ordering::Relaxed), 0);
 }

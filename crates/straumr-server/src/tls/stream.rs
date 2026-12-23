@@ -26,8 +26,8 @@ pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 struct Wire {
     clock: fn() -> Instant,
     socket: Arc<TcpStream>,
-    /// The connection's registration, with the time a stop leaves it.
-    slot: Option<(Arc<Slot>, Duration)>,
+    /// The connection's registration.
+    slot: Option<Arc<Slot>>,
     read_end: Deadline,
     write_end: Deadline,
     /// Reads left in a probe, none of which waits.
@@ -68,15 +68,13 @@ impl Wire {
     /// Whether a stop or an eviction wants this thread back. It shuts the
     /// read side of a head reader and of nobody else.
     fn called_back(&self) -> bool {
-        self.slot
-            .as_ref()
-            .is_some_and(|(slot, _)| slot.called_back())
+        self.slot.as_ref().is_some_and(|slot| slot.called_back())
     }
 
     /// Whether to give up on output the peer does not take. Once evicted, the
     /// connection holds up another peer.
     fn given_up(&self) -> bool {
-        self.slot.as_ref().is_some_and(|(slot, _)| slot.evicted())
+        self.slot.as_ref().is_some_and(|slot| slot.evicted())
             || (!self.closing && self.called_back())
     }
 
@@ -92,7 +90,7 @@ impl Wire {
     /// What a stop leaves the connection. Nothing goes on after that.
     fn remaining(&self) -> io::Result<Duration> {
         match &self.slot {
-            Some((slot, drain)) => Ok(slot.remaining(*drain)?),
+            Some(slot) => Ok(slot.remaining()?),
             None => Ok(Duration::MAX),
         }
     }
@@ -297,7 +295,7 @@ impl Stream {
     pub(crate) fn accept(
         conn: Connection,
         socket: Arc<TcpStream>,
-        slot: Option<(Arc<Slot>, Duration)>,
+        slot: Option<Arc<Slot>>,
         end: Deadline,
         clock: fn() -> Instant,
     ) -> io::Result<Self> {
@@ -471,7 +469,7 @@ mod tests {
         let wire = Wire {
             clock: Instant::now,
             socket,
-            slot: Some((Arc::new(Slot::register(endpoint, reading_head)), DRAIN)),
+            slot: Some(Arc::new(Slot::register(endpoint, reading_head))),
             read_end: Deadline::NEVER,
             write_end: Deadline::NEVER,
             probe: None,
@@ -554,7 +552,7 @@ mod tests {
             let (_peer, mut wire) = wire(head);
             wire.closing = closing;
             wire.write_end = Deadline::after(Instant::now(), LIMIT);
-            let slot = Arc::clone(&wire.slot.as_ref().unwrap().0);
+            let slot = Arc::clone(wire.slot.as_ref().unwrap());
             let end = std::thread::scope(|scope| {
                 let writing = scope.spawn(|| fill(&mut wire));
                 std::thread::sleep(Duration::from_millis(100));
@@ -576,7 +574,7 @@ mod tests {
         let (_peer, mut wire) = wire(true);
         wire.closing = true;
         wire.write_end = Deadline::after(Instant::now(), Duration::from_secs(5));
-        let slot = Arc::clone(&wire.slot.as_ref().unwrap().0);
+        let slot = Arc::clone(wire.slot.as_ref().unwrap());
         slot.meet(Fate::Evicted);
         assert_eq!(wire.write(b"goodbye").unwrap(), 7);
         assert_eq!(fill(&mut wire), ErrorKind::ConnectionAborted);
@@ -595,8 +593,8 @@ mod tests {
             for head in [false, true] {
                 let (_peer, mut wire) = wire(head);
                 wire.closing = true;
-                let (slot, time) = wire.slot.as_mut().unwrap();
-                *time = drain;
+                let slot = wire.slot.as_ref().unwrap();
+                slot.set_drain(drain);
                 slot.meet(fate);
                 // Although there is room for it.
                 let errors = [
@@ -621,7 +619,7 @@ mod tests {
         let outbox = Outbox::new(
             (Endpoint::Tcp(Arc::clone(&wire.socket), Security::Plain), 1),
             &poller,
-            (blocking::ShutdownHandle::default(), DRAIN),
+            blocking::ShutdownHandle::default(),
             Deadline::NEVER,
             Instant::now,
             (1, DRAIN),
@@ -651,7 +649,7 @@ mod tests {
         let outbox = Outbox::new(
             (Endpoint::Tcp(Arc::clone(&wire.socket), security), 1),
             &poller,
-            (blocking::ShutdownHandle::default(), DRAIN),
+            blocking::ShutdownHandle::default(),
             Deadline::NEVER,
             Instant::now,
             (1, DRAIN),
@@ -672,7 +670,7 @@ mod tests {
     fn a_stop_is_not_taken_for_the_end_of_the_peer() {
         for head in [true, false] {
             let (peer, mut wire) = wire(head);
-            let slot = Arc::clone(&wire.slot.as_ref().unwrap().0);
+            let slot = Arc::clone(wire.slot.as_ref().unwrap());
             slot.meet(Fate::Stopped);
             assert!(wire.remaining().is_ok());
             if !head {
