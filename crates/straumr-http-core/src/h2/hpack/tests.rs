@@ -219,10 +219,10 @@ fn test_size_update_rules() {
     d.set_max_size(1000);
     d.decode(b"\x20\x82", &mut list).unwrap();
     assert_eq!(d.table_max(), 0);
-    // An empty block leaves the requirement for the next one.
+    // An empty block also fails the requirement and cannot discharge it.
     let mut d = Decoder::new(4096);
     d.set_max_size(0);
-    d.decode(b"", &mut list).unwrap();
+    assert_eq!(d.decode(b"", &mut list), Err(HpackError::SizeUpdateMissing));
     assert_eq!(
         d.decode(b"\x82", &mut list),
         Err(HpackError::SizeUpdateMissing)
@@ -397,4 +397,31 @@ fn test_static_credential_names_are_never_indexed() {
     assert_eq!(enc.table_size(), 0);
     let (block, _) = one(&mut enc, &mut dec, HeaderField::new(b"authorization", b""));
     assert_eq!(block, b"\x1f\x08\x00");
+}
+
+#[test]
+fn largest_table_update_round_trips() {
+    let mut encoder = Encoder::new(u32::MAX as usize);
+    encoder.set_peer_max_size(u32::MAX as usize);
+    let mut block = vec![];
+    encoder.encode([], &mut block);
+    let mut decoder = Decoder::new(4096);
+    decoder.set_max_size(u32::MAX as usize);
+    decoder.decode(&block, &mut HeaderList::new(0)).unwrap();
+    assert_eq!(decoder.table_max(), encoder.table_max());
+    assert_eq!(decoder.table_max(), MAX_TABLE_SIZE as usize);
+}
+
+#[test]
+fn table_shrink_must_be_the_first_update_after_a_rebound() {
+    let mut decoder = Decoder::new(4096);
+    decoder.set_max_size(0);
+    decoder.set_max_size(4096);
+    let mut list = HeaderList::new(4096);
+    assert_eq!(
+        decoder.clone().decode(&[0x21, 0x20], &mut list),
+        Err(HpackError::SizeUpdateMissing)
+    );
+    decoder.decode(&[0x20, 0x21], &mut list).unwrap();
+    assert_eq!(decoder.table_max(), 1);
 }

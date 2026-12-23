@@ -181,7 +181,13 @@ pub enum Violation {
         /// The stream.
         stream: StreamId,
     },
-    /// A client sent `PUSH_PROMISE`.
+    /// A server explicitly enabled push (RFC 9113 section 6.5.2).
+    ServerEnabledPush,
+    /// Extended CONNECT was disabled after being enabled (RFC 8441 section 3).
+    ConnectDisabled,
+    /// The legacy priority setting changed after the first SETTINGS (RFC 9218 section 2.1).
+    PrioritiesChanged,
+    /// A peer sent `PUSH_PROMISE` when push is disabled.
     PushPromise,
     /// A `SETTINGS` acknowledgment with none outstanding.
     UnsolicitedSettingsAck,
@@ -208,7 +214,12 @@ impl fmt::Display for Violation {
                     stream.value()
                 )
             }
-            Self::PushPromise => f.write_str("a client sent PUSH_PROMISE"),
+            Self::ServerEnabledPush => f.write_str("a server enabled push"),
+            Self::ConnectDisabled => f.write_str("extended CONNECT was disabled after negotiation"),
+            Self::PrioritiesChanged => {
+                f.write_str("the priority setting changed after negotiation")
+            }
+            Self::PushPromise => f.write_str("the peer sent PUSH_PROMISE when push is disabled"),
             Self::UnsolicitedSettingsAck => f.write_str("SETTINGS acknowledged without being sent"),
             Self::PriorityUpdate => f.write_str("a server sent PRIORITY_UPDATE"),
             Self::GoAwayRaised => f.write_str("a GOAWAY took back what an earlier one said"),
@@ -298,6 +309,8 @@ pub enum Malformed {
     ForbiddenTrailer,
     /// A second field section without `END_STREAM`.
     TrailersWithoutEnd,
+    /// HEADERS on a connected tunnel (RFC 9113 section 8.5).
+    TunnelHeaders,
     /// `content-length` is forbidden, invalid, repeated or inconsistent with the body.
     ContentLength,
     /// The head, written as HTTP/1.1, was refused by
@@ -327,6 +340,7 @@ impl core::fmt::Display for Malformed {
             Self::Authority => "the authority is malformed or named twice differently",
             Self::PseudoInTrailers => "a pseudo-field in trailers",
             Self::ForbiddenTrailer => "a field that trailers cannot carry",
+            Self::TunnelHeaders => "headers on a connected tunnel",
             Self::TrailersWithoutEnd => "a second field section that does not end the stream",
             Self::ContentLength => "the content-length is invalid or does not match the body",
             Self::Http(_) => "the head is not a valid HTTP request",

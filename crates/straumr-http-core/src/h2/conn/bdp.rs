@@ -7,7 +7,7 @@
 //! 2. Count the bytes received while it is out.
 //! 3. On its acknowledgment, fold the round trip into a running average and
 //!    take bytes / round trip as the bandwidth. A sample that reaches 2/3 of
-//!    the current window doubles the window, up to [`LIMIT`].
+//!    the current window sets it to twice the sample size, up to [`LIMIT`].
 //!
 //! Every acknowledgment schedules the next sample, whether or not it grew
 //! the window, so growth never stops after the first one (rama #1362).
@@ -50,7 +50,7 @@ impl Bdp {
     /// `len` body bytes arrived at `now`. True when a `PING` should go out
     /// to start a sample.
     pub(super) fn data(&mut self, len: usize, now: Instant) -> bool {
-        if self.next_at.is_some_and(|at| now < at) {
+        if len == 0 || self.next_at.is_some_and(|at| now < at) {
             return false;
         }
         self.next_at = None;
@@ -78,7 +78,9 @@ impl Bdp {
     }
 
     fn calculate(&mut self, bytes: usize, rtt: Duration) -> Option<u32> {
-        if self.window >= LIMIT {
+        // A coarse driver clock can put both ends of a sample on the
+        // same tick. An infinite peak would bar all later timed samples.
+        if self.window >= LIMIT || rtt.is_zero() {
             self.stabilize();
             return None;
         }
@@ -89,16 +91,13 @@ impl Bdp {
         } else {
             (rtt - self.rtt).mul_add(0.125, self.rtt)
         };
-        // A zero round trip (a coarse clock) gives an infinite bandwidth,
-        // which is still a larger one; the window rule below is what bounds
-        // the growth.
         let bandwidth = bytes as f64 / (self.rtt * 1.5);
         if bandwidth < self.max_bandwidth {
             self.stabilize();
             return None;
         }
         self.max_bandwidth = bandwidth;
-        if bytes >= self.window as usize * 2 / 3 {
+        if bytes >= (self.window as usize * 2).div_ceil(3) {
             self.window = u32::try_from(bytes.saturating_mul(2))
                 .unwrap_or(LIMIT)
                 .min(LIMIT);
@@ -115,7 +114,7 @@ impl Bdp {
         if self.delay < Duration::from_secs(10) {
             self.stable += 1;
             if self.stable >= 2 {
-                self.delay *= 4;
+                self.delay = (self.delay * 4).min(Duration::from_secs(10));
                 self.stable = 0;
             }
         }
@@ -176,6 +175,28 @@ mod tests {
             "inside the delay"
         );
         assert!(b.data(10, t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_same_tick_sample_does_not_pin_the_peak() {
+        let now = Instant::now();
+        let mut b = Bdp::new(65_536);
+        assert!(b.data(100, now));
+        assert_eq!(b.pong(now), None);
+        let later = now + Duration::from_secs(1);
+        assert!(b.data(50_000, later));
+        assert_eq!(b.pong(later + Duration::from_millis(1)), Some(100_000));
+    }
+
+    #[test]
+    fn sampling_observes_the_threshold_and_delay_cap() {
+        let mut b = Bdp::new(65_536);
+        assert!(!b.data(0, Instant::now()));
+        for _ in 0..10 {
+            assert_eq!(b.calculate(43_690, Duration::from_millis(1)), None);
+        }
+        assert_eq!(b.delay, Duration::from_secs(10));
+        assert_eq!(b.calculate(43_691, Duration::from_millis(1)), Some(87_382));
     }
 
     #[test]

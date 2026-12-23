@@ -57,6 +57,7 @@ use core::fmt;
 
 pub use decoder::Decoder;
 pub use encoder::Encoder;
+pub(crate) use int::MAX_TABLE_SIZE;
 
 use crate::h2::error::ErrorCode;
 use crate::redact::{Hidden, Name};

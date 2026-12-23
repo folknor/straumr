@@ -20,7 +20,6 @@ pub enum ResponsePlan {
 
 #[derive(Debug, Default)]
 pub struct ServerStream {
-    sent_final: bool,
     priority: PriorityParams,
     /// An extended CONNECT's :protocol.
     protocol: Option<Box<[u8]>>,
@@ -28,13 +27,6 @@ pub struct ServerStream {
 
 impl sealed::Sealed for Server {
     type StreamState = ServerStream;
-    fn can_receive(_: &ServerStream) -> bool {
-        // A server stream opens on its request head.
-        true
-    }
-    fn can_send(state: &ServerStream) -> bool {
-        state.sent_final
-    }
     fn untouched(_: &ServerStream) -> bool {
         false
     }
@@ -58,6 +50,9 @@ impl Connection<Server> {
             return Err(ConnErrorKind::Protocol(Violation::BadStreamId {
                 stream: prioritized,
             }));
+        }
+        if self.excluded(prioritized) {
+            return Ok(Step::Nothing);
         }
         let Some(priority) = PriorityParams::try_parse(field) else {
             return Ok(Step::Nothing);
@@ -100,12 +95,6 @@ impl Connection<Server> {
             // Updates for streams that can no longer open.
             self.pending_priority = self.pending_priority.split_off(&(id + 1));
         }
-        if let State::Draining { last, .. } = self.state
-            && id > last
-        {
-            // After the final GOAWAY: ignored, as RFC 9113 says.
-            return Ok(Step::Nothing);
-        }
         if self.streams.len() >= self.config.max_concurrent_streams as usize {
             self.events.push_back(Queued::Rejected {
                 stream,
@@ -120,9 +109,9 @@ impl Connection<Server> {
             local_ended: false,
             role: ServerStream::default(),
             method: Kind::Other,
-            content_length: None,
+            response: None,
             received: 0,
-            send_length: None,
+            request_length: None,
             sent: 0,
             recv_window: i64::from(self.config.stream_window),
             held: 0,
@@ -173,7 +162,7 @@ impl Connection<Server> {
                 return Ok(Step::Nothing);
             }
         };
-        s.content_length = mapped.content_length;
+        s.request_length = mapped.content_length;
         s.method = mapped.method;
         s.role.protocol = mapped.protocol;
         s.role.priority = pending.unwrap_or_else(|| self.field_priority());
@@ -219,7 +208,7 @@ impl Connection<Server> {
             Some(Malformed::TrailersWithoutEnd)
         } else if self.list.is_oversized() {
             Some(Malformed::FieldValue)
-        } else if s.content_length.is_some_and(|cl| cl != s.received) {
+        } else if s.data_length(true).is_some_and(|cl| cl != s.received) {
             Some(Malformed::ContentLength)
         } else {
             fields::check_trailers(&self.list).err()
@@ -249,7 +238,7 @@ impl Connection<Server> {
             .streams
             .get(&stream.value())
             .ok_or(SendError::UnknownStream)?;
-        if s.role.sent_final {
+        if s.response.is_some() {
             return Err(SendError::OutOfOrder);
         }
         let (section, framing) = Section::response(s.method, status, fields, end_stream)?;
@@ -259,11 +248,7 @@ impl Connection<Server> {
             return Ok(ResponsePlan::Interim);
         }
         if let Some(s) = self.streams.get_mut(&stream.value()) {
-            s.role.sent_final = true;
-            s.send_length = framing.data_length();
-            if framing == ResponseFraming::Tunnel {
-                s.content_length = None;
-            }
+            s.response = Some(framing);
             if end_stream {
                 s.local_ended = true;
                 self.completed = self.completed.saturating_add(1);

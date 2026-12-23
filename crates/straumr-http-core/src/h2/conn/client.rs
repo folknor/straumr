@@ -16,20 +16,12 @@ pub enum Probe {
 #[derive(Debug, Default)]
 pub struct ClientStream {
     interim: u16,
-    received_final: bool,
 }
 
 impl sealed::Sealed for Client {
     type StreamState = ClientStream;
-    fn can_receive(state: &ClientStream) -> bool {
-        state.received_final
-    }
-    fn can_send(_: &ClientStream) -> bool {
-        // A client stream opens when its request head is queued.
-        true
-    }
     fn untouched(state: &ClientStream) -> bool {
-        !state.received_final && state.interim == 0
+        state.interim == 0
     }
     fn headers(conn: &mut ClientConn, stream: StreamId, end: bool) -> Result<Step, Fail> {
         conn.response_block(stream, end)
@@ -70,12 +62,12 @@ impl Connection<Client> {
         if self.list.is_oversized() {
             return reject(self, Rejection::HeadersTooLarge);
         }
-        if s.role.received_final {
+        if s.response.is_some() {
             // Trailers: they end the stream.
             if !end_stream {
                 return reject(self, Rejection::Malformed(Malformed::TrailersWithoutEnd));
             }
-            if s.content_length.is_some_and(|cl| cl != s.received) {
+            if s.data_length(false).is_some_and(|cl| cl != s.received) {
                 return reject(self, Rejection::Malformed(Malformed::ContentLength));
             }
             if let Err(m) = fields::check_trailers(&self.list) {
@@ -112,12 +104,7 @@ impl Connection<Client> {
         }
         self.record_work();
         if let Some(s) = self.streams.get_mut(&id) {
-            s.role.received_final = true;
-            s.content_length = content_length;
-            if framing == ResponseFraming::Tunnel {
-                // Both directions now carry tunnel bytes.
-                s.send_length = None;
-            }
+            s.response = Some(framing);
             s.peer_ended = end_stream;
         }
         self.close_if_done(stream);
@@ -192,7 +179,8 @@ impl Connection<Client> {
     /// no body follows; otherwise send it with
     /// [`send_data`](Connection::send_data), whose total must match a
     /// `content-length` given here. CONNECT and TRACE have no content.
-    /// A successful CONNECT opens the stream for tunnel data. For TRACE
+    /// Wait for a 2xx response to CONNECT before sending tunnel bytes.
+    /// An empty DATA frame can still end the request. For TRACE
     /// omit sensitive fields. Authorization, Proxy-Authorization and Cookie
     /// are refused. A 100-continue expectation requires a body.
     ///
@@ -214,7 +202,7 @@ impl Connection<Client> {
         if self.streams.len() >= limit {
             return Err(SendError::Busy);
         }
-        let (section, send_length) = Section::request(request, end_stream)?;
+        let (section, request_length) = Section::request(request, end_stream)?;
         let end_stream = self.write_section(stream, section);
         self.next_stream = self.next_stream.saturating_add(2);
         let s = Stream {
@@ -222,9 +210,9 @@ impl Connection<Client> {
             local_ended: end_stream,
             role: ClientStream::default(),
             method: Kind::from(&request.method),
-            content_length: None,
+            response: None,
             received: 0,
-            send_length,
+            request_length,
             sent: 0,
             recv_window: i64::from(self.config.stream_window),
             held: 0,

@@ -2128,3 +2128,112 @@ fn test_each_request_event_lends_its_own_section() {
     }
     assert_eq!(seen, ["1 rejected", "3 /split 5", "3 data", "5 /last 4"]);
 }
+
+#[test]
+fn shutdown_during_partial_preface_keeps_reading_it() {
+    let mut conn = ServerConn::new(Config::new());
+    let wire = Client::new().get(1, "/").take();
+    assert!(run(&mut conn, &wire[..7]).is_empty());
+    conn.shutdown();
+    assert!(matches!(
+        run(&mut conn, &wire[7..]).as_slice(),
+        [Ev::Request { stream: 1, .. }]
+    ));
+}
+
+#[test]
+fn drain_discards_whole_exchanges_above_the_cutoff() {
+    let (mut conn, mut reader) = open(Config::new().connection_window(65535));
+    let mut c = Client::bare();
+    run(&mut conn, &c.get(1, "/").take());
+    conn.shutdown();
+    c.frame(&Frame::Ping {
+        ack: true,
+        payload: SHUTDOWN_PING,
+    });
+    c.post(3, &[])
+        .data(3, &[1; 16384], false)
+        .data(3, &[2; 16384], false)
+        .headers(3, &[(b"x-trailer", b"value")], true);
+    assert!(run(&mut conn, &c.take()).is_empty());
+    assert!(reader.read(&mut conn).contains(&Out::Window {
+        stream: 0,
+        inc: 32768
+    }));
+    assert_eq!(
+        conn.send_headers(sid(1), crate::status::OK, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
+    assert!(conn.is_done());
+}
+
+#[test]
+fn draining_output_wakes_a_partial_write() {
+    let (mut conn, mut reader) = open(Config::new().max_output(12));
+    run(&mut conn, &Client::bare().get(1, "/").take());
+    assert_eq!(
+        conn.send_headers(sid(1), crate::status::OK, &[], false),
+        Ok(ResponsePlan::Body)
+    );
+    reader.read(&mut conn);
+    assert_eq!(conn.send_data(sid(1), b"abcdef", true), Ok(3));
+    assert_eq!(conn.output().len(), 12);
+    conn.consume_output(9);
+    assert!(conn.poll().unwrap().is_none());
+    conn.consume_output(1);
+    assert!(matches!(conn.poll().unwrap(), Some(Event::Writable { stream }) if stream == sid(1)));
+    assert!(conn.poll().unwrap().is_none());
+    conn.consume_output(2);
+    assert_eq!(conn.send_data(sid(1), b"def", true), Ok(3));
+    assert_eq!(conn.open_streams(), 0);
+}
+
+#[test]
+fn an_increased_header_table_limit_takes_effect_on_ack() {
+    for ack in [false, true] {
+        let (mut conn, _) = open(Config::new().header_table_size(8192));
+        let mut c = Client::bare();
+        if ack {
+            c.frame(&Frame::Settings(Settings::ack()));
+        }
+        c.enc = Encoder::new(8192);
+        c.enc.set_peer_max_size(8192);
+        let events = run(&mut conn, &c.get(1, "/").take());
+        if ack {
+            assert!(matches!(events.as_slice(), [Ev::Request { .. }]));
+        } else {
+            assert!(matches!(
+                events.as_slice(),
+                [Ev::Error(ConnErrorKind::Hpack(
+                    crate::h2::HpackError::SizeUpdateTooLarge {
+                        size: 8192,
+                        max: 4096
+                    }
+                ))]
+            ));
+        }
+    }
+}
+
+#[test]
+fn writable_accounts_for_other_streams_between_polls() {
+    let (mut conn, mut reader) = open(Config::new().max_output(10));
+    run(&mut conn, &Client::bare().get(1, "/a").get(3, "/b").take());
+    for id in [1, 3] {
+        assert_eq!(
+            conn.send_headers(sid(id), crate::status::OK, &[], false),
+            Ok(ResponsePlan::Body)
+        );
+        assert_eq!(conn.send_data(sid(id), b"x", true), Ok(0));
+    }
+    reader.read(&mut conn);
+    assert_eq!(run(&mut conn, &[]), [Ev::Writable(1), Ev::Writable(3)]);
+    assert_eq!(conn.send_data(sid(1), b"xy", false), Ok(1));
+    assert_eq!(conn.send_data(sid(3), b"x", true), Ok(0));
+    reader.read(&mut conn);
+    assert!(matches!(conn.poll().unwrap(), Some(Event::Writable { stream }) if stream == sid(1)));
+    assert_eq!(conn.send_data(sid(1), b"y", true), Ok(1));
+    assert!(conn.poll().unwrap().is_none());
+    reader.read(&mut conn);
+    assert_eq!(run(&mut conn, &[]), [Ev::Writable(3)]);
+}

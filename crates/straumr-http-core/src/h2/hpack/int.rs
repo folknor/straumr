@@ -4,9 +4,11 @@ use alloc::vec::Vec;
 
 use super::HpackError;
 
-/// At most this many continuation bytes: 7 * 4 = 28 bits past the prefix,
-/// more than any budget here allows, and a bound on overlong encodings.
+/// Bound the size of integers and the length of overlong encodings.
 const MAX_CONTINUATION: u32 = 4;
+
+/// A size update has a five-bit prefix and at most 28 more bits.
+pub(crate) const MAX_TABLE_SIZE: u32 = 31 + ((1 << (7 * MAX_CONTINUATION)) - 1);
 
 /// Reads an integer with an `n`-bit prefix from `input[*pos..]`, advancing
 /// `pos`. The bits above the prefix in the first byte are the caller's.

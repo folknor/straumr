@@ -39,7 +39,9 @@ pub(crate) struct Table {
     /// Entries, newest first.
     entries: VecDeque<Entry>,
     /// What `Entry::at` values are offset by: bytes dropped from the front
-    /// of `bytes` since the offsets were taken.
+    /// of `bytes` since the offsets were taken. This lifetime byte count
+    /// can wrap on a long connection. Positions are modular, and each
+    /// live offset relative to the base fits within the buffer.
     base: usize,
     size: usize,
     max: usize,
@@ -85,7 +87,7 @@ impl Table {
             return Some((n, v));
         }
         let e = self.entries.get(index - 1 - STATIC_LEN)?;
-        let at = e.at - self.base;
+        let at = e.at.wrapping_sub(self.base);
         let name = self.bytes.get(at..at + e.name)?;
         let value = self.bytes.get(at + e.name..at + e.name + e.value)?;
         Some((name, value))
@@ -126,7 +128,7 @@ impl Table {
         if self.bytes.len() + len > self.max.saturating_mul(2) {
             self.compact();
         }
-        let at = self.base + self.bytes.len();
+        let at = self.base.wrapping_add(self.bytes.len());
         self.bytes.extend_from_slice(name);
         self.bytes.extend_from_slice(value);
         self.entries.push_front(Entry {
@@ -144,9 +146,9 @@ impl Table {
             self.base = 0;
             return;
         };
-        let start = oldest.at - self.base;
+        let start = oldest.at.wrapping_sub(self.base);
         let _ = self.bytes.drain(..start);
-        self.base += start;
+        self.base = oldest.at;
     }
 
     /// Finds an entry: `(index, true)` for an exact match, `(index, false)`
@@ -229,6 +231,21 @@ mod tests {
             assert_eq!(n, b"name");
             assert_eq!(value, &v[..(i % 4) as usize + 1]);
         }
+    }
+
+    #[test]
+    fn live_offsets_survive_a_lifetime_counter_wrap() {
+        let mut t = Table::new(80);
+        t.insert(b"key", b"a");
+        // The same live entry after many compactions on a 32-bit host.
+        t.base = usize::MAX - 1;
+        t.entries[0].at = t.base;
+        t.insert(b"key", b"b");
+        assert_eq!(t.get(63), Some((&b"key"[..], &b"a"[..])));
+        assert_eq!(t.get(62), Some((&b"key"[..], &b"b"[..])));
+        t.insert(b"key", b"c");
+        t.compact();
+        assert_eq!(t.get(63), Some((&b"key"[..], &b"b"[..])));
     }
 
     #[test]

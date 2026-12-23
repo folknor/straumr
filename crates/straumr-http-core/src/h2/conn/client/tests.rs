@@ -1810,3 +1810,128 @@ fn no_continue_expectation_for_an_empty_request() {
     assert_eq!(client.output().len(), before);
     assert!(client.send_request(&request, false).is_ok());
 }
+
+fn tunnel_request() -> RequestParts<'static> {
+    RequestParts {
+        method: crate::Method::CONNECT,
+        authority: crate::Authority::parse("example.com:443").unwrap(),
+        ..get("")
+    }
+}
+
+#[test]
+fn connect_payload_waits_for_success() {
+    for final_status in [crate::status::OK, crate::status::FORBIDDEN] {
+        let (mut c, mut s) = pair(Config::new());
+        let id = c.send_request(&tunnel_request(), false).unwrap();
+        pump(&mut c, &mut s);
+        for status in [crate::status::EARLY_HINTS, final_status] {
+            assert_eq!(c.send_data(id, b"pending", false), Err(SendError::Body));
+            assert!(c.output().is_empty());
+            let plan = if status.is_informational() {
+                ResponsePlan::Interim
+            } else if status == crate::status::OK {
+                ResponsePlan::Tunnel
+            } else {
+                ResponsePlan::Body
+            };
+            assert_eq!(s.send_headers(id, status, &[], false), Ok(plan));
+            pump(&mut c, &mut s);
+        }
+        if final_status == crate::status::OK {
+            assert_eq!(c.send_data(id, b"in", true), Ok(2));
+        } else {
+            assert_eq!(c.send_data(id, b"in", true), Err(SendError::Body));
+            s.send_trailers(id, &[]).unwrap();
+            assert_eq!(
+                pump(&mut c, &mut s).0,
+                [C::Trailers {
+                    stream: 1,
+                    fields: 0
+                }]
+            );
+            assert_eq!(c.send_data(id, b"", true), Ok(0));
+        }
+    }
+}
+
+#[test]
+fn tunnels_end_with_data_and_never_trailers() {
+    let (mut c, mut s) = pair(Config::new());
+    let id = c.send_request(&tunnel_request(), false).unwrap();
+    pump(&mut c, &mut s);
+    assert_eq!(
+        s.send_headers(id, crate::status::OK, &[], false),
+        Ok(ResponsePlan::Tunnel)
+    );
+    pump(&mut c, &mut s);
+    assert_eq!(c.send_trailers(id, &[]), Err(SendError::OutOfOrder));
+    assert_eq!(s.send_trailers(id, &[]), Err(SendError::OutOfOrder));
+    assert!(c.output().is_empty() && s.output().is_empty());
+
+    let mut wire = vec![];
+    frame::encode(
+        &Frame::Headers {
+            stream: id,
+            end_stream: true,
+            end_headers: true,
+            priority: None,
+            fragment: &[],
+            padding: None,
+        },
+        16384,
+        &mut wire,
+    )
+    .unwrap();
+    c.feed(&wire);
+    s.feed(&wire);
+    assert!(matches!(
+        drain_client(&mut c).last(),
+        Some(C::Reset {
+            cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+            ..
+        })
+    ));
+    assert_eq!(drain_server(&mut s), [S::Reset { stream: 1 }]);
+}
+
+#[test]
+fn shutdown_still_requires_the_first_settings() {
+    let mut c = ClientConn::new(Config::new());
+    c.send_request(&get("/"), true).unwrap();
+    c.shutdown();
+    let mut wire = vec![];
+    frame::encode(
+        &Frame::Ping {
+            ack: false,
+            payload: [0; 8],
+        },
+        16384,
+        &mut wire,
+    )
+    .unwrap();
+    c.feed(&wire);
+    assert_eq!(
+        drain_client(&mut c),
+        [C::Error(ConnErrorKind::Protocol(Violation::SettingsFirst))]
+    );
+}
+
+#[test]
+fn settings_must_be_legal_at_each_step() {
+    for id in [
+        SettingId::ENABLE_PUSH,
+        SettingId::ENABLE_CONNECT_PROTOCOL,
+        SettingId::NO_RFC7540_PRIORITIES,
+    ] {
+        let mut c = client_with_stream("GET");
+        let mut wire = vec![];
+        frame::settings_frame(&[(id, 1), (id, 0)], 16384, &mut wire).unwrap();
+        c.feed(&wire);
+        assert_eq!(
+            c.poll().unwrap_err().code(),
+            ErrorCode::PROTOCOL_ERROR,
+            "{id:?}"
+        );
+    }
+}

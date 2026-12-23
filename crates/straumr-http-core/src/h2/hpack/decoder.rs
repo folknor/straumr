@@ -123,6 +123,10 @@ impl Decoder {
     /// [`HeaderList::is_oversized`].
     pub fn decode(&mut self, block: &[u8], list: &mut HeaderList) -> Result<(), HpackError> {
         list.clear();
+        // Even empty trailers are a field block (RFC 9113 section 4.3.1).
+        if self.must_shrink_to.is_some() && !block.first().is_some_and(|b| b & 0xe0 == 0x20) {
+            return Err(HpackError::SizeUpdateMissing);
+        }
         let mut pos = 0;
         let mut at_start = true;
         while let Some(&first) = block.get(pos) {
@@ -138,14 +142,14 @@ impl Decoder {
                         max: self.max_size,
                     });
                 }
-                if self.must_shrink_to.is_some_and(|limit| size <= limit) {
-                    self.must_shrink_to = None;
+                // When the limit rose again before this block, the first
+                // instruction must still communicate the lowest limit.
+                if self.must_shrink_to.is_some_and(|limit| size > limit) {
+                    return Err(HpackError::SizeUpdateMissing);
                 }
+                self.must_shrink_to = None;
                 self.table.set_max(size);
                 continue;
-            }
-            if at_start && self.must_shrink_to.is_some() {
-                return Err(HpackError::SizeUpdateMissing);
             }
             at_start = false;
             self.scratch.clear();

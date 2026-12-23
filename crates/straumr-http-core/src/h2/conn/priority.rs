@@ -62,7 +62,7 @@ impl PriorityParams {
         loop {
             let key = s.key()?;
             let item = if s.eat(b'=') {
-                s.bare_item()?
+                s.member()?
             } else {
                 Item::Bool(true)
             };
@@ -72,8 +72,10 @@ impl PriorityParams {
                     p.urgency = u8::try_from(u).expect("urgency is between zero and seven");
                 }
                 (b"i", Item::Bool(i)) => p.incremental = i,
-                // Wrong type or out of range: ignored (RFC 9218 section 4).
-                (b"u", _) | (b"i", _) => {}
+                // A dictionary retains only the last occurrence. If it is
+                // unusable the member takes its default, even after a valid one.
+                (b"u", _) => p.urgency = Self::default().urgency,
+                (b"i", _) => p.incremental = Self::default().incremental,
                 _ => {}
             }
             s.skip_ows();
@@ -163,6 +165,26 @@ impl<'a> Scan<'a> {
         Some(())
     }
 
+    /// Dictionary values can also be inner lists (RFC 8941 section 4.2.1.2).
+    /// Neither priority parameter uses a list, but it must parse before we
+    /// can use the other members. Only items can appear inside a list.
+    fn member(&mut self) -> Option<Item> {
+        if !self.eat(b'(') {
+            return self.bare_item();
+        }
+        loop {
+            self.skip_sp();
+            if self.eat(b')') {
+                return Some(Item::Other);
+            }
+            let _ = self.bare_item()?;
+            self.params()?;
+            if !matches!(self.peek(), Some(b' ' | b')')) {
+                return None;
+            }
+        }
+    }
+
     fn bare_item(&mut self) -> Option<Item> {
         match self.peek()? {
             b'-' | b'0'..=b'9' => self.number(),
@@ -202,9 +224,18 @@ impl<'a> Scan<'a> {
             }
             b':' => {
                 self.at += 1;
-                let _ = self
-                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='));
-                self.eat(b':').then_some(Item::Other)
+                // RFC 8941 section 4.2.7 permits missing base64 padding.
+                // Check the final quantum without materializing the bytes.
+                let data =
+                    self.take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'));
+                let padding = self.take_while(|c| c == b'=');
+                let valid = match data.len() % 4 {
+                    0 => padding.is_empty(),
+                    2 => padding.len() <= 2,
+                    3 => padding.len() <= 1,
+                    _ => false,
+                };
+                (valid && self.eat(b':')).then_some(Item::Other)
             }
             b'A'..=b'Z' | b'a'..=b'z' | b'*' => {
                 let _ = self.take_while(|c| {
@@ -307,6 +338,29 @@ mod tests {
         ] {
             assert_eq!(PriorityParams::try_parse(bad), None, "{bad:?}");
             assert_eq!(PriorityParams::parse(bad), p(3, false));
+        }
+    }
+
+    #[test]
+    fn priority_uses_the_final_member_and_skips_inner_lists() {
+        assert_eq!(
+            PriorityParams::parse(b"u=1, i, u=8, i=1"),
+            PriorityParams::default()
+        );
+        assert_eq!(
+            PriorityParams::try_parse(b"u=0, other=(1;a \"b\" ?1);x, i"),
+            Some(PriorityParams {
+                urgency: 0,
+                incremental: true
+            })
+        );
+        for bad in [
+            &b"i, x=(1, 2)"[..],
+            b"i, x=(:Z:)",
+            b"i, x=:a=b:",
+            b"i, x=:Z:",
+        ] {
+            assert_eq!(PriorityParams::try_parse(bad), None);
         }
     }
 }

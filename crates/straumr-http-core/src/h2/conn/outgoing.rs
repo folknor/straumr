@@ -96,8 +96,9 @@ impl<'a> Section<'a> {
         if expects_continue && (bodyless || length == Some(0)) {
             return Err(SendError::Body);
         }
-        // Even an open TRACE without Content-Length permits no content.
-        Ok((section, if trace { Some(0) } else { length }))
+        // An open TRACE or CONNECT has no request content. The stream lifts
+        // this limit only when a successful CONNECT switches to tunnel mode.
+        Ok((section, if trace || connect { Some(0) } else { length }))
     }
 
     /// The head of a response to `method`, and what may follow it. The

@@ -29,7 +29,9 @@ const NOT_WORTH_INDEXING: [&[u8]; 11] = [
 /// `limit` is the largest dynamic table this side is willing to keep; the
 /// table used is the smaller of that and the peer's
 /// `SETTINGS_HEADER_TABLE_SIZE` (4096 until the peer says otherwise). A
-/// limit of 0 sends every field without the dynamic table.
+/// limit of 0 sends every field without the dynamic table. The limit is
+/// capped at 268,435,486 bytes, the largest size update that fits this
+/// codec's four continuation bytes.
 ///
 /// A field that is marked sensitive, or whose name says it carries a
 /// credential, is always sent as a never-indexed literal, even when a table
@@ -61,6 +63,7 @@ impl Encoder {
     /// An encoder that keeps a dynamic table of at most `limit` bytes.
     #[must_use]
     pub fn new(limit: usize) -> Self {
+        let limit = limit.min(int::MAX_TABLE_SIZE as usize);
         let peer_max = 4096;
         let size = limit.min(peer_max);
         Self {
