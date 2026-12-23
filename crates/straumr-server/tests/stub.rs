@@ -408,3 +408,55 @@ fn connection_deadline_bounds_scripted_delay() {
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
     assert!(stub.verified());
 }
+
+#[test]
+fn web_contract_inspection_does_not_block_the_next_call() {
+    let stub = Stub::start(vec![Rule::new(
+        1,
+        |_| true,
+        |_| Response::new(straumr_server::FinalStatus::NO_CONTENT),
+    )])
+    .unwrap();
+    let before = stub.calls();
+    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
+        .unwrap();
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).unwrap();
+    assert!(wire.starts_with("HTTP/1.1 204"));
+    assert!(before.is_empty());
+    assert_eq!(stub.calls().len(), 1);
+}
+
+#[test]
+fn web_contract_zero_cut_off_closes_even_without_a_payload() {
+    let stub = Stub::start_with_config(
+        vec![Rule::scripted(
+            1,
+            |_| true,
+            |_| Reply::new(Response::new(straumr_server::FinalStatus::OK)).cut_off(0),
+        )],
+        straumr_server::blocking::Config {
+            exchange: straumr_server::ExchangeConfig {
+                keep_alive: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
+        .unwrap();
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).unwrap();
+    assert!(wire.starts_with("HTTP/1.1 200"));
+}

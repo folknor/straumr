@@ -37,12 +37,7 @@ pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListene
         ));
     }
     prepare(&path)?;
-    let listener = std::os::unix::net::UnixListener::bind(&path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("binding Unix socket {}: {error}", path.display()),
-        )
-    })?;
+    let listener = std::os::unix::net::UnixListener::bind(&path)?;
     let file = SocketFile::new(path)?;
     Ok((listener, file))
 }
@@ -53,7 +48,7 @@ fn identity(path: &Path) -> io::Result<(u64, u64)> {
     if !meta.file_type().is_socket() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{} is not a Unix socket", path.display()),
+            "the bound path is not a Unix socket",
         ));
     }
     Ok((meta.dev(), meta.ino()))
@@ -81,7 +76,7 @@ pub(super) fn prepare(path: &Path) -> io::Result<()> {
     if !meta.file_type().is_socket() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("{} exists and is not a Unix socket", path.display()),
+            "the Unix socket path exists and is not a socket",
         ));
     }
     // On the BSDs a stream connect is also refused by a live listener whose
@@ -105,8 +100,25 @@ pub(super) fn prepare(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bind, prepare};
+    use super::{bind, identity, prepare};
     use std::{io, os::unix::net::UnixListener};
+
+    #[test]
+    fn web_contract_socket_errors_preserve_the_cause_and_omit_the_path() {
+        let scratch = straumr_test_support::Scratch::new("socket-errors");
+        let file = scratch.path().join("private.sock");
+        std::fs::write(&file, "data").unwrap();
+        for error in [identity(&file).unwrap_err(), prepare(&file).unwrap_err()] {
+            assert!(!format!("{error:?}").contains("private.sock"));
+        }
+        // Fits in a filesystem component, but not in sockaddr_un.
+        let long = scratch.path().join("x".repeat(200));
+        let direct = UnixListener::bind(&long).unwrap_err();
+        let error = bind(long).err().unwrap();
+        assert_eq!(error.kind(), direct.kind());
+        assert_eq!(error.raw_os_error(), direct.raw_os_error());
+        assert_eq!(error.to_string(), direct.to_string());
+    }
 
     #[test]
     fn bind_checks_parent_permissions_before_touching_the_path() {

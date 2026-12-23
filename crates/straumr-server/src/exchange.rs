@@ -104,11 +104,11 @@ impl BodyBudget {
         self.ceiling = self.ceiling.min(end);
     }
 
-    /// Probe one byte past the limit to distinguish exact EOF from overflow.
+    /// Bytes that can still be delivered into the caller's buffer.
     #[cfg(feature = "web")]
     pub(crate) fn read_size(&self, available: usize) -> usize {
         let left = self.ceiling.saturating_sub(self.consumed);
-        available.min(usize::try_from(left.saturating_add(1)).unwrap_or(usize::MAX))
+        available.min(usize::try_from(left).unwrap_or(usize::MAX))
     }
 }
 

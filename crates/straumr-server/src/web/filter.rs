@@ -407,28 +407,30 @@ impl AsyncRead for Filtered {
     }
 }
 
-/// Holds a body that is read by the application to its declared length, as
-/// the engine does with one it sends. A failed one lets go of its source.
-pub(super) struct Measured {
+/// The application sees one terminal outcome, even if the source would
+/// resume after an error or EOF. Check any declared length on the way.
+pub(super) struct BodyReader {
     source: Option<Reader>,
-    left: BodyLength,
+    left: Option<BodyLength>,
+    ended: bool,
 }
-impl Measured {
-    pub fn new(source: Reader, length: u64) -> Self {
+impl BodyReader {
+    pub fn new(source: Reader, length: Option<u64>) -> Self {
         Self {
             source: Some(source),
-            left: BodyLength::new(length),
+            left: length.map(BodyLength::new),
+            ended: false,
         }
     }
 }
-impl AsyncRead for Measured {
+impl AsyncRead for BodyReader {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if out.is_empty() {
+        if out.is_empty() || this.ended {
             return Poll::Ready(Ok(0));
         }
         // It comes back only from a good read, so a panic lets go of it too.
@@ -439,17 +441,19 @@ impl AsyncRead for Measured {
             this.source = Some(source);
             return Poll::Pending;
         };
-        let read = read.and_then(|n| {
+        let n = read.map_err(terminal)?;
+        if let Some(left) = &mut this.left {
             if n == 0 {
-                this.left.finish().map_err(mismatch)?;
+                left.finish().map_err(mismatch)?;
             } else {
-                this.left.consume(n).map_err(mismatch)?;
+                left.consume(n).map_err(mismatch)?;
             }
-            Ok(n)
-        });
-        if read.is_ok() {
+        }
+        if n == 0 {
+            this.ended = true;
+        } else {
             this.source = Some(source);
         }
-        Poll::Ready(read)
+        Poll::Ready(Ok(n))
     }
 }

@@ -49,6 +49,7 @@ pub enum Plan {
 
 /// Evaluate preconditions and, when a length is supplied, a single GET range.
 /// Modification times are Unix seconds. If-Range requires a strong entity tag.
+/// A malformed tag list cannot authorize a change or validate a cached copy.
 /// Callers handle routing, representation selection, and response headers.
 pub fn plan(
     h: &RequestHead<'_>,
@@ -63,7 +64,7 @@ pub fn plan(
             .and_then(HttpDate::parse_unix_seconds)
     };
     let precondition_failed = if h.header("if-match").is_some() {
-        !tags(h, "if-match", tag, true)
+        tags(h, "if-match", tag, true) != Some(true)
     } else {
         modified
             .zip(date("if-unmodified-since"))
@@ -75,12 +76,10 @@ pub fn plan(
 
     let retrieval = matches!(h.method(), Method::GET | Method::HEAD);
     if h.header("if-none-match").is_some() {
-        if tags(h, "if-none-match", tag, false) {
-            return if retrieval {
-                Plan::NotModified
-            } else {
-                Plan::PreconditionFailed
-            };
+        match tags(h, "if-none-match", tag, false) {
+            Some(true) if retrieval => return Plan::NotModified,
+            Some(true) | None if !retrieval => return Plan::PreconditionFailed,
+            _ => {}
         }
     } else if retrieval
         && modified
@@ -159,28 +158,43 @@ fn range(value: &str, len: u64) -> Option<Result<ByteRange, ()>> {
     })
 }
 
-fn tags(h: &RequestHead<'_>, field: &str, tag: Option<EntityTag<'_>>, strong: bool) -> bool {
-    h.header_all(field).any(|line| {
+fn tags(
+    h: &RequestHead<'_>,
+    field: &str,
+    tag: Option<EntityTag<'_>>,
+    strong: bool,
+) -> Option<bool> {
+    // RFC 9110 sections 13.1.1 and 13.1.2. All lines form one field.
+    // A wildcard must stand alone, and a matching tag does not make a
+    // malformed list into a list of entity tags.
+    let mut lines = h.header_all(field).peekable();
+    let mut matched = false;
+    let mut first = true;
+    while let Some(line) = lines.next() {
         let s = line.trim_ascii();
         if s == b"*" {
-            return true;
+            return (first && lines.peek().is_none()).then_some(true);
         }
+        first = false;
         // Entity tags use opaque-tag (RFC 9110 section 8.8.3). Backslash
         // is literal here. A quoted-string list walker would hide the
         // comma after a tag ending in backslash and lose the next tag.
         let mut quoted = false;
-        s.split(|&c| {
+        for value in s.split(|&c| {
             if c == b'"' {
                 quoted = !quoted;
             }
             c == b',' && !quoted
-        })
-        .any(|v| {
-            let candidate = EntityTag::parse(v.trim_ascii());
-            tag.zip(candidate)
-                .is_some_and(|(tag, candidate)| tag.matches(candidate, strong))
-        })
-    })
+        }) {
+            let value = value.trim_ascii();
+            if value.is_empty() {
+                continue;
+            }
+            let candidate = EntityTag::parse(value)?;
+            matched |= tag.is_some_and(|tag| tag.matches(candidate, strong));
+        }
+    }
+    Some(matched)
 }
 
 #[cfg(test)]
@@ -231,6 +245,12 @@ mod tests {
                 Plan::NotModified,
             ),
             ("PUT", "If-None-Match: *\r\n", Plan::PreconditionFailed),
+            (
+                "PUT",
+                "If-None-Match: *, \"old\"\r\n",
+                Plan::PreconditionFailed,
+            ),
+            ("GET", "If-None-Match: *\r\nIf-None-Match: *\r\n", span),
             ("GET", "If-Range: W/\"a,b\"\r\n", Plan::Full),
             (
                 "GET",

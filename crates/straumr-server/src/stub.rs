@@ -209,6 +209,9 @@ impl Reply {
         };
         let engine = |error| Failed::application(io::Error::other(error));
         output(stream, &out)?;
+        if self.cut_off == Some(0) {
+            return Ok(ControlFlow::Break(()));
+        }
         // The plan alone says whether a body follows (none for HEAD).
         let chunks = match plan {
             BodyPlan::Raw => vec![response.body_bytes().unwrap_or_default()],
@@ -235,18 +238,12 @@ impl Reply {
                 }
             }
         }
-        if let BodyPlan::Stream(token) = plan
-            && remaining != Some(0)
-        {
+        if let BodyPlan::Stream(token) = plan {
             out.clear();
             conn.end_body(token, &mut out).map_err(engine)?;
             output(stream, &out)?;
         }
-        Ok(if remaining == Some(0) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        })
+        Ok(ControlFlow::Continue(()))
     }
 }
 
@@ -288,19 +285,9 @@ struct Counts {
 /// The number of complete calls retained by the stub by default.
 pub const DEFAULT_RETAINED_CALLS: usize = 64;
 
-struct RetainedCalls<'a>(std::sync::MutexGuard<'a, Vec<Call>>);
-
-impl std::ops::Deref for RetainedCalls<'_> {
-    type Target = [Call];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
 struct CallLog {
     limit: usize,
-    calls: Mutex<Vec<Call>>,
+    calls: Mutex<Vec<Arc<Call>>>,
 }
 
 pub struct Stub {
@@ -381,9 +368,10 @@ impl Stub {
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
-    /// Inspect the first complete requests, up to the configured retention limit.
-    pub fn calls(&self) -> impl std::ops::Deref<Target = [Call]> + '_ {
-        RetainedCalls(self.calls.calls.lock().unwrap())
+    /// Snapshot the first complete requests, up to the configured retention limit.
+    /// Holding the snapshot leaves the stub free to record further calls.
+    pub fn calls(&self) -> Vec<Arc<Call>> {
+        self.calls.calls.lock().unwrap().clone()
     }
     pub fn verified(&self) -> bool {
         let counts = self.counts.lock().unwrap();
@@ -474,11 +462,11 @@ impl<'a> Incomplete<'a> {
                 return Reply::new(Response::new(error.status()));
             }
         };
-        let call = Call { head, body };
+        let call = Arc::new(Call { head, body });
         {
             let mut calls = log.calls.lock().unwrap();
             if calls.len() < log.limit {
-                calls.push(call.clone());
+                calls.push(Arc::clone(&call));
             }
         }
         let chosen = rules.iter().enumerate().find(|(i, rule)| {

@@ -174,7 +174,15 @@ impl Body {
             return Poll::Ready(Ok(0));
         }
         let cap = self.budget.read_size(buf.len());
-        let polled = source.poll_feed(cx, &mut buf[..cap], self.blocks);
+        // At the limit, distinguish EOF from overflow without putting the
+        // probe byte in application memory. An empty read returned above.
+        let mut probe = [0];
+        let out = if cap == 0 {
+            &mut probe[..]
+        } else {
+            &mut buf[..cap]
+        };
+        let polled = source.poll_feed(cx, out, self.blocks);
         if polled.is_pending() {
             self.waits = true;
             ready!(self.state.poll_closed(Waiting::Reader, cx));
@@ -227,7 +235,7 @@ impl Body {
         let mut data = Vec::new();
         // Incoming yields between packets. Growing the read buffer to its
         // capacity on each poll would repeatedly clear the same spare bytes.
-        let mut buf = vec![0; self.budget.read_size(drive::BLOCK)];
+        let mut buf = vec![0; self.budget.read_size(drive::BLOCK).max(1)];
         loop {
             let n = self.read(&mut buf).await?;
             if n == 0 {

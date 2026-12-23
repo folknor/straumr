@@ -1,6 +1,6 @@
 use super::{
     Threads, Upgraded, blocking,
-    filter::{BodyFilter, Chain, Filtered, Measured, Work, broken_off},
+    filter::{BodyFilter, BodyReader, Chain, Filtered, Work, broken_off},
     sync,
 };
 use crate::{
@@ -726,7 +726,8 @@ impl Reply {
     /// go by has [`filter_body`](Self::filter_body). This is for one that
     /// wants them itself, or has to wait for something in between.
     ///
-    /// Read it to the end: only that shows whether it was as long as declared.
+    /// Read it to the end to check the declared length. After an error the
+    /// reader releases its source and further nonempty reads fail.
     ///
     /// A synchronous body needs a worker for that, also on
     /// [`blocking::Server`]. It counts against
@@ -765,7 +766,7 @@ impl Reply {
         let mut body = match self.body {
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
                 let bytes = self.response.take_body().unwrap();
-                return Ok(Box::new(Cursor::new(bytes)) as Reader);
+                return Ok(BodyReader::new(Box::new(Cursor::new(bytes)), None));
             }
             ReplyBody::Stream(body) => body,
         };
@@ -779,10 +780,7 @@ impl Reply {
         let Source::Async(reader) = body.source else {
             unreachable!("started above")
         };
-        Ok(match length {
-            Some(length) => Box::new(Measured::new(reader, length)),
-            None => reader,
-        })
+        Ok(BodyReader::new(reader, length))
     }
     #[cfg(feature = "json")]
     pub fn json(

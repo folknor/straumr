@@ -206,9 +206,11 @@ impl Reply {
         let allowed = !matches!(self.body, ReplyBody::Upgrade(_))
             && [
                 "etag",
+                "last-modified",
                 "content-range",
                 "digest",
                 "content-digest",
+                "repr-digest",
                 "content-md5",
             ]
             .iter()

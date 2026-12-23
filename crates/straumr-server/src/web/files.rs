@@ -12,6 +12,22 @@ use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
 use straumr_http_core::ContentCoding;
 
+// Check the method before choosing a coding. The resource supports the
+// same methods even when none of its representations is acceptable.
+fn method_refusal(h: &RequestHead<'_>) -> Option<Reply> {
+    let methods = MethodSet::of(&[Method::GET]);
+    if methods.allows(&h.method()) {
+        return None;
+    }
+    let mut allow = Vec::new();
+    methods.write_allow(&mut allow);
+    Some(
+        Response::new(crate::FinalStatus::METHOD_NOT_ALLOWED)
+            .header("allow", allow)
+            .into(),
+    )
+}
+
 struct Meta<'a> {
     len: u64,
     tag: &'a str,
@@ -36,15 +52,6 @@ impl Meta<'_> {
             }
             r
         };
-        let methods: MethodSet = MethodSet::of(&[Method::GET]);
-        if !methods.allows(&h.method()) {
-            let mut allow = Vec::new();
-            methods.write_allow(&mut allow);
-            return (
-                Response::new(crate::FinalStatus::METHOD_NOT_ALLOWED).header("allow", allow),
-                None,
-            );
-        }
         let tag = EntityTag::parse(self.tag.as_bytes());
         let (mut r, span) = match conditional::plan(h, tag, m, Some(self.len)) {
             Plan::NotModified => return (response(crate::FinalStatus::NOT_MODIFIED), None),
@@ -96,6 +103,9 @@ pub struct Asset {
     pub etag: &'static str,
 }
 pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
+    if let Some(reply) = method_refusal(h) {
+        return reply;
+    }
     let Some(asset) = ranked(h).find_map(|coding| variants.iter().find(|a| a.encoding == coding))
     else {
         return unavailable();
@@ -175,9 +185,11 @@ mod disk {
         if rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::LOOP) {
             return true;
         }
+        // An optional sibling may exceed the component length limit even
+        // when the identity file exists. Keep trying the remaining codings.
         matches!(
             error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidFilename
         )
     }
 
@@ -232,7 +244,7 @@ mod disk {
             if !dir.metadata()?.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
-                    format!("document root {}", root.display()),
+                    "the document root is not a directory",
                 ));
             }
             Ok(Self {
@@ -289,6 +301,9 @@ mod disk {
                 }
             };
             let (mut file, mut meta) = open("")?;
+            if let Some(reply) = method_refusal(h) {
+                return Ok(reply);
+            }
             // Publish a compressed sibling after its identity file, with a
             // modification time at least as recent. Filesystems with coarse
             // timestamps require publishing the representations together.

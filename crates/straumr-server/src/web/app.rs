@@ -186,6 +186,8 @@ impl App {
             match refusal.map_or_else(|| self.dispatch(&mut req), |r| Err(Box::new(r))) {
                 Ok((handler, limit)) => (handler, Some(limit)),
                 Err(response) => {
+                    // A nested call may still carry the outer route's captures.
+                    req.params = Params::default();
                     // Logging and request taps also see misses. No layer may
                     // demand an upload we refused at its head.
                     req.body.refuse();

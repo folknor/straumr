@@ -1296,3 +1296,191 @@ fn coding_aliases_exclusions_and_ties_agree() {
         }
     }
 }
+
+#[test]
+fn web_contract_nested_miss_has_no_route_parameters() {
+    use straumr_server::Method;
+    let mut inner = App::default();
+    inner.layer(|req, next| async move {
+        assert_eq!(req.param("outer"), None);
+        next.run(req).await
+    });
+    let inner = Arc::new(inner);
+    let mut outer = App::default();
+    outer.route(Method::GET, "/:outer", BodyLimit(0), move |req| {
+        let inner = Arc::clone(&inner);
+        async move {
+            assert_eq!(req.param("outer").unwrap().as_str(), "path");
+            inner.call(req).await
+        }
+    });
+    let reply = block_on(outer.call(Request::new(head(""), Vec::new())));
+    assert_eq!(reply.response().status(), 404);
+}
+
+#[test]
+fn web_contract_route_limit_keeps_the_probe_byte_private() {
+    use straumr_server::{BodyError, FinalStatus, Method};
+    let mut app = App::default();
+    app.route(Method::POST, "/", BodyLimit(2), |mut req| async move {
+        let mut out = [0; 4];
+        let mut used = 0;
+        loop {
+            match futures_lite::AsyncReadExt::read(&mut req.body, &mut out[used..]).await {
+                Ok(0) => panic!("expected an upload error"),
+                Ok(n) => used += n,
+                Err(error) => {
+                    assert!(matches!(BodyError::of(&error), Some(BodyError::TooLarge)));
+                    assert_eq!(&out[2..], &[0, 0]);
+                    break;
+                }
+            }
+        }
+        Response::new(FinalStatus::OK)
+    });
+    let request =
+        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    let out = block_on(app.exchange(request, Config::default())).unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 413 "));
+}
+
+#[test]
+fn web_contract_forwarded_element_grammar() {
+    let resolve = |entry: &str| {
+        client_ip(
+            &head(&format!("Forwarded: {entry}\r\n")).view(),
+            "127.0.0.1".parse().unwrap(),
+            Forwarding::Forwarded,
+            2,
+            |ip| ip.is_loopback(),
+        )
+    };
+    for invalid in [
+        "for=\"192.0.2.1:_\"",
+        "for=\"192.0.2.1:_invalid:port\"",
+        "for=192.0.2.1;proto=http;Proto=https",
+        "for=192.0.2.1;ext=a;EXT=b",
+    ] {
+        assert_eq!(resolve(invalid), Err(WalkError::Malformed), "{invalid}");
+    }
+    assert_eq!(
+        resolve("for=\"192.0.2.1:_a-1._\";proto=https, for=127.0.0.2;proto=http").unwrap(),
+        "192.0.2.1".parse::<std::net::IpAddr>().unwrap()
+    );
+}
+
+#[test]
+fn web_contract_conditional_fields_are_one_list() {
+    use conditional::{EntityTag, Plan, plan};
+    let evaluate = |fields: &str| {
+        plan(
+            &head(fields).view(),
+            EntityTag::parse(b"\"v,1\""),
+            None,
+            None,
+        )
+    };
+    for invalid in [
+        "If-Match: *\r\nIf-Match: \"old\"\r\n",
+        "If-Match: *\r\nIf-Match: *\r\n",
+        "If-Match: \"v,1\", *\r\n",
+        "If-Match: \"v,1\"\r\nIf-Match: invalid\r\n",
+    ] {
+        assert_eq!(evaluate(invalid), Plan::PreconditionFailed, "{invalid}");
+    }
+    assert_eq!(evaluate("If-Match: *\r\n"), Plan::Full);
+    assert_eq!(
+        evaluate("If-Match: \"old\",,\r\nIf-Match: \"v,1\"\r\n"),
+        Plan::Full
+    );
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn web_contract_compression_respects_representation_metadata() {
+    let h = head("Accept-Encoding: gzip\r\n");
+    for (name, value) in [
+        ("Repr-Digest", "sha-256=:YWJj:"),
+        ("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT"),
+    ] {
+        let response =
+            Response::text(straumr_server::FinalStatus::OK, "original").header(name, value);
+        let reply = Reply::from(response).compress(&h.view());
+        assert_eq!(
+            reply.response().header_value("content-encoding"),
+            None,
+            "{name}"
+        );
+        assert_eq!(reply.response().body_bytes(), Some(&b"original"[..]));
+    }
+}
+
+#[cfg(feature = "multipart")]
+#[test]
+fn web_contract_multipart_debug_shows_only_lengths() {
+    use multipart::Event;
+    let event = Event::Start {
+        name: "field".into(),
+        filename: Some("photo.png".into()),
+        content_type: Some("image/png".into()),
+    };
+    assert_eq!(
+        format!("{event:?}"),
+        "Start { name_len: 5, filename_len: Some(9), content_type_len: Some(9) }"
+    );
+    let data = Event::Data(b"contents".to_vec());
+    assert_eq!(format!("{data:?}"), "Data(<8 bytes>)");
+}
+
+#[cfg(feature = "files")]
+#[test]
+fn web_contract_file_method_precedes_negotiation() {
+    let mut conn = ServerConn::new();
+    let wire = b"POST / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: *;q=0\r\n\r\n";
+    assert_eq!(conn.feed(wire), wire.len());
+    let ServerEvent::Request(h) = conn.poll().unwrap() else {
+        panic!("expected a request")
+    };
+    let check = |reply: Reply| {
+        assert_eq!(reply.response().status(), 405);
+        assert_eq!(
+            reply.response().header_value("allow"),
+            Some(&b"GET, HEAD"[..])
+        );
+    };
+    check(files::embedded(
+        &h,
+        "text/plain",
+        &[files::Asset {
+            data: b"file",
+            encoding: straumr_http_core::ContentCoding::Identity,
+            etag: "\"file\"",
+        }],
+    ));
+    #[cfg(any(unix, windows))]
+    {
+        let root = straumr_test_support::Scratch::new("file-method");
+        std::fs::write(root.path().join("item"), b"file").unwrap();
+        let dir = files::Directory::open(root.path()).unwrap();
+        check(dir.serve(&h, RawPath::new("item"), "text/plain"));
+    }
+}
+
+#[cfg(all(feature = "files", unix))]
+#[test]
+fn web_contract_file_names_at_the_filesystem_limit() {
+    let root = straumr_test_support::Scratch::new("file-name");
+    let name = "x".repeat(255);
+    let path = root.path().join(&name);
+    std::fs::write(&path, b"file").unwrap();
+    let error = files::Directory::open(&path).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    assert!(!error.to_string().contains(&name));
+
+    let dir = files::Directory::open(root.path()).unwrap();
+    for (offer, expected) in [("gzip", 200), ("gzip, identity;q=0", 406)] {
+        let h = head(&format!("Accept-Encoding: {offer}\r\n"));
+        let reply = dir.serve(&h.view(), RawPath::new(&name), "text/plain");
+        assert_eq!(reply.response().status(), expected, "{:?}", reply.error());
+    }
+}

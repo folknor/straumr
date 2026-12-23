@@ -65,13 +65,10 @@ pub fn client_ip(
             if walked > max_hops {
                 return Err(WalkError::TooManyHops);
             }
-            let node = if quoted {
+            let addr = if quoted {
                 parse_forwarded_element(entry?)?
             } else {
                 parse_xff_entry(entry?)?
-            };
-            let Node::Addr(addr, _port) = node else {
-                return Err(WalkError::Malformed);
             };
             ip = addr.to_canonical();
             if !trusted(ip) {
@@ -85,10 +82,6 @@ pub fn client_ip(
     Ok(ip)
 }
 // Adapted from serve-net (MIT), see NOTICE.
-enum Node {
-    Addr(IpAddr, u16),
-    Unknown,
-}
 /// The elements of one list line, from the right: commas split (outside
 /// quoted strings when `quotes` is set), OWS is trimmed, empty elements are
 /// skipped. One backward scan, no storage: a walk that stops after `max_hops`
@@ -213,32 +206,36 @@ fn parse_v4_fast(s: &[u8]) -> Option<Ipv4Addr> {
 
 /// An `X-Forwarded-For` entry: an IPv4 or IPv6 literal, IPv6 optionally in
 /// brackets, no port, no zone id.
-fn parse_xff_entry(entry: &[u8]) -> Result<Node, WalkError> {
+fn parse_xff_entry(entry: &[u8]) -> Result<IpAddr, WalkError> {
     if let Some(ip) = parse_v4_fast(entry) {
-        return Ok(Node::Addr(IpAddr::V4(ip), 0));
+        return Ok(IpAddr::V4(ip));
     }
     let text = core::str::from_utf8(entry).map_err(|_| WalkError::Malformed)?;
     let inner = match text.strip_prefix('[') {
         Some(rest) => {
             let v6 = rest.strip_suffix(']').ok_or(WalkError::Malformed)?;
             let ip: Ipv6Addr = v6.parse().map_err(|_| WalkError::Malformed)?;
-            return Ok(Node::Addr(IpAddr::V6(ip), 0));
+            return Ok(IpAddr::V6(ip));
         }
         None => text,
     };
-    let ip: IpAddr = inner.parse().map_err(|_| WalkError::Malformed)?;
-    Ok(Node::Addr(ip, 0))
+    inner.parse().map_err(|_| WalkError::Malformed)
 }
 
 /// A `Forwarded` element: `;`-separated pairs; its `for=` node is the entry.
-fn parse_forwarded_element(element: &[u8]) -> Result<Node, WalkError> {
+fn parse_forwarded_element(element: &[u8]) -> Result<IpAddr, WalkError> {
     let mut node = None;
+    // RFC 7239 section 4 requires every parameter name to be unique
+    // within its element, including extension parameters.
+    let mut others = std::collections::HashSet::new();
     for_each_pair(element, |name, value| {
         if name.eq_ignore_ascii_case(b"for") {
             if node.is_some() {
                 return Err(WalkError::Malformed);
             }
             node = Some(parse_node(value)?);
+        } else if !others.insert(name.to_ascii_lowercase()) {
+            return Err(WalkError::Malformed);
         }
         Ok(())
     })?;
@@ -297,19 +294,10 @@ fn for_each_pair<'e>(
     }
 }
 
-/// An RFC 7239 node: `ipv4[:port]`, `[ipv6][:port]`, `unknown`, `_obfuscated[:port]`.
-fn parse_node(value: &[u8]) -> Result<Node, WalkError> {
+/// An RFC 7239 node with a usable address. Unknown and obfuscated node
+/// names give no address. The optional port may itself be obfuscated.
+fn parse_node(value: &[u8]) -> Result<IpAddr, WalkError> {
     let text = core::str::from_utf8(value).map_err(|_| WalkError::Malformed)?;
-    if text.eq_ignore_ascii_case("unknown") || text.starts_with('_') {
-        if text.starts_with('_')
-            && !text[1..].bytes().all(|b| {
-                b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b':'
-            })
-        {
-            return Err(WalkError::Malformed);
-        }
-        return Ok(Node::Unknown);
-    }
     let (host, port) = if let Some(rest) = text.strip_prefix('[') {
         let close = rest.find(']').ok_or(WalkError::Malformed)?;
         let ip: Ipv6Addr = rest[..close].parse().map_err(|_| WalkError::Malformed)?;
@@ -325,20 +313,21 @@ fn parse_node(value: &[u8]) -> Result<Node, WalkError> {
         };
         (IpAddr::V4(ip), p)
     };
-    let port = match port.strip_prefix(':') {
-        None if port.is_empty() => 0,
-        None => return Err(WalkError::Malformed),
-        Some(p) if p.starts_with('_') => 0,
-        Some(p) => parse_port(p)?,
-    };
-    Ok(Node::Addr(host, port))
-}
-
-fn parse_port(p: &str) -> Result<u16, WalkError> {
-    if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(WalkError::Malformed);
+    if !port.is_empty() {
+        let p = port.strip_prefix(':').ok_or(WalkError::Malformed)?;
+        let valid = if let Some(id) = p.strip_prefix('_') {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        } else {
+            p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        };
+        if !valid {
+            return Err(WalkError::Malformed);
+        }
     }
-    p.parse::<u16>().map_err(|_| WalkError::Malformed)
+    Ok(host)
 }
 
 fn is_tchar(b: u8) -> bool {

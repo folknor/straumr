@@ -799,3 +799,43 @@ fn a_filter_starts_nothing() {
         "{out}"
     );
 }
+
+#[test]
+fn web_contract_reply_reader_keeps_the_first_terminal_outcome() {
+    struct Once {
+        held: Arc<()>,
+        result: Option<io::Result<usize>>,
+    }
+    impl futures_lite::AsyncRead for Once {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut [u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            assert_eq!(Arc::strong_count(&self.held), 2);
+            std::task::Poll::Ready(self.result.take().expect("polled after end"))
+        }
+    }
+    for length in [None, Some(0)] {
+        for failed in [false, true] {
+            let held = Arc::new(());
+            let source = Once {
+                held: Arc::clone(&held),
+                result: Some(if failed {
+                    Err(io::Error::new(ErrorKind::InvalidData, "first failure"))
+                } else {
+                    Ok(0)
+                }),
+            };
+            let mut reader = Reply::stream(ok(), length, source).into_reader().unwrap();
+            let first = block_on(reader.read(&mut [0]));
+            if failed {
+                assert_eq!(first.unwrap_err().to_string(), "first failure");
+            } else {
+                assert_eq!(first.unwrap(), 0);
+            }
+            assert_eq!(Arc::strong_count(&held), 1);
+            assert_eq!(block_on(reader.read(&mut [0])).is_err(), failed);
+        }
+    }
+}

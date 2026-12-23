@@ -46,10 +46,10 @@ application's choice. The crates keep allocation off the busy paths by
 reusing buffers rather than by needing a particular allocator, so they behave
 the same under glibc, jemalloc, mimalloc, or any other:
 
-- The HTTP server parses with buffers kept across keep-alive requests, frees
-  them only once a connection has been idle for a second, keeps one gzip and
-  zstd encoder per thread for compressed replies, and runs synchronous
-  handlers on a pool of threads rather than one new thread per call.
+- By default the web servers reuse buffers across keep-alive requests and
+  free them after a second of idle time. Each thread caches up to two gzip
+  and two zstd encoders for compressed replies. Synchronous handlers run
+  on a pool of threads.
 - TLS `Connection::pop_into` and `recv_into`, WebSocket `read_into` and
   `recv_into`, and SFTP `Session::recycle` let a caller hand one buffer back
   and forth with the engine, so records, messages, and read replies cost no
