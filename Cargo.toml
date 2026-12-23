@@ -127,6 +127,11 @@ todo = "deny"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Its tests run whole suites of vectors, and every one has to be done in time on
+# old hardware as well. The checks of a dev build stay on.
+[profile.dev.package.straumr-tls]
+opt-level = 1
+
 # The fuzz runs' build (devtools/fuzz*/brokkr.toml): release, with the checks
 # that make a broken invariant fail the input instead of running on.
 [profile.fuzz]

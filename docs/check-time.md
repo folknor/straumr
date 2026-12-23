@@ -19,8 +19,14 @@ or a slow test in a library's unit tests.
   themselves, once per distinct dispatch. Two filtered lanes check that the
   process-wide mask reaches the detector.
 - **Local test defaults.** An unqualified `brokkr test` selects
-  `straumr-server`. The dev profile optimizes dependencies at level 2 to
-  reduce test execution time.
+  `straumr-server`. The dev profile optimizes dependencies at level 2, and
+  `straumr-tls` at level 1, to reduce test execution time. Its tests run
+  whole suites of cryptographic vectors. Overflow checks and debug
+  assertions stay on.
+- **A test stays far below the limit.** brokkr ends a test after 20 seconds on
+  every host, however old, so one that computes should take about 5 on a
+  current one. Split it into tests that each do a share, or make it cheaper.
+  Tests that wait for a timer take about as long everywhere.
 - **The test binaries run concurrently.** `parallel = { budget = "cores" }`
   on the sweep. Without it cargo runs the binaries one after another, and the
   test phase is the sum of every binary's slowest tail. The budget follows the
