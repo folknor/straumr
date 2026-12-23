@@ -9,7 +9,14 @@
 //! transparently when a password is supplied via [`Pkcs8ReadOptions`].
 
 use super::{Error, oid};
-use crate::der::{Reader, pem_decode, pkcs8::PrivateKeyInfo, tag};
+use crate::der::{
+    Reader, pem_decode,
+    pkcs8::{
+        PrivateKeyInfo,
+        pbes2::{self, Pbes2Limits},
+    },
+    tag,
+};
 use crate::ec::{BoxedEcdsaPrivateKey, X25519PrivateKey};
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::zeroize::Zeroizing;
@@ -49,12 +56,13 @@ impl core::fmt::Debug for AnyPrivateKey {
     }
 }
 
-/// Options controlling how a PKCS#8 private key is read - currently the
-/// password used to decrypt a PBES2 `EncryptedPrivateKeyInfo`. Build with
-/// [`Pkcs8ReadOptions::new`] and the chained setters.
+/// Options controlling how a PKCS#8 private key is read: the password used to
+/// decrypt a PBES2 `EncryptedPrivateKeyInfo`, and what such an envelope may
+/// ask for. Build with [`Pkcs8ReadOptions::new`] and the chained setters.
 #[derive(Clone, Default)]
 pub struct Pkcs8ReadOptions<'a> {
     password: Option<&'a [u8]>,
+    limits: Pbes2Limits,
 }
 
 impl<'a> Pkcs8ReadOptions<'a> {
@@ -67,6 +75,16 @@ impl<'a> Pkcs8ReadOptions<'a> {
     /// plaintext key.
     pub fn password(mut self, password: &'a [u8]) -> Self {
         self.password = Some(password);
+        self
+    }
+
+    /// Sets what an encrypted key may ask for, in place of
+    /// [`Pbes2Limits::DEFAULT`]: more iterations, say, or no CBC, which whoever
+    /// opens envelopes of others should refuse (see
+    /// [`pbes2`]). A plaintext key is
+    /// read all the same, so this does not insist on encryption.
+    pub fn limits(mut self, limits: Pbes2Limits) -> Self {
+        self.limits = limits;
         self
     }
 }
@@ -103,12 +121,13 @@ impl AnyPrivateKey {
     /// password.
     ///
     /// Encrypted input is PBES2 (PBKDF2 with HMAC-SHA-256 or HMAC-SHA-512, and
-    /// AES-256 in CBC or GCM mode) within
-    /// [`Pbes2Limits::DEFAULT`](crate::der::pkcs8::pbes2::Pbes2Limits::DEFAULT).
+    /// AES-256 in CBC or GCM mode) within the
+    /// [`limits`](Pkcs8ReadOptions::limits), by default those that admit what
+    /// `openssl pkcs8 -topk8` writes.
     /// Anything else in its place is [`Error::Decryption`] with the cause: a
     /// wrong password, which cannot be told from a damaged file, or an iteration
-    /// count that is too low, as with the 2048 that OpenSSL uses unless told
-    /// otherwise. An algorithm this crate does not support yields
+    /// count outside the limits. An algorithm this crate does not support, or
+    /// that the limits exclude, yields
     /// [`Error::UnsupportedAlgorithm`], in the envelope as in the key.
     #[expect(
         clippy::needless_pass_by_value,
@@ -124,7 +143,7 @@ impl AnyPrivateKey {
         let decrypted: Zeroizing<Vec<u8>>;
         let plain: &[u8] = if encrypted {
             let password = opts.password.ok_or(Error::PasswordRequired)?;
-            decrypted = decrypt_pkcs8(der, password)?;
+            decrypted = decrypt_pkcs8(der, password, &opts.limits)?;
             &decrypted
         } else {
             der
@@ -194,9 +213,12 @@ fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, Error> {
 }
 
 /// Decrypts a PBES2 `EncryptedPrivateKeyInfo` to its inner PKCS#8 DER.
-fn decrypt_pkcs8(der: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    use crate::der::pkcs8::pbes2;
-    pbes2::decrypt_private_key(der, password).map_err(|error| match error {
+fn decrypt_pkcs8(
+    der: &[u8],
+    password: &[u8],
+    limits: &Pbes2Limits,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    pbes2::decrypt_private_key(der, password, limits).map_err(|error| match error {
         pbes2::Error::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
         cause => Error::Decryption(cause),
     })
@@ -346,7 +368,7 @@ mod tests {
             ));
         }
 
-        // What OpenSSL writes by itself.
+        // Fewer iterations than anybody should use.
         let sequence = |parts: &[Vec<u8>]| encode_sequence(&parts.concat());
         let prf = sequence(&[
             oid_tlv(&[1, 2, 840, 113549, 2, 9]),
@@ -354,7 +376,7 @@ mod tests {
         ]);
         let kdf = sequence(&[
             encode_octet_string(&[7; 16]),
-            encode_integer(&2048u32.to_be_bytes()),
+            encode_integer(&999u32.to_be_bytes()),
             prf,
         ]);
         let scheme = sequence(&[
@@ -371,7 +393,8 @@ mod tests {
         assert!(matches!(
             read(&envelope),
             Err(Error::Decryption(pbes2::Error::IterationsOutOfRange {
-                iterations: 2048,
+                iterations: 999,
+                min: 1_000,
                 ..
             }))
         ));
@@ -406,11 +429,44 @@ x2dqVh/sT12MnE=\n\
         let a = AnyPrivateKey::from_pkcs8_pem(PLAIN, Pkcs8ReadOptions::new()).unwrap();
         let b = AnyPrivateKey::from_pkcs8_pem(ENC, Pkcs8ReadOptions::new().password(b"swordfish"))
             .unwrap();
-        for k in [a, b] {
-            match k {
-                AnyPrivateKey::Ecdsa(ec) => assert_eq!(ec.curve(), CurveId::P256),
-                other => panic!("expected ECDSA, got {other:?}"),
+        // The same key as `openssl pkcs8 -topk8` writes it by itself: PBKDF2
+        // with 2048 iterations, and CBC.
+        const DEFAULT: &str = include_str!("../../testdata/p256_pkcs8_openssl_default.pem");
+        let opts = || Pkcs8ReadOptions::new().password(b"swordfish");
+        let der = pem_decode(DEFAULT, "ENCRYPTED PRIVATE KEY").unwrap();
+        let c = AnyPrivateKey::from_pkcs8_pem(DEFAULT, opts()).unwrap();
+        let d = AnyPrivateKey::from_pkcs8_der(&der, opts()).unwrap();
+        let point = |key: &AnyPrivateKey| match key {
+            AnyPrivateKey::Ecdsa(ec) => {
+                assert_eq!(ec.curve(), CurveId::P256);
+                ec.public_key().to_sec1()
             }
+            other => panic!("expected ECDSA, got {other:?}"),
+        };
+        for k in [b, c, d] {
+            assert_eq!(point(&k), point(&a));
+        }
+
+        // Whoever wants better files says so.
+        let strict = Pbes2Limits {
+            min_iterations: 10_000,
+            ..Pbes2Limits::DEFAULT
+        };
+        assert!(matches!(
+            AnyPrivateKey::from_pkcs8_der(&der, opts().limits(strict)),
+            Err(Error::Decryption(pbes2::Error::IterationsOutOfRange {
+                iterations: 2048,
+                min: 10_000,
+                ..
+            }))
+        ));
+        let gcm_only = Pbes2Limits {
+            allow_cbc: false,
+            ..Pbes2Limits::DEFAULT
+        };
+        for (pem, expected) in [(DEFAULT, false), (PLAIN, true)] {
+            let read = AnyPrivateKey::from_pkcs8_pem(pem, opts().limits(gcm_only));
+            assert_eq!(read.is_ok(), expected);
         }
     }
 

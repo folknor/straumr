@@ -60,8 +60,11 @@ them until 2015, is read too, and written back in the full width.
 For PEM input, supply one key with the matching `PRIVATE KEY` or
 `ENCRYPTED PRIVATE KEY` label. An encrypted key that cannot be opened is
 `x509::Error::Decryption`, whose cause is a `der::pkcs8::pbes2::Error`: the
-password is wrong, say, or the iteration count of PBKDF2 is below 10 000.
-OpenSSL uses 2048 by default, and `openssl pkcs8 -topk8` takes `-iter`.
+password is wrong, say, or the iteration count of PBKDF2 is out of range.
+What `openssl pkcs8 -topk8` writes by default is read, although its 2048
+iterations hardly slow down whoever guesses at the password: give it `-iter`.
+`Pkcs8ReadOptions::limits` raises the minimum or refuses CBC. Keys written here
+have 600 000 iterations unless told otherwise, and never fewer than 10 000.
 PBES2 export reports a failed salt or IV draw as
 `der::pkcs8::pbes2::Error::Entropy`.
 

@@ -25,18 +25,6 @@ system natively, and `Resolver::pac_script` on all of them.
   have to supply one or let itself be started again.
 - To look at first: whether Boa can be given a limit, or its allocations counted.
 
-### Encrypted private keys with few iterations are refused
-
-An encrypted PKCS#8 key with fewer than 10,000 PBKDF2 iterations is not read, and
-`openssl pkcs8 -topk8` writes 2,048 unless told otherwise. So a key made the
-usual way fails, with an error that says why, and the README of straumr-tls says how
-to make one that works. The minimum protects nobody at that point: the file
-exists already, and reading it makes it no weaker.
-
-- Recommended: read them, from 1,000 up or so, and keep writing 600,000. The
-  maximum has to stay, since a huge count would hold up whoever reads the key.
-- Otherwise: leave it, as a deliberate push to better files.
-
 ### A revocation list without `nextUpdate` never expires
 
 RFC 5280 requires the field of authorities and does not say what a client does

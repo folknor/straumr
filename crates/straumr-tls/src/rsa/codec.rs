@@ -399,9 +399,13 @@ impl BoxedRsaPrivateKey {
 
     /// Parses an `EncryptedPrivateKeyInfo` DER and decrypts it back to a
     /// PKCS#8 RSA private key. An envelope that is not opened is
-    /// [`Error::Decryption`](super::Error::Decryption) with the cause.
+    /// [`Error::Decryption`](super::Error::Decryption) with the cause. It is
+    /// read under
+    /// [`Pbes2Limits::DEFAULT`](crate::der::pkcs8::pbes2::Pbes2Limits::DEFAULT);
+    /// for other limits use [`AnyPrivateKey`](crate::x509::AnyPrivateKey).
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, super::Error> {
-        let inner = crate::der::pkcs8::pbes2::decrypt_private_key(der, password)
+        use crate::der::pkcs8::pbes2::{Pbes2Limits, decrypt_private_key};
+        let inner = decrypt_private_key(der, password, &Pbes2Limits::DEFAULT)
             .map_err(super::Error::Decryption)?;
         Self::from_pkcs8_der(&inner)
     }

@@ -93,6 +93,10 @@ impl Pbes2Params {
     /// The PBKDF2 iteration count of [`Pbes2Params::default`] (the OWASP
     /// recommendation for PBKDF2-HMAC-SHA256).
     pub const DEFAULT_ITERATIONS: u32 = 600_000;
+    /// The smallest PBKDF2 iteration count that [`encrypt`] writes. Reading
+    /// has a lower one, [`Pbes2Limits::min_iterations`]: a file that is there
+    /// already gets no weaker by being read.
+    pub const MIN_ITERATIONS: u32 = 10_000;
     /// The largest PBKDF2 salt length accepted; a longer salt buys nothing
     /// and only grows the envelope.
     pub const MAX_SALT_LEN: usize = 1024;
@@ -110,8 +114,7 @@ impl Default for Pbes2Params {
     }
 }
 
-/// PBKDF2 parameter limits for writing and reading envelopes, and the
-/// cipher policy for reading them.
+/// PBKDF2 parameter limits and the cipher policy for reading envelopes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Pbes2Limits {
     /// The smallest PBKDF2 salt length accepted, in bytes. Empty salts are always rejected.
@@ -128,14 +131,17 @@ pub struct Pbes2Limits {
 }
 
 impl Pbes2Limits {
-    /// The limits of [`encrypt`] and [`decrypt`]: an eight-byte salt floor,
-    /// an iteration floor that rejects fixture-style counts
-    /// and OpenSSL's historical default of 2048, a ceiling an order of
-    /// magnitude above [`Pbes2Params::DEFAULT_ITERATIONS`], and CBC allowed
-    /// for interoperability.
+    /// The limits of [`decrypt`]: an eight-byte salt floor, the iteration
+    /// floor that RFC 8018 §4.2 recommends, which admits the 2048 that OpenSSL
+    /// uses unless told otherwise, a ceiling an order of magnitude above
+    /// [`Pbes2Params::DEFAULT_ITERATIONS`], and CBC allowed for
+    /// interoperability. So few iterations hardly slow down whoever guesses at
+    /// a password: raise the floor to insist on better files.
+    ///
+    /// [`encrypt`] writes nothing that these refuse.
     pub const DEFAULT: Self = Self {
         min_salt_len: 8,
-        min_iterations: 10_000,
+        min_iterations: 1_000,
         max_iterations: 10_000_000,
         allow_cbc: true,
     };
@@ -260,15 +266,19 @@ const PEM_LABEL: &str = "ENCRYPTED PRIVATE KEY";
 /// Encrypts `pkcs8_der` with `password`. Generates random salt + IV.
 /// Returns the DER-encoded `EncryptedPrivateKeyInfo`.
 ///
-/// Applies [`Pbes2Limits::DEFAULT`] to the PBKDF2 parameters before
-/// drawing randomness or deriving a key.
+/// Checks the PBKDF2 parameters before drawing randomness or deriving a key:
+/// at least [`Pbes2Params::MIN_ITERATIONS`], and otherwise what
+/// [`Pbes2Limits::DEFAULT`] lets [`decrypt`] read.
 pub fn encrypt(
     pkcs8_der: &[u8],
     password: &[u8],
     params: &Pbes2Params,
     rng: &mut impl RngCore,
 ) -> Result<Vec<u8>, Error> {
-    let limits = Pbes2Limits::DEFAULT;
+    let limits = Pbes2Limits {
+        min_iterations: Pbes2Params::MIN_ITERATIONS,
+        ..Pbes2Limits::DEFAULT
+    };
     limits.validate_salt_len(params.salt_len)?;
     let iterations = match params.kdf {
         KdfChoice::Pbkdf2HmacSha256 { iterations } | KdfChoice::Pbkdf2HmacSha512 { iterations } => {
@@ -405,14 +415,15 @@ pub fn decrypt_with_limits(
     }
 }
 
-/// [`decrypt`] for a reader of private keys. What comes out has to be a
-/// `PrivateKeyInfo`: CBC has no tag, and to tell a wrong structure from wrong
-/// padding would say whether the padding was right.
+/// [`decrypt_with_limits`] for a reader of private keys. What comes out has to
+/// be a `PrivateKeyInfo`: CBC has no tag, and to tell a wrong structure from
+/// wrong padding would say whether the padding was right.
 pub(crate) fn decrypt_private_key(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
+    limits: &Pbes2Limits,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let plain = decrypt(encrypted_pkcs8_der, password)?;
+    let plain = decrypt_with_limits(encrypted_pkcs8_der, password, limits)?;
     super::PrivateKeyInfo::parse(&plain).map_err(|_| Error::Decryption)?;
     Ok(plain)
 }
@@ -703,8 +714,9 @@ mod tests {
             encrypt(&inner, b"pass", &short_salt, &mut rng),
             Err(Error::WeakKdfParameters)
         );
-        let limits = Pbes2Limits::DEFAULT;
-        for iterations in [0, limits.min_iterations - 1, limits.max_iterations + 1] {
+        let (min, max) = (10_000, 10_000_000);
+        // Also what may be read, and what OpenSSL would write.
+        for iterations in [0, 1_000, 2_048, min - 1, max + 1] {
             let params = Pbes2Params {
                 kdf: KdfChoice::Pbkdf2HmacSha512 { iterations },
                 ..Pbes2Params::default()
@@ -713,8 +725,8 @@ mod tests {
                 encrypt(&inner, b"pass", &params, &mut rng),
                 Err(Error::IterationsOutOfRange {
                     iterations,
-                    min: limits.min_iterations,
-                    max: limits.max_iterations,
+                    min,
+                    max,
                 })
             );
         }
@@ -727,6 +739,16 @@ mod tests {
         let fresh = encrypt(&inner, b"pass", &params, &mut test_rng(b"seed")).unwrap();
         assert_eq!(after, fresh);
         assert_eq!(*decrypt(&after, b"pass").unwrap(), inner);
+    }
+
+    /// Whatever can be written can be read.
+    #[test]
+    fn the_reader_accepts_every_count_the_writer_does() {
+        const {
+            assert!(Pbes2Limits::DEFAULT.min_iterations <= Pbes2Params::MIN_ITERATIONS);
+            assert!(Pbes2Params::MIN_ITERATIONS <= Pbes2Params::DEFAULT_ITERATIONS);
+            assert!(Pbes2Params::DEFAULT_ITERATIONS <= Pbes2Limits::DEFAULT.max_iterations);
+        }
     }
 
     #[test]
@@ -864,36 +886,41 @@ mod tests {
         );
     }
 
-    /// Handcraft an EncryptedPrivateKeyInfo with PBKDF2 iterations = 100
-    /// and verify the floor rejects it, reporting the count; a caller's
-    /// lower floor admits it.
+    /// Handcraft an EncryptedPrivateKeyInfo with one PBKDF2 iteration too few
+    /// and verify the floor rejects it, reporting the count. At the floor it is
+    /// read, and a caller's lower floor admits the other too.
     #[test]
-    fn reject_pbkdf2_iterations_below_10k() {
-        let salt = [0u8; 16];
-        let prf =
-            encode_sequence(&[oid_tlv(OID_HMAC_WITH_SHA256), crate::der::encode_null()].concat());
-        let kdf_params = encode_sequence(
-            &[
-                encode_octet_string(&salt),
-                encode_integer(&100u32.to_be_bytes()),
-                prf,
-            ]
-            .concat(),
+    fn the_iteration_floor_of_reading_is_exact() {
+        let build = |iterations: u32| {
+            let prf = encode_sequence(
+                &[oid_tlv(OID_HMAC_WITH_SHA256), crate::der::encode_null()].concat(),
+            );
+            let kdf_params = encode_sequence(
+                &[
+                    encode_octet_string(&[0u8; 16]),
+                    encode_integer(&iterations.to_be_bytes()),
+                    prf,
+                ]
+                .concat(),
+            );
+            let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
+            let iv = encode_octet_string(&[0u8; 16]);
+            let cipher_algid = encode_sequence(&[oid_tlv(OID_AES256_CBC_PAD), iv].concat());
+            let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
+            let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
+            // One AES block of zeros is no ciphertext of anything.
+            encode_sequence(&[outer_algid, encode_octet_string(&[0u8; 16])].concat())
+        };
+        assert_eq!(
+            decrypt(&build(1_000), b"x").map(|_| ()),
+            Err(Error::Decryption)
         );
-        let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
-        let iv = [0u8; 16];
-        let cipher_algid =
-            encode_sequence(&[oid_tlv(OID_AES256_CBC_PAD), encode_octet_string(&iv)].concat());
-        let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
-        let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
-        // Bogus ciphertext block (1 AES block of zeros) - we never reach decryption.
-        let ct = alloc::vec![0u8; 16];
-        let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
+        let blob = build(999);
         assert_eq!(
             decrypt(&blob, b"x").map(|_| ()),
             Err(Error::IterationsOutOfRange {
-                iterations: 100,
-                min: 10_000,
+                iterations: 999,
+                min: 1_000,
                 max: 10_000_000
             })
         );

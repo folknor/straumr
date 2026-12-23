@@ -151,13 +151,10 @@ pbkdf2_tests! {
 // derives the AES key, AES-CBC with PKCS#7 padding encrypts `msg` under
 // `iv` - not a PKCS#8 `EncryptedPrivateKeyInfo`. They are checked as that
 // composition through the public `pbkdf2` + `Cbc` API in both
-// directions. The crate's PKCS#8 wrapper (`der::pkcs8::pbes2::decrypt`) cannot
-// accept any of them: every case uses 4096 iterations and the wrapper's
-// documented floor is `Pbes2Limits::DEFAULT.min_iterations` (`Error::IterationsOutOfRange`), and it only
+// directions. The crate's PKCS#8 wrapper (`der::pkcs8::pbes2::decrypt`) only
 // speaks HMAC-SHA-256/512 with AES-256. For the two files inside its
 // algorithm set, each case is additionally wrapped in DER and fed to
-// `decrypt`, asserting it fails for exactly that policy reason (which also
-// proves the parameters parsed correctly).
+// `decrypt`, which has to give the plaintext.
 
 fn pkcs7_pad(msg: &[u8]) -> Vec<u8> {
     let pad = 16 - msg.len() % 16;
@@ -218,14 +215,14 @@ fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fie
 }
 
 /// Wraps a case in an `EncryptedPrivateKeyInfo` with the given PBKDF2 PRF
-/// OID and `aes256-CBC-PAD`, and checks `der::pkcs8::pbes2::decrypt` applies its
-/// iteration-count floor (or, should a vector ever clear it, decrypts).
+/// OID and `aes256-CBC-PAD`, and checks that `der::pkcs8::pbes2::decrypt`
+/// decrypts it.
 ///
 /// The OIDs here (PBKDF2, aes256-CBC-PAD, PBES2 and the PRFs passed in) are
 /// spelled out on purpose rather than taken from `der::pkcs8::pbes2`: an oracle
 /// that read the decoder's own constants would agree with a wrong one.
 fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
-    use crate::der::pkcs8::pbes2::{self, Error};
+    use crate::der::pkcs8::pbes2;
     use crate::der::{encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv};
     let iterations = case.int("iterationCount");
     let prf = encode_sequence(&[oid_tlv(prf_oid), encode_null()].concat());
@@ -253,19 +250,9 @@ fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
         .concat(),
     );
     let blob = encode_sequence(&[algid, encode_octet_string(&case.hex("ct"))].concat());
-    let limits = pbes2::Pbes2Limits::DEFAULT;
-    let expected = if iterations < u64::from(limits.min_iterations) {
-        Err(Error::IterationsOutOfRange {
-            iterations: u32::try_from(iterations).expect("Wycheproof iteration count"),
-            min: limits.min_iterations,
-            max: limits.max_iterations,
-        })
-    } else {
-        Ok(case.hex("msg"))
-    };
     assert_eq!(
         pbes2::decrypt(&blob, &case.hex("password")).as_deref(),
-        expected.as_ref(),
+        Ok(&case.hex("msg")),
         "tcId {}: pbes2::decrypt",
         case.tc_id()
     );
