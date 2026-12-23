@@ -2,14 +2,9 @@
 //! whichever connector it comes through.
 use std::{
     error::Error as StdError,
-    io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
-    },
-    thread,
-    time::Duration,
+    io::{self, Read},
+    net::SocketAddr,
+    sync::{Arc, Mutex},
 };
 use straumr_http::{
     BlockingClient, Config, ConnectStage, Direct, Dispatch, Error, ErrorKind, Request, TlsPeer,
@@ -22,7 +17,8 @@ use straumr_test_support::ClosedPort;
 use straumr_tls::tls::{CertificateReason, Error as TlsError, RootCertStore};
 use straumr_ws as ws;
 
-const LIMIT: Duration = Duration::from_secs(5);
+mod common;
+use common::{LIMIT, serve, tunnel};
 /// In the path of every URL, and so in no message and no `Debug`.
 const SECRET: &str = "hunter2";
 
@@ -113,19 +109,6 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<ws::WsError>();
 }
 
-fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let f = Arc::new(f);
-    thread::spawn(move || {
-        for socket in listener.incoming() {
-            let (f, socket) = (Arc::clone(&f), socket.unwrap());
-            socket.set_read_timeout(Some(LIMIT)).unwrap();
-            thread::spawn(move || f(socket));
-        }
-    });
-    address
-}
 /// Up to the empty line, or to the end of the stream.
 fn head(stream: &mut impl Read) -> Vec<u8> {
     let (mut head, mut byte) = (Vec::new(), [0]);
@@ -134,26 +117,18 @@ fn head(stream: &mut impl Read) -> Vec<u8> {
     }
     head
 }
-/// Takes CONNECT to anywhere, and counts.
-fn proxy() -> (SocketAddr, Arc<AtomicUsize>) {
-    let count = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&count);
-    let address = serve(move |mut client| {
-        let head = String::from_utf8(head(&mut client)).unwrap();
-        let place = head.strip_prefix("CONNECT ").unwrap();
-        seen.fetch_add(1, SeqCst);
-        let place = place.split(' ').next().unwrap();
-        let up = TcpStream::connect(place.replace("localhost", "127.0.0.1")).unwrap();
-        client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
-        let copy = |mut from: TcpStream, mut to: TcpStream| {
-            drop(io::copy(&mut from, &mut to));
-            drop(to.shutdown(std::net::Shutdown::Write));
-        };
-        let back = (up.try_clone().unwrap(), client.try_clone().unwrap());
-        thread::spawn(move || copy(back.0, back.1));
-        copy(client, up);
-    });
-    (address, count)
+#[test]
+fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
+    use std::io::Write;
+    let closed = ClosedPort::new();
+    let (address, task) = tunnel(closed.address(), 1);
+    let mut client = std::net::TcpStream::connect_timeout(&address, LIMIT).unwrap();
+    client.set_write_timeout(Some(LIMIT)).unwrap();
+    client
+        .write_all(b"CONNECT localhost:0 HTTP/1.1\r\n\r\n")
+        .unwrap();
+    let error = task.join().unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 /// How the connections are made.
@@ -282,13 +257,16 @@ fn a_refused_connection() {
 #[test]
 fn a_certificate_that_is_not_trusted() {
     let acceptor = Acceptor::new(Identity::self_signed(&["localhost"]).unwrap()).unwrap();
-    let origin = serve(move |socket| drop(acceptor.accept(socket, LIMIT)));
+    let (origin, server) = serve(6, move |socket| {
+        drop(acceptor.accept(socket, LIMIT));
+        Ok(())
+    });
     let mut roots = RootCertStore::new();
     let other = Identity::self_signed(&["localhost"]).unwrap();
     roots.add_pem(&other.certificate_pem()).unwrap();
     let policy = || TlsPolicy::with_roots(roots.clone());
     let url = format!("https://localhost:{}", origin.port());
-    let (proxy, tunnels) = proxy();
+    let (proxy, tunnels) = tunnel(origin, 2);
     for (way, connector) in [
         direct(policy()),
         unproxied(policy()),
@@ -322,20 +300,22 @@ fn a_certificate_that_is_not_trusted() {
         assert_eq!(dialled.tls(), failure.tls(), "{way}");
         is_final(failure);
     }
-    assert_eq!(tunnels.load(SeqCst), 2, "one each");
+    tunnels.join().unwrap().unwrap();
+    server.join().unwrap().unwrap();
 }
 
 #[test]
 fn an_answer_that_does_not_come() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&lines);
-    let origin = serve(move |mut socket| {
+    let (origin, server) = serve(8, move |mut socket| {
         let head = String::from_utf8(head(&mut socket)).unwrap();
         let line = head.lines().next().unwrap_or_default().to_owned();
         log.lock().unwrap().push(line);
+        Ok(())
     });
     let url = format!("http://localhost:{}", origin.port());
-    let (proxy, tunnels) = proxy();
+    let (proxy, tunnels) = tunnel(origin, 2);
     let trust = TlsPolicy::default;
     for (way, connector) in [
         direct(trust()),
@@ -376,7 +356,8 @@ fn an_answer_that_does_not_come() {
         }
         is_final(failure);
     }
-    assert_eq!(tunnels.load(SeqCst), 2, "one each");
+    tunnels.join().unwrap().unwrap();
+    server.join().unwrap().unwrap();
 }
 
 /// What a factory says is somebody else's text. It is the cause, and nobody else's

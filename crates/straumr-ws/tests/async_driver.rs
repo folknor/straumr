@@ -1173,6 +1173,57 @@ fn test_async_socket_is_send_and_sync() {
     both::<SendHalf<DuplexStream>>();
 }
 
+#[test]
+fn a_close_that_expires_while_arming_needs_no_timer_wake() {
+    struct Slow(Mutex<std::time::Instant>);
+    impl Clock for Slow {
+        fn now(&self) -> std::time::Instant {
+            *self.0.lock().unwrap()
+        }
+        fn sleep_until(&self, at: std::time::Instant) -> Sleep {
+            *self.0.lock().unwrap() = at;
+            Box::pin(std::future::pending())
+        }
+    }
+    let stream = Eager::default();
+    stream.set(|s| s.stuck_write = true);
+    let clock = Arc::new(Slow(Mutex::new(std::time::Instant::now())));
+    let mut ws = WebSocket::from_upgraded_with_clock(stream, &[], Connection::server(), clock);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        pin!(ws.close(CloseCode::NORMAL, "")).poll(&mut cx),
+        Poll::Ready(Err(Error::Protocol(WsError::CloseTimeout)))
+    ));
+}
+
+#[test]
+fn a_finite_close_timeout_stops_at_the_end_of_the_clock() {
+    let last = straumr_time::Deadline::after(
+        std::time::Instant::now(),
+        Duration::MAX - Duration::from_nanos(1),
+    )
+    .instant()
+    .unwrap();
+    let clock = ManualClock(Arc::new(Mutex::new(Time {
+        now: last - Duration::from_secs(1),
+        alarm: None,
+    })));
+    let stream = Eager::default();
+    stream.set(|s| s.stuck_write = true);
+    let conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(2)));
+    let mut ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, Arc::new(clock.clone()));
+    let mut close = pin!(ws.close(CloseCode::NORMAL, ""));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(close.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(clock.0.lock().unwrap().alarm.as_ref().unwrap().0, last);
+    clock.advance_to(last);
+    assert!(matches!(
+        close.as_mut().poll(&mut cx),
+        Poll::Ready(Err(Error::Protocol(WsError::CloseTimeout)))
+    ));
+}
+
 /// The largest finite timers on Tokio's own clock.
 #[tokio::test]
 async fn test_async_huge_timers_neither_panic_nor_fire() {

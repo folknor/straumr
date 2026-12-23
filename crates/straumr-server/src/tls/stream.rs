@@ -38,6 +38,31 @@ struct Wire {
     outbox: Option<Arc<crate::web::outbox::Outbox>>,
 }
 
+/// A wait on this socket ran out. A system timeout has a different cause
+/// even if the handshake deadline has passed by the time TLS returns it.
+#[derive(Debug)]
+struct WireTimeout;
+
+impl std::fmt::Display for WireTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the wait for the TLS socket expired")
+    }
+}
+
+impl std::error::Error for WireTimeout {}
+
+fn wire_timeout(error: &io::Error) -> bool {
+    matches!(error.get_ref(), Some(cause) if cause.is::<WireTimeout>())
+}
+
+fn handshake_error(error: io::Error) -> io::Error {
+    if wire_timeout(&error) {
+        expired()
+    } else {
+        error
+    }
+}
+
 impl Wire {
     /// Whether a stop or an eviction wants this thread back. It shuts the
     /// read side of a head reader and of nobody else.
@@ -83,7 +108,7 @@ impl Wire {
     ) -> io::Result<T> {
         let budget = || {
             let drain = self.remaining()?;
-            let left = left(end, (self.clock)()).map_err(|_| io::Error::from(over))?;
+            let left = left(end, (self.clock)()).map_err(|_| io::Error::new(over, WireTimeout))?;
             Ok(left.min(drain))
         };
         retry(budget, |left| match op() {
@@ -164,14 +189,10 @@ impl Write for Wire {
             || (&*self.socket).write(endpoint::first(buf)),
         );
         // The TLS stream keeps this to itself if it has taken the plaintext,
-        // and may never be called again. The system's own timeout has a code.
+        // and may never be called again.
         #[cfg(feature = "web")]
         let result = match (&self.outbox, result) {
-            (Some(outbox), Err(error))
-                if error.kind() == ErrorKind::TimedOut && error.raw_os_error().is_none() =>
-            {
-                Err(outbox.fail(error))
-            }
+            (Some(outbox), Err(error)) if wire_timeout(&error) => Err(outbox.fail(error)),
             (_, result) => result,
         };
         result
@@ -223,12 +244,7 @@ impl Stream {
             #[cfg(feature = "web")]
             outbox: None,
         };
-        let tls = TlsStream::new(wire, conn).map_err(|error| match error.kind() {
-            // No input came before `end`, or no room for output.
-            ErrorKind::WouldBlock => expired(),
-            ErrorKind::TimedOut if end.passed(clock()) => expired(),
-            _ => error,
-        })?;
+        let tls = TlsStream::new(wire, conn).map_err(handshake_error)?;
         // The last flight can be done just too late.
         left(end, clock())?;
         let info = Info::new(tls.connection())?;
@@ -404,6 +420,24 @@ mod tests {
                 return error.kind();
             }
         }
+    }
+
+    #[test]
+    fn only_the_wires_own_wait_expires_the_handshake() {
+        let (_peer, mut wire) = wire(false);
+        let end = Deadline::at(Instant::now());
+        wire.read_end = end;
+        wire.write_end = end;
+        for error in [
+            wire.read(&mut [0]).unwrap_err(),
+            wire.write(b"x").unwrap_err(),
+        ] {
+            assert!(crate::time::is_expired(&handshake_error(error)));
+        }
+        let other = io::Error::new(ErrorKind::TimedOut, "transport timeout");
+        let reported = handshake_error(other);
+        assert!(!crate::time::is_expired(&reported));
+        assert_eq!(reported.to_string(), "transport timeout");
     }
 
     #[test]

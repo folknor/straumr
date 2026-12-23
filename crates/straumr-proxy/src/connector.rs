@@ -1287,10 +1287,28 @@ impl BlockingTunnel {
         }
     }
 }
+fn uninterrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// A blocking write can be repeated after WouldBlock. A socket timeout
+/// reported as TimedOut ends the write direction.
+fn write_tcp<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match uninterrupted(op) {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(straumr_time::over(e)),
+        result => result,
+    }
+}
+
 impl io::Read for BlockingTunnel {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match &mut self.stream {
-            Blocking::Tcp(s) => s.read(buf),
+            Blocking::Tcp(s) => uninterrupted(|| s.read(buf)),
             Blocking::Tls { stream, rest } => match rest.read(buf)? {
                 0 => stream.read(buf),
                 n => Ok(n),
@@ -1301,13 +1319,13 @@ impl io::Read for BlockingTunnel {
 impl io::Write for BlockingTunnel {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match &mut self.stream {
-            Blocking::Tcp(s) => s.write(buf),
+            Blocking::Tcp(s) => write_tcp(|| s.write(buf)),
             Blocking::Tls { stream, .. } => stream.write(buf),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match &mut self.stream {
-            Blocking::Tcp(s) => s.flush(),
+            Blocking::Tcp(s) => write_tcp(|| s.flush()),
             Blocking::Tls { stream, .. } => stream.flush(),
         }
     }
@@ -1370,6 +1388,21 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_tunnel_retries_interruptions_and_preserves_a_terminal_timeout() {
+        use io::ErrorKind::{ConnectionAborted, Interrupted, TimedOut, WouldBlock};
+        use std::error::Error as _;
+        for (kind, reported) in [(TimedOut, ConnectionAborted), (WouldBlock, WouldBlock)] {
+            let mut failures = [Interrupted, kind].into_iter();
+            let error = write_tcp::<()>(|| Err(failures.next().unwrap().into())).unwrap_err();
+            assert_eq!(error.kind(), reported);
+            if kind == TimedOut {
+                let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+                assert_eq!(source.kind(), TimedOut);
+            }
+        }
+    }
 
     fn timed_out() -> Error {
         Error::Timeout {

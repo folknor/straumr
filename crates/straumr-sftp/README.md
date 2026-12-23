@@ -57,9 +57,11 @@ credentials are `Error::Authentication`, and everything else is
 `Error::TimedOut`, with what `ssh` had said by then. These categories rest on OpenSSH's
 wording, so use them for messages and not for security decisions.
 
-With diagnostics active, `HostKeyPolicy::AcceptNew` reports a newly recorded
-key using OpenSSH's own log from a private temporary directory. The event
-contains no host, key or process output.
+`HostKeyPolicy::AcceptNew` tries to collect OpenSSH's own log in a private
+temporary directory. The last 16 KiB supply the login failure, with any
+partial first line discarded. With diagnostics active, the driver also
+checks the first 16 KiB for OpenSSH's notice of a newly recorded key. The
+event contains no host, key or process output.
 
 A password or passphrase reaches `ssh` through its environment. The same user
 and root can read it there while the connection lasts. `SshConfig::askpass`

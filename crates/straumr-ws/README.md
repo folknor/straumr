@@ -6,13 +6,18 @@ blocking driver over any `Read + Write`, and one for Tokio.
 | Feature | What it adds |
 | --- | --- |
 | `tokio` | `straumr_ws::tokio`, over any `AsyncRead + AsyncWrite`, with halves for two tasks |
-| `dial` | `dial` in both drivers: from a `ws://` or `wss://` URL to an open connection, with TLS, proxies and a deadline |
-| `webpki-roots`, `native-roots` | whom `dial` trusts by default: the bundled Mozilla roots, or those installed on a Unix system |
+| `dial` | `blocking::dial` and, with `tokio`, `tokio::dial` for `ws://` and `wss://` URLs, with TLS, proxies and a deadline |
+| `webpki-roots`, `native-roots` | the bundled Mozilla roots and the installed certificate files, respectively, for `dial` |
 | `system-trust` | `TlsPolicy::with_system_trust`, to be given to `Dialer::with_tls` |
 | `public-suffix`, on by default | a wildcard certificate matches no name directly under a public suffix such as `co.uk` |
 
-`dial` alone trusts nobody, so it refuses every `wss` server until it has roots or
-`Dialer::with_tls` says whom to trust. A client for public servers needs both:
+`dial` enables no roots itself. The default policy combines the root sources
+enabled on straumr-tls anywhere in the dependency graph. On non-Unix systems
+`native-roots` needs `SSL_CERT_FILE` or `SSL_CERT_DIR` to supply a source.
+Without usable roots, `wss` fails before dialling with `DialError::TlsSetup`.
+Use `Dialer::with_tls` for a policy of your own.
+
+To use the bundled Mozilla roots with the default policy, enable both features.
 
 ```toml
 straumr-ws = { version = "0.0.1", features = ["dial", "webpki-roots"] }

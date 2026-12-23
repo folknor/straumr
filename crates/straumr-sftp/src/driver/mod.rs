@@ -24,12 +24,7 @@ impl Timer {
     /// earlier for a distant one.
     fn poll(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<()> {
         self.0.set(deadline);
-        // The timer only wakes. It can be behind a clock that was moved. The
-        // clock is asked again behind it, since making a timer can take a while.
-        if self.0.cutoff().expired() || self.0.poll(cx).is_ready() || self.0.cutoff().expired() {
-            return Poll::Ready(());
-        }
-        Poll::Pending
+        self.0.poll(cx)
     }
 
     fn disarm(&mut self) {

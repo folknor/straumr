@@ -599,6 +599,12 @@ pub struct PipeFailure {
 
 impl PipeFailure {
     pub(crate) fn new(operation: PipeOp, error: io::Error) -> Self {
+        if matches!(operation, PipeOp::ReadOutput | PipeOp::ReadStderr) {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
+                stderr: operation == PipeOp::ReadStderr,
+                kind: error.kind(),
+            });
+        }
         Self {
             operation,
             source: error.into(),

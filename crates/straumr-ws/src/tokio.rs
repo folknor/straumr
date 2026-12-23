@@ -445,18 +445,16 @@ impl<S> Core<S> {
             // Nothing depends on the time any more.
             return Duration::ZERO;
         }
-        self.clock.now().saturating_duration_since(self.start)
+        crate::ending::elapsed(self.start, self.clock.now())
     }
 
     // A single Cutoff::wait would hide intermediate wakes. At each step
     // either half can be the one polling and either deadline can be due.
     fn poll_sleep(&mut self, at: Option<Millis>, turn: &mut Turn<'_, '_>) -> Poll<()> {
         let (own, other) = (turn.side.index(), turn.side.other().index());
-        // A time past the last instant of the clock never comes, so there is
-        // nothing to arm. Arming that last instant would fire short of `at`,
-        // and the driver would ask for the same wait again without end.
-        self.wanted[own] =
-            at.and_then(|ms| self.start.checked_add(Duration::from_millis(ms.as_u64())));
+        self.wanted[own] = at.and_then(|ms| {
+            Deadline::after(self.start, Duration::from_millis(ms.as_u64())).instant()
+        });
         while let Some(first) = self.wanted.into_iter().flatten().min() {
             // Keep an earlier timer through a burst of traffic. Its one
             // extra wake costs less than rearming on every message.
@@ -471,11 +469,14 @@ impl<S> Core<S> {
                     sleep: SyncWrapper::new(self.clock.sleep_until(at)),
                 }
             });
-            ready!(timer.sleep.get_mut().as_mut().poll(turn.cx));
+            let pending = timer.sleep.get_mut().as_mut().poll(turn.cx).is_pending();
+            let now = self.clock.now();
+            if pending && now < timer.at {
+                return Poll::Pending;
+            }
             self.timer = None;
             // A cancelled operation can leave a deadline behind. Retire
             // both due waits so the other half cannot spin on that timer.
-            let now = self.clock.now();
             if self.wanted[other].is_some_and(|at| at <= now) {
                 self.wanted[other] = None;
                 turn.tell_other = true;

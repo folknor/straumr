@@ -40,12 +40,12 @@ pub enum Socket {
     Tokio(tokio_util::compat::Compat<tokio::net::TcpStream>),
 }
 macro_rules! each {
-    ($socket:expr, $s:ident => $do:expr) => {
+    ($socket:expr, $cx:expr, $s:ident => $do:expr) => {
         match $socket.get_mut() {
             #[cfg(feature = "blocking")]
             Socket::AsyncIo($s) => $do,
             #[cfg(feature = "tokio")]
-            Socket::Tokio($s) => $do,
+            Socket::Tokio($s) => straumr_time::poll_stream($do, $cx),
         }
     };
 }
@@ -55,7 +55,7 @@ impl AsyncRead for Socket {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        each!(self, s => Pin::new(s).poll_read(cx, buf))
+        each!(self, cx, s => Pin::new(s).poll_read(cx, buf))
     }
 }
 impl AsyncWrite for Socket {
@@ -64,13 +64,13 @@ impl AsyncWrite for Socket {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        each!(self, s => Pin::new(s).poll_write(cx, buf))
+        each!(self, cx, s => Pin::new(s).poll_write(cx, buf))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        each!(self, s => Pin::new(s).poll_flush(cx))
+        each!(self, cx, s => Pin::new(s).poll_flush(cx))
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        each!(self, s => Pin::new(s).poll_close(cx))
+        each!(self, cx, s => Pin::new(s).poll_close(cx))
     }
 }
 impl Socket {

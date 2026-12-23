@@ -140,6 +140,9 @@ impl Cutoff {
     /// The first of `count` equal parts of the time left.
     #[must_use]
     pub fn share(&self, count: u32) -> Self {
+        if self.end == Deadline::NEVER {
+            return self.clone();
+        }
         Self {
             end: self.end.share(self.clock.now(), count),
             clock: Arc::clone(&self.clock),
@@ -174,9 +177,7 @@ impl Cutoff {
         let mut work = pin!(work);
         let mut alarm = self.alarm();
         let done = poll_fn(|cx| {
-            // The timer only wakes. It can be behind a clock that was moved.
-            // Asked again behind the timer, which can have taken a while.
-            if self.expired() || alarm.poll(cx).is_ready() || self.expired() {
+            if alarm.poll(cx).is_ready() {
                 return Poll::Ready(None);
             }
             let done = ready!(work.as_mut().poll(cx));
@@ -217,28 +218,40 @@ impl Alarm {
     /// Ready once the end has passed. Ready also leaves the alarm unarmed.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let Cutoff { end, clock } = &self.cutoff;
+        if *end == Deadline::NEVER {
+            return Poll::Pending;
+        }
+        let now = clock.now();
+        if end.passed(now) {
+            self.armed = None;
+            return Poll::Ready(());
+        }
         let (at, sleep) = match &mut self.armed {
             Some(armed) => armed,
             None => {
-                if *end == Deadline::NEVER {
-                    return Poll::Pending;
-                }
-                let Some(at) = end.wake(clock.now()) else {
+                let Some(at) = end.wake(now) else {
                     return Poll::Pending;
                 };
                 self.armed.insert((at, clock.sleep_until(at)))
             }
         };
-        ready!(sleep.as_mut().poll(cx));
-        let at = *at;
-        self.armed = None;
-        // A task that was held up can see the end pass on an earlier wake.
-        if *end == Deadline::at(at) || end.passed(clock.now()) {
+        // A timer can lag the clock, and even making or polling it can
+        // spend the remaining time. Never wait for a late wakeup.
+        if sleep.as_mut().poll(cx).is_ready() {
+            let last = *end == Deadline::at(*at);
+            self.armed = None;
+            if last {
+                return Poll::Ready(());
+            }
+            // One step per poll so immediately ready sleeps cannot starve work.
+            if !end.passed(clock.now()) {
+                cx.waker().wake_by_ref();
+            }
+        }
+        if end.passed(clock.now()) {
+            self.armed = None;
             return Poll::Ready(());
         }
-        // One step at a time: a clock whose sleeps are always ready must not
-        // keep what this wait bounds from being polled.
-        cx.waker().wake_by_ref();
         Poll::Pending
     }
 }
@@ -344,6 +357,19 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_ends_on_the_clock_even_if_the_timer_lags() {
+        let clock = Arc::new(Manual(Mutex::new(Instant::now())));
+        let end = Cutoff::after(Arc::<Manual>::clone(&clock), HOUR);
+        block_on(async {
+            let mut wait = pin!(end.wait());
+            assert!(poll_once(&mut wait).await.is_none());
+            *clock.0.lock().unwrap() += HOUR;
+            assert_eq!(poll_once(&mut wait).await, Some(()));
+            assert_eq!(poll_once(end.wait()).await, Some(()));
+        });
+    }
+
+    #[test]
     fn an_expired_race_neither_polls_nor_arms() {
         let clock = leaping(Duration::ZERO);
         let none = Cutoff::after(Arc::<Leaping>::clone(&clock), Duration::ZERO);
@@ -389,6 +415,8 @@ mod tests {
             }
         }
         let end = Cutoff::after(Arc::new(Slow(Mutex::new(Instant::now()))), HOUR);
+        assert_eq!(block_on(poll_once(end.wait())), Some(()));
+        let end = Cutoff::after(Arc::new(Slow(Mutex::new(Instant::now()))), HOUR);
         let work = poll_fn(|_| -> Poll<Result<(), _>> { panic!("begun too late") });
         assert_eq!(block_on(end.race(work, "late")), Err("late"));
     }
@@ -429,6 +457,7 @@ mod tests {
         let off = Cutoff::after(Arc::new(Silent), Duration::MAX);
         assert!(!off.expired());
         assert_eq!(off.left(), Duration::MAX);
+        assert_eq!(off.share(2).end(), Deadline::NEVER);
         assert_eq!(block_on(off.race(ready(Ok::<_, ()>(1)), ())), Ok(1));
         assert!(block_on(poll_once(off.wait())).is_none());
         assert_eq!(off.cap(Duration::MAX).1, Limit::Added);

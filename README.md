@@ -14,7 +14,7 @@ needs.
 | [straumr-proxy](crates/straumr-proxy) | Proxy discovery, HTTP CONNECT, and SOCKS tunnels |
 | [straumr-sftp](crates/straumr-sftp) | SFTP over an OpenSSH subprocess |
 | [straumr-time](crates/straumr-time) | What a timeout and a deadline mean in all of them |
-| [straumr-diagnostics](crates/straumr-diagnostics) | Events that all of them report, for an observer or the `log` crate |
+| [straumr-diagnostics](crates/straumr-diagnostics) | Events from the networking crates, for an observer or the `log` crate |
 
 A timeout of `Duration::MAX` is off, in every configuration that takes one.
 `straumr-sftp` is the exception: its sessions always have a limit, and it
@@ -33,7 +33,8 @@ compiles out dispatch.
 Add `straumr-diagnostics = { version = "0.0.1", features = ["observer"] }`
 to your application to enable `set_observer`. Register one function before
 starting the drivers. It runs synchronously on the emitting thread and may
-be called concurrently. Keep it quick and avoid calling into straumr from it.
+be called concurrently. The callback must be quick and must never panic or
+call into straumr.
 
 Enable `log` on `straumr-diagnostics` to send the same events through the
 application's logger with target `straumr`. Events contain typed fields such

@@ -8,7 +8,7 @@ mod over;
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
 pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep};
-pub use over::over;
+pub use over::{over, poll_stream};
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow
 /// on a distant instant, though the clock can represent it.

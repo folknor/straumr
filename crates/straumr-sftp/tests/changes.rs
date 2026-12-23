@@ -2019,6 +2019,66 @@ fn an_end_between_two_calls_is_told_before_a_local_mistake() {
 }
 
 #[test]
+fn interrupted_writes_flushes_and_shutdowns_are_retried() {
+    struct Writer {
+        attempts: Arc<Mutex<[usize; 3]>>,
+        version: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl Writer {
+        fn attempt(&self, operation: usize) -> io::Result<()> {
+            let mut attempts = self
+                .attempts
+                .lock()
+                .map_err(|_| io::Error::other("test writer panicked"))?;
+            attempts[operation] += 1;
+            if attempts[operation] == 1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        }
+    }
+    impl AsyncWrite for Writer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.attempt(0)?;
+            assert_eq!(buf, [0, 0, 0, 5, 1, 0, 0, 0, 3]);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.attempt(1)?;
+            self.version.take().unwrap().send(()).unwrap();
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(self.attempt(2))
+        }
+    }
+
+    run(async {
+        use tokio::io::AsyncWriteExt;
+        let attempts = Arc::new(Mutex::new([0; 3]));
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let writer = Writer {
+            attempts: Arc::clone(&attempts),
+            version: Some(send),
+        };
+        let (read, mut peer) = tokio::io::duplex(64);
+        let answer = async {
+            receive.await.unwrap();
+            peer.write_all(&common::version(&[])).await.unwrap();
+        };
+        let (_, result) = tokio::join!(answer, Sftp::from_io(read, writer, quick()));
+        result.unwrap().close().await.unwrap();
+        assert_eq!(*attempts.lock().unwrap(), [2, 2, 2]);
+    });
+}
+
+#[test]
 fn close_respects_the_writers_shutdown_result() {
     struct BadShutdown;
     impl AsyncWrite for BadShutdown {

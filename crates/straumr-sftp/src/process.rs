@@ -1,6 +1,6 @@
 //! Shared process failure and stderr collection.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::process::ExitStatus;
 use std::time::Duration;
 
@@ -28,10 +28,6 @@ pub(crate) struct ProcessFailure {
 impl ProcessFailure {
     pub(crate) fn record_read(&mut self, buf: &[u8], result: std::io::Result<usize>) -> bool {
         let count = result.unwrap_or_else(|error| {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
-                stderr: true,
-                kind: error.kind(),
-            });
             self.read_error = Some(PipeFailure::new(PipeOp::ReadStderr, error));
             0
         });
@@ -202,13 +198,20 @@ impl HostKeyLog {
     }
 
     pub(crate) fn finish(&self) -> ForeignText {
-        let mut bytes = Vec::new();
-        if let Ok(file) = std::fs::File::open(self.0.join("ssh.log")) {
-            drop(file.take(STDERR_TAIL as u64).read_to_end(&mut bytes));
-        }
+        let message = std::fs::File::open(self.path())
+            .map(Self::read_log)
+            .unwrap_or_default();
         // Unix unlinks an open log immediately. On platforms where the
         // child still holds it open, the process retains the cleanup guard.
         self.remove();
+        message
+    }
+
+    fn read_log(mut file: impl Read + Seek) -> ForeignText {
+        // A key can be accepted early, but the reason for a failed login
+        // comes last. Bound both reads even if ssh is still writing.
+        let mut bytes = Vec::new();
+        drop((&mut file).take(STDERR_TAIL as u64).read_to_end(&mut bytes));
         let text = String::from_utf8_lossy(&bytes);
         if text.lines().any(|line| {
             line.split_once(":check_host_key():")
@@ -219,6 +222,18 @@ impl HostKeyLog {
                 })
         }) {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted);
+        }
+        if bytes.len() == STDERR_TAIL
+            && let Ok(length) = file.seek(SeekFrom::End(0))
+            && length > STDERR_TAIL as u64
+        {
+            // Include one byte before the tail so push can tell whether
+            // the first retained line is whole.
+            let count = STDERR_TAIL as u64 + 1;
+            bytes.clear();
+            if file.seek(SeekFrom::Start(length - count)).is_ok() {
+                drop(file.take(count).read_to_end(&mut bytes));
+            }
         }
         let mut tail = ProcessFailure::default();
         tail.push(&bytes);
@@ -243,6 +258,20 @@ impl Drop for HostKeyLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_local_log_classifies_the_last_failure_and_drops_a_cut_line() {
+        let denial = "user@host: Permission denied (publickey).";
+        let mut log = vec![b'x'; STDERR_TAIL * 2];
+        log.extend_from_slice(b"Host key verification failed.\n");
+        log.extend_from_slice(denial.as_bytes());
+        let message = HostKeyLog::read_log(io::Cursor::new(log));
+        assert_eq!(message, denial);
+        assert!(matches!(
+            crate::ssh::Startup::classify(Failure::default(), Some(message)),
+            crate::Error::Authentication(_)
+        ));
+    }
 
     #[test]
     fn wait_failure_and_stderr_end_are_both_required_for_completion() {

@@ -459,7 +459,7 @@ impl<S: Read + Write> WebSocket<S> {
     }
 
     fn elapsed(&self) -> Duration {
-        (self.clock)().saturating_duration_since(self.start)
+        crate::ending::elapsed(self.start, (self.clock)())
     }
 
     fn pump<T>(

@@ -18,7 +18,7 @@ use straumr_http::{
     InvalidRequest, LocalKind, Protocol, Target, TlsPeer, TlsPolicy,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
-use straumr_time::{Clock, Cutoff};
+use straumr_time::{Clock, Cutoff, poll_stream};
 
 use crate::{
     ClientHandshake, ClientOpening, Error, Refusal, WsError,
@@ -34,9 +34,10 @@ use crate::{
 ///
 /// Pass it to [`blocking::dial`](crate::blocking::dial) or, with the `tokio`
 /// feature, `tokio::dial`. By default a connection goes straight to the
-/// server and trusts the root sets compiled in (features `webpki-roots` and
-/// `native-roots`; with neither, every `wss` server is refused until
-/// [`with_tls`](Self::with_tls) says whom to trust).
+/// server and trusts the root sets compiled into straumr-tls across the
+/// dependency graph. With neither `webpki-roots` nor `native-roots`, `wss`
+/// fails with [`DialError::TlsSetup`] before dialling unless
+/// [`with_tls`](Self::with_tls) supplies another policy.
 ///
 /// # Examples
 ///
@@ -570,6 +571,38 @@ impl std::error::Error for DialError {
     }
 }
 
+#[cfg(test)]
+struct Says(Option<io::ErrorKind>);
+#[cfg(test)]
+impl Says {
+    fn poll<T>(&self) -> Poll<io::Result<T>> {
+        self.0
+            .map_or(Poll::Pending, |kind| Poll::Ready(Err(kind.into())))
+    }
+}
+#[cfg(test)]
+impl AsyncRead for Says {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll()
+    }
+}
+#[cfg(test)]
+impl AsyncWrite for Says {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll()
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll()
+    }
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll()
+    }
+}
+
 pub(crate) mod blocking {
     use super::*;
     use crate::blocking::WebSocket;
@@ -763,15 +796,7 @@ pub(crate) mod blocking {
         expired: io::ErrorKind,
         mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> io::Result<T> {
-        let work = poll_fn(|cx| match poll(cx) {
-            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-                // Retry within this call's original timeout, giving the
-                // timer a turn even on repeated interruptions.
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            result => result.map_err(straumr_time::over),
-        });
+        let work = poll_fn(|cx| poll_stream(poll(cx), cx));
         match timeout {
             None => future::block_on(work),
             Some(timeout) => {
@@ -814,37 +839,6 @@ pub(crate) mod blocking {
     fn only_its_own_time_can_be_waited_out() {
         use io::{ErrorKind, Read, Write};
 
-        struct Says(Option<ErrorKind>);
-        impl Says {
-            fn poll<T>(&self) -> Poll<io::Result<T>> {
-                self.0
-                    .map_or(Poll::Pending, |kind| Poll::Ready(Err(kind.into())))
-            }
-        }
-        impl AsyncRead for Says {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                _: &mut [u8],
-            ) -> Poll<io::Result<usize>> {
-                self.poll()
-            }
-        }
-        impl AsyncWrite for Says {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                _: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                self.poll()
-            }
-            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-                self.poll()
-            }
-            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-                self.poll()
-            }
-        }
         let over = Some(ErrorKind::ConnectionAborted);
         for (says, read, write, close) in [
             (
@@ -1013,7 +1007,10 @@ pub(crate) mod tokio {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            let n = ready!(Pin::new(&mut self.io).poll_read(cx, buf.initialize_unfilled()))?;
+            let n = ready!(poll_stream(
+                Pin::new(&mut self.io).poll_read(cx, buf.initialize_unfilled()),
+                cx
+            ))?;
             buf.advance(n);
             Poll::Ready(Ok(()))
         }
@@ -1025,15 +1022,48 @@ pub(crate) mod tokio {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.io).poll_write(cx, buf)
+            poll_stream(Pin::new(&mut self.io).poll_write(cx, buf), cx)
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.io).poll_flush(cx)
+            poll_stream(Pin::new(&mut self.io).poll_flush(cx), cx)
         }
 
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.io).poll_close(cx)
+            poll_stream(Pin::new(&mut self.io).poll_close(cx), cx)
+        }
+    }
+
+    #[test]
+    fn the_tokio_stream_never_invites_retry_after_a_transport_timeout() {
+        use ::tokio::io::{AsyncRead as _, AsyncWrite as _};
+        use io::ErrorKind;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::Interrupted,
+        ] {
+            let mut stream = Stream {
+                io: Box::new(Says(Some(kind))),
+                tls_peer: None,
+                handshake: None,
+            };
+            let mut io = Pin::new(&mut stream);
+            for result in [
+                io.as_mut().poll_read(&mut cx, &mut ReadBuf::new(&mut [0])),
+                io.as_mut().poll_write(&mut cx, b"x").map_ok(drop),
+                io.as_mut().poll_flush(&mut cx),
+                io.as_mut().poll_shutdown(&mut cx),
+            ] {
+                if kind == ErrorKind::Interrupted {
+                    assert!(result.is_pending());
+                } else {
+                    assert!(
+                        matches!(result, Poll::Ready(Err(e)) if e.kind() == ErrorKind::ConnectionAborted)
+                    );
+                }
+            }
         }
     }
 }

@@ -3,8 +3,8 @@
 //! forwards the same events to the application's logger. With neither
 //! feature, dispatch compiles away.
 //!
-//! Events use closed, structured payloads. They carry no peer-provided text,
-//! credentials, URLs, paths, protocol data, or raw errors.
+//! Events can include numeric protocol codes. They carry no peer-provided
+//! text, credentials, URLs, paths, message bodies, or raw errors.
 #![forbid(unsafe_code)]
 
 /// A diagnostic emitted by a member of the straumr family.

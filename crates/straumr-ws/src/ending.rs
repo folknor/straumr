@@ -15,6 +15,20 @@ use crate::{
     message::Message,
 };
 
+/// At the last representable instant all finite timers are due, even
+/// those whose requested delay still lies beyond the clock's range.
+pub(crate) fn elapsed(start: std::time::Instant, now: std::time::Instant) -> Duration {
+    // A platform can round a nanosecond down to zero.
+    let step = Duration::from_micros(1);
+    if now.checked_add(step).is_none()
+        && straumr_time::Deadline::after(now, step).instant() == Some(now)
+    {
+        Duration::MAX
+    } else {
+        now.saturating_duration_since(start)
+    }
+}
+
 /// What one read counts for at least, whatever it brought, so that a stream
 /// that gives a byte at a time, or none, ends the search as well.
 const SEARCH_READ: usize = 1024;

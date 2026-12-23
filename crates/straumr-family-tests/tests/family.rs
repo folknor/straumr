@@ -1,6 +1,6 @@
 use std::{
     io::{self, BufRead, BufReader, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -18,7 +18,8 @@ use straumr_tls::{
 };
 use straumr_ws as ws;
 
-const LIMIT: Duration = Duration::from_secs(5);
+mod common;
+use common::{LIMIT, accept_until, socket_timeouts, tunnel};
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
 
 fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
@@ -93,34 +94,6 @@ fn client_tls(roots: RootCertStore) -> tls::ClientConfig {
         .unwrap()
 }
 
-fn socket_timeouts(socket: &TcpStream) -> io::Result<()> {
-    socket.set_read_timeout(Some(LIMIT))?;
-    socket.set_write_timeout(Some(LIMIT))
-}
-
-fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<TcpStream> {
-    listener.set_nonblocking(true)?;
-    loop {
-        match listener.accept() {
-            Ok((socket, _)) => {
-                socket.set_nonblocking(false)?;
-                return Ok(socket);
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "test peer did not connect",
-                    ));
-                }
-                thread::sleep(remaining.min(Duration::from_millis(1)));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 fn server_config() -> web::Config {
     web::Config {
         exchange: straumr_server::ExchangeConfig {
@@ -186,78 +159,11 @@ fn url(address: SocketAddr) -> String {
     format!("https://localhost:{}", address.port())
 }
 
-fn allow_disconnect(result: io::Result<()>) -> io::Result<()> {
-    match result {
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::NotConnected
-            ) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
-}
-
-fn tunnel(origin: SocketAddr) -> (SocketAddr, thread::JoinHandle<io::Result<()>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let task = thread::spawn(move || {
-        let socket = accept_until(&listener, Instant::now() + LIMIT)?;
-        socket_timeouts(&socket)?;
-        let mut peer = BufReader::new(socket);
-        let mut line = String::new();
-        peer.read_line(&mut line)?;
-        if line != format!("CONNECT localhost:{} HTTP/1.1\r\n", origin.port()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected CONNECT request line: {line:?}"),
-            ));
-        }
-        loop {
-            line.clear();
-            if peer.read_line(&mut line)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "CONNECT headers did not end with a blank line",
-                ));
-            }
-            if line == "\r\n" {
-                break;
-            }
-        }
-        let mut upstream = TcpStream::connect_timeout(&origin, LIMIT)?;
-        socket_timeouts(&upstream)?;
-        peer.get_mut()
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        let mut output = peer.get_ref().try_clone()?;
-        let mut input = upstream.try_clone()?;
-        thread::scope(|scope| {
-            let reply = scope.spawn(move || {
-                let copied = io::copy(&mut input, &mut output).map(|_| ());
-                let shutdown = output.shutdown(Shutdown::Write);
-                allow_disconnect(copied).and(allow_disconnect(shutdown))
-            });
-            let copied = io::copy(&mut peer, &mut upstream).map(|_| ());
-            let shutdown = upstream.shutdown(Shutdown::Write);
-            let replied = reply.join().expect("CONNECT reply worker panicked");
-            allow_disconnect(copied)
-                .and(allow_disconnect(shutdown))
-                .and(replied)
-        })
-    });
-    (address, task)
-}
-
 #[test]
 fn family_blocking_http1_and_connect() {
     for through_proxy in [false, true] {
         let (address, roots, server) = blocking_origin();
-        let proxy = through_proxy.then(|| tunnel(address));
+        let proxy = through_proxy.then(|| tunnel(address, 1));
         let client = http::BlockingClient::new(client_config(roots, proxy.as_ref().map(|p| p.0)));
         let response = client.send(Request::get(&url(address)).unwrap()).unwrap();
         assert_eq!(response.protocol, Protocol::Http1);
@@ -357,7 +263,7 @@ mod asynchronous {
     async fn family_http1_and_connect() {
         for through_proxy in [false, true] {
             let (address, roots, server) = origin().await;
-            let proxy = through_proxy.then(|| tunnel(address));
+            let proxy = through_proxy.then(|| tunnel(address, 1));
             let client = http::Client::tokio(client_config(roots, proxy.as_ref().map(|p| p.0)));
             let response = client
                 .send(Request::get(&url(address)).unwrap())

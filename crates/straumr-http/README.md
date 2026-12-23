@@ -37,11 +37,14 @@ certificate is `ErrorKind::OriginCertificate`, on direct and tunneled connection
 and any other failure of TLS with the origin is `ErrorKind::OriginTls`, also if it
 comes after the handshake: over TLS 1.3 a server that wants another client
 certificate says so only then. `ProxyCertificate` and `ProxyTls` are the same for
-an `https` proxy. `Error::tls()` gives the TLS error with whose it is, and with the
-reason and the alert of a refused certificate.
+an `https` proxy. An unexpected end while reading an answer is
+`ErrorKind::Truncated`, including when TLS reports the missing close notification.
+`Error::tls()` retains the TLS error and whose it is, including the reason and
+alert for a refused certificate.
 
-`require_extended_master_secret(false)` lets any policy reach TLS 1.2 servers
-that predate RFC 7627; straumr-ws `Dialer::with_tls` and straumr-proxy's
+`require_extended_master_secret(false)` lets a policy that permits TLS 1.2
+reach servers that predate RFC 7627. The private profile refuses this setting.
+The straumr-ws `Dialer::with_tls` and straumr-proxy's
 `with_proxy_tls` and `with_origin_tls` take the same policy.
 `Tcp` remains available for plain HTTP only. On Unix, `Unix::new(path)` sends
 every connection to one Unix socket, such as a local daemon's HTTP API: the
@@ -241,9 +244,10 @@ identifies the failing hop without credentials, path or query. On HTTP/2,
 `is_timeout()` is true for each of the client's own time limits.
 `Limit` names the limit after its setting, and `Local` is a failure of this host.
 `Local(LocalKind::Socket)` is a lookup or a dial that is known to have failed for a
-socket or a lookup of this host's, and `Connect` any other. For the built-in connectors the source of both is a
-`socket::DialError`, which tells a refusal from silence and from a host that has no
-route. `connect_stage()` says what a request without a connection was doing, also
+socket or a lookup of this host's, and `Connect` any other. With the built-in connectors
+the cause chain includes a `socket::DialError`, which tells a refusal from silence
+and from a host that has no route. Through straumr-proxy, the chain first
+passes through `straumr_proxy::ConnectError`. `connect_stage()` says what a request without a connection was doing, also
 when it ran out of time: waiting in the pool, looking up the host or a proxy, dialling,
 setting up TLS, or something in a connector. A total timeout that came with another failure
 has that as its source.

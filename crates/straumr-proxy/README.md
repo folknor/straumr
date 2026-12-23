@@ -217,7 +217,9 @@ WinHTTP and CFNetwork are asked about web pages only. Their scripts see the
 `http` or `https` URL of a WebSocket, and any other protocol as `https` with
 its own host and port. So what a script says for `https` decides for those too,
 also when it says `DIRECT`. With `pac` elsewhere, and in a `pac_script` on every
-system, a script sees the scheme of the target.
+system, a script sees the scheme of the target. When straumr-ws dials through
+`HttpConnector`, it supplies an `http` target for `ws` and an `https` target
+for `wss`, so even a portable script sees the HTTP scheme in that case.
 
 A script fails there only if the system says so. One that throws at its top
 level can still give an answer on macOS, where Boa refuses it.

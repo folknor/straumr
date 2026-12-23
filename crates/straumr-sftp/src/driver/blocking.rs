@@ -162,10 +162,6 @@ impl Shared {
             let count = retry(|| from.read(&mut buf))
                 .and_then(|count| checked_read(count, buf.len()))
                 .unwrap_or_else(|error| {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
-                        stderr: false,
-                        kind: error.kind(),
-                    });
                     failure = Some(PipeFailure::new(PipeOp::ReadOutput, error));
                     0
                 });

@@ -71,6 +71,18 @@ struct Pipes {
     failure: Option<PipeFailure>,
 }
 
+/// Retry an interrupted operation on the next poll so even repeated
+/// interruptions give the session clock a turn.
+fn retry<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
+    match result {
+        Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        other => other,
+    }
+}
+
 impl Pipes {
     /// Write until there is nothing left or the pipe is full. Ready when all
     /// is written and flushed, or cannot be.
@@ -80,7 +92,7 @@ impl Pipes {
         {
             let output = session.output();
             let chunk = &output[..output.len().min(crate::limits::IO_BUFFER)];
-            let result = ready!(write.as_mut().poll_write(cx, chunk));
+            let result = ready!(retry(write.as_mut().poll_write(cx, chunk), cx));
             match result.and_then(|n| crate::transport::checked_write(n, chunk.len())) {
                 Ok(count) => {
                     session.consume_output(count);
@@ -99,7 +111,7 @@ impl Pipes {
         if let Some(write) = &mut self.write
             && self.unflushed
         {
-            if let Err(error) = ready!(write.as_mut().poll_flush(cx)) {
+            if let Err(error) = ready!(retry(write.as_mut().poll_flush(cx), cx)) {
                 self.failure
                     .get_or_insert(PipeFailure::new(PipeOp::FlushInput, error));
                 self.write = None;
@@ -138,7 +150,7 @@ impl Transport for Pipes {
             return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
         };
         let mut buf = ReadBuf::new(&mut self.buf);
-        match read.as_mut().poll_read(cx, &mut buf) {
+        match retry(read.as_mut().poll_read(cx, &mut buf), cx) {
             Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
                 return Poll::Ready(session.receive(buf.filled()).map_err(Into::into));
             }
@@ -172,7 +184,7 @@ impl Transport for Pipes {
         // many is an error.
         while let Some(read) = &mut self.read {
             let mut buf = ReadBuf::new(&mut self.buf);
-            match read.as_mut().poll_read(cx, &mut buf) {
+            match retry(read.as_mut().poll_read(cx, &mut buf), cx) {
                 Poll::Ready(Ok(())) if !buf.filled().is_empty() => session.receive(buf.filled())?,
                 Poll::Ready(Err(error)) => {
                     self.failure
@@ -274,7 +286,7 @@ impl Transport for Pipes {
         }
         self.finished = true;
         if let Some(write) = &mut self.write {
-            if let Err(error) = ready!(write.as_mut().poll_shutdown(cx)) {
+            if let Err(error) = ready!(retry(write.as_mut().poll_shutdown(cx), cx)) {
                 self.failure
                     .get_or_insert(PipeFailure::new(PipeOp::ShutdownInput, error));
                 self.write = None;
@@ -337,18 +349,18 @@ struct Async<T>(T);
 impl<T: AsyncRead + Unpin> Source for Async<T> {
     fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut buf = ReadBuf::new(buf);
-        ready!(Pin::new(&mut self.0).poll_read(cx, &mut buf))?;
+        ready!(retry(Pin::new(&mut self.0).poll_read(cx, &mut buf), cx))?;
         Poll::Ready(Ok(buf.filled().len()))
     }
 }
 
 impl<T: AsyncWrite + Unpin> Sink for Async<T> {
     fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        retry(Pin::new(&mut self.0).poll_write(cx, buf), cx)
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        retry(Pin::new(&mut self.0).poll_flush(cx), cx)
     }
 }
 
@@ -481,6 +493,10 @@ impl Sftp {
                 let read = ::tokio::io::AsyncReadExt::read(&mut stderr, &mut buf).await;
                 #[cfg(windows)]
                 let read = stderr.read_async(&mut buf).await;
+                if matches!(&read, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
+                    ::tokio::task::yield_now().await;
+                    continue;
+                }
                 let mut tail = reader_tail.lock().unwrap_or_else(PoisonError::into_inner);
                 if tail.record_read(&buf, read) {
                     let waker = tail.waker.take();

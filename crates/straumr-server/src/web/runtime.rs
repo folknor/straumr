@@ -42,17 +42,19 @@ use crate::{
 use futures_lite::FutureExt as _;
 use std::{
     collections::HashMap,
-    future::Future,
+    future::{Future, poll_fn},
     io,
+    pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
         mpsc::SyncSender,
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{Notify, Semaphore, watch},
     task::JoinSet,
@@ -214,14 +216,23 @@ async fn timed<T>(
     clock: fn() -> Instant,
     total: Deadline,
     d: Deadline,
-    task: impl Future<Output = io::Result<T>>,
+    mut task: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> io::Result<T> {
     // One poll of the connection can run the handler and any number
     // of immediately ready operations before the outer timer runs again.
     let now = clock();
     connected(total, now)?;
     left(d, now)?;
-    let result = within(clock, d, task).await;
+    // Retry inside the original wait. Even a stream that is interrupted
+    // every time must yield to the timers and the stop signal.
+    let work = poll_fn(|cx| match task(cx) {
+        Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        result => result,
+    });
+    let result = within(clock, d, work).await;
     let now = clock();
     connected(total, now)?;
     let result = result.ok_or_else(expired)??;
@@ -280,14 +291,17 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 }
 // Record EOF even if the deadline expires just as the read returns.
 // Closing must not ask the stream for more input then.
-async fn input(
+fn input(
+    cx: &mut Context<'_>,
     stream: &mut (impl AsyncRead + Unpin),
     buf: &mut [u8],
     eof: &mut bool,
-) -> io::Result<usize> {
-    let n = stream.read(buf).await?;
+) -> Poll<io::Result<usize>> {
+    let mut read = ReadBuf::new(buf);
+    std::task::ready!(Pin::new(stream).poll_read(cx, &mut read))?;
+    let n = read.filled().len();
     *eof |= n == 0 && !buf.is_empty();
-    Ok(n)
+    Poll::Ready(Ok(n))
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
@@ -296,7 +310,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, input(&mut self.stream, b, &mut self.eof)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| input(cx, &mut self.stream, b, &mut self.eof)) => r,
         };
         self.finish_read(result)
     }
@@ -321,7 +335,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, input(&mut self.stream, b, &mut self.eof)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, self.total, d, |cx| input(cx, &mut self.stream, b, &mut self.eof)) => r,
             _ = release => {
                 shrink();
                 return self.read(b, d).await;
@@ -335,13 +349,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         // without once returning Pending to the timer.
         while !b.is_empty() {
             let part = crate::blocking::endpoint::first(b);
-            let n = timed(clock, self.total, d, self.stream.write(part)).await?;
+            let n = timed(clock, self.total, d, |cx| {
+                Pin::new(&mut self.stream).poll_write(cx, part)
+            })
+            .await?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
             b = &b[n..];
         }
-        timed(clock, self.total, d, self.stream.flush()).await
+        timed(clock, self.total, d, |cx| {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        })
+        .await
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         *self.phase = Phase::Linger;
@@ -361,7 +381,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             self.cfg.transport.clocks.monotonic,
             self.total,
             policy.end,
-            self.stream.shutdown(),
+            |cx| Pin::new(&mut self.stream).poll_shutdown(cx),
         )
         .await?;
         let Some((deadline, mut left)) = policy.discard else {
@@ -374,7 +394,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
                 self.cfg.transport.clocks.monotonic,
                 self.total,
                 deadline,
-                self.stream.read(&mut buf[..n]),
+                |cx| input(cx, &mut self.stream, &mut buf[..n], &mut self.eof),
             )
             .await
             {
@@ -1053,6 +1073,41 @@ impl Local {
 
 #[cfg(test)]
 #[tokio::test]
+async fn an_interruption_retries_inside_the_original_wait() {
+    thread_local! {
+        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    for expire in [false, true] {
+        let mut attempts = 0;
+        let until = NOW.get() + Duration::from_secs(1);
+        let result = timed(
+            || NOW.get(),
+            Deadline::NEVER,
+            Deadline::at(until),
+            |_| {
+                attempts += 1;
+                if attempts == 1 {
+                    if expire {
+                        NOW.set(until);
+                    }
+                    return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+                }
+                Poll::Ready(Ok(17))
+            },
+        )
+        .await;
+        if expire {
+            assert!(crate::time::is_expired(&result.unwrap_err()));
+            assert_eq!(attempts, 1);
+        } else {
+            assert_eq!(result.unwrap(), 17);
+            assert_eq!(attempts, 2);
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn lingering_never_reads_past_eof() {
     struct Input(&'static [u8], bool);
     impl AsyncRead for Input {
@@ -1090,7 +1145,7 @@ async fn lingering_never_reads_past_eof() {
 #[cfg(test)]
 #[tokio::test]
 async fn a_shutdown_sender_that_is_gone_is_no_stop() {
-    use tokio::io::duplex;
+    use tokio::io::{AsyncReadExt, duplex};
     const TIME: Duration = Duration::from_secs(5);
     for stop in [false, true] {
         let (sender, shutdown) = watch::channel(stop);

@@ -1,6 +1,7 @@
 use std::{
     fmt,
     io::{self, ErrorKind},
+    task::{Context, Poll},
 };
 
 /// What is said of a stream that a timeout has ended, in place of the timeout.
@@ -53,5 +54,63 @@ pub fn over(error: io::Error) -> io::Error {
             io::Error::new(ErrorKind::ConnectionAborted, Over(error))
         }
         _ => error,
+    }
+}
+
+/// The result of polling a stream whose only wait is [`Poll::Pending`].
+/// Retry interruptions on the next poll, giving the deadline a turn.
+/// A timeout returned by the stream itself is final, as in [`over`].
+pub fn poll_stream<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
+    match result {
+        Poll::Ready(Err(error)) if error.kind() == ErrorKind::Interrupted => {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        other => other.map_err(over),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        error::Error,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Wake, Waker},
+    };
+
+    #[test]
+    fn only_an_interrupted_poll_asks_for_a_retry() {
+        struct Notified(AtomicBool);
+        impl Wake for Notified {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let notified = Arc::new(Notified(AtomicBool::new(false)));
+        let wake = Waker::from(Arc::clone(&notified));
+        let cx = Context::from_waker(&wake);
+        let fail = |kind: ErrorKind| poll_stream::<()>(Poll::Ready(Err(kind.into())), &cx);
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            let Poll::Ready(Err(error)) = fail(kind) else {
+                panic!("expected terminal error")
+            };
+            assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+            assert_eq!(
+                error
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<io::Error>()
+                    .unwrap()
+                    .kind(),
+                kind
+            );
+        }
+        assert!(!notified.0.load(Ordering::Relaxed));
+        assert!(fail(ErrorKind::Interrupted).is_pending());
+        assert!(notified.0.load(Ordering::Relaxed));
     }
 }
