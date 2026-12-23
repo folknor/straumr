@@ -143,11 +143,15 @@ pub struct PreparedForward {
 /// The one exchange over a forward proxy, from the choice of its credentials to the
 /// head of the final response. If the request is given up before that, also because
 /// its head cannot be made, it is dropped.
+///
+/// When it is dropped or hears the response, no write of the head may be under way, nor
+/// may one follow: another connection can try the same password from then on. That holds
+/// for a buffer or a task of the driver's own too.
 pub trait ForwardExchange: Send {
     /// Whether the head may still go out. Asked before each attempt to write a part
     /// of it, also with no credentials in it and after an attempt that took
-    /// nothing. After an error nothing more may be written, though a part can have
-    /// gone before.
+    /// nothing. The attempt is made at once or not at all. After an error nothing more
+    /// may be written, though a part can have gone before.
     fn before_write(&mut self) -> Result<()>;
     /// The head of the final response, with its `Proxy-Authenticate` values in
     /// `challenges`. What is left of the request's head by then may not be sent any
@@ -158,6 +162,9 @@ pub trait ForwardExchange: Send {
     /// came. [`Dispatch::NotSent`]: none of it was handed to the transport.
     /// [`Dispatch::MaybeSent`]: anything else. A response to a request that was not
     /// all there says nothing about the credentials in it.
+    ///
+    /// Gone is what [`Transport::io`] took. What waits in a buffer in front of that has
+    /// not gone.
     fn response(
         self: Box<Self>,
         status: straumr_http_core::Status,
@@ -172,6 +179,10 @@ pub struct Transport {
     /// afterwards, whether or not that request is ever sent: with `None` here it
     /// looks like a connection to the origin. Taking the `Transport` apart by value
     /// is the safe way.
+    ///
+    /// A connector that puts a stream of its own around the `io` of another's `Transport`
+    /// and keeps this may not take bytes there that the stream inside has not taken: how
+    /// far the request came decides what an answer says about its credentials.
     pub forward: Option<Box<dyn ForwardProxy>>,
     pub io: Box<dyn Duplex>,
     pub protocol: Protocol,

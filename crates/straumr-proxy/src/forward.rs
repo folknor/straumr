@@ -5,7 +5,16 @@ use crate::{
     auth::{Answer, Seen},
 };
 use crate::{Proxy, ProxyConnector, Result, auth::Nonces, logins::Permit};
-use std::sync::Arc;
+#[cfg(feature = "http-connector")]
+use futures_lite::{AsyncRead, AsyncWrite};
+use std::sync::{Arc, atomic::AtomicBool};
+#[cfg(feature = "http-connector")]
+use std::{
+    io,
+    pin::Pin,
+    sync::atomic::Ordering::SeqCst,
+    task::{Context, Poll},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -54,6 +63,7 @@ impl Mode {
             proxy: proxy.clone(),
             nonces,
             permit,
+            taken: Arc::default(),
         }))
     }
 }
@@ -76,6 +86,8 @@ pub(crate) struct Forward {
     proxy: Proxy,
     nonces: Arc<Nonces>,
     permit: Option<Permit>,
+    /// That of [`Watched`].
+    taken: Arc<AtomicBool>,
 }
 /// The same once the login for the request is chosen.
 #[cfg(feature = "http-connector")]
@@ -84,13 +96,64 @@ pub(crate) struct Forwarded {
     used: Used,
 }
 
+/// The stream that a forwarded request is written to. It sees for itself whether the
+/// request can have left, whoever writes it and however that ends.
+#[cfg(feature = "http-connector")]
+pub(crate) struct Watched<T> {
+    io: T,
+    /// Some of what was written was taken, or may have been.
+    taken: Arc<AtomicBool>,
+}
+#[cfg(feature = "http-connector")]
+impl<T: AsyncRead + Unpin> AsyncRead for Watched<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+#[cfg(feature = "http-connector")]
+impl<T: AsyncWrite + Unpin> AsyncWrite for Watched<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Pin::new(&mut this.io).poll_write(cx, buf);
+        }
+        // It stays set if the write unwinds or fails: a layer can take the bytes and
+        // then fail to pass them on.
+        let before = this.taken.swap(true, SeqCst);
+        let written = Pin::new(&mut this.io).poll_write(cx, buf);
+        if matches!(written, Poll::Pending | Poll::Ready(Ok(0))) {
+            this.taken.store(before, SeqCst);
+        }
+        written
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_close(cx)
+    }
+}
+
 #[cfg(feature = "http-connector")]
 impl Forward {
+    /// The stream for the request. What it takes counts as sent.
+    pub fn watch<T>(&self, io: T) -> Watched<T> {
+        let taken = Arc::clone(&self.taken);
+        Watched { io, taken }
+    }
     /// Chosen now and not with the route: another request can have learned since
     /// that the proxy wants Digest, or with which nonce. A failure gives up the turn,
     /// which others may be waiting for.
     pub fn authorize(
-        self,
+        mut self,
         method: &http::Method,
         uri: &str,
         entropy: &dyn straumr_tls::tls::EntropySource,
@@ -108,6 +171,11 @@ impl Forward {
                 None => (Used::Nothing(seen), None),
             }
         };
+        if !matches!(used, Used::Nothing(_))
+            && let Some(permit) = &mut self.permit
+        {
+            permit.watch(Arc::clone(&self.taken));
+        }
         Ok((header, Forwarded { turn: self, used }))
     }
 }
@@ -115,12 +183,12 @@ impl Forward {
 #[cfg(feature = "http-connector")]
 impl Forwarded {
     pub fn before_write(&mut self) -> Result<()> {
-        if let Some(permit) = &mut self.turn.permit {
+        if let Some(permit) = &self.turn.permit {
             // A custom header has no permit. Here Header can only be Basic.
             if matches!(self.used, Used::Header(_)) {
                 self.turn.nonces.allow_basic()?;
             }
-            permit.forwarding(!matches!(self.used, Used::Nothing(_)))?;
+            permit.check()?;
         }
         Ok(())
     }
@@ -143,6 +211,7 @@ impl Forwarded {
             proxy,
             nonces,
             permit,
+            ..
         } = turn;
         let Some(mut permit) = permit else {
             let sent = whole && !matches!(used, Used::Nothing(_));
@@ -155,10 +224,8 @@ impl Forwarded {
         };
         // With only a part of the request out, whether it had the password is not
         // known. Then the next attempt has to wait, as after silence.
-        match asked {
-            Dispatch::NotSent => permit.not_sent(),
-            Dispatch::MaybeSent => {}
-            Dispatch::Sent => permit.answered(),
+        if whole {
+            permit.answered();
         }
         let offers = if status == 407 {
             Challenges::new(fields.iter().copied())

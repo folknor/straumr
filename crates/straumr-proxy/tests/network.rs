@@ -33,6 +33,8 @@ type Heard = Arc<Mutex<Vec<u8>>>;
 struct Peer {
     heard: Heard,
     takes: usize,
+    /// It takes nothing and says nothing.
+    full: bool,
     reply: io::Cursor<Vec<u8>>,
     /// What reads fail with first.
     trouble: Vec<io::ErrorKind>,
@@ -43,6 +45,7 @@ impl Peer {
         Self {
             heard: Heard::default(),
             takes: usize::MAX,
+            full: false,
             reply: io::Cursor::new(reply.to_vec()),
             trouble: Vec::new(),
             reader: None,
@@ -56,7 +59,7 @@ impl AsyncRead for Peer {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let heard = self.heard.lock().unwrap();
-        let ready = heard.len() == self.takes || heard.ends_with(b"\r\n\r\n");
+        let ready = !self.full && (heard.len() == self.takes || heard.ends_with(b"\r\n\r\n"));
         drop(heard);
         if !ready {
             self.reader = Some(cx.waker().clone());
@@ -74,6 +77,9 @@ impl AsyncWrite for Peer {
         _: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.full {
+            return Poll::Pending;
+        }
         let mut heard = self.heard.lock().unwrap();
         let n = buf.len().min(self.takes - heard.len());
         heard.extend_from_slice(&buf[..n]);
@@ -274,6 +280,144 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     let header = authorize(next.unwrap().forward).unwrap().header.unwrap();
     let header = header.to_str().unwrap();
     assert!(header.starts_with("Digest ") && header.contains("nc=00000001"));
+}
+
+/// The next attempt with a password waits only if this one can have sent it, whatever
+/// becomes of the write, and whoever still holds the connection.
+#[test]
+fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
+    use straumr_http::{Connector, Cutoff, Driver, OriginHost, Protocol, Transport};
+    #[derive(Clone, Copy, Debug)]
+    enum Write {
+        Takes(usize),
+        Waits,
+        Fails,
+        Panics,
+    }
+    use Write::*;
+    struct Scripted(std::slice::Iter<'static, Write>);
+    impl AsyncRead for Scripted {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+    }
+    impl AsyncWrite for Scripted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.0.next() {
+                Some(&Takes(n)) => Poll::Ready(Ok(n)),
+                Some(Waits) | None => Poll::Pending,
+                Some(Fails) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                Some(Panics) => panic!("a stream that panics"),
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let (basic, waits_to_be_asked) = ("http://u:p@proxy.test", "http://a%3Ab:p@proxy.test");
+    for (login, bytes, writes, doubt) in [
+        (basic, &b"GET"[..], &[][..], false),
+        (basic, b"GET", &[Waits], false),
+        (basic, b"GET", &[Takes(0), Waits], false),
+        (basic, b"", &[Fails], false),
+        (basic, b"GET", &[Takes(1)], true),
+        (basic, b"GET", &[Takes(1), Waits, Takes(0)], true),
+        (basic, b"GET", &[Waits, Fails], true),
+        (basic, b"GET", &[Panics], true),
+        // The password is not in it.
+        (waits_to_be_asked, b"GET", &[Takes(3), Fails], false),
+    ] {
+        let case = format!("{login} {writes:?}");
+        let fake = Fake::new(move |_| {
+            let stream = Scripted(writes.iter());
+            Box::pin(async { Ok(NetworkStream::new(stream)) })
+        });
+        let clock = HandClock::new();
+        let route = Route::Proxy(Proxy::parse(login).unwrap());
+        let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
+            .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
+        let connector = HttpConnector::new(routes).forward_http();
+        let connect = || {
+            connector.connect(straumr_http::Target {
+                origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
+                address: None,
+                protocol: Protocol::Http1,
+                keepalive: None,
+                driver: Driver::Blocking,
+                deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
+                requirement: straumr_http::RouteRequirement::Any,
+            })
+        };
+        let Transport {
+            forward, mut io, ..
+        } = block_on(poll_once(connect())).unwrap().unwrap();
+        let prepared = forward
+            .unwrap()
+            .authorize(&straumr_http::Method::GET, "http://o.test/");
+        let mut prepared = prepared.unwrap();
+        assert_eq!(prepared.header.is_some(), login == basic, "{case}");
+        prepared.exchange.before_write().unwrap();
+        for step in writes {
+            prepared.exchange.before_write().unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            let write =
+                std::panic::AssertUnwindSafe(|| Pin::new(&mut *io).poll_write(&mut cx, bytes));
+            let written = std::panic::catch_unwind(write);
+            let as_scripted = match (step, &written) {
+                (Takes(n), Ok(Poll::Ready(Ok(taken)))) => n == taken,
+                (Waits, Ok(Poll::Pending))
+                | (Fails, Ok(Poll::Ready(Err(_))))
+                | (Panics, Err(_)) => true,
+                _ => false,
+            };
+            assert!(as_scripted, "{case}: {written:?}");
+        }
+        let mut next = connect();
+        assert!(block_on(poll_once(&mut next)).is_none(), "{case}: no turn");
+        drop(prepared);
+        let mut opened = block_on(poll_once(&mut next));
+        assert_eq!(opened.is_none(), doubt, "{case}");
+        if doubt {
+            clock.advance(Duration::from_secs(2));
+            opened = block_on(poll_once(&mut next));
+        }
+        assert!(matches!(opened, Some(Ok(_))), "{case}");
+        drop(io);
+    }
+}
+
+/// The same under the client: the proxy accepts connections and takes nothing.
+#[test]
+fn a_request_that_never_left_does_not_slow_the_next() {
+    let (fake, heard) = Fake::peers(|| Peer {
+        full: true,
+        ..Peer::new(OPEN)
+    });
+    // The login's backoff would never end.
+    let clock = HandClock::new();
+    let route = Route::Proxy(Proxy::parse("http://u:p@proxy.test").unwrap());
+    let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
+        .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
+    let c = client(HttpConnector::new(routes).forward_http());
+    for _ in 0..2 {
+        let mut request = get("http://o.test/");
+        request.head_timeout = Some(Duration::from_millis(20));
+        let error = c.send(request).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::HeadTimeout);
+        assert_eq!(fake.dialled().len(), 1);
+    }
+    assert!(heard.lock().unwrap().is_empty());
 }
 
 /// A proxy that did not wait for the login has not refused it.

@@ -326,9 +326,11 @@ count refusals, count the fresh ones in `on_failure`. A forwarded
 request that is answered before all of its head had gone out proves and refuses
 nothing. Until a password is known to work,
 one connection at a time tries it, and each attempt that got no answer makes the
-next one wait longer. Once it is, no connection waits for another. Neither does
+next one wait longer, unless it was given up before any of the message with the
+password could leave. An answer that a forwarded request got after a part of its head
+was out, and before the rest, counts as none here. Once it is, no connection waits for another. Neither does
 one through a SOCKS 5 proxy that asks for no login, or with the user of SOCKS 4,
-which is no password. A 2xx reply after credentials were sent
+which is no password. A 2xx reply after all of a message with credentials was sent
 counts as success on both CONNECT and forwarded requests, even if the proxy
 never checked them. Other final replies apart from 407 leave the password
 verdict unchanged.

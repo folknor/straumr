@@ -356,8 +356,9 @@ carries one request in absolute form. `authorize` consumes it and gives the
 `Proxy-Authorization` value, if any, and a `ForwardExchange`. If it fails, nothing may be
 sent: `None` for the value is a request that is meant to go without a login, never a
 failure. The exchange is asked before each write of the head, and what is left of that is not
-sent once the final response has come. A driver of your own
-drops either one as soon as it gives up the request, since other connections can wait for
+sent once the final response has come. What counts as gone out is what `Transport::io`
+took, and not what waits in a buffer in front of it. None of the head may go out once
+the exchange has ended, from such a buffer either. A driver of your own drops either one as soon as it gives up the request, since other connections can wait for
 the same login, and uses the connection for nothing else.
 
 The exchange hears of the final response with how much of the request's head had gone

@@ -6,7 +6,10 @@ use crate::{
 };
 use async_lock::{Mutex as Gate, MutexGuardArc};
 use std::{
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     task::Poll,
     time::Duration,
 };
@@ -183,6 +186,7 @@ impl Logins {
                     max_backoff,
                     gate,
                     pending: false,
+                    watched: None,
                 },
             ))
         };
@@ -218,6 +222,9 @@ pub(crate) struct Permit {
     gate: Option<MutexGuardArc<()>>,
     /// The password was sent and nothing has come back yet.
     pending: bool,
+    /// The same where somebody else writes it: whether the stream can have taken any of
+    /// the request with the password in it.
+    watched: Option<Arc<AtomicBool>>,
 }
 impl Permit {
     /// Asked right before the password goes out, as another attempt may have
@@ -248,21 +255,17 @@ impl Permit {
         }
         written
     }
+    /// The password goes out on a stream that others write to. It is sent once `taken`
+    /// is set.
     #[cfg(feature = "http-connector")]
-    pub fn forwarding(&mut self, sends_credentials: bool) -> Result<()> {
-        self.check()?;
-        self.pending = sends_credentials;
-        Ok(())
-    }
-    /// Nothing of a message with the password was handed to the transport.
-    #[cfg(feature = "http-connector")]
-    pub fn not_sent(&mut self) {
-        self.pending = false;
+    pub fn watch(&mut self, taken: Arc<AtomicBool>) {
+        self.watched = Some(taken);
     }
     /// The proxy returned a complete reply. Even a reply which leaves the
     /// password unknown ends the wait for that particular request.
     pub fn answered(&mut self) {
         self.pending = false;
+        self.watched = None;
     }
     pub fn record(&mut self, verdict: LoginVerdict) {
         match verdict {
@@ -295,7 +298,11 @@ impl Permit {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        if self.pending {
+        let taken = self
+            .watched
+            .as_ref()
+            .is_some_and(|taken| taken.load(SeqCst));
+        if self.pending || taken {
             let mut login = self.entry.lock();
             // A login that has worked is not in doubt: silence after it is that of a
             // slow origin, and must not hold up every other connection.

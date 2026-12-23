@@ -103,7 +103,7 @@ impl HttpConnector {
         let tls_peer = tunnel.is_tls().then_some(TlsPeer::Proxy);
         if let Some(login) = forward {
             return Ok(Transport {
-                io: Box::new(tunnel),
+                io: Box::new(login.watch(tunnel)),
                 protocol: Protocol::Http1,
                 tls_peer,
                 origin_handshake: None,
