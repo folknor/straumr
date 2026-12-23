@@ -509,12 +509,9 @@ impl P256 {
     /// coordinates - `dbl-2001-b` doublings (3M + 5S, `a = −3`) and
     /// `madd-2007-bl` mixed additions (7M + 4S) with the exceptional cases
     /// handled explicitly. Both operand tables are affine: the odd
-    /// multiples of `G` come straight from the comb table's first window
-    /// (or are computed without it), and the odd multiples of `Q` are
-    /// batch-normalised with one inversion (Montgomery's trick). See
-    /// [`Self::verify_x_vartime`] for the inversion-free ECDSA check, which
-    /// is what the native ECDSA verifier uses; this projective form serves
-    /// the runtime-curve router (`ec::boxed`) and public-key recovery.
+    /// multiples of `G` come straight from the comb table's first window,
+    /// and the odd multiples of `Q` are batch-normalised with one inversion
+    /// (Montgomery's trick).
     pub(crate) fn mul_double_vartime(&self, u1: &Fe, u2: &Fe, q: &Point) -> Point {
         let acc = self.straus_vartime(u1, u2, q);
         // Jacobian (X : Y : Z) → projective (X·Z : Y : Z³); the identity
@@ -744,10 +741,10 @@ impl P256 {
 }
 
 /// A point in Jacobian coordinates `(X : Y : Z)` - affine `(X/Z², Y/Z³)`,
-/// identity `Z = 0` - used only by the variable-time verification ladder,
-/// where its cheaper doubling (3M + 5S) and mixed addition (7M + 4S) beat
-/// the complete projective formulas and the exceptional cases can simply
-/// be branched on.
+/// identity `Z = 0`. Its doubling (3M + 5S) and mixed addition (7M + 4S)
+/// are cheaper than the complete projective formulas. The variable-time
+/// verification ladder branches on the exceptional cases of the addition.
+/// The constant-time ladders never meet them (see [`P256::jac_madd`]).
 #[derive(Clone, Copy)]
 struct Jacobian {
     x: Fe,

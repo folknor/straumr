@@ -437,10 +437,13 @@ impl BoxedEcdsaPrivateKey {
     /// Parses a SEC1 `ECPrivateKey` DER structure. The parameters are a
     /// supported named curve, or explicit ones (see [`CurveId::from_ec_parameters_der`]).
     ///
-    /// The version must be `ecPrivkeyVer1` (1) and the private scalar must
-    /// occupy exactly [the curve's order width](CurveId::order_len).
-    /// The optional `[1]` publicKey must match the scalar. Trailing data
-    /// after the structure is rejected.
+    /// The version must be `ecPrivkeyVer1` (1) and the private scalar in
+    /// `[1, n-1]`. RFC 5915 writes it in exactly
+    /// [the curve's order width](CurveId::order_len), and so does
+    /// [`to_sec1_der`](Self::to_sec1_der), but a scalar with leading zero
+    /// octets missing or in excess is read too: OpenSSL left them out until
+    /// 2015. The optional `[1]` publicKey must match the scalar. Trailing
+    /// data after the structure is rejected.
     pub fn from_sec1_der(der: &[u8]) -> Result<Self, Error> {
         Self::parse_sec1(der, None)
     }
@@ -468,10 +471,11 @@ impl BoxedEcdsaPrivateKey {
         } else {
             outer_curve.ok_or(Error::Malformed)?
         };
-        // RFC 5915 §3 fixes the OCTET STRING width even for small scalars.
-        if priv_bytes.len() != curve.order_len() {
-            return Err(Error::Malformed);
-        }
+        // RFC 5915 §3 fixes the OCTET STRING at the order's width, but the
+        // width is not checked. OpenSSL dropped leading zero octets until
+        // 2015 (its commit 30cd4ff), which shortened one P-256 key in 256
+        // and every other P-521 key. OpenSSL, BoringSSL and Go read any
+        // width for that reason. `from_bytes` checks the value.
         let key = Self::from_bytes(curve, priv_bytes)?;
         check_embedded_public_key(&mut seq, &key)?;
         seq.finish().map_err(|_| Error::Malformed)?;
@@ -525,11 +529,12 @@ impl BoxedEcdsaPrivateKey {
     /// [`CurveId::from_ec_parameters_der`]). The version must be 0 (v1) or 1 (v2,
     /// `OneAsymmetricKey`), and the inner SEC1 version 1.
     ///
-    /// The inner SEC1 private scalar must occupy the curve's order width.
-    /// An optional `[0]` parameter must name the same curve as the PKCS#8
-    /// algorithm parameter, and a `[1]` publicKey must be the public key of
-    /// the private scalar. Trailing data after either structure is rejected;
-    /// outer public key, if present, must also match the scalar.
+    /// The inner SEC1 private scalar may be of any width, as in
+    /// [`from_sec1_der`](Self::from_sec1_der). An optional `[0]` parameter
+    /// must name the same curve as the PKCS#8 algorithm parameter, and a
+    /// `[1]` publicKey must be the public key of the private scalar. The
+    /// outer public key, if present, must also match the scalar. Trailing
+    /// data after either structure is rejected.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
         let info = crate::der::pkcs8::PrivateKeyInfo::parse(der).map_err(|_| Error::Malformed)?;
         Self::from_pkcs8_info(&info)
@@ -906,35 +911,68 @@ mod tests {
         }
     }
 
+    /// The value of the scalar decides, not the number of octets it was
+    /// written in: leading zeros may be missing or in excess, as in the key
+    /// files of old OpenSSL. The range check, the public key check and our
+    /// own encoding are unaffected.
     #[test]
-    fn ec_private_key_requires_order_width_in_both_containers() {
+    fn ec_private_key_of_any_width_is_read_in_both_containers() {
         use crate::der::{
-            encode_context, encode_integer, encode_octet_string, encode_sequence, oid_tlv,
+            encode_bit_string, encode_context, encode_integer, encode_octet_string,
+            encode_sequence, oid_tlv,
         };
         for &curve in CurveId::ALL {
             let params = curve.to_ec_parameters_der();
             let alg = encode_sequence(&[oid_tlv(EC_PUBLIC_KEY_OID), params.clone()].concat());
             let width = curve.order_len();
-            for len in [width - 1, width, width + 1] {
-                // All three encodings represent the same valid raw scalar.
+            let public = |scalar: u8| {
+                BoxedEcdsaPrivateKey::from_bytes(curve, &[scalar])
+                    .unwrap()
+                    .public_key()
+                    .to_sec1()
+            };
+            // The same scalar octets and public key as SEC1 and as PKCS#8.
+            let parse = |d: &[u8], point: &[u8]| {
+                let head = [encode_integer(&[1]), encode_octet_string(d)].concat();
+                let point = encode_context(1, &encode_bit_string(point));
+                let sec1 = encode_sequence(
+                    &[&head[..], &encode_context(0, &params)[..], &point[..]].concat(),
+                );
+                let inner = encode_octet_string(&encode_sequence(&[head, point].concat()));
+                let pkcs8 = encode_sequence(&[encode_integer(&[0]), alg.clone(), inner].concat());
+                [
+                    BoxedEcdsaPrivateKey::from_sec1_der(&sec1),
+                    BoxedEcdsaPrivateKey::from_pkcs8_der(&pkcs8),
+                ]
+            };
+            let mut full = vec![0; width];
+            full[width - 1] = 3;
+            let expected = BoxedEcdsaPrivateKey::from_bytes(curve, &full).unwrap();
+            for len in [1, width - 1, width, width + 1, width + 40] {
                 let mut d = vec![0; len];
-                d[len - 1] = 1;
-                BoxedEcdsaPrivateKey::from_bytes(curve, &d).unwrap();
-                let mut body = encode_integer(&[1]);
-                body.extend(encode_octet_string(&d));
-                let inner = encode_octet_string(&encode_sequence(&body));
-                let wrapped = encode_sequence(&[encode_integer(&[0]), alg.clone(), inner].concat());
-                body.extend(encode_context(0, &params));
-                let standalone = encode_sequence(&body);
-                for parsed in [
-                    BoxedEcdsaPrivateKey::from_sec1_der(&standalone),
-                    BoxedEcdsaPrivateKey::from_pkcs8_der(&wrapped),
-                ] {
-                    if len == width {
-                        assert_eq!(*parsed.unwrap().to_bytes(), d);
-                    } else {
-                        assert_eq!(parsed.err(), Some(Error::Malformed), "{curve:?} {len}");
-                    }
+                d[len - 1] = 3;
+                for parsed in parse(&d, &public(3)) {
+                    let key = parsed.unwrap();
+                    assert_eq!(*key.to_bytes(), full, "{curve:?} {len}");
+                    assert_eq!(key.to_sec1_der(), expected.to_sec1_der());
+                }
+                for parsed in parse(&d, &public(5)) {
+                    assert_eq!(parsed.err(), Some(Error::InvalidInput), "{curve:?} {len}");
+                }
+            }
+            // Zero, the order, and a value just above the order's width.
+            let n = with_curve!(curve, |c| c.order());
+            let mut above = vec![0; width + 1];
+            above[0] = 1;
+            for d in [
+                vec![],
+                vec![0; width],
+                n.to_be_bytes(width),
+                n.to_be_bytes(width + 1),
+                above,
+            ] {
+                for parsed in parse(&d, &public(3)) {
+                    assert_eq!(parsed.err(), Some(Error::InvalidInput), "{curve:?} {d:x?}");
                 }
             }
         }

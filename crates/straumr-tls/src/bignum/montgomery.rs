@@ -542,7 +542,8 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// Returns `(a * b) mod N` for plain residues `a, b < N`.
     pub fn mul_mod(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
         // mont_mul(a, b) = ab·R^-1; multiplying by R^2 (·R^-1) restores ab.
-        let t = self.mont_mul(a, b);
+        // In r·d of ECDSA the first product is as secret as d: r is public.
+        let t = crate::zeroize::Zeroizing::new(self.mont_mul(a, b));
         self.mont_mul(&t, &self.r2)
     }
 }

@@ -25,6 +25,7 @@
 use crate::bignum::Uint;
 use crate::bignum::safegcd::SafegcdModulus;
 use crate::ct::{Choice, ConstantTimeEq};
+use crate::zeroize::Zeroizing;
 
 /// The saturated 4×u64 integer the inversion works on.
 pub(crate) type ScalarInt = Uint<4>;
@@ -319,9 +320,11 @@ impl Fe {
     /// The shared post-product carry chain, as two interleaved half-chains
     /// (`0→1→2→3` and `3→4→0`, then `0→1` and `3→4` once more) so the
     /// serial `u128` carry path is half as long. Accepts the column sums of
-    /// [`Self::mul`] / [`Self::sq`] for inputs with limbs `< 2^54` (each
-    /// column `< 2^114`, so every carry is `< 2^63` and `19·carry` fits a
-    /// `u64`); leaves all limbs `< 2^51 + 2^13`.
+    /// [`Self::mul`] / [`Self::sq`] for inputs with limbs `< 2^54`. The
+    /// widest column, `c0`, is `< 77·2^108`, so every carry fits a `u64`.
+    /// Only the carry out of `c4` is multiplied by 19. That column has no
+    /// folded product, so it is `< 2^111` and the multiple fits too. Leaves
+    /// all limbs `< 2^51 + 2^13`.
     #[inline(always)]
     fn carry_chain(c0: u128, mut c1: u128, mut c2: u128, c3: u128, mut c4: u128) -> Fe {
         c1 += (c0 >> 51) as u64 as u128;
@@ -378,10 +381,13 @@ impl Fe {
     /// small-order output). About 40% faster than the Fermat chain
     /// [`Self::invert_fermat`], which stays as the differential oracle.
     pub(crate) fn invert(&self) -> Fe {
-        let bytes = self.to_bytes();
-        let inv = SAFEGCD_P.invert(&ScalarInt::from_le_bytes(&bytes));
-        let mut out = [0u8; 32];
-        inv.write_le_bytes(&mut out);
+        // The input comes from the ladder's final Z. With the affine result
+        // it gives back the projective point, so wipe every copy.
+        let bytes = Zeroizing::new(self.to_bytes());
+        let value = Zeroizing::new(ScalarInt::from_le_bytes(&bytes[..]));
+        let inv = Zeroizing::new(SAFEGCD_P.invert(&value));
+        let mut out = Zeroizing::new([0u8; 32]);
+        inv.write_le_bytes(&mut out[..]);
         Fe::from_bytes(&out)
     }
 

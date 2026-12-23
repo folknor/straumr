@@ -53,6 +53,7 @@ use super::Uint;
 // The asm barrier, not `black_box`: on the serial divstep chain the
 // `black_box` memory round-trip nearly doubles the inversion time.
 use crate::ct::barrier::opaque;
+use crate::zeroize::{Zeroize, Zeroizing};
 
 /// The low-62-bit mask.
 const M62: u64 = u64::MAX >> 2;
@@ -202,7 +203,12 @@ impl<const LIMBS: usize> SafegcdModulus<LIMBS> {
         // g = 0, f = ±gcd = ±1 and d = ±a⁻¹ (for a = 0: f = m, d = 0).
         debug_assert!(g == [0; S], "safegcd: g did not reach 0 within the bound");
         self.normalize(&mut d, f[n - 1]);
-        Uint::from_limbs(from_signed62(&d, n))
+        // The inverse of a nonce gives away the private key, so wipe every
+        // copy. Of the rest, g is zero by now and f is 1 or -1.
+        let joined = Zeroizing::new(from_signed62(&d, n));
+        d.zeroize();
+        e.zeroize();
+        Uint::from_limbs(*joined)
     }
 
     /// `(d, e) ← (t·(d, e) + m·(md, me)) / 2⁶²`, with `md`, `me` chosen to

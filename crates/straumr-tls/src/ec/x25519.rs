@@ -12,7 +12,7 @@
 use crate::ct::ConstantTimeEq;
 use crate::ec::curve25519::field::{Fe, mask_from_bit};
 use crate::rng::RngCore;
-use crate::zeroize::{Zeroize, ZeroizeOnDrop};
+use crate::zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// An X25519 Diffie-Hellman failure mode. Currently only one: the peer
 /// supplied a low-order public key whose product with our scalar is the
@@ -84,7 +84,7 @@ fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
     // timing variation here would leak. It maps 0 to 0, so the small-order /
     // contributory-failure case yields the all-zero output without a
     // data-dependent branch.
-    let out = x2.mul(&z2.invert()).to_bytes();
+    let out = x2.mul(&Zeroizing::new(z2.invert())).to_bytes();
 
     // Wipe the clamped scalar copy and the ladder state: the projective
     // coordinates are a function of the secret scalar, and (x2, z2, x3, z3)
@@ -169,7 +169,7 @@ fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
     let mut p = crate::ec::curve25519::point::mul_base(&k);
     let mut num = p.z.add(&p.y);
     let mut den = p.z.sub(&p.y);
-    let out = num.mul(&den.invert()).to_bytes();
+    let out = num.mul(&Zeroizing::new(den.invert())).to_bytes();
 
     // The clamped scalar and the point [k]B (all four coordinates, and the
     // sum/difference fed to the inversion) are secret; wipe them.

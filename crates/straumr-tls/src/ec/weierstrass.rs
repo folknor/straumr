@@ -22,7 +22,7 @@
 use crate::bignum::BoxedUint;
 use crate::bignum::{Limb, MontModulus, Uint};
 use crate::ct::{Choice, ConstantTimeEq};
-use crate::zeroize::Zeroize;
+use crate::zeroize::{Zeroize, Zeroizing};
 
 mod p384;
 
@@ -474,19 +474,21 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// `a·b mod n` for plain residues `a, b < n`.
     pub(crate) fn mul_mod_n(&self, a: &Uint<L>, b: &Uint<L>) -> Uint<L> {
         // mont_mul(a, b) = ab·R⁻¹; a second multiply by R² restores ab.
-        self.mul_n(&self.mul_n(a, b), &self.r2_n)
+        // In r·d the first product is as secret as d, since r is public.
+        self.mul_n(&Zeroizing::new(self.mul_n(a, b)), &self.r2_n)
     }
 
     /// `a⁻¹ mod n` (Fermat, `n` prime), constant time in `a`.
     pub(crate) fn invert_mod_n(&self, a: &Uint<L>) -> Uint<L> {
-        let a_m = self.mul_n(a, &self.r2_n);
-        let inv_m = Self::pow_mont(
+        // Of a nonce, either value gives away the private key.
+        let a_m = Zeroizing::new(self.mul_n(a, &self.r2_n));
+        let inv_m = Zeroizing::new(Self::pow_mont(
             &a_m,
             &self.n_minus_2,
             self.n_bits,
             |x, y| self.mul_n(x, y),
             &self.one_mont_n,
-        );
+        ));
         self.mul_n(&inv_m, &Uint::ONE)
     }
 
@@ -794,9 +796,9 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// scalars interleaved over one run of doublings (Straus-Shamir), with
     /// zero digits skipped and the tables indexed directly.
     ///
-    /// Only for **public** inputs - signature verification and public-key
-    /// recovery, where the scalars, the point and the result are all known
-    /// to (or computable by) an observer, so timing reveals nothing.
+    /// Only for **public** inputs - signature verification, where the
+    /// scalars, the point and the result are all known to (or computable
+    /// by) an observer, so timing reveals nothing.
     /// Signing and public-key derivation use [`Self::mul_generator`].
     /// ECDH uses [`Self::scalar_mul`] for the peer point. Both scalars
     /// passed to this verification routine must be `< n`.

@@ -55,6 +55,8 @@ Use `tls::RecordSizeLimit::new(bytes)` to validate a limit before passing it to
 the configuration builder.
 
 `x509::AnyPrivateKey` reads RSA, ECDSA, ML-DSA and X25519 keys in PKCS#8.
+An ECDSA key whose private scalar lacks its leading zero octets, as OpenSSL wrote
+them until 2015, is read too, and written back in the full width.
 For PEM input, supply one key with the matching `PRIVATE KEY` or
 `ENCRYPTED PRIVATE KEY` label. An encrypted key that cannot be opened is
 `x509::Error::Decryption`, whose cause is a `der::pkcs8::pbes2::Error`: the

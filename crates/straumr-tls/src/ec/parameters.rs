@@ -21,7 +21,8 @@ impl CurveId {
 
     /// Parses a DER `ECParameters`: a `namedCurve` OID this crate knows, or
     /// a `specifiedCurve` over a prime field (versions 1-3). Coefficients
-    /// occupy the full field width and the base point must be uncompressed.
+    /// are compared by value, whatever their number of leading zero octets.
+    /// The base point must be uncompressed.
     /// Versions 2 and 3 require a seed. Its BIT STRING encoding is checked
     /// but its value is ignored when matching a named curve.
     /// Every supported curve has cofactor one. If present it must agree.
@@ -55,15 +56,12 @@ impl CurveId {
         field.finish().map_err(mal)?;
         let flen = p.bit_len().div_ceil(8);
         let mut curve = seq.read_sequence().map_err(mal)?;
-        // SEC 1 §§C.1, 2.3.5 encode FieldElement at a fixed octet width.
-        let coefficient = |bytes: &[u8]| {
-            if bytes.len() != flen {
-                return Err(Error::Malformed);
-            }
-            bounded_uint(bytes, p.bit_len())
-        };
-        let a = coefficient(curve.read_octet_string().map_err(mal)?)?;
-        let b = coefficient(curve.read_octet_string().map_err(mal)?)?;
+        // SEC 1 §§C.1, 2.3.5 encode FieldElement at a fixed octet width, but
+        // OpenSSL before 1.1.1 left out leading zeros, and b of P-521 has
+        // one. Both must equal a named curve's in the end, so the width of
+        // the encoding is not checked.
+        let a = bounded_uint(curve.read_octet_string().map_err(mal)?, p.bit_len())?;
+        let b = bounded_uint(curve.read_octet_string().map_err(mal)?, p.bit_len())?;
         if curve.peek_tag() == Some(tag::BIT_STRING) {
             // A seed may end partway through an octet. DER requires the
             // unused low bits to be zero (X.690 §§8.6, 11.2).
@@ -126,8 +124,7 @@ const MAX_BITS: usize = 64 * MAX_LIMBS;
 
 /// The integer of the big-endian `bytes`, or [`Error::InvalidInput`] if it
 /// is wider than `max_bits`. Strip leading zero octets and check the bit
-/// width before building a `Parameter`. The caller checks the encoded
-/// width of field elements separately.
+/// width before building a `Parameter`.
 fn bounded_uint(bytes: &[u8], max_bits: usize) -> Result<Parameter, Error> {
     let (magnitude, bits) = crate::der::unsigned_magnitude(bytes);
     if bits > max_bits {
@@ -246,14 +243,21 @@ mod tests {
         )
     }
 
+    /// OpenSSL before 1.1.1 wrote b of P-521 without its leading zero.
     #[test]
-    fn explicit_coefficients_have_field_width() {
+    fn explicit_coefficients_are_compared_by_value() {
         let b = crate::test_util::from_hex_vec(CurveId::P521.params().b);
         assert_eq!(b[0], 0);
         let parse = |b: &[u8]| CurveId::from_ec_parameters_der(&explicit_p521(1, b, None));
         assert_eq!(parse(&b), Ok(CurveId::P521));
-        assert_eq!(parse(&b[1..]), Err(Error::Malformed));
-        assert_eq!(parse(&[&[0][..], &b].concat()), Err(Error::Malformed));
+        assert_eq!(parse(&b[1..]), Ok(CurveId::P521));
+        assert_eq!(parse(&[&[0][..], &b].concat()), Ok(CurveId::P521));
+        // Only leading zeros are free: any other value is another curve.
+        for other in [&b[2..], &b[..b.len() - 1], &[]] {
+            assert_eq!(parse(other), Err(Error::InvalidInput), "{other:x?}");
+        }
+        let wider = [&[1][..], &b[1..]].concat();
+        assert_eq!(parse(&wider), Err(Error::InvalidInput));
     }
 
     #[test]
