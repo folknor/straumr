@@ -1840,9 +1840,15 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 // The caller has to read first, which wakes the pump.
                 None => {}
             }
+            // A caller can send again as soon as it has its answer, and more
+            // than that answer may have arrived: a read takes no more than
+            // there is room for. On a wire that is used in turns those bytes
+            // would pass for the answer to the next request. So that begins
+            // only when a read has found nothing.
+            let clear = s.wire.exclusive().is_none() || !progress;
             // An upload that was refused dropped its reader, which is one of
             // the caller's too.
-            progress |= s.take(clock.now());
+            progress |= clear && s.take(clock.now());
             if s.dead.is_none() {
                 progress |= s.uploads(cx, &|| clock.now());
                 if !s.wire.output().is_empty() {
@@ -3341,6 +3347,51 @@ mod tests {
             p.run();
             assert_eq!(read(reader).1.unwrap(), 0);
             assert!(p.entry.idle());
+        }
+    }
+
+    /// The caller sends again the moment it is told of the end, before the pump
+    /// has looked at what else the peer sent. The read stopped at the end of the
+    /// answer because there was no room for more.
+    #[test]
+    fn what_lies_behind_an_answer_is_never_that_to_the_next_request() {
+        const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        struct Again(std::sync::Mutex<(Option<Reservation>, Option<Call>)>);
+        impl std::task::Wake for Again {
+            fn wake(self: Arc<Self>) {
+                let mut next = self.0.lock().unwrap();
+                if let Some(place) = next.0.take() {
+                    next.1 = Some(queued(place, Deadline::NEVER, Body::empty()));
+                }
+            }
+        }
+        for excess in [false, true] {
+            let exact = |cfg: &Settings, now| {
+                let mut cfg = Config::clone(cfg);
+                cfg.limits.h1_read_ahead = ANSWER.len();
+                h1(&Settings::new(cfg).unwrap(), now)
+            };
+            let (mut p, mut call) = pumped(exact, Duration::MAX, Body::empty());
+            p.run();
+            let sent = p.output().len();
+            p.entry.capacity().set_max(2);
+            let place = p.entry.reserve().unwrap();
+            let again = Arc::new(Again(std::sync::Mutex::new((Some(place), None))));
+            let waker = Arc::clone(&again).into();
+            let mut cx = Context::from_waker(&waker);
+            assert!(call.sending.as_mut().poll(&mut cx).is_pending());
+            p.push(&ANSWER.repeat(1 + usize::from(excess)));
+            p.run();
+            assert_eq!(call.answer().unwrap().0.status.as_u16(), 200);
+            let mut next = again.0.lock().unwrap().1.take().expect("sent again");
+            if excess {
+                assert_eq!(next.refusal(), ErrorKind::ConnectionClosed);
+                assert!(evidence(&next).unprocessed);
+                assert_eq!(p.output().len(), sent);
+            } else {
+                assert_eq!(next.place.stage(), Stage::Admitted);
+                assert_eq!(p.output().len(), sent * 2);
+            }
         }
     }
 

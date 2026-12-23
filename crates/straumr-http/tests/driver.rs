@@ -2999,6 +2999,27 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
     let mut cfg = setup();
     cfg.ping_timeout = Duration::ZERO;
     assert_eq!(name(&cfg), Some("ping_timeout"));
+    // A pin that no URL can ask for would not be noticed.
+    for (host, valid) in [
+        ("a.test", true),
+        ("a.test.", true),
+        ("[::1]", true),
+        ("xn--bcher-kva.test", true),
+        ("A.test", false),
+        ("b\u{fc}cher.test", false),
+        ("::1", false),
+        ("a.test:80", false),
+        ("", false),
+    ] {
+        let mut cfg = setup();
+        let address = "127.0.0.1:1".parse().unwrap();
+        cfg.addresses.insert(host.into(), address);
+        if valid {
+            cfg.validate().unwrap();
+        } else {
+            assert_eq!(name(&cfg), Some("addresses"), "{host}");
+        }
+    }
     #[cfg(target_pointer_width = "64")]
     {
         let mut cfg = setup();

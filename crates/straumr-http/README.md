@@ -106,7 +106,10 @@ Dropping any other response, or a request that is still being sent, frees its
 place at once too, or lets the next request replace the connection. Another
 caller can take that place first. With HTTP/2 preferred, requests that can use the same
 connection wait for one dial and share its failure. Different runtimes and
-paths that the connector routes separately have independent dials. A timeout
+paths that the connector routes separately have independent dials. With reuse
+disabled every request has its own, and so it does while the pool has a
+connection there on which the server chose HTTP/1.1. A request that finds
+a free place on a connection takes it and waits for no dial. A timeout
 is shared only if the connector says it reached a limit of its own. After
 any other timeout the next caller dials within its own time. At the
 client-wide cap a new connection waits, within the connect timeout, for

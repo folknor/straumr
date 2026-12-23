@@ -109,6 +109,11 @@ pub struct Config {
     /// take requests or still have one under way. One that is only closing no
     /// longer counts. At least 1.
     pub max_connections_per_host: usize,
+    /// Where a host is dialed, whatever the port in the URL, instead of looking
+    /// it up. The host as `Url::host_str` gives it: in lower case, an
+    /// international name in its `xn--` form, an IPv6 address in brackets, and
+    /// with a final dot only for URLs that have one. No URL has any other, so
+    /// that is an invalid setting.
     pub addresses: HashMap<String, SocketAddr>,
     pub connector: Arc<dyn Connector>,
     /// Override address lookup for direct connections. Address pins take precedence.
@@ -194,6 +199,12 @@ impl Config {
                 "max_connections_per_host",
                 self.max_connections_per_host > 0,
             ),
+            // Passed over without a word, the request would go wherever the
+            // name leads.
+            (
+                "addresses",
+                self.addresses.keys().all(|host| is_url_host(host)),
+            ),
             ("connect_timeout", !self.connect_timeout.is_zero()),
             // The one pair: together these would end a connection whose
             // requests are doing well.
@@ -211,6 +222,11 @@ impl Config {
             .try_with_max_headers(limits.h1_response_fields)
             .map_err(|_| invalid("limits.h1_response_fields"))
     }
+}
+
+/// Whether a URL can have this very host, in this spelling.
+fn is_url_host(host: &str) -> bool {
+    Url::parse(&format!("http://{host}/")).is_ok_and(|url| url.host_str() == Some(host))
 }
 
 /// A configuration that has been found valid, with the core's limits worked

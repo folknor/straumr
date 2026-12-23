@@ -22,7 +22,7 @@ impl InvalidSetting {
 }
 impl fmt::Display for InvalidSetting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the client setting {} is out of range", self.0)
+        write!(f, "the client setting {} cannot be used", self.0)
     }
 }
 impl std::error::Error for InvalidSetting {}

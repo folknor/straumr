@@ -18,7 +18,8 @@ pub(super) struct Pool {
     max_origins: usize,
     max_connections_per_host: usize,
     max_idle: usize,
-    prefer_h2: bool,
+    /// One connection can take the requests of several callers.
+    shares_dials: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -62,23 +63,32 @@ impl Origin {
         }
     }
 
-    fn gate(&mut self, route: &RouteKey) -> Option<Arc<Gate>> {
+    fn gate(&mut self, route: &RouteKey) -> Arc<Gate> {
         if let Some(gate) = self.gates.get(route).and_then(Weak::upgrade) {
-            return Some(gate);
-        }
-        // An HTTP/1 fallback on a different route says nothing about ours.
-        if self
-            .connections
-            .iter()
-            .any(|c| c.route == *route && c.protocol == Protocol::Http1)
-        {
-            return None;
+            return gate;
         }
         // A cancelled checkout need not take the pool lock.
         self.gates.retain(|_, gate| gate.strong_count() > 0);
         let gate = Arc::default();
         self.gates.insert(route.clone(), Arc::downgrade(&gate));
-        Some(gate)
+        gate
+    }
+
+    /// The peer chose HTTP/1, whose connections serve one caller each, so there
+    /// is no dial worth waiting for. What it chose on a different route says
+    /// nothing about ours. Ask before `prune`: a connection that is leaving
+    /// tells as much as any other.
+    fn fell_back(&self, route: &RouteKey) -> bool {
+        self.connections
+            .iter()
+            .any(|c| c.route == *route && c.protocol == Protocol::Http1)
+    }
+
+    fn reserve(&self, route: &RouteKey) -> Option<Reservation> {
+        self.connections
+            .iter()
+            .filter(|c| c.route == *route)
+            .find_map(|c| c.entry.reserve())
     }
 
     fn dialing(&self) -> usize {
@@ -206,7 +216,7 @@ impl Pool {
             max_origins: cfg.limits.origins,
             max_connections_per_host: cfg.max_connections_per_host,
             max_idle: cfg.idle_pool.map_or(0, |p| p.max_per_host.get()),
-            prefer_h2: cfg.protocol == Protocol::Http2,
+            shares_dials: cfg.protocol == Protocol::Http2 && cfg.idle_pool.is_some(),
         }
     }
 
@@ -248,9 +258,15 @@ impl Pool {
             .or_insert_with(|| Origin::new(number));
         origin.last_checkout = number;
         let route = RouteKey(partition, home.id());
-        let guard = if self.prefer_h2
-            && let Some(gate) = origin.gate(&route)
-        {
+        let fell_back = origin.fell_back(&route);
+        origin.prune(self.max_idle);
+        // A place can have come free since somebody had to dial for want of one.
+        // Whoever can have it neither waits for that dial nor shares its failure.
+        if let Some(reservation) = origin.reserve(&route) {
+            return Ok(Entered::Ahead(Checkout::Reused(reservation)));
+        }
+        let guard = if self.shares_dials && !fell_back {
+            let gate = origin.gate(&route);
             match gate.try_lock_arc() {
                 Some(guard) => Some(guard),
                 None => return Ok(Entered::Behind(gate, route)),
@@ -292,6 +308,12 @@ impl Pool {
                     .await?;
                 if let Some(error) = guard.clone() {
                     drop(guard);
+                    // As in `enter`: that dial may not be needed any more. Nothing
+                    // pins the origin behind a failed gate, so it can be gone.
+                    let reused = self.lock()?.get(key).and_then(|o| o.reserve(&route));
+                    if let Some(reservation) = reused {
+                        return Ok(Checkout::Reused(reservation));
+                    }
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailureReused);
                     return Err(error);
                 }
@@ -323,13 +345,9 @@ impl Pool {
         mut origins: MutexGuard<'_, Origins>,
     ) -> Result<Checkout<'a>> {
         let origin = known(&mut origins, key);
+        let fell_back = origin.fell_back(&route);
         origin.prune(self.max_idle);
-        if let Some(reservation) = origin
-            .connections
-            .iter()
-            .filter(|c| c.route == route)
-            .find_map(|c| c.entry.reserve())
-        {
+        if let Some(reservation) = origin.reserve(&route) {
             return Ok(Checkout::Reused(reservation));
         }
         if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
@@ -348,6 +366,7 @@ impl Pool {
                 return Err(full(PoolLimit::Connections));
             }
         };
+        drop(origins);
         let ticket = DialTicket {
             pool: self,
             key,
@@ -355,7 +374,9 @@ impl Pool {
             home,
             pending,
             slot,
-            gate: guard,
+            // Whoever waited to share a connection learns that there is none to
+            // share. All of them go on at once and not one dial after the other.
+            gate: guard.filter(|_| !fell_back),
         };
         Ok(Checkout::Dial(ticket))
     }
@@ -534,41 +555,131 @@ mod tests {
         drop(held);
     }
 
+    /// Each HTTP/1 connection serves one caller. Those who waited for a dial that
+    /// led to one, and whoever comes after them, do not wait for each other.
     #[tokio::test]
-    async fn h2_waiter_uses_checked_in_capacity_only_when_reuse_is_enabled() {
-        for idle_pool in [None, Config::default().idle_pool] {
-            let cfg = Config {
-                protocol: Protocol::Http2,
-                max_connections_per_host: 1,
-                idle_pool,
-                ..Config::default()
-            };
-            let pool = Pool::new(&cfg);
-            let a = key("a.test");
-            let home = home();
-            let end = deadline();
-            let Checkout::Dial(ticket) = pool.checkout(&a, Shared, &home, &end).await.unwrap()
-            else {
-                panic!()
-            };
-            let mut waiter = std::pin::pin!(pool.checkout(&a, Shared, &home, &end));
-            assert!(poll_once(&mut waiter).await.is_none());
-            let transport =
-                Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
-            let reservation = ticket
-                .connected(transport, &settings(&cfg), end.clock())
-                .unwrap();
-            if idle_pool.is_some() {
-                assert!(matches!(waiter.await, Ok(Checkout::Reused(_))));
-            } else {
-                let limit = PoolLimit::ConnectionsPerHost;
-                assert_eq!(
-                    waiter.await.err().unwrap().kind(),
-                    ErrorKind::PoolFull(limit)
-                );
-            }
-            drop(reservation);
+    async fn after_an_http1_fallback_everybody_dials_at_once() {
+        let cfg = Config {
+            protocol: Protocol::Http2,
+            ..Config::default()
+        };
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let checkout = || Box::pin(pool.checkout(&a, Shared, &home, &end));
+        let Checkout::Dial(first) = checkout().await.unwrap() else {
+            panic!()
+        };
+        let mut waiters = [(); 2].map(|()| checkout());
+        for waiter in &mut waiters {
+            assert!(poll_once(waiter).await.is_none());
         }
+        let transport =
+            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
+        let held = first
+            .connected(transport, &settings(&cfg), end.clock())
+            .unwrap();
+        let mut dials = Vec::new();
+        for caller in waiters.into_iter().chain([checkout()]) {
+            let dial = poll_once(caller).await;
+            assert!(matches!(dial, Some(Ok(Checkout::Dial(_)))));
+            dials.push(dial);
+        }
+        drop((dials, held));
+    }
+
+    /// Somebody has to dial for want of a place. One that comes free then is
+    /// there for all others, whatever becomes of that dial.
+    #[tokio::test]
+    async fn a_place_that_comes_free_is_used_beside_a_dial() {
+        let mut cfg = Config {
+            protocol: Protocol::Http2,
+            ..Config::default()
+        };
+        cfg.limits.h2_streams = 1;
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let checkout = || Box::pin(pool.checkout(&a, Shared, &home, &end));
+        let Checkout::Dial(first) = checkout().await.unwrap() else {
+            panic!()
+        };
+        let transport =
+            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+        let held = first
+            .connected(transport, &settings(&cfg), end.clock())
+            .unwrap();
+        let Checkout::Dial(second) = checkout().await.unwrap() else {
+            panic!()
+        };
+        let mut waiter = checkout();
+        assert!(poll_once(&mut waiter).await.is_none());
+        drop(held);
+        let next = poll_once(checkout()).await;
+        assert!(matches!(next, Some(Ok(Checkout::Reused(_)))));
+        drop(next);
+        second.failed(Error::new(ErrorKind::Connect));
+        assert!(matches!(waiter.await, Ok(Checkout::Reused(_))));
+    }
+
+    #[tokio::test]
+    async fn h2_waiter_uses_checked_in_capacity() {
+        let cfg = Config {
+            protocol: Protocol::Http2,
+            max_connections_per_host: 1,
+            ..Config::default()
+        };
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let Checkout::Dial(ticket) = pool.checkout(&a, Shared, &home, &end).await.unwrap() else {
+            panic!()
+        };
+        let mut waiter = std::pin::pin!(pool.checkout(&a, Shared, &home, &end));
+        assert!(poll_once(&mut waiter).await.is_none());
+        let transport =
+            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+        let reservation = ticket
+            .connected(transport, &settings(&cfg), end.clock())
+            .unwrap();
+        assert!(matches!(waiter.await, Ok(Checkout::Reused(_))));
+        drop(reservation);
+    }
+
+    /// No other request can use its connection, so nobody waits for the dial of
+    /// another or is told of its failure. The limits hold all the same.
+    #[tokio::test]
+    async fn h2_requests_dial_at_once_when_reuse_is_disabled() {
+        let cfg = Config {
+            protocol: Protocol::Http2,
+            max_connections_per_host: 2,
+            idle_pool: None,
+            ..Config::default()
+        };
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let checkout = || Box::pin(pool.checkout(&a, Shared, &home, &end));
+        let Checkout::Dial(first) = checkout().await.unwrap() else {
+            panic!()
+        };
+        let second = poll_once(checkout()).await;
+        assert!(matches!(second, Some(Ok(Checkout::Dial(_)))));
+        let transport =
+            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+        let held = first
+            .connected(transport, &settings(&cfg), end.clock())
+            .unwrap();
+        let third = poll_once(checkout()).await.expect("nothing to wait for");
+        assert_eq!(
+            third.err().unwrap().kind(),
+            ErrorKind::PoolFull(PoolLimit::ConnectionsPerHost)
+        );
+        drop((second, held));
     }
 
     #[test]
