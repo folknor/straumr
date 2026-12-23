@@ -57,8 +57,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The deadline of the dialer ends with the opening. After that the blocking driver waits
 as long as its stream does, and nothing ticks in the meantime. Pings and an idle timeout,
-which `Keepalive` turns on, need a read timeout of at most the ping interval and another
-`read` after each. The Tokio driver has a timer of its own.
+which `Keepalive` turns on, need a read timeout and another `read` after each, and an idle
+timeout with room for the ping interval, the read timeout and an answer. The Tokio driver has a
+timer of its own.
 
 If writing or flushing the opening request fails with `BrokenPipe`,
 `ConnectionReset` or `ConnectionAborted`, the client still checks for an
@@ -75,7 +76,7 @@ decrypted can explain the end.
 
 ```rust,no_run
 use std::{net::TcpListener, thread, time::{Duration, Instant}};
-use straumr_ws::{AcceptPolicy, Endpoint, Transport, blocking};
+use straumr_ws::{AcceptPolicy, Endpoint, Transport, blocking::{self, TimedSocket}};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy = AcceptPolicy::new()
@@ -83,13 +84,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_endpoint(Endpoint::Known(Transport::Plain));
     let listener = TcpListener::bind("127.0.0.1:8081")?;
     for stream in listener.incoming() {
-        let (stream, policy) = (stream?, policy.clone());
+        // Its timeouts hold whatever signals come, which those of a `TcpStream` do not.
+        let (mut stream, policy) = (TimedSocket::new(stream?)?, policy.clone());
         // For after the opening. A client that is silent for longer is let go.
-        stream.set_read_timeout(Some(Duration::from_secs(300)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(300)));
+        stream.set_write_timeout(Some(Duration::from_secs(30)));
         thread::spawn(move || -> Result<(), straumr_ws::Error> {
             let deadline = Instant::now() + Duration::from_secs(10);
-            let (mut ws, _request) = blocking::accept_tcp_until(stream, &policy, deadline)?;
+            let (mut ws, _request) = blocking::accept_until(stream, &policy, deadline)?;
             loop {
                 let message = ws.read()?;
                 if message.is_data() {

@@ -16,16 +16,17 @@ use crate::{
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use std::{
     fmt, io,
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering::Relaxed},
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_http::{Clock, Cutoff, Socks5Reply, SocksReply};
+use straumr_time::TimedSocket;
 
 type Observer = dyn Fn(&Target, &ConnectError) + Send + Sync;
 type Connected<T> = std::result::Result<T, ConnectError>;
@@ -1215,12 +1216,12 @@ impl Tunnel {
     pub fn into_blocking(self) -> io::Result<BlockingTunnel> {
         let way = self.way;
         let stream = match self.inner {
-            Inner::Plain(socket) => Blocking::Tcp(Timed(socket.into_std()?)),
+            Inner::Plain(socket) => Blocking::Tcp(TimedSocket::new(socket.into_std()?)?),
             Inner::Tls(tls) => {
                 let (socket, conn, rest) = tls.into_parts()?;
                 Blocking::Tls {
                     stream: Box::new(straumr_tls::TlsStream::new(
-                        Timed(socket.socket.into_std()?),
+                        TimedSocket::new(socket.socket.into_std()?)?,
                         conn,
                     )?),
                     rest: io::Cursor::new(rest),
@@ -1320,20 +1321,19 @@ impl tokio::io::AsyncWrite for Tunnel {
 }
 
 enum Blocking {
-    Tcp(Timed),
+    Tcp(TimedSocket),
     Tls {
-        stream: Box<straumr_tls::TlsStream<Timed>>,
+        stream: Box<straumr_tls::TlsStream<TimedSocket>>,
         /// Tunnel bytes that were decrypted along with the proxy's reply.
         rest: io::Cursor<Vec<u8>>,
     },
 }
 /// A `Tunnel` for blocking code.
 ///
-/// A read or write that a signal interrupts goes on by itself, but never for
-/// more than twice the timeout set on the [`socket`](Self::socket). Either can
-/// be made again after `WouldBlock`, and a read on Windows after `TimedOut`. A
-/// connection that the system has given up is `ConnectionAborted`, except that
-/// Windows says `TimedOut` of it too to a read while a read timeout is set.
+/// Its timeouts are off at first. They are those of a [`TimedSocket`]: one read or write
+/// of the socket waits no longer, whatever signals come, says
+/// [`WouldBlock`](io::ErrorKind::WouldBlock) then and can be made again. A connection that
+/// the system has given up is `ConnectionAborted`.
 pub struct BlockingTunnel {
     stream: Blocking,
     way: Way,
@@ -1352,86 +1352,33 @@ impl BlockingTunnel {
     pub fn earlier(&self) -> &[FailedRoute] {
         &self.way.earlier
     }
-    /// The TCP socket below any TLS, for setting timeouts. Reading from or
-    /// writing to it would corrupt a TLS session.
-    pub fn socket(&mut self) -> &TcpStream {
+    /// See [`TimedSocket::set_read_timeout`].
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.timed().set_read_timeout(timeout);
+    }
+    /// See [`TimedSocket::set_write_timeout`].
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        self.timed().set_write_timeout(timeout);
+    }
+    fn timed(&mut self) -> &mut TimedSocket {
         match &mut self.stream {
-            Blocking::Tcp(s) => &s.0,
-            Blocking::Tls { stream, .. } => &stream.get_ref().0,
+            Blocking::Tcp(s) => s,
+            Blocking::Tls { stream, .. } => stream.get_mut(),
+        }
+    }
+    /// The TCP socket below any TLS.
+    pub fn socket(&self) -> &TimedSocket {
+        match &self.stream {
+            Blocking::Tcp(s) => s,
+            Blocking::Tls { stream, .. } => stream.get_ref(),
         }
     }
     /// The plain socket, unless TLS to the proxy wraps it.
-    pub fn into_tcp(self) -> std::result::Result<TcpStream, Self> {
+    pub fn into_tcp(self) -> std::result::Result<TimedSocket, Self> {
         match self.stream {
-            Blocking::Tcp(Timed(s)) => Ok(s),
+            Blocking::Tcp(s) => Ok(s),
             stream => Err(Self { stream, ..self }),
         }
-    }
-}
-
-/// The blocking socket of a tunnel, also below TLS, which asks an interrupted
-/// transport again at once. A signal ends a wait on a socket with a timeout,
-/// also if its handler was installed with `SA_RESTART`, and the next call has
-/// the whole timeout again. So the time is kept here: no call begins once the
-/// timeout has passed, which bounds them at twice the timeout together.
-struct Timed(TcpStream);
-
-/// Call `op` until something other than a signal ends it, or `timeout` has
-/// passed since the first call.
-fn uninterrupted<T>(
-    now: impl Fn() -> Instant,
-    timeout: impl Fn() -> io::Result<Option<Duration>>,
-    mut op: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    let start = now();
-    loop {
-        match op() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                let limit = timeout()?;
-                if limit.is_some_and(|limit| now().saturating_duration_since(start) >= limit) {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-            }
-            result => return result,
-        }
-    }
-}
-
-/// `TimedOut` is a connection that the system has given up, unless it `may_go_on`.
-/// The next read could take that for a clean end, so it gets another kind.
-fn lost(error: io::Error, may_go_on: bool) -> io::Error {
-    if error.kind() == io::ErrorKind::TimedOut && !may_go_on {
-        straumr_time::over(error)
-    } else {
-        error
-    }
-}
-
-impl Timed {
-    fn now() -> Instant {
-        straumr_http::SystemClock.now()
-    }
-}
-impl io::Read for Timed {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut socket = &self.0;
-        let timeout = || self.0.read_timeout();
-        uninterrupted(Self::now, timeout, || socket.read(buf)).map_err(|error| {
-            // A socket says `WouldBlock` of its own timeout. Only Windows says
-            // `TimedOut` of both, and nothing tells them apart while one is set.
-            lost(error, cfg!(windows) && !matches!(timeout(), Ok(None)))
-        })
-    }
-}
-impl io::Write for Timed {
-    /// Only `WouldBlock` says that a write can be made again.
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut socket = &self.0;
-        let timeout = || self.0.write_timeout();
-        uninterrupted(Self::now, timeout, || socket.write(buf)).map_err(|error| lost(error, false))
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
     }
 }
 
@@ -1523,88 +1470,6 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Each call has the socket's whole timeout again, so signals must not make
-    /// it start over for ever.
-    #[test]
-    fn interruptions_do_not_extend_a_timeout_for_ever() {
-        use io::ErrorKind::{Interrupted, WouldBlock};
-        use std::cell::Cell;
-        let start = Timed::now();
-        let second = Duration::from_secs(1);
-        for (timeout, calls) in [
-            (Some(second * 10), 4),
-            (Some(second * 9), 3),
-            // Nobody has asked for an end, and the peer speaks up in time.
-            (None, 100),
-        ] {
-            let (now, called) = (Cell::new(start), Cell::new(0));
-            let result = uninterrupted(
-                || now.get(),
-                || Ok(timeout),
-                || {
-                    now.set(now.get() + second * 3);
-                    called.set(called.get() + 1);
-                    if called.get() == 100 {
-                        Ok(())
-                    } else {
-                        Err(Interrupted.into())
-                    }
-                },
-            );
-            assert_eq!(called.get(), calls, "{timeout:?}");
-            match timeout {
-                Some(_) => assert_eq!(result.unwrap_err().kind(), WouldBlock),
-                None => result.unwrap(),
-            }
-        }
-    }
-
-    #[test]
-    fn a_plain_tunnel_goes_on_after_a_signal_until_the_connection_is_lost() {
-        use io::ErrorKind::{ConnectionAborted, Interrupted, TimedOut, WouldBlock};
-        for (kind, may_go_on, reported) in [
-            (TimedOut, false, ConnectionAborted),
-            (TimedOut, true, TimedOut),
-            (WouldBlock, false, WouldBlock),
-        ] {
-            let mut failures = [Interrupted, kind].into_iter();
-            let limit = || Ok(Some(Duration::from_secs(3600)));
-            let failed =
-                uninterrupted::<()>(Timed::now, limit, || Err(failures.next().unwrap().into()));
-            let error = lost(failed.unwrap_err(), may_go_on);
-            assert_eq!(error.kind(), reported);
-            let timeout = straumr_time::ended_by(&error).map(io::Error::kind);
-            assert_eq!(timeout, (reported == ConnectionAborted).then_some(kind));
-        }
-    }
-
-    #[test]
-    fn a_plain_tunnel_can_go_on_after_a_timeout_of_its_own() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut peer, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(1)))
-            .unwrap();
-        let mut timed = Timed(socket);
-        let error = timed.read(&mut [0]).unwrap_err();
-        if cfg!(windows) {
-            // It does not promise that the socket is of any use after this.
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            return;
-        }
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        timed.0.set_read_timeout(None).unwrap();
-        let mut heard = [0; 4];
-        timed.write_all(b"ping").unwrap();
-        peer.read_exact(&mut heard).unwrap();
-        assert_eq!(&heard, b"ping");
-        peer.write_all(b"pong").unwrap();
-        timed.read_exact(&mut heard).unwrap();
-        assert_eq!(&heard, b"pong");
-    }
 
     fn timed_out() -> Error {
         Error::Timeout {
@@ -2121,7 +1986,7 @@ mod tests {
             }));
             let opened = future::block_on(c.connect(&target));
             // Connections are served in order: any earlier one is the proxy's.
-            let own = TcpStream::connect(second.address()).unwrap();
+            let own = std::net::TcpStream::connect(second.address()).unwrap();
             let own = own.local_addr().unwrap();
             let tried = std::iter::from_fn(|| seen.recv().ok())
                 .take_while(|from| *from != own)

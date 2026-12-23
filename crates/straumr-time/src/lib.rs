@@ -5,10 +5,14 @@ use std::time::{Duration, Instant};
 
 mod clock;
 mod over;
+#[cfg(feature = "socket")]
+mod socket;
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
 pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep};
 pub use over::{ended_by, over, poll_stream};
+#[cfg(feature = "socket")]
+pub use socket::{Socket, TimedSocket};
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow
 /// on a distant instant, though the clock can represent it.

@@ -2,7 +2,10 @@
 
 use std::io::{Cursor, Read, Write};
 
-use straumr_ws::{ClientHandshake, Error, HeadReader, Message, OpeningResponse, blocking};
+use straumr_ws::{
+    ClientHandshake, Error, HeadReader, Message, OpeningResponse,
+    blocking::{self, TimedSocket},
+};
 
 const INTERIM: &[u8] =
     b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
@@ -219,10 +222,13 @@ fn test_tcp_opening_deadline() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let stream = listener.accept().unwrap().0;
-    let error =
-        blocking::accept_tcp_until(stream, &straumr_ws::AcceptPolicy::new(), Instant::now())
-            .err()
-            .unwrap();
+    let error = blocking::accept_until(
+        TimedSocket::new(stream).unwrap(),
+        &straumr_ws::AcceptPolicy::new(),
+        Instant::now(),
+    )
+    .err()
+    .unwrap();
     assert!(error.is_timeout());
 }
 
@@ -318,6 +324,33 @@ fn within(limit: std::time::Duration) -> straumr_ws::Cutoff {
     straumr_ws::Cutoff::after(clock, limit)
 }
 
+/// Only the deadline counts, and what the socket had is back after it.
+#[test]
+fn an_opening_by_a_deadline_passes_over_the_timeouts() {
+    use std::{
+        net::{TcpListener, TcpStream},
+        thread,
+        time::{Duration, Instant},
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let server = thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        thread::sleep(Duration::from_millis(50));
+        blocking::accept(stream).unwrap()
+    });
+    let mut client = TimedSocket::new(client).unwrap();
+    client.set_read_timeout(Some(Duration::ZERO));
+    client.set_write_timeout(Some(Duration::ZERO));
+    let handshake = ClientHandshake::try_new().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut ws, _) =
+        blocking::connect_until(client, "localhost", "/", &handshake, deadline).unwrap();
+    assert!(ws.read().unwrap_err().is_timeout());
+    assert_eq!(ws.get_ref().write_timeout(), Some(Duration::ZERO));
+    drop(server.join().unwrap());
+}
+
 /// The last instants of the clock, in both drivers. The opening is late, so
 /// its wait is armed.
 #[test]
@@ -342,10 +375,10 @@ fn test_opening_deadline_can_be_the_last_instant() {
     });
     let policy = straumr_ws::AcceptPolicy::new();
     let stream = listener.accept().unwrap().0;
-    blocking::accept_tcp_until(stream, &policy, last).unwrap();
+    blocking::accept_until(TimedSocket::new(stream).unwrap(), &policy, last).unwrap();
     let stream = listener.accept().unwrap().0;
     #[cfg(not(feature = "tokio"))]
-    blocking::accept_tcp_until(stream, &policy, last).unwrap();
+    blocking::accept_until(TimedSocket::new(stream).unwrap(), &policy, last).unwrap();
     #[cfg(feature = "tokio")]
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -417,7 +450,7 @@ fn test_opening_response_budget_is_cumulative() {
 }
 
 #[test]
-fn test_tcp_opening_restores_timeouts_after_refusal() {
+fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
     use std::{
         net::{TcpListener, TcpStream},
         time::{Duration, Instant},
@@ -432,36 +465,44 @@ fn test_tcp_opening_restores_timeouts_after_refusal() {
             .set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let observer = stream.try_clone().unwrap();
-        let original = (
-            stream.read_timeout().unwrap(),
-            stream.write_timeout().unwrap(),
-        );
-        if accepting {
-            peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        // Somebody else changes one while the opening waits.
+        let changed = Some(Duration::from_secs(5));
+        let peer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            observer.set_read_timeout(changed).unwrap();
+            let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            peer.write_all(if accepting { request } else { REFUSAL })
                 .unwrap();
-        } else {
-            peer.write_all(REFUSAL).unwrap();
-        }
+            (observer, peer)
+        });
         let deadline = Instant::now() + Duration::from_secs(60);
         if accepting {
-            let error =
-                blocking::accept_tcp_until(stream, &straumr_ws::AcceptPolicy::new(), deadline)
-                    .err()
-                    .unwrap();
+            let error = blocking::accept_until(
+                TimedSocket::new(stream).unwrap(),
+                &straumr_ws::AcceptPolicy::new(),
+                deadline,
+            )
+            .err()
+            .unwrap();
             assert!(matches!(error, Error::Request(_)));
         } else {
             let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
-            let error = blocking::connect_tcp_until(stream, "localhost", "/", &handshake, deadline)
-                .err()
-                .unwrap();
+            let error = blocking::connect_until(
+                TimedSocket::new(stream).unwrap(),
+                "localhost",
+                "/",
+                &handshake,
+                deadline,
+            )
+            .err()
+            .unwrap();
             assert_refused(error);
         }
+        let (observer, _peer) = peer.join().unwrap();
+        assert_eq!(observer.read_timeout().unwrap(), changed);
         assert_eq!(
-            (
-                observer.read_timeout().unwrap(),
-                observer.write_timeout().unwrap()
-            ),
-            original
+            observer.write_timeout().unwrap(),
+            Some(Duration::from_secs(3))
         );
     }
 }

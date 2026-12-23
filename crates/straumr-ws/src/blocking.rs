@@ -49,23 +49,24 @@
 //! A write that gives `TimedOut` has ended the connection, and so has any other
 //! error. The timeout is then the source of a `ConnectionAborted`. That is what
 //! a socket on Windows does. There it can fail for good after the timeout of a
-//! read as well, although that looks like one to go on from: use the stream
-//! that `dial` returns, which survives every timeout set on it. So does a
-//! blocking `straumr_tls::TlsStream` over a stream that says `WouldBlock`.
+//! read as well, although that looks like one to go on from. Nor do the timeouts of a
+//! socket hold on Linux if signals come more often than they pass: a call that is
+//! interrupted is made again, with the whole timeout, in the opening handshake as well.
+//!
+//! So put a socket that has timeouts into a [`TimedSocket`], with a blocking
+//! `straumr_tls::TlsStream` over that if there is one. Its timeouts hold, and it survives
+//! them. The stream that `dial` returns does the same. For the opening there are
+//! [`accept_until`] and [`connect_until`]. Any other stream has to keep the time across
+//! interruptions itself.
 //!
 //! The [`Keepalive`](crate::Keepalive) runs on `std::time::Instant` unless
 //! the connection was given another clock, around every read. While a read
 //! waits, nothing ticks: to have pings and an idle timeout, give the stream a
-//! read timeout of at most the ping interval and call
-//! [`read`](WebSocket::read) again after each timeout.
-//!
-//! A call to the stream that gives `Interrupted` is made again. A socket has its
-//! whole timeout again then, so signals that come more often than that keep a
-//! call from returning, in the opening handshake as well. The keepalive ticks all
-//! the same, but not below a TLS stream that deals with the interruption itself.
-//! If the process handles signals regularly, use a stream that keeps the time
-//! across them, as the one of `dial` does, and [`accept_tcp_until`] or
-//! [`connect_tcp_until`] for the opening.
+//! read timeout and call [`read`](WebSocket::read) again after each one. A Ping can go
+//! out later than its interval by as much as the read timeout. So let the idle timeout be
+//! longer than both and the time for an answer together, or it ends the connection before
+//! a Ping could keep it. Give the stream a write timeout too, since a Ping has to
+//! be written.
 //!
 //! ## The end
 //!
@@ -96,6 +97,9 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+
+use straumr_time::Deadline;
+pub use straumr_time::{Socket, TimedSocket};
 
 use crate::{
     AcceptPolicy, ClientHandshake, ServerHandshake,
@@ -181,8 +185,9 @@ pub fn accept<S: Read + Write>(stream: S) -> Result<WebSocket<S>, Error> {
 /// # client.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
 /// The transport must bound blocking reads and writes during the opening
-/// handshake. For sockets, set timeouts before handing the stream over.
+/// handshake: see [Timeouts](self#timeouts).
 pub fn accept_with<S: Read + Write>(
     mut stream: S,
     policy: &AcceptPolicy,
@@ -192,11 +197,11 @@ pub fn accept_with<S: Read + Write>(
     Ok((ws, accepted.handshake))
 }
 
-/// Accepts a TCP upgrade with one absolute deadline for reads and writes.
-/// The socket's original timeouts are restored after the handshake, even if
-/// it fails. If the handshake fails, its error takes precedence over a
-/// timeout restoration error. A single read or write that waits 24 days ends
-/// the handshake too, however distant the deadline.
+/// As [`accept_with`], with one absolute deadline for all of it. The timeouts of the
+/// socket play no part and are as they were afterwards. Once this has seen that `deadline`
+/// has passed it sends nothing more. What it was sending then can still arrive, also if
+/// the opening fails for that. If it fails, the socket is dropped, and clones of it stay open
+/// and non-blocking: see [`TimedSocket`].
 ///
 /// # Errors
 ///
@@ -205,87 +210,73 @@ pub fn accept_with<S: Read + Write>(
 ///
 /// # Examples
 ///
-/// See [`accept_with`].
-pub fn accept_tcp_until(
-    mut stream: std::net::TcpStream,
+/// ```
+/// use std::{net::{TcpListener, TcpStream}, time::{Duration, Instant}};
+/// use straumr_ws::{AcceptPolicy, blocking::{self, TimedSocket}};
+///
+/// let listener = TcpListener::bind("127.0.0.1:0")?;
+/// let _silent = TcpStream::connect(listener.local_addr()?)?;
+/// let socket = TimedSocket::new(listener.accept()?.0)?;
+/// let deadline = Instant::now() + Duration::from_millis(10);
+/// let accepted = blocking::accept_until(socket, &AcceptPolicy::new(), deadline);
+/// assert!(accepted.unwrap_err().is_timeout());
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn accept_until<S: Socket>(
+    mut socket: TimedSocket<S>,
     policy: &AcceptPolicy,
     deadline: Instant,
-) -> Result<(WebSocket<std::net::TcpStream>, ServerHandshake), Error> {
-    let accepted = tcp_opening(&mut stream, deadline, |opening| {
+) -> Result<(WebSocket<TimedSocket<S>>, ServerHandshake), Error> {
+    let accepted = by(&mut socket, deadline, |opening| {
         accept_handshake(opening, policy)
     })?;
-    let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
+    let ws = WebSocket::from_upgraded(socket, &[], accepted.connection);
     Ok((ws, accepted.handshake))
 }
 
-fn tcp_opening<T>(
-    stream: &mut std::net::TcpStream,
+fn by<S, T>(
+    socket: &mut TimedSocket<S>,
     deadline: Instant,
-    handshake: impl FnOnce(&mut TcpOpening<'_>) -> Result<T, Error>,
+    handshake: impl FnOnce(&mut By<'_, S>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let read_timeout = stream.read_timeout()?;
-    let write_timeout = stream.write_timeout()?;
-    let mut opening = TcpOpening { stream, deadline };
-    let result = handshake(&mut opening).and_then(|value| {
-        // The time can run out behind the last read or write.
-        opening.remaining()?;
-        Ok(value)
-    });
-    let restore_read = stream.set_read_timeout(read_timeout);
-    let restore_write = stream.set_write_timeout(write_timeout);
-    let value = result?;
-    restore_read?;
-    restore_write?;
+    let end = Deadline::at(deadline);
+    let mut opening = By { socket, end };
+    let value = handshake(&mut opening)?;
+    // The time can run out behind the last read or write.
+    opening.in_time()?;
     Ok(value)
 }
 
-/// 24 days and some hours. Some systems refuse a longer socket timeout. One that runs out ends the
-/// opening: Windows leaves a socket unusable once a read or write timed out,
-/// so waiting on in shorter steps would not be sound there.
-const MAX_SOCKET_WAIT: Duration = Duration::from_millis(i32::MAX as u64);
-
-struct TcpOpening<'a> {
-    stream: &'a mut std::net::TcpStream,
-    deadline: Instant,
+/// A socket that has until `end` for everything together.
+struct By<'a, S> {
+    socket: &'a mut TimedSocket<S>,
+    end: Deadline,
 }
 
-impl TcpOpening<'_> {
-    fn remaining(&self) -> io::Result<Duration> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .map(|left| left.min(MAX_SOCKET_WAIT))
-            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+impl<S> By<'_, S> {
+    fn in_time(&self) -> io::Result<()> {
+        if self.end.passed(Instant::now()) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
     }
 }
 
-/// A socket says `WouldBlock` once its timeout has passed, so `TimedOut` is a
-/// connection that the system has given up, and not the deadline of the opening.
-/// Windows says it of both, and nothing tells them apart.
-fn socket_failure(error: io::Error) -> io::Error {
-    if !cfg!(windows) && error.kind() == io::ErrorKind::TimedOut {
-        straumr_time::over(error)
-    } else {
-        error
-    }
-}
-
-impl Read for TcpOpening<'_> {
+impl<S: Socket> Read for By<'_, S> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(bytes).map_err(socket_failure)
+        self.in_time()?;
+        self.socket.read_until(bytes, self.end)
     }
 }
 
-impl Write for TcpOpening<'_> {
+impl<S: Socket> Write for By<'_, S> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(bytes).map_err(socket_failure)
+        self.socket.write_until(bytes, self.end)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.remaining()?;
-        self.stream.flush()
+        self.in_time()?;
+        self.socket.flush()
     }
 }
 
@@ -364,8 +355,9 @@ pub fn connect<S: Read + Write>(stream: S, host: &str, path: &str) -> Result<Web
 /// # server.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
 /// The transport must bound blocking reads and writes during the opening
-/// handshake. For sockets, set timeouts before handing the stream over.
+/// handshake: see [Timeouts](self#timeouts).
 pub fn connect_with<S: Read + Write>(
     mut stream: S,
     host: &str,
@@ -377,11 +369,8 @@ pub fn connect_with<S: Read + Write>(
     Ok((ws, protocol))
 }
 
-/// Opens a client upgrade over TCP with one absolute deadline.
-/// The socket's original timeouts are restored after the handshake, even if
-/// it fails. If the handshake fails, its error takes precedence over a
-/// timeout restoration error. A single read or write that waits 24 days ends
-/// the handshake too, however distant the deadline.
+/// As [`connect_with`], with one absolute deadline for all of it, on the terms of
+/// [`accept_until`].
 ///
 /// # Errors
 ///
@@ -389,18 +378,18 @@ pub fn connect_with<S: Read + Write>(
 ///
 /// # Examples
 ///
-/// See [`connect_with`].
-pub fn connect_tcp_until(
-    mut stream: std::net::TcpStream,
+/// See [`accept_until`].
+pub fn connect_until<S: Socket>(
+    mut socket: TimedSocket<S>,
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
     deadline: Instant,
-) -> Result<(WebSocket<std::net::TcpStream>, Option<String>), Error> {
-    let (connection, protocol) = tcp_opening(&mut stream, deadline, |opening| {
+) -> Result<(WebSocket<TimedSocket<S>>, Option<String>), Error> {
+    let (connection, protocol) = by(&mut socket, deadline, |opening| {
         connect_handshake(opening, host, path, handshake)
     })?;
-    let ws = WebSocket::from_upgraded(stream, &[], connection);
+    let ws = WebSocket::from_upgraded(socket, &[], connection);
     Ok((ws, protocol))
 }
 
@@ -645,7 +634,7 @@ impl<S: Read + Write> WebSocket<S> {
 
     /// Sets the keepalive and timeout rules of the connection (see
     /// [`Keepalive`](crate::Keepalive)). Give the stream a read timeout too,
-    /// so the timers tick while nothing arrives.
+    /// so the timers tick while nothing arrives: see [Timeouts](self#timeouts).
     ///
     /// # Examples
     ///
@@ -856,46 +845,32 @@ impl<S> WebSocket<S> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_dead_socket_is_not_the_deadline_of_an_opening() {
-        let dead = socket_failure(io::ErrorKind::TimedOut.into());
-        assert_eq!(is_timeout(&dead), cfg!(windows));
-        let ended_by = straumr_time::ended_by(&dead).map(io::Error::kind);
-        assert_eq!(
-            ended_by,
-            (!cfg!(windows)).then_some(io::ErrorKind::TimedOut)
-        );
-        let own = socket_failure(io::ErrorKind::WouldBlock.into());
-        assert!(is_timeout(&own));
-    }
-
     /// The time runs out behind the last read, where no later one notices.
     #[test]
-    fn a_tcp_opening_that_ends_late_has_timed_out() {
+    fn an_opening_that_ends_late_has_timed_out() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let own = Some(Duration::from_secs(7));
-        stream.set_read_timeout(own).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut socket = TimedSocket::new(stream).unwrap();
         let deadline = Instant::now() + Duration::from_millis(5);
-        let late = |opening: &mut TcpOpening<'_>| {
-            while opening.remaining().is_ok() {
+        let late = |opening: &mut By<'_, _>| {
+            while opening.in_time().is_ok() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
-        let error = tcp_opening(&mut stream, deadline, |opening| {
+        let error = by(&mut socket, deadline, |opening| {
             late(opening);
-            opening.stream.set_read_timeout(None)?;
+            // Whatever room there is, the peer hears nothing of it any more.
+            assert!(is_timeout(&opening.write(b"late").unwrap_err()));
             Ok(())
         });
         assert!(error.unwrap_err().is_timeout());
-        assert_eq!(stream.read_timeout().unwrap(), own);
         // A failure of its own is not replaced.
-        let error = tcp_opening::<()>(&mut stream, deadline, |opening| {
+        let error = by::<_, ()>(&mut socket, deadline, |opening| {
             late(opening);
             Err(Error::Closed)
         });
         assert!(matches!(error, Err(Error::Closed)));
         let hour = Instant::now() + Duration::from_secs(3600);
-        assert_eq!(tcp_opening(&mut stream, hour, |_| Ok(1)).unwrap(), 1);
+        assert_eq!(by(&mut socket, hour, |_| Ok(1)).unwrap(), 1);
     }
 }

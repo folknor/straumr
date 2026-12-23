@@ -69,11 +69,12 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// A transport that says [`Interrupted`](ErrorKind::Interrupted) is asked again at
 /// once, and nobody hears of it. This stream does not know what timeout the
 /// transport has, so the transport has to keep the time across interruptions. A
-/// blocking socket does not: each call has the whole timeout again, and on Linux a
-/// signal with a handler ends the wait of one that has a timeout even with
-/// `SA_RESTART`. Where such signals can come more often than the timeout, wrap the
-/// socket in a transport that says `WouldBlock` once the time since the first call
-/// has passed.
+/// `TcpStream` does not: each call has the whole timeout again, and on Linux every
+/// signal with a handler ends the wait of a socket that has a timeout, even with
+/// `SA_RESTART`, and so does stopping the process and continuing it. If that happens more
+/// often than the timeout passes, no call ever ends. Put the socket into a
+/// `straumr_time::TimedSocket`, as the README does: its timeouts hold, and it is still good
+/// after one, on Windows too.
 ///
 /// A constructor that fails leaves no stream to go on with. It gives the
 /// transport's own error as it was, a timeout included. If a signer fails, cannot
@@ -504,10 +505,11 @@ impl<S: Read + Write> TlsStream<S> {
     /// The handshake has no deadline of its own: it blocks in the
     /// transport's `read` and `write`, which a generic `Read + Write` gives
     /// this driver no way to interrupt. Bound it on the transport before the
-    /// call (`TcpStream::set_read_timeout` / `set_write_timeout`, or a
-    /// wrapper that fails after a deadline); a timeout surfaces as that
+    /// call, with the timeouts of a `straumr_time::TimedSocket` or a
+    /// wrapper that fails after a deadline; a timeout surfaces as that
     /// I/O error and ends the handshake. The timeouts of a socket bound each
-    /// read and write by itself, and start over after a signal. Callers with an overall budget, such
+    /// read and write by itself, and those of a `TcpStream` start over after a signal: see
+    /// [the type](Self#errors-and-going-on-after-one). Callers with an overall budget, such
     /// as the HTTP connectors, use the asynchronous stream instead.
     ///
     /// Nothing bounds the wait for a signer outside of this process, nor does it end if the

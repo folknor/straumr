@@ -1,0 +1,672 @@
+use crate::{Deadline, MAX_WAIT, over};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    net::sockopt::{set_socket_linger, socket_linger},
+};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::{
+    fmt,
+    io::{self, ErrorKind, Read, Write},
+    net::TcpStream,
+    time::{Duration, Instant},
+};
+
+/// The longest wait at a time. Shutting a socket down ends no wait for it on
+/// Windows, so whoever waits there has to look up now and then.
+const STEP: Duration = if cfg!(windows) { SAMPLE } else { MAX_WAIT };
+
+/// How often a wait that nothing may wake looks for a reason to end.
+const SAMPLE: Duration = Duration::from_millis(100);
+
+/// How long to leave a socket alone that says it is ready and is not. A wait that
+/// took at least this long is one that waited.
+const PACE: Duration = Duration::from_millis(10);
+
+/// The most to hand the system in one write. Winsock can take a send whole, of
+/// whatever size, although there is little room, and no timeout sees then that the
+/// peer takes none of it.
+const MOST: usize = if cfg!(windows) { 1 << 16 } else { usize::MAX };
+
+/// Input to read. Winsock counts urgent data in `POLLIN`, which no ordinary read
+/// takes.
+const READABLE: PollFlags = if cfg!(windows) {
+    PollFlags::RDNORM
+} else {
+    PollFlags::IN
+};
+
+mod family {
+    use super::{Duration, io};
+    use rustix::fd::AsFd;
+
+    pub trait Family: AsFd {
+        /// The longest wait for room at a time.
+        const WRITE_STEP: Duration;
+        /// What a socket must not have that is never to make its owner wait.
+        fn prepare(&self) -> io::Result<()>;
+        fn set_nonblocking(&self, on: bool) -> io::Result<()>;
+        fn timeouts(&self) -> io::Result<[Option<Duration>; 2]>;
+        fn read(&self, buf: &mut [u8]) -> io::Result<usize>;
+        fn write(&self, data: &[u8]) -> io::Result<usize>;
+    }
+}
+use family::Family;
+
+/// The sockets that a [`TimedSocket`] can hold: a [`TcpStream`], and on Unix a
+/// `UnixStream`. How one behaves on each system is part of what keeps the time, so
+/// nobody else can implement this.
+pub trait Socket: Family {}
+
+macro_rules! family {
+    ($socket:ty, $write_step:expr, $prepare:expr) => {
+        impl Socket for $socket {}
+        impl Family for $socket {
+            const WRITE_STEP: Duration = $write_step;
+            fn prepare(&self) -> io::Result<()> {
+                $prepare(self)
+            }
+            fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+                self.set_nonblocking(on)
+            }
+            fn timeouts(&self) -> io::Result<[Option<Duration>; 2]> {
+                Ok([self.read_timeout()?, self.write_timeout()?])
+            }
+            fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                Read::read(&mut &*self, buf)
+            }
+            fn write(&self, data: &[u8]) -> io::Result<usize> {
+                Write::write(&mut &*self, data)
+            }
+        }
+    };
+}
+family!(TcpStream, STEP, no_linger);
+// Linux does not tell whoever waits for room in one of these that this side was shut
+// down, or that the peer reads no more.
+#[cfg(unix)]
+family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
+
+/// A socket that lingers makes whoever closes it wait, and Winsock does not close a
+/// non-blocking one at all then. A linger time of zero, which resets, is no wait.
+fn no_linger(socket: &TcpStream) -> io::Result<()> {
+    if socket_linger(socket)?.is_some_and(|time| !time.is_zero()) {
+        set_socket_linger(socket, None)?;
+    }
+    Ok(())
+}
+
+/// A connected socket for blocking code, whose timeouts hold.
+///
+/// Those of the system start over with every call. A signal ends a call on a socket
+/// that has one, on Linux also if its handler was installed with `SA_RESTART`, and if
+/// there is none but the process was stopped and continued. Nearly everybody makes an
+/// interrupted call again at once, `read_exact` and [`io::copy`] as much as the
+/// drivers of the straumr crates. So signals that come more often than the timeout
+/// put it off for ever. On Windows a socket is of no use any more after a timeout.
+///
+/// Here a call has its timeout once, whatever interrupts it, and
+/// [`WouldBlock`](ErrorKind::WouldBlock) says that it has passed. The same call can be
+/// made again then, on every system. A read that says so has looked for input after
+/// the end of its time. If the process was stopped meanwhile, what came is found, but
+/// the time that it was stopped may not count. A connection that the system has given
+/// up is [`ConnectionAborted`](ErrorKind::ConnectionAborted), see [`over`].
+///
+/// ```
+/// use std::{io::{ErrorKind, Read}, net::{TcpListener, TcpStream}, time::Duration};
+/// use straumr_time::TimedSocket;
+///
+/// let listener = TcpListener::bind("127.0.0.1:0")?;
+/// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
+/// socket.set_read_timeout(Some(Duration::from_millis(20)));
+/// let error = socket.read(&mut [0]).unwrap_err();
+/// assert_eq!(error.kind(), ErrorKind::WouldBlock);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # The socket below
+///
+/// It is non-blocking in here, and so is every clone of it. Leave the mode alone, and
+/// have no two of these over clones of one socket: [`into_inner`](Self::into_inner) of
+/// one takes the mode from under the other. Another handle can look at the socket, or
+/// shut it down, which ends a call that waits. If this is dropped, clones that are left
+/// stay non-blocking.
+///
+/// A TCP linger time other than zero is turned off for good. `SO_RCVLOWAT` has to be 1,
+/// as it is unless somebody sets it: a wait for input goes by it, even if less was asked
+/// for.
+pub struct TimedSocket<S = TcpStream> {
+    socket: S,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+}
+
+impl<S> fmt::Debug for TimedSocket<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TimedSocket")
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Socket> TimedSocket<S> {
+    /// Takes the socket over, with the timeouts that are set on it now. Setting them
+    /// on the socket later changes nothing here.
+    pub fn new(socket: S) -> io::Result<Self> {
+        let [read_timeout, write_timeout] = socket.timeouts()?;
+        socket.prepare()?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            read_timeout,
+            write_timeout,
+        })
+    }
+
+    /// The socket, blocking, also if it was not before. Its own timeouts are what they
+    /// were.
+    pub fn into_inner(self) -> io::Result<S> {
+        self.socket.set_nonblocking(false)?;
+        Ok(self.socket)
+    }
+
+    /// The socket, to ask for its addresses, say. Reading from it or writing to it
+    /// goes past the timeouts, and past any TLS above.
+    #[must_use]
+    pub fn get_ref(&self) -> &S {
+        &self.socket
+    }
+
+    #[must_use]
+    pub fn read_timeout(&self) -> Option<Duration> {
+        self.read_timeout
+    }
+
+    #[must_use]
+    pub fn write_timeout(&self) -> Option<Duration> {
+        self.write_timeout
+    }
+
+    /// The longest that one read waits, from the next one on. `None` and
+    /// [`Duration::MAX`] both wait without a limit, and zero does not wait.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+    }
+
+    /// The same for one write.
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        self.write_timeout = timeout;
+    }
+
+    /// A read that waits until `end` and not for the read timeout. It takes what is
+    /// there even if `end` has passed.
+    pub fn read_until(&mut self, buf: &mut [u8], end: Deadline) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.call(READABLE, end, true, |socket| socket.read(buf))
+    }
+
+    /// A write that waits until `end` and not for the write timeout. Once it has seen that
+    /// `end` has passed it begins nothing, though there may be room by now. What it had
+    /// begun by then can still succeed.
+    pub fn write_until(&mut self, data: &[u8], end: Deadline) -> io::Result<usize> {
+        self.write_by(data, end, false)
+    }
+
+    fn write_by(&mut self, data: &[u8], end: Deadline, look_again: bool) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let data = data.chunks(MOST).next().unwrap_or(data);
+        self.call(PollFlags::OUT, end, look_again, |socket| socket.write(data))
+    }
+
+    fn call(
+        &self,
+        flags: PollFlags,
+        end: Deadline,
+        look_again: bool,
+        op: impl FnMut(&S) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let steps = OnSocket {
+            socket: &self.socket,
+            flags,
+            op,
+        };
+        complete(steps, end, look_again)
+    }
+}
+
+fn end(timeout: Option<Duration>) -> Deadline {
+    timeout.map_or(Deadline::NEVER, |timeout| {
+        Deadline::after(Instant::now(), timeout)
+    })
+}
+
+impl<S: Socket> Read for TimedSocket<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_until(buf, end(self.read_timeout))
+    }
+}
+
+impl<S: Socket> Write for TimedSocket<S> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.write_by(data, end(self.write_timeout), true)
+    }
+    /// A socket keeps nothing back.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What [`complete`] is made of.
+trait Steps<T> {
+    fn now(&self) -> Instant;
+    /// The call itself, which never waits.
+    fn attempt(&mut self) -> io::Result<T>;
+    /// Until the socket may be ready, `limit` at most. False can come back early.
+    fn wait(&mut self, limit: Duration) -> io::Result<bool>;
+    /// Leave the socket alone. It can end early.
+    fn pause(&mut self, length: Duration);
+}
+
+/// Attempts until one says more than "not now", or `end` has passed. An interruption
+/// comes back to here, where `end` is known, and starts nothing over.
+///
+/// "Not now" is only said of an attempt that began after `end`: the process can have
+/// been stopped at any point, and what came meanwhile is no silence. Without
+/// `look_again` no attempt is begun once `end` was seen to have passed.
+fn complete<T>(mut steps: impl Steps<T>, end: Deadline, look_again: bool) -> io::Result<T> {
+    let not_now = || Err(ErrorKind::WouldBlock.into());
+    // Readiness is no promise: another reader can be faster, and an error queue that
+    // nobody empties says it for ever. The second time in a row costs a pause.
+    let (mut at_once, mut in_vain) = (false, 0_u8);
+    loop {
+        let began = steps.now();
+        if !look_again && end.passed(began) {
+            return not_now();
+        }
+        match steps.attempt() {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            result => return result.map_err(over),
+        }
+        if end.passed(began) {
+            return not_now();
+        }
+        if at_once {
+            in_vain = in_vain.saturating_add(1);
+        }
+        if in_vain > 1 {
+            steps.pause(PACE.min(end.left(steps.now())));
+        }
+        let start = steps.now();
+        let left = end.left(start);
+        if left.is_zero() {
+            continue;
+        }
+        let ready = match steps.wait(left) {
+            Ok(ready) => ready,
+            Err(error) if error.kind() == ErrorKind::Interrupted => false,
+            // Some systems say this of `poll` itself, for want of memory.
+            Err(error) if error.kind() == ErrorKind::WouldBlock => true,
+            Err(error) => return Err(error),
+        };
+        let waited = steps.now().saturating_duration_since(start) >= PACE;
+        if waited {
+            in_vain = 0;
+        }
+        at_once = ready && !waited;
+    }
+}
+
+struct OnSocket<'a, S, F> {
+    socket: &'a S,
+    flags: PollFlags,
+    op: F,
+}
+
+fn timespec(limit: Duration) -> Timespec {
+    Timespec::try_from(limit.min(MAX_WAIT)).expect("the limit is at most a day")
+}
+
+impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn attempt(&mut self) -> io::Result<T> {
+        (self.op)(self.socket)
+    }
+    /// An error or a hangup counts as ready: the next attempt says which.
+    fn wait(&mut self, limit: Duration) -> io::Result<bool> {
+        let step = if self.flags == PollFlags::OUT {
+            S::WRITE_STEP
+        } else {
+            STEP
+        };
+        let mut fds = [PollFd::new(self.socket, self.flags)];
+        Ok(poll(&mut fds, Some(&timespec(limit.min(step))))? != 0)
+    }
+    fn pause(&mut self, length: Duration) {
+        // A sleep of the standard library goes on after a signal.
+        #[cfg(unix)]
+        poll(&mut [], Some(&timespec(length))).ok();
+        #[cfg(not(unix))]
+        std::thread::sleep(length);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    use std::{cell::Cell, collections::VecDeque, net::TcpListener, thread};
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// What a step comes to, and how long it takes.
+    #[derive(Clone, Copy, Debug)]
+    enum Does {
+        Attempt(u32, Result<u8, ErrorKind>),
+        Wait(u32, Result<bool, ErrorKind>),
+        /// How much was asked for, and how much came of it.
+        Pause(u32, u32),
+        /// The process does not run for a while.
+        Gap(u32),
+    }
+    use Does::{Attempt, Gap, Pause, Wait};
+
+    struct Script<'a> {
+        now: &'a Cell<Instant>,
+        steps: &'a mut VecDeque<Does>,
+        limits: &'a mut Vec<Duration>,
+    }
+    impl Script<'_> {
+        fn next(&mut self) -> Does {
+            loop {
+                match self.steps.pop_front().expect("one step too many") {
+                    Gap(length) => self.pass(length),
+                    step => return step,
+                }
+            }
+        }
+        fn pass(&self, length: u32) {
+            self.now.set(self.now.get() + MS * length);
+        }
+    }
+    impl Steps<u8> for Script<'_> {
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+        fn attempt(&mut self) -> io::Result<u8> {
+            let step = self.next();
+            let Attempt(length, result) = step else {
+                panic!("an attempt in place of {step:?}")
+            };
+            self.pass(length);
+            result.map_err(io::Error::from)
+        }
+        fn wait(&mut self, limit: Duration) -> io::Result<bool> {
+            let step = self.next();
+            let Wait(length, result) = step else {
+                panic!("a wait in place of {step:?}")
+            };
+            self.limits.push(limit);
+            self.pass(length);
+            result.map_err(io::Error::from)
+        }
+        fn pause(&mut self, limit: Duration) {
+            let step = self.next();
+            let Pause(asked, length) = step else {
+                panic!("a pause in place of {step:?}")
+            };
+            assert_eq!(limit, MS * asked);
+            self.pass(length);
+        }
+    }
+
+    const NOT_NOW: Does = Attempt(0, Err(WouldBlock));
+
+    /// The result and the limits of the waits, in milliseconds. Every step is used.
+    fn run(timeout: u32, look_again: bool, steps: &[Does]) -> (Result<u8, ErrorKind>, Vec<u128>) {
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let mut steps = steps.iter().copied().collect();
+        let mut limits = Vec::new();
+        let script = Script {
+            now: &now,
+            steps: &mut steps,
+            limits: &mut limits,
+        };
+        let end = Deadline::after(start, MS * timeout);
+        let result = complete(script, end, look_again).map_err(|error| error.kind());
+        assert!(steps.is_empty(), "left over: {steps:?}");
+        (result, limits.iter().map(Duration::as_millis).collect())
+    }
+
+    /// Each wait gets what is left of the one timeout.
+    #[test]
+    fn interruptions_do_not_start_the_time_over() {
+        let interrupted = Wait(30, Err(Interrupted));
+        let steps = [
+            NOT_NOW,
+            interrupted,
+            NOT_NOW,
+            interrupted,
+            NOT_NOW,
+            interrupted,
+            NOT_NOW,
+            interrupted,
+            NOT_NOW,
+        ];
+        assert_eq!(
+            run(100, true, &steps),
+            (Err(WouldBlock), vec![100, 70, 40, 10])
+        );
+        // An attempt that was cut short says nothing, also with no time at all.
+        let cut = Attempt(1, Err(Interrupted));
+        assert_eq!(run(0, true, &[cut, cut, NOT_NOW]).0, Err(WouldBlock));
+        assert_eq!(run(0, true, &[cut, cut, Attempt(0, Ok(1))]).0, Ok(1));
+    }
+
+    /// The process can be stopped before, in and after every step. What came by the
+    /// time it goes on is found, and if nothing did there is no new wait.
+    #[test]
+    fn input_that_came_while_the_process_was_stopped_is_not_silence() {
+        let found = Attempt(0, Ok(7));
+        for last in [found, NOT_NOW] {
+            let expected = match last {
+                Attempt(_, result) => result,
+                step => panic!("{step:?}"),
+            };
+            for steps in [
+                vec![Attempt(5000, Err(WouldBlock)), last],
+                vec![NOT_NOW, Wait(5000, Err(Interrupted)), last],
+                vec![NOT_NOW, Wait(5000, Ok(false)), last],
+            ] {
+                assert_eq!(run(100, true, &steps).0, expected, "{steps:?}");
+            }
+        }
+        // It was stopped behind the last look but one.
+        let steps = [NOT_NOW, Wait(99, Ok(false)), Gap(1), NOT_NOW, found];
+        assert_eq!(run(100, true, &steps).0, Ok(7));
+    }
+
+    #[test]
+    fn a_write_by_a_deadline_is_not_begun_after_it() {
+        let steps = [NOT_NOW, Wait(5000, Ok(true))];
+        assert_eq!(run(100, false, &steps).0, Err(WouldBlock));
+        assert_eq!(run(0, false, &[]).0, Err(WouldBlock));
+        // Not even if the first attempt came to nothing.
+        let steps = [Attempt(101, Err(Interrupted))];
+        assert_eq!(run(100, false, &steps).0, Err(WouldBlock));
+        // What was begun in time counts, however late it ends.
+        assert_eq!(run(100, false, &[Attempt(5000, Ok(3))]).0, Ok(3));
+    }
+
+    #[test]
+    fn readiness_that_leads_nowhere_does_not_spin() {
+        let lie = Wait(0, Ok(true));
+        let steps = [
+            NOT_NOW,
+            lie,
+            NOT_NOW,
+            lie,
+            NOT_NOW,
+            Pause(10, 10),
+            lie,
+            NOT_NOW,
+            // A signal ends a pause too.
+            Pause(10, 1),
+            // The system is short of memory.
+            Wait(0, Err(WouldBlock)),
+            NOT_NOW,
+            Pause(10, 10),
+            // Now it did wait.
+            Wait(20, Ok(true)),
+            NOT_NOW,
+            lie,
+            NOT_NOW,
+            Wait(59, Ok(false)),
+            NOT_NOW,
+        ];
+        assert_eq!(
+            run(100, true, &steps),
+            (Err(WouldBlock), vec![100, 100, 90, 89, 79, 59, 59])
+        );
+    }
+
+    #[test]
+    fn a_pause_ends_with_the_time() {
+        let lie = Wait(0, Ok(true));
+        let steps = [NOT_NOW, lie, NOT_NOW, lie, NOT_NOW, Pause(4, 4), NOT_NOW];
+        assert_eq!(run(4, true, &steps), (Err(WouldBlock), vec![4, 4]));
+    }
+
+    #[test]
+    fn only_the_system_can_say_that_the_connection_is_lost() {
+        let lost = Attempt(0, Err(TimedOut));
+        assert_eq!(run(100, true, &[lost]).0, Err(ErrorKind::ConnectionAborted));
+    }
+
+    fn pair() -> (TimedSocket, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (
+            TimedSocket::new(near).unwrap(),
+            listener.accept().unwrap().0,
+        )
+    }
+
+    #[test]
+    fn a_socket_goes_on_after_every_timeout() {
+        let (mut near, mut far) = pair();
+        near.set_read_timeout(Some(MS * 20));
+        near.set_write_timeout(Some(MS * 20));
+        for _ in 0..2 {
+            let start = Instant::now();
+            let error = near.read(&mut [0]).unwrap_err();
+            assert_eq!(error.kind(), WouldBlock);
+            assert!(start.elapsed() >= MS * 20);
+        }
+        // Until the peer has no room, and then every byte once and in order.
+        let data: Vec<u8> = (0..=250).cycle().take(1 << 20).collect();
+        let mut sent = 0;
+        let (error, took) = loop {
+            let start = Instant::now();
+            match near.write(&data[sent % data.len()..]) {
+                Ok(n) => sent += n,
+                Err(error) => break (error, start.elapsed()),
+            }
+        };
+        assert_eq!(error.kind(), WouldBlock);
+        assert!(took >= MS * 20, "{took:?}");
+        let reader = thread::spawn(move || {
+            let mut all = Vec::new();
+            far.read_to_end(&mut all).unwrap();
+            all
+        });
+        near.set_write_timeout(None);
+        near.write_all(b"the end").unwrap();
+        near.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
+        let all = reader.join().unwrap();
+        assert_eq!(all.len(), sent + 7);
+        assert!(
+            all[..sent]
+                .chunks(data.len())
+                .all(|part| data.starts_with(part))
+        );
+        assert_eq!(&all[sent..], b"the end");
+    }
+
+    #[test]
+    fn shutting_a_clone_down_ends_a_wait() {
+        let (mut near, _far) = pair();
+        let clone = near.get_ref().try_clone().unwrap();
+        let waiting = thread::spawn(move || near.read(&mut [0]));
+        thread::sleep(MS * 20);
+        clone.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(waiting.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_timeouts_of_the_socket_are_taken_over_and_left_alone() {
+        let (near, _far) = pair();
+        let socket = near.into_inner().unwrap();
+        let [read, write] = [Some(MS * 40), Some(MS * 80)];
+        socket.set_read_timeout(read).unwrap();
+        socket.set_write_timeout(write).unwrap();
+        set_socket_linger(&socket, Some(Duration::from_secs(3))).unwrap();
+        let mut near = TimedSocket::new(socket).unwrap();
+        assert_eq!([near.read_timeout(), near.write_timeout()], [read, write]);
+        near.set_read_timeout(None);
+        near.set_write_timeout(Some(Duration::ZERO));
+        assert_eq!(near.read(&mut []).unwrap(), 0);
+        assert_eq!(near.write(&[]).unwrap(), 0);
+        let socket = near.into_inner().unwrap();
+        assert_eq!(socket.timeouts().unwrap(), [read, write]);
+        assert_eq!(socket_linger(&socket).unwrap(), None);
+        // It is a reset, which waits for nobody.
+        set_socket_linger(&socket, Some(Duration::ZERO)).unwrap();
+        let near = TimedSocket::new(socket).unwrap();
+        assert_eq!(socket_linger(near.get_ref()).unwrap(), Some(Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_keeps_the_time_too() {
+        let (near, mut far) = UnixStream::pair().unwrap();
+        let mut near = TimedSocket::new(near).unwrap();
+        near.set_read_timeout(Some(Duration::ZERO));
+        assert_eq!(near.read(&mut [0]).unwrap_err().kind(), WouldBlock);
+        far.write_all(b"x").unwrap();
+        assert_eq!(near.read(&mut [0]).unwrap(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_that_is_shut_down_ends_a_wait_for_room() {
+        use std::net::Shutdown;
+        // On macOS the peer's end of reading says nothing to whoever writes.
+        for by_the_peer in [false, true]
+            .into_iter()
+            .take(if cfg!(target_os = "linux") { 2 } else { 1 })
+        {
+            let (near, far) = UnixStream::pair().unwrap();
+            let clone = near.try_clone().unwrap();
+            let mut near = TimedSocket::new(near).unwrap();
+            near.set_write_timeout(Some(Duration::from_secs(20)));
+            let waiting = thread::spawn(move || io::copy(&mut io::repeat(0), &mut near));
+            thread::sleep(MS * 50);
+            if by_the_peer {
+                far.shutdown(Shutdown::Read).unwrap();
+            } else {
+                clone.shutdown(Shutdown::Write).unwrap();
+            }
+            let error = waiting.join().unwrap().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        }
+    }
+}

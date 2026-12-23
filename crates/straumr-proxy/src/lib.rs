@@ -68,6 +68,8 @@ pub use straumr_http::socket::DialError;
 pub use straumr_http::{Clock, Cutoff, Sleep, SystemClock};
 /// What an [`Error::Socks`] says, by the version of the protocol.
 pub use straumr_http::{Socks4Reply, Socks5Reply, SocksReply};
+/// What a [`BlockingTunnel`] is made of, and for a socket of your own under [`drive`].
+pub use straumr_time::TimedSocket;
 pub use straumr_tls;
 pub use url::Url;
 

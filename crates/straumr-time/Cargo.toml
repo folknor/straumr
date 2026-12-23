@@ -15,8 +15,11 @@ all-features = true
 [features]
 # `TokioClock`, the time of a Tokio runtime.
 tokio = ["dep:tokio"]
+# `TimedSocket`, a socket for blocking code whose timeouts hold.
+socket = ["dep:rustix"]
 
 [dependencies]
+rustix = { workspace = true, optional = true, features = ["event", "net"] }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 
 [dev-dependencies]

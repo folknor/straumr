@@ -30,7 +30,7 @@ system-trust = ["straumr-http?/system-trust"]
 [dependencies]
 straumr-tls.workspace = true
 straumr-diagnostics.workspace = true
-straumr-time.workspace = true
+straumr-time = { workspace = true, features = ["socket"] }
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-http = { workspace = true, optional = true, features = ["blocking", "high-level-client"] }
 futures-lite = { workspace = true, optional = true }

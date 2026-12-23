@@ -57,6 +57,8 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation
 
 [dev-dependencies]
 straumr-test-support.workspace = true
+# For the README.
+straumr-time = { workspace = true, features = ["socket"] }
 tokio = { workspace = true, features = ["io-util", "rt", "time"]}
 serde_json.workspace = true
 # json loads serde_json, whose impls for integers and strings break inference

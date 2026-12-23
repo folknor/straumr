@@ -300,10 +300,14 @@ bifrost needs none of these to compile.
 - straumr-sftp: `PipeOp::ShutdownInput`. As an `io::Error`, a local `Interrupted` or `WouldBlock` is
   `Other`.
 - straumr-time: `poll_stream` and `ended_by`, the timeout behind an error that `over` has made.
+- straumr-time, feature `socket`: `TimedSocket`, a `TcpStream` or `UnixStream` for blocking code
+  whose timeouts hold whatever signals come. A `BlockingTunnel` consists of it: its timeouts are
+  set with `set_read_timeout` and `set_write_timeout` of its own, `socket()` gives a `&TimedSocket`
+  and `into_tcp()` a `TimedSocket`. `straumr_ws::blocking::accept_until` and `connect_until`
+  replace `accept_tcp_until` and `connect_tcp_until`, and take and return one.
 - A connection that the system has given up is `ConnectionAborted`, where it was `TimedOut`, from an
   asynchronous `TlsStream`, the sockets of straumr-http, a `Tunnel` and a `BlockingTunnel`, and the
-  openings of a WebSocket. On Windows a blocking read cannot tell it from a timeout of the
-  socket's own. `transport_error` and `ended_by` find the timeout.
+  openings of a WebSocket. `transport_error` and `ended_by` find the timeout.
 - `Debug` shows lengths in place of contents for the `Message`, `Event` and `CloseFrame` of
   straumr-ws, for big integers and for SFTP data. A failed `assert_eq!` on them shows no more.
 - `InvalidLimit` of straumr-http-core and `SspiFailure` of straumr-proxy are non-exhaustive.

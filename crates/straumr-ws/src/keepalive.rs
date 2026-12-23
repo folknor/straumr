@@ -143,7 +143,8 @@ impl Keepalive {
     }
 
     /// Fail the connection when no byte has arrived for `timeout`. Set it
-    /// above the ping interval plus a round trip.
+    /// above the ping interval plus a round trip. In the blocking driver a Ping can be late
+    /// by the read timeout of the stream, so add that.
     ///
     /// It measures what was received, not whether a Ping was answered. The
     /// drivers judge it when a read finds nothing: a caller that stayed away

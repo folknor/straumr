@@ -74,8 +74,16 @@ further. Any other failure of the transport is the end of that direction. A
 original as its source: `straumr_time::over` does that, and `ended_by` finds the original
 again. `TlsStream` does the same with what its transport says to a write, a flush or a
 close, and there `transport_error` finds it. A read that can be made again gives
-`WouldBlock` or `TimedOut`. `Interrupted` is dealt with inside. An answer to one call alone
+`WouldBlock` or `TimedOut`. An answer to one call alone
 ends nothing: the rustdoc of `TlsStream` names the two it has.
+
+`Interrupted` is dealt with inside, by making the call again at once. So whoever has the
+timeout has to keep it across interruptions, and a driver over somebody else's stream
+cannot. A `TcpStream` does not either. `straumr_time::TimedSocket` does, for sockets under
+blocking code: one call has its timeout once. A read says `WouldBlock` only after a look at
+the socket that began when the time was up, since the process can have been stopped meanwhile,
+and what came by then is no silence. Whatever timeout the system reports of such a socket is the
+end of the connection, as with one that is polled.
 
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of

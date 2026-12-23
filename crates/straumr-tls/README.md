@@ -11,13 +11,16 @@ a source. An explicit
 
 ```rust,no_run
 use straumr_tls::{TlsStream, tls::{ClientConfig, ClientPolicy, Connection, RootCertStore}};
-use std::{io::Write, net::TcpStream};
+use straumr_time::TimedSocket;
+use std::{io::Write, net::TcpStream, time::Duration};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let roots = RootCertStore::configured()?;
     let config = ClientConfig::builder(ClientPolicy::public()).roots(roots)
         .server_name("example.com").alpn(vec![b"http/1.1".to_vec()]).build()?;
-    let tcp = TcpStream::connect("example.com:443")?;
+    let mut tcp = TimedSocket::new(TcpStream::connect("example.com:443")?)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(30)));
+    tcp.set_write_timeout(Some(Duration::from_secs(30)));
     let mut tls = TlsStream::new(tcp, Connection::client(&config)?)?;
     tls.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")?;
     std::io::copy(&mut tls, &mut std::io::stdout())?;
@@ -25,6 +28,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+The stream takes any `Read + Write`. `TimedSocket` comes with
+`straumr-time = { version = "0.0.1", features = ["socket"] }`. With a bare `TcpStream`
+signals can put a timeout off for ever, and on Windows one that has passed is the end of the
+socket.
 
 Use `RootCertStore::add_der` or `add_pem` for a private CA. For a server,
 make a `tls::Identity` of a leaf-first DER chain and a `tls::SigningKey`, hand it to

@@ -25,4 +25,6 @@ always from the same clock, and between parts that are known to share one.
 
 `Clock` is implemented by the drivers, and by applications that want a time of
 their own. The one clock here is `TokioClock`, with the feature `tokio`.
-Without it the crate has no dependencies.
+With the feature `socket` there is `TimedSocket`, a `TcpStream` or `UnixStream` for
+blocking code. Its timeouts hold whatever signals come, and it is still good after one.
+Without these two features the crate has no dependencies.

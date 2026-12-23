@@ -63,11 +63,14 @@ use straumr_proxy::{ProxyConnector, Target};
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let target = Target::new("imap", "mail.example.com", 143)?;
-let stream = ProxyConnector::default().connect_blocking(&target)?;
-# drop(stream);
+let mut stream = ProxyConnector::default().connect_blocking(&target)?;
+stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
 # Ok(())
 # }
 ```
+
+Its timeouts, off at first, are `set_read_timeout` and `set_write_timeout`. They hold
+whatever signals the process gets.
 
 `connect` gives the same as an async stream for any executor. With the
 `tokio` feature `connect_tokio` uses the sockets of the runtime.
@@ -375,8 +378,8 @@ marked that this host has no route to. A direct route is used only where the lis
 of routes has one.
 
 The handshake itself is `Handshake`, which does no IO. `drive` runs it on a
-stream of your own. A caller driving it directly must send the current
-request before supplying reply bytes, flush when `Step::Flush` says so, call
+stream of your own. If that is a socket with timeouts, make it a `TimedSocket`. A caller
+driving the handshake directly must send the current request before supplying reply bytes, flush when `Step::Flush` says so, call
 `log_in` for `Step::Login`, and respect the maximum in
 `Step::Receive`. A handshake error is terminal (`Step::Failed`). `drive` gives
 `Error::NotReady` if the stream's own time limit for a read ran out or a non-blocking

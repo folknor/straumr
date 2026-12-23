@@ -156,6 +156,11 @@ impl<S: Read + Write> Line for Plain<&mut S> {
 /// this one stopped. A write or flush says so with `WouldBlock` alone, as a
 /// [`TlsStream`](straumr_tls::TlsStream) does, and its `output_owed` tells whether it
 /// waits to write while it is read from. Every other error ends the handshake.
+///
+/// A call that is interrupted is made again at once, so the stream has to keep the time
+/// across that. A `TcpStream` with timeouts does not: signals that come more often put
+/// them off for ever. Hand over a [`TimedSocket`](crate::TimedSocket) in its place, which
+/// is the tunnel afterwards.
 pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<Progress> {
     match poll_drive(handshake, &mut Plain(io)) {
         Poll::Ready(result) => result,
