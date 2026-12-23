@@ -660,7 +660,7 @@ fn transport(row: &Row) -> TransportConfig {
         tcp: straumr_server::TcpOptions {
             // The kernel takes neither as it is.
             user_timeout_floor: row.budgets.map(|_| Duration::from_nanos(1)),
-            keepalive: row.budgets.filter(|all| *all == Duration::MAX),
+            keepalive: row.budgets,
         },
         ..TransportConfig::default()
     }

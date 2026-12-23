@@ -335,7 +335,9 @@ impl Acceptor {
 
     /// Serve with a policy and settings of your own, such as `ClientAuth`. The identity is
     /// that of `config`. `config` may name no ALPN protocol but `http/1.1`, and no signer
-    /// outside of this process.
+    /// outside of this process, which a handshake on a thread would wait for past its
+    /// deadline. One [in this process](straumr_tls::tls::HandshakeSigner::is_local), such as a
+    /// [`LocalSigner`](straumr_tls::tls::LocalSigner), is taken.
     pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
         Ok(Self(Arc::new(RwLock::new(prepare(config)?))))
     }
@@ -391,7 +393,11 @@ impl Acceptor {
 }
 
 fn prepare(config: &ServerConfig) -> io::Result<Arc<ServerConfig>> {
-    // Waiting for an external signer has no deadline and no async driver.
+    // An acceptor serves the listeners on threads as well as those on Tokio.
+    // A handshake on a thread waits for a signer outside of this process
+    // without a look at its deadline or at a stop, and would keep the slot for
+    // as long as that takes. A key that is signed for by hand has nobody here
+    // to do so. A signer that says it is local is never waited for.
     if config.identity().is_external() {
         return Err(invalid("external signers are not supported"));
     }
@@ -502,7 +508,8 @@ mod tests {
         Acceptor::new(p256()).unwrap();
     }
 
-    /// Whoever would have to be asked for the signature, no listener can wait for it.
+    /// Whoever would have to be asked for the signature, no listener on threads can wait
+    /// for it within its time.
     #[test]
     fn an_external_key_is_refused() {
         let identity = tls::Identity::from(Identity::self_signed(&["localhost"]).unwrap());

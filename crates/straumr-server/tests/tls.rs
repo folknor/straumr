@@ -395,6 +395,38 @@ fn a_private_acceptor_serves_private_clients() {
     }
 }
 
+/// A signer in this process is never waited for, so every listener takes one. TLS 1.2 has
+/// no way to ask it.
+#[test]
+fn a_local_signer_serves_every_listener() {
+    use straumr_tls::{
+        tls::LocalSigner,
+        x509::{Certificate, Time, Validity},
+    };
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2044, 1, 1, 0, 0, 0),
+    );
+    let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+    let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
+    let signer = LocalSigner::new(SigningKey::Ecdsa(key));
+    let own = straumr_tls::tls::Identity::with_signer(
+        vec![leaf.to_der().to_vec()],
+        std::sync::Arc::new(signer),
+    )
+    .unwrap();
+    let config = ServerConfig::builder(ServerPolicy::public(), own)
+        .build()
+        .unwrap();
+    for kind in ALL {
+        let server = start(kind, Acceptor::with_config(&config).unwrap(), TIME, 8);
+        let out = ask(&mut connect(server.addr, trust(&id)).unwrap());
+        assert!(out.ends_with(&format!("{TLSv1_3:?}")), "{kind:?}: {out}");
+        assert!(connect(server.addr, trust_under(only(TLSv1_2), &id)).is_err());
+        server.finish();
+    }
+}
+
 #[test]
 fn swap_affects_only_later_handshakes() {
     for kind in ALL {

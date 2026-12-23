@@ -247,8 +247,13 @@ async fn bounded<T>(
     Ok(done)
 }
 
+/// Wait for a stop. Once the sender is gone there is nobody left to ask for
+/// one, and taking that for a stop would end a request that is on its way.
 async fn stopped(stop: &mut watch::Receiver<bool>) {
-    drop(stop.wait_for(|v| *v).await);
+    let abandoned = stop.wait_for(|v| *v).await.is_err();
+    if abandoned {
+        std::future::pending::<()>().await;
+    }
 }
 // Record EOF even if the deadline expires just as the read returns.
 // Closing must not ask the stream for more input then.
@@ -1012,4 +1017,45 @@ async fn lingering_never_reads_past_eof() {
     assert!(upgrade.is_none());
     drop(upgrade);
     assert!(response.starts_with(b"HTTP/1.1 400 "));
+}
+
+/// The caller of `serve_connection` may have dropped its sender long ago. Only
+/// a value it has sent is a stop.
+#[cfg(test)]
+#[tokio::test]
+async fn a_shutdown_sender_that_is_gone_is_no_stop() {
+    use tokio::io::duplex;
+    const TIME: Duration = Duration::from_secs(5);
+    for stop in [false, true] {
+        let (sender, shutdown) = watch::channel(stop);
+        drop(sender);
+        let info = ContextInfo {
+            shutdown: Some(shutdown),
+            ..ContextInfo::default()
+        };
+        let (stream, mut peer) = duplex(4096);
+        let app = App::default();
+        let served = serve_connection(stream, &app, Config::default(), info, EventSink::default());
+        let client = async move {
+            let mut response = Vec::new();
+            if !stop {
+                // In two parts, so that the driver waits with half a head.
+                peer.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+                tokio::task::yield_now().await;
+                peer.write_all(b"Host: a\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            peer.read_to_end(&mut response).await.unwrap();
+            response
+        };
+        let both = async { tokio::join!(served, client) };
+        let (served, response) = timeout(TIME, both).await.expect("it goes on");
+        assert!(served.unwrap().is_none());
+        if stop {
+            assert!(response.is_empty());
+        } else {
+            assert!(response.starts_with(b"HTTP/1.1 404 "));
+        }
+    }
 }

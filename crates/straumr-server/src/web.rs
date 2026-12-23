@@ -87,6 +87,9 @@ pub struct ContextInfo {
     /// [`blocking::Server`] it counts the listeners in the order they were
     /// added, from zero. Tokio numbers them from `Server::listener`.
     pub listener: usize,
+    /// True once the server stops. Set by the Tokio listeners, and by the
+    /// caller of `runtime::serve_connection` that wants to stop it. A channel
+    /// whose sender is gone without having sent that stops nothing.
     #[cfg(feature = "tokio")]
     pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     /// Set by [`blocking::Server`].

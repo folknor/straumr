@@ -258,9 +258,10 @@ impl Default for HeadTimeouts {
 pub struct TcpOptions {
     /// Enable keepalive after this much idle time. `None` and
     /// [`Duration::MAX`] keep the socket default. Rounded up to a positive
-    /// whole second on Unix or millisecond on Windows. A time the kernel
-    /// refuses fails connection setup. The interval between probes is the
-    /// system default on Unix and one second on Windows.
+    /// whole second on Unix or millisecond on Windows, and down to 32767
+    /// seconds, a little over nine hours, since Linux takes no more. The
+    /// interval between probes is the system default on Unix and one second
+    /// on Windows.
     pub keepalive: Option<Duration>,
     /// On Linux, bound unacknowledged data using the larger of this floor
     /// and the HTTP write timeout, or 24 days, the longest the kernel takes,
@@ -288,7 +289,11 @@ impl TcpOptions {
             } else {
                 Duration::from_secs(1)
             };
-            let keepalive = socket2::TcpKeepalive::new().with_time(socket_timer(idle, tick));
+            // Linux refuses more, and then every connection would fail over a
+            // setting. A probe that comes sooner does no harm.
+            const LONGEST: Duration = Duration::from_secs(32_767);
+            let idle = socket_timer(idle, tick).min(LONGEST);
+            let keepalive = socket2::TcpKeepalive::new().with_time(idle);
             // Windows takes the time and the interval between probes together,
             // and socket2 gives zero for one that is not named. Without a pause
             // between the probes a distant peer's answer to the first can come
@@ -359,11 +364,20 @@ fn tcp_timers_take_every_budget() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
-fn tcp_keepalive_never_rounds_down() {
+fn tcp_keepalive_rounds_up_to_what_the_kernel_takes() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let socket = socket2::SockRef::from(&stream);
-    for (millis, seconds) in [(0, 1), (1, 1), (1000, 1), (1001, 2)] {
+    for (millis, seconds) in [
+        (0, 1),
+        (1, 1),
+        (1000, 1),
+        (1001, 2),
+        (32_766_001, 32_767),
+        (32_767_000, 32_767),
+        (32_767_001, 32_767),
+        (u64::MAX, 32_767),
+    ] {
         TcpOptions {
             keepalive: Some(Duration::from_millis(millis)),
             ..TcpOptions::default()
