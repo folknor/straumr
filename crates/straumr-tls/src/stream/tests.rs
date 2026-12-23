@@ -1128,6 +1128,8 @@ mod sides {
         tasks.woken();
         assert!(tasks.write(&mut s, b"x").is_ready());
         assert!(tasks.woken().0);
+        assert!(tasks.read(&mut s).is_pending());
+        assert!(tasks.woken().0);
         assert_eq!(failed(tasks.read(&mut s)), ErrorKind::ConnectionAborted);
 
         // A record that no key can open, while the writer waits for room.
@@ -1274,6 +1276,13 @@ mod sides {
             assert!(tasks.write(&mut s, b"x").is_ready());
             assert!(tasks.woken().0);
             assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+            if expected == Err((ErrorKind::BrokenPipe, false))
+                && !s.get_ref().ended
+                && s.get_ref().silence == ErrorKind::WouldBlock
+            {
+                assert!(tasks.read(&mut s).is_pending());
+                assert!(tasks.woken().0);
+            }
             for _ in 0..2 {
                 let Poll::Ready(last) = tasks.read(&mut s) else {
                     panic!("it waits")
@@ -1299,11 +1308,32 @@ mod sides {
     }
 
     #[test]
+    fn a_pending_read_after_a_failed_write_can_still_find_an_alert() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        s.get_mut().full = ErrorKind::BrokenPipe;
+        room(&mut s, 0);
+        assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+        assert!(tasks.read(&mut s).is_pending());
+        assert!(tasks.woken().0);
+        let alert = crate::tls::AlertDescription::CertificateRequired;
+        s.get_mut().peer.abort_with_alert(alert).unwrap();
+        s.get_mut().collect();
+        for _ in 0..2 {
+            let Poll::Ready(Err(e)) = tasks.read(&mut s) else {
+                panic!("missing alert")
+            };
+            assert_eq!(Error::of(&e), Some(&Error::AlertReceived(alert)));
+        }
+    }
+
+    #[test]
     fn an_async_read_that_failed_stays_failed() {
         let (tasks, mut s) = (Tasks::new(), open(TLS13));
         s.get_mut().full = ErrorKind::BrokenPipe;
         room(&mut s, 0);
         assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+        assert!(tasks.read(&mut s).is_pending());
+        assert!(tasks.woken().0);
         assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
         let reads = s.get_ref().reads;
         s.get_mut().peer.close().unwrap();

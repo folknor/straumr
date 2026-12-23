@@ -72,7 +72,8 @@
 //! read may never leave, and the deadline ends the wait for it.
 //!
 //! A stream that cannot be written may still hold what the peer said, and why
-//! it left: receiving returns what can be read at once, and then the failure.
+//! it left. Receiving gives the reactor one more turn on the first pending
+//! read after a write failure, then reports the failure after any ready input.
 //!
 //! If the stream or the clock panics, the panic goes on in the call that ran into
 //! it, and the connection is over. The other half is woken and gets an
@@ -425,6 +426,7 @@ struct Core<S> {
     /// The stream says that it is shut down: the peer closed first. TLS can
     /// mean its goodbye by that, and then its flush says so too.
     shut_already: bool,
+    retried_read: bool,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
     panicked: bool,
     clock: Arc<dyn Clock>,
@@ -591,6 +593,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             Poll::Ready(Ok(())) => ReadFeedback::Bytes(n),
             Poll::Ready(Err(e)) => ReadFeedback::Failed(e),
             Poll::Pending if again => ReadFeedback::Yielded,
+            Poll::Pending if !self.retried_read && self.driver.write_failure().is_some() => {
+                // The write can fail before the reactor learns of a Close
+                // already in the socket. Do not wait for a socket wake.
+                self.retried_read = true;
+                if std::pin::pin!(::tokio::task::yield_now())
+                    .poll(turn.cx)
+                    .is_pending()
+                {
+                    ReadFeedback::Yielded
+                } else {
+                    ReadFeedback::Pending
+                }
+            }
             Poll::Pending => ReadFeedback::Pending,
         }
     }
@@ -1100,6 +1115,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 stream,
                 driver: Driver::new(connection, leftover),
                 shut_already: false,
+                retried_read: false,
                 panicked: false,
                 start: clock.now(),
                 clock,

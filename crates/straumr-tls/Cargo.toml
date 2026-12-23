@@ -39,7 +39,7 @@ futures-io = ["dep:futures-io"]
 
 [dependencies]
 straumr-diagnostics.workspace = true
-tokio = { workspace = true, optional = true, features = ["io-util"]}
+tokio = { workspace = true, optional = true, features = ["io-util", "rt"]}
 futures-io = { workspace = true, optional = true}
 icu_normalizer.workspace = true
 icu_properties.workspace = true

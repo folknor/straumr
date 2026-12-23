@@ -237,7 +237,7 @@ impl Driver {
         true
     }
 
-    fn write_failure(&self) -> Option<Error> {
+    pub(crate) fn write_failure(&self) -> Option<Error> {
         match &self.abandoned {
             Some(why @ Abandoned::Write(_)) => Some(why.error()),
             _ => None,
@@ -297,6 +297,10 @@ impl Driver {
         self.conn.start_ending(now);
         // budget: fixed: one error
         self.abandoned = Some(Abandoned::Write(Arc::new(over(e))));
+        // A quiet read before the write cannot settle what came with its failure.
+        if !turn.blocking && turn.quiet() {
+            turn.read = None;
+        }
         if self.conn.state() == State::Closed {
             self.conn.give_up(GiveUp::Transport);
         }

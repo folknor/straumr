@@ -1608,14 +1608,35 @@ async fn test_async_failed_send_does_not_hide_the_peers_close() {
     assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
     assert!(ws.recv().await.is_none());
 
-    // With nothing there, the failure is the answer, at once.
+    // With nothing there, exactly one reactor turn precedes the failure.
     let stream = Eager::default();
     stream.set(|s| s.fail_write = true);
     let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
     assert!(matches!(ws.send("x").await, Err(Error::Io(_))));
+    assert!(once(pin!(ws.recv())).await.is_pending());
     let failed = once(pin!(ws.recv())).await;
     assert!(matches!(failed, Poll::Ready(Some(Err(Error::Io(_))))));
     assert!(ws.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn failed_send_finds_a_close_before_the_reactor_does() {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut peer = listener.accept().unwrap().0;
+    peer.write_all(&client_frame(0x8, true, &close_payload(1000, "")))
+        .unwrap();
+    assert_ne!(socket.peek(&mut [0]).unwrap(), 0);
+    socket.set_nonblocking(true).unwrap();
+    let (reader, _writer) = tokio::io::split(TcpStream::from_std(socket).unwrap());
+    let (writer, other) = duplex(1);
+    drop(other);
+    let stream = tokio::io::join(reader, writer);
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    assert!(matches!(ws.send("x").await, Err(Error::Io(_))));
+    assert_eq!(next(&mut ws).await, normal());
+    assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
 }
 
 /// tokio makes a stream say "not now" when the task has used its share of the

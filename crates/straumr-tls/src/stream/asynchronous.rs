@@ -104,6 +104,8 @@ pub(super) struct Waiting {
     waiters: [Option<Waiter>; 2],
     /// Output left during the poll that is running.
     moved: bool,
+    /// A pending read after lost output has already given the reactor a turn.
+    retried: bool,
 }
 
 struct Waiter {
@@ -473,8 +475,22 @@ impl<S> TlsStream<S> {
         let mut storage = [0; DRIVER_READ_CHUNK];
         let size = self.read_size();
         let result = match read_some::<S, W>(&mut self.io, cx, &mut storage[..size]) {
-            // Nothing is waited for once the output is lost.
             Poll::Pending => {
+                // A failed write can beat the reactor's notice of the peer's
+                // last input. Retry once without waiting for a socket wake.
+                // Even futures-io can have a Tokio socket underneath it.
+                if self.lost_output().is_some() && !self.waiting.retried {
+                    self.waiting.retried = true;
+                    #[cfg(feature = "tokio")]
+                    if core::pin::pin!(tokio::task::yield_now())
+                        .poll(cx)
+                        .is_pending()
+                    {
+                        return Poll::Pending;
+                    }
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 self.no_input_ready()?;
                 return Poll::Pending;
             }

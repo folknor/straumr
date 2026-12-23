@@ -140,9 +140,7 @@ pub(crate) async fn drive_client(
                 return Err(e.into());
             }
             // The write heard of the end from the system, most likely before
-            // the reactor did. This comes back once the reactor was polled. It
-            // cannot wait for a first read that is pending instead: TLS that
-            // finds no input after a failed write has failed for good.
+            // the reactor did. Give it a turn before checking for a reply.
             #[cfg(feature = "tokio")]
             if io.on_tokio() {
                 ::tokio::task::yield_now().await;
