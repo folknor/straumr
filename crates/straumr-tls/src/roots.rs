@@ -119,8 +119,9 @@ impl RootCertStore {
     ///    directory is not read twice.
     ///
     /// A certificate found twice is added once. A file that cannot be read
-    /// and a certificate that does not parse or is refused as an anchor are
-    /// skipped and listed in the report. An unreadable bundle named by
+    /// and each occurrence of a certificate that does not parse or is refused
+    /// as an anchor are skipped and listed in the report. A missing PEM footer
+    /// does not hide the next block. An unreadable bundle named by
     /// `SSL_CERT_FILE` or directory named by `SSL_CERT_DIR` aborts the load.
     ///
     /// On macOS this reads the bundle file the system ships, not the trust
@@ -268,8 +269,8 @@ pub enum RootsError {
     },
     /// There is neither a bundle nor a directory of roots.
     NotInstalled,
-    /// What there is gives no usable root. This is what was wrong with the first
-    /// thing left out, if anything was: a source that cannot be read among them.
+    /// No usable root. Reports the first read failure, or the first other
+    /// reason for skipping an entry if all reads succeeded.
     Unusable(Option<SkipReason>),
 }
 
@@ -336,7 +337,12 @@ impl NativeRoots {
         } else if self.sources.is_empty() && self.skipped.is_empty() {
             RootsError::NotInstalled
         } else {
-            RootsError::Unusable(self.skipped.into_iter().next().map(|s| s.reason))
+            let reason = self
+                .skipped
+                .into_iter()
+                .map(|s| s.reason)
+                .min_by_key(|reason| !matches!(reason, SkipReason::Io(_)));
+            RootsError::Unusable(reason)
         };
         Err(std::io::Error::new(error.kind(), error))
     }
@@ -347,7 +353,7 @@ mod native {
     use super::{NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Skipped};
     use alloc::{sync::Arc, vec::Vec};
     use std::{
-        collections::HashSet,
+        collections::HashMap,
         ffi::OsString,
         io::ErrorKind,
         path::{Path, PathBuf},
@@ -445,7 +451,7 @@ mod native {
     pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
         let mut out = NativeRoots::default();
         let mut staged = store.clone();
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::new();
         let skip = |out: &mut NativeRoots, path: &Path, reason: SkipReason| {
             out.skipped.push(Skipped {
                 path: path.to_path_buf(),
@@ -546,7 +552,7 @@ mod native {
     /// Every PEM certificate in a file, or the file as one DER certificate.
     fn add_file(
         store: &mut RootCertStore,
-        seen: &mut HashSet<[u8; 32]>,
+        seen: &mut HashMap<[u8; 32], Result<(), crate::tls::StoreError>>,
         out: &mut NativeRoots,
         path: &Path,
         bytes: &[u8],
@@ -559,12 +565,15 @@ mod native {
             });
         };
         let mut loaded = 0;
-        let mut add = |der: Vec<u8>| -> Result<(), crate::tls::StoreError> {
-            if seen.insert(crate::hash::sha256(&der)) {
-                store.add_der(der)?;
-                loaded += 1;
-            }
-            Ok(())
+        // Parse a certificate once, but report a refusal at every occurrence.
+        let mut add = |der: Vec<u8>| {
+            seen.entry(crate::hash::sha256(&der))
+                .or_insert_with(|| {
+                    store.add_der(der)?;
+                    loaded += 1;
+                    Ok(())
+                })
+                .clone()
         };
         // OpenSSL takes a DER file in a hashed directory too.
         if bytes.first() == Some(&0x30) {
@@ -578,43 +587,49 @@ mod native {
             skip(None, SkipReason::UnknownFormat);
             return;
         };
-        let mut rest = text;
+        // A missing footer belongs to this entry alone. Bound each search
+        // for it by the start of the next block, including non-certificates.
+        // Resume only at a header on its own line. A marker embedded in
+        // a broken header or a comment cannot start a new trust anchor.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut starts = text
+            .match_indices(BEGIN)
+            .map(|(i, _)| i)
+            .filter(|&i| {
+                let before = text[..i].trim_end_matches([' ', '\t']);
+                before.is_empty() || before.ends_with(['\r', '\n'])
+            })
+            .peekable();
         let mut index = 0;
-        let mut found = false;
-        while let Some(start) = rest.find(BEGIN) {
-            let block = &rest[start..];
+        while let Some(start) = starts.next() {
+            let block = &text[start..starts.peek().copied().unwrap_or(text.len())];
+            let label = block[BEGIN.len()..].split("-----").next().unwrap_or("");
+            // A CRL or a key in a bundle is no business of ours.
+            if !label.contains("CERTIFICATE") {
+                continue;
+            }
+            let current = index;
+            index += 1;
             let Some(end) = block.find(END) else {
-                skip(Some(index), SkipReason::UnterminatedPem);
-                break;
+                skip(Some(current), SkipReason::UnterminatedPem);
+                continue;
             };
+            // OpenSSL's TRUSTED CERTIFICATE carries trust settings this
+            // store cannot honour. Keep the label out of the report too.
+            if label != "CERTIFICATE" {
+                skip(Some(current), SkipReason::UnsupportedLabel);
+                continue;
+            }
             let close = block[end..].find('\n').map_or(block.len(), |i| end + i);
             let pem = &block[..close];
-            rest = &block[close..];
-            let label = pem[BEGIN.len()..].split("-----").next().unwrap_or("");
-            match label {
-                "CERTIFICATE" => {}
-                // A CRL or a key in a bundle is no business of ours.
-                l if !l.contains("CERTIFICATE") => continue,
-                // OpenSSL's TRUSTED CERTIFICATE carries trust settings this
-                // store cannot honour, so it is left out rather than trusted
-                // for everything.
-                // What label it is stays out: the file may hold anything.
-                _ => {
-                    skip(Some(index), SkipReason::UnsupportedLabel);
-                    index += 1;
-                    continue;
-                }
-            }
-            found = true;
             let result = crate::der::pem_decode(pem, "CERTIFICATE")
                 .map_err(SkipReason::MalformedPem)
                 .and_then(|der| add(der).map_err(SkipReason::Refused));
             if let Err(reason) = result {
-                skip(Some(index), reason);
+                skip(Some(current), reason);
             }
-            index += 1;
         }
-        if !found && index == 0 {
+        if index == 0 {
             skip(None, SkipReason::NoCertificate);
         }
         out.loaded += loaded;
@@ -690,6 +705,56 @@ mod native {
                 [(bundle, Some(1)), (hashed_dir.join("00000001.0"), None)],
                 "{report:?}"
             );
+        }
+
+        fn read_bundle(bundle: &str) -> NativeRoots {
+            let mut store = RootCertStore::new();
+            let mut report = NativeRoots::default();
+            add_file(
+                &mut store,
+                &mut HashMap::new(),
+                &mut report,
+                Path::new("bundle.pem"),
+                bundle.as_bytes(),
+            );
+            assert_eq!(store.len(), report.loaded);
+            report
+        }
+
+        #[test]
+        fn a_broken_block_does_not_consume_the_next_certificate() {
+            let good = pem();
+            let broken = "-----BEGIN CERTIFICATE-----\nAA==\n";
+            for (bundle, loaded, index) in [
+                (alloc::format!("{broken}{good}"), 1, 0),
+                (alloc::format!("{good}{broken}"), 1, 1),
+                (broken.to_string(), 0, 0),
+            ] {
+                let report = read_bundle(&bundle);
+                assert_eq!(report.loaded, loaded);
+                let [skipped] = &report.skipped[..] else {
+                    panic!("{report:?}");
+                };
+                assert_eq!(skipped.index, Some(index));
+                assert!(matches!(skipped.reason, SkipReason::UnterminatedPem));
+            }
+            for prefix in ["", broken] {
+                let report = read_bundle(&alloc::format!("{prefix}# {good}"));
+                assert_eq!(report.loaded, 0);
+                assert_eq!(report.skipped.len(), 1);
+            }
+        }
+
+        #[test]
+        fn each_refused_root_is_reported_where_it_was_found() {
+            let bad = crate::der::pem_encode("CERTIFICATE", &[0x30, 0]);
+            let report = read_bundle(&bad.repeat(2));
+            assert_eq!(report.loaded, 0);
+            assert_eq!(report.skipped.len(), 2);
+            for (index, skipped) in report.skipped.iter().enumerate() {
+                assert_eq!(skipped.index, Some(index));
+                assert!(matches!(skipped.reason, SkipReason::Refused(_)));
+            }
         }
 
         #[test]
@@ -830,6 +895,26 @@ mod native {
                 assert_eq!(source.raw_os_error(), system.raw_os_error());
                 assert_eq!(error.to_string().contains("SSL_CERT_FILE"), env);
             }
+        }
+
+        #[test]
+        fn a_parse_error_does_not_hide_the_first_read_error() {
+            let dir = straumr_test_support::Scratch::new("mixed-errors");
+            let bundle = dir.path().join("bundle.pem");
+            std::fs::write(&bundle, "no certificates").unwrap();
+            let sources = Sources {
+                dirs: alloc::vec![bundle.clone()],
+                ..Sources::with_overrides(Some(&bundle), None)
+            };
+            let system = std::fs::read_dir(&bundle).unwrap_err();
+            let report = load(&mut RootCertStore::new(), &sources);
+            assert!(matches!(report.skipped[0].reason, SkipReason::NoCertificate));
+            let error = report.into_result().unwrap_err();
+            assert_eq!(error.kind(), system.kind());
+            let RootsError::Unusable(Some(SkipReason::Io(source))) = cause(&error) else {
+                panic!("{error:?}");
+            };
+            assert_eq!(source.raw_os_error(), system.raw_os_error());
         }
 
         /// A usual place that is there and cannot be read is not a missing one.
