@@ -150,8 +150,9 @@ logging layer finds it in `Reply::error()`.
 the multipart reader return it, and `BodyError::of` finds it in the `io::Error` of a
 plain read. It tells a slow client from one that sent too much, broke HTTP or sent
 the wrong content, which says the format, and line and column for JSON, but nothing
-of what a parser said: that may quote the client. An `io::Error` of the
-application's own is always a 500, whatever its kind.
+of what a parser said: that may quote the client. `Request::query` fails with
+the `ContentError` that a `BodyError` holds for the wrong content, and quotes nothing
+either. An `io::Error` of the application's own is always a 500, whatever its kind.
 
 `tcp`, `tls`, `unix` and `bind_unix` each add a listener, as many as you want.
 They share the connection limit and the shutdown. A request's `info.listener`

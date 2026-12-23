@@ -9,7 +9,8 @@ web-net | https://github.com/jamesgober/web-net
 Commit e3659862afd9c4b69621d19d595d17713335c32b
 License: MIT (LICENSES/web-net-MIT)
 MIT: Copyright (c) 2026 James Gober
-Its src/assets.rs, in src/web/files.rs here: segment and device checks, always refuse hidden names.
+Its src/assets.rs, in src/web/files.rs here: segment and device checks, always refuse hidden names,
+also by the form of their short ones on Windows.
 
 net-io | https://github.com/jamesgober/net-io
 Commit 577bc8d416921f028c84f0782ca0e3ca533c3dcb

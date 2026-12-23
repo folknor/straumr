@@ -77,9 +77,14 @@ pub fn cookie<'a>(h: &RequestHead<'a>, key: &str) -> Option<&'a str> {
 }
 /// Host-only HttpOnly session cookie. Use secure on HTTPS, including behind a proxy.
 pub fn session(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> io::Result<String> {
+    // Browsers know these prefixes in any case, and drop the cookie.
+    let prefixed = |prefix: &str| {
+        name.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
     if !is_token(name.as_bytes())
         || !cookie_value(value)
-        || (!secure && (name.starts_with("__Host-") || name.starts_with("__Secure-")))
+        || (!secure && (prefixed("__Host-") || prefixed("__Secure-")))
     {
         return Err(invalid());
     }

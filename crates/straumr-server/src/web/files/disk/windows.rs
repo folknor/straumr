@@ -67,6 +67,7 @@ pub(super) fn open_child(parent: &File, name: &str, directory: bool) -> io::Resu
     const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BA_u32.cast_signed();
 
     let wide: Vec<u16> = name.encode_utf16().collect();
     let length =
@@ -107,6 +108,11 @@ pub(super) fn open_child(parent: &File, name: &str, directory: bool) -> io::Resu
             kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
         )
     };
+    // Translated, it is the same "access denied" as that of a file which this
+    // server may not read.
+    if status == STATUS_FILE_IS_A_DIRECTORY {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     if status < 0 {
         // SAFETY: the conversion takes an NTSTATUS by value.
         let error = unsafe { RtlNtStatusToDosError(status) };

@@ -157,8 +157,12 @@ impl Request {
     pub fn param(&self, key: &str) -> Option<RawPath<'_>> {
         self.params.get(key)
     }
+    /// Read the query as a `T`. The error does not say what the parser said,
+    /// which may quote the client. To see it, parse the query of
+    /// [`head`](Self::head).
     #[cfg(feature = "form")]
-    pub fn query<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_urlencoded::de::Error> {
+    pub fn query<T: serde::de::DeserializeOwned>(&self) -> Result<T, crate::ContentError> {
         serde_urlencoded::from_str(self.head.view().query().unwrap_or(""))
+            .map_err(|_| crate::ContentError::new(crate::Format::Query))
     }
 }

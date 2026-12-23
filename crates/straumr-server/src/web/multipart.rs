@@ -246,16 +246,21 @@ impl Multipart {
                 }
                 State::Data => {
                     let n = self.marker.len();
+                    // White space may follow a boundary (RFC 2046 section
+                    // 5.1.1). Nobody sends it, and it is refused here as
+                    // behind the first one. Taken for content, it would hide
+                    // the next part, which others see, in this one.
                     if let Some(i) = self.buf.windows(n + 2).position(|w| {
-                        w.starts_with(&self.marker) && matches!(&w[n..], b"--" | b"\r\n")
+                        w.starts_with(&self.marker)
+                            && matches!(&w[n..], b"--" | b"\r\n" | [b' ' | b'\t', _])
                     }) {
                         if i > 0 {
                             return self.take(i);
                         }
-                        self.state = if &self.buf[n..n + 2] == b"--" {
-                            State::Tail
-                        } else {
-                            State::Headers
+                        self.state = match &self.buf[n..n + 2] {
+                            b"--" => State::Tail,
+                            b"\r\n" => State::Headers,
+                            _ => return Err(invalid()),
                         };
                         self.buf.drain(..n + 2);
                         return Ok(Some(Event::End));

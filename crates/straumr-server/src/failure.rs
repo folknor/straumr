@@ -50,15 +50,16 @@ pub enum UploadLimit {
     Progress,
 }
 
-/// Content that is not what it should be. It never holds any of it, and
-/// neither does it say what a parser said, which may quote it.
+/// Content, or the query of a request, that is not what it should be. It never
+/// holds any of it, and neither does it say what a parser said, which may quote
+/// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentError {
     format: Format,
     position: Option<(usize, usize)>,
 }
 
-/// What a body was read as.
+/// What a body was read as, or that it was the query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Format {
@@ -67,6 +68,8 @@ pub enum Format {
     Form,
     /// `multipart/form-data`, its `Content-Type` included.
     Multipart,
+    /// The query of the request's target, which is written as a form is.
+    Query,
 }
 
 impl ContentError {
@@ -102,6 +105,7 @@ impl fmt::Display for ContentError {
             Format::Json => "the content is not the expected JSON",
             Format::Form => "the content is not the expected form",
             Format::Multipart => "the content is not a valid multipart form",
+            Format::Query => "the query is not the expected one",
         })?;
         match self.position {
             Some((line, column)) => write!(f, ", at line {line}, column {column}"),

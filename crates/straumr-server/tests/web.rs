@@ -268,6 +268,7 @@ fn session_auth_events() {
     assert!(basic(&head("Authorization: Basic garbage\r\n").view()).is_none());
     assert!(
         session("__Host-a", "1", false, None).is_err()
+            && session("__secure-a", "1", false, None).is_err()
             && session("a", "x;bad", true, None).is_err()
     );
     assert!(
@@ -303,6 +304,16 @@ fn direct_router_oauth_json_form() {
         block_on(req.body.json::<serde_json::Value>(BodyLimit(100))).unwrap()["x"],
         3
     );
+}
+#[cfg(feature = "form")]
+#[test]
+fn a_query_that_does_not_fit_is_not_quoted() {
+    // An enum, whose parser says which variant it does not know.
+    type Choices = std::collections::HashMap<String, Result<String, String>>;
+    let req = Request::new(head(""), Vec::new());
+    let error = req.query::<Choices>().unwrap_err();
+    assert_eq!(error.format(), straumr_server::Format::Query);
+    assert!(!format!("{error:?} {error}").contains("a+b"));
 }
 #[cfg(feature = "multipart")]
 #[test]
@@ -352,6 +363,11 @@ fn multipart_limits() {
         assert!(matches!(error, straumr_server::BodyError::TooLarge));
     }
     for data in [
+        // Behind a later boundary white space is no more content than behind
+        // the first.
+        sample.replacen("--abc\r\n", "--abc \r\n", 1),
+        sample.replace("\r\n--abc\r\n", "\r\n--abc \r\n"),
+        sample.replace("\r\n--abc\r\n", "\r\n--abc\t\r\n"),
         sample.replace("name=b", "name=b; name=a"),
         sample.replace("last", "last\r\n--abc--"),
         sample.replace("--abc--", "--abc"),
@@ -1463,6 +1479,47 @@ fn web_contract_file_method_precedes_negotiation() {
         std::fs::write(root.path().join("item"), b"file").unwrap();
         let dir = files::Directory::open(root.path()).unwrap();
         check(dir.serve(&h, RawPath::new("item"), "text/plain"));
+    }
+}
+
+/// Windows opens `.git` as `GIT~1` too, and that says nothing of the dot.
+#[cfg(all(feature = "files", any(unix, windows)))]
+#[test]
+fn short_names_and_what_is_no_file_are_not_found() {
+    let root = straumr_test_support::Scratch::new("short");
+    let dir = files::Directory::open(root.path()).unwrap();
+    let status = |name: &str| {
+        let reply = dir.serve(&head("").view(), RawPath::new(name), "text/plain");
+        assert!(reply.error().is_none(), "{name}: {:?}", reply.error());
+        reply.response().status().as_u16()
+    };
+    for (name, expected) in [
+        ("GIT~1", 404),
+        ("web~12.con", 404),
+        ("a~b.txt", 200),
+        ("a~.txt", 200),
+        ("a~1b.txt", 200),
+        ("a~1.html", 200),
+        ("a~1.b.c", 200),
+        ("longer-name~1.txt", 200),
+    ] {
+        std::fs::write(root.path().join(name), b"x").unwrap();
+        assert_eq!(status(name), expected, "{name}");
+    }
+    std::fs::create_dir(root.path().join("SUB~1")).unwrap();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    for parent in ["SUB~1", "sub"] {
+        std::fs::write(root.path().join(parent).join("item"), b"x").unwrap();
+    }
+    assert_eq!(status("SUB%7E1/item"), 404);
+    assert_eq!(status("sub/item"), 200);
+    // Neither is a file, nor is a file a directory.
+    assert_eq!(status("sub"), 404);
+    assert_eq!(status("a~b.txt/item"), 404);
+    #[cfg(unix)]
+    {
+        let _listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+        assert_eq!(status("s"), 404);
     }
 }
 

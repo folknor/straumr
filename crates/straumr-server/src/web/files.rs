@@ -168,6 +168,21 @@ mod disk {
         )
     }
 
+    /// Whether this has the form of the second name that Windows makes for a
+    /// file whose own does not fit into 8.3 characters. It opens the file as
+    /// well, and shows nothing of what the first one is refused for: `GIT~1`
+    /// is `.git`. Refused everywhere, as device names are.
+    fn is_short_name(seg: &str) -> bool {
+        let (stem, extension) = seg.split_once('.').unwrap_or((seg, ""));
+        let numbered = stem.rsplit_once('~').is_some_and(|(_, number)| {
+            !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+        });
+        numbered
+            && stem.chars().count() <= 8
+            && extension.chars().count() <= 3
+            && !extension.contains('.')
+    }
+
     /// Whether a decoded segment may name a file.
     fn safe_segment(seg: &str) -> bool {
         !seg.is_empty()
@@ -175,15 +190,22 @@ mod disk {
             && !seg.contains([':', '\\', '/', '\0'])
             && !seg.ends_with(['.', ' '])
             && !is_device_name(seg)
+            && !is_short_name(seg)
     }
     fn segment(s: &str) -> Option<String> {
         let s = crate::web::RawPath::new(s).decode()?;
         (safe_segment(&s) && !s.chars().any(char::is_control)).then_some(s)
     }
     fn missing(error: &io::Error) -> bool {
+        // What a link and a socket say, neither of which is served. FreeBSD
+        // has MLINK for the one, and macOS OPNOTSUPP for the other.
         #[cfg(unix)]
-        if rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::LOOP) {
-            return true;
+        {
+            use rustix::io::Errno;
+            let unserved = [Errno::LOOP, Errno::MLINK, Errno::NXIO, Errno::OPNOTSUPP];
+            if Errno::from_io_error(error).is_some_and(|errno| unserved.contains(&errno)) {
+                return true;
+            }
         }
         // An optional sibling may exceed the component length limit even
         // when the identity file exists. Keep trying the remaining codings.
@@ -264,6 +286,13 @@ mod disk {
         }
 
         /// Pass the raw, percent-encoded tail under the mount, without a leading slash.
+        ///
+        /// Only regular files are served, and none through a link. On every
+        /// system these names are a 404, for a directory on the way too:
+        /// those that start with a dot or end with a dot or a space, that
+        /// have a colon, a slash, a backslash or a control character in them,
+        /// the device names of Windows, and those of the form it gives its
+        /// short ones, such as `REPORT~1.PDF`.
         pub fn serve(
             &self,
             h: &RequestHead<'_>,
