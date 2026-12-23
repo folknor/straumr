@@ -234,6 +234,74 @@ fn a_client_that_gives_up_has_no_version() {
     }
 }
 
+/// A ServerHello by hand, which can have what no server of ours says. `extensions` is
+/// all that follows the compression method: older servers end there.
+fn server_hello(version: u16, extensions: &[u8]) -> Vec<u8> {
+    let mut body = version.to_be_bytes().to_vec();
+    body.extend([0x11; 32]);
+    body.push(0);
+    body.extend(0xc02f_u16.to_be_bytes());
+    body.push(0);
+    body.extend(extensions);
+    let mut hello = vec![2, 0, 0, u8::try_from(body.len()).unwrap()];
+    hello.extend(body);
+    record(ContentType::Handshake, &hello)
+}
+
+/// What a client that offers `versions` makes of it, whole or byte by byte.
+fn answer_to(versions: &[ProtocolVersion], hello: &[u8]) -> (Error, Vec<[u8; 2]>) {
+    let mut outcomes = [hello.len(), 1].map(|size| {
+        let mut client = client(versions);
+        client.pop().unwrap();
+        let error = hello.chunks(size).find_map(|part| client.feed(part).err());
+        assert!(client.drive().is_ok() && !client.is_handshake_complete());
+        (error.expect("it goes on"), answers(&mut client))
+    });
+    assert_eq!(outcomes[0], outcomes[1]);
+    core::mem::replace(&mut outcomes[0], (Error::Decode, Vec::new()))
+}
+
+/// RFC 5246 appendix E.1: a version that the client does not have is `protocol_version`,
+/// however the server puts it, and not a message that cannot be read.
+#[test]
+fn a_server_that_chooses_an_older_version_is_told_that() {
+    for versions in [&[TLSv1_2][..], &[TLSv1_3], BOTH] {
+        for version in [0x0300, 0x0301, 0x0302] {
+            for extensions in [&[][..], &[0, 0]] {
+                let hello = server_hello(version, extensions);
+                assert_eq!(
+                    answer_to(versions, &hello),
+                    (Error::UnsupportedVersion, vec![[2, 70]]),
+                    "{versions:?} {version:#x}"
+                );
+            }
+        }
+    }
+    // RFC 8446 §4.2.1: the extension is there to choose TLS 1.3 and nothing older.
+    let old = [0, 6, 0, 43, 0, 2, 3, 3];
+    for versions in [&[TLSv1_3][..], BOTH] {
+        let expected = (Error::IllegalParameter, vec![[2, 47]]);
+        assert_eq!(
+            answer_to(versions, &server_hello(0x0303, &old)),
+            expected,
+            "{versions:?}"
+        );
+    }
+}
+
+/// RFC 5246 §7.4.1.3: without extensions a ServerHello can end before them. What is refused
+/// then is that it does not renegotiate securely (RFC 5746 §3.4).
+#[test]
+fn a_tls12_server_hello_may_have_no_extensions() {
+    let hello = server_hello(0x0303, &[]);
+    for versions in [&[TLSv1_2][..], BOTH] {
+        let expected = (Error::HandshakeFailure, vec![[2, 40]]);
+        assert_eq!(answer_to(versions, &hello), expected);
+    }
+    let expected = (Error::UnsupportedVersion, vec![[2, 70]]);
+    assert_eq!(answer_to(&[TLSv1_3], &hello), expected);
+}
+
 #[test]
 fn tls12_plaintext_records_have_no_room_for_ciphertext_expansion() {
     for mut peer in [client(&[TLSv1_2]), server(&[TLSv1_2])] {

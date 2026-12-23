@@ -53,7 +53,7 @@ use crate::tls::crypto::default_suites;
 use crate::tls::crypto::{SigKind, SuiteParams, lookup_tls12};
 
 use crate::tls::crypto::prf::{
-    extended_master_secret, finished_verify_data, master_secret, tls12_exporter,
+    check_exporter, extended_master_secret, finished_verify_data, master_secret, tls12_exporter,
 };
 
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
@@ -703,18 +703,15 @@ impl ClientConnection12 {
     /// `use_context = 0`; `context = Some(_)` matches `use_context = 1`. An
     /// empty `Some(&[])` is *not* equivalent to `None`. Returns
     /// `Err(InappropriateState)` before the handshake completes (i.e. before
-    /// the master secret has been derived), and `Err(IllegalParameter)` for a
-    /// context longer than 65 535 bytes - the `uint16` length prefix cannot
-    /// encode it.
+    /// the master secret has been derived), and `Err(IllegalParameter)` for what
+    /// [`check_exporter`] refuses.
     pub fn tls_exporter(
         &self,
         label: &[u8],
         context: Option<&[u8]>,
         out: &mut [u8],
     ) -> Result<(), Error> {
-        if context.is_some_and(|c| c.len() > u16::MAX as usize) {
-            return Err(Error::IllegalParameter);
-        }
+        check_exporter(label, context)?;
         if !self.is_handshake_complete() || !self.ems_negotiated {
             return Err(Error::InappropriateState);
         }
@@ -953,8 +950,8 @@ impl ClientConnection12 {
         }
 
         // Only extensions legal in a TLS 1.2 ServerHello that this client
-        // offers. ALPN, EMS and record limits are checked against the actual
-        // offer below, including after a version handoff.
+        // offers (RFC 5246 §7.4.1.4). EMS and record limits are checked
+        // against the actual offer below, including after a version handoff.
         for (ty, data) in &sh.extensions {
             match *ty {
                 ExtensionType::EC_POINT_FORMATS => {
@@ -971,6 +968,9 @@ impl ClientConnection12 {
                     }
                 }
                 ExtensionType::STATUS_REQUEST if !self.offered_ocsp => {
+                    return Err(Error::UnsupportedExtension);
+                }
+                ExtensionType::ALPN if self.config.common.alpn_protocols.is_empty() => {
                     return Err(Error::UnsupportedExtension);
                 }
                 ExtensionType::ALPN
@@ -1630,6 +1630,28 @@ mod tests {
         assert_eq!(
             client.process_new_packets(),
             Err(Error::ExtendedMasterSecretRequired)
+        );
+        assert_eq!(client.alpn_protocol(), None);
+    }
+
+    /// RFC 5246 §7.4.1.4: an extension that answers nothing is
+    /// `unsupported_extension`, whatever is in it.
+    #[test]
+    fn client12_refuses_alpn_it_did_not_offer() {
+        let mut rng = HmacDrbg::<Sha256>::new(b"alpn12-unasked", b"nonce", &[]);
+        let config = ClientConfig12::trusting(RootCertStore::new());
+        let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
+        client.read_tls(&synth_sh_record(
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            alloc::vec![
+                ext::renegotiation_info_empty(),
+                ext::extended_master_secret_empty(),
+                ext::alpn_protocols(&[b"http/1.1"]),
+            ],
+        ));
+        assert_eq!(
+            client.process_new_packets(),
+            Err(Error::UnsupportedExtension)
         );
         assert_eq!(client.alpn_protocol(), None);
     }

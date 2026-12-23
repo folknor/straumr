@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 /// Handshake message type codes.
 pub(crate) mod hs_type {
     /// `hello_request` (RFC 5246 §7.4.1.1). TLS 1.2 only; body is empty. The
-    /// server uses this to prompt a (RFC 5746 secure) renegotiation, which
-    /// the TLS 1.2 engines perform only when `Config::renegotiation` allows.
+    /// server uses this to prompt a renegotiation, which the TLS 1.2 client
+    /// declines.
     pub(crate) const HELLO_REQUEST: u8 = 0;
     pub(crate) const CLIENT_HELLO: u8 = 1;
     pub(crate) const SERVER_HELLO: u8 = 2;
@@ -248,14 +248,10 @@ impl ServerHello {
     /// Encodes the full handshake message (type + length + body) with the TLS
     /// `legacy_version` `0x0303`.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        self.encode_with_legacy_version(0x0303)
-    }
-
-    fn encode_with_legacy_version(&self, legacy_version: u16) -> Vec<u8> {
         let mut out = Vec::new();
         put_u8(&mut out, hs_type::SERVER_HELLO);
         with_len_u24(&mut out, |b| {
-            put_u16(b, legacy_version);
+            put_u16(b, 0x0303);
             b.extend_from_slice(&self.random);
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
             put_u16(b, self.cipher_suite.0);
@@ -267,16 +263,13 @@ impl ServerHello {
 
     /// Decodes a `ServerHello` from a handshake message body. RFC 8446
     /// §4.1.3 / RFC 5246 §7.4.1.3: `legacy_version` MUST be `0x0303` (TLS
-    /// 1.2 wire) and `legacy_compression_method` MUST be `0`.
+    /// 1.2 wire) and `legacy_compression_method` MUST be `0`. Any other
+    /// version is one that no client here offers, which RFC 5246 appendix E.1
+    /// has it answer with `protocol_version`.
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        Self::decode_expecting(body, 0x0303)
-    }
-
-    fn decode_expecting(body: &[u8], expected_version: u16) -> Result<Self, Error> {
         let mut c = ReadCursor::new(body);
-        let legacy_version = c.u16()?;
-        if legacy_version != expected_version {
-            return Err(Error::Decode);
+        if c.u16()? != 0x0303 {
+            return Err(Error::UnsupportedVersion);
         }
         let random = read_random(&mut c)?;
         let session_id = read_session_id(&mut c)?;
@@ -285,7 +278,13 @@ impl ServerHello {
         if compression != 0 {
             return Err(Error::Decode);
         }
-        let extensions = parse_extensions(c.vec_u16()?)?;
+        // RFC 5246 §7.4.1.3: a server without extensions can leave out their
+        // length as well.
+        let extensions = if c.is_empty() {
+            Vec::new()
+        } else {
+            parse_extensions(c.vec_u16()?)?
+        };
         c.expect_empty()?;
         Ok(ServerHello {
             random,

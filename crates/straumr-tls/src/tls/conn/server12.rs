@@ -56,7 +56,7 @@ use crate::tls::crypto::Transcript;
 use crate::tls::crypto::aead12::RecordCrypter12;
 
 use crate::tls::crypto::prf::{
-    extended_master_secret, finished_verify_data, master_secret, tls12_exporter,
+    check_exporter, extended_master_secret, finished_verify_data, master_secret, tls12_exporter,
 };
 
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
@@ -358,7 +358,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
     /// bytes of keying material from the negotiated `master_secret` under
     /// `(label, context)`. See the [`ClientConnection12::tls_exporter`]
     /// counterpart for the formula, the no-context vs empty-context
-    /// distinction and the context length bound.
+    /// distinction and what is refused.
     ///
     /// [`ClientConnection12::tls_exporter`]: super::client12::ClientConnection12::tls_exporter
     pub fn tls_exporter(
@@ -367,12 +367,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         context: Option<&[u8]>,
         out: &mut [u8],
     ) -> Result<(), Error> {
-        // RFC 5705 §4: the context is length-prefixed as a uint16 inside the
-        // PRF seed; a longer one cannot be encoded (and would be silently
-        // truncated to its low 16 bits of length).
-        if context.is_some_and(|c| c.len() > u16::MAX as usize) {
-            return Err(Error::IllegalParameter);
-        }
+        check_exporter(label, context)?;
         if !self.is_handshake_complete() || !self.ems_negotiated {
             return Err(Error::InappropriateState);
         }

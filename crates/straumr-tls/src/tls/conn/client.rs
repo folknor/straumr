@@ -793,21 +793,14 @@ impl ClientConnection {
         }
 
         // Version branch (RFC 8446 §4.2.1): a TLS 1.3 ServerHello carries
-        // `supported_versions = 1.3`; its absence (or a 1.2 value) means the
-        // server selected TLS 1.2. If we offered 1.2 (`offer_tls12`) and the
+        // `supported_versions = 1.3`, and no other value may be in there. Its
+        // absence means the server selected TLS 1.2. If we offered 1.2 (`offer_tls12`) and the
         // sentinel was absent (checked above), this is a genuine 1.2-only
         // server - flag a downgrade and return WITHOUT touching the transcript
         // or emitting anything, so the version-spanning front-end can hand our
         // already-sent ClientHello to a TLS 1.2 engine. Without `offer_tls12`
         // (pinned 1.3) a non-1.3 selection is unacceptable.
-        let selected_tls13 = match ext::find(
-            &sh.extensions,
-            crate::tls::codec::ExtensionType::SUPPORTED_VERSIONS,
-        ) {
-            Some(sv) => ext::parse_selected_version(sv)? == ProtocolVersion::TLSv1_3,
-            None => false,
-        };
-        if !selected_tls13 {
+        if !selects_tls13(&sh)? {
             // RFC 8446 §4.1.4: the server "MUST NOT change" its selected
             // version between the HelloRetryRequest and the ServerHello -
             // the HRR's `supported_versions` already committed it to TLS
@@ -851,15 +844,6 @@ impl ClientConnection {
             return Err(Error::IllegalParameter);
         }
         let suite = lookup_suite(sh.cipher_suite).ok_or(Error::HandshakeFailure)?;
-        // Confirm TLS 1.3 was selected.
-        let sv = ext::find(
-            &sh.extensions,
-            crate::tls::codec::ExtensionType::SUPPORTED_VERSIONS,
-        )
-        .ok_or(Error::UnsupportedVersion)?;
-        if ext::parse_selected_version(sv)? != ProtocolVersion::TLSv1_3 {
-            return Err(Error::UnsupportedVersion);
-        }
 
         // Switch the transcript to the negotiated hash.
         self.core.transcript.set_alg(suite.hash);
@@ -952,13 +936,7 @@ impl ClientConnection {
         }
         let suite = lookup_suite(hrr.cipher_suite).ok_or(Error::HandshakeFailure)?;
 
-        // Validate selected version is TLS 1.3.
-        let sv = ext::find(
-            &hrr.extensions,
-            crate::tls::codec::ExtensionType::SUPPORTED_VERSIONS,
-        )
-        .ok_or(Error::UnsupportedVersion)?;
-        if ext::parse_selected_version(sv)? != ProtocolVersion::TLSv1_3 {
+        if !selects_tls13(hrr)? {
             return Err(Error::UnsupportedVersion);
         }
 
@@ -1419,6 +1397,17 @@ impl Engine13 for ClientConnection {
 
 fn is_hello_retry_request(random: &Random) -> bool {
     random == &crate::tls::codec::HRR_RANDOM
+}
+
+/// Whether a ServerHello or HelloRetryRequest selects TLS 1.3. It does so in
+/// `supported_versions`, where any other version is `illegal_parameter` (RFC
+/// 8446 §4.2.1): a hello that selects TLS 1.2 has no such extension.
+fn selects_tls13(hello: &ServerHello) -> Result<bool, Error> {
+    match ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS) {
+        None => Ok(false),
+        Some(body) if ext::parse_selected_version(body)? == ProtocolVersion::TLSv1_3 => Ok(true),
+        Some(_) => Err(Error::IllegalParameter),
+    }
 }
 
 /// Our `Certificate`: `chain`, or the empty one that says there is none.

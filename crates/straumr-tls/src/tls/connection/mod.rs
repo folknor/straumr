@@ -553,7 +553,8 @@ impl Connection {
     /// context on TLS 1.2, matching TLS 1.3, which always carries one.
     /// Returns an error before handshake completion. TLS 1.3 requires a
     /// label of 1 to 249 bytes and allows up to 255 times the suite's
-    /// hash length in output bytes.
+    /// hash length in output bytes. TLS 1.2 refuses the labels of its own
+    /// handshake, such as `key expansion`, and a context past 65,535 bytes.
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.engine.exporter(label, context, out)
     }

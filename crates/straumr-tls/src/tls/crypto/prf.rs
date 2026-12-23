@@ -21,6 +21,7 @@
 
 use super::schedule::{HashAlg, with_suite_hash};
 use crate::hash::{Digest, Hmac};
+use crate::tls::Error;
 use crate::tls::secret::MasterSecret;
 
 /// Runs `P_hash` for one digest `D`, writing exactly `out.len()` bytes.
@@ -132,6 +133,24 @@ pub(crate) fn key_block(
     prf(hash, master, b"key expansion", &seed, out);
 }
 
+/// Whether an application may export under `label` and `context`, or
+/// `IllegalParameter`. The handshake derives its own values from the same
+/// secrets under labels that RFC 5705 §6 and RFC 7627 reserve for it, and a
+/// context has a `uint16` for its length (RFC 5705 §4).
+pub(crate) fn check_exporter(label: &[u8], context: Option<&[u8]>) -> Result<(), Error> {
+    const RESERVED: [&[u8]; 5] = [
+        b"client finished",
+        b"server finished",
+        b"master secret",
+        b"extended master secret",
+        b"key expansion",
+    ];
+    if RESERVED.contains(&label) || context.is_some_and(|c| c.len() > usize::from(u16::MAX)) {
+        return Err(Error::IllegalParameter);
+    }
+    Ok(())
+}
+
 /// RFC 5705 §4 - TLS 1.2 exporter: derives application-layer keying material
 /// from the negotiated master secret.
 ///
@@ -148,9 +167,7 @@ pub(crate) fn key_block(
 ///   over-TLS protocols (DTLS-SRTP, EAP-TLS, IEEE 802.1AR, ...) use the
 ///   with-context form.
 ///
-/// Label validation is left to the caller; RFC 5705 §6 forbids the
-/// handshake-internal labels (`"client finished"`, `"server finished"`,
-/// `"master secret"`, `"key expansion"`, `"extended master secret"`).
+/// The caller has put `label` and `context` through [`check_exporter`].
 pub(crate) fn tls12_exporter(
     hash: HashAlg,
     master: &[u8; 48],
@@ -205,13 +222,14 @@ pub(crate) fn verify_finished(
     label: &[u8],
     transcript_hash: &[u8],
     body: &[u8],
-) -> Result<(), crate::tls::Error> {
+) -> Result<(), Error> {
     use crate::ct::ConstantTimeEq;
     let expected = finished_verify_data(hash, master, label, transcript_hash);
     if expected.as_slice().ct_eq(body).declassify() {
         Ok(())
     } else {
-        Err(crate::tls::Error::HandshakeFailure)
+        // RFC 5246 §7.2.2.
+        Err(Error::DecryptError)
     }
 }
 
@@ -296,7 +314,7 @@ mod tests {
             ] {
                 assert_eq!(
                     verify_finished(hash, &master, label, transcript, &body),
-                    Err(crate::tls::Error::HandshakeFailure)
+                    Err(Error::DecryptError)
                 );
             }
         }

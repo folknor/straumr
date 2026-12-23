@@ -316,6 +316,40 @@ fn finished_mismatch_is_decrypt_error() {
     );
 }
 
+/// The same for TLS 1.2 (RFC 5246 §7.2.2), where a hello that was changed on
+/// its way is found out here: without Extended Master Secret both ends still
+/// have the same keys.
+#[test]
+fn tls12_finished_mismatch_is_decrypt_error() {
+    let (server_config, cert_der) = rsa_server12();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert_der).unwrap();
+    let client_config =
+        client_config12(roots).configure(|opts| opts.require_extended_master_secret = false);
+    let server_config = server_config.configure(|opts| opts.require_extended_master_secret = false);
+    let mut crng = HmacDrbg::<Sha256>::new(b"fin12-mismatch-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::new(b"fin12-mismatch-s", b"nonce", &[]);
+    let mut client = ClientConnection12::new(client_config, loopback(), &mut crng).unwrap();
+    let mut server = ServerConnection12::new(server_config, srng);
+    server.test_force_no_ems = true;
+
+    let mut renamed = false;
+    let result = pump12_with(&mut client, &mut server, |from_server, flight| {
+        let name = b"loopback.example";
+        if !from_server
+            && !renamed
+            && let Some(at) = flight.windows(name.len()).position(|w| w == name)
+        {
+            flight[at] = b'L';
+            renamed = true;
+        }
+    });
+    assert!(renamed);
+    assert_eq!(result, Err((false, Error::DecryptError)));
+    assert_eq!(server.write_tls(), [21, 3, 3, 0, 2, 2, 51]);
+    assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
+}
+
 /// LOW 6 - RFC 5246 §7.4.4 permits exactly one `CertificateRequest`. The
 /// TLS 1.2 client used to accept repeats without a state transition,
 /// appending each to a transcript that buffers forever with no total cap:
