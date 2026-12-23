@@ -29,6 +29,9 @@ futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.4"
 http = "1.6.0"
 httparse = "1.10.1"
+# What idna brings for straumr-tls anyway, with the features it turns on.
+icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 idna = "1.1.0"
 log = "0.4.35"
 mzstd = { version = "0.2.19", default-features = false }
@@ -51,14 +54,12 @@ straumr-test-support = { path = "crates/straumr-test-support" }
 straumr-time = { version = "0.1.0", path = "crates/straumr-time" }
 straumr-tls = { version = "0.1.0", path = "crates/straumr-tls", default-features = false }
 straumr-ws = { version = "0.1.0", path = "crates/straumr-ws", default-features = false }
-stringprep = "0.1.5"
 sync_wrapper = { version = "1.0.3", default-features = false }
 tokio = { version = "1.55.0", default-features = false }
 tokio-util = "0.7.20"
 # The other side of straumr-ws-fuzz's differential target. Pure Rust without
 # its TLS features.
 tungstenite = { version = "0.30.0", default-features = false }
-unicode-normalization = "0.1.26"
 ureq = { version = "3.6.0", default-features = false }
 url = "2.5.9"
 webpki-root-certs = "1.0.12"

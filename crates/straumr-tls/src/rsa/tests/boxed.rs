@@ -550,6 +550,15 @@ fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
         .unwrap();
     let parsed = BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&der, b"pass").unwrap();
     assert_eq!(parsed.to_pkcs1_der(), sk.to_pkcs1_der());
+    use crate::der::pkcs8::pbes2;
+    assert_eq!(
+        BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&der, b"wrong").err(),
+        Some(Error::Decryption(pbes2::Error::Decryption))
+    );
+    assert_eq!(
+        BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&sk.to_pkcs8_der(), b"pass").err(),
+        Some(Error::Decryption(pbes2::Error::BadEncoding))
+    );
 }
 
 /// RFC 5958 §2 requires the public key for v2.

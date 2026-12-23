@@ -281,8 +281,9 @@ pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Extension {
 ///
 /// The BIT STRING value carries the minimal trailing-zero-trimmed wire form
 /// described in DER §11.2.2: bits beyond the last 1 are dropped, the
-/// unused-bits prefix is updated accordingly. Empty bit-masks return the
-/// canonical `03 02 07 00` form.
+/// unused-bits prefix is updated accordingly. An empty bit-mask gives the
+/// empty BIT STRING `03 01 00`, which readers refuse: RFC 5280 requires at
+/// least one bit.
 pub fn key_usage(bits: KeyUsageBits) -> Extension {
     let mut value = Vec::with_capacity(4);
     let mask = bits.0;

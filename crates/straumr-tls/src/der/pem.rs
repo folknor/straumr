@@ -1,6 +1,7 @@
 //! Base64 and PEM encoding (RFC 4648 / RFC 7468).
 
 use super::Error;
+use crate::zeroize::Zeroizing;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -8,7 +9,16 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 
 /// Base64-encodes `data` (standard alphabet, with `=` padding).
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    let mut out = String::with_capacity(encoded_len(data.len()));
+    push_base64(&mut out, data);
+    out
+}
+
+fn encoded_len(bytes: usize) -> usize {
+    bytes.div_ceil(3) * 4
+}
+
+fn push_base64(out: &mut String, data: &[u8]) {
     for chunk in data.chunks(3) {
         let b0 = chunk[0];
         let b1 = chunk.get(1).copied().unwrap_or(0);
@@ -27,7 +37,6 @@ pub fn base64_encode(data: &[u8]) -> String {
             '='
         });
     }
-    out
 }
 
 /// Maps a Base64 character to its 6-bit value.
@@ -55,8 +64,11 @@ fn decode_char(c: u8) -> Option<u8> {
 /// emits a slightly different but technically valid Base64 form (e.g. no
 /// padding) is rejected, so two parsers reading the same PEM document
 /// agree on byte boundaries.
+///
+/// The bytes can be a private key. The buffer is as large as they can become
+/// and is wiped unless it is returned, so nothing of them stays behind.
 pub fn base64_decode(s: &str) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut out = Zeroizing::new(Vec::with_capacity(s.len().div_ceil(4) * 3));
     let mut acc = 0u32;
     let mut bits = 0u32;
     let mut total_data: usize = 0;
@@ -97,25 +109,28 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, Error> {
             return Err(Error::Pem);
         }
     }
-    Ok(out)
+    Ok(out.into_plain())
 }
 
 /// Wraps DER `der` bytes in a PEM document with the given `label`, e.g.
 /// `pem_encode("PRIVATE KEY", &der)`.
+///
+/// It writes into the document alone, which is allocated once at its size. So
+/// the caller holds the only copy of a private key that is encoded here.
 pub fn pem_encode(label: &str, der: &[u8]) -> String {
-    let b64 = base64_encode(der);
-    let mut out = String::with_capacity(b64.len() + label.len() * 2 + 64);
+    /// What makes a line of 64 characters.
+    const LINE: usize = 48;
+    /// The two boundaries with their line ends and without the label.
+    const BOUNDARIES: usize = "-----BEGIN -----\n-----END -----\n".len();
+    let mut out = String::with_capacity(
+        BOUNDARIES + 2 * label.len() + encoded_len(der.len()) + der.len().div_ceil(LINE),
+    );
     out.push_str("-----BEGIN ");
     out.push_str(label);
     out.push_str("-----\n");
-    let bytes = b64.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let end = (i + 64).min(bytes.len());
-        // base64 output is ASCII, so byte slicing is valid UTF-8.
-        out.push_str(core::str::from_utf8(&bytes[i..end]).unwrap());
+    for line in der.chunks(LINE) {
+        push_base64(&mut out, line);
         out.push('\n');
-        i = end;
     }
     out.push_str("-----END ");
     out.push_str(label);
@@ -186,6 +201,21 @@ mod tests {
         assert_eq!(pem_decode(&pem, "TEST KEY").unwrap(), der);
         // Wrong label is rejected.
         assert_eq!(pem_decode(&pem, "OTHER").unwrap_err(), Error::Pem);
+    }
+
+    /// A buffer that grows leaves its old contents to the allocator, and they
+    /// can be a private key.
+    #[test]
+    fn pem_documents_are_allocated_at_their_size() {
+        for len in [0, 1, 47, 48, 49, 96, 1200, 2400, 5000] {
+            let der = alloc::vec![0x5a; len];
+            let pem = pem_encode("PRIVATE KEY", &der);
+            assert_eq!(pem.capacity(), pem.len(), "{len}");
+            assert_eq!(pem_decode(&pem, "PRIVATE KEY").unwrap(), der);
+        }
+        // Not a whole number of groups: more bytes come out than of the last
+        // whole one, and all of it is an error.
+        assert_eq!(base64_decode("AAAAAAA"), Err(Error::Pem));
     }
 
     #[test]

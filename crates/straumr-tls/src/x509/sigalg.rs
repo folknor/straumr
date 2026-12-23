@@ -85,7 +85,8 @@ impl SignatureAlgorithmIdentifier {
     /// (or an empty SEQUENCE, whose DER defaults are SHA-1 / MGF1-SHA-1 /
     /// salt 20), any digest other than SHA-256/384/512, or a MGF other than
     /// MGF1 is [`Error::UnsupportedAlgorithm`]; a `trailerField` other than
-    /// 1 is [`Error::Malformed`] and trailing junk a DER error. The RFC 8702
+    /// 1 and a `saltLength` that writes its default out are
+    /// [`Error::Malformed`] and trailing junk a DER error. The RFC 8702
     /// `id-RSASSA-PSS-SHAKE128` / `-SHAKE256` identifiers must carry no
     /// parameters at all (§3.1).
     ///
@@ -291,6 +292,42 @@ mod tests {
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&bad_trailer)).err(),
             Some(Error::Malformed)
         );
+    }
+
+    /// One salt length has one encoding: shortest, and none for the default.
+    #[test]
+    fn pss_salt_length_has_one_encoding() {
+        use crate::der::{encode_tlv, tag};
+        let hash = encode_sequence(&oid_tlv(oid::ID_SHA256));
+        let mgf = encode_sequence(&[oid_tlv(oid::ID_MGF1), hash.clone()].concat());
+        let read = |salt: Option<&[u8]>| {
+            let salt = salt.map_or_else(Vec::new, |body| {
+                encode_context(2, &encode_tlv(tag::INTEGER, body))
+            });
+            let params = [encode_context(0, &hash), encode_context(1, &mgf), salt].concat();
+            SignatureAlgorithmIdentifier::from_der(&pss_algid(&encode_sequence(&params)))
+                .map(|alg| alg.pss_params().unwrap().salt_len)
+        };
+        for (salt, len) in [
+            (Some(&[0][..]), 0),
+            (Some(&[32]), 32),
+            (Some(&[0, 0x80]), 128),
+            (Some(&[1, 0]), 256),
+            (None, 20),
+        ] {
+            assert_eq!(read(salt), Ok(len), "{salt:?}");
+        }
+        for salt in [
+            &[20][..],
+            &[0, 20],
+            &[0, 32],
+            &[0, 0, 0x80],
+            &[0x80],
+            &[],
+            &[1, 0, 0, 0, 0],
+        ] {
+            assert!(read(Some(salt)).is_err(), "{salt:?}");
+        }
     }
 
     #[test]

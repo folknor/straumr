@@ -170,8 +170,9 @@ impl Default for Pbes2Limits {
     }
 }
 
-/// Errors returned by [`encrypt`] and [`decrypt`] and their variants.
-#[derive(Debug, PartialEq, Eq)]
+/// Errors returned by [`encrypt`] and [`decrypt`] and their variants. A reader
+/// of private keys passes them on as its cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The generator could not supply the salt or initialization vector.
@@ -184,11 +185,14 @@ pub enum Error {
     UnsupportedAlgorithm,
     /// AEAD authentication failed OR CBC padding was invalid OR the
     /// derived key was somehow wrong. Returned as one variant to avoid a
-    /// padding oracle.
+    /// padding oracle. A reader of private keys also returns it if what came
+    /// out is no `PrivateKeyInfo`. In short, the password is wrong or the
+    /// file is damaged.
     Decryption,
     /// The PBKDF2 salt is shorter than the minimum accepted.
     WeakKdfParameters,
-    /// The PBKDF2 salt exceeds [`Pbes2Params::MAX_SALT_LEN`].
+    /// The PBKDF2 salt exceeds [`Pbes2Params::MAX_SALT_LEN`], or the
+    /// iteration count does not even fit into 32 bits.
     ExcessiveKdfParameters,
     /// The PBKDF2 iteration count lies outside the accepted range.
     IterationsOutOfRange {
@@ -401,6 +405,18 @@ pub fn decrypt_with_limits(
     }
 }
 
+/// [`decrypt`] for a reader of private keys. What comes out has to be a
+/// `PrivateKeyInfo`: CBC has no tag, and to tell a wrong structure from wrong
+/// padding would say whether the padding was right.
+pub(crate) fn decrypt_private_key(
+    encrypted_pkcs8_der: &[u8],
+    password: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let plain = decrypt(encrypted_pkcs8_der, password)?;
+    super::PrivateKeyInfo::parse(&plain).map_err(|_| Error::Decryption)?;
+    Ok(plain)
+}
+
 /// PEM-wrapped variant of [`encrypt`] using the RFC 7468 §11
 /// `ENCRYPTED PRIVATE KEY` label, with the same errors.
 pub fn encrypt_pem(
@@ -549,10 +565,9 @@ fn integer_to_u32(bytes: &[u8]) -> Result<u32, Error> {
 
 /// [`integer_to_u32`] for the PBKDF2 iteration count: a value wider than 32
 /// bits is above any sane ceiling, so it is classified as
-/// [`Error::WeakKdfParameters`] (the parameter-problem variant) rather than a
-/// bare encoding error.
+/// [`Error::ExcessiveKdfParameters`] rather than a bare encoding error.
 fn iteration_count_to_u32(bytes: &[u8]) -> Result<u32, Error> {
-    integer_to_u32_or(bytes, Error::WeakKdfParameters)
+    integer_to_u32_or(bytes, Error::ExcessiveKdfParameters)
 }
 
 fn integer_to_u32_or(bytes: &[u8], too_big: Error) -> Result<u32, Error> {
@@ -1219,15 +1234,15 @@ mod tests {
         assert_eq!(integer_to_u32(&[0x00, 0x01, 0x00]), Err(Error::BadEncoding));
         // Empty body is rejected.
         assert_eq!(integer_to_u32(&[]), Err(Error::BadEncoding));
-        // Beyond u32::MAX: a malformed field for keyLength/ICV, but the
-        // iteration count classifies it as a KDF-parameter problem.
+        // Beyond u32::MAX: a malformed field for keyLength/ICV, but an
+        // iteration count is then too high, and not too low.
         assert_eq!(
             integer_to_u32(&[0x01, 0x00, 0x00, 0x00, 0x00]),
             Err(Error::BadEncoding)
         );
         assert_eq!(
             iteration_count_to_u32(&[0x01, 0x00, 0x00, 0x00, 0x00]),
-            Err(Error::WeakKdfParameters)
+            Err(Error::ExcessiveKdfParameters)
         );
         assert_eq!(iteration_count_to_u32(&[0x00, 0x9C, 0x40]), Ok(40_000));
         assert_eq!(iteration_count_to_u32(&[0x80]), Err(Error::BadEncoding));

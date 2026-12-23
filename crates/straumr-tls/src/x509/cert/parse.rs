@@ -856,16 +856,31 @@ impl Certificate {
         Ok(())
     }
 
-    /// Checks that the certificate is structurally well-formed: the outer
-    /// SEQUENCE, signature algorithm and value, and every parsed `TBSCertificate`
-    /// field (issuer, validity, subject, SPKI, extensions). Returns
-    /// [`Error::Malformed`] on any structural defect.
+    /// Checks that the certificate is structurally well-formed, whatever
+    /// algorithms it uses: the outer SEQUENCE, the two signature
+    /// AlgorithmIdentifiers, which have to be the same, the signature value,
+    /// the version, the serial number, the names, the validity, the framing of
+    /// the public key and of the extensions, and the dNSName entries. Returns
+    /// [`Error::Malformed`] or a DER error on any defect of these.
+    ///
+    /// [`parse_der`](Self::parse_der) looks closer, at the key itself and at the
+    /// contents of every extension that this crate knows.
     pub fn check_well_formed(&self) -> Result<(), Error> {
-        self.parts()?; // outer structure: tbs, signatureAlgorithm, signature
+        self.check_signature_algid_consistent()?;
+        self.serial_number()?;
         self.issuer()?;
         self.validity()?;
         self.subject()?;
-        self.subject_alt_names()?; // walks SPKI + extensions
+        let mut spki = Reader::new(self.spki_der()?).read_sequence()?;
+        let mut algorithm = spki.read_sequence()?;
+        parse_oid(algorithm.read_oid()?)?;
+        if !algorithm.is_empty() {
+            algorithm.read_element()?;
+        }
+        algorithm.finish()?;
+        spki.read_bit_string()?;
+        spki.finish()?;
+        self.subject_alt_names()?; // walks version + extensions
         Ok(())
     }
 }
@@ -1612,6 +1627,50 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             cert.verify_signature_with(&pub_key),
             Err(Error::Malformed)
         ));
+        assert_eq!(cert.check_well_formed(), Err(Error::Malformed));
+    }
+
+    /// Every field that it names is looked at, for a key of an unknown kind too.
+    #[test]
+    fn well_formed_covers_the_serial_number_and_the_key() {
+        use crate::der::{encode_context, encode_integer, encode_null, encode_tlv};
+        let name = DistinguishedName::common_name("framing").to_der();
+        let check = |serial: &[u8], spki: &[Vec<u8>]| {
+            let algid = encode_sequence(&oid_tlv(&[1, 2, 3, 4]));
+            let tbs = encode_sequence(
+                &[
+                    encode_context(0, &encode_integer(&[2])),
+                    encode_tlv(tag::INTEGER, serial),
+                    algid.clone(),
+                    name.clone(),
+                    validity().to_der().unwrap(),
+                    name.clone(),
+                    encode_sequence(&spki.concat()),
+                ]
+                .concat(),
+            );
+            let der = encode_sequence(&[tbs, algid, encode_bit_string(&[1])].concat());
+            Certificate::from_der(der).unwrap().check_well_formed()
+        };
+        let algorithm = |parameters: &[u8]| {
+            encode_sequence(&[oid_tlv(&[1, 2, 3, 5]), parameters.to_vec()].concat())
+        };
+        let (null, bits) = (encode_null(), encode_bit_string(&[4, 5]));
+        for good in [algorithm(&[]), algorithm(&null)] {
+            assert_eq!(check(&[1], &[good, bits.clone()]), Ok(()));
+        }
+        let good = [algorithm(&[]), bits.clone()];
+        for serial in [&[][..], &[0x80], &[0, 1], &[1; 21]] {
+            assert!(check(serial, &good).is_err(), "{serial:?}");
+        }
+        for spki in [
+            vec![algorithm(&[])],
+            vec![algorithm(&[]), null.clone()],
+            vec![algorithm(&[]), bits.clone(), null.clone()],
+            vec![algorithm(&[null.clone(), null.clone()].concat()), bits],
+        ] {
+            assert!(check(&[1], &spki).is_err(), "{spki:02x?}");
+        }
     }
 
     /// Assembles `Certificate { tbs, outer_algid, sig }` around a hand-built

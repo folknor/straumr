@@ -560,11 +560,17 @@ mod tests {
         let hash_algid = encode_sequence(&[oid_tlv(hash), encode_null()].concat());
         let mgf1_hash_algid = encode_sequence(&[oid_tlv(mgf1_hash), encode_null()].concat());
         let mgf_algid = encode_sequence(&[oid_tlv(oid::ID_MGF1), mgf1_hash_algid].concat());
+        // DER leaves the default out.
+        let salt = if salt_len == 20 {
+            alloc::vec::Vec::new()
+        } else {
+            encode_context(2, &encode_integer(&[salt_len]))
+        };
         encode_sequence(
             &[
                 encode_context(0, &hash_algid),
                 encode_context(1, &mgf_algid),
-                encode_context(2, &encode_integer(&[salt_len])),
+                salt,
             ]
             .concat(),
         )

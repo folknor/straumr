@@ -480,54 +480,62 @@ fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
     Some(out)
 }
 
-/// RFC 4518 §2, caseIgnoreMatch for whole values. Keep the Unicode 3.2
-/// repertoire even when the normalizer knows newer compatibility characters.
+/// The form in which two spellings of one value are the same string: RFC 5280
+/// §7.1 with the string preparation of RFC 4518 §2 for caseIgnoreMatch, by the
+/// Unicode version of the tables and not the 3.2 that the RFC was written for.
+/// Characters that are not assigned, private, or stand for one that was lost
+/// give `None`, since nobody can say what they equal.
 fn normalize_dir_string(s: &str) -> Option<String> {
-    use stringprep::tables;
-    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+    use icu_properties::{
+        CodePointMapData, CodePointSetData,
+        props::{DefaultIgnorableCodePoint, GeneralCategory as Category},
+    };
+    let category = CodePointMapData::<Category>::new();
+    let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
 
-    if s.chars().any(tables::unassigned_code_point) {
-        return None;
-    }
-    let mapped = s.chars().filter_map(|c| match c {
-        // LDAP maps separators (including line and paragraph separators)
-        // before dropping other control and format characters.
-        c if tables::x520_mapped_to_space(c) => Some(' '),
-        c if tables::commonly_mapped_to_nothing(c)
-            || tables::ascii_control_character(c)
-            || tables::non_ascii_control_character(c)
-            || tables::tagging_character(c)
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}') =>
-        {
-            None
+    let mut mapped = String::with_capacity(s.len());
+    for c in s.chars() {
+        match (category.get(c), c) {
+            (Category::Unassigned | Category::PrivateUse, _) | (_, '\u{fffd}') => return None,
+            // §2.2 makes a space of every separator, tabs and line ends
+            // included, and drops the other control characters and what has
+            // no glyph, and by name U+1806 and U+FFFC.
+            (
+                Category::SpaceSeparator | Category::LineSeparator | Category::ParagraphSeparator,
+                _,
+            )
+            | (_, '\t'..='\r' | '\u{85}') => mapped.push(' '),
+            (Category::Control | Category::Format, _) | (_, '\u{1806}' | '\u{fffc}') => {}
+            // A filler takes the place of a Hangul letter and is not seen.
+            // The RFC does not drop it, and nobody would see it left.
+            (Category::OtherLetter, c) if ignorable.contains(c) => return None,
+            (_, c) if ignorable.contains(c) => {}
+            (_, c) => mapped.push(c),
         }
-        // Undo the five post-3.2 decomposition changes of Unicode
-        // Corrigendum 4 before applying the current NFKC tables.
-        '\u{2f868}' => Some('\u{2136a}'),
-        '\u{2f874}' => Some('\u{5f33}'),
-        '\u{2f91f}' => Some('\u{43ab}'),
-        '\u{2f95f}' => Some('\u{7aae}'),
-        '\u{2f9bf}' => Some('\u{4d57}'),
-        _ => Some(c),
-    });
-    let mut chars = mapped
-        .flat_map(tables::case_fold_for_nfkc)
-        .nfkc()
-        .peekable();
-    let mut out = String::with_capacity(s.len());
+    }
+
+    // Folding can undo a normalization and the other way around, so both are
+    // done twice (Unicode §3.13, compatibility caseless match).
+    let nfkc = ComposingNormalizerBorrowed::new_nfkc();
+    let decomposed = DecomposingNormalizerBorrowed::new_nfd().normalize_iter(mapped.chars());
+    let folded: String = nfkc.normalize_iter(fold_case(decomposed)).collect();
+    let mut chars = nfkc.normalize_iter(fold_case(folded.chars())).peekable();
+
+    let mut out = String::with_capacity(folded.len());
     let mut space = false;
     while let Some(c) = chars.next() {
-        if tables::unassigned_code_point(c)
-            || tables::change_display_properties_or_deprecated(c)
-            || tables::private_use(c)
-            || tables::non_character_code_point(c)
-            || c == '\u{fffd}'
-        {
-            return None;
-        }
         // For equality the common outer padding can be omitted and
-        // each internal run represented by one separator (§2.6.1).
-        if c == ' ' && !chars.peek().copied().is_some_and(is_combining_mark) {
+        // each internal run represented by one separator (§2.6.1). A space
+        // that carries a combining mark belongs to the text.
+        let padding = c == ' '
+            && !chars.peek().is_some_and(|&next| {
+                matches!(
+                    category.get(next),
+                    Category::NonspacingMark | Category::SpacingMark | Category::EnclosingMark
+                )
+            });
+        if padding {
             space = !out.is_empty();
         } else {
             if space {
@@ -540,12 +548,18 @@ fn normalize_dir_string(s: &str) -> Option<String> {
     Some(out)
 }
 
-fn atv_matches(name: &Attribute<'_>, base: &Attribute<'_>, fail_closed: bool) -> bool {
-    name.oid == base.oid
-        && match (&name.value, &base.value) {
-            (Some(n), Some(b)) => n == b,
-            _ => fail_closed,
-        }
+/// Full case folding, by the case mappings of the standard library: down, up
+/// and down again takes every spelling to one form (`ẞ`, `ß` and `SS` to `ss`).
+/// The dotless i has its capital in common with the other one and is still
+/// another letter, which Unicode does not fold.
+fn fold_case(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    chars.flat_map(char::to_lowercase).flat_map(|c| {
+        let kept = (c == '\u{131}').then_some(c);
+        let folded = kept
+            .is_none()
+            .then(|| c.to_uppercase().flat_map(char::to_lowercase));
+        kept.into_iter().chain(folded.into_iter().flatten())
+    })
 }
 
 /// Upper bound on the attributes of one RDN that [`rdn_matches`] pairs up;
@@ -555,37 +569,47 @@ const MAX_RDN_ATTRS: usize = super::VERIFY_LIMITS.rdn_attributes;
 /// Whether two RDNs (sets of `AttributeTypeAndValue`) match: same number of
 /// attributes and a one-to-one pairing of matching attributes, irrespective
 /// of order (an RDN is a SET).
+///
+/// A value that could not be prepared matches none, or with `fail_closed`
+/// any of its attribute type. Equal values can be paired off first in any
+/// order: whoever takes one of them takes nothing from the others. So there
+/// is nothing to try out, which a CA could make expensive.
 fn rdn_matches(name: &[Attribute<'_>], base: &[Attribute<'_>], fail_closed: bool) -> bool {
-    fn pair(
-        name: &[Attribute<'_>],
-        base: &[Attribute<'_>],
-        used: &mut [bool],
-        fail_closed: bool,
-    ) -> bool {
-        let Some((first, rest)) = base.split_first() else {
-            return true;
-        };
-        for i in 0..name.len() {
-            if !used[i] && atv_matches(&name[i], first, fail_closed) {
-                used[i] = true;
-                if pair(name, rest, used, fail_closed) {
-                    return true;
-                }
-                used[i] = false;
-            }
-        }
-        false
+    fn count(attributes: &[&Attribute<'_>], oid: &[u8], known: bool) -> usize {
+        let of_type = attributes.iter().filter(|a| a.oid == oid);
+        of_type.filter(|a| a.value.is_some() == known).count()
     }
     if name.len() != base.len() {
         return false;
     }
-    // Multi-valued RDNs are rare and tiny; anything implausibly large is
-    // treated as undecodable rather than searched exhaustively.
+    // Multi-valued RDNs are rare and tiny.
     if name.len() > MAX_RDN_ATTRS {
         return fail_closed;
     }
-    let mut used = [false; MAX_RDN_ATTRS];
-    pair(name, base, &mut used[..name.len()], fail_closed)
+    let mut bases: Vec<&Attribute<'_>> = base.iter().collect();
+    let mut names: Vec<&Attribute<'_>> = Vec::new();
+    for attribute in name {
+        let equal = bases.iter().position(|b| {
+            b.oid == attribute.oid && attribute.value.is_some() && b.value == attribute.value
+        });
+        match equal {
+            Some(at) => {
+                bases.swap_remove(at);
+            }
+            None => names.push(attribute),
+        }
+    }
+    if !fail_closed {
+        return names.is_empty();
+    }
+    // What is left differs in every known value, so each of those needs a
+    // partner on the other side that is not known. With as many of the type on
+    // both sides, enough for one side is enough for the other.
+    names.iter().all(|a| {
+        let (known, unknown) = (count(&names, a.oid, true), count(&names, a.oid, false));
+        let partners = count(&bases, a.oid, false);
+        known + unknown == count(&bases, a.oid, true) + partners && known <= partners
+    })
 }
 
 /// True if the distinguished name `name` (a DER `Name` TLV) falls within
@@ -2293,7 +2317,49 @@ mod tests {
     /// host escaped an excluded subtree.
     #[test]
     fn nc_non_ascii_mail_host_cannot_escape_excluded_subtree() {
+        use crate::der::{encode_bit_string, encode_sequence, tag::UTF8_STRING};
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::GeneralName::{Dns, Email};
+        use crate::x509::{CertSigner, cert::build_tbs_raw};
+        // The key of the intermediate, the second that `build_nc_chain` draws.
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"nc-forms", b"n", &[]);
+        let mut draw = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let (_, int_key) = (draw(), draw());
+        let signer = CertSigner::Ecdsa(&int_key);
+        let int_name = DistinguishedName::common_name("nc-forms-int");
+        // The attribute is an IA5String, and in one of those such a host is
+        // malformed. In a string that has the characters it can be read.
+        let under = |nc, email: &str| {
+            let (root, int, leaf) = build_nc_chain(
+                None,
+                Some(nc),
+                &int_name,
+                &[],
+                &DistinguishedName::common_name("leaf"),
+                &[Dns("host.example".into())],
+                &[],
+            );
+            let subject = raw_name(&[
+                (oid::COMMON_NAME, UTF8_STRING, "leaf"),
+                (oid::EMAIL_ADDRESS, UTF8_STRING, email),
+            ]);
+            let algorithm = signer.algorithm_identifier();
+            let tbs = build_tbs_raw(
+                3,
+                &int_name,
+                &subject,
+                &validity(),
+                leaf.spki_der().unwrap(),
+                &algorithm,
+                &leaf.extensions().unwrap(),
+            )
+            .unwrap();
+            let signature = encode_bit_string(&signer.sign(&tbs).unwrap());
+            let leaf = encode_sequence(&[tbs, algorithm, signature].concat());
+            verify_nc_chain(&root, &int, &Certificate::from_der(leaf).unwrap())
+        };
+        let nc = |excluded: &str| nc_ext(&[], &[Email(excluded.into())], true);
+        under(nc("victim.example"), "a@other.example").unwrap();
         for (excluded, host) in [
             ("victim.example", "\u{ff56}ictim.example"),
             ("xn--bcher-kva.example", "b\u{fc}cher.example"),
@@ -2303,14 +2369,8 @@ mod tests {
                 ReferenceName::parse(excluded),
                 "{host}"
             );
-            let subject = DistinguishedName::common_name("leaf")
-                .with_email_address(&alloc::format!("a@{host}"));
             assert_eq!(
-                why(leaf_under(
-                    nc_ext(&[], &[Email(excluded.into())], true),
-                    &subject,
-                    &[Dns("host.example".into())]
-                )),
+                why(under(nc(excluded), &alloc::format!("a@{host}"))),
                 Fault::at(Reason::NameConstraint(NameForm::Email), 0),
                 "{host}"
             );
@@ -2503,14 +2563,108 @@ mod tests {
     fn nc_directory_name_preparation_failure_is_indeterminate() {
         use crate::der::tag;
         let org = |s| raw_name(&[(oid::ORGANIZATION, tag::UTF8_STRING, s)]);
-        for invalid in ["\u{e000}", "\u{fffd}", "\u{0221}"] {
+        // Private, lost, never to be assigned, not assigned so far, and a
+        // letter that nobody sees.
+        for invalid in [
+            "\u{e000}",
+            "\u{fffd}",
+            "\u{fdd0}",
+            "\u{378}",
+            "Corp\u{3164}",
+        ] {
             for base in [invalid, "Corp"] {
                 assert!(!dn_in_subtree(&org(invalid), &org(base), false));
+                assert!(!dn_in_subtree(&org(base), &org(invalid), false));
                 assert!(dn_in_subtree(&org(invalid), &org(base), true));
+                assert!(dn_in_subtree(&org(base), &org(invalid), true));
             }
         }
         // SPACE followed by a combining mark belongs to the value.
         assert!(!dn_in_subtree(&org("a  \u{301}"), &org("a \u{301}"), true));
+    }
+
+    #[test]
+    fn spellings_of_a_directory_value() {
+        let same = |a: &str, b: &str| {
+            let (a, b) = (normalize_dir_string(a), normalize_dir_string(b));
+            a.is_some() && a == b
+        };
+        for (a, b) in [
+            ("Straße", "STRASSE"),
+            ("STRAẞE", "strasse"),
+            ("ΟΔΟΣ", "οδος"),
+            ("ΟΔΟΣ", "οδοσ"),
+            // A dot of its own, and the letter that has one.
+            ("İzmir", "i\u{307}zmir"),
+            // Letters with capitals only once they are normalized.
+            ("ﬁrma ℡", "FIRMA TEL"),
+            ("\u{1d400}cme", "acme"),
+            ("Å", "å"),
+            // Separators of any kind, and what nobody sees.
+            ("A\tB\u{2028}C\u{3000}D\u{85}E", " a b  c d e "),
+            (
+                "A\u{200b}\u{fe0f}\u{feff}\u{1806}\u{fffc}\u{e0020}B\u{7}",
+                "ab",
+            ),
+            // Assigned after 2002: a letter with a capital, a currency, a pair
+            // of cases in a script of its own.
+            ("ȡ", "ȡ"),
+            ("₿ank", "₿ANK"),
+            ("\u{1e900}\u{1e901}", "\u{1e922}\u{1e923}"),
+            ("株式会社\u{1f600}", "株式会社\u{1f600}"),
+        ] {
+            assert!(same(a, b), "{a:?} and {b:?}");
+        }
+        for (a, b) in [
+            ("Dil", "Dıl"),
+            ("DİL", "dil"),
+            ("Corp", "Соrр"),
+            ("Corp", "C orp"),
+            ("a", "á"),
+            ("₿ank", "Bank"),
+        ] {
+            assert!(!same(a, b), "{a:?} and {b:?}");
+        }
+    }
+
+    /// One attribute that cannot be compared stands for one other, and not for
+    /// two. What a CA can put into an RDN costs no search through all orders.
+    #[test]
+    fn attributes_of_an_rdn_are_paired_off() {
+        let rdn = |values: &[&'static str]| -> Vec<Attribute<'static>> {
+            let attribute = |v: &&'static str| {
+                let (oid, value) = v.split_at(1);
+                Attribute {
+                    oid: oid.as_bytes(),
+                    value: (value != "?").then(|| value.into()),
+                }
+            };
+            values.iter().map(attribute).collect()
+        };
+        for (name, base, permitted, excluded) in [
+            (&["1a", "1b"][..], &["1b", "1a"][..], true, true),
+            (&["1a", "2b"], &["1b", "2a"], false, false),
+            (&["1a", "1a"], &["1a", "1b"], false, false),
+            (&["1?", "1a"], &["1a", "1b"], false, true),
+            (&["1?", "1a"], &["1a", "1?"], false, true),
+            (&["1?", "1a"], &["1?", "1b"], false, true),
+            (&["1?", "1a"], &["1b", "1c"], false, false),
+            (&["1?", "2a"], &["1b", "2b"], false, false),
+            (&["1?", "2a"], &["1b", "2a"], false, true),
+            (&["1?", "2a"], &["2?", "2a"], false, false),
+            (&["1a"], &["1a", "1?"], false, false),
+        ] {
+            let (name, base) = (rdn(name), rdn(base));
+            for (a, b) in [(&name, &base), (&base, &name)] {
+                assert_eq!(rdn_matches(a, b, false), permitted);
+                assert_eq!(rdn_matches(a, b, true), excluded);
+            }
+        }
+        let name = rdn(&["1a", "1a", "1a", "1a", "1a", "1a", "1a", "1b"]);
+        let base = rdn(&["1a", "1a", "1a", "1a", "1a", "1a", "1a", "1c"]);
+        for _ in 0..100_000 {
+            assert!(!rdn_matches(&name, &base, true));
+        }
     }
 
     #[test]

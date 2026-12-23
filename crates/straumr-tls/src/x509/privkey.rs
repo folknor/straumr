@@ -102,9 +102,14 @@ impl AnyPrivateKey {
     /// [`Error::PasswordRequired`]); a plaintext key ignores any supplied
     /// password.
     ///
-    /// Encrypted input is PBES2 (PBKDF2 with AES-CBC or AES-GCM). A wrong password (or otherwise
-    /// undecryptable blob) yields [`Error::Malformed`]. An algorithm this crate
-    /// does not support yields [`Error::UnsupportedAlgorithm`].
+    /// Encrypted input is PBES2 (PBKDF2 with HMAC-SHA-256 or HMAC-SHA-512, and
+    /// AES-256 in CBC or GCM mode) within
+    /// [`Pbes2Limits::DEFAULT`](crate::der::pkcs8::pbes2::Pbes2Limits::DEFAULT).
+    /// Anything else in its place is [`Error::Decryption`] with the cause: a
+    /// wrong password, which cannot be told from a damaged file, or an iteration
+    /// count that is too low, as with the 2048 that OpenSSL uses unless told
+    /// otherwise. An algorithm this crate does not support yields
+    /// [`Error::UnsupportedAlgorithm`], in the envelope as in the key.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "The public parser takes its options by value like the PEM entry point"
@@ -191,9 +196,9 @@ fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, Error> {
 /// Decrypts a PBES2 `EncryptedPrivateKeyInfo` to its inner PKCS#8 DER.
 fn decrypt_pkcs8(der: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     use crate::der::pkcs8::pbes2;
-    pbes2::decrypt(der, password).map_err(|error| match error {
+    pbes2::decrypt_private_key(der, password).map_err(|error| match error {
         pbes2::Error::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
-        _ => Error::Malformed,
+        cause => Error::Decryption(cause),
     })
 }
 
@@ -312,7 +317,71 @@ mod tests {
         // Wrong password fails to decrypt.
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_pem(&pem, Pkcs8ReadOptions::new().password(b"wrong")),
-            Err(Error::Malformed)
+            Err(Error::Decryption(
+                crate::der::pkcs8::pbes2::Error::Decryption
+            ))
+        ));
+    }
+
+    /// Each fault asks for something else of whoever has the file, and what is
+    /// inside of a CBC envelope never says that its padding was right.
+    #[test]
+    fn a_refused_envelope_says_why() {
+        use crate::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Params};
+        use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
+        let mut r = rng(b"refused-envelope");
+        let read =
+            |der: &[u8]| AnyPrivateKey::from_pkcs8_der(der, Pkcs8ReadOptions::new().password(b"p"));
+        for cipher in [CipherChoice::Aes256Cbc, CipherChoice::Aes256Gcm] {
+            let params = Pbes2Params {
+                kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
+                cipher,
+                salt_len: 16,
+            };
+            // It decrypts, and there is no key in it.
+            let envelope = pbes2::encrypt(b"not a key", b"p", &params, &mut r).unwrap();
+            assert!(matches!(
+                read(&envelope),
+                Err(Error::Decryption(pbes2::Error::Decryption))
+            ));
+        }
+
+        // What OpenSSL writes by itself.
+        let sequence = |parts: &[Vec<u8>]| encode_sequence(&parts.concat());
+        let prf = sequence(&[
+            oid_tlv(&[1, 2, 840, 113549, 2, 9]),
+            crate::der::encode_null(),
+        ]);
+        let kdf = sequence(&[
+            encode_octet_string(&[7; 16]),
+            encode_integer(&2048u32.to_be_bytes()),
+            prf,
+        ]);
+        let scheme = sequence(&[
+            sequence(&[oid_tlv(&[1, 2, 840, 113549, 1, 5, 12]), kdf]),
+            sequence(&[
+                oid_tlv(&[2, 16, 840, 1, 101, 3, 4, 1, 42]),
+                encode_octet_string(&[0; 16]),
+            ]),
+        ]);
+        let envelope = sequence(&[
+            sequence(&[oid_tlv(&[1, 2, 840, 113549, 1, 5, 13]), scheme]),
+            encode_octet_string(&[0; 16]),
+        ]);
+        assert!(matches!(
+            read(&envelope),
+            Err(Error::Decryption(pbes2::Error::IterationsOutOfRange {
+                iterations: 2048,
+                ..
+            }))
+        ));
+        let truncated = sequence(&[
+            sequence(&[oid_tlv(&[1, 2, 840, 113549, 1, 5, 13])]),
+            encode_octet_string(&[]),
+        ]);
+        assert!(matches!(
+            read(&truncated),
+            Err(Error::Decryption(pbes2::Error::BadEncoding))
         ));
     }
 

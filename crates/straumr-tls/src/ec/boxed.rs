@@ -600,10 +600,11 @@ impl BoxedEcdsaPrivateKey {
     }
 
     /// Parses an `EncryptedPrivateKeyInfo` DER (PBES2) and decrypts it back to a
-    /// PKCS#8 EC private key. Mirrors `BoxedRsaPrivateKey`.
+    /// PKCS#8 EC private key. An envelope that is not opened is
+    /// [`Error::Decryption`] with the cause.
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, Error> {
-        let inner =
-            crate::der::pkcs8::pbes2::decrypt(der, password).map_err(|_| Error::Malformed)?;
+        let inner = crate::der::pkcs8::pbes2::decrypt_private_key(der, password)
+            .map_err(Error::Decryption)?;
         Self::from_pkcs8_der(&inner)
     }
 
@@ -1069,6 +1070,12 @@ x2dqVh/sT12MnE=\n\
         let parsed_der =
             BoxedEcdsaPrivateKey::from_pkcs8_der_encrypted(&der, b"swordfish").unwrap();
         assert_eq!(parsed_der.public_key().to_sec1(), sk.public_key().to_sec1());
+        assert_eq!(
+            BoxedEcdsaPrivateKey::from_pkcs8_der_encrypted(&der, b"wrong").err(),
+            Some(Error::Decryption(
+                crate::der::pkcs8::pbes2::Error::Decryption
+            ))
+        );
     }
 
     #[test]

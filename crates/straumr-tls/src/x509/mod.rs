@@ -252,6 +252,9 @@ pub enum Error {
     /// decrypt it (see
     /// [`AnyPrivateKey::from_pkcs8_der`](crate::x509::AnyPrivateKey::from_pkcs8_der)).
     PasswordRequired,
+    /// A PKCS#8 `EncryptedPrivateKeyInfo` was not decrypted. The cause tells a
+    /// wrong password or a damaged file from parameters that are not accepted.
+    Decryption(crate::der::pkcs8::pbes2::Error),
 }
 
 impl From<crate::der::Error> for Error {
@@ -283,6 +286,7 @@ impl core::fmt::Display for Error {
             Error::PasswordRequired => {
                 f.write_str("encrypted PKCS#8 private key requires a password")
             }
+            Error::Decryption(_) => f.write_str("encrypted PKCS#8 private key was not decrypted"),
         }
     }
 }
@@ -294,6 +298,7 @@ impl core::error::Error for Error {
             Self::Rsa(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
+            Self::Decryption(cause) => Some(cause),
             _ => None,
         }
     }

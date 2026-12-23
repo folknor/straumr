@@ -35,6 +35,8 @@ pub enum Error {
     Verification,
     /// An encoded point or signature was malformed.
     Malformed,
+    /// An encrypted PKCS#8 key was not decrypted, for the reason given.
+    Decryption(crate::der::pkcs8::pbes2::Error),
 }
 
 impl core::fmt::Display for Error {
@@ -43,8 +45,16 @@ impl core::fmt::Display for Error {
             Error::InvalidInput => f.write_str("invalid elliptic-curve input"),
             Error::Verification => f.write_str("ECDSA signature verification failed"),
             Error::Malformed => f.write_str("malformed elliptic-curve encoding"),
+            Error::Decryption(_) => f.write_str("the encrypted EC key was not decrypted"),
         }
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Decryption(cause) => Some(cause),
+            Self::InvalidInput | Self::Verification | Self::Malformed => None,
+        }
+    }
+}

@@ -69,7 +69,8 @@ pub enum CertificateReason {
     /// mathematically impossible. The cause is what was wrong with it, unless
     /// only the system knows.
     Malformed(Option<crate::x509::Error>),
-    /// Its serial number is zero or negative.
+    /// Its serial number is zero. With a negative one it is
+    /// [`Malformed`](Self::Malformed).
     InvalidSerial,
     /// Its public key is of a kind or a size that the signature policy does
     /// not allow, or one that cannot sign at all. From the built-in

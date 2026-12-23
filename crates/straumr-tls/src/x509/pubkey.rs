@@ -137,7 +137,9 @@ impl PssRestriction {
     /// DER `DEFAULT` handling is load-bearing: an *absent* field encodes the
     /// SHA-1 / MGF1-SHA-1 / saltLength 20 default, so an empty SEQUENCE is a
     /// SHA-1 restriction and rejected as unsupported like any other SHA-1
-    /// one. A `trailerField` other than 1 is malformed (RFC 4055 §3.1).
+    /// one, and a written saltLength of 20 is not DER. A `trailerField` other
+    /// than 1 is malformed. Its default may be written: RFC 4055 §3.1 has
+    /// every verifier accept both.
     pub(crate) fn decode(algid: &mut Reader<'_>) -> Result<Self, Error> {
         if algid.is_empty() {
             return Ok(PssRestriction::Unrestricted);
@@ -168,7 +170,11 @@ impl PssRestriction {
             let mut r = Reader::new(body);
             let bytes = r.read_integer_bytes()?;
             r.finish()?;
-            decode_small_uint(bytes)?
+            // No modulus has room for a salt whose length needs more bits.
+            match crate::der::unsigned_u32(bytes)? {
+                None | Some(20) => return Err(Error::Malformed),
+                Some(len) => len,
+            }
         } else {
             20
         };
@@ -233,23 +239,6 @@ fn decode_hash_algid(der: &[u8]) -> Result<HashId, Error> {
     h.finish()?;
     r.finish()?;
     HashId::from_oid(arcs.as_slice()).ok_or(Error::UnsupportedAlgorithm)
-}
-
-/// Decodes the content octets of a non-negative DER INTEGER into a `u32`
-/// (a leading `0x00` pad octet is legal; a set sign bit or an overflow is
-/// not a salt length any modulus admits).
-fn decode_small_uint(bytes: &[u8]) -> Result<u32, Error> {
-    if bytes.is_empty() || bytes[0] & 0x80 != 0 {
-        return Err(Error::Malformed);
-    }
-    let mut v: u32 = 0;
-    for &b in bytes {
-        v = v
-            .checked_mul(256)
-            .and_then(|v| v.checked_add(u32::from(b)))
-            .ok_or(Error::Malformed)?;
-    }
-    Ok(v)
 }
 
 /// A public key whose algorithm is determined at runtime - the form recovered

@@ -75,7 +75,8 @@ impl CertificationRequest {
 
     /// Creates a CSR for `subject` carrying an arbitrary slice of v3 extensions
     /// inside an `extensionRequest` PKCS#9 attribute (`SEQUENCE OF Extension`).
-    /// An empty slice yields a CSR with an empty `attributes [0]` field.
+    /// An empty slice yields a CSR with an empty `attributes [0]` field. A
+    /// subject with a character that its attribute cannot hold is an error.
     pub fn create_with_extensions(
         signer: &CertSigner,
         subject: &DistinguishedName,
@@ -85,7 +86,7 @@ impl CertificationRequest {
         let cri = encode_sequence(
             &[
                 encode_integer(&[0]), // version v1 (0)
-                subject.to_der(),
+                subject.to_signable_der()?,
                 spki,
                 attributes(extensions),
             ]
@@ -101,7 +102,9 @@ impl CertificationRequest {
     /// no trailing bytes - matches the strict-DER posture of
     /// [`super::Certificate::from_der`] and
     /// [`super::CertificateRevocationList::from_der`]). Two implementations
-    /// parsing the same blob then agree on what was signed.
+    /// parsing the same blob then agree on what was signed. Nothing else is
+    /// checked: before [`verify_self_signed`](Self::verify_self_signed) nobody
+    /// has shown to hold the key, and what the accessors return is a claim.
     pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
         let mut r = Reader::new(&der);
         r.read_sequence()?;
@@ -596,6 +599,25 @@ mod tests {
         ];
         repeated.sort();
         assert!(read(&encode_context(0, &repeated.concat())).is_err());
+    }
+
+    /// What is signed can be read, by the reader here as well.
+    #[test]
+    fn a_subject_that_no_reader_takes_is_not_signed() {
+        let key = ec_signer_key();
+        let create = |subject: &DistinguishedName| {
+            CertificationRequest::create(&CertSigner::Ecdsa(&key), subject, &[])
+        };
+        let name = DistinguishedName::common_name;
+        for subject in [
+            name("two\nlines"),
+            name("x").with_country("Ø"),
+            name("x").with_email_address("a@bücher.example"),
+        ] {
+            assert!(create(&subject).is_err(), "{subject:?}");
+        }
+        let unusual = name("Ø").with_organization("Þórsmörk");
+        assert_eq!(create(&unusual).unwrap().subject().unwrap(), unusual);
     }
 
     #[test]

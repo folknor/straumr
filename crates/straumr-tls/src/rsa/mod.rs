@@ -110,6 +110,8 @@ pub enum Error {
     /// The key's component values are not a well-formed RSA public/private key
     /// (e.g. `e = 0`, `e` even, `e ≥ n`).
     InvalidKey,
+    /// An encrypted PKCS#8 key was not decrypted, for the reason given.
+    Decryption(crate::der::pkcs8::pbes2::Error),
 }
 
 impl core::fmt::Display for Error {
@@ -132,6 +134,7 @@ impl core::fmt::Display for Error {
             Error::Exponent => "invalid RSA public exponent",
             Error::PrimeCount => "too many RSA prime factors",
             Error::InvalidKey => "RSA key components are malformed",
+            Error::Decryption(_) => "the encrypted RSA key was not decrypted",
         };
         f.write_str(msg)
     }
@@ -142,6 +145,7 @@ impl core::error::Error for Error {
         match self {
             Self::Der(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
+            Self::Decryption(cause) => Some(cause),
             _ => None,
         }
     }

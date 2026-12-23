@@ -83,6 +83,15 @@ impl DistinguishedName {
         encode_sequence(&rdns)
     }
 
+    /// [`Self::to_der`] for a name that is going to be signed. Readers refuse
+    /// some that the fields can hold, this crate's own among them: a control
+    /// character, or one beyond ASCII in the country or the e-mail address.
+    pub(crate) fn to_signable_der(&self) -> Result<Vec<u8>, Error> {
+        let der = self.to_der();
+        Self::skip(&mut Reader::new(&der))?;
+        Ok(der)
+    }
+
     /// Reads one `Name` (`RDNSequence`) from `reader`.
     pub(crate) fn decode(reader: &mut Reader) -> Result<Self, Error> {
         Self::decode_with_emails(reader, |_| {})
@@ -223,9 +232,17 @@ pub(crate) fn decode_directory_string(tag: u8, value: &[u8]) -> Result<String, E
 /// without building the string.
 fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Result<(), Error> {
     match tag {
-        // UTF8String / PrintableString / IA5String are all ASCII- or
-        // UTF-8-compatible byte sequences: validate as UTF-8 and keep.
-        tag::UTF8_STRING | tag::PRINTABLE_STRING | tag::IA5_STRING => {
+        // Both are repertoires within ASCII. A byte above it has no meaning
+        // there, and one reader takes it for UTF-8 and another for Latin-1.
+        // PrintableString has fewer characters still, but issuers put `*`,
+        // `@`, `&` and `_` into it, which everybody reads the same way.
+        tag::PRINTABLE_STRING | tag::IA5_STRING => {
+            if !value.is_ascii() {
+                return Err(Error::Malformed);
+            }
+            value.iter().for_each(|&b| f(b as char));
+        }
+        tag::UTF8_STRING => {
             core::str::from_utf8(value)
                 .map_err(|_| Error::Malformed)?
                 .chars()
@@ -298,6 +315,8 @@ mod tests {
             atv(tag::UTF8_STRING, b"\xff\xfe"),
             atv(tag::PRINTABLE_STRING, b"ok"),
             atv(tag::IA5_STRING, b"tab\there"),
+            atv(tag::IA5_STRING, "h\u{e9}".as_bytes()),
+            atv(tag::PRINTABLE_STRING, "h\u{e9}".as_bytes()),
             atv(TAG_BMP, &[0x00, 0x41, 0xd8, 0x00]),
             atv(TAG_BMP, &[0x00, 0x41, 0x00]),
             atv(TAG_BMP, &[0x00, 0x41, 0x00, 0x42]),
@@ -497,6 +516,23 @@ mod tests {
         let mut r = Reader::new(&der);
         let dn = DistinguishedName::decode(&mut r).unwrap();
         assert_eq!(dn.common_name.as_deref(), Some("Aé"));
+    }
+
+    /// The bytes of `é` in UTF-8 are two characters in Latin-1. In a string of
+    /// ASCII they are neither.
+    #[test]
+    fn decode_rejects_bytes_beyond_ascii_in_ascii_strings() {
+        for (tag, body, name) in [
+            (0x0c, "Aé".as_bytes(), Some("Aé")),
+            (0x13, "Aé".as_bytes(), None),
+            (0x16, "Aé".as_bytes(), None),
+            (0x16, b"A\xe9", None),
+            (0x13, b"*.a_b & c@d", Some("*.a_b & c@d")),
+        ] {
+            let der = name_with_cn_tag(tag, body);
+            let dn = DistinguishedName::decode(&mut Reader::new(&der));
+            assert_eq!(dn.ok().and_then(|dn| dn.common_name).as_deref(), name);
+        }
     }
 
     #[test]
