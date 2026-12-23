@@ -240,10 +240,7 @@ impl DroppedChanges {
     pub(crate) fn matters(&self) -> bool {
         self.forgotten != 0
             || self.changes.iter().any(|change| !change.is_done())
-            || self
-                .uploads
-                .iter()
-                .any(|upload| !upload.is_done() && !upload.is_undone())
+            || self.uploads.iter().any(|upload| !upload.is_settled())
     }
 }
 
@@ -427,8 +424,7 @@ impl Changes {
             }
         }
         while self.uploads.len() > MOST_KEPT {
-            let harmless =
-                |(_, upload): &(u64, InterruptedUpload)| upload.is_done() || upload.is_undone();
+            let harmless = |(_, upload): &(u64, InterruptedUpload)| upload.is_settled();
             let at = self.uploads.iter().position(harmless);
             self.uploads.remove(at.unwrap_or(0));
             self.forgotten += 1;
@@ -532,6 +528,27 @@ mod tests {
         changes.begin();
         let change = Mutation::RemoveFile { path: path(name) };
         changes.push(change, true, None, None, State::Final(fate));
+    }
+
+    #[test]
+    fn the_close_message_respects_atomic_cleanup() {
+        let mut dropped = DroppedChanges::default();
+        for (target, leftover) in [("/clean", Leftover::None), ("/retained", Leftover::Present)] {
+            dropped.uploads.push(InterruptedUpload {
+                path: path(target),
+                temporary: path("/part"),
+                publication: Publication::NotPublished,
+                leftover,
+            });
+        }
+        assert!(dropped.matters());
+        let error = crate::Error::Unsettled {
+            dropped,
+            source: None,
+        };
+        let message = error.to_string();
+        assert!(message.contains("/retained"));
+        assert!(!message.contains("/clean"), "{message}");
     }
 
     #[test]

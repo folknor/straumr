@@ -1237,3 +1237,36 @@ fn paths_keep_exact_bytes_and_share_the_same_component_rules() {
     let target = SymlinkTarget::new(b"../broken/\xff").unwrap();
     assert_eq!(target.as_bytes(), b"../broken/\xff");
 }
+
+#[test]
+fn decoding_a_body_respects_the_same_packet_limit_as_the_stream() {
+    let full = data(1, &vec![0; MAX_PACKET - 9]);
+    assert!(Message::decode(&full[4..]).is_ok());
+    let too_long = data(1, &vec![0; MAX_PACKET - 8]);
+    assert!(matches!(
+        Message::decode(&too_long[4..]),
+        Err(Error::Protocol(straumr_sftp::Violation::MessageLength(_)))
+    ));
+}
+
+#[test]
+fn cleanup_respects_slots_held_by_uncollected_handles() {
+    use straumr_sftp::session::MAX_OUTSTANDING;
+    let mut session = ready();
+    let path = common::remote("dir");
+    let handle_to_close = decoded(b"h");
+    for _ in 0..MAX_OUTSTANDING {
+        session.request(calls::open_dir(&path)).unwrap();
+    }
+    session.take_output();
+    for id in 0..u32::try_from(MAX_OUTSTANDING).unwrap() {
+        session.receive(&handle(id, &id.to_be_bytes())).unwrap();
+        session.close_abandoned(&handle_to_close).unwrap();
+    }
+    assert!(matches!(
+        session.close_abandoned(&handle_to_close),
+        Err(Error::LimitExceeded(Limit::Cleanup))
+    ));
+    session.abandon_all().unwrap();
+    assert_eq!(session.outstanding(), 2 * MAX_OUTSTANDING);
+}

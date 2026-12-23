@@ -100,6 +100,8 @@ pub enum PipeOp {
     WriteInput,
     /// Flushing SFTP input.
     FlushInput,
+    /// Shutting down SFTP input.
+    ShutdownInput,
     /// Reading process stderr.
     ReadStderr,
     /// Waiting for the SFTP process.
@@ -118,6 +120,7 @@ impl fmt::Display for PipeOp {
             Self::ReadOutput => "reading SFTP output",
             Self::WriteInput => "writing SFTP input",
             Self::FlushInput => "flushing SFTP input",
+            Self::ShutdownInput => "shutting down SFTP input",
             Self::ReadStderr => "reading process stderr",
             Self::Wait => "waiting for the SFTP process",
             Self::Kill => "killing the SFTP process",
@@ -670,7 +673,8 @@ pub enum Error {
     /// The handle belongs to another session.
     ForeignHandle,
     /// The checkpoint was begun for another remote path, or with another
-    /// [`UploadOptions::exclusive`](crate::UploadOptions::exclusive).
+    /// [`UploadOptions::exclusive`](crate::UploadOptions::exclusive), or lacks
+    /// confirmation of creation for a nonzero exclusive resume.
     CheckpointMismatch,
     /// A [`Session`](crate::session::Session) was given a request before the
     /// server's version arrived. It can still be used.
@@ -914,7 +918,7 @@ impl fmt::Display for Error {
                     write!(f, "{separator}{}", change.change)?;
                     separator = ", ";
                 }
-                for upload in dropped.uploads.iter().filter(|upload| !upload.is_done()) {
+                for upload in dropped.uploads.iter().filter(|upload| !upload.is_settled()) {
                     write!(f, "{separator}atomic upload of {}", upload.path)?;
                     separator = ", ";
                 }

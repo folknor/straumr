@@ -1115,3 +1115,97 @@ fn mkdir_all_reports_a_known_non_directory() {
         std::io::ErrorKind::NotADirectory
     );
 }
+
+#[test]
+fn until_eof_respects_the_last_representable_offset() {
+    for at_end in [true, false] {
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                FSTAT => attrs(r.id, 0, 1),
+                READ => {
+                    assert_eq!(r.range(), (u64::MAX, 1));
+                    if at_end {
+                        status(r.id, StatusCode::Eof.as_raw())
+                    } else {
+                        data(r.id, b"x")
+                    }
+                }
+                CLOSE => status(r.id, 0),
+                kind => panic!("request {kind}"),
+            })
+        });
+        let mut checkpoint = DownloadCheckpoint {
+            offset: u64::MAX,
+            path: Some(remote("/a")),
+            ..DownloadCheckpoint::default()
+        };
+        let options = DownloadOptions {
+            length: Length::UntilEof,
+            ..DownloadOptions::default()
+        };
+        let mut got = Vec::new();
+        let result = sftp.download_with(remote("/a"), &mut got, &options, &mut checkpoint);
+        if at_end {
+            assert_eq!(result.unwrap(), u64::MAX);
+        } else {
+            assert!(matches!(result, Err(Error::LimitExceeded(Limit::Offset))));
+        }
+        assert!(got.is_empty());
+        assert_eq!(checkpoint.offset, u64::MAX);
+    }
+}
+
+/// The writer can be blocked in the first part of a request when the read
+/// side ends. Only that write can still reach the server.
+#[test]
+fn a_blocking_session_respects_the_last_byte_offered_to_the_writer() {
+    struct Paused {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        counts: mpsc::Sender<usize>,
+    }
+    impl Write for Paused {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.counts.send(buf.len()).map_err(io::Error::other)?;
+            if self.entered.send(()).is_ok() {
+                let _released = self.release.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for length in [1, 100_000] {
+        let (read, mut server) = io::pipe().unwrap();
+        let (entered, writing) = mpsc::channel();
+        let (release, paused) = mpsc::channel();
+        let (counts, written) = mpsc::channel();
+        let writer = Paused {
+            entered,
+            release: paused,
+            counts,
+        };
+        let init = release.clone();
+        let peer = std::thread::spawn(move || {
+            writing.recv().unwrap();
+            init.send(()).unwrap();
+            server.write_all(&version(&[])).unwrap();
+            writing.recv().unwrap();
+        });
+        let interrupt = Box::new(move || drop(release));
+        let mut sftp = straumr_sftp::Sftp::from_io(read, writer, Some(interrupt), quick()).unwrap();
+        let result = sftp.remove_file(RemotePath::new(vec![b'a'; length]).unwrap());
+        peer.join().unwrap();
+        if length == 1 {
+            assert!(
+                matches!(result, Err(Error::Unconfirmed { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
+        }
+        assert_eq!(written.iter().count(), 2);
+    }
+}

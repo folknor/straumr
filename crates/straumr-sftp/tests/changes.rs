@@ -2017,3 +2017,89 @@ fn an_end_between_two_calls_is_told_before_a_local_mistake() {
     assert!(matches!(upload(), Err(Error::Closed(_))));
     assert!(matches!(upload(), Err(Error::Disconnected)));
 }
+
+#[test]
+fn close_respects_the_writers_shutdown_result() {
+    struct BadShutdown;
+    impl AsyncWrite for BadShutdown {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other(Mark(9))))
+        }
+    }
+
+    run(async {
+        let sftp = Sftp::from_io(io::Cursor::new(common::version(&[])), BadShutdown, quick())
+            .await
+            .unwrap();
+        let result = sftp.close().await;
+        let Err(Error::Closed(failure)) = result else {
+            panic!("{result:?}");
+        };
+        let failure = failure.io.unwrap();
+        assert_eq!(failure.operation, straumr_sftp::PipeOp::ShutdownInput);
+        let source = failure.source;
+        assert_eq!(
+            source.get_ref().unwrap().downcast_ref::<Mark>().unwrap().0,
+            9
+        );
+    });
+}
+
+#[test]
+fn each_driver_respects_the_write_count_for_the_opening_message() {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Ok(self.0)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl AsyncWrite for Count {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(self.0))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    for (count, kind) in [(0, io::ErrorKind::WriteZero), (10, io::ErrorKind::Other)] {
+        let (reader, _server) = io::pipe().unwrap();
+        let blocking =
+            straumr_sftp::Sftp::from_io(reader, Count(count), None, quick()).unwrap_err();
+        let on_tokio = run(async {
+            let (read, _server) = tokio::io::duplex(100);
+            Sftp::from_io(read, Count(count), quick())
+                .await
+                .unwrap_err()
+        });
+        for error in [blocking, on_tokio] {
+            let Error::Connect(failure) = error else {
+                panic!("{error:?}");
+            };
+            let failure = failure.io.unwrap();
+            assert_eq!(failure.operation, straumr_sftp::PipeOp::WriteInput);
+            assert_eq!(failure.source.kind(), kind);
+        }
+    }
+}

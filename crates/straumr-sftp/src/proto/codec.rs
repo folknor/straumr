@@ -428,6 +428,10 @@ pub enum Message {
 impl Message {
     /// Parse one message, given without its length prefix.
     pub fn decode(packet: &[u8]) -> Result<Self> {
+        if !(1..=MAX_PACKET).contains(&packet.len()) {
+            let length = u32::try_from(packet.len()).unwrap_or(u32::MAX);
+            return Err(protocol(Violation::MessageLength(length)));
+        }
         Self::decode_reusing(packet, &mut Vec::new())
     }
 

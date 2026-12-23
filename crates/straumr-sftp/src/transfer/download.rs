@@ -11,8 +11,10 @@ struct Slot {
 struct Reads {
     // Keep slots in file order so early replies still count against the window.
     slots: VecDeque<Slot>,
-    next: u64,
-    last: u64,
+    // An EOF probe at u64::MAX has an exclusive end one past the
+    // representable offsets. Only the start goes on the wire.
+    next: u128,
+    last: u128,
     window: usize,
     maximum_window: usize,
     chunk: u32,
@@ -21,10 +23,11 @@ struct Reads {
 impl Reads {
     /// The next part of the file to ask for, while there is room for it.
     fn next_part(&self) -> Option<(u64, u32)> {
-        (self.slots.len() < self.window && self.next < self.last).then(|| {
-            let left = u32::try_from(self.last - self.next).unwrap_or(u32::MAX);
-            (self.next, self.chunk.min(left))
-        })
+        if self.slots.len() >= self.window || self.next >= self.last {
+            return None;
+        }
+        let left = u32::try_from(self.last - self.next).unwrap_or(u32::MAX);
+        Some((u64::try_from(self.next).ok()?, self.chunk.min(left)))
     }
 }
 
@@ -72,8 +75,8 @@ impl<T: Transport> Client<T> {
 
         let mut reads = Reads {
             slots: VecDeque::new(),
-            next: checkpoint.offset,
-            last: end.unwrap_or_else(|| limit.saturating_add(1)),
+            next: u128::from(checkpoint.offset),
+            last: end.map_or(u128::from(limit) + 1, u128::from),
             window: if end.is_some() { self.window() } else { 1 },
             maximum_window: self.window(),
             chunk: self.read_chunk(),
@@ -86,7 +89,7 @@ impl<T: Transport> Client<T> {
             {
                 let id = self.admit(calls::read(&handle, offset, len)).await?;
                 reads.slots.push_back(Slot { offset, len, id });
-                reads.next += u64::from(len);
+                reads.next += u128::from(len);
             }
             let Some(slot) = reads.slots.pop_front() else {
                 if reads.next < reads.last {
@@ -119,7 +122,11 @@ impl<T: Transport> Client<T> {
             self.deliver_to(sink, &data[..deliver], &mut checkpoint.offset)
                 .await?;
             if deliver < data.len() {
-                return Err(Error::LimitExceeded(Limit::MaxSize { limit }).into());
+                let exceeded = match options.max_size {
+                    Some(limit) => Limit::MaxSize { limit },
+                    None => Limit::Offset,
+                };
+                return Err(Error::LimitExceeded(exceeded).into());
             }
             if gap {
                 return Err(self.ended().await);

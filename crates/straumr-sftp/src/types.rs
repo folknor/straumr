@@ -48,9 +48,9 @@ pub struct SessionOptions {
     /// process counts too but cannot be interrupted. Must be positive and at
     /// most one day.
     pub connect_timeout: SessionTimeout,
-    /// How long to wait without progress. Progress is a complete reply, or
-    /// output accepted by the transport; a server that sends a reply one byte
-    /// at a time makes none. Time spent in a local source or sink is free, and
+    /// How long to wait without progress once connected. Progress is a complete
+    /// reply or output accepted by the transport. A server that sends a reply
+    /// one byte at a time makes none. Time spent in a local source or sink is free, and
     /// so is time between operations. An operation whose future is dropped has
     /// used up what it waited.
     pub idle_timeout: SessionTimeout,
@@ -193,7 +193,8 @@ pub struct UploadCheckpoint {
 impl UploadCheckpoint {
     /// A checkpoint from numbers that were kept elsewhere. That `offset` bytes
     /// are in the file at `path`, and with `created` that an exclusive upload
-    /// made it, is then the caller's word.
+    /// made it, is then the caller's word. An exclusive upload with a nonzero
+    /// offset requires `created`, or it fails with [`Error::CheckpointMismatch`].
     pub fn resume(path: RemotePath, offset: u64, created: bool) -> Self {
         Self {
             path: Some(path),
@@ -228,6 +229,7 @@ impl UploadCheckpoint {
     pub(crate) fn bind(&mut self, path: &RemotePath, exclusive: bool) -> Result<()> {
         if self.path.as_ref().is_some_and(|bound| bound != path)
             || self.exclusive.is_some_and(|bound| bound != exclusive)
+            || (exclusive && self.offset != 0 && !self.created())
         {
             return Err(Error::CheckpointMismatch);
         }
@@ -296,13 +298,9 @@ pub struct InterruptedUpload {
 }
 
 impl InterruptedUpload {
-    pub(crate) fn is_done(&self) -> bool {
-        self.publication == Publication::Published && self.leftover == Leftover::None
-    }
-
-    /// Whether everything is as it was before.
-    pub(crate) fn is_undone(&self) -> bool {
-        self.publication == Publication::NotPublished && self.leftover == Leftover::None
+    /// Either published or undone, without a temporary file left over.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.publication != Publication::Unknown && self.leftover == Leftover::None
     }
 }
 

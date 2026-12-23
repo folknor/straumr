@@ -1451,3 +1451,32 @@ async fn last_words_inline() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn connecting_respects_the_connect_timeout_after_sending_init() {
+    let second = Duration::from_secs(1);
+    paused(async {
+        let options = SessionOptions {
+            idle_timeout: straumr_sftp::SessionTimeout::new(second).unwrap(),
+            ..quick()
+        };
+        let (client, mut server) = tokio::io::duplex(100);
+        let (read, write) = tokio::io::split(client);
+        tokio::spawn(async move {
+            server.read_exact(&mut [0; 9]).await.unwrap();
+            tokio::time::sleep(2 * second).await;
+            server.write_all(&version(&[])).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut sftp = Sftp::from_io(read, write, options).await.unwrap();
+        let begun = tokio::time::Instant::now();
+        assert!(matches!(
+            sftp.stat(common::remote("/a")).await,
+            Err(Error::TimedOut {
+                limit: Timeout::Idle,
+                ..
+            })
+        ));
+        assert!(begun.elapsed() >= second && begun.elapsed() < 2 * second);
+    });
+}

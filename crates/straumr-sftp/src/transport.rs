@@ -56,9 +56,9 @@ pub(crate) trait Transport {
     /// driver can.
     fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<()>;
 
-    /// Whether nothing can be sent any more. Replies may still come. The session
-    /// is then told what was sent before that, if it was handed more.
-    fn is_mute(&self, session: &mut Session) -> bool;
+    /// End output and tell the session how much could have reached the
+    /// writer. A write already in progress can still take its whole input.
+    fn stop_output(&mut self, session: &mut Session);
 
     /// Whether one of the two ways is known to have ended, so that no new request
     /// can be answered.
@@ -121,6 +121,17 @@ impl<T: Write> Sink for Blocking<T> {
     fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(retry(|| self.0.flush()))
     }
+}
+
+/// Both drivers offer nonempty slices. Only a valid count is progress.
+pub(crate) fn checked_write(count: usize, offered: usize) -> io::Result<usize> {
+    if count == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    if count > offered {
+        return Err(io::Error::other("the writer took more bytes than offered"));
+    }
+    Ok(count)
 }
 
 pub(crate) fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {

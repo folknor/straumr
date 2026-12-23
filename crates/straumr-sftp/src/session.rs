@@ -427,7 +427,9 @@ impl Session {
         if !self.is_ready() {
             return Err(Error::NotReady);
         }
-        if self.pending.len() >= MAX_OUTSTANDING + CLOSE_RESERVE {
+        // An uncollected reply can itself be a handle. Keep its slot until
+        // it is taken or converted to a close by abandon_all.
+        if self.pending.len() + self.replies.len() >= MAX_OUTSTANDING + CLOSE_RESERVE {
             return Err(Error::LimitExceeded(Limit::Cleanup));
         }
         self.queue(&Request::Close { handle }, Expect::Status, true)

@@ -74,8 +74,9 @@ pub(crate) struct Client<T> {
     /// On the driver's clock, as every time here.
     deadline: Deadline,
     /// What is left of the idle timeout since the last progress. Only
-    /// [`Client::account`] changes it once the session has started.
-    idle_left: Duration,
+    /// [`Client::account`] changes it once the session has started. During
+    /// startup only the connect deadline applies.
+    idle_left: Option<Duration>,
     /// Replies completed and bytes written when progress was last looked for.
     counted: (u64, u64),
 }
@@ -134,7 +135,7 @@ impl<T: Transport> Client<T> {
             told: false,
             words_until: None,
             deadline,
-            idle_left: options.connect_timeout.get(),
+            idle_left: None,
             counted: (0, 0),
             options,
         };
@@ -150,7 +151,7 @@ impl<T: Transport> Client<T> {
         match result.map_err(|fault| fault.error) {
             Ok(()) => {
                 client.deadline = Deadline::NEVER;
-                client.idle_left = client.options.idle_timeout.get();
+                client.idle_left = Some(client.options.idle_timeout.get());
                 Ok(client)
             }
             Err(Error::TimedOut { mut failure, .. }) => {
@@ -262,11 +263,14 @@ impl<T: Transport> Client<T> {
     /// there was progress since this was last asked, in whatever wait that was.
     fn account(&mut self, spent: Duration) {
         let now = (self.session.completed(), self.transport.bytes_written());
-        self.idle_left = if std::mem::replace(&mut self.counted, now) == now {
-            self.idle_left.saturating_sub(spent)
-        } else {
-            self.options.idle_timeout.get()
-        };
+        let progress = std::mem::replace(&mut self.counted, now) != now;
+        if let Some(left) = &mut self.idle_left {
+            *left = if progress {
+                self.options.idle_timeout.get()
+            } else {
+                left.saturating_sub(spent)
+            };
+        }
     }
 
     /// One round of I/O. Any failure ends the session.
@@ -283,7 +287,10 @@ impl<T: Transport> Client<T> {
         // What arrived while a local reader or writer was waited for.
         self.account(Duration::ZERO);
         let started = self.transport.now();
-        let (deadline, hard_expires_first) = self.bounded_deadline(started, self.idle_left);
+        let (deadline, hard_expires_first) = match self.idle_left {
+            Some(left) => self.bounded_deadline(started, left),
+            None => (self.deadline, true),
+        };
         let result = {
             let mut wait = Wait {
                 client: self,
@@ -395,8 +402,7 @@ impl<T: Transport> Client<T> {
     /// will know.
     fn die(&mut self) {
         self.apply();
-        // It is asked for what it says to the session.
-        let _mute = self.transport.is_mute(&mut self.session);
+        self.transport.stop_output(&mut self.session);
         self.session.end();
         if let Some((ticket, _)) = self.changes.waiting() {
             let sent = self.session.was_sent(ticket);
@@ -1178,6 +1184,9 @@ impl<T: Transport> Client<T> {
     ) -> Res<()> {
         self.settle().await?;
         self.check_file(file)?;
+        // Append leaves placement entirely to the server. Use a representable
+        // range for chunk arithmetic even if the caller passed u64::MAX.
+        let offset = if file.options.appends() { 0 } else { offset };
         advance(offset, data.len() as u64)?;
         // One entry for the whole call. Between the answer to one chunk and the
         // request for the next nothing waits.

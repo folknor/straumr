@@ -80,8 +80,9 @@ impl Pipes {
         {
             let output = session.output();
             let chunk = &output[..output.len().min(crate::limits::IO_BUFFER)];
-            match ready!(write.as_mut().poll_write(cx, chunk)) {
-                Ok(count) if count > 0 => {
+            let result = ready!(write.as_mut().poll_write(cx, chunk));
+            match result.and_then(|n| crate::transport::checked_write(n, chunk.len())) {
+                Ok(count) => {
                     session.consume_output(count);
                     self.written += count as u64;
                     self.unflushed = true;
@@ -93,7 +94,6 @@ impl Pipes {
                         .get_or_insert(PipeFailure::new(PipeOp::WriteInput, error));
                     self.write = None;
                 }
-                Ok(_) => self.write = None,
             }
         }
         if let Some(write) = &mut self.write
@@ -201,8 +201,8 @@ impl Transport for Pipes {
         self.timer.poll(cx, deadline)
     }
 
-    fn is_mute(&self, _: &mut Session) -> bool {
-        self.write.is_none()
+    fn stop_output(&mut self, _: &mut Session) {
+        self.write = None;
     }
 
     fn is_broken(&self) -> bool {
@@ -210,7 +210,7 @@ impl Transport for Pipes {
     }
 
     fn is_over(&self, session: &mut Session) -> bool {
-        self.is_mute(session) && !session.awaits_reply()
+        self.is_broken() && !session.awaits_reply()
     }
 
     fn bytes_written(&self) -> u64 {
@@ -274,7 +274,12 @@ impl Transport for Pipes {
         }
         self.finished = true;
         if let Some(write) = &mut self.write {
-            drop(ready!(write.as_mut().poll_shutdown(cx)));
+            if let Err(error) = ready!(write.as_mut().poll_shutdown(cx)) {
+                self.failure
+                    .get_or_insert(PipeFailure::new(PipeOp::ShutdownInput, error));
+                self.write = None;
+                return Poll::Ready(Err(Error::Closed(Failure::default())));
+            }
             self.write = None;
         }
         if let Some(process) = &mut self.process {

@@ -51,6 +51,10 @@ struct State {
     /// On its way to the writer.
     outgoing: Vec<u8>,
     written: u64,
+    /// Offered in the one write whose result is still unknown.
+    writing: usize,
+    /// No more writes, even from the writer's current batch.
+    output_stopped: bool,
     write_failed: bool,
     /// Finish writing, then close the pipe.
     finish: bool,
@@ -190,7 +194,7 @@ impl Shared {
         loop {
             let mut state = self.lock();
             let more = loop {
-                if state.stop {
+                if state.stop || state.output_stopped {
                     break false;
                 }
                 if !state.outgoing.is_empty() {
@@ -207,36 +211,54 @@ impl Shared {
             if !more {
                 break;
             }
-            let mut rest = buffer.as_slice();
-            let mut failure = None;
-            let mut failed = false;
-            while !rest.is_empty() && !failed {
-                let part = &rest[..rest.len().min(crate::limits::IO_BUFFER)];
-                match retry(|| to.write(part)) {
-                    Ok(count) if count > 0 && count <= part.len() => {
-                        rest = &rest[count..];
-                        self.tell(|state| state.written += count as u64);
-                    }
-                    Err(error) => {
-                        failure = Some(PipeFailure::new(PipeOp::WriteInput, error));
-                        failed = true;
-                    }
-                    Ok(_) => failed = true,
-                }
-            }
-            if !failed && let Err(error) = retry(|| to.flush()) {
-                failure = Some(PipeFailure::new(PipeOp::FlushInput, error));
-                failed = true;
-            }
-            if failed {
+            if let Err(failure) = self.write_batch(&mut to, &buffer) {
                 // Before the writer is dropped, which can take a while.
-                self.fail(failure, |state| state.write_failed = true);
+                self.fail(Some(failure), |state| {
+                    state.writing = 0;
+                    state.write_failed = true;
+                });
                 break;
             }
         }
         // This closes the pipe, which tells the server to finish.
         drop(to);
         self.tell(|state| state.writer_gone = true);
+    }
+
+    fn write_batch(
+        &self,
+        to: &mut impl Write,
+        mut rest: &[u8],
+    ) -> std::result::Result<(), PipeFailure> {
+        while !rest.is_empty() {
+            let part = &rest[..rest.len().min(crate::limits::IO_BUFFER)];
+            // Claim one write under the same lock as stop_output. Nothing
+            // beyond this slice can be sent if the session ends meanwhile.
+            {
+                let mut state = self.lock();
+                if state.stop || state.output_stopped {
+                    return Ok(());
+                }
+                state.writing = part.len();
+            }
+            let result = to.write(part);
+            if matches!(&result, Err(error) if error.kind() == io::ErrorKind::Interrupted) {
+                self.lock().writing = 0;
+                continue;
+            }
+            let count = result
+                .and_then(|n| crate::transport::checked_write(n, part.len()))
+                .map_err(|error| PipeFailure::new(PipeOp::WriteInput, error))?;
+            rest = &rest[count..];
+            self.tell(|state| {
+                state.writing = 0;
+                state.written += count as u64;
+            });
+        }
+        if self.lock().output_stopped {
+            return Ok(());
+        }
+        retry(|| to.flush()).map_err(|error| PipeFailure::new(PipeOp::FlushInput, error))
     }
 }
 
@@ -492,8 +514,12 @@ impl Transport for Pipes {
         }
     }
 
-    fn is_mute(&self, session: &mut Session) -> bool {
-        self.shared.is_mute(session)
+    fn stop_output(&mut self, session: &mut Session) {
+        let mut state = self.shared.lock();
+        state.output_stopped = true;
+        session.retract_sent(state.written + state.writing as u64);
+        drop(state);
+        self.shared.changed.notify_all();
     }
 
     fn is_broken(&self) -> bool {
@@ -505,7 +531,7 @@ impl Transport for Pipes {
         let state = self.shared.lock();
         let ended = state.read_ended && state.received.is_empty();
         drop(state);
-        ended || self.is_mute(session) && !session.awaits_reply()
+        ended || self.shared.is_mute(session) && !session.awaits_reply()
     }
 
     fn bytes_written(&self) -> u64 {

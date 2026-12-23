@@ -43,8 +43,9 @@ stores a `SymlinkTarget`, which may be relative or dangling.
 
 For an open file, choose `OpenOptions::read()`, `write()` or `read_write()`.
 Add `create_new()` for exclusive creation or `truncate()` to create or replace
-the contents. `Mode::new` keeps the low twelve permission bits. Server
-attributes report the file type separately in `Attrs::file_type`.
+the contents. With `append()`, `write_at` ignores its offset and the server
+places each chunk at the end. `Mode::new` keeps the low twelve permission bits.
+Server attributes report the file type separately in `Attrs::file_type`.
 
 ## Connecting
 
@@ -81,9 +82,10 @@ positive and at most one day.
 `connect_timeout` covers everything until the session is usable, though
 checking the files in the settings and starting the process cannot be
 interrupted.
-`idle_timeout` is the longest wait without a complete reply or accepted
-output. It does not run between operations, but dropping an operation's future
-does not give back what it waited. `set_deadline` adds a limit on everything
+`idle_timeout` applies once the session is usable. It is the longest wait
+without a complete reply or accepted output. It does not run between operations,
+but dropping an operation's future does not give back what it waited.
+`set_deadline` adds a limit on everything
 from now on. They hold even if `ssh` hangs. An operation that reaches one while it
 has something to send or to wait for ends the session and kills `ssh`. A blocking reader or writer of your own cannot be interrupted, and
 the idle timeout does not run while it works. A reply that is there when the
@@ -156,8 +158,11 @@ To resume, keep the checkpoint and pass it again, on this session or a new one.
 `UploadCheckpoint::resume` makes one from saved numbers. An upload checkpoint
 belongs to one path and one choice of `exclusive`. If an exclusive upload was cut
 short, it goes on in the file it made as soon as a session has read that the file
-was made. Until then each attempt insists on a new file.
-It counts only bytes that were delivered or acknowledged in order. The caller
+was made. Until then each attempt insists on a new file. A saved nonzero offset
+without confirmation of creation (`created = false`) cannot resume an
+exclusive upload and gives `Error::CheckpointMismatch`.
+
+A checkpoint counts only bytes delivered or acknowledged in order. The caller
 must know that the file behind the path is still the same one, and that nobody
 else writes to it: the protocol cannot show that.
 

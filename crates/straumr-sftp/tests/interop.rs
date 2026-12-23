@@ -595,3 +595,50 @@ fn inherited_stderr_does_not_delay_process_failure() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn resume_respects_exclusive_creation_even_with_a_saved_offset() {
+    let dir = Scratch::new();
+    let path = dir.remote("file");
+    fs::write(dir.path("file"), b"original").unwrap();
+    let mut sftp = connect();
+    let options = UploadOptions {
+        exclusive: true,
+        ..UploadOptions::default()
+    };
+    let mut checkpoint = UploadCheckpoint::resume(path.clone(), 3, false);
+    let before = checkpoint.clone();
+    let result = sftp.upload_with(&path, &b"new"[..], &options, &mut checkpoint);
+    assert!(
+        matches!(result, Err(Error::CheckpointMismatch)),
+        "{result:?}"
+    );
+    assert_eq!(checkpoint, before);
+    assert_eq!(fs::read(dir.path("file")).unwrap(), b"original");
+
+    let mut checkpoint = UploadCheckpoint::resume(path.clone(), 3, true);
+    sftp.upload_with(&path, &b"new"[..], &options, &mut checkpoint)
+        .unwrap();
+    assert_eq!(fs::read(dir.path("file")).unwrap(), b"orinew");
+}
+
+#[test]
+fn write_at_respects_append_even_at_the_largest_offset() {
+    let dir = Scratch::new();
+    fs::write(dir.path("file"), b"first").unwrap();
+    let options = SessionOptions {
+        chunk_size: NonZeroU32::new(2).unwrap(),
+        ..quick()
+    };
+    let mut sftp = Sftp::from_command(sftp_server(), options).unwrap();
+    let file = sftp
+        .open(
+            dir.remote("file"),
+            OpenOptions::write().append(),
+            &Attrs::default(),
+        )
+        .unwrap();
+    sftp.write_at(&file, u64::MAX, b"second").unwrap();
+    sftp.close_file(file).unwrap();
+    assert_eq!(fs::read(dir.path("file")).unwrap(), b"firstsecond");
+}
