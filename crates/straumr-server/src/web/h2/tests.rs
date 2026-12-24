@@ -340,3 +340,47 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     conn.digest(&mut link).unwrap();
     assert_eq!(conn.heads(&mut link, later), deadline(later));
 }
+
+#[test]
+fn an_engine_generated_431_also_needs_confirmation() {
+    let app = App::default();
+    let info = ContextInfo::default();
+    let threads = Threads::shared();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let parts = RequestParts {
+        method: Method::GET,
+        scheme: Scheme::Http,
+        authority: Authority::parse("example.com").unwrap(),
+        path: OriginForm::parse("/"),
+        fields: &[],
+        marks: RequestMarks::default(),
+    };
+    client.send_request(&parts, true).unwrap();
+    let mut conn = Conn::new(Start {
+        app: &app,
+        cfg: Config::default(),
+        http2: Http2 {
+            limits: crate::h2::conn::Config::default().max_header_list_size(64),
+            ..Http2::default()
+        },
+        info: &info,
+        whose: Whose::default(),
+        threads: &threads,
+        input: client.output().to_vec(),
+        since: Instant::now(),
+    });
+    conn.digest(&mut crate::web::drive::memory_link()).unwrap();
+    assert_eq!(
+        client.feed(conn.engine.output()),
+        conn.engine.output().len()
+    );
+    let mut reply = None;
+    while let Some(event) = client.poll().unwrap() {
+        if let Event::Response { status, .. } = event {
+            reply = Some(status.status.as_u16());
+        }
+    }
+    assert_eq!(reply, Some(431));
+    assert!(!conn.confirmed());
+    assert_eq!(conn.owed, conn.said());
+}

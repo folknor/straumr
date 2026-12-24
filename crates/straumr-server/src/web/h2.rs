@@ -37,8 +37,8 @@ use straumr_http_core::{
     h2::{
         ErrorCode,
         conn::{
-            ConnError, Event, PriorityParams, Probe, ResetCause, ResponseHead, ResponsePlan,
-            SendError, ServerConn,
+            ConnError, Event, PriorityParams, Probe, Rejection, ResetCause, ResponseHead,
+            ResponsePlan, SendError, ServerConn,
         },
         frame::StreamId,
         hpack::HeaderField,
@@ -634,6 +634,10 @@ impl<'a> Conn<'a> {
                     }
                     Event::Reset { stream, cause, .. } => self.reset_by_peer(stream.value(), cause),
                     Event::Rejected { reason, .. } => {
+                        if matches!(reason, Rejection::HeadersTooLarge) {
+                            // The engine queued a 431 without going through fill.
+                            self.owed = self.said();
+                        }
                         let refused = Http2Error::Request(reason);
                         self.whose.failure(Phase::Head, refused.into());
                     }
