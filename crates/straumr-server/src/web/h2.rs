@@ -476,6 +476,15 @@ impl<'a> Conn<'a> {
             self.stopped = true;
             self.drain();
         }
+        // A read and its timer may become ready together. Check before
+        // dispatch, while the previous field block is still identifiable.
+        if self.last.is_none() && !self.input.is_empty() {
+            let now = self.now();
+            if self.head_deadline().passed(now) {
+                self.head_timeout(now);
+                return Turn::Again;
+            }
+        }
         let mut moved = false;
         if self.last.is_none() {
             // Nobody takes what is left of it after that.
@@ -483,6 +492,10 @@ impl<'a> Conn<'a> {
             moved |= self.hear(cx);
             if let Err(error) = self.digest(link) {
                 self.finish(Err(Http2Error::Connection(error).into()));
+            }
+            // Another read can follow without a call to settle.
+            if moved {
+                self.track_head(self.now());
             }
             if self.asked > self.heard && !self.engine.awaiting_ping() {
                 self.heard = self.asked;
@@ -1055,7 +1068,6 @@ impl<'a> Conn<'a> {
     /// How long the client may take for its next request. None if it has had
     /// that time.
     fn heads<L: Link>(&mut self, link: &mut L, now: Instant) -> Option<Deadline> {
-        let timeouts = self.cfg.exchange.head_timeouts;
         let busy = !self.streams.is_empty()
             || self.engine.open_streams() > 0
             // What a client has asked for and does not take is not its idleness.
@@ -1081,26 +1093,9 @@ impl<'a> Conn<'a> {
             // The next turn hears of it.
             return None;
         }
-        if begun {
-            // One read can finish a field block and begin another, with or
-            // without an event for the first. The latter gets its own time.
-            let block = self.engine.field_blocks();
-            if self.head.is_none_or(|(known, _)| known != block) {
-                self.head = Some((block, now));
-            }
-        } else {
-            self.head = None;
-        }
-        let head = |since| Deadline::after(since, timeouts.head);
-        let mut end = self.head.map_or(Deadline::NEVER, |(_, since)| head(since));
+        self.track_head(now);
+        let mut end = self.head_deadline();
         if let Some(since) = self.idle {
-            let first = !self.served;
-            if first {
-                end = end.min(head(since));
-            } else if !begun {
-                let idle = timeouts.idle.unwrap_or(timeouts.head);
-                end = Deadline::after(since, idle);
-            }
             // Before the first request there is nothing to let go of.
             if self.served && !self.shrunk {
                 let retained = Deadline::after(since, self.cfg.idle_buffer_timeout);
@@ -1112,17 +1107,48 @@ impl<'a> Conn<'a> {
                 }
             }
         }
-        // Nobody waits for a request of a client that leaves.
-        if self.draining || self.farewell.is_some() {
-            return Some(Deadline::NEVER);
-        }
         if !end.passed(now) {
             return Some(end);
         }
+        self.head_timeout(now);
+        None
+    }
+    fn track_head(&mut self, now: Instant) {
+        if self.engine.receiving_head() {
+            // One read can finish a field block and begin another, with or
+            // without an event for the first. The latter gets its own time.
+            let block = self.engine.field_blocks();
+            if self.head.is_none_or(|(known, _)| known != block) {
+                self.head = Some((block, now));
+            }
+        } else {
+            self.head = None;
+        }
+    }
+    fn head_deadline(&self) -> Deadline {
+        // Nobody waits for a request of a client that leaves.
+        if self.eof || self.draining || self.farewell.is_some() || self.engine.is_done() {
+            return Deadline::NEVER;
+        }
+        let timeouts = self.cfg.exchange.head_timeouts;
+        let head = |since| Deadline::after(since, timeouts.head);
+        let block = self.head.map_or(Deadline::NEVER, |(_, since)| head(since));
+        match (self.idle, timeouts.idle) {
+            (Some(since), Some(idle)) if self.served => {
+                if self.head.is_some() {
+                    block
+                } else {
+                    Deadline::after(since, idle)
+                }
+            }
+            (Some(since), _) => block.min(head(since)),
+            (None, _) => block,
+        }
+    }
+    fn head_timeout(&mut self, now: Instant) {
         self.whose
             .failure(Phase::Head, HeadFailure::Timeout.failed());
         self.dismiss(now);
-        None
     }
     fn wait<T, L: Link>(&self, link: &mut L, cx: &mut Context<'_>, end: Deadline) -> Turn<T> {
         match link.poll_wait(cx, end) {
