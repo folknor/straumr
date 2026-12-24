@@ -833,3 +833,131 @@ fn h2_farewell_deadline_survives_a_blocked_control_frame() {
         Poll::Ready(Over { result: Ok(()), .. })
     ));
 }
+
+thread_local! {
+    static CLOCK: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+}
+fn clocked() -> Config {
+    let mut cfg = Config::default();
+    cfg.transport.clocks.monotonic = || CLOCK.get();
+    cfg
+}
+fn later(time: Duration) -> Instant {
+    CLOCK.set(CLOCK.get() + time);
+    CLOCK.get()
+}
+/// Take `input`, and answer all there is of it.
+fn answer(conn: &mut Conn<'_>, link: &mut impl Link, input: &[u8]) {
+    let mut cx = Context::from_waker(Waker::noop());
+    conn.input = input.to_vec();
+    conn.digest(link).unwrap();
+    while conn.hear(&cx) {
+        conn.fill();
+    }
+    conn.write(link, &mut cx).unwrap();
+}
+
+/// The next head is late before the connection was ever seen idle after its
+/// last reply. The client still gets the time to say that it has read that.
+#[test]
+fn h2_a_late_head_leaves_the_last_reply_its_time() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let cfg = clocked();
+    let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+    let (tx, events) = std::sync::mpsc::sync_channel(4);
+    let sink = crate::EventSink::new(tx);
+    conn.whose.events = sink.weak();
+    let mut link = crate::web::drive::memory_link();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    for _ in 0..2 {
+        client.send_request(&parts(Method::GET), true).unwrap();
+    }
+    let wire = client.output();
+    answer(&mut conn, &mut link, &wire[..wire.len() - 1]);
+    assert!(conn.owed > 0 && conn.idle.is_none());
+
+    let now = later(cfg.exchange.head_timeouts.head);
+    conn.head_timeout(now);
+    assert!(conn.last.is_none());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(conn.settle(&mut link, &mut cx), Turn::Wait));
+    let end = Deadline::after(now, cfg.transport.linger_timeout);
+    assert_eq!(conn.farewell, Some(end));
+    // It leaves with that head unfinished, of which all has been said.
+    conn.end_of_input();
+    let told: Vec<_> = events.try_iter().collect();
+    let [
+        crate::ListenerEvent::Failure {
+            cause: crate::FailureCause::Timeout,
+            ..
+        },
+    ] = told[..]
+    else {
+        panic!("{told:?}");
+    };
+}
+
+#[test]
+fn h2_a_goodbye_that_finds_no_room_has_no_more_time() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cfg = clocked();
+    cfg.transport.write_timeout = Duration::MAX;
+    let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+    let mut stuck = Stuck(crate::web::drive::memory_link(), false);
+    let mut cx = Context::from_waker(Waker::noop());
+    conn.drain();
+    let pending = conn.poll(&mut cx, |c, cx| c.turn(&mut stuck, cx));
+    assert!(pending.is_pending());
+    later(cfg.transport.linger_timeout);
+    assert!(matches!(
+        conn.poll(&mut cx, |c, cx| c.turn(&mut stuck, cx)),
+        Poll::Ready(Over { result: Ok(()), .. })
+    ));
+}
+
+/// Whether it has said so before or not is what tells the two apart.
+#[test]
+fn h2_a_client_that_said_goodbye_may_leave_at_once() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    for says_so in [false, true] {
+        let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+        let mut link = crate::web::drive::memory_link();
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        client.send_request(&parts(Method::GET), true).unwrap();
+        if says_so {
+            client.shutdown();
+        }
+        answer(&mut conn, &mut link, client.output());
+        assert!(!conn.reply_pending());
+        let gone = Failed::wire(io::ErrorKind::ConnectionReset.into());
+        let over = conn.cut_off(&mut link, gone);
+        assert_eq!(over.result.is_ok(), says_so);
+    }
+}
+
+#[test]
+fn h2_a_431_during_a_stop_has_the_time_of_a_reply() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let cfg = clocked();
+    let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+    conn.engine = ServerConn::new(crate::h2::conn::Config::default().max_header_list_size(64));
+    let mut link = crate::web::drive::memory_link();
+    let mut cx = Context::from_waker(Waker::noop());
+    conn.drain();
+    conn.write(&mut link, &mut cx).unwrap();
+    assert!(matches!(conn.settle(&mut link, &mut cx), Turn::Wait));
+    let linger = Deadline::after(CLOCK.get(), cfg.transport.linger_timeout);
+    assert_eq!(conn.farewell, Some(linger));
+
+    let now = later(cfg.transport.linger_timeout / 2);
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    client.send_request(&parts(Method::GET), true).unwrap();
+    answer(&mut conn, &mut link, client.output());
+    assert!(matches!(conn.settle(&mut link, &mut cx), Turn::Wait));
+    let end = Deadline::after(now, cfg.transport.write_timeout);
+    assert_eq!(conn.farewell, Some(end));
+}

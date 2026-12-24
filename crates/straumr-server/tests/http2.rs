@@ -703,6 +703,28 @@ fn the_drain_time_and_that_of_the_connection_end_it_all() {
     });
 }
 
+/// The handler was done long before, and it is the reply that is cut off.
+#[test]
+fn a_reply_that_the_drain_time_cuts_off_is_told_as_one() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.admission.drain_timeout = MOMENT;
+            setup.left = 1;
+        });
+        let config = conn::Config::default()
+            .stream_window(WINDOW)
+            .auto_release(false);
+        let mut client = server.client_with(config);
+        let stuck = client.get("/large");
+        client.until(|client| client.on(stuck).body.len() == WINDOW as usize);
+        (server.stop)();
+        while client.receive().is_ok() && !client.eof {}
+        let events = server.finish();
+        let cut = FailureCause::Cancelled(Cancelled::DrainExpired);
+        assert_eq!(failures(&events), [(Phase::Response, cut)], "{at:?}");
+    });
+}
+
 #[test]
 fn an_idle_connection_makes_room_and_says_so() {
     everywhere(|at| {

@@ -157,13 +157,17 @@ pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(),
     {
         conn.shared = link.shared();
     }
-    let Over { result, close } =
-        std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.turn(link, cx))).await;
+    let Over {
+        result,
+        close,
+        excused,
+    } = std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.turn(link, cx))).await;
     let failed = result.is_err();
     let mut ended = result.or_else(|failed| link.report(failed));
     if let Some(unread) = close
         && let Err(error) = link.wire().close(unread).await
         && !failed
+        && !excused
     {
         ended = link.report(Failed::wire(error).during(Phase::Linger));
     }
@@ -178,6 +182,8 @@ struct Over {
     result: Result<(), Failed>,
     /// Say goodbye, and whether there may be unread input.
     close: Option<bool>,
+    /// Nobody is to hear if that goodbye fails.
+    excused: bool,
 }
 enum Turn<T> {
     Again,
@@ -373,6 +379,9 @@ struct Conn<'a> {
     /// How long to wait for a client that has nothing under way to say that it has
     /// read everything.
     farewell: Option<Deadline>,
+    /// It has to go once its last reply is read: for another peer, or since no
+    /// request came in time. The wait for that is the short one.
+    dismissed: bool,
     /// Everything has been said once the output is out.
     last: Option<Result<(), Failed>>,
 }
@@ -436,6 +445,7 @@ impl<'a> Conn<'a> {
             resumed: false,
             shrunk: false,
             farewell: None,
+            dismissed: false,
             last: None,
         }
     }
@@ -469,6 +479,7 @@ impl<'a> Conn<'a> {
             return Turn::Over(Over {
                 result,
                 close: None,
+                excused: true,
             });
         }
         if !self.evicted && link.poll_evicted(cx).is_ready() {
@@ -512,6 +523,7 @@ impl<'a> Conn<'a> {
         if self.last.is_some() {
             // Whoever wants the place does not wait for room.
             if self.evicted || (self.engine.output().is_empty() && self.flushed) {
+                let excused = self.excused(link);
                 let result = self.last.take().unwrap_or(Ok(()));
                 // One that has done nothing wrong has had its time to read all
                 // there was. What it still sends changes nothing.
@@ -519,6 +531,7 @@ impl<'a> Conn<'a> {
                 return Turn::Over(Over {
                     result,
                     close: Some(unread),
+                    excused,
                 });
             }
         } else if self.input.is_empty() && !self.eof {
@@ -656,6 +669,12 @@ impl<'a> Conn<'a> {
                             self.owed = self.said();
                             let _kept = self.busy(link, Phase::Response);
                             self.served = true;
+                            // Also if the server stops: the time to read this
+                            // counts from when the system has taken it.
+                            if !self.dismissed {
+                                self.idle = None;
+                                self.farewell = None;
+                            }
                         }
                         let refused = Http2Error::Request(reason);
                         self.whose.failure(Phase::Head, refused.into());
@@ -848,7 +867,9 @@ impl<'a> Conn<'a> {
 
     fn end_of_input(&mut self) {
         self.eof = true;
-        if self.engine.receiving_head() {
+        // One that was told to go, or has said that it goes, owes no request.
+        let leaves = self.draining || self.farewell.is_some();
+        if self.engine.receiving_head() && !leaves {
             let cut = HeadFailure::Parse(PeerError::UnexpectedEof).failed();
             self.whose.failure(Phase::Head, cut);
         }
@@ -1026,8 +1047,9 @@ impl<'a> Conn<'a> {
         }
 
         let open = self.streams.values().any(|stream| stream.open);
-        if !open && self.reply_pending() {
-            link.wire().phase(Phase::Response);
+        if self.idle.is_none() && (open || self.reply_pending()) {
+            // Whoever cuts it off from outside goes by this.
+            link.wire().phase(self.phase());
         }
         if self.eof && !open {
             // It says nothing more either, so the system delivers what is left.
@@ -1048,7 +1070,8 @@ impl<'a> Conn<'a> {
                 self.asked = self.said();
                 return Turn::Again;
             }
-            if silent || self.evicted {
+            // The time runs although the goodbye itself finds no room.
+            if !self.reply_pending() || self.evicted {
                 let until = self.farewell(now);
                 if until.passed(now) {
                     self.engine.close(ErrorCode::NO_ERROR);
@@ -1062,6 +1085,13 @@ impl<'a> Conn<'a> {
     }
     fn reply_pending(&self) -> bool {
         self.written < self.owed || self.buffered_reply
+    }
+    /// A request has work under way, or the system has not taken all replies.
+    fn busy_now(&self) -> bool {
+        !self.streams.is_empty()
+            || self.engine.open_streams() > 0
+            // What a client has asked for and does not take is not its idleness.
+            || self.reply_pending()
     }
     /// Where the output ends, in all that this side ever says.
     fn said(&self) -> u64 {
@@ -1084,7 +1114,11 @@ impl<'a> Conn<'a> {
         let transport = self.cfg.transport;
         let unread = self.owed > self.heard;
         let since = self.idle.unwrap_or(now);
+        let dismissed = self.dismissed;
         *self.farewell.get_or_insert_with(|| {
+            if dismissed {
+                return Deadline::after(since, transport.linger_timeout);
+            }
             let linger = Deadline::after(now, transport.linger_timeout);
             if unread {
                 linger.max(Deadline::after(since, transport.write_timeout))
@@ -1096,10 +1130,7 @@ impl<'a> Conn<'a> {
     /// How long the client may take for its next request. None if it has had
     /// that time.
     fn heads<L: Link>(&mut self, link: &mut L, now: Instant) -> Option<Deadline> {
-        let busy = !self.streams.is_empty()
-            || self.engine.open_streams() > 0
-            // What a client has asked for and does not take is not its idleness.
-            || self.reply_pending();
+        let busy = self.busy_now();
         let mut kept = true;
         if !busy && self.idle.is_none() {
             self.idle = Some(now);
@@ -1211,9 +1242,16 @@ impl<'a> Conn<'a> {
     }
     /// End a connection that asks for nothing. If its last reply is a moment old,
     /// the client gets `linger_timeout` to say that it has read it, counted from when
-    /// it had nothing else to wait for.
+    /// it had nothing else to wait for. That can be still to come: the next head
+    /// can be late while the system has yet to take that reply. Requests that are
+    /// open end with the connection.
     fn dismiss(&mut self, now: Instant) {
         let linger = self.cfg.transport.linger_timeout;
+        self.dismissed = true;
+        let open = self.streams.values().any(|stream| stream.open);
+        if self.idle.is_none() && !open && self.owed > self.heard {
+            return self.drain();
+        }
         let until = self.idle.map(|since| Deadline::after(since, linger));
         match until.filter(|until| self.owed > self.heard && !until.passed(now)) {
             Some(until) => {
@@ -1275,11 +1313,22 @@ impl<'a> Conn<'a> {
             self.phase()
         };
         let lost = left_out(Cancelled::PeerDisconnected(failed.error.kind()));
+        // Before nothing is left of what it was at.
+        let result = self.verdict(link, failed, phase);
         self.abandon(Some(&lost));
         Over {
-            result: self.verdict(link, failed, phase),
+            result,
             close: None,
+            excused: true,
         }
+    }
+    /// Nobody waits for anything, and the client has said that it leaves, or was
+    /// told to. That it does is no failure then.
+    fn excused<L: Link>(&self, link: &mut L) -> bool {
+        self.evicted
+            || self.farewell.is_some()
+            || (!self.busy_now()
+                && (self.draining || self.engine.is_done() || link.wire().stopping()))
     }
     /// What there is to report of a connection that `failed` at this.
     fn verdict<L: Link>(
@@ -1291,10 +1340,7 @@ impl<'a> Conn<'a> {
         match self.last.take() {
             // It had ended already, and that there was no more to say is all.
             Some(Err(failed)) => Err(failed),
-            // Nobody waits for anything, and the client has said that it leaves, or
-            // was told to.
-            _ if self.evicted || self.farewell.is_some() => Ok(()),
-            _ if self.idle.is_some() && (self.draining || link.wire().stopping()) => Ok(()),
+            _ if self.excused(link) => Ok(()),
             _ => Err(failed.during(phase)),
         }
     }
