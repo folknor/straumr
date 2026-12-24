@@ -94,7 +94,10 @@ limits.
   HTTP/2 preface unless `Http2::prior_knowledge` is set, which vouches for
   whoever connects. `Http2::limits` carries the caps named above. Requests whose
   client has cancelled them count against the concurrent streams for as long as
-  their work goes on, so resets cannot pile up work.
+  their work goes on, synchronous code included, so resets cannot pile up work.
+  Only a task that the application starts by itself does not count, but for the
+  synchronous code of a route or layer that it calls. `App::max_workers` limits
+  the threads for that in any case.
   `Acceptor::private` applies the private TLS 1.3 profile. Unix socket binding
   refuses non-socket paths, including symlinks.
 - **WebSocket (`straumr-ws`):** `AcceptPolicy` rejects cross-origin requests by

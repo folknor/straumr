@@ -447,7 +447,9 @@ impl Wire for Memory<'_> {
     fn multiplexes(&self) -> bool {
         true
     }
-    async fn multiplex(&mut self, start: h2::Start<'_>) -> Result<(), Failed> {
+    /// All of the input is there, and its end is nobody's departure.
+    async fn multiplex(&mut self, mut start: h2::Start<'_>) -> Result<(), Failed> {
+        start.cfg.on_disconnect = OnDisconnect::Ignore;
         h2::serve(self, start).await
     }
     fn takes(&self, _: &Upgrade) -> bool {
@@ -503,6 +505,7 @@ impl h2::Link for Memory<'_> {
     fn poll_evicted(&mut self, _: &mut task::Context<'_>) -> Poll<()> {
         Poll::Pending
     }
+    fn release(&mut self) {}
 }
 impl App {
     /// Exercise the entire HTTP path in memory. Use only with finite replies:

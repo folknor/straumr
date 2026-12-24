@@ -25,7 +25,10 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -34,8 +37,8 @@ use straumr_http_core::{
     h2::{
         ErrorCode,
         conn::{
-            ConnError, Event, PriorityParams, ResetCause, ResponseHead, ResponsePlan, SendError,
-            ServerConn,
+            ConnError, Event, PriorityParams, Probe, ResetCause, ResponseHead, ResponsePlan,
+            SendError, ServerConn,
         },
         frame::StreamId,
         hpack::HeaderField,
@@ -48,8 +51,11 @@ use straumr_http_core::{
 ///
 /// - A connection carries many requests at a time, as many as
 ///   `limits.max_concurrent_streams`. Work that goes on although its client has
-///   cancelled it counts too. On Tokio listeners each has a task of its own.
-///   Synchronous handlers and body sources get a thread of their own on every
+///   cancelled it counts too: that of a request which
+///   [`on_disconnect`](Config::on_disconnect) lets go on, and synchronous code,
+///   which cannot be interrupted. A task of your own counts from when it calls
+///   such code, so there can be more for a while. On Tokio listeners each request
+///   has a task of its own. Synchronous handlers and body sources get a thread of their own on every
 ///   server, under [`App::max_workers`]: the connection has at most one.
 /// - A handler can go on reading the request body after it has answered, for as
 ///   long as the reply is being sent. The connection's window is shared by all its
@@ -106,11 +112,28 @@ pub(super) trait Link {
     fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()>;
     /// The connection has to make room. Not asked again after that.
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+    /// Tell why the connection has ended, now that it has: work on its requests
+    /// may go on for longer than anybody waits. Given back if that is for the
+    /// caller of the driver to tell.
+    fn report(&mut self, failed: Failed) -> Result<(), Failed> {
+        Err(failed)
+    }
+    /// Let go of the socket. Only the place of the connection is still needed.
+    fn release(&mut self);
     /// If requests are to run as tasks of their own.
     #[cfg(feature = "tokio")]
-    fn shared(&self) -> Option<Arc<App>> {
+    fn shared(&self) -> Option<Shared> {
         None
     }
+}
+
+/// What the tasks of requests have from their server.
+#[cfg(feature = "tokio")]
+#[derive(Clone)]
+pub(super) struct Shared {
+    pub app: Arc<App>,
+    /// The server waits until nobody has this any more.
+    pub alive: async_channel::Sender<()>,
 }
 
 /// What the driver knows as HTTP/2 begins.
@@ -136,13 +159,19 @@ pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(),
     }
     let Over { result, close } =
         std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.turn(link, cx))).await;
-    let closed = match close {
-        Some(unread) => link.wire().close(unread).await.map_err(Failed::wire),
-        None => Ok(()),
-    };
+    let failed = result.is_err();
+    let mut ended = result.or_else(|failed| link.report(failed));
+    if let Some(unread) = close
+        && let Err(error) = link.wire().close(unread).await
+        && !failed
+    {
+        ended = link.report(Failed::wire(error).during(Phase::Linger));
+    }
     // Whatever still runs has no connection any more, but the place of one.
+    link.release();
+    link.wire().phase(Phase::Linger);
     std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.outlive(link, cx))).await;
-    result.and(closed)
+    ended
 }
 
 struct Over {
@@ -216,6 +245,10 @@ struct Stream<'a> {
     mail: Arc<Mail>,
     waker: Waker,
     work: Option<Running<'a>>,
+    /// The connection has let go of it before it heard that it was done.
+    cut: bool,
+    /// The synchronous work there is for it, which nobody can drop.
+    busy: Arc<AtomicUsize>,
     /// The engine still has it.
     open: bool,
     /// All of the request is there.
@@ -270,8 +303,11 @@ impl Stream<'_> {
         };
         self.shut();
         if ends {
-            self.work = None;
+            self.halt();
         }
+    }
+    fn halt(&mut self) {
+        self.cut |= self.work.take().is_some();
     }
 }
 impl Drop for Stream<'_> {
@@ -285,7 +321,7 @@ impl Drop for Stream<'_> {
 struct Conn<'a> {
     app: &'a App,
     #[cfg(feature = "tokio")]
-    shared: Option<Arc<App>>,
+    shared: Option<Shared>,
     cfg: Config,
     max_streams: usize,
     info: &'a ContextInfo,
@@ -294,12 +330,19 @@ struct Conn<'a> {
     engine: ServerConn,
     bell: Arc<Bell>,
     streams: BTreeMap<u32, Stream<'a>>,
+    /// The synchronous work of those that were cut and are gone from there.
+    left: Vec<Arc<AtomicUsize>>,
     /// Read before this began, or not taken by the engine yet.
     input: Vec<u8>,
-    /// What the socket has taken, and up to where that is not only answers to
-    /// frames.
+    /// What the socket has taken. The others are places in the same count of all
+    /// that this side ever says: where the replies end, where the PING ends that
+    /// asks if the client has read them, where that of the shutdown does, and up to
+    /// where the client has read by its answers.
     written: u64,
     owed: u64,
+    asked: u64,
+    drained: u64,
+    heard: u64,
     flushed: bool,
     stall: Stall,
     /// The last stream served of each urgency.
@@ -307,6 +350,10 @@ struct Conn<'a> {
     round: usize,
     eof: bool,
     draining: bool,
+    /// The server has stopped.
+    stopped: bool,
+    /// Another peer is to have the place.
+    evicted: bool,
     /// Since when nothing is asked of the server.
     idle: Option<Instant>,
     /// Not before the first request: there is a time for that.
@@ -314,7 +361,8 @@ struct Conn<'a> {
     /// Since when a field block is on its way.
     head: Option<Instant>,
     shrunk: bool,
-    /// How long to wait for a client that has been told to stop.
+    /// How long to wait for a client that has nothing under way to say that it has
+    /// read everything.
     farewell: Option<Deadline>,
     /// Everything has been said once the output is out.
     last: Option<Result<(), Failed>>,
@@ -357,15 +405,21 @@ impl<'a> Conn<'a> {
             engine: ServerConn::new(limits),
             bell: Arc::default(),
             streams: BTreeMap::new(),
+            left: Vec::new(),
             input,
             written: 0,
             owed: 0,
+            asked: 0,
+            drained: 0,
+            heard: 0,
             flushed: true,
             stall: Stall::default(),
             turns: [0; 8],
             round: 0,
             eof: false,
             draining: false,
+            stopped: false,
+            evicted: false,
             idle: Some(since),
             served: false,
             head: None,
@@ -397,17 +451,21 @@ impl<'a> Conn<'a> {
     fn turn<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
         if let Err(over) = link.wire().alive() {
             // The time for all of it is up, whatever the policy.
-            self.abandon(None.as_ref());
+            let phase = self.phase();
+            let result = self.verdict(link, over.into(), phase);
+            self.abandon(None);
             self.streams.clear();
             return Turn::Over(Over {
-                result: Err(over.into()),
+                result,
                 close: None,
             });
         }
-        if link.poll_evicted(cx).is_ready() {
-            return self.make_room(link, cx);
+        if !self.evicted && link.poll_evicted(cx).is_ready() {
+            self.evicted = true;
+            self.dismiss(self.now());
         }
-        if !self.draining && link.poll_stop(cx).is_ready() {
+        if !self.stopped && link.poll_stop(cx).is_ready() {
+            self.stopped = true;
             self.drain();
         }
         let mut moved = !self.input.is_empty();
@@ -416,6 +474,9 @@ impl<'a> Conn<'a> {
             if let Err(error) = self.digest(link) {
                 self.finish(Err(Http2Error::Connection(error).into()));
             }
+            if self.asked > self.heard && !self.engine.awaiting_ping() {
+                self.heard = self.asked;
+            }
             moved |= self.fill();
         }
         match self.write(link, cx) {
@@ -423,11 +484,12 @@ impl<'a> Conn<'a> {
             Err(error) => return Turn::Over(self.cut_off(link, Failed::wire(error))),
         }
         if self.last.is_some() {
-            if self.engine.output().is_empty() && self.flushed {
+            // Whoever wants the place does not wait for room.
+            if self.evicted || (self.engine.output().is_empty() && self.flushed) {
                 let result = self.last.take().unwrap_or(Ok(()));
-                // A client may still send, unless there was nothing left between
-                // the two.
-                let unread = !self.eof && result.is_err();
+                // One that has done nothing wrong has had its time to read all
+                // there was. What it still sends changes nothing.
+                let unread = !self.eof && !self.evicted && result.is_err();
                 return Turn::Over(Over {
                     result,
                     close: Some(unread),
@@ -502,11 +564,25 @@ impl<'a> Conn<'a> {
             if look.done {
                 stream.work = None;
                 if !stream.open {
-                    self.streams.remove(&number);
+                    self.remove(number);
                 }
             }
         }
         any
+    }
+    fn remove(&mut self, number: u32) {
+        if let Some(stream) = self.streams.remove(&number)
+            && stream.cut
+        {
+            self.left.push(Arc::clone(&stream.busy));
+        }
+    }
+    /// How many requests there is work for. What was cut counts while synchronous
+    /// code is at it, and is forgotten once nobody can call any for it.
+    fn places(&mut self) -> usize {
+        self.left.retain(|busy| Arc::strong_count(busy) > 1);
+        let left = self.left.iter();
+        self.streams.len() + left.filter(|busy| busy.load(Ordering::Acquire) > 0).count()
     }
 
     /// Hand the engine what was read, and deal with what it makes of that.
@@ -581,24 +657,21 @@ impl<'a> Conn<'a> {
     ) {
         // Before the application has seen it, so the client can try again
         // elsewhere.
-        if self.draining || self.streams.len() >= self.max_streams {
+        if self.draining || self.places() >= self.max_streams {
             self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
             return;
         }
-        if self.idle.take().is_some() {
+        if self.idle.is_some() {
             if !link.wire().head(false) {
+                // The server stops, or somebody else has the place. The next turn
+                // hears which.
                 self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
-                if link.wire().stopping() {
-                    self.drain();
-                } else {
-                    // Somebody else has the place.
-                    self.engine.close(ErrorCode::NO_ERROR);
-                    self.finish(Ok(()));
-                }
                 return;
             }
+            self.idle = None;
             link.wire().phase(Phase::Handler);
         }
+        self.farewell = None;
         self.served = true;
         self.shrunk = false;
 
@@ -618,6 +691,8 @@ impl<'a> Conn<'a> {
             waker: Waker::from(Arc::new(Caller(Arc::clone(&mail)))),
             mail: Arc::clone(&mail),
             work: None,
+            cut: false,
+            busy: Arc::default(),
             open: true,
             complete,
             received: 0,
@@ -641,18 +716,22 @@ impl<'a> Conn<'a> {
             req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
             req.info = self.info.clone();
             req.threads = Some(self.threads.clone());
-            req.whose = Some(self.whose.clone());
-            known.work = Some(self.start(req, mail));
+            let whose = Whose {
+                busy: Some(Arc::clone(&known.busy)),
+                ..self.whose.clone()
+            };
+            req.whose = Some(whose.clone());
+            known.work = Some(self.start(req, mail, whose));
         }
         self.streams.insert(stream.value(), known);
         if !cfg.exchange.keep_alive {
             self.drain();
         }
     }
-    fn start(&self, req: Request, mail: Arc<Mail>) -> Running<'a> {
-        let (cfg, whose) = (self.cfg, self.whose.clone());
+    fn start(&self, req: Request, mail: Arc<Mail>, whose: Whose) -> Running<'a> {
+        let cfg = self.cfg;
         #[cfg(feature = "tokio")]
-        if let Some(app) = self.shared.clone() {
+        if let Some(Shared { app, alive }) = self.shared.clone() {
             let job = Job {
                 app,
                 req,
@@ -660,7 +739,12 @@ impl<'a> Conn<'a> {
                 cfg,
                 whose,
             };
-            return Running::Task(tokio::spawn(job.run()));
+            // Dropped in this order, also if it never runs.
+            let task = (job.run(), alive);
+            return Running::Task(tokio::spawn(async move {
+                let (work, _alive) = task;
+                work.await;
+            }));
         }
         let app = self.app;
         // The first poll comes with the ring.
@@ -713,7 +797,7 @@ impl<'a> Conn<'a> {
         };
         stream.abandon(Some(lost), self.cfg.on_disconnect);
         if stream.work.is_none() {
-            self.streams.remove(&number);
+            self.remove(number);
         }
         self.whose.failure(phase, failed);
     }
@@ -789,14 +873,14 @@ impl<'a> Conn<'a> {
                 if let Some(error) = refused {
                     let failed = Failed::internal(io::Error::other(error));
                     self.whose.failure(Phase::Response, failed);
-                    stream.work = None;
+                    stream.halt();
                 }
                 self.engine.reset(id(number), ErrorCode::INTERNAL_ERROR);
             }
         }
         stream.shut();
         if stream.work.is_none() {
-            self.streams.remove(&number);
+            self.remove(number);
         }
     }
 
@@ -880,26 +964,66 @@ impl<'a> Conn<'a> {
         }
 
         let open = self.streams.values().any(|stream| stream.open);
-        if self.engine.is_done() || (self.eof && !open) {
+        if self.eof && !open {
+            // It says nothing more either, so the system delivers what is left.
             self.finish(Ok(()));
             return Turn::Again;
         }
-        if self.draining && !open && silent {
-            let linger = self.cfg.transport.linger_timeout;
-            let until = *self
-                .farewell
-                .get_or_insert_with(|| Deadline::after(now, linger));
-            if until.passed(now) {
-                self.engine.close(ErrorCode::NO_ERROR);
+        let Some(until) = self.heads(link, now) else {
+            return Turn::Again;
+        };
+        end = end.min(until);
+        let done = self.engine.is_done();
+        if !open && (done || self.draining) {
+            if done && self.confirmed() {
                 self.finish(Ok(()));
                 return Turn::Again;
             }
-            end = end.min(until);
+            if done && self.asked < self.owed && self.engine.ping() == Probe::Queued {
+                self.asked = self.said();
+                return Turn::Again;
+            }
+            if silent || self.evicted {
+                let until = self.farewell(now);
+                if until.passed(now) {
+                    self.engine.close(ErrorCode::NO_ERROR);
+                    self.finish(Ok(()));
+                    return Turn::Again;
+                }
+                end = end.min(until);
+            }
         }
-        match self.heads(link, now) {
-            Some(until) => self.wait(link, cx, end.min(until)),
-            None => Turn::Again,
+        self.wait(link, cx, end)
+    }
+    /// Where the output ends, in all that this side ever says.
+    fn said(&self) -> u64 {
+        self.written + self.engine.output().len() as u64
+    }
+    /// Whether the client has read all replies, now that there will be no more.
+    /// Until it has, the socket must stay open: the client goes on sending, if only
+    /// windows, and a system that gets anything for a closed socket answers with a
+    /// reset and throws away what the client has not taken yet.
+    fn confirmed(&mut self) -> bool {
+        if self.draining {
+            // The engine is not done before the PING of the shutdown is answered.
+            self.heard = self.heard.max(self.drained);
         }
+        self.owed <= self.heard
+    }
+    /// How long to wait for that. One that has just been given a reply has the time
+    /// that it has for any block of one.
+    fn farewell(&mut self, now: Instant) -> Deadline {
+        let transport = self.cfg.transport;
+        let unread = self.owed > self.heard;
+        let since = self.idle.unwrap_or(now);
+        *self.farewell.get_or_insert_with(|| {
+            let linger = Deadline::after(now, transport.linger_timeout);
+            if unread {
+                linger.max(Deadline::after(since, transport.write_timeout))
+            } else {
+                linger
+            }
+        })
     }
     /// How long the client may take for its next request. None if it has had
     /// that time.
@@ -926,9 +1050,8 @@ impl<'a> Conn<'a> {
                 kept &= link.wire().idle(since);
             }
         }
-        if !kept {
-            self.engine.close(ErrorCode::NO_ERROR);
-            self.finish(Ok(()));
+        if !kept && !self.evicted {
+            // The next turn hears of it.
             return None;
         }
         if begun {
@@ -957,13 +1080,16 @@ impl<'a> Conn<'a> {
                 }
             }
         }
-        if !end.passed(now) || self.draining {
-            return Some(if self.draining { Deadline::NEVER } else { end });
+        // Nobody waits for a request of a client that leaves.
+        if self.draining || self.farewell.is_some() {
+            return Some(Deadline::NEVER);
+        }
+        if !end.passed(now) {
+            return Some(end);
         }
         self.whose
             .failure(Phase::Head, HeadFailure::Timeout.failed());
-        self.engine.close(ErrorCode::NO_ERROR);
-        self.finish(Ok(()));
+        self.dismiss(now);
         None
     }
     fn wait<T, L: Link>(&self, link: &mut L, cx: &mut Context<'_>, end: Deadline) -> Turn<T> {
@@ -982,15 +1108,37 @@ impl<'a> Conn<'a> {
         };
         self.whose.failure(Phase::Response, failed);
         self.engine.reset(id(number), ErrorCode::CANCEL);
-        if let Some(mut stream) = self.streams.remove(&number) {
+        if let Some(stream) = self.streams.get_mut(&number) {
             stream.shut();
+            stream.halt();
         }
+        self.remove(number);
     }
 
     /// Take no more requests, and let the client know.
     fn drain(&mut self) {
-        self.draining = true;
-        self.engine.shutdown();
+        if !self.draining {
+            self.draining = true;
+            self.engine.shutdown();
+            self.drained = self.said();
+        }
+    }
+    /// End a connection that asks for nothing. If its last reply is a moment old,
+    /// the client gets `linger_timeout` to say that it has read it, counted from when
+    /// it had nothing else to wait for.
+    fn dismiss(&mut self, now: Instant) {
+        let linger = self.cfg.transport.linger_timeout;
+        let until = self.idle.map(|since| Deadline::after(since, linger));
+        match until.filter(|until| self.owed > self.heard && !until.passed(now)) {
+            Some(until) => {
+                self.farewell = Some(self.farewell.map_or(until, |sooner| sooner.min(until)));
+                self.drain();
+            }
+            None => {
+                self.engine.close(ErrorCode::NO_ERROR);
+                self.finish(Ok(()));
+            }
+        }
     }
     /// What the connection is at: a handler, if there is still one.
     fn phase(&self) -> Phase {
@@ -1030,7 +1178,6 @@ impl<'a> Conn<'a> {
     }
     /// The socket has failed, or the client has taken nothing for too long.
     fn cut_off<L: Link>(&mut self, link: &mut L, failed: Failed) -> Over {
-        let busy = self.idle.is_none();
         let phase = if self.last.is_some() {
             Phase::Linger
         } else {
@@ -1038,28 +1185,27 @@ impl<'a> Conn<'a> {
         };
         let lost = left_out(Cancelled::PeerDisconnected(failed.error.kind()));
         self.abandon(Some(&lost));
-        let result = match self.last.take() {
-            // That there was no more to say is all there is to report.
-            Some(Err(failed)) => Err(failed),
-            // The server ends it itself then, and has said so to the client.
-            _ if !busy && (self.draining || link.wire().stopping()) => Ok(()),
-            _ => Err(failed.during(phase)),
-        };
         Over {
-            result,
+            result: self.verdict(link, failed, phase),
             close: None,
         }
     }
-    /// Another peer has the place. No request is lost with this one, and there
-    /// is no time to wait for its client.
-    fn make_room<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
-        self.engine.close(ErrorCode::NO_ERROR);
-        self.finish(Ok(()));
-        let _tried = self.write(link, cx);
-        Turn::Over(Over {
-            result: Ok(()),
-            close: Some(!self.eof),
-        })
+    /// What there is to report of a connection that `failed` at this.
+    fn verdict<L: Link>(
+        &mut self,
+        link: &mut L,
+        failed: Failed,
+        phase: Phase,
+    ) -> Result<(), Failed> {
+        match self.last.take() {
+            // It had ended already, and that there was no more to say is all.
+            Some(Err(failed)) => Err(failed),
+            // Nobody waits for anything, and the client has said that it leaves, or
+            // was told to.
+            _ if self.evicted || self.farewell.is_some() => Ok(()),
+            _ if self.idle.is_some() && (self.draining || link.wire().stopping()) => Ok(()),
+            _ => Err(failed.during(phase)),
+        }
     }
 
     /// Wait for the work that goes on without its client.
@@ -1069,7 +1215,7 @@ impl<'a> Conn<'a> {
             return Turn::Over(());
         }
         // Nobody is left to be told, but it is not to be woken for that again.
-        self.draining = self.draining || link.poll_stop(cx).is_ready();
+        self.stopped = self.stopped || link.poll_stop(cx).is_ready();
         if self.hear(cx) {
             return Turn::Again;
         }

@@ -401,18 +401,30 @@ impl Acceptor {
         Stream::accept(self.connection(false), Arc::new(socket), None, end, clock)
     }
 
-    /// Perform the handshake on any Tokio stream. Put a timeout around it.
-    ///
-    /// The client may have chosen HTTP/2. `web::runtime::serve_connection` speaks it
-    /// if it is told: put the [`Info`] into `ContextInfo::tls`. For anything else on the
-    /// stream, leave `h2` out of what the acceptor was
-    /// [made with](Self::with_config).
+    /// Perform the handshake on any Tokio stream. Put a timeout around it. Only
+    /// `http/1.1` is offered, as with [`accept`](Self::accept), so this is also for the
+    /// hook of `web::runtime::Server::tcp_with`, which passes on the stream alone.
     ///
     /// If you serve the stream with `web::runtime::serve_connection` and an
     /// `OnDisconnect` that looks for clients that leave, call
     /// [`end_before_answer`](straumr_tls::TlsStream::end_before_answer) on it first.
     #[cfg(feature = "tokio")]
     pub async fn accept_async<S>(&self, io: S) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        self.accept_any(io, false).await
+    }
+
+    /// As [`accept_async`](Self::accept_async), and offer HTTP/2 too, unless the
+    /// acceptor was [made](Self::with_config) without. This is for
+    /// `web::runtime::serve_connection`, which speaks what the client has chosen if
+    /// it is told: put the [`Info`] into `ContextInfo::tls`, and leave `Config::http2`
+    /// on. If that is off, a connection whose client has chosen HTTP/2 ends with an
+    /// error. Without the [`Info`] the server takes the stream for cleartext, where
+    /// HTTP/2 needs `Http2::prior_knowledge`.
+    #[cfg(feature = "tokio")]
+    pub async fn accept_http2<S>(&self, io: S) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {

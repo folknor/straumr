@@ -56,7 +56,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | --- | --- | --- |
 | `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers drop an async handler that still waits then. Synchronous code cannot be interrupted. |
 | `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each 16 KiB block. On HTTP/2, each 16 KiB that the connection sends, and each 16 KiB of one reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
-| `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to acknowledge a `GOAWAY` once nothing is under way. |
+| `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
 | `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
 | `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (blocking) / 60 s, 90 s (Tokio `web`) | OS TCP keepalive idle time and Linux `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
 | `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts. |
@@ -236,6 +236,29 @@ On HTTP/2 a failure of one request is reported like that of a connection, with t
 `Cancelled::PeerDisconnected(ConnectionReset)`. A client that breaks the protocol
 is `FailureCause::Http2`: `Http2Error::Connection` ends the connection,
 `Http2Error::Request` and `Http2Error::Stream` end one request.
+
+### The end of an HTTP/2 connection
+
+Before the server closes an HTTP/2 connection that has nothing under way, it makes
+sure that the client has read its last reply. Unless an earlier answer says so
+already, it asks with a `PING` and waits for the answer. A stop always sends one,
+also if there was no reply, and if the last reply comes after that, the server asks
+again. No thread waits, and it is not reported if the client leaves during that wait.
+After these times the server closes the connection without an answer, and what the
+client has not read by then can be lost:
+
+- at a stop, and after the client's own `GOAWAY`: `linger_timeout`. If a reply is
+  still unconfirmed, `write_timeout` from when the connection became idle, if that is
+  later. `drain_timeout` ends it all at a stop.
+- if another peer needs the place, or no request came in time: `linger_timeout` from
+  when the connection became idle. One that has been idle for longer, or has
+  confirmed its last reply, is closed at once. That no request came in time is
+  reported as a timeout all the same.
+
+It is idle once no request has work under way and the system has taken all of the
+replies.
+
+A client that ends its sending side is sent the rest, and is not asked.
 
 ## Telling a timeout from a lost connection
 

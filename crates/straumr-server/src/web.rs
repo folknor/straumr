@@ -107,8 +107,8 @@ pub struct ContextInfo {
     /// Set by [`blocking::Server`].
     pub stop: Option<StopToken>,
     /// Set by the TLS listeners. With `tls::Acceptor::accept`, copy it from
-    /// the stream, and with `accept_async` from beside it. The driver sees there
-    /// that the client has chosen HTTP/2.
+    /// the stream, and with `accept_async` or `accept_http2` from beside it. After
+    /// `accept_http2` the driver sees there whether the client has chosen HTTP/2.
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<crate::tls::Info>>,
 }

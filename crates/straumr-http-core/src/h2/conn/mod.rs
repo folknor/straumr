@@ -74,7 +74,7 @@
 mod bdp;
 mod client;
 mod server;
-pub use client::{Probe, RequestMarks, RequestParts};
+pub use client::{RequestMarks, RequestParts};
 use sealed::Step;
 pub use server::ResponsePlan;
 mod error;
@@ -374,6 +374,18 @@ const fn clamp(n: u32, lo: u32, hi: u32) -> u32 {
     } else {
         n
     }
+}
+
+/// What became of a [`ping`](Connection::ping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Probe {
+    /// It is in the output: its ACK can be waited for from now on.
+    Queued,
+    /// An earlier probe still waits for its ACK. Its deadline stands.
+    Outstanding,
+    /// The connection is over, so there is nothing left to probe.
+    Finished,
 }
 
 /// Why a stream was reset. What it says about the request is apart from that:
@@ -1252,6 +1264,38 @@ impl<R: Role> Connection<R> {
     #[must_use]
     pub const fn settings_acked(&self) -> bool {
         self.settings_unacked == 0
+    }
+
+    /// Queue one probe, unless one is outstanding or the connection is over.
+    /// A matching ACK discharges this probe exactly once. The peer has read all
+    /// that was in the [`output`](Self::output) before it then, which is how a
+    /// server that has served its last stream finds out that it can close the
+    /// socket: until then the peer may send on, and a system that gets anything
+    /// for a closed socket throws away what it still had to deliver. So a server
+    /// can probe for as long as it is not closed, also once
+    /// [`is_done`](Self::is_done) is true.
+    pub fn ping(&mut self) -> Probe {
+        if self.state == State::Closed || (R::CLIENT && self.is_done()) {
+            return Probe::Finished;
+        }
+        if self.probe.is_some() {
+            return Probe::Outstanding;
+        }
+        // The top byte stays zero, which none of this connection's other
+        // pings has: an ACK always finds the ping it answers.
+        self.probes = (self.probes + 1) & (u64::MAX >> 8);
+        let payload = self.probes.to_be_bytes();
+        self.probe = Some(payload);
+        self.write_frame(&Frame::Ping {
+            ack: false,
+            payload,
+        });
+        Probe::Queued
+    }
+
+    /// Whether the outstanding probe still needs its matching ACK.
+    pub fn awaiting_ping(&self) -> bool {
+        self.probe.is_some()
     }
 
     /// The number of open streams.

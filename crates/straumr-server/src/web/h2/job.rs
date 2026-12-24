@@ -2,8 +2,8 @@
 //! I/O of its own: what it has goes into the [`Mail`], and so do its timers.
 use super::mail::{End, Mail, Over, Part};
 use crate::{
-    Cancelled, HandoffRefused, Method, Phase,
-    exchange::BLOCK,
+    BodyError, Cancelled, HandoffRefused, Method, Phase,
+    exchange::{BLOCK, UploadState},
     failure::{Failed, silent},
     time::Deadline,
     web::{
@@ -73,6 +73,11 @@ impl<A: Deref<Target = App>> Job<A> {
         // The loss of the client is told by the connection.
         let state = Arc::clone(&mail.state);
         let failure = state.failure().filter(|_| !state.lost());
+        if let Some(trouble) = &mut reply.trouble
+            && learned(trouble.error.as_ref(), &state, &mail)
+        {
+            trouble.error = None;
+        }
         drive::tell(&whose, &mut reply, failure);
         let told = failure.is_some();
         if mail.is_over() {
@@ -97,6 +102,18 @@ impl<A: Deref<Target = App>> Job<A> {
             Err(_) if mail.is_over() => Ok(()),
             Err(failed) => Err(Some(failed)),
         }
+    }
+}
+
+/// Whether a handler has only passed on what a read of the body has told it of
+/// the end of its stream.
+fn learned(error: Option<&io::Error>, state: &UploadState, mail: &Mail) -> bool {
+    match (error.and_then(BodyError::of), state.failure()) {
+        (Some(BodyError::Unavailable), _) => mail.is_over(),
+        (Some(BodyError::Io(error)), Some(BodyError::Io(loss))) => {
+            state.lost() && Arc::ptr_eq(error, loss)
+        }
+        _ => false,
     }
 }
 

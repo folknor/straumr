@@ -210,8 +210,11 @@ impl Mail {
         inner.ended |= last;
         let wanted = !(inner.unwanted || inner.over);
         if wanted {
-            let at = std::mem::take(&mut inner.at);
-            inner.data.drain(..at);
+            // Not after every read: that would move all that is left each time.
+            if inner.at >= inner.data.len() / 2 {
+                let at = std::mem::take(&mut inner.at);
+                inner.data.drain(..at);
+            }
             inner.data.extend_from_slice(data);
         }
         if let Some(since) = inner.waits.take() {
@@ -273,7 +276,6 @@ impl Mail {
     /// waits for something is told. Again once the request is gone as well, whose
     /// waker is not to stay here.
     pub fn over(&self) {
-        self.state.close();
         let mut inner = lock(&self.inner);
         inner.over = true;
         let wakers = [inner.stop_waiting(), inner.writer.take()];
@@ -285,6 +287,8 @@ impl Mail {
         inner.at = 0;
         drop(inner);
         drop(buffers);
+        // This wakes a reader too, whose request looks here for the reason.
+        self.state.close();
         wakers.into_iter().flatten().for_each(Waker::wake);
     }
     pub fn phase(&self) -> Phase {

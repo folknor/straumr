@@ -153,19 +153,27 @@ impl Drop for Held {
 }
 
 struct Socket<'a, S> {
-    stream: S,
+    /// None once HTTP/2 has let go of it.
+    stream: Option<S>,
     cfg: Config,
     total: Deadline,
     stop: watch::Receiver<bool>,
     place: &'a Held,
     can_upgrade: bool,
     /// On a listener, whose requests can have tasks of their own.
-    shared: Option<Arc<App>>,
+    shared: Option<h2::Shared>,
     head: bool,
     inlet: Inlet,
     whose: Whose,
     phase: &'a mut Phase,
+    ended: &'a mut Ending,
 }
+/// How an HTTP/2 connection has ended, once it has: work on its requests may go
+/// on, and the time of the connection may run out over that, which changes
+/// nothing. An error is for whoever drives a stream of its own.
+type Ending = Option<Result<(), Failed>>;
+/// Whose stream is gone is over.
+const HELD: &str = "only the end of HTTP/2 lets go of the stream";
 /// What came of a wait for input: what the stream has given, or, outside of
 /// that, that a time is up.
 type Input = io::Result<io::Result<usize>>;
@@ -181,7 +189,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
             _ = stopped(&mut self.stop), if head => return Ok(Err(CutShort.into())),
             _ = self.place.wake.notified(), if head => return Ok(Err(CutShort.into())),
             read = timed(clock, self.total, d, |cx| {
-                match std::task::ready!(self.inlet.poll_read(cx, &mut self.stream, b)) {
+                let stream = self.stream.as_mut().expect(HELD);
+                match std::task::ready!(self.inlet.poll_read(cx, stream, b)) {
                     Err(error) if head && error.kind() != io::ErrorKind::Interrupted => {
                         failed = Some(error);
                         Poll::Ready(Ok(0))
@@ -203,9 +212,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
         })
     }
     async fn say_goodbye(&mut self, unread: bool) -> io::Result<()> {
+        let stream = self.stream.as_mut().expect(HELD);
         if self.place.close() {
             // A goodbye that has to wait for the peer would hold the place.
-            drop(futures_lite::future::poll_once(self.stream.shutdown()).await);
+            drop(futures_lite::future::poll_once(stream.shutdown()).await);
             return Ok(());
         }
         let start = (self.cfg.transport.clocks.monotonic)();
@@ -221,7 +231,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
             self.cfg.transport.clocks.monotonic,
             self.total,
             policy.end,
-            |cx| Pin::new(&mut self.stream).poll_shutdown(cx),
+            |cx| Pin::new(&mut *stream).poll_shutdown(cx),
         )
         .await?;
         let Some((deadline, mut left)) = policy.discard else {
@@ -234,7 +244,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
                 self.cfg.transport.clocks.monotonic,
                 self.total,
                 deadline,
-                |cx| self.inlet.poll_read(cx, &mut self.stream, &mut buf[..n]),
+                |cx| self.inlet.poll_read(cx, stream, &mut buf[..n]),
             )
             .await
             {
@@ -502,12 +512,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     }
     async fn write(&mut self, mut b: &[u8], d: Deadline) -> io::Result<()> {
         let clock = self.cfg.transport.clocks.monotonic;
+        let stream = self.stream.as_mut().expect(HELD);
         // A sequence of ready partial writes can span the whole budget
         // without once returning Pending to the timer.
         while !b.is_empty() {
             let part = crate::blocking::endpoint::first(b);
             let n = timed(clock, self.total, d, |cx| {
-                Pin::new(&mut self.stream).poll_write(cx, part)
+                Pin::new(&mut *stream).poll_write(cx, part)
             })
             .await?;
             if n == 0 {
@@ -516,7 +527,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             b = &b[n..];
         }
         timed(clock, self.total, d, |cx| {
-            Pin::new(&mut self.stream).poll_flush(cx)
+            Pin::new(&mut *stream).poll_flush(cx)
         })
         .await
     }
@@ -539,12 +550,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             return Ok(work.await);
         }
         let mut work = std::pin::pin!(work);
+        let stream = self.stream.as_mut().expect(HELD);
         poll_fn(|cx| {
             if let Poll::Ready(done) = work.as_mut().poll(cx) {
                 return Poll::Ready(Ok(done));
             }
             let owes = owes(cx);
-            let gone = self.inlet.poll_gone(cx, &mut self.stream, owes);
+            let gone = self.inlet.poll_gone(cx, stream, owes);
             gone.map(Err)
         })
         .await
@@ -593,6 +605,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> drive::Runs for Socket<'_, S> {
             return Err(silent());
         }
         let watch = self.cfg.on_disconnect != OnDisconnect::Ignore;
+        let stream = self.stream.as_mut().expect(HELD);
         let reader = r.reader();
         let beat = self.cfg.beat().filter(|_| reader.beats());
         let mut poll = |reader: &mut Reader, cx: &mut Context<'_>| {
@@ -603,7 +616,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> drive::Runs for Socket<'_, S> {
                 return Poll::Pending;
             }
             // The body of the request is nobody's any more.
-            let gone = self.inlet.poll_gone(cx, &mut self.stream, Some(0));
+            let gone = self.inlet.poll_gone(cx, stream, Some(0));
             gone.map(Err)
         };
         let read = async {
@@ -669,15 +682,16 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin> h2::Link for Line<'_, 'p, S> {
     }
     fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let Socket { inlet, stream, .. } = &mut *self.socket;
+        let stream = stream.as_mut().expect(HELD);
         unbudgeted(cx, |cx| inlet.poll_read(cx, stream, buf))
     }
     fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let data = crate::blocking::endpoint::first(data);
-        let stream = &mut self.socket.stream;
+        let stream = self.socket.stream.as_mut().expect(HELD);
         unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_write(cx, data))
     }
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let stream = &mut self.socket.stream;
+        let stream = self.socket.stream.as_mut().expect(HELD);
         unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_flush(cx))
     }
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
@@ -698,8 +712,21 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin> h2::Link for Line<'_, 'p, S> {
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.evicted.as_mut().poll(cx)
     }
-    fn shared(&self) -> Option<Arc<App>> {
+    fn shared(&self) -> Option<h2::Shared> {
         self.socket.shared.clone()
+    }
+    fn report(&mut self, failed: Failed) -> Result<(), Failed> {
+        *self.socket.ended = Some(if self.socket.shared.is_some() {
+            self.socket.whose.failure(*self.socket.phase, failed);
+            Ok(())
+        } else {
+            Err(failed)
+        });
+        Ok(())
+    }
+    fn release(&mut self) {
+        self.socket.ended.get_or_insert(Ok(()));
+        self.socket.stream = None;
     }
 }
 /// How a connection of the listener ended without a failure.
@@ -715,9 +742,10 @@ struct Host<'a> {
     total: Deadline,
     place: &'a Held,
     can_upgrade: bool,
-    shared: Option<Arc<App>>,
+    shared: Option<h2::Shared>,
     threads: &'a Threads,
     phase: &'a mut Phase,
+    ended: &'a mut Ending,
     whose: Whose,
 }
 async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
@@ -729,7 +757,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Option<Upgraded<S>>, Failed> {
     let (_hold, rx) = watch::channel(false);
     let mut wire = Socket {
-        stream,
+        stream: Some(stream),
         cfg,
         total: host.total,
         stop: info.shutdown.clone().unwrap_or(rx),
@@ -740,11 +768,12 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         inlet: Inlet::default(),
         whose: host.whose.clone(),
         phase: host.phase,
+        ended: host.ended,
     };
     let served = drive::drive(&mut wire, app, cfg, &mut info, host.whose, host.threads);
     let result = served.await?;
     Ok(result.map(|(leftover, upgrade)| Upgraded {
-        stream: wire.stream,
+        stream: wire.stream.expect(HELD),
         leftover,
         state: upgrade.into_state(),
         info,
@@ -767,7 +796,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         events: events.weak(),
         ..info.whose()
     };
-    let mut phase = Phase::Setup;
+    let (mut phase, mut ended) = (Phase::Setup, None);
     let stop = info.shutdown.clone();
     let clock = cfg.transport.clocks.monotonic;
     let total = Deadline::after(
@@ -790,11 +819,15 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 shared: None,
                 threads: &Threads::shared(),
                 phase: &mut phase,
+                ended: &mut ended,
                 whose,
             },
         ),
     )
     .await;
+    if let Some(ended) = ended {
+        return ended.map(|()| None).map_err(|failed| failed.ended(phase));
+    }
     served.or_else(|unfinished| {
         let stopping = stop.is_some_and(|stop| *stop.borrow());
         match unfinished.failure(phase, stopping) {
@@ -840,13 +873,14 @@ impl App {
 struct Running {
     whose: Whose,
     phase: Phase,
+    ended: Ending,
     /// Why the server drops it. Unset if somebody has dropped the server.
     cut: Arc<OnceLock<Cancelled>>,
     done: bool,
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        if !self.done && !waits(self.phase) {
+        if !self.done && self.ended.is_none() && !waits(self.phase) {
             let reason = self.cut.get().copied().unwrap_or(Cancelled::Forced);
             self.whose.failure(self.phase, reason.into());
         }
@@ -1120,6 +1154,8 @@ impl Server {
             ));
         }
         let mut tasks = JoinSet::new();
+        // Closed once no request has a task any more.
+        let (alive, requests) = async_channel::bounded(1);
         let cut = Arc::new(OnceLock::new());
         let limit = self.admission.max_connections;
         let (stop, _) = watch::channel(false);
@@ -1214,6 +1250,7 @@ impl Server {
             let hooks = std::sync::Arc::<_>::clone(&hooks);
             let threads = Threads::clone(&threads);
             let cut = Arc::clone(&cut);
+            let alive = alive.clone();
             let tcp = self.config.transport.tcp;
             tasks.spawn(async move {
                 let place = place;
@@ -1222,10 +1259,12 @@ impl Server {
                 let mut running = Running {
                     whose,
                     phase: Phase::Setup,
+                    ended: None,
                     cut,
                     done: false,
                 };
                 let (phase, whose) = (&mut running.phase, &running.whose);
+                let ended = &mut running.ended;
                 let total = Deadline::after(
                     start,
                     cfg.transport.connection_timeout.unwrap_or(Duration::MAX),
@@ -1263,9 +1302,13 @@ impl Server {
                             total,
                             place: &place,
                             can_upgrade: hooks.1.is_some(),
-                            shared: Some(Arc::clone(&app)),
+                            shared: Some(h2::Shared {
+                                app: Arc::clone(&app),
+                                alive,
+                            }),
                             threads: &threads,
                             phase: &mut *phase,
+                            ended,
                             whose: whose.clone(),
                         };
                         if let Some(up) = connection(ready.stream, &app, cfg, info, host).await? {
@@ -1287,6 +1330,7 @@ impl Server {
                 running.done = true;
                 match result {
                     Ok(Ok(_)) => {}
+                    Ok(Err(Unfinished::Over)) if running.ended.is_some() => {}
                     Ok(Err(unfinished)) => {
                         let called_back = *rx.borrow() || place.evicted();
                         if let Some(failed) = unfinished.failure(running.phase, called_back) {
@@ -1332,6 +1376,10 @@ impl Server {
         } else {
             report!(Diagnostic::ServerDrained { survivors: 0 });
         }
+        // Those of HTTP/2 were told to end with their connections. Whoever waits
+        // for the server may take away what they use.
+        drop(alive);
+        let _closed = requests.recv().await;
         result
     }
 }

@@ -1051,6 +1051,13 @@ impl<'d> h2::Link for Line<'_, 'd> {
         }
         Poll::Pending
     }
+    fn report(&mut self, failed: Failed) -> Result<(), Failed> {
+        self.wire.slot().failure(failed);
+        Ok(())
+    }
+    fn release(&mut self) {
+        self.wire.slot().socket().end();
+    }
 }
 
 /// A connection in the middle of a request body.

@@ -1215,6 +1215,447 @@ fn a_slow_client_gets_all_of_it() {
     });
 }
 
+/// A stop finds it on its way out already, with a request that goes on.
+#[test]
+fn a_stop_leaves_a_connection_alone_that_takes_no_more() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    fn clock() -> Instant {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        Instant::now()
+    }
+    for at in [(Kind::Threads, false), (Kind::Tokio, false)] {
+        let (app, begun, _) = endless();
+        let server = start_with(at, app, |setup| {
+            setup.config.transport.clocks.monotonic = clock;
+            setup.config.exchange.keep_alive = false;
+            setup.admission.drain_timeout = MOMENT * 4;
+            setup.left = 1;
+        });
+        let mut client = server.client();
+        client.get("/forever");
+        reaches(&begun, 1);
+        (server.stop)();
+        thread::sleep(MOMENT / 3);
+        let before = ASKED.load(Ordering::Relaxed);
+        thread::sleep(MOMENT);
+        let asked = ASKED.load(Ordering::Relaxed) - before;
+        assert!(asked < 200, "{at:?}: {asked}");
+        server.finish();
+    }
+}
+
+/// What the system still has of a reply is lost if the server closes its socket
+/// and the client goes on talking, as it does with every window it opens.
+fn read_slowly(client: &mut Client, streams: &[StreamId]) {
+    for &stream in streams {
+        while !client.on(stream).over() {
+            let _probe = client.conn.ping();
+            client.receive().unwrap();
+            thread::sleep(Duration::from_micros(200));
+        }
+        assert_eq!(client.on(stream).body, vec![7; LARGE]);
+    }
+}
+fn slow_client(server: &Running, config: conn::Config) -> Client {
+    let socket = Peer::connect_with_buffer(server.addr, 1 << 14, TIME);
+    let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
+    Client::new(stream, config.auto_release(true))
+}
+
+#[test]
+fn a_slow_client_gets_all_of_it_from_a_server_that_stops() {
+    everywhere(|at| {
+        for keep_alive in [true, false] {
+            let server = start_with(at, app(), |setup| {
+                setup.config.exchange.keep_alive = keep_alive;
+            });
+            let mut client = slow_client(&server, conn::Config::default());
+            let mut large = vec![client.get("/large")];
+            if keep_alive {
+                large.extend((0..3).map(|_| client.get("/large")));
+            }
+            client.until(|client| !client.on(large[0]).body.is_empty());
+            (server.stop)();
+            read_slowly(&mut client, &large);
+            client.dismissed();
+            let events = server.finish();
+            assert!(events.is_empty(), "{at:?} {events:?}");
+        }
+    });
+}
+
+#[test]
+fn a_slow_client_gets_all_of_it_before_it_makes_room() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.admission.max_connections = 1;
+            setup.admission.admission_timeout = TIME;
+        });
+        let mut old = slow_client(&server, conn::Config::default());
+        let large = [old.get("/large")];
+        old.until(|client| !client.on(large[0]).body.is_empty());
+        let addr = server.addr;
+        let next = thread::spawn(move || {
+            let mut socket = Peer::connect(addr, TIME);
+            let _sent = socket.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+            let _end = socket.read_to_end(&mut Vec::new());
+        });
+        read_slowly(&mut old, &large);
+        old.dismissed();
+        next.join().unwrap();
+        server.finish();
+    });
+}
+
+/// It asks for no more, and still wants what it has asked for.
+#[test]
+fn a_slow_client_that_says_goodbye_gets_all_of_it() {
+    everywhere(|at| {
+        let server = start(at, app());
+        let mut client = slow_client(&server, conn::Config::default());
+        let large = [client.get("/large"), client.get("/large")];
+        client.until(|client| !client.on(large[0]).body.is_empty());
+        client.conn.shutdown();
+        client.flush().unwrap();
+        read_slowly(&mut client, &large);
+        client.until(|client| client.eof);
+        let events = server.finish();
+        assert!(events.is_empty(), "{at:?} {events:?}");
+    });
+}
+
+/// The connection says why the body has failed. The handler that passes this on
+/// has nothing to add.
+#[test]
+fn an_upload_that_is_cancelled_is_told_once() {
+    everywhere(|at| {
+        let (failed, app) = {
+            let failed = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&failed);
+            let mut app = app();
+            app.route(Method::POST, "/pass", BodyLimit(100), move |req| {
+                let count = Arc::clone(&count);
+                async move {
+                    let read = req.body.collect(BodyLimit(100)).await;
+                    count.fetch_add(1, Ordering::SeqCst);
+                    read.map(|_| ok())
+                }
+            });
+            (failed, app)
+        };
+        let server = start_with(at, app, |setup| {
+            setup.config.on_disconnect = OnDisconnect::Ignore;
+        });
+        let mut client = server.client();
+        let post = client.post("/pass");
+        client.send(post, b"part", false);
+        let get = client.get("/");
+        client.wait(get);
+        client.conn.reset(post, ErrorCode::CANCEL);
+        client.flush().unwrap();
+        reaches(&failed, 1);
+        let get = client.get("/");
+        client.wait(get);
+        (server.stop)();
+        client.dismissed();
+        let events = server.finish();
+        let [(_, FailureCause::Cancelled(Cancelled::PeerDisconnected(_)))] = failures(&events)[..]
+        else {
+            panic!("{at:?} {events:?}");
+        };
+    });
+}
+
+/// It is not kept until the work is done that the connection leaves behind, and
+/// neither is the client.
+#[test]
+fn the_end_of_a_connection_waits_for_no_work() {
+    everywhere(|at| {
+        for breaks in [true, false] {
+            let (app, begun, _) = endless();
+            let server = start_with(at, app, |setup| {
+                setup.config.on_disconnect = OnDisconnect::Ignore;
+                setup.config.transport.write_timeout = MOMENT;
+                setup.admission.drain_timeout = MOMENT;
+                setup.left = 1;
+            });
+            // Only the socket holds anything up.
+            let wide = conn::Config::default()
+                .stream_window(1 << 30)
+                .connection_window(1 << 30);
+            let mut client = slow_client(&server, wide);
+            client.get("/forever");
+            reaches(&begun, 1);
+            if breaks {
+                // DATA on stream zero.
+                client
+                    .io
+                    .write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, 9])
+                    .unwrap();
+                client.io.flush().unwrap();
+            } else {
+                for _ in 0..32 {
+                    client.get("/large");
+                }
+            }
+            let told = failures(&[server.event()]);
+            match told[..] {
+                [(_, FailureCause::Http2(Http2Error::Connection(_)))] if breaks => {}
+                [(_, FailureCause::Timeout)] if !breaks => {}
+                _ => panic!("{at:?} {told:?}"),
+            }
+            let start = Instant::now();
+            let mut buf = vec![0; 1 << 16];
+            while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
+            assert!(start.elapsed() < TIME / 2, "{at:?} {breaks}");
+            // Nor is it told again.
+            let events = server.finish();
+            assert!(events.is_empty(), "{at:?} {breaks} {events:?}");
+        }
+    });
+}
+
+/// Nothing is lost with a connection that waits for a request.
+#[test]
+fn an_abort_is_told_of_those_with_a_request_alone() {
+    let (app, begun, _) = endless();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, events) = mpsc::sync_channel(16);
+    let mut server = blocking::Server::new(app).tcp(listener).with_events(tx);
+    server.config.http2.as_mut().unwrap().prior_knowledge = true;
+    let stop = server.shutdown_handle();
+    let serving = thread::spawn(move || server.serve().unwrap());
+    let connect = || {
+        let socket = Box::new(Peer::connect(addr, TIME));
+        Client::new(socket, conn::Config::default())
+    };
+    let (mut idle, mut busy) = (connect(), connect());
+    let first = idle.get("/");
+    assert_eq!(idle.wait(first).status, 200);
+    busy.get("/forever");
+    reaches(&begun, 1);
+    stop.abort();
+    serving.join().unwrap();
+    let told = failures(&events.iter().collect::<Vec<_>>());
+    let forced = FailureCause::Cancelled(Cancelled::Forced);
+    assert_eq!(told, [(Phase::Handler, forced)]);
+}
+
+/// A thread cannot be taken back from the handler that has it, so a client
+/// that cancels gets no other in its place.
+#[test]
+fn a_synchronous_handler_keeps_its_place_until_it_returns() {
+    everywhere(|at| {
+        let gate = Arc::new(Barrier::new(2));
+        let begun = Arc::new(AtomicUsize::new(0));
+        let mut app = app();
+        let (waits, count) = (Arc::clone(&gate), Arc::clone(&begun));
+        app.blocking_route(Method::GET, "/busy", BodyLimit(0), move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            waits.wait();
+            ok()
+        });
+        let server = start_with(at, app, |setup| {
+            let limits = &mut setup.config.http2.as_mut().unwrap().limits;
+            *limits = limits.max_concurrent_streams(1);
+        });
+        let mut client = server.client();
+        client.flush().unwrap();
+        client.until(|client| client.conn.stream_limit() == 1);
+        let busy = client.get("/busy");
+        reaches(&begun, 1);
+        client.conn.reset(busy, ErrorCode::CANCEL);
+        client.flush().unwrap();
+        let refused = client.get("/busy");
+        let cause = client.wait(refused).reset.unwrap();
+        assert!(matches!(cause, ResetCause::Peer(ErrorCode::REFUSED_STREAM)));
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+        gate.wait();
+        let start = Instant::now();
+        loop {
+            let next = client.get("/");
+            if client.wait(next).status == 200 {
+                break;
+            }
+            assert!(start.elapsed() < TIME, "it never gets the place back");
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(client);
+        server.finish();
+    });
+}
+
+/// The time of the connection runs out over work that it has left behind. Its
+/// driver is still told what has ended it.
+#[test]
+fn whoever_drives_a_stream_hears_why_it_ended() {
+    let (app, begun, dropped) = endless();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut config = Config::default();
+    config.http2.as_mut().unwrap().prior_knowledge = true;
+    config.transport.connection_timeout = Some(MOMENT * 2);
+    config.transport.linger_timeout = Duration::ZERO;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = thread::spawn(move || {
+        let socket = Box::new(Peer::connect(addr, TIME));
+        let mut client = Client::new(socket, conn::Config::default());
+        client.get("/forever");
+        reaches(&begun, 1);
+        client
+            .io
+            .write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, 9])
+            .unwrap();
+        while client.receive().is_ok() && !client.eof {}
+        client.goaway
+    });
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let ended = runtime.block_on(async {
+        let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+        let info = straumr_server::web::ContextInfo::default();
+        let events = straumr_server::EventSink::default();
+        runtime::serve_connection(stream, &app, config, info, events).await
+    });
+    let ended = ended.err().unwrap();
+    assert_eq!(ended.phase, Phase::Handler);
+    let FailureCause::Http2(Http2Error::Connection(error)) = ended.cause else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(error.code(), ErrorCode::PROTOCOL_ERROR);
+    assert_eq!(client.join().unwrap(), Some(ErrorCode::PROTOCOL_ERROR));
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+/// It has said that it leaves, so it is not late with a request.
+#[test]
+fn a_client_that_says_goodbye_is_not_late() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.config.exchange.head_timeouts.idle = Some(MOMENT / 3);
+            setup.config.transport.write_timeout = MOMENT * 2;
+        });
+        let mut client = server.client();
+        let get = client.get("/");
+        client.wait(get);
+        client.conn.shutdown();
+        client.flush().unwrap();
+        // It does not answer the PING, and the server leaves without that.
+        let start = Instant::now();
+        let mut buf = [0; 1024];
+        while client.io.read(&mut buf).unwrap() > 0 {}
+        assert!(start.elapsed() < TIME / 2);
+        let events = server.finish();
+        assert!(events.is_empty(), "{at:?} {events:?}");
+    });
+}
+
+/// Whoever waits for the server can take away what the handlers use.
+#[test]
+fn a_tokio_server_that_is_done_has_no_handler_left() {
+    struct Slow(Arc<AtomicUsize>);
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            thread::sleep(MOMENT);
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (begun, dropped): (Arc<AtomicUsize>, Arc<AtomicUsize>) = Default::default();
+    let mut app = app();
+    let counts = (Arc::clone(&begun), Arc::clone(&dropped));
+    app.route(Method::GET, "/slow", BodyLimit(0), move |_| {
+        let slow = Slow(Arc::clone(&counts.1));
+        counts.0.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let _slow = slow;
+            std::future::pending::<Response>().await
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server = runtime::Server::new(app);
+        server.config.http2.as_mut().unwrap().prior_knowledge = true;
+        server.admission.drain_timeout = MOMENT;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
+        let client = tokio::task::spawn_blocking(move || {
+            let mut client =
+                Client::new(Box::new(Peer::connect(addr, TIME)), conn::Config::default());
+            client.get("/slow");
+            client
+        });
+        let client = client.await.unwrap();
+        tokio::task::spawn_blocking(move || reaches(&begun, 1))
+            .await
+            .unwrap();
+        stop.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        drop(client);
+    });
+}
+
+/// The server hears nothing of what such a hook has agreed on.
+#[test]
+fn a_hook_that_shakes_hands_itself_speaks_http1() {
+    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let acceptor = Acceptor::new(identity.clone()).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let accept = move |socket| {
+            let acceptor = acceptor.clone();
+            async move { Ok(acceptor.accept_async(socket).await?.0) }
+        };
+        let serving = tokio::spawn(runtime::Server::new(app()).tcp_with(
+            listener,
+            async { drop(stopped.await) },
+            accept,
+            |_| async { Ok(()) },
+        ));
+        let answer = tokio::task::spawn_blocking(move || {
+            let mut roots = RootCertStore::new();
+            roots.add_pem(&identity.certificate_pem()).unwrap();
+            let config = ClientConfig::builder(ClientPolicy::public().tls13_only())
+                .roots(roots)
+                .server_name("localhost")
+                .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+                .build()
+                .unwrap();
+            let client = Connection::client(&config).unwrap();
+            let mut stream = TlsStream::new(Peer::connect(addr, TIME), client).unwrap();
+            let chosen = stream.connection().alpn_selected().map(<[u8]>::to_vec);
+            assert_eq!(chosen.as_deref(), Some(&b"http/1.1"[..]));
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            answer
+        });
+        let answer = answer.await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        stop.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+    });
+}
+
 /// A client that shares no code with this server.
 #[test]
 fn node_speaks_with_both_servers() {

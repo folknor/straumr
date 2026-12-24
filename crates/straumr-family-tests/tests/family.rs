@@ -259,7 +259,7 @@ mod asynchronous {
         let task = tokio::spawn(async move {
             timeout(LIMIT, async {
                 let socket = listener.accept().await.unwrap().0;
-                let (stream, tls) = acceptor.accept_async(socket).await.unwrap();
+                let (stream, tls) = acceptor.accept_http2(socket).await.unwrap();
                 let info = web::ContextInfo {
                     tls: Some(tls),
                     ..web::ContextInfo::default()

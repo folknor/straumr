@@ -1,5 +1,5 @@
 use super::*;
-use crate::{BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn};
+use crate::{BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn, web::body::Feed};
 use futures_lite::future::block_on;
 use straumr_http_core::{
     Authority, OriginForm,
@@ -29,6 +29,101 @@ fn a_stall_counts_the_wait_alone_and_until_the_next_block() {
     stall.watch(true, at(1050));
     assert_eq!(stall.end(budget), Deadline::at(at(1150)));
     assert_eq!(stall.end(Duration::MAX), Deadline::NEVER);
+}
+
+/// It comes out in order and in full however the parts and the reads fall, and
+/// every byte is told as taken once.
+#[test]
+fn a_body_is_read_in_other_parts_than_it_comes() {
+    let clock = Instant::now;
+    let framing = BodyFraming::Length(1 << 20);
+    let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, clock));
+    let mail = Mail::new(1, Arc::default(), state, clock, Duration::MAX);
+    let mut body = Incoming(Arc::clone(&mail));
+    let mut cx = Context::from_waker(Waker::noop());
+    let (mut sent, mut got, mut taken) = (Vec::new(), Vec::new(), 0);
+    let mut out = vec![0; 3 * BLOCK];
+    // Reads that leave less than half of the buffer, more than that, or nothing.
+    for (part, reads) in [(1, 0), (5000, 100), (9000, 2000), (0, 1), (16384, 25000)]
+        .into_iter()
+        .chain([
+            (16384, 3),
+            (16384, 7000),
+            (16384, 40000),
+            (2, 1),
+            (3, 40000),
+        ])
+        .cycle()
+        .take(50)
+    {
+        let from = sent.len();
+        sent.extend((0..251u8).cycle().skip(from % 251).take(part));
+        assert!(mail.deliver(&sent[from..], false));
+        if reads > 0
+            && let Poll::Ready(n) = body.poll_feed(&mut cx, &mut out[..reads], false)
+        {
+            got.extend_from_slice(&out[..n.unwrap()]);
+        }
+        let look = mail.look();
+        taken += look.taken;
+        assert_eq!(taken, got.len());
+        // It waits for more only once it has asked for that in vain.
+        assert!(!look.wanted);
+    }
+    assert!(mail.deliver(&[], true));
+    loop {
+        let Poll::Ready(n) = body.poll_feed(&mut cx, &mut out, false) else {
+            panic!("all of it is there");
+        };
+        let n = n.unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&out[..n]);
+    }
+    taken += mail.look().taken;
+    assert_eq!(taken, sent.len());
+    assert!(got == sent, "{} of {}", got.len(), sent.len());
+}
+
+/// What is left of a body when it is let go of is told as dropped, also if the
+/// buffer still has what was read. The end of the stream leaves nothing to tell.
+#[test]
+fn a_body_that_is_let_go_of_gives_back_the_rest() {
+    let clock = Instant::now;
+    let framing = BodyFraming::Length(100);
+    let mut cx = Context::from_waker(Waker::noop());
+    for over in [false, true] {
+        let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, clock));
+        let mail = Mail::new(1, Arc::default(), state, clock, Duration::MAX);
+        let mut body = Incoming(Arc::clone(&mail));
+        let mut out = [0; 10];
+        assert!(body.poll_feed(&mut cx, &mut out, false).is_pending());
+        assert!(mail.look().wanted);
+        // Also if the buffer still has what was read, and nothing else.
+        assert!(mail.deliver(&[0; 10], false));
+        assert!(body.poll_feed(&mut cx, &mut out, false).is_ready());
+        assert!(!mail.look().wanted);
+        assert!(body.poll_feed(&mut cx, &mut out, false).is_pending());
+        assert!(mail.look().wanted);
+        assert!(mail.deliver(&[1; 50], false));
+        assert!(body.poll_feed(&mut cx, &mut out, false).is_ready());
+        // The ten that were read stay in front.
+        assert!(mail.deliver(&[2; 50], false));
+        if over {
+            mail.over();
+            let read = body.poll_feed(&mut cx, &mut out, false);
+            assert!(matches!(read, Poll::Ready(Err(BodyError::Unavailable))));
+        }
+        drop(body);
+        let look = mail.look();
+        let dropped = if over { 0 } else { 90 };
+        assert_eq!(
+            (look.taken, look.dropped, look.wanted),
+            (10, dropped, false)
+        );
+        assert!(!mail.deliver(&[3; 1], true));
+    }
 }
 
 /// The preface is refused as before unless the application vouches for it.
@@ -62,8 +157,10 @@ fn an_exchange_in_memory_speaks_what_the_input_does() {
         prior_knowledge: true,
         ..Http2::default()
     };
+    // All of the input is there at once, and its end is nobody's departure.
     let config = Config {
         http2: Some(http2),
+        on_disconnect: OnDisconnect::EndRequest,
         ..Config::default()
     };
     let mut output = &block_on(app.exchange(&input, config)).unwrap()[..];

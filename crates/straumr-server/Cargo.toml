@@ -16,7 +16,7 @@ all-features = true
 [dev-dependencies]
 proptest = { workspace = true, features = ["std"] }
 zlib-rs.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
 straumr-ws = { workspace = true, features = ["tokio"] }

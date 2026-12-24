@@ -2586,6 +2586,37 @@ fn a_field_block_that_has_begun_is_told() {
     assert!(!conn.receiving_head());
 }
 
+/// A server that has nothing left to serve can still ask if the client has read
+/// everything, until the connection is closed.
+#[test]
+fn a_server_that_is_done_can_probe() {
+    let (mut conn, _) = open(Config::new());
+    let answer = |conn: &mut ServerConn| {
+        let sent = conn.output().to_vec();
+        conn.consume_output(sent.len());
+        // A PING is the last frame.
+        let payload: [u8; 8] = sent[sent.len() - 8..].try_into().unwrap();
+        run(
+            conn,
+            &Client::bare()
+                .frame(&Frame::Ping { ack: true, payload })
+                .take(),
+        );
+    };
+    conn.shutdown();
+    assert!(!conn.awaiting_ping());
+    answer(&mut conn);
+    assert!(conn.is_done());
+    conn.consume_output(usize::MAX);
+    assert_eq!(conn.ping(), Probe::Queued);
+    assert_eq!(conn.ping(), Probe::Outstanding);
+    assert!(conn.awaiting_ping() && conn.is_done());
+    answer(&mut conn);
+    assert!(!conn.awaiting_ping());
+    conn.close(ErrorCode::NO_ERROR);
+    assert_eq!(conn.ping(), Probe::Finished);
+}
+
 #[test]
 fn writable_accounts_for_other_streams_between_polls() {
     let (mut conn, mut reader) = open(Config::new().max_output(10));

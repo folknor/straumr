@@ -1,18 +1,6 @@
 //! Client stream state and response processing.
 use super::*;
 
-/// What became of a [`ping`](Connection::ping).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[must_use]
-pub enum Probe {
-    /// It is in the output: its ACK can be waited for from now on.
-    Queued,
-    /// An earlier probe still waits for its ACK. Its deadline stands.
-    Outstanding,
-    /// The connection is over, so there is nothing left to probe.
-    Finished,
-}
-
 #[derive(Debug, Default)]
 pub struct ClientStream {
     interim: u16,
@@ -119,32 +107,6 @@ impl Connection<Client> {
     #[must_use]
     pub fn new(config: Config) -> Self {
         Self::with_config(config)
-    }
-
-    /// Queue one probe, unless one is outstanding or the connection is over.
-    /// A matching ACK discharges this probe exactly once.
-    pub fn ping(&mut self) -> Probe {
-        if self.is_done() {
-            return Probe::Finished;
-        }
-        if self.probe.is_some() {
-            return Probe::Outstanding;
-        }
-        // The top byte stays zero, which none of this connection's other
-        // pings has: an ACK always finds the ping it answers.
-        self.probes = (self.probes + 1) & (u64::MAX >> 8);
-        let payload = self.probes.to_be_bytes();
-        self.probe = Some(payload);
-        self.write_frame(&Frame::Ping {
-            ack: false,
-            payload,
-        });
-        Probe::Queued
-    }
-
-    /// Whether the outstanding probe still needs its matching ACK.
-    pub fn awaiting_ping(&self) -> bool {
-        self.probe.is_some()
     }
 
     /// Current peer limit, also used for pool admission.

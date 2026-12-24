@@ -1095,6 +1095,8 @@ impl Listen {
             peer: origin.peer,
             listener: origin.source,
             events: self.events.sink.weak(),
+            #[cfg(feature = "web")]
+            busy: None,
         };
         let slot = Slot {
             whose: whose.clone(),

@@ -9,6 +9,8 @@ use crate::{
     BodyError, Peer, Phase,
     failure::{Failed, FailureCause, Shown},
 };
+#[cfg(feature = "web")]
+use std::sync::atomic::AtomicUsize;
 use std::{
     fmt, io,
     sync::{
@@ -208,6 +210,10 @@ pub(crate) struct Whose {
     pub peer: Peer,
     pub listener: usize,
     pub events: WeakSink,
+    /// How many [`Owing`]s there are, if this is for one request alone and its
+    /// connection wants to know what goes on for it.
+    #[cfg(feature = "web")]
+    pub busy: Option<Arc<AtomicUsize>>,
 }
 impl Whose {
     pub fn failure(&self, phase: Phase, failed: Failed) {
@@ -240,6 +246,9 @@ impl Whose {
     /// worker could find the channel closed.
     #[cfg(feature = "web")]
     pub fn owing(self) -> Owing {
+        if let Some(busy) = &self.busy {
+            busy.fetch_add(1, Ordering::AcqRel);
+        }
         Owing {
             _open: self.events.upgrade(),
             whose: self,
@@ -256,5 +265,13 @@ pub(crate) struct Owing {
 impl Owing {
     pub fn panicked(&self, phase: Phase) {
         self.whose.panicked(phase);
+    }
+}
+#[cfg(feature = "web")]
+impl Drop for Owing {
+    fn drop(&mut self) {
+        if let Some(busy) = &self.whose.busy {
+            busy.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
