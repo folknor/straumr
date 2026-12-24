@@ -183,10 +183,11 @@ per-interface nested dictionaries (`__SCOPED__`) are ignored.
 On other Unix systems, `XDG_CURRENT_DESKTOP` (colon-separated,
 case-insensitive) picks which desktop to consult before NetworkManager:
 
-- `KDE` checks KDE, then NetworkManager.
-- `MATE` checks MATE, then NetworkManager.
-- Any other non-empty value checks GNOME, then NetworkManager.
-- If `XDG_CURRENT_DESKTOP` is unset or empty, GNOME, MATE, KDE, and
+- `KDE` anywhere in the list checks KDE, then NetworkManager.
+- Any other non-empty value checks GNOME's settings, then NetworkManager. MATE
+  has no proxy settings of its own: its network settings change GNOME's, and
+  `SystemSettings::origin` is `Origin::Gnome` there too.
+- If `XDG_CURRENT_DESKTOP` is unset or empty, GNOME's settings, KDE, and
   NetworkManager are checked in that order.
 
 The first source with a PAC script, discovery, or an HTTP, HTTPS, or fallback
@@ -194,21 +195,19 @@ proxy wins. If there is none, the first with an FTP proxy does, so a proxy for
 FTP alone takes no other target from the sources after it. The winner decides
 for every target: settings of two sources are never combined.
 
-- **GNOME and MATE** (`gsettings list-recursively org.gnome.system.proxy` or
-  `org.mate.system.proxy`):
+- **GNOME and MATE** (`gsettings list-recursively org.gnome.system.proxy`):
   - Modes: `none`, `auto` (uses `autoconfig-url` if non-empty, otherwise
     WPAD), and `manual`.
-  - In GNOME, a port of `0` disables a slot even if a host is still stored,
-    and an unset or disabled HTTPS slot inherits the entire HTTP slot
-    (including its credentials or unreadable state). In MATE, port `0` uses the
-    scheme's default port and HTTPS does not inherit HTTP.
-  - The SOCKS proxy fills the fallback slot. In GNOME, if it is unset or
-    disabled, the fallback slot inherits the entire HTTP slot in the same way,
-    so the HTTP proxy is used for all protocols, including FTP without a proxy
-    of its own. Only `use-same-proxy` set to `false` (GNOME's default is `true`)
-    turns that off; HTTPS inherits HTTP regardless. A SOCKS proxy that cannot be
-    read is not replaced by the HTTP proxy, and fails the targets it covers. In
-    MATE, the key is not read and the fallback slot does not inherit HTTP.
+  - A port of `0` disables a slot even if a host is still stored, and an unset
+    or disabled HTTPS slot inherits the entire HTTP slot (including its
+    credentials or unreadable state).
+  - The SOCKS proxy fills the fallback slot. If it is unset or disabled, the
+    fallback slot inherits the entire HTTP slot in the same way, so the HTTP
+    proxy is used for all protocols, including FTP without a proxy of its own.
+    Only `use-same-proxy` set to `false` (the default is `true`) turns that off;
+    HTTPS inherits HTTP regardless. MATE's network settings do not show that
+    key, but `gsettings` can set it. A SOCKS proxy that cannot be read is not
+    replaced by the HTTP proxy, and fails the targets it covers.
   - When `use-authentication` is `true` on the HTTP slot, `authentication-user`
     and `authentication-password` are attached to the HTTP proxy and go with it
     to the slots that inherit it.

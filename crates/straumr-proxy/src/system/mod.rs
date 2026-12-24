@@ -30,8 +30,9 @@ pub(crate) use posix::{DesktopEnvironment, read as read_posix};
 pub enum Origin {
     Windows,
     MacOs,
+    /// The GSettings schema `org.gnome.system.proxy`, which MATE and other
+    /// desktops share with GNOME.
     Gnome,
-    Mate,
     Kde,
     NetworkManager,
     Application,
@@ -43,7 +44,6 @@ impl From<Origin> for straumr_diagnostics::ProxySettingsOrigin {
             Origin::Windows => Self::Windows,
             Origin::MacOs => Self::MacOs,
             Origin::Gnome => Self::Gnome,
-            Origin::Mate => Self::Mate,
             Origin::Kde => Self::Kde,
             Origin::NetworkManager => Self::NetworkManager,
             Origin::Application => Self::Application,

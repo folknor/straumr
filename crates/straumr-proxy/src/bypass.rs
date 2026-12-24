@@ -18,7 +18,7 @@ pub enum Dialect {
     /// The `ExceptionsList` of macOS. `*.example.com` and `.example.com` leave
     /// out `example.com` itself.
     MacOs,
-    /// GNOME and MATE `ignore-hosts`.
+    /// `ignore-hosts`, which GNOME and MATE share.
     GSettings,
     /// `NoProxyFor`. A bare name covers its subdomains.
     Kde,

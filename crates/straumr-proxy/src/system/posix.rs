@@ -1,4 +1,5 @@
-//! GNOME, MATE, KDE and NetworkManager settings.
+//! The settings that GNOME, MATE and others share, and those of KDE and
+//! NetworkManager.
 use super::{Origin, PacSource, SystemSettings};
 use crate::target::RouteSlot;
 use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
@@ -6,6 +7,11 @@ use std::collections::BTreeMap;
 use straumr_tls::Zeroizing;
 
 type Values = BTreeMap<(String, String), Zeroizing<String>>;
+
+/// GNOME's schema. MATE's network settings write it too. Some programs set or
+/// read an `org.mate.system.proxy`, but no such schema was found in MATE's own
+/// sources or in Debian, so it is not read.
+const SCHEMA: &str = "org.gnome.system.proxy";
 
 /// `gsettings list-recursively`: a schema, a key and a value on each line.
 fn parse_gsettings(output: &str) -> Values {
@@ -72,21 +78,21 @@ fn strings(value: &str) -> Vec<Zeroizing<String>> {
 }
 /// None when the schema is missing. A mode that is not known is no choice to
 /// go direct.
-fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSettings> {
+fn gsettings(values: &Values) -> Option<SystemSettings> {
     let raw = |schema: &str, key: &str| {
         values
             .get(&(schema.to_string(), key.to_string()))
             .map_or("", |value| value.as_str())
     };
     let text = |schema: &str, key: &str| strings(raw(schema, key)).pop().unwrap_or_default();
-    if raw(schema, "mode").is_empty() {
+    if raw(SCHEMA, "mode").is_empty() {
         return None;
     }
-    let mut s = SystemSettings::new(origin);
-    match text(schema, "mode").as_str() {
+    let mut s = SystemSettings::new(Origin::Gnome);
+    match text(SCHEMA, "mode").as_str() {
         "none" => {}
         "auto" => {
-            let url = text(schema, "autoconfig-url");
+            let url = text(SCHEMA, "autoconfig-url");
             s.pac = (!url.trim().is_empty()).then(|| PacSource::Location(url.trim().into()));
             s.auto_detect = s.pac.is_none();
         }
@@ -97,16 +103,16 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
                 ("ftp", RouteSlot::Ftp),
                 ("socks", RouteSlot::Fallback),
             ] {
-                let child = format!("{schema}.{key}");
+                let child = format!("{SCHEMA}.{key}");
                 let host = text(&child, "host");
-                // org.gnome.system.proxy disables a slot with a zero port
-                // even when it retains the previous host.
+                // A zero port disables a slot even when it retains the
+                // previous host.
                 let port = raw(&child, "port");
-                let enabled = !(host.trim().is_empty() || origin == Origin::Gnome && port == "0");
+                let enabled = !host.trim().is_empty() && port != "0";
                 let endpoint = enabled.then_some((host.as_str(), port));
                 s.set_at(slot, endpoint, Vocabulary::GSettings);
             }
-            let http = format!("{schema}.http");
+            let http = format!("{SCHEMA}.http");
             if raw(&http, "use-authentication") == "true"
                 && let crate::ProxySlot::Proxies(list) = &s.proxies.http
                 && let [proxy] = list.as_slice()
@@ -123,28 +129,26 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
                     )),
                 );
             }
-            // GNOME inherits the whole HTTP endpoint when HTTPS has none,
+            // HTTPS inherits the whole HTTP endpoint when it has none,
             // including its login or the fact that it was unreadable. Unless
             // the user turned that off, so do all other protocols when there
             // is no SOCKS proxy. FTP without its own is one of them. GLib also
             // takes the HTTP proxy when it cannot read the SOCKS one, which
             // would send the traffic to a proxy it was not meant for.
-            if origin == Origin::Gnome {
-                if s.proxies.https.is_unset() {
-                    s.proxies.https.clone_from(&s.proxies.http);
-                }
-                // On by default, so also where the key is not listed.
-                if s.proxies.fallback.is_unset() && raw(schema, "use-same-proxy") != "false" {
-                    s.proxies.fallback.clone_from(&s.proxies.http);
-                }
+            if s.proxies.https.is_unset() {
+                s.proxies.https.clone_from(&s.proxies.http);
             }
-            let ignored = strings(raw(schema, "ignore-hosts"));
+            // On by default, so also where the key is not listed.
+            if s.proxies.fallback.is_unset() && raw(SCHEMA, "use-same-proxy") != "false" {
+                s.proxies.fallback.clone_from(&s.proxies.http);
+            }
+            let ignored = strings(raw(SCHEMA, "ignore-hosts"));
             s.bypass = Bypass::from_entries(
                 ignored.iter().map(|value| value.as_str()),
                 Dialect::GSettings,
             );
         }
-        _ => return Some(SystemSettings::unreadable(origin)),
+        _ => return Some(SystemSettings::unreadable(Origin::Gnome)),
     }
     Some(s)
 }
@@ -441,13 +445,13 @@ pub(crate) fn read(
     env: &DesktopEnvironment,
 ) -> Result<Option<SystemSettings>> {
     use super::process::run;
-    let gnome = |schema: &str, origin| {
+    let gnome = || {
         let output = run(
             crate::SettingsHelper::Gsettings,
-            &["list-recursively", schema],
+            &["list-recursively", SCHEMA],
             end,
         )?;
-        Ok(output.and_then(|out| gsettings(&parse_gsettings(&out), schema, origin)))
+        Ok(output.and_then(|out| gsettings(&parse_gsettings(&out))))
     };
     let kioslaverc = || {
         let values = read_kde(&env.config_dirs, end).map_err(crate::Error::KdeSettings)?;
@@ -469,19 +473,14 @@ pub(crate) fn read(
         }
         Ok(None)
     };
-    choose(
-        &env.desktop,
-        &|| gnome("org.gnome.system.proxy", Origin::Gnome),
-        &|| gnome("org.mate.system.proxy", Origin::Mate),
-        &kioslaverc,
-        &network,
-    )
+    choose(&env.desktop, &gnome, &kioslaverc, &network)
 }
 
 type Reader<'a> = &'a dyn Fn() -> Result<Option<SystemSettings>>;
 /// The settings of the running desktop. Those of another desktop are often
-/// left over and never consulted. With no desktop named, the first one that
-/// configures a proxy wins.
+/// left over and never consulted. KDE has its own, and every other desktop,
+/// MATE included, is taken to use GNOME's. With no desktop named, the first one
+/// that configures a proxy wins.
 ///
 /// A proxy for FTP alone wins only if nothing else is configured anywhere.
 /// Otherwise it would keep the proxies and scripts of the sources after it from
@@ -489,17 +488,14 @@ type Reader<'a> = &'a dyn Fn() -> Result<Option<SystemSettings>>;
 fn choose(
     desktop: &str,
     gnome: Reader<'_>,
-    mate: Reader<'_>,
     kde: Reader<'_>,
     network: Reader<'_>,
 ) -> Result<Option<SystemSettings>> {
     let names = |name: &str| desktop.split(':').any(|d| d.eq_ignore_ascii_case(name));
     let readers: &[Reader<'_>] = if names("KDE") {
         &[kde, network]
-    } else if names("MATE") {
-        &[mate, network]
     } else if desktop.is_empty() {
-        &[gnome, mate, kde, network]
+        &[gnome, kde, network]
     } else {
         &[gnome, network]
     };
@@ -522,9 +518,8 @@ mod tests {
     fn direct(s: &SystemSettings, url: &str) -> bool {
         s.manual(&Target::parse(url).unwrap()).unwrap() == [Route::Direct]
     }
-    const SCHEMA: &str = "org.gnome.system.proxy";
     fn gnome(text: &str) -> Option<SystemSettings> {
-        gsettings(&parse_gsettings(text), SCHEMA, Origin::Gnome)
+        gsettings(&parse_gsettings(text))
     }
     fn merged(files: &[&str], env: &KdeEnvironment) -> Option<SystemSettings> {
         let files = files.iter().map(|text| Ok(Zeroizing::new((*text).into())));
@@ -876,14 +871,6 @@ mod tests {
         }
         let s = read("true", HTTP);
         assert!(s.proxies.fallback.expect_proxy().has_credentials());
-        // Nothing says what the key means there.
-        let schema = "org.mate.system.proxy";
-        let text = format!(
-            "{schema} mode 'manual'\n{schema} use-same-proxy true\n\
-             {schema}.http host 'p'\n{schema}.http port 1\n"
-        );
-        let mate = gsettings(&parse_gsettings(&text), schema, Origin::Mate).unwrap();
-        assert_eq!(via(&mate, "imap://mail.x:143"), "direct");
     }
 
     #[test]
@@ -1004,14 +991,14 @@ org.gnome.system.proxy.http authentication-password 's3cret'
 
     #[test]
     fn a_gnome_proxy_for_ftp() {
-        let read = |origin, schema: &str, host: &str, port: &str, rest: &str| {
-            let text = format!(
-                "{schema} mode 'manual'\n{schema}.ftp host '{host}'\n{schema}.ftp port {port}\n{rest}"
-            );
-            gsettings(&parse_gsettings(&text), schema, origin).unwrap()
+        let read = |host: &str, port: &str, rest: &str| {
+            gnome(&format!(
+                "{SCHEMA} mode 'manual'\n{SCHEMA}.ftp host '{host}'\n{SCHEMA}.ftp port {port}\n{rest}"
+            ))
+            .unwrap()
         };
         let gnome = |host: &str, port: &str, rest: &str| {
-            let s = read(Origin::Gnome, SCHEMA, host, port, rest);
+            let s = read(host, port, rest);
             [via(&s, "ftp://a.x/"), via(&s, "https://a.x/")]
         };
         assert_eq!(gnome("p", "3128", ""), ["http://p:3128", "direct"]);
@@ -1023,13 +1010,11 @@ org.gnome.system.proxy.http authentication-password 's3cret'
              {SCHEMA}.http use-authentication true\n{SCHEMA}.http authentication-user 'u'\n"
         );
         assert_eq!(gnome("p", "0", &http), ["direct", "http://q:1"]);
-        let s = read(Origin::Gnome, SCHEMA, "p", "2", &http);
+        let s = read("p", "2", &http);
         assert!(s.proxies.http.expect_proxy().has_credentials());
         assert!(!s.proxies.ftp.expect_proxy().has_credentials());
         let socks = format!("{SCHEMA}.socks host 's'\n{SCHEMA}.socks port 3\n");
         assert_eq!(gnome("p", "0", &socks), ["socks5h://s:3", "socks5h://s:3"]);
-        let mate = read(Origin::Mate, "org.mate.system.proxy", "p", "0", "");
-        assert_eq!(via(&mate, "ftp://a.x/"), "http://p:80");
     }
 
     #[test]
@@ -1142,7 +1127,6 @@ org.gnome.system.proxy.http authentication-password 's3cret'
             choose(
                 desktop,
                 &of(Origin::Gnome, gnome_on),
-                &of(Origin::Mate, false),
                 &of(Origin::Kde, kde_on),
                 &|| match net {
                     true => of(Origin::NetworkManager, true)(),
@@ -1157,7 +1141,16 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         assert_eq!(pick("ubuntu:GNOME", false, true, false), Origin::Gnome);
         assert_eq!(pick("", false, true, false), Origin::Kde);
         assert_eq!(pick("KDE", false, false, true), Origin::NetworkManager);
-        assert_eq!(pick("MATE", true, true, false), Origin::Mate);
+        assert_eq!(pick("GNOME:KDE", true, false, true), Origin::NetworkManager);
+        // MATE and the others keep theirs in GNOME's schema.
+        let network = of(Origin::NetworkManager, true);
+        for desktop in ["MATE", "vendor:MaTe", "X-Cinnamon"] {
+            assert_eq!(pick(desktop, true, true, true), Origin::Gnome);
+            assert_eq!(pick(desktop, false, true, true), Origin::NetworkManager);
+            // Without the schema.
+            let found = choose(desktop, &|| Ok(None), &of(Origin::Kde, true), &network);
+            assert_eq!(found.unwrap().unwrap().origin, Origin::NetworkManager);
+        }
     }
 
     /// It takes no other target from the sources after it, and is not lost
@@ -1179,13 +1172,13 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         };
         let none = || Ok(None);
         let fails = || Err(crate::Error::MissingEngine);
-        let (gnome, mate) = (empty(Origin::Gnome), empty(Origin::Mate));
+        let gnome = empty(Origin::Gnome);
         let usable = crate::ProxySlot::from(crate::Proxy::parse("p").unwrap());
         for slot in [usable, crate::ProxySlot::Unreadable] {
             let of = |found: Result<Option<SystemSettings>>| found.unwrap().unwrap().origin;
             let kde = ftp(Origin::Kde, slot.clone());
             for desktop in ["", "KDE"] {
-                let pick = |network: Reader<'_>| choose(desktop, &gnome, &mate, &kde, network);
+                let pick = |network: Reader<'_>| choose(desktop, &gnome, &kde, network);
                 assert_eq!(of(pick(&none)), Origin::Kde);
                 assert_eq!(of(pick(&script)), Origin::NetworkManager);
                 // What cannot be read may cover the other targets.
@@ -1193,7 +1186,7 @@ org.gnome.system.proxy.http authentication-password 's3cret'
             }
             // The first of two.
             let gnome = ftp(Origin::Gnome, slot);
-            assert_eq!(of(choose("", &gnome, &mate, &kde, &none)), Origin::Gnome);
+            assert_eq!(of(choose("", &gnome, &kde, &none)), Origin::Gnome);
         }
     }
 }

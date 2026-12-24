@@ -143,6 +143,13 @@ code of their own, which is not listed here.
   work without it, so nothing is broken by its absence.
 - **Kerberos outside Windows.** Matters on company networks with Linux or macOS
   clients. A large piece of work without C libraries.
+- **`FTP_PROXY`** (`ftp_proxy`). It is not read, so an FTP target uses `ALL_PROXY`
+  or goes direct although the variable names a proxy; curl reads it. It must not
+  become just another proxy variable: any of them keeps the system's settings from
+  being read, so `FTP_PROXY` alone would send HTTPS past the system's proxy or
+  script. Instead, with none of `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set, it
+  could decide for FTP targets alone and the system for all others. To settle too:
+  whether KDE's exceptions still hold when its mode 4 names this variable.
 
 ## Settled: leave as it is
 

@@ -229,8 +229,8 @@ impl Event {
 pub enum ProxySettingsOrigin {
     Windows,
     MacOs,
+    /// The settings that GNOME, MATE and others share.
     Gnome,
-    Mate,
     Kde,
     NetworkManager,
     Application,
