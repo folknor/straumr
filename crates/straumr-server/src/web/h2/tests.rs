@@ -795,3 +795,41 @@ fn h2_reply_remains_busy_until_flushed() {
         assert_eq!(failed.cause, crate::FailureCause::Timeout);
     }
 }
+
+#[test]
+fn h2_farewell_deadline_survives_a_blocked_control_frame() {
+    thread_local! {
+        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cfg = Config::default();
+    cfg.transport.clocks.monotonic = || NOW.get();
+    cfg.transport.write_timeout = Duration::MAX;
+    let mut conn = conn(&app, cfg, &info, &threads, NOW.get());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut link = crate::web::drive::memory_link();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    conn.input = client.output().to_vec();
+    conn.digest(&mut link).unwrap();
+    conn.drain();
+    conn.write(&mut link, &mut cx).unwrap();
+    assert!(matches!(conn.settle(&mut link, &mut cx), Turn::Wait));
+    assert!(conn.farewell.is_some());
+
+    // The client sends a PING of its own. Its ACK cannot be written.
+    client.consume_output(usize::MAX);
+    assert_eq!(client.ping(), Probe::Queued);
+    conn.input = client.output().to_vec();
+    let mut stuck = Stuck(link, false);
+    assert!(
+        conn.poll(&mut cx, |c, cx| c.turn(&mut stuck, cx))
+            .is_pending()
+    );
+    assert!(!conn.engine.output().is_empty());
+    NOW.set(NOW.get() + cfg.transport.linger_timeout);
+    assert!(matches!(
+        conn.poll(&mut cx, |c, cx| c.turn(&mut stuck, cx)),
+        Poll::Ready(Over { result: Ok(()), .. })
+    ));
+}

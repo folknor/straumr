@@ -1010,7 +1010,12 @@ impl<'a> Conn<'a> {
         if silent && !blocked {
             self.stall = Stall::default();
         }
-        let until = self.stall.end(budget);
+        let mut until = self.stall.end(budget);
+        // Once the goodbye has a deadline, a blocked control frame (even
+        // the final GOAWAY) cannot buy another write timeout.
+        if !silent && let Some(farewell) = self.farewell {
+            until = until.min(farewell);
+        }
         if until.passed(now) {
             let slow = crate::time::expired();
             return Turn::Over(self.cut_off(link, Failed::wire(slow)));
