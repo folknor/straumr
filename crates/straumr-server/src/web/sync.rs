@@ -350,10 +350,10 @@ impl Ambient {
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
-    fn run(self, job: impl FnOnce()) {
+    pub fn run<T>(self, job: impl FnOnce() -> T) -> T {
         #[cfg(feature = "tokio")]
         let _entered = self.runtime.as_ref().map(|r| r.enter());
-        job();
+        job()
     }
 }
 
@@ -401,8 +401,9 @@ fn no_thread(whose: &Whose, error: io::Error) -> NoWorker {
 /// There is no worker to run a synchronous body: as many run as
 /// [`App::max_workers`] allows, or the system has no thread to give, which is
 /// then the [`source`](std::error::Error::source). It is the cause of the
-/// [`io::Error`] from [`Reply::into_reader`], and a handler or layer that
-/// returns that error answers 503.
+/// [`io::Error`] from [`Reply::into_reader`] and
+/// [`Reply::into_blocking_reader`], and a handler or layer that returns that
+/// error answers 503.
 #[derive(Clone, Debug)]
 pub struct NoWorker(Option<Arc<io::Error>>);
 impl std::fmt::Display for NoWorker {
@@ -741,7 +742,8 @@ impl App {
     }
     /// [`call`](Self::call) without an executor, on this thread. Handlers and
     /// layers that are synchronous run on it too and need no worker, as with
-    /// [`SyncNext::run`].
+    /// [`SyncNext::run`]. [`Request::build`] makes a request for it, and
+    /// [`Reply::write_to`] gets the body of the reply on the same terms.
     pub fn call_blocking(&self, req: Request) -> Reply {
         scoped(|leave| block_on(self.serve(req, leave)))
     }
@@ -1190,7 +1192,7 @@ mod pipe_tests {
 #[cfg(all(test, feature = "tokio", feature = "compression"))]
 mod tests {
     use super::*;
-    use crate::{FinalStatus, Method, OwnedRequestHead, ServerConn, ServerEvent};
+    use crate::{FinalStatus, Method, OwnedRequestHead};
     use futures_lite::AsyncReadExt;
     use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -1198,13 +1200,10 @@ mod tests {
         Builder::new_current_thread().build().unwrap()
     }
     fn head() -> OwnedRequestHead {
-        let mut conn = ServerConn::new();
-        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n";
-        assert_eq!(conn.feed(wire), wire.len());
-        let ServerEvent::Request(head) = conn.poll().unwrap() else {
-            panic!("request")
-        };
-        head.to_owned()
+        let request = Request::build(Method::GET, "/")
+            .header("host", "a")
+            .header("accept-encoding", "gzip");
+        request.body("").unwrap().head
     }
     type Seen = (std::thread::ThreadId, Option<tokio::runtime::Id>);
     fn seen() -> Seen {
@@ -1260,7 +1259,8 @@ mod tests {
         });
         let (a, b) = (runtime(), runtime());
         for called in [Some(&a), None] {
-            for compress in [false, true] {
+            for (compress, written) in [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let call = app.call(Request::new(head(), Vec::new()));
                 let reply = match called {
                     Some(rt) => rt.block_on(call),
@@ -1276,8 +1276,15 @@ mod tests {
                     compress
                 );
                 let mut bytes = Vec::new();
-                b.block_on(async { reply.into_reader().unwrap().read_to_end(&mut bytes).await })
+                if written {
+                    reply.write_to(&mut bytes).unwrap();
+                    assert!(Handle::try_current().is_err());
+                } else {
+                    b.block_on(async {
+                        reply.into_reader().unwrap().read_to_end(&mut bytes).await
+                    })
                     .unwrap();
+                }
                 assert!(!bytes.is_empty());
                 assert_eq!(rx.recv().unwrap(), called.map(|rt| rt.handle().id()));
             }

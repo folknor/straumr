@@ -112,6 +112,34 @@ fn main() -> io::Result<()> {
   `Reply::compress`. Set `Config::on_disconnect` to end quiet replies or pending
   requests when a client disconnects.
 
+### Without a connection
+
+A test or a tool asks the app in the same process. `Request::build` refuses
+what a server would refuse to read, `App::call_blocking` needs no async runtime,
+and `Reply::write_to` runs the body on the calling thread:
+
+```rust
+use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Request}};
+
+# fn main() -> std::io::Result<()> {
+let mut app = App::default();
+app.blocking_route(Method::GET, "/hello/:name", BodyLimit(0), |req| {
+    Response::text(FinalStatus::OK, req.param("name").unwrap().as_str())
+});
+let request = Request::build(Method::GET, "/hello/you").header("host", "localhost").body("")?;
+let reply = app.call_blocking(request);
+assert_eq!(reply.response().status(), 200);
+let mut body = Vec::new();
+reply.write_to(&mut body)?;
+assert_eq!(body, b"you");
+# Ok(())
+# }
+```
+
+`Reply::into_blocking_reader` is an `io::Read` for whoever has to pull the bytes.
+Async code has `App::call` and `Reply::into_reader`. `App::exchange` takes and
+returns the bytes of whole HTTP messages.
+
 ## Async with Tokio
 
 With `web` and `tokio`, the same `App` runs on Tokio tasks. `route` registers

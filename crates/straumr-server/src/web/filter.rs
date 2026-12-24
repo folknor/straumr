@@ -4,7 +4,7 @@
 //! is read through them.
 use super::{Producer, Reader, SyncReader, drive::BLOCK, sync::terminal};
 use crate::failure::Kept;
-use futures_lite::{AsyncRead, io::Cursor};
+use futures_lite::{AsyncRead, AsyncReadExt, future::block_on, io::Cursor};
 use std::{
     io::{self, Write},
     pin::Pin,
@@ -108,6 +108,22 @@ impl Chain {
             scratch: Vec::new(),
         }
     }
+    /// For a source without filters, to have it held to its length.
+    pub fn plain(source: Option<u64>) -> Self {
+        struct Same;
+        impl BodyFilter for Same {
+            fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+                out.extend_from_slice(data);
+                Ok(())
+            }
+            fn length(&self, source: Option<u64>) -> Option<u64> {
+                source
+            }
+        }
+        let mut chain = Self::new(source);
+        chain.add(Box::new(Same));
+        chain
+    }
     pub fn add(&mut self, filter: Box<dyn BodyFilter>) {
         let left = self.output.map(BodyLength::new);
         self.output = filter.length(self.output);
@@ -205,6 +221,28 @@ pub(super) trait BodySink: Write {
     /// a filter may give nothing for it, or less than makes for a write. A
     /// sink that fails keeps that in mind, since whoever asks may not.
     fn alive(&mut self) -> io::Result<()>;
+}
+
+/// A writer of the application's.
+pub(super) struct Destination<'a>(pub &'a mut dyn Write);
+impl Write for Destination<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.write(data)
+    }
+    /// As `write_all` does for a write.
+    fn flush(&mut self) -> io::Result<()> {
+        loop {
+            match self.0.flush() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                done => return done,
+            }
+        }
+    }
+}
+impl BodySink for Destination<'_> {
+    fn alive(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The source of a synchronous body.
@@ -418,6 +456,14 @@ impl AsyncRead for Filtered {
             self.source = source;
         }
         result
+    }
+}
+
+/// Waits for an asynchronous reader on the thread that reads.
+pub(super) struct Awaited<R>(pub R);
+impl<R: AsyncRead + Unpin> io::Read for Awaited<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        block_on(self.0.read(out))
     }
 }
 

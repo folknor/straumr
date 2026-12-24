@@ -1,7 +1,7 @@
 use super::{
     Threads, Upgraded, blocking,
     chunks::Chunks,
-    filter::{BodyFilter, BodyReader, Chain, Filtered, Work, broken_off},
+    filter::{Awaited, BodyFilter, BodyReader, Chain, Destination, Filtered, Work, broken_off},
     sse, sync,
 };
 use crate::{
@@ -13,7 +13,7 @@ use futures_lite::{AsyncRead, Stream, io::Cursor};
 use std::{
     any::Any,
     borrow::Cow,
-    io,
+    io::{self, Write as _},
     pin::Pin,
     sync::{Arc, Weak},
     task::{Context, Poll},
@@ -167,6 +167,23 @@ impl Streamed {
             _ => unreachable!("just seen"),
         })
     }
+    /// A synchronous source, to be run in place by whoever wants the bytes and
+    /// has no connection to count them. The chain does that, so there always
+    /// is one.
+    fn drain(&mut self, response: &Response) -> Option<(Work, Box<Chain>)> {
+        if !self.offloads(false) {
+            return None;
+        }
+        let declared = self.declared(response);
+        let (source, chain) = self.take();
+        let work = match source {
+            Source::Blocking(reader) => Work::Read(reader),
+            Source::Push(producer) => Work::Write(producer),
+            Source::Async(_) | Source::Held(_) => unreachable!("just seen"),
+        };
+        let chain = chain.unwrap_or_else(|| Box::new(Chain::plain(declared)));
+        Some((work, chain))
+    }
     /// Have the worker check that a source declared empty is, which is done
     /// before the head and leaves the filters alone. The first byte settles
     /// it, so nothing may wait for a second. No head is out yet, so a panic
@@ -190,6 +207,19 @@ impl Streamed {
             }),
             Source::Async(_) | Source::Held(_) => unreachable!("nothing to offload"),
         });
+    }
+}
+/// Write what a reader gives as it comes. A failed read is final, see
+/// [`BodyReader`].
+fn pour(mut reader: impl io::Read, out: &mut Destination<'_>) -> io::Result<()> {
+    let mut block = vec![0; super::drive::BLOCK];
+    loop {
+        let n = reader.read(&mut block)?;
+        if n == 0 {
+            return Ok(());
+        }
+        out.write_all(&block[..n])?;
+        out.flush()?;
     }
 }
 /// Run a producer that announced an empty body. A flush asks whether it is
@@ -799,7 +829,9 @@ impl Reply {
     /// one now, whatever the request's method was. A layer that only passes a
     /// reply on should leave it alone, and one that changes the bytes as they
     /// go by has [`filter_body`](Self::filter_body). This is for one that
-    /// wants them itself, or has to wait for something in between.
+    /// wants them itself, or has to wait for something in between. Synchronous
+    /// code has [`write_to`](Self::write_to) and
+    /// [`into_blocking_reader`](Self::into_blocking_reader).
     ///
     /// Read it to the end to check the declared length. After an error the
     /// reader releases its source and further nonempty reads fail. Nothing puts
@@ -859,6 +891,74 @@ impl Reply {
             unreachable!("started above")
         };
         Ok(BodyReader::new(reader, length))
+    }
+    /// [`into_reader`](Self::into_reader) for synchronous code. Each read
+    /// blocks until there is something, so this is not for a task of an
+    /// asynchronous runtime.
+    ///
+    /// It is for whoever has to pull the bytes, such as a decoder, or wants
+    /// something of a body before the rest exists. A synchronous body needs a
+    /// worker for that, and without one the error has
+    /// [`NoWorker`](super::NoWorker) as its cause.
+    /// [`write_to`](Self::write_to) does without.
+    ///
+    /// Read to the end to learn whether the body was good. What
+    /// [`take`](io::Read::take) cuts off is not looked at, so a cap has to let
+    /// one byte more through to tell a body that is too long.
+    pub fn into_blocking_reader(self) -> io::Result<impl io::Read + Send> {
+        self.into_reader().map(Awaited)
+    }
+    /// Write the whole body to `out`, on this thread. It starts whatever the
+    /// request's method was, and `Ok` means that it came to a good end and had
+    /// the length that was declared. For the bytes themselves `out` is a
+    /// `Vec<u8>`.
+    ///
+    /// This starts no worker: a [`reader`](Self::reader) or a
+    /// [`writer`](Self::writer) runs right here with its filters, in the Tokio
+    /// runtime its request was called in, if any. A panic of theirs comes out
+    /// of this call. An asynchronous body is polled here. All of that blocks, so
+    /// it is not for a task of an asynchronous runtime, nor for a thread that
+    /// the body needs to get on.
+    ///
+    /// What a reader or an asynchronous body gives is written and flushed
+    /// before the next read, and what a writer writes goes on in blocks, or when
+    /// it flushes. An error of `out` ends the body, so that is the way to stop
+    /// one that is too long. After any error, how much has been written is not
+    /// specified. None is a `WouldBlock` or an `Interrupted`, which would
+    /// call for another try: they come as the cause of another kind.
+    ///
+    /// Nothing puts heartbeats into an event stream here, and the takeover of
+    /// an upgrade is dropped.
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use straumr_server::{FinalStatus, Response, web::Reply};
+    ///
+    /// let reply = Reply::writer(Response::new(FinalStatus::OK), Some(6), |out| {
+    ///     (0..3).try_for_each(|n| writeln!(out, "{n}"))
+    /// });
+    /// let mut body = Vec::new();
+    /// reply.write_to(&mut body)?;
+    /// assert_eq!(body, b"0\n1\n2\n");
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn write_to(mut self, out: &mut dyn io::Write) -> io::Result<()> {
+        let mut out = Destination(out);
+        let work = match &mut self.body {
+            ReplyBody::Stream(body) => body.drain(&self.response),
+            ReplyBody::Buffered | ReplyBody::Upgrade(_) => None,
+        };
+        let done = if let Some((work, chain)) = work {
+            // Without an app there is no other runtime than the one here.
+            let ambient = self.offload.map(|offload| offload.ambient);
+            ambient
+                .unwrap_or_default()
+                .run(|| work.run(Some(chain), &mut out))
+        } else {
+            self.into_blocking_reader()
+                .and_then(|reader| pour(reader, &mut out))
+        };
+        done.and_then(|()| out.flush()).map_err(sync::terminal)
     }
     #[cfg(feature = "json")]
     pub fn json(

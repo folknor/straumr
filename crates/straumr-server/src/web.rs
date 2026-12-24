@@ -37,6 +37,7 @@ use std::sync::Arc;
 pub(crate) mod ahead;
 mod app;
 mod body;
+mod build;
 mod chunks;
 mod cors;
 mod filter;
@@ -48,6 +49,7 @@ use app::Task;
 pub use app::{App, Next};
 pub use body::{BlockingBody, Body};
 use body::{Incoming, Packet};
+pub use build::RequestBuilder;
 pub use filter::BodyFilter;
 pub use params::{Params, RawPath};
 pub use reply::Reply;
@@ -134,9 +136,10 @@ impl std::fmt::Debug for Request {
     }
 }
 impl Request {
-    /// Construct an in-process request from a validated head and decoded bytes.
-    /// Nothing compares the two: a route's limit is on the bytes, whatever
-    /// length the head declares.
+    /// Construct an in-process request from a validated head and decoded bytes,
+    /// such as the head of another request. [`build`](Self::build) makes one
+    /// from its parts. Nothing compares the two: a route's limit is on the
+    /// bytes, whatever length the head declares.
     pub fn new(head: OwnedRequestHead, data: Vec<u8>) -> Self {
         Self {
             head,

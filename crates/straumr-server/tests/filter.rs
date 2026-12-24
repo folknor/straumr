@@ -13,9 +13,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_http_core::{OutgoingBody, ServerConn, ServerEvent};
+use straumr_http_core::OutgoingBody;
 use straumr_server::{
-    BodyError, BodyLimit, EventSink, FinalStatus, Method, OwnedRequestHead, Response, UsageError,
+    BodyError, BodyLimit, EventSink, FinalStatus, Method, Response, UsageError,
     web::{self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, blocking::Server},
 };
 use straumr_test_support::Peer;
@@ -29,14 +29,8 @@ fn ok() -> Response {
     Response::new(FinalStatus::OK)
 }
 fn request() -> Request {
-    let mut conn = ServerConn::new();
-    let wire = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-    assert_eq!(conn.feed(wire), wire.len());
-    let ServerEvent::Request(head) = conn.poll().unwrap() else {
-        panic!("request")
-    };
-    let head: OwnedRequestHead = head.to_owned();
-    Request::new(head, Vec::new())
+    let request = Request::build(Method::GET, "/").header("host", "a");
+    request.body("").unwrap()
 }
 
 type Length = fn(Option<u64>) -> Option<u64>;
@@ -118,6 +112,13 @@ fn read(reply: Reply) -> io::Result<Vec<u8>> {
     }
     result.map(|_| bytes)
 }
+fn write(reply: Reply) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reply.write_to(&mut bytes).map(|()| bytes)
+}
+type ReadAll = fn(Reply) -> io::Result<Vec<u8>>;
+/// On a worker if the source is synchronous, and on this thread.
+const READS: [ReadAll; 2] = [read, write];
 fn mismatched(error: &io::Error) -> bool {
     let cause = error.get_ref().and_then(|e| e.downcast_ref::<UsageError>());
     cause == Some(&UsageError::BodyLengthMismatch)
@@ -143,11 +144,13 @@ fn what_a_filter_holds_goes_through_the_ones_after_it() {
         .0
     };
     let buffered = || Reply::from(ok().body(&b"abc"[..]));
-    let all = sources(Some(3), b"abc").into_iter().chain([buffered()]);
-    for reply in all {
-        let reply = reply.filter_body(held(b'1')).filter_body(held(b'2'));
-        assert_eq!(reply.response().outgoing_body(), OutgoingBody::Length(5));
-        assert_eq!(read(reply).unwrap(), b"abc12");
+    for read in READS {
+        let all = sources(Some(3), b"abc").into_iter().chain([buffered()]);
+        for reply in all {
+            let reply = reply.filter_body(held(b'1')).filter_body(held(b'2'));
+            assert_eq!(reply.response().outgoing_body(), OutgoingBody::Length(5));
+            assert_eq!(read(reply).unwrap(), b"abc12");
+        }
     }
 }
 
@@ -155,6 +158,9 @@ fn what_a_filter_holds_goes_through_the_ones_after_it() {
 /// whole one.
 #[test]
 fn a_reader_is_held_to_every_length() {
+    READS.into_iter().for_each(held_to_every_length);
+}
+fn held_to_every_length(read: ReadAll) {
     for len in [2, 4] {
         for reply in sources(Some(len), b"abc") {
             assert!(mismatched(&read(reply).unwrap_err()));
@@ -192,7 +198,8 @@ fn a_filter_fails_once() {
         ErrorKind::WouldBlock,
         ErrorKind::InvalidData,
     ] {
-        for reply in sources(None, b"abc") {
+        let all = READS.map(|read| sources(None, b"abc").map(|reply| (read, reply)));
+        for (read, reply) in all.into_iter().flatten() {
             let push = move |_: &[u8], _: &mut Vec<u8>| Err(io::Error::new(kind, "test failure"));
             let (failing, calls) = filter(push, done, unknown);
             let error = read(reply.filter_body(failing)).unwrap_err();
@@ -209,6 +216,9 @@ fn a_filter_fails_once() {
 
 #[test]
 fn a_source_that_hides_a_failure_has_failed() {
+    READS.into_iter().for_each(hidden_failure);
+}
+fn hidden_failure(read: ReadAll) {
     let reply = Reply::writer(ok(), None, |out| {
         assert!(out.write_all(b"abc").and_then(|()| out.flush()).is_err());
         assert!(out.write_all(b"abc").is_err());
@@ -379,15 +389,23 @@ fn a_panic_below_the_filters_fails_the_body() {
 #[test]
 fn a_filter_sees_nothing_past_the_declared_length() {
     const BLOCK: usize = 16 << 10;
-    let reply = Reply::writer(ok(), Some(BLOCK as u64), |out| {
-        out.write_all(&[b'x'; BLOCK])?;
-        assert_eq!(out.write(&[])?, 0);
-        assert!(out.write_all(b"y").is_err());
-        Ok(())
-    });
-    let (untouched, calls) = filter(same, done, unknown);
-    assert!(mismatched(&read(reply.filter_body(untouched)).unwrap_err()));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let reply = || {
+        Reply::writer(ok(), Some(BLOCK as u64), |out| {
+            out.write_all(&[b'x'; BLOCK])?;
+            assert_eq!(out.write(&[])?, 0);
+            assert!(out.write_all(b"y").is_err());
+            Ok(())
+        })
+    };
+    for read in READS {
+        let (untouched, calls) = filter(same, done, unknown);
+        let error = read(reply().filter_body(untouched)).unwrap_err();
+        assert!(mismatched(&error));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    let mut out = Vec::new();
+    assert!(mismatched(&reply().write_to(&mut out).unwrap_err()));
+    assert!(out.is_empty());
 }
 
 /// The worker of a body nobody reads any more is free again, though what its

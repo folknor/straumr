@@ -279,7 +279,8 @@ impl<'a> RequestHead<'a> {
 }
 
 /// A request head that owns its bytes and spans: from
-/// [`RequestHead::to_owned`], or rebuilt from a passport's parts with
+/// [`RequestHead::to_owned`], made from a method, a target and fields with
+/// [`build`](Self::build), or rebuilt from a passport's parts with
 /// [`from_parts`](Self::from_parts). `Debug` shows the head the way
 /// [`RequestHead`] does, without its values.
 ///
@@ -293,6 +294,86 @@ pub struct OwnedRequestHead {
 }
 
 impl OwnedRequestHead {
+    /// The head of an HTTP/1.1 request that did not come over a connection,
+    /// from its parts. They are written out as a client would write them, one
+    /// `name: value` line for each field in the order given, and the result is
+    /// scanned and interpreted by the code that reads a head from the wire, so
+    /// `limits` and every other rule apply as they do there. A part that would
+    /// end its line early or start another one is refused before that.
+    /// Whitespace around a value is no part of it, as on the wire.
+    ///
+    /// Nothing is added: without a `host` field the head is refused, and a
+    /// body is what `content-length` or `transfer-encoding` says. Writing stops
+    /// with the first byte over [`Limits::max_head_bytes`], and `fields` is
+    /// asked for no more then.
+    ///
+    /// # Errors
+    ///
+    /// Every error [`parse_request_head`] has for such a head. Which one is
+    /// not specified if there is more than one thing wrong with it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{Limits, Method, OwnedRequestHead, PeerError};
+    ///
+    /// let build = |target, value: &[u8]| {
+    ///     let fields = [("host", &b"a"[..]), ("x-id", value)];
+    ///     OwnedRequestHead::build(&Method::GET, target, fields, &Limits::new())
+    /// };
+    /// assert_eq!(build("/a?b", b"1")?.view().path(), "/a");
+    /// assert_eq!(build("/a b", b"1"), Err(PeerError::InvalidTarget));
+    /// assert_eq!(build("/", b"1\r\nx: 2"), Err(PeerError::BareCr));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn build<'f>(
+        method: &crate::Method,
+        target: &str,
+        fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
+        limits: &Limits,
+    ) -> Result<Self, PeerError> {
+        check_target(Kind::from(method), target.as_bytes())?;
+        // One byte over the budget is enough for the scanner to refuse it, by
+        // the limit that is broken first.
+        let room = limits.max_head_bytes() + 1;
+        let mut bytes = Vec::new();
+        let mut write = |parts: &[&[u8]]| {
+            for part in parts {
+                let left = room - bytes.len();
+                bytes.extend_from_slice(part.get(..left).unwrap_or(part));
+            }
+            bytes.len() < room
+        };
+        let mut fits = write(&[
+            method.as_str().as_bytes(),
+            b" ",
+            target.as_bytes(),
+            b" HTTP/1.1\r\n",
+        ]);
+        let mut fields = fields.into_iter();
+        while fits && let Some((name, value)) = fields.next() {
+            if !is_token(name.as_bytes()) {
+                return Err(PeerError::InvalidHeaderName);
+            }
+            check_field_value(value)?;
+            fits = write(&[name.as_bytes(), b": ", value, b"\r\n"]);
+        }
+        write(&[b"\r\n"]);
+
+        let mut lines = LineScan::new();
+        let mut fields = Vec::new();
+        match lines.advance(&bytes, limits, HeadKind::Bounded, &mut fields)? {
+            Scan::Done(len) if len == bytes.len() => {}
+            // Only a head that was cut off can be anything else.
+            _ => return Err(PeerError::HeadersTooLarge),
+        }
+        let info = interpret_request(&bytes, lines.start_line(), &fields, limits)?;
+        Ok(Self {
+            block: crate::headers::FieldBlock { bytes, fields },
+            facts: HeadFacts { info },
+        })
+    }
+
     /// A view of the owned head, with every accessor of a borrowed one.
     ///
     /// # Examples
@@ -942,6 +1023,149 @@ mod tests {
         ));
         // The untouched parts are still accepted.
         assert!(OwnedRequestHead::from_parts(bytes, fields, facts).is_ok());
+    }
+
+    fn build(target: &str, fields: &[(&str, &[u8])]) -> Result<OwnedRequestHead, PeerError> {
+        let method = crate::Method::POST;
+        OwnedRequestHead::build(&method, target, fields.iter().copied(), &Limits::new())
+    }
+
+    #[test]
+    fn a_built_head_is_the_one_the_wire_gives() {
+        let fields: [(&str, &[u8]); 5] = [
+            ("Host", b"a:80"),
+            ("Connection", b"upgrade"),
+            ("Upgrade", b"websocket"),
+            ("X-Obs", b" \t\xff x\t "),
+            ("Content-Length", b"3"),
+        ];
+        let wire = b"POST http://b/p?q HTTP/1.1\r\nHost: a:80\r\nConnection: upgrade\r\nUpgrade: websocket\r\nX-Obs:  \t\xff x\t \r\nContent-Length: 3\r\n\r\n";
+        let (bytes, spans, facts) = owned_parts(wire);
+        let built = build("http://b/p?q", &fields).unwrap();
+        assert_eq!(
+            built,
+            OwnedRequestHead::from_parts(bytes, spans, facts).unwrap()
+        );
+        assert_eq!(built.view().header("x-obs"), Some(&b"\xff x"[..]));
+    }
+
+    /// For each byte, wherever it is: a part stays within its place, or the
+    /// head is refused.
+    #[test]
+    fn no_part_of_a_built_head_can_become_another() {
+        for b in 0..=u8::MAX {
+            let value = [b'x', b, b'y'];
+            match build("/", &[("host", b"a"), ("v", &value)]) {
+                Ok(head) => {
+                    assert_eq!(head.view().header("v"), Some(&value[..]));
+                    assert_eq!(head.view().headers().len(), 2);
+                }
+                Err(_) => assert!(b < 0x20 || b == 0x7f, "{b}"),
+            }
+            let text = alloc::format!("x{}y", char::from(b));
+            if let Ok(head) = build("/", &[("host", b"a"), (&text, b"v")]) {
+                assert!(crate::grammar::is_tchar(b));
+                assert_eq!(head.view().header(&text), Some(&b"v"[..]));
+            }
+            let target = alloc::format!("/{text}");
+            if let Ok(head) = build(&target, &[("host", b"a")]) {
+                assert_eq!(head.view().target(), target);
+                assert_eq!(head.view().headers().len(), 1);
+            }
+        }
+        for target in [
+            "/a HTTP/1.1\r\nx: y\r\n\r\n",
+            "/a HTTP/1.1\r\nx: y",
+            "a",
+            "",
+        ] {
+            assert_eq!(
+                build(target, &[("host", b"a")]),
+                Err(PeerError::InvalidTarget)
+            );
+        }
+        for value in [&b"\r\n"[..], b"1\r\nx: 2", b"1\r\n\r\n", b"\n"] {
+            assert!(build("/", &[("host", b"a"), ("v", value)]).is_err());
+        }
+        assert_eq!(
+            build("/", &[("host", b"a"), ("", b"")]),
+            Err(PeerError::InvalidHeaderName)
+        );
+    }
+
+    #[test]
+    fn a_built_head_is_refused_for_what_the_parser_refuses() {
+        let length = ("content-length", &b"1"[..]);
+        let host = ("host", &b"a"[..]);
+        for (fields, error) in [
+            (&[][..], PeerError::MissingHost),
+            (&[host, host], PeerError::InvalidHost),
+            (&[("host", b"a b")], PeerError::InvalidHost),
+            (&[host, length, length], PeerError::DuplicateContentLength),
+            (
+                &[host, length, ("transfer-encoding", b"chunked")],
+                PeerError::ConflictingFraming,
+            ),
+        ] {
+            assert_eq!(build("/", fields), Err(error));
+        }
+    }
+
+    /// The limits are those of the parser to the byte, and it names the one.
+    #[test]
+    fn a_built_head_has_the_budgets_of_the_parser() {
+        let limits = Limits::new()
+            .try_with_max_start_line(24)
+            .and_then(|l| l.try_with_max_header_bytes(40))
+            .and_then(|l| l.try_with_max_field_line(20))
+            .and_then(|l| l.try_with_max_headers(3));
+        let limits = limits.unwrap();
+        let method = crate::Method::GET;
+        for path in 0..12 {
+            for value in 0..40 {
+                for more in 0..5 {
+                    let target = alloc::format!("/{}", "p".repeat(path));
+                    let text = "v".repeat(value);
+                    let mut fields = alloc::vec![("host", &b"a"[..]), ("x", text.as_bytes())];
+                    fields.resize(2 + more, ("y", b""));
+                    let mut wire = alloc::format!("GET {target} HTTP/1.1\r\n").into_bytes();
+                    for (name, value) in &fields {
+                        crate::wire::write_field(&mut wire, name, value);
+                    }
+                    wire.extend_from_slice(b"\r\n");
+                    for total in [30, 45, 64] {
+                        let limits = limits.try_with_max_head_bytes(total).unwrap();
+                        let mut slots = [FieldSpan::default(); 8];
+                        let parsed = match parse_request_head(&wire, &limits, &mut slots) {
+                            Ok(Parsed::Complete { head, .. }) => Ok(head.view().to_owned()),
+                            Ok(Parsed::Partial) => panic!("a whole head"),
+                            Err(error) => Err(error),
+                        };
+                        let fields = fields.iter().copied();
+                        let built = OwnedRequestHead::build(&method, &target, fields, &limits);
+                        assert_eq!(built, parsed, "{path} {value} {more} {total}");
+                    }
+                }
+            }
+        }
+        // It takes no more fields than it has room for.
+        let many = Limits::new().try_with_max_headers(65_536).unwrap();
+        for limits in [limits, many] {
+            let mut left = limits.max_head_bytes() - b"GET / HTTP/1.1\r\n".len();
+            let mut over = false;
+            let endless = core::iter::from_fn(|| {
+                assert!(!over, "there is no room for it");
+                let line = b"x: 1\r\n".len();
+                over = left < line;
+                left = left.saturating_sub(line);
+                Some(("x", &b"1"[..]))
+            });
+            let head = OwnedRequestHead::build(&method, "/", endless, &limits);
+            assert!(matches!(
+                head,
+                Err(PeerError::TooManyHeaders | PeerError::HeadersTooLarge)
+            ));
+        }
     }
 
     #[test]

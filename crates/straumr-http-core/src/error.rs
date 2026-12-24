@@ -238,7 +238,8 @@ pub enum UsageError {
     /// An outgoing message tried to set a header the connection owns
     /// (`content-length`, `transfer-encoding`, `connection`, `upgrade`,
     /// `trailer`, `keep-alive`, `proxy-connection`, and `te` on a response);
-    /// use the builder methods instead.
+    /// use the builder methods instead. In a request that is made for an
+    /// application in the same process, only the first two.
     ReservedHeader,
     /// A TRACE request would expose credentials in the response.
     TraceCredential,
@@ -270,6 +271,9 @@ pub enum UsageError {
     InvalidState(InvalidState),
     /// The copied parts of a request head are inconsistent.
     InvalidHead(InvalidHead),
+    /// A request that was made here and not received is one that the parser
+    /// refuses, by this rule. No peer has sent it.
+    InvalidRequest(PeerError),
 }
 
 /// The condition preventing a call in the current state.
@@ -394,6 +398,7 @@ impl fmt::Display for UsageError {
                  answer with an offered protocol or a normal response"
             }
             Self::InvalidHead(rule) => return write!(f, "invalid request head: {rule}"),
+            Self::InvalidRequest(rule) => return write!(f, "invalid request: {rule}"),
             Self::InvalidState(rule) => return write!(f, "invalid state: {rule}"),
         })
     }
@@ -551,7 +556,8 @@ mod tests {
                 },
             );
         }
-        for &e in USAGE {
+        let refused = ALL.iter().copied().map(UsageError::InvalidRequest);
+        for e in USAGE.iter().copied().chain(refused) {
             check(e, ErrorKind::InvalidInput);
         }
         assert!(
