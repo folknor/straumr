@@ -172,8 +172,10 @@ impl Config {
     /// bandwidth-delay product (default off), as hyper does: a single
     /// stream's throughput is otherwise capped at window / round trip, so
     /// 64 KiB over 100 ms is 640 KB/s. While body bytes arrive, a `PING`
-    /// measures the round trip; a sample whose bytes reach 2/3 of the window
-    /// grows the windows toward twice the sample size, by a new `SETTINGS_INITIAL_WINDOW_SIZE` and a
+    /// measures the round trip; a timed sample matching or exceeding the
+    /// peak bandwidth and reaching 2/3 of the smaller window grows each
+    /// window toward twice the sample size, by a new
+    /// `SETTINGS_INITIAL_WINDOW_SIZE` and a
     /// connection `WINDOW_UPDATE`, up to 16 MiB. Samples go on as long as
     /// bytes do, further apart once the estimate holds still. Needs the time
     /// from [`set_time`](Connection::set_time). Memory: what the application
@@ -1057,7 +1059,7 @@ impl<R: Role> Connection<R> {
             next_stream: 1,
             bdp: config
                 .adaptive_window
-                .then(|| bdp::Bdp::new(config.stream_window)),
+                .then(|| bdp::Bdp::new(config.stream_window.min(config.connection_window))),
             now: None,
         };
         conn.send_preface();

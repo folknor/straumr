@@ -6,7 +6,7 @@
 //!    one has passed, send a `PING` and note the time.
 //! 2. Count the bytes received while it is out.
 //! 3. On its acknowledgment, fold the round trip into a running average and
-//!    take bytes / round trip as the bandwidth. A sample that reaches 2/3 of
+//!    take bytes / round trip as the bandwidth. A peak sample reaching 2/3 of
 //!    the current window sets it to twice the sample size, up to [`LIMIT`].
 //!
 //! Every acknowledgment schedules the next sample, whether or not it grew

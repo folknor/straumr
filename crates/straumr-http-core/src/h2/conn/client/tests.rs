@@ -1989,3 +1989,32 @@ fn settings_must_be_legal_at_each_step() {
         );
     }
 }
+
+#[test]
+fn adaptive_window_grows_when_the_connection_limits_the_stream() {
+    use std::time::{Duration, Instant};
+
+    let config = Config::new()
+        .connection_window(65_535)
+        .adaptive_window(true)
+        .auto_release(true);
+    let mut c = ClientConn::new(config);
+    let mut s = ServerConn::new(Config::new());
+    let now = Instant::now();
+    c.set_time(now);
+    pump(&mut c, &mut s);
+    let stream = c.send_request(&get("/big"), true).unwrap();
+    to_server(&mut c, &mut s);
+    assert_eq!(
+        s.send_headers(stream, crate::status::OK, &[], false),
+        Ok(ResponsePlan::Body)
+    );
+    assert_eq!(s.send_data(stream, &vec![7; 100_000], false), Ok(65_535));
+    assert_eq!(to_client(&mut s, &mut c), 65_535);
+    to_server(&mut c, &mut s);
+    c.set_time(now + Duration::from_millis(100));
+    to_client(&mut s, &mut c);
+    to_server(&mut c, &mut s);
+    assert_eq!(s.connection_send_window(), 2 * 65_535);
+    assert_eq!(s.stream_send_window(stream), 256 * 1024 - 65_535);
+}
