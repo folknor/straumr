@@ -36,6 +36,12 @@ out of the packages. A normal or build dependency cannot use this exception.
 
 1. Set the version and the requirements on siblings. Bring the dependencies up to date
    if they should be, and commit `Cargo.lock` with them.
+
+   Before the release commit, review the commits since the previous release and
+   update [the changelog](../CHANGELOG.md) for every user-visible change across the
+   family. Mark public API breaks and give the replacement where there is one.
+   Give the unreleased section the release version and date and include it in the
+   commit in step 2.
 2. Run `brokkr check` and commit on `main`. `git status` has to be empty. No
    other work goes into the tree until the last crate is up: Cargo refuses only changes to
    what it packs, and a commit in between would split the family.

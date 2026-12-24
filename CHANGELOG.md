@@ -4,6 +4,65 @@ All crates of the straumr family share one version and are released together. As
 the version is 0.0.x, any release may change the public API, and Cargo treats every one as
 breaking: raise the requirements on all straumr crates together.
 
+## Unreleased
+
+- **straumr-server**: Both the blocking and Tokio web servers now speak HTTP/2. By
+  default they offer it over TLS 1.3. Set `Http2::prior_knowledge` for cleartext.
+  **Breaking change**: add `http2` to literals of `web::Config`. Set it to `None` for
+  HTTP/1.1 alone. For a custom Tokio stream, pass the information from
+  `tls::Acceptor::accept_http2` in `ContextInfo::tls` to `web::runtime::serve_connection`
+  with HTTP/2 enabled. Only HTTP/1.1 is offered by `accept` and `accept_async`.
+  `Reply::trailers` sends trailing fields over HTTP/2 and chunked HTTP/1.1. A handler can
+  keep reading an HTTP/2 request while its reply goes out. The server re-exports `h2`
+  and reports protocol failures through `Http2Error`.
+- **straumr-server**: **Breaking change**: pass a shared `&Concurrency` to
+  `App::sync_route` in place of the count. `Concurrency::with_queue` lets a bounded
+  number wait in order for a place, with a timeout. Excess and timed-out requests get
+  503. `App::collected_route` reads the upload before waiting for a place. Handlers and
+  layers can also use `acquire` and `acquire_blocking` directly.
+- **straumr-server**: The blocking web server releases its thread while an async handler
+  waits and drops the pending future on timeout, abort or expiry of the drain period.
+  `OnDisconnect::EndRequest` now drops a waiting handler when the client leaves on
+  `web::blocking::Server` and `web::serve_connection` too. On the latter,
+  `connection_timeout` ends the wait whatever the disconnect policy.
+- **straumr-server**: `App::compress` negotiates compression across the app. Like
+  `Reply::compress`, it now skips known lengths below 256 bytes and media types unlikely
+  to shrink by default, unless the client refuses identity. A new gzip encoder changes
+  the compressed bytes. **Breaking changes**: `Compression` gains `min_length` and
+  `worth_compressing`, and `zstd_level` takes a checked `ZstdLevel`. Replace
+  `Reply::compress_with_zstd_level` with `Reply::compress_with` and construct the level
+  with `ZstdLevel::new`.
+- **straumr-server**: For in-process calls, `web::Request::build` takes the method and
+  target. Supply the host with `header` and finish with `body`, which sets the length.
+  `Reply::write_to` writes the body to a blocking writer and `Reply::into_blocking_reader`
+  lets the caller read it instead.
+- **straumr-http-core**: On HTTP/1.1 and HTTP/2 a bare response to HEAD now omits
+  `content-length` instead of claiming zero. This also fixes filtered web replies.
+  `Response::outgoing_body` returns `OutgoingBody::Empty` for an undeclared body.
+  A bare response and one with an explicitly empty body now compare unequal.
+  `Response::without_body` removes the declaration.
+- **straumr-http-core**: Added `OwnedRequestHead::build` for checked requests and
+  `UsageError::InvalidRequest` for parser errors in locally built requests. HTTP/2
+  servers can prepare a reply with `h2::conn::ResponseHead`, inspect send windows,
+  discard received bytes, check for a partial head and shrink idle buffers. They can
+  also use `ping` and `awaiting_ping`, including while draining a connection.
+- **straumr-proxy**: Plain HTTP connections can be reused across paths of one origin
+  when a PAC script cannot distinguish them. Changes to system settings take effect
+  when a new connection opens.
+- **straumr-proxy**: **Breaking changes**: add `ftp` to `ManualProxies` literals.
+  System settings can now route FTP separately. Selecting an `ftp://` gateway fails
+  because it cannot make a tunnel. MATE reads `org.gnome.system.proxy` and reports
+  `Origin::Gnome`. Removed `Origin::Mate`. In GNOME and MATE, HTTPS inherits the HTTP
+  proxy when unset. Without a SOCKS proxy, other protocols also fall back to HTTP
+  unless `use-same-proxy` is false.
+- **straumr-diagnostics**: **Breaking changes**: removed `ProxySettingsOrigin::Mate`
+  (use `Gnome`), `Event::ServerExecutorFallback` and `Event::ServerCompressionSetupFailed`.
+- **straumr-tls**: `TlsConnector::agent` now honours ureq's proxy configuration,
+  including proxies from the environment, with CONNECT and SOCKS support.
+- **straumr-server** and **straumr-time**: On macOS, a peer closing before socket
+  options are set no longer causes setup to fail in the servers, the stub's reset
+  path or the constructors of `Socket` and `TimedSocket`.
+
 ## 0.0.1 - 2026-12-23
 
 First release. Requires Rust 1.95.
