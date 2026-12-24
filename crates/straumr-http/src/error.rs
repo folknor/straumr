@@ -789,10 +789,7 @@ impl fmt::Display for ErrorKind {
             Self::Json => "the JSON of the response cannot be read",
             Self::Reset(code) => return write!(f, "the server reset the stream ({code})"),
             Self::GoAway(code) => {
-                return write!(
-                    f,
-                    "the server ended the connection without the request ({code})"
-                );
+                return write!(f, "the server's GOAWAY excluded this stream ({code})");
             }
             Self::Io => "input or output outside the HTTP client failed",
         })

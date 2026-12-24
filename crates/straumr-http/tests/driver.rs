@@ -1250,6 +1250,14 @@ fn driver_h2_framing_floods_and_refusal() {
             let error = h2_result([head.as_slice(), &refusal].concat()).unwrap_err();
             assert_eq!(error.kind(), kind);
             assert_eq!(error.unprocessed(), unprocessed);
+            if matches!(kind, ErrorKind::GoAway(_)) {
+                // Even after a response the frame can leave this stream out.
+                // It says nothing about when the whole connection will close.
+                assert_eq!(
+                    error.to_string(),
+                    "the server's GOAWAY excluded this stream (ENHANCE_YOUR_CALM)"
+                );
+            }
             assert_eq!(error.connection_reused(), Some(false));
             let source = std::error::Error::source(&error).unwrap();
             assert!(source.is::<h2::conn::ResetCause>());
