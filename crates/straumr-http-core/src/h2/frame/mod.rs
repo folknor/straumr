@@ -722,16 +722,25 @@ pub fn decode(input: &[u8], max_frame_size: u32) -> Result<Decoded<'_>, FrameErr
 }
 
 /// Splits a padded payload into its content and padding length.
-fn unpad(kind: FrameType, flags: u8, payload: &[u8]) -> Result<(&[u8], Option<u8>), FrameError> {
-    if flags & flags::PADDED == 0 {
+fn unpad(h: FrameHeader, payload: &[u8]) -> Result<(&[u8], Option<u8>), FrameError> {
+    if h.flags & flags::PADDED == 0 {
         return Ok((payload, None));
     }
-    let (&pad, rest) = payload.split_first().ok_or(FrameError::Padding { kind })?;
+    let (&pad, rest) = payload.split_first().ok_or_else(|| bad_length(h))?;
     let content = rest
         .len()
         .checked_sub(usize::from(pad))
-        .ok_or(FrameError::Padding { kind })?;
+        .ok_or(FrameError::Padding { kind: h.kind })?;
     Ok((rest.get(..content).unwrap_or_default(), Some(pad)))
+}
+
+// A push links a client request to a new server stream (RFC 9113
+// sections 5.1.1 and 8.4.1). Only the connection can check idleness.
+fn check_push(stream: StreamId, promised: StreamId) -> Result<(), FrameError> {
+    if !stream.is_client_initiated() || promised.is_zero() || promised.is_client_initiated() {
+        return Err(FrameError::InvalidPushStreams { stream, promised });
+    }
+    Ok(())
 }
 
 fn need_stream(h: FrameHeader) -> Result<(), FrameError> {
@@ -773,7 +782,7 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
     let frame = match h.kind {
         FrameType::DATA => {
             need_stream(h)?;
-            let (data, padding) = unpad(h.kind, h.flags, payload)?;
+            let (data, padding) = unpad(h, payload)?;
             Frame::Data {
                 stream: h.stream,
                 end_stream: flag(flags::END_STREAM),
@@ -783,7 +792,7 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
         }
         FrameType::HEADERS => {
             need_stream(h)?;
-            let (rest, padding) = unpad(h.kind, h.flags, payload)?;
+            let (rest, padding) = unpad(h, payload)?;
             let (priority, fragment) = if flag(flags::PRIORITY) {
                 let (p, fragment) = rest.split_first_chunk::<5>().ok_or_else(|| bad_length(h))?;
                 let p = Priority::parse(p);
@@ -848,13 +857,15 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
         }
         FrameType::PUSH_PROMISE => {
             need_stream(h)?;
-            let (rest, padding) = unpad(h.kind, h.flags, payload)?;
+            let (rest, padding) = unpad(h, payload)?;
             let (promised, fragment) =
                 rest.split_first_chunk::<4>().ok_or_else(|| bad_length(h))?;
+            let promised = StreamId::masked(u32::from_be_bytes(*promised));
+            check_push(h.stream, promised)?;
             Frame::PushPromise {
                 stream: h.stream,
                 end_headers: flag(flags::END_HEADERS),
-                promised: StreamId::masked(u32::from_be_bytes(*promised)),
+                promised,
                 fragment,
                 padding,
             }
@@ -950,6 +961,7 @@ fn check(frame: &Frame<'_>, max_frame_size: u32) -> Result<(), FrameError> {
         {
             return Err(FrameError::SelfDependency { stream });
         }
+        Frame::PushPromise { promised, .. } => check_push(stream, *promised)?,
         Frame::WindowUpdate { increment: 0, .. } => return Err(FrameError::ZeroIncrement),
         Frame::WindowUpdate { increment, .. } if *increment > MAX_WINDOW => {
             return Err(FrameError::IncrementTooLarge {

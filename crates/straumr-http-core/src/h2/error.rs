@@ -165,6 +165,13 @@ pub enum FrameError {
         /// The value it carried.
         value: u32,
     },
+    /// A push must associate a client request with a server stream.
+    InvalidPushStreams {
+        /// The associated request stream.
+        stream: StreamId,
+        /// The promised stream.
+        promised: StreamId,
+    },
     /// A `PRIORITY_UPDATE` (RFC 9218) naming stream 0.
     PriorityUpdateForZero,
     /// Only from [`encode`](crate::h2::frame::encode): a window increment over
@@ -212,6 +219,7 @@ impl FrameError {
             | Self::ZeroIncrement
             | Self::SelfDependency { .. }
             | Self::SettingValue { .. }
+            | Self::InvalidPushStreams { .. }
             | Self::PriorityUpdateForZero => ErrorCode::PROTOCOL_ERROR,
         }
     }
@@ -235,6 +243,9 @@ impl fmt::Display for FrameError {
             }
             Self::SettingValue { id, value } => {
                 write!(f, "setting {id:#x} with the value {value} is out of range")
+            }
+            Self::InvalidPushStreams { stream, promised } => {
+                write!(f, "invalid PUSH_PROMISE from {stream:?} to {promised:?}")
             }
             Self::PriorityUpdateForZero => f.write_str("PRIORITY_UPDATE for stream 0"),
             Self::IncrementTooLarge { increment } => {

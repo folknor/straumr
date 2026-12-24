@@ -289,11 +289,6 @@ fn test_padding_that_fills_the_payload_is_a_protocol_error() {
             decode_one(&frame(kind, flags::PADDED, 1, &[2, 0, 0])).unwrap(),
             Decoded::Frame { .. }
         ));
-        // PADDED with no room for the length byte.
-        assert!(matches!(
-            connection_error(&frame(kind, flags::PADDED, 1, &[])),
-            FrameError::Padding { .. }
-        ));
     }
     let e = connection_error(&frame(0x5, flags::PADDED, 1, &[5, 0, 0, 0, 2]));
     assert!(matches!(e, FrameError::Padding { .. }));
@@ -494,4 +489,42 @@ fn test_stream_id_edges() {
     assert_eq!(StreamId::new(StreamId::MAX.value()), Some(StreamId::MAX));
     assert_eq!(StreamId::masked(u32::MAX), StreamId::MAX);
     assert!(!sid(2).is_client_initiated());
+}
+
+#[test]
+fn test_missing_pad_length_is_a_frame_size_error() {
+    for kind in [0x0, 0x1, 0x5] {
+        let error = connection_error(&frame(kind, flags::PADDED, 1, &[]));
+        assert_eq!(
+            error,
+            FrameError::BadLength {
+                kind: FrameType::new(kind),
+                len: 0
+            }
+        );
+        assert_eq!(error.code(), ErrorCode::FRAME_SIZE_ERROR);
+    }
+}
+
+#[test]
+fn test_push_promise_stream_ids() {
+    for (parent, promised) in [(2, 4u32), (1, 0), (1, 0x8000_0000), (1, 3)] {
+        let wire = frame(5, 0, parent, &promised.to_be_bytes());
+        let error = connection_error(&wire);
+        assert_eq!(error.code(), ErrorCode::PROTOCOL_ERROR);
+        let push = Frame::PushPromise {
+            stream: sid(parent),
+            end_headers: false,
+            promised: StreamId::masked(promised),
+            fragment: b"",
+            padding: None,
+        };
+        let mut out = vec![42];
+        assert_eq!(encode(&push, DEFAULT_MAX_FRAME_SIZE, &mut out), Err(error));
+        assert_eq!(out, [42]);
+    }
+    let wire = frame(5, 0, 3, &[0x80, 0, 0, 2]);
+    assert!(matches!(decode_one(&wire), Ok(Decoded::Frame {
+        frame: Frame::PushPromise { promised, .. }, ..
+    }) if promised == sid(2)));
 }
