@@ -207,6 +207,18 @@ impl Mail {
     pub fn deliver(&self, data: &[u8], last: bool) -> bool {
         let now = (self.clock)();
         let mut inner = lock(&self.inner);
+        // A wake at the deadline does not guarantee a poll before the
+        // next delivery. Settle the wait before a block or EOF erases it.
+        if let Some(since) = inner.waits.take() {
+            let (end, limit) = self.read_deadline(since, inner.waited);
+            if end.passed(now) {
+                drop(inner);
+                let _told = self.state.fail(BodyError::Timeout(limit));
+                self.stir();
+                return false;
+            }
+            inner.waited += now.saturating_duration_since(since);
+        }
         inner.ended |= last;
         let wanted = !(inner.unwanted || inner.over);
         if wanted {
@@ -216,9 +228,6 @@ impl Mail {
                 inner.data.drain(..at);
             }
             inner.data.extend_from_slice(data);
-        }
-        if let Some(since) = inner.waits.take() {
-            inner.waited += now.saturating_duration_since(since);
         }
         inner.progress += data.len();
         if inner.progress >= BLOCK {
@@ -356,6 +365,25 @@ impl Mail {
         self.ring(inner);
     }
 
+    fn read_deadline(&self, since: Instant, waited: Duration) -> (Deadline, UploadLimit) {
+        let total = self.state.total();
+        // The reply is under way, and only the total holds for the rest.
+        if self.state.answered() {
+            (total, UploadLimit::Total)
+        } else {
+            let left = match straumr_time::limit(self.pace) {
+                Some(pace) => pace.saturating_sub(waited),
+                None => Duration::MAX,
+            };
+            let end = Deadline::after(since, left);
+            if end < total {
+                (end, UploadLimit::Progress)
+            } else {
+                (total, UploadLimit::Total)
+            }
+        }
+    }
+
     fn poll_data(&self, cx: &Context<'_>, out: &mut [u8]) -> Poll<Result<usize, BodyError>> {
         let waker = cx.waker().clone();
         let now = (self.clock)();
@@ -392,23 +420,8 @@ impl Mail {
         if inner.ended {
             return Poll::Ready(Ok(0));
         }
-        let total = self.state.total();
-        // The reply is under way, and only the total holds for the rest.
-        let (end, limit) = if self.state.answered() {
-            (total, UploadLimit::Total)
-        } else {
-            let since = *inner.waits.get_or_insert(now);
-            let left = match straumr_time::limit(self.pace) {
-                Some(pace) => pace.saturating_sub(inner.waited),
-                None => Duration::MAX,
-            };
-            let end = Deadline::after(since, left);
-            if end < total {
-                (end, UploadLimit::Progress)
-            } else {
-                (total, UploadLimit::Total)
-            }
-        };
+        let since = *inner.waits.get_or_insert(now);
+        let (end, limit) = self.read_deadline(since, inner.waited);
         if end.passed(now) {
             drop(inner);
             return Poll::Ready(Err(self.state.fail(BodyError::Timeout(limit))));

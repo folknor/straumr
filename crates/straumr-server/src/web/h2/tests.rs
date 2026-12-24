@@ -208,3 +208,39 @@ fn a_failed_upload_cannot_park_a_new_reader() {
     ));
     assert!(!mail.look().wanted);
 }
+
+/// A late final block can arrive before the task woken by tick runs.
+#[test]
+fn an_upload_must_make_progress_before_its_deadline() {
+    thread_local! {
+        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    let clock = || NOW.get();
+    let pace = Duration::from_secs(2);
+    for (delay, answered) in [(1, false), (2, true), (2, false)] {
+        let state = Arc::new(UploadState::duplex(
+            BodyFraming::Chunked,
+            Deadline::NEVER,
+            clock,
+        ));
+        let mail = Mail::new(1, Arc::default(), state, clock, pace);
+        let mut body = Incoming(Arc::clone(&mail));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(body.poll_feed(&mut cx, &mut [0], false).is_pending());
+        if answered {
+            assert!(mail.state.answer().is_none());
+        }
+        NOW.set(clock() + Duration::from_secs(delay));
+        mail.tick(clock());
+        mail.deliver(&[1; BLOCK], true);
+        let read = body.poll_feed(&mut cx, &mut [0], false);
+        if answered || delay < 2 {
+            assert!(matches!(read, Poll::Ready(Ok(1))));
+        } else {
+            assert!(matches!(
+                read,
+                Poll::Ready(Err(BodyError::Timeout(crate::UploadLimit::Progress)))
+            ));
+        }
+    }
+}
