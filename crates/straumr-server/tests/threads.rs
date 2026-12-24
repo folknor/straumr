@@ -214,6 +214,46 @@ fn several_listeners_share_one_server() {
     assert!(Server::new(App::default()).serve().is_err());
 }
 
+/// Whoever starts next can have it, and nobody finds a path that no listener is
+/// behind, for however long the requests in progress take.
+#[cfg(unix)]
+#[test]
+fn a_socket_path_goes_with_its_listener_and_not_after_the_drain() {
+    let mut app = App::default();
+    let (entered, seen) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let finished = std::sync::Mutex::new(finished);
+    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
+        entered.send(()).unwrap();
+        finished.lock().unwrap().recv_timeout(TIME).unwrap();
+        Response::text(straumr_server::FinalStatus::OK, "finished")
+    });
+    let scratch = straumr_test_support::Scratch::new("drain-path");
+    let path = scratch.path().join("s.sock");
+    let mut server = Server::new(app).bind_unix(&path).unwrap();
+    server.admission.drain_timeout = TIME * 2;
+    let server = Running::start(server);
+    let mut peer = server.connect();
+    peer.write_all(&get("/")).unwrap();
+    seen.recv_timeout(TIME).unwrap();
+    server.stop.shutdown();
+    let start = Instant::now();
+    while path.exists() {
+        assert!(start.elapsed() < TIME / 2, "the path outlives its listener");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!server.join.is_finished(), "nothing was in progress");
+    let next = Server::new(App::default()).bind_unix(&path).unwrap();
+    finish.send(()).unwrap();
+    let mut out = String::new();
+    peer.read_to_string(&mut out).unwrap();
+    assert!(out.ends_with("finished"), "{out}");
+    assert_eq!(server.ended(), 0);
+    assert!(path.exists(), "it is the next server's by now");
+    drop(next);
+    assert!(!path.exists());
+}
+
 #[test]
 fn shutdown_with_requests_in_flight() {
     let mut app = App::default();

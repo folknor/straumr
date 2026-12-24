@@ -823,6 +823,7 @@ impl Server {
             events: self.events,
             transport: config.transport,
             admission: config.admission,
+            behind: Box::new(()),
         };
         (listen, config)
     }
@@ -850,6 +851,9 @@ pub(crate) struct Listen {
     pub events: Events,
     pub transport: crate::TransportConfig,
     pub admission: crate::Admission,
+    /// Dropped once the sources are closed, before the drain. The paths of Unix
+    /// sockets for one: nobody may find one that no listener is behind.
+    pub behind: Box<dyn std::any::Any + Send>,
 }
 
 impl Listen {
@@ -874,7 +878,15 @@ impl Listen {
                 .take(),
         );
         stop.shutdown();
-        drop(self);
+        let Self {
+            sources,
+            events,
+            behind,
+            ..
+        } = self;
+        drop((sources, events));
+        // A path is removed only if nobody listens there.
+        drop(behind);
         let survivors = stop.drained();
         stop.cut(stop.lock(), Reason::Expired);
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerDrained { survivors });

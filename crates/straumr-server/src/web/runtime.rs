@@ -309,14 +309,10 @@ async fn timed<T>(
     let now = clock();
     connected(total, now)?;
     left(d, now)?;
-    // Retry inside the original wait. Even a stream that is interrupted
-    // every time must yield to the timers and the stop signal.
-    let work = poll_fn(|cx| match task(cx) {
-        Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-        result => result,
+    // Retry inside the original wait.
+    let work = poll_fn(|cx| {
+        let polled = task(cx);
+        retried(cx, polled)
     });
     let result = within(clock, d, work).await;
     let now = clock();
@@ -324,6 +320,17 @@ async fn timed<T>(
     let result = result.ok_or_else(expired)??;
     left(d, now)?;
     Ok(result)
+}
+/// Have an interrupted call made again at the next poll. Even a stream that is
+/// interrupted every time must yield to the timers and the stop signal.
+fn retried<T>(cx: &Context<'_>, polled: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+    match polled {
+        Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        result => result,
+    }
 }
 /// The time a transport may take to become a stream of requests. Only one
 /// that shakes hands spends it, so a plain connection cannot run out of it.
@@ -614,6 +621,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> drive::Runs for Socket<'_, S> {
             };
             loop {
                 let tick = within(clock, Deadline::after(clock(), every), pending::<()>());
+                // The source is polled before it, and may use up the budget of the
+                // task every time. The timer would never be seen to end then.
+                let tick = tokio::task::unconstrained(tick);
                 let read = async { Some(poll_fn(|cx| poll(reader, cx)).await) };
                 if let Some(read) = read
                     .or(async {
@@ -661,8 +671,12 @@ impl<'s, 'p, S> Line<'s, 'p, S> {
 /// The connection has a bound of its own on how long it goes on. The budget of
 /// its task may be used up by a request that is polled before the socket, every
 /// time.
-fn unbudgeted<T>(cx: &mut Context<'_>, poll: impl FnMut(&mut Context<'_>) -> Poll<T>) -> Poll<T> {
-    std::pin::pin!(tokio::task::unconstrained(poll_fn(poll))).poll(cx)
+fn unbudgeted<T>(
+    cx: &mut Context<'_>,
+    poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
+) -> Poll<io::Result<T>> {
+    let polled = std::pin::pin!(tokio::task::unconstrained(poll_fn(poll))).poll(cx);
+    retried(cx, polled)
 }
 impl<'p, S: AsyncRead + AsyncWrite + Unpin> h2::Link for Line<'_, 'p, S> {
     type Wire = Socket<'p, S>;
@@ -1444,8 +1458,8 @@ impl Local {
         })
     }
     pub async fn serve(self, server: Server, stop: impl Future<Output = ()>) -> io::Result<()> {
-        // `_file` outlives the listener.
-        server.unix(self.listener, stop).await
+        // Retire the path with the listener, before draining active requests.
+        server.serve([Listener::Local(self)], stop).await
     }
 }
 
@@ -1823,6 +1837,82 @@ fn a_stop_hides_no_deadline_but_that_of_a_wait() {
         let failed = over().failure(phase, true).unwrap();
         assert_eq!(failed.phase, Some(Phase::Connection));
     }
+}
+
+/// The line of an HTTP/2 connection asks to be called again after an
+/// interruption, and passes none on.
+#[cfg(test)]
+#[tokio::test]
+async fn an_interruption_is_no_error_to_http2() {
+    use h2::Link as _;
+    /// Every other call is interrupted.
+    struct Fickle(bool);
+    impl Fickle {
+        fn call<T>(&mut self, done: T) -> Poll<io::Result<T>> {
+            self.0 = !self.0;
+            Poll::Ready(if self.0 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(done)
+            })
+        }
+    }
+    impl AsyncRead for Fickle {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let read = self.call(());
+            if matches!(read, Poll::Ready(Ok(()))) {
+                buf.put_slice(b"x");
+            }
+            read
+        }
+    }
+    impl AsyncWrite for Fickle {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.call(data.len())
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.call(())
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let info = ContextInfo::default();
+    let place = Held::admit(Arc::default(), info.id, Instant::now);
+    let (_sender, stop) = watch::channel(false);
+    let mut socket = Socket {
+        stream: Some(Fickle(false)),
+        cfg: Config::default(),
+        total: Deadline::NEVER,
+        stop,
+        place: &place,
+        can_upgrade: false,
+        shared: None,
+        head: true,
+        inlet: Inlet::default(),
+        whose: info.whose(),
+        phase: &mut Phase::Head,
+        ended: &mut None,
+    };
+    let mut line = Line::new(&mut socket);
+    let mut buf = [0; 2];
+    let calls = async {
+        let wrote = poll_fn(|cx| line.poll_write(cx, b"ab")).await;
+        assert_eq!(wrote.unwrap(), 2);
+        poll_fn(|cx| line.poll_flush(cx)).await.unwrap();
+        let read = poll_fn(|cx| line.poll_read(cx, &mut buf)).await;
+        assert_eq!(read.unwrap(), 1);
+    };
+    // Whoever is interrupted is polled again without anybody else's doing.
+    timeout(Duration::from_secs(5), calls).await.unwrap();
 }
 
 #[cfg(test)]

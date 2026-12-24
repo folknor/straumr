@@ -114,8 +114,9 @@ pub struct Server {
     /// poller hands over and offloaded synchronous work alike.
     pub worker_idle_timeout: Duration,
     /// Delay before retrying poll failures or deferred worker dispatch, and
-    /// between two looks at a connection the poller cannot watch. A day at
-    /// most.
+    /// between two looks at a connection the poller cannot watch. A deferred
+    /// dispatch is tried sooner if a time of the connection's own comes first.
+    /// A day at most.
     pub poll_retry: crate::NonZeroDuration,
     /// How much a parked session can leave to the server to send, in bytes on
     /// the wire. A peer that takes nothing costs a buffer for that and no
@@ -250,8 +251,11 @@ impl Server {
         // Keep the guards in self until setup succeeds. On error the
         // listeners must close before their paths are tested for cleanup.
         #[cfg(unix)]
-        let _files = self.files;
+        let behind = Box::new(self.files);
+        #[cfg(not(unix))]
+        let behind = Box::new(());
         let result = Listen {
+            behind,
             sources: self.places,
             events: self.events,
             transport: self.config.transport,
@@ -319,6 +323,7 @@ impl Worker {
             }),
             leave: super::sync::Leave::new(),
             end,
+            crowd: Crowd::default(),
             slot: Arc::clone(slot),
         }
     }
@@ -646,6 +651,8 @@ enum Ask {
         interest: Interest,
         wake: Option<Instant>,
         told: bool,
+        /// Something went either way since the last time it asked.
+        moved: bool,
     },
 }
 #[derive(Default)]
@@ -671,6 +678,39 @@ impl Future for Parking<'_> {
     }
 }
 
+/// Tells a socket that says it has room and then takes nothing, as one does
+/// whose system has no memory for it. Without a pause such a connection would
+/// run again and again.
+#[derive(Default)]
+struct Crowd {
+    /// How many waits for room in a row have ended at once and for nothing.
+    vain: u32,
+    /// When the last one began. None after a pause.
+    since: Option<Instant>,
+}
+impl Crowd {
+    /// Part of a TLS record can go out each time, and nobody is told of that.
+    /// So a few of them prove nothing.
+    const MOST: u32 = 32;
+    /// Whether to wait for room, or else for [`PACE`](endpoint::PACE) at most.
+    /// After a pause the socket gets another chance.
+    fn waits(&mut self, now: Instant) -> bool {
+        match self.since.take() {
+            Some(since) if now.saturating_duration_since(since) < endpoint::PACE => {
+                self.vain += 1;
+            }
+            Some(_) => self.vain = 0,
+            None => {}
+        }
+        if self.vain > Self::MOST {
+            self.vain = Self::MOST;
+            return false;
+        }
+        self.since = Some(now);
+        true
+    }
+}
+
 /// How long a read of a connection taken over may take unless told otherwise.
 const READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -688,6 +728,7 @@ struct Exec {
     leave: super::sync::Leave,
     /// When `connection_timeout` ends it, whatever it waits for.
     end: Deadline,
+    crowd: Crowd,
     // Dropped last, like the reference of every worker.
     slot: Arc<Slot>,
 }
@@ -743,6 +784,21 @@ impl Exec {
     fn run(self) {
         super::sync::lend(self.leave, || self.advance());
     }
+    /// What to wait for, and until when at most, if the socket may be one that
+    /// only says it has room.
+    fn pace(&mut self, interest: Interest, wake: Option<Instant>) -> (Interest, Option<Instant>) {
+        let Interest::Duplex { input, room: true } = interest else {
+            self.crowd = Crowd::default();
+            return (interest, wake);
+        };
+        if self.crowd.waits(Instant::now()) {
+            return (interest, wake);
+        }
+        let pause = Deadline::after(self.slot.handle().now(), endpoint::PACE);
+        let room = false;
+        let wake = wake.into_iter().chain(pause.instant()).min();
+        (Interest::Duplex { input, room }, wake)
+    }
     fn advance(mut self) {
         let waker = Waker::from(Arc::clone(&self.call));
         let mut cx = Context::from_waker(&waker);
@@ -753,6 +809,9 @@ impl Exec {
                 return;
             }
             let ask = self.cell.lock().take();
+            if matches!(ask, Some(Ask::Any { moved: true, .. })) {
+                self.crowd = Crowd::default();
+            }
             if let Some(Ask::Sent(times, outbox)) = ask {
                 let poller = std::sync::Arc::<_>::clone(&self.poller);
                 // It may be out by now. Going on right here would nest one
@@ -763,7 +822,7 @@ impl Exec {
                 return;
             }
             if let Some(Ask::Input {
-                times,
+                mut times,
                 session,
                 told,
                 room,
@@ -774,6 +833,8 @@ impl Exec {
                 } else {
                     Interest::Input
                 };
+                let (interest, wake) = self.pace(interest, times.wake);
+                times.wake = wake;
                 let poller = std::sync::Arc::<_>::clone(&self.poller);
                 let (id, handle) = (self.slot.whose.id, self.slot.handle());
                 poller.park(
@@ -802,9 +863,11 @@ impl Exec {
                     interest,
                     wake,
                     told,
+                    ..
                 }) => (interest, wake, Some(told)),
                 _ => (Interest::Called, None, None),
             };
+            let (interest, wake) = self.pace(interest, wake);
             let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
             let times = Times {
                 wake,
@@ -905,6 +968,7 @@ async fn attend<T>(
                     interest,
                     wake: None,
                     told: true,
+                    moved: false,
                 });
             }
         }
@@ -1056,6 +1120,7 @@ impl Wire for Direct<'_> {
             input: false,
             room: false,
             told: false,
+            moved: false,
         };
         h2::serve(&mut line, start).await
     }
@@ -1105,6 +1170,8 @@ struct Line<'l, 'd> {
     room: bool,
     /// It has heard of the stop, or that it has to make room.
     told: bool,
+    /// Something went either way since it last parked.
+    moved: bool,
 }
 impl<'d> h2::Link for Line<'_, 'd> {
     type Wire = Direct<'d>;
@@ -1115,16 +1182,19 @@ impl<'d> h2::Link for Line<'_, 'd> {
         let (read, owes) = self.wire.link().read_at_once(buf)?;
         self.room |= owes;
         self.input |= read.is_none();
+        self.moved |= read.is_some();
         read.map_or(Poll::Pending, |n| Poll::Ready(Ok(n)))
     }
     fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let wrote = self.wire.link().write_at_once(data)?;
         self.room |= wrote.is_none();
+        self.moved |= wrote.is_some();
         wrote.map_or(Poll::Pending, |n| Poll::Ready(Ok(n)))
     }
     fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         let done = self.wire.link().flush_at_once()?;
         self.room |= done.is_none();
+        self.moved |= done.is_some();
         done.map_or(Poll::Pending, |()| Poll::Ready(Ok(())))
     }
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
@@ -1139,6 +1209,7 @@ impl<'d> h2::Link for Line<'_, 'd> {
             interest,
             wake: end.instant(),
             told: self.told,
+            moved: std::mem::take(&mut self.moved),
         });
         Poll::Pending
     }
@@ -1644,6 +1715,28 @@ mod tests {
             begun: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
         })
+    }
+
+    #[test]
+    fn a_socket_that_only_says_it_has_room_is_given_time() {
+        let mut now = Instant::now();
+        let mut crowd = Crowd::default();
+        // The first wait, and as many as may have sent part of a record.
+        for _ in 0..=Crowd::MOST {
+            assert!(crowd.waits(now));
+        }
+        // Then every other time, for as long as nothing changes.
+        for _ in 0..3 {
+            assert!(!crowd.waits(now));
+            now += endpoint::PACE;
+            assert!(crowd.waits(now));
+        }
+        // It was full in earnest.
+        now += endpoint::PACE;
+        for _ in 0..=Crowd::MOST {
+            assert!(crowd.waits(now));
+        }
+        assert!(!crowd.waits(now));
     }
 
     /// Only a look after a turn of the application's in which it could see what

@@ -1916,3 +1916,31 @@ async fn cancelling_the_listener_reports_queued_rejections() {
         ));
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn local_listener_removes_its_path_before_drain() {
+    let scratch = straumr_test_support::Scratch::new("drain");
+    let path = scratch.path().join("s.sock");
+    let local = runtime::Local::bind(&path).unwrap();
+    let mut app = App::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
+        tx.try_send(req.info.shutdown.unwrap()).unwrap();
+        std::future::pending::<Response>()
+    });
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(local.serve(Server::new(app), async { shutdown.await.unwrap() }));
+    let mut peer = tokio::net::UnixStream::connect(&path).await.unwrap();
+    peer.write_all(GET).await.unwrap();
+    let mut signal = timeout(LONG, rx.recv()).await.unwrap().unwrap();
+    stop.send(()).unwrap();
+    timeout(LONG, signal.wait_for(|v| *v))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!task.is_finished());
+    assert!(!path.try_exists().unwrap());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
