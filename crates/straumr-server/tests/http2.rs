@@ -1533,6 +1533,67 @@ fn an_abort_is_told_of_those_with_a_request_alone() {
     assert_eq!(told, [(Phase::Handler, forced)]);
 }
 
+/// A goodbye that takes too long is no failure, and that the client was late with
+/// a request is told once.
+#[test]
+fn the_time_of_a_connection_hides_no_goodbye() {
+    everywhere(|at| {
+        for says_so in [true, false] {
+            let server = start_with(at, app(), |setup| {
+                setup.config.exchange.head_timeouts.idle = Some(MOMENT / 3);
+                setup.config.transport.linger_timeout = TIME;
+                setup.config.transport.connection_timeout = Some(MOMENT * 3);
+            });
+            let mut client = server.client();
+            let get = client.get("/");
+            client.wait(get);
+            if says_so {
+                client.conn.shutdown();
+                client.flush().unwrap();
+            }
+            // It does not answer the PING.
+            let start = Instant::now();
+            let mut buf = [0; 1024];
+            while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
+            assert!(start.elapsed() < TIME / 2, "{at:?}");
+            let told = failures(&server.finish());
+            let late = (Phase::Head, FailureCause::Timeout);
+            let expected = if says_so { vec![] } else { vec![late] };
+            assert_eq!(told, expected, "{at:?}");
+        }
+    });
+}
+
+/// Nor does it hide what the client did wrong, while that takes no goodbye.
+#[test]
+fn the_time_of_a_connection_hides_no_broken_rule() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.config.transport.write_timeout = TIME;
+            setup.config.transport.connection_timeout = Some(MOMENT * 3);
+        });
+        let wide = conn::Config::default()
+            .stream_window(1 << 30)
+            .connection_window(1 << 30);
+        let mut client = slow_client(&server, wide);
+        for _ in 0..32 {
+            client.get("/large");
+        }
+        thread::sleep(MOMENT / 3);
+        // DATA on stream zero, and it reads nothing.
+        client
+            .io
+            .write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, 9])
+            .unwrap();
+        client.io.flush().unwrap();
+        thread::sleep(MOMENT * 4);
+        let told = failures(&server.finish());
+        let [(_, FailureCause::Http2(Http2Error::Connection(_)))] = told[..] else {
+            panic!("{at:?} {told:?}");
+        };
+    });
+}
+
 /// A thread cannot be taken back from the handler that has it, so a client
 /// that cancels gets no other in its place.
 #[test]

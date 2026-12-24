@@ -410,8 +410,16 @@ impl Worker {
     }
 }
 
-/// Reports a connection that is dropped while the application still waits,
-/// since the server has ended.
+/// Whether nothing is lost with a connection in this phase: it waits for a
+/// request, or is closing.
+pub(super) fn waits(phase: Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Setup | Phase::Handshake | Phase::Head | Phase::Linger
+    )
+}
+/// Reports a connection that is dropped while it is parked, since the server has
+/// ended: one that came to park too late to hear of that.
 struct Ending<'a> {
     slot: &'a Slot,
     life: Life,
@@ -420,9 +428,10 @@ struct Ending<'a> {
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
         // A panic is reported as one.
-        if !self.done && !thread::panicking() && self.slot.current() == Phase::Handler {
+        let phase = self.slot.current();
+        if !self.done && !thread::panicking() && !waits(phase) {
             let reason = self.life.budget().err().unwrap_or(Cancelled::Forced);
-            let failed = Failed::from(reason).during(Phase::Handler);
+            let failed = Failed::from(reason).during(phase);
             self.slot.failure(failed);
         }
     }
@@ -1715,6 +1724,53 @@ mod tests {
             begun: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
         })
+    }
+
+    /// The server is aborted, and ends before the connection could hear of it.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_connection_that_is_dropped_with_a_request_is_told_whatever_it_was_at() {
+        use crate::{EventSink, FailureCause, blocking::listener::Fate, web::Whose};
+        for (phase, told) in [
+            (Phase::Head, false),
+            (Phase::Handler, true),
+            (Phase::Response, true),
+            (Phase::Upgrade, true),
+            (Phase::Linger, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _peer = std::net::TcpStream::connect(addr).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
+            let (tx, events) = std::sync::mpsc::sync_channel(4);
+            let sink = EventSink::new(tx);
+            let mut slot = Slot::register(socket, false);
+            slot.whose = Whose {
+                events: sink.weak(),
+                ..slot.whose.clone()
+            };
+            let slot = Arc::new(slot);
+            slot.phase(phase);
+            let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
+            let ending = Ending {
+                slot: &slot,
+                life,
+                done: false,
+            };
+            slot.meet(Fate::Forced);
+            drop(ending);
+            let failures: Vec<_> = events
+                .try_iter()
+                .map(|event| match event {
+                    ListenerEvent::Failure { phase, cause, .. } => (phase, cause),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let cut = (phase, FailureCause::Cancelled(Cancelled::Forced));
+            let expected = if told { vec![cut] } else { vec![] };
+            assert_eq!(failures, expected);
+        }
     }
 
     #[test]

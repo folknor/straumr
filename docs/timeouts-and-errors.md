@@ -250,7 +250,8 @@ Before the server closes an HTTP/2 connection that has nothing under way, it mak
 sure that the client has read its last reply. Unless an earlier answer says so
 already, it asks with a `PING` and waits for the answer. A stop always sends one,
 also if there was no reply, and if the last reply comes after that, the server asks
-again. No thread waits, and it is not reported if the client leaves during that wait.
+again. No thread waits, and it is not reported if the client leaves during that wait,
+or if `connection_timeout` ends it.
 After these times the server closes the connection without an answer, and what the
 client has not read by then can be lost:
 

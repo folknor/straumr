@@ -118,6 +118,10 @@ pub(super) trait Link {
     fn report(&mut self, failed: Failed) -> Result<(), Failed> {
         Err(failed)
     }
+    /// From here on it is no failure if somebody else ends the connection, or it is
+    /// one again. For a driver whose own timer can do that before the connection
+    /// hears of it.
+    fn excuse(&mut self, _excused: bool) {}
     /// Let go of the socket. Only the place of the connection is still needed.
     fn release(&mut self);
     /// If requests are to run as tasks of their own.
@@ -164,6 +168,9 @@ pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(),
     } = std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.turn(link, cx))).await;
     let failed = result.is_err();
     let mut ended = result.or_else(|failed| link.report(failed));
+    if !failed {
+        link.excuse(excused);
+    }
     if let Some(unread) = close
         && let Err(error) = link.wire().close(unread).await
         && !failed
@@ -384,6 +391,8 @@ struct Conn<'a> {
     dismissed: bool,
     /// Everything has been said once the output is out.
     last: Option<Result<(), Failed>>,
+    /// The failure in there has been handed to the driver.
+    told: bool,
 }
 
 fn id(stream: u32) -> StreamId {
@@ -447,6 +456,7 @@ impl<'a> Conn<'a> {
             farewell: None,
             dismissed: false,
             last: None,
+            told: false,
         }
     }
     fn now(&self) -> Instant {
@@ -516,6 +526,7 @@ impl<'a> Conn<'a> {
             }
             moved |= self.fill();
         }
+        self.tell(link);
         match self.write(link, cx) {
             Ok(wrote) => moved |= wrote,
             Err(error) => return Turn::Over(self.cut_off(link, Failed::wire(error))),
@@ -527,7 +538,8 @@ impl<'a> Conn<'a> {
                 let result = self.last.take().unwrap_or(Ok(()));
                 // One that has done nothing wrong has had its time to read all
                 // there was. What it still sends changes nothing.
-                let unread = !self.eof && !self.evicted && result.is_err();
+                let wrong = self.told || result.is_err();
+                let unread = !self.eof && !self.evicted && wrong;
                 return Turn::Over(Over {
                     result,
                     close: Some(unread),
@@ -674,6 +686,7 @@ impl<'a> Conn<'a> {
                             if !self.dismissed {
                                 self.idle = None;
                                 self.farewell = None;
+                                link.excuse(false);
                             }
                         }
                         let refused = Http2Error::Request(reason);
@@ -734,6 +747,7 @@ impl<'a> Conn<'a> {
             return;
         }
         self.farewell = None;
+        link.excuse(false);
         self.served = true;
         self.shrunk = false;
 
@@ -1043,6 +1057,8 @@ impl<'a> Conn<'a> {
         }
         end = end.min(until);
         if self.last.is_some() {
+            let excused = self.excused(link);
+            link.excuse(excused);
             return self.wait(link, cx, end);
         }
 
@@ -1081,6 +1097,8 @@ impl<'a> Conn<'a> {
                 end = end.min(until);
             }
         }
+        let excused = self.excused(link);
+        link.excuse(excused);
         self.wait(link, cx, end)
     }
     fn reply_pending(&self) -> bool {
@@ -1296,6 +1314,22 @@ impl<'a> Conn<'a> {
             self.last = Some(result);
         }
     }
+    /// Report what has ended the connection before anything else can, such as its
+    /// time that runs out while the client takes no goodbye.
+    fn tell<L: Link>(&mut self, link: &mut L) {
+        if self.told {
+            return;
+        }
+        match self.last.take() {
+            Some(Err(failed)) => {
+                self.told = true;
+                // It may be given back, for the end.
+                self.last = Some(link.report(failed));
+                link.wire().phase(Phase::Linger);
+            }
+            last => self.last = last,
+        }
+    }
     fn abandon(&mut self, lost: Option<&BodyError>) {
         let policy = self.cfg.on_disconnect;
         self.streams.retain(|_, stream| {
@@ -1323,9 +1357,11 @@ impl<'a> Conn<'a> {
         }
     }
     /// Nobody waits for anything, and the client has said that it leaves, or was
-    /// told to. That it does is no failure then.
+    /// told to. That it does is no failure then. Nor is there another one once
+    /// what has ended the connection was told.
     fn excused<L: Link>(&self, link: &mut L) -> bool {
-        self.evicted
+        self.told
+            || self.evicted
             || self.farewell.is_some()
             || (!self.busy_now()
                 && (self.draining || self.engine.is_done() || link.wire().stopping()))

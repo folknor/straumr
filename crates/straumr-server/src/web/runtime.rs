@@ -35,6 +35,7 @@ use super::{
     App, Config, ContextInfo, OnDisconnect, Peer, Reader, Source, Threads, Upgrade, Upgraded,
     Whose,
     ahead::Ahead,
+    blocking::waits,
     drive::{self, Wire},
     h2,
 };
@@ -168,9 +169,10 @@ struct Socket<'a, S> {
     phase: &'a mut Phase,
     ended: &'a mut Ending,
 }
-/// How an HTTP/2 connection has ended, once it has: work on its requests may go
-/// on, and the time of the connection may run out over that, which changes
-/// nothing. An error is for whoever drives a stream of its own.
+/// How an HTTP/2 connection has ended, once it has: its goodbye and the work on
+/// its requests may go on, and the time of the connection may run out over that,
+/// which changes nothing. Also that its end is no failure, for as long as that
+/// holds. An error is for whoever drives a stream of its own.
 type Ending = Option<Result<(), Failed>>;
 /// Whose stream is gone is over.
 const HELD: &str = "only the end of HTTP/2 lets go of the stream";
@@ -398,13 +400,6 @@ impl Unfinished {
             Self::Failed(failed) => Some(failed),
         }
     }
-}
-/// Nothing is lost with a connection that waits for a request, or is closing.
-fn waits(phase: Phase) -> bool {
-    matches!(
-        phase,
-        Phase::Setup | Phase::Handshake | Phase::Head | Phase::Linger
-    )
 }
 
 /// Wait for a stop. Once the sender is gone there is nobody left to ask for
@@ -726,6 +721,14 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin> h2::Link for Line<'_, 'p, S> {
             Err(failed)
         });
         Ok(())
+    }
+    fn excuse(&mut self, excused: bool) {
+        let ended = &mut *self.socket.ended;
+        if excused {
+            ended.get_or_insert(Ok(()));
+        } else if matches!(ended, Some(Ok(()))) {
+            *ended = None;
+        }
     }
     fn release(&mut self) {
         self.socket.ended.get_or_insert(Ok(()));
