@@ -284,6 +284,54 @@ fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
     });
 }
 
+/// Whoever has left waits no longer: the only place to wait is free again, and
+/// nothing is done for it.
+#[test]
+fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
+    use straumr_server::web::{NoPlace, OnDisconnect};
+    let limit = Concurrency::with_queue(1, 1, Duration::MAX);
+    let place = limit.acquire_blocking().unwrap();
+    let (ran, seen) = mpsc::channel();
+    let mut app = App::default();
+    let sent = ran.clone();
+    app.sync_route(Method::GET, "/", BodyLimit(0), &limit, move |_| {
+        sent.send("sync").unwrap();
+        Response::new(FinalStatus::NO_CONTENT)
+    });
+    app.collected_route(Method::POST, "/", BodyLimit(9), &limit, move |_, _| {
+        ran.send("collected").unwrap();
+        Response::new(FinalStatus::NO_CONTENT)
+    });
+    let mut server = Server::new(app);
+    server.config.on_disconnect = OnDisconnect::EndRequest;
+    let server = Running::start(server);
+    let waits_for = |full: bool| {
+        let start = Instant::now();
+        loop {
+            let turn = futures_lite::future::poll_once(limit.acquire());
+            let turn = futures_lite::future::block_on(turn);
+            if matches!(turn, Some(Err(NoPlace::Full))) == full {
+                break;
+            }
+            assert!(start.elapsed() < TIME, "full: not {full}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    for request in [get("/"), post("/", "", "abc"), get("/")] {
+        let peer = server.send(&request);
+        waits_for(true);
+        drop(peer);
+        waits_for(false);
+    }
+    let mut last = server.send(&post("/", "", "abc"));
+    waits_for(true);
+    drop(place);
+    status(&mut last, 204);
+    assert_eq!(seen.recv_timeout(TIME).unwrap(), "collected");
+    quiet(&seen);
+    server.finish();
+}
+
 /// Sends when it is dropped, and may panic then.
 struct Dropped(Sender<()>, bool);
 impl Drop for Dropped {

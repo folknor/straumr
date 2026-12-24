@@ -614,7 +614,7 @@ What changed since, by the old name. The entries themselves are below.
 - `tls::Identity::{from_pem, from_der}` refuse a chain with a certificate that cannot be read, or
   that is signed with SHA-1 and not self-signed. `IdentityError::field` has its position.
 - `web::Config::on_disconnect` with `web::OnDisconnect::{Ignore, EndReply, EndRequest}`: a quiet
-  source of a reply, and on Tokio a pending handler, can end when the client leaves. `Ignore`,
+  source of a reply, and a pending handler, can end when the client leaves. `Ignore`,
   the default, is what was before.
 - `Reply::chunks` and `Reply::sse_chunks` take a `Stream` of pieces. `web::Config::heartbeat`, 15
   seconds, is how often a quiet stream of `Reply::sse`, `Reply::sse_chunks` or `runtime::sse` gets a

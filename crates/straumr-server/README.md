@@ -58,7 +58,8 @@ own, use `blocking::serve_connection` or `web::serve_connection`.
 With `web`, a connection holds a thread only while it has work. Between
 requests, idle keep-alive connections wait on the OS readiness poller (epoll,
 kqueue, or `poll`). An async handler that waits for something has no thread
-either, and is dropped if the connection's time or the drain time ends first.
+either, and is dropped if the connection's time or the drain time ends first, or
+with `OnDisconnect::EndRequest` if its client leaves.
 
 ```rust,no_run
 use std::{io, net::TcpListener};

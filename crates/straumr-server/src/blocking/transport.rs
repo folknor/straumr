@@ -38,18 +38,6 @@ impl Life {
         }
         Ok((now, self.total.min(drain)))
     }
-    /// Wait for `work` of the application's, until the connection is over. That
-    /// is looked at before every poll, so none begins after the end was seen.
-    /// Whoever polls this has to come back at the end.
-    #[cfg(feature = "web")]
-    pub(crate) async fn attend<T>(&self, work: impl Future<Output = T>) -> Result<T, Cancelled> {
-        let mut work = std::pin::pin!(work);
-        std::future::poll_fn(|cx| {
-            self.budget()?;
-            work.as_mut().poll(cx).map(Ok)
-        })
-        .await
-    }
 }
 
 pub(crate) struct Conn {
@@ -502,8 +490,8 @@ impl Conn {
         let end = self.write_deadline();
         let mut reads = crate::PROBE_READS;
         for _ in 0..crate::PROBE_READS {
-            // This is a nonblocking read. Only output it triggers (TLS)
-            // spends the write budget. Its expiry is no evidence of EOF.
+            // This waits for nothing, not even for room for what TLS has
+            // to answer.
             let (now, outer) = self.budget()?;
             let write = end.min(outer).left(now);
             match stream.try_read(&mut buf, write, &mut reads) {
@@ -528,8 +516,9 @@ pub(crate) struct Socket<S> {
     pub(crate) silence: Duration,
     /// How often to ask a quiet event stream among them for a heartbeat.
     pub(crate) heartbeat: Option<Duration>,
-    /// Whether to look at the peer while such a source has nothing.
-    pub(crate) watch: bool,
+    /// Whether to look at the peer while such a source, or a handler, has
+    /// nothing.
+    pub(crate) on_disconnect: crate::web::OnDisconnect,
     /// What those looks have found. It comes before anything the stream has.
     pub(crate) ahead: crate::web::ahead::Ahead,
 }
@@ -559,7 +548,7 @@ impl Socket<Transport> {
             io,
             silence: web.silence,
             heartbeat: web.beat(),
-            watch: web.on_disconnect.watches(),
+            on_disconnect: web.on_disconnect,
             ahead: Default::default(),
         })
     }
@@ -578,8 +567,10 @@ impl Socket<Transport> {
     pub fn total(&self) -> Deadline {
         self.io.life.total
     }
-    /// Read what has arrived. TLS may have to answer it first, and that has
-    /// until `end` and no longer than a `write` may take.
+    /// Read what has arrived. TLS may have to answer it. For a parked session that
+    /// has until `end` and no longer than a `write` may take, and otherwise the
+    /// next output takes along what there is no room for, see
+    /// [`offer`](Self::offer).
     pub fn try_read(
         &mut self,
         buf: &mut [u8],
@@ -607,8 +598,17 @@ impl Socket<Transport> {
         self.remaining()?;
         Ok(read)
     }
-    /// The same, and TLS waits for no room either. Whether it has output then
-    /// that needs some.
+    /// Send what TLS owes the peer, as far as there is room. Whether to come back
+    /// once there is more.
+    pub fn offer(&self) -> io::Result<bool> {
+        self.at_once(|stream| match stream {
+            Transport::Plain(_) | Transport::Queued(..) => Ok(false),
+            #[cfg(feature = "tls")]
+            Transport::Tls(stream, _) => stream.borrow_mut().offer(),
+        })
+    }
+    /// Read what is there, in any number of reads of the socket. Whether TLS has
+    /// output then that needs room.
     pub fn read_at_once(&mut self, buf: &mut [u8]) -> io::Result<(Option<usize>, bool)> {
         if let Some(n) = self.held(buf, Deadline::NEVER)? {
             return Ok((Some(n), false));

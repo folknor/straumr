@@ -166,21 +166,6 @@ stream returns it, in `Conn::read_unless` (`blocking/transport.rs`) and `Inlet::
 (`web/runtime.rs`). The crate's own TLS and outbox streams give marked errors of their own on purpose and
 must keep them. From reading, not reproduced.
 
-## STR-893 - A blocking server waits for a TLS 1.2 client that has left to take our goodbye
-
-A server on threads looks for a client that has left with a read that is not to wait (`Stream::try_read` in
-`straumr-server/src/tls/stream.rs`). For a TLS 1.2 client that has said goodbye, `read_plain` in
-`straumr-tls/src/stream.rs` sends the answering close_notify before it gives the end, and `Wire::write` waits
-for room, also in a probe, for up to the write timeout. If the client keeps its TCP connection open and
-has stopped reading, so that the send buffer is full, the source of a streamed reply lives on and the thread is held
-for that long. The documentation of `OnDisconnect` says that such a client gets its answer if there is room for it
-at once, and the Tokio listener does it so, through `TlsStream::end_before_answer`, which only asynchronous
-streams have. The same read is behind `Conn::probe` of the callback server and `idle_read` of the
-one in `web/blocking.rs`. `Wire::write` waits on purpose, since half a record is of no use to the peer: that has
-to stay for the answer to a `KeyUpdate`, whose connection goes on. Move: give the end to a probe before the answer, and offer
-the answer once without waiting, or leave it to the close. It takes a client that stops reading just when the last of the reply
-has fitted. From reading, not reproduced.
-
 ## STR-900 - A web server on threads whose listener panics leaves its poller behind
 
 `Server::serve` in `straumr-server/src/web/blocking.rs` starts the poller with its thread, and ends them with

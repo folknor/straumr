@@ -54,7 +54,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers drop an async handler that still waits then. Synchronous code cannot be interrupted. |
+| `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
 | `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each 16 KiB block. On HTTP/2, each 16 KiB that the connection sends, and each 16 KiB of one reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
 | `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |

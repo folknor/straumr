@@ -32,8 +32,8 @@ struct Wire {
     write_end: Deadline,
     /// Reads left in a probe, none of which waits.
     probe: Option<usize>,
-    /// Nothing waits, output included: whoever has the stream waits for both.
-    #[cfg(feature = "web")]
+    /// Nothing waits, output included. What does not go now stays in the TLS
+    /// stream, in front of all later output.
     restless: bool,
     /// Sending the close_notify, which a stop is no reason to leave out.
     closing: bool,
@@ -199,17 +199,13 @@ impl Wire {
 
 impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        #[cfg(feature = "web")]
-        let restless = self.restless;
-        #[cfg(not(feature = "web"))]
-        let restless = false;
         let n = match &mut self.probe {
-            _ if restless => (&*self.socket).read(buf)?,
             Some(0) => return Err(ErrorKind::WouldBlock.into()),
             Some(left) => {
                 *left -= 1;
                 endpoint::read(&*self.socket, buf, Duration::ZERO)?
             }
+            None if self.restless => (&*self.socket).read(buf)?,
             None => self.attempt(
                 endpoint::READABLE,
                 (self.read_end, ErrorKind::WouldBlock),
@@ -237,7 +233,6 @@ impl Read for Wire {
 
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        #[cfg(feature = "web")]
         if self.restless {
             self.remaining()?;
             return (&*self.socket).write(endpoint::first(buf));
@@ -251,7 +246,7 @@ impl Write for Wire {
                 return Ok(n);
             }
         }
-        // Half a record is of no use to the peer, so even a probe waits.
+        // Half a record is of no use to the peer, and ends the stream.
         // A shut read side ends no wait for output, on any system.
         let step = if self.slot.is_some() {
             endpoint::SAMPLE
@@ -319,7 +314,6 @@ impl Stream {
             read_end: end,
             write_end: end,
             probe: None,
-            #[cfg(feature = "web")]
             restless: false,
             closing: false,
             #[cfg(feature = "web")]
@@ -391,7 +385,6 @@ impl Stream {
 
     /// Do `op` without a wait for anything. `None` if it cannot go on now, and
     /// whether that is for want of room, whatever else it needs.
-    #[cfg(feature = "web")]
     fn at_once<T>(
         &mut self,
         op: impl FnOnce(&mut TlsStream<Wire>) -> io::Result<T>,
@@ -406,14 +399,18 @@ impl Stream {
         }
     }
     /// Read what has arrived, also while there is no room for output.
-    #[cfg(feature = "web")]
     pub(crate) fn read_at_once(&mut self, buf: &mut [u8]) -> io::Result<(Option<usize>, bool)> {
         self.at_once(|tls| {
             let read = tls.read_past_output(buf);
             // An answer to the peer goes out with whatever there is room for.
-            // If it cannot, the next output says so.
-            if tls.output_owed() {
-                drop(tls.flush());
+            // If it never can, the connection is over, once all that has come
+            // is read.
+            if tls.output_owed()
+                && let Err(lost) = tls.flush()
+                && lost.kind() != ErrorKind::WouldBlock
+                && matches!(&read, Err(e) if e.kind() == ErrorKind::WouldBlock)
+            {
+                return Err(lost);
             }
             read
         })
@@ -426,6 +423,12 @@ impl Stream {
     pub(crate) fn flush_at_once(&mut self) -> io::Result<Option<()>> {
         Ok(self.at_once(Write::flush)?.0)
     }
+    /// Send what the peer is owed, as far as there is room. Whether there is
+    /// more of it, which takes room.
+    #[cfg(feature = "web")]
+    pub(crate) fn offer(&mut self) -> io::Result<bool> {
+        Ok(self.tls.output_owed() && self.flush_at_once()?.is_none())
+    }
 
     fn start(&mut self, read: Duration, write: Duration) {
         let wire = self.tls.get_mut();
@@ -436,7 +439,9 @@ impl Stream {
 
     /// Read decrypted bytes that are there without waiting. `None` when the
     /// records that have arrived hold none. A record cut short stays where
-    /// it is until the rest comes.
+    /// it is until the rest comes. An answer to the peer, its goodbye for one,
+    /// goes out as far as there is room, and the rest with the next output. Only
+    /// that of a parked session has until `left`, in its outbox.
     pub(crate) fn try_read(
         &mut self,
         buf: &mut [u8],
@@ -445,18 +450,25 @@ impl Stream {
     ) -> io::Result<Option<usize>> {
         self.start(Duration::ZERO, left);
         self.tls.get_mut().probe = Some(*reads);
-        let result = self.tls.read(buf);
+        #[cfg(feature = "web")]
+        let parked = self.tls.get_ref().outbox.is_some();
+        #[cfg(not(feature = "web"))]
+        let parked = false;
+        let result = if parked {
+            match self.tls.read(buf) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+                read => read.map(Some),
+            }
+        } else {
+            self.read_at_once(buf).map(|(read, _)| read)
+        };
         *reads = self
             .tls
             .get_mut()
             .probe
             .take()
             .expect("probe budget installed");
-        match result {
-            Ok(n) => Ok(Some(n)),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(e),
-        }
+        result
     }
 }
 
@@ -526,7 +538,6 @@ mod tests {
             read_end: Deadline::NEVER,
             write_end: Deadline::NEVER,
             probe: None,
-            #[cfg(feature = "web")]
             restless: false,
             closing: false,
             #[cfg(feature = "web")]
@@ -619,6 +630,75 @@ mod tests {
                 end == expected || (matches!(fate, Fate::Forced) && end == ErrorKind::BrokenPipe),
                 "{at}: {end:?}"
             );
+        }
+    }
+
+    /// A look at the client waits for no room, whatever there is to answer. The
+    /// end comes at once, and an answer that a client still wants goes out once
+    /// there is room.
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
+        use straumr_tls::tls::{ClientConfig, ClientPolicy, ProtocolVersion, RootCertStore};
+        const LONG: Duration = Duration::from_secs(10);
+        for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+            let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
+            let mut roots = RootCertStore::new();
+            roots.add_pem(&identity.certificate_pem()).unwrap();
+            let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
+                .roots(roots)
+                .server_name("localhost")
+                .build()
+                .unwrap();
+            let acceptor = crate::tls::Acceptor::new(identity).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connecting = std::thread::spawn(move || {
+                let tcp = TcpStream::connect(addr).unwrap();
+                TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap()
+            });
+            let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
+            let mut stream = Stream::accept(
+                acceptor.connection(false),
+                Arc::new(socket.release()),
+                None,
+                Deadline::after(Instant::now(), LONG),
+                Instant::now,
+            )
+            .unwrap();
+            let mut peer = connecting.join().unwrap();
+            // Its system may still take some of that for a moment.
+            endpoint::fill(&stream.socket);
+            let ends = version == ProtocolVersion::TLSv1_2;
+            if ends {
+                peer.close().unwrap();
+            } else {
+                peer.request_key_update().unwrap();
+            }
+            peer.get_ref().set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            let mut buf = [0; 9];
+            while !stream.tls.output_owed() {
+                assert!(start.elapsed() < LONG / 2, "{version:?}: not heard");
+                let read = stream.try_read(&mut buf, LONG, &mut { crate::PROBE_READS });
+                if ends && read.as_ref().is_ok_and(Option::is_some) {
+                    assert_eq!(read.unwrap(), Some(0));
+                    break;
+                }
+                assert_eq!(read.unwrap(), None);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(start.elapsed() < LONG / 2, "it waits");
+            if ends {
+                continue;
+            }
+            assert!(stream.offer().unwrap(), "there is no room");
+            // It has not failed either then.
+            while stream.offer().unwrap() {
+                assert!(start.elapsed() < LONG, "it never goes out");
+                let mut tcp: &TcpStream = peer.get_ref();
+                let _read = tcp.read(&mut [0; 1 << 16]);
+            }
         }
     }
 

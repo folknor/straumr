@@ -595,9 +595,24 @@ impl UploadState {
     /// Wait, as the driver, until the application takes no more of the upload:
     /// it has all of it, or a failure, or has let go of it.
     pub fn poll_unwanted(&self, cx: &Context<'_>) -> Poll<()> {
-        self.poll_until(Waiting::Driver, cx, |flow| {
-            flow.closed || flow.read || self.failure().is_some()
-        })
+        self.poll_until(Waiting::Driver, cx, |flow| self.takes_no_more(flow))
+    }
+    fn takes_no_more(&self, flow: &UploadFlow) -> bool {
+        flow.closed || flow.read || self.failure().is_some()
+    }
+    /// The same, without a wait for it.
+    pub fn is_unwanted(&self) -> bool {
+        self.takes_no_more(&self.flow())
+    }
+    /// Have the driver come back once the application takes no more, and with
+    /// every [`stir`](Self::stir), whatever has happened by now.
+    pub fn listen(&self, cx: &Context<'_>) {
+        let _pending = self.poll_until(Waiting::Driver, cx, |_| false);
+    }
+    /// Whoever had the connection for a while is done with it, and the driver may
+    /// wait to have a look at it.
+    pub fn stir(&self) {
+        Self::unwanted(self.flow());
     }
     fn poll_until(
         &self,

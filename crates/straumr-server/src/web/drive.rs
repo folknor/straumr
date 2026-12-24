@@ -67,13 +67,12 @@ pub enum OnDisconnect {
     /// finds that nobody reads it. On [`blocking::Server`](super::blocking::Server)
     /// it has the thread of the connection, and finds out by writing.
     EndReply,
-    /// On Tokio also drop the future of a handler, and of the layers around it,
-    /// while it waits. Work that has to be finished whatever the client does
+    /// Also drop the future of a handler, and of the layers around it, while it
+    /// waits, for a place under a [`Concurrency`](super::Concurrency) limit too.
+    /// Work that has to be finished whatever the client does
     /// belongs in a task of its own. Synchronous code cannot be interrupted, and
     /// neither can async code that it calls, behind a synchronous layer for
-    /// one: that goes on, and its reply is dropped. On HTTP/1.1 the drivers without Tokio do
-    /// not look for a client that leaves while a handler is at work, and this does
-    /// no more there than [`EndReply`](Self::EndReply).
+    /// one: that goes on, and its reply is dropped.
     EndRequest,
 }
 impl OnDisconnect {
@@ -258,7 +257,8 @@ pub(crate) trait Wire: Runs {
 }
 /// Drive one blocking stream of your own, such as a TLS adapter. For listeners
 /// use [`super::blocking::Server`]. Synchronous handlers run on a thread of
-/// their own here. An early answer during
+/// their own here. An async one that still waits when `connection_timeout` is
+/// over is dropped. An early answer during
 /// a blocking read can wait until the read budget expires. Keep an external
 /// socket handle if the entire exchange must be interruptible.
 ///
@@ -300,7 +300,7 @@ impl<S: Stream> Socket<S> {
             ),
             silence: cfg.silence,
             heartbeat: cfg.beat(),
-            watch: cfg.on_disconnect.watches(),
+            on_disconnect: cfg.on_disconnect,
             ahead: Ahead::default(),
         }
     }
@@ -342,7 +342,9 @@ impl<S> Socket<S> {
                 left(&self.io)?;
                 return Ok(n);
             }
-            let more = self.watch && self.look(left, &mut arrived)?;
+            // The body of the request is nobody's any more.
+            let more = self.on_disconnect.watches()
+                && self.look(Some(0), left, &mut arrived)? == Found::More;
             let now = self.io.now();
             if tick.passed(now) {
                 reader.beat();
@@ -354,14 +356,25 @@ impl<S> Socket<S> {
         }
     }
 }
+/// What a look has found of a peer that is still there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Found {
+    /// Nothing to read at the moment.
+    Quiet,
+    /// There may be more to read at once.
+    More,
+    /// There is no room for what may come: see [`Ahead::wants`].
+    Full,
+}
 impl<S> Socket<S> {
-    /// Fails if the peer has left, or nothing is `left`. The body of the request
-    /// is nobody's any more. Whether there may be more to read at once.
-    fn look(
+    /// Fails if the peer has left, or nothing is `left`. The peer still `owes` so
+    /// much of a request body, see [`Ahead::wants`].
+    pub(super) fn look(
         &mut self,
+        owes: Option<u64>,
         left: impl Fn(&Conn) -> Result<Duration, Failed>,
         arrived: &mut impl Glance<S>,
-    ) -> Result<bool, Failed> {
+    ) -> Result<Found, Failed> {
         // A read of the request body may have found that before.
         if self.io.ended() {
             return Err(gone());
@@ -369,29 +382,34 @@ impl<S> Socket<S> {
         let mut block = [0; crate::DISCARD_BLOCK];
         let mut reads = crate::PROBE_READS;
         for _ in 0..crate::PROBE_READS {
-            let n = self.ahead.wants(Some(0)).min(block.len());
+            let n = self.ahead.wants(owes).min(block.len());
+            if n == 0 {
+                return Ok(Found::Full);
+            }
             let time = left(&self.io)?;
             let read = arrived(self, &mut block[..n], time, &mut reads);
             let read = read.transpose();
             if let Some(read) = &read {
                 self.io.note(read);
             }
-            // The source has had its time, whatever this has found since.
+            // The time is up, or the server has shut the socket itself, whatever
+            // this has found since.
             left(&self.io)?;
             match read {
                 // TLS says the same once it is out of reads.
-                None => return Ok(reads == 0),
+                None if reads == 0 => return Ok(Found::More),
+                None => return Ok(Found::Quiet),
                 Some(Ok(0)) => return Err(gone()),
                 Some(Ok(n)) => self.ahead.keep(&block[..n]),
                 Some(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Some(Err(error)) => return Err(departed(error)),
             }
         }
-        Ok(true)
+        Ok(Found::More)
     }
 }
-/// Reads a stream with no wait worth mentioning. It gets the time that is left,
-/// and how many reads of the socket.
+/// Reads a stream with no wait worth mentioning, past what is [`Ahead`]. It gets
+/// the time that is left, and how many reads of the socket.
 pub(super) trait Glance<S>:
     FnMut(&mut Socket<S>, &mut [u8], Duration, &mut usize) -> io::Result<Option<usize>>
 {
@@ -404,7 +422,52 @@ impl<S, F> Glance<S> for F where
 pub(super) fn gone() -> Failed {
     Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted).into()
 }
+/// The [`Glance`] at a stream that somebody else has made.
+fn glance<S: Stream>(
+    socket: &mut Socket<S>,
+    buf: &mut [u8],
+    left: Duration,
+    _: &mut usize,
+) -> io::Result<Option<usize>> {
+    // Not every stream looks at its input if it may not wait at all.
+    const GLANCE: Duration = Duration::from_millis(1);
+    let write = left.min(socket.io.write_timeout());
+    match socket.stream.read_within(buf, left.min(GLANCE), write) {
+        Ok(n) => Ok(Some(n)),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(socket.io.blame(e)),
+    }
+}
 impl<S: Stream> Wire for Socket<S> {
+    /// On this thread, which nobody else needs. Nothing tells of input here, so
+    /// there is a look at it now and then.
+    async fn handle<T>(
+        &mut self,
+        mut owes: impl FnMut(&task::Context<'_>) -> Option<u64>,
+        work: impl Future<Output = T>,
+    ) -> Result<T, Failed> {
+        let signal = blocking::Signal::here();
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut cx = task::Context::from_waker(&waker);
+        let mut work = std::pin::pin!(work);
+        let ends = self.on_disconnect == OnDisconnect::EndRequest;
+        let left = |io: &Conn| io.remaining().map_err(Failed::from);
+        loop {
+            left(&self.io)?;
+            if let Poll::Ready(done) = work.as_mut().poll(&mut cx) {
+                return Ok(done);
+            }
+            let more = ends && self.look(owes(&cx), left, &mut glance)? == Found::More;
+            if !more && !signal.take() {
+                let most = if ends {
+                    self.io.read_slice()
+                } else {
+                    crate::time::MAX_WAIT
+                };
+                thread::park_timeout(left(&self.io)?.min(most));
+            }
+        }
+    }
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
         if let Some(n) = self.held(b, d)? {
             return Ok(n);
@@ -426,16 +489,7 @@ impl<S: Stream> Wire for Socket<S> {
 }
 impl<S: Stream> Runs for Socket<S> {
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
-        // Not every stream looks at its input if it may not wait at all.
-        const GLANCE: Duration = Duration::from_millis(1);
-        self.pull(r, b, |socket, buf, left, _| {
-            let write = left.min(socket.io.write_timeout());
-            match socket.stream.read_within(buf, left.min(GLANCE), write) {
-                Ok(n) => Ok(Some(n)),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-                Err(e) => Err(socket.io.blame(e)),
-            }
-        })
+        self.pull(r, b, glance)
     }
     fn alive(&self) -> Result<(), Cancelled> {
         self.io.remaining().map(drop)
@@ -1637,7 +1691,7 @@ mod tests {
             io: Conn::new(transport, NOW.get(), None, Whose::default()),
             silence: cfg.silence,
             heartbeat: None,
-            watch: false,
+            on_disconnect: OnDisconnect::Ignore,
             ahead: Ahead::default(),
         };
         let mut source = Source::Async(Reader::plain(Late));
@@ -1678,7 +1732,7 @@ mod tests {
                 io: Conn::new(transport, NOW.get(), None, Whose::default()),
                 silence: SECOND * 5,
                 heartbeat: Some(SECOND),
-                watch: false,
+                on_disconnect: OnDisconnect::Ignore,
                 ahead: Ahead::default(),
             };
             let ReplyBody::Stream(mut body) = Reply::sse(Slow(takes.into_iter())).body else {

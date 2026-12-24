@@ -58,6 +58,14 @@ impl End {
             Self::Fin | Self::BufferedFin => Peer::connect(addr, LONG),
         }
     }
+    /// The same, whether or not somebody else can still connect.
+    fn leave(self, peer: Peer, driver: Driver) -> Option<Peer> {
+        if self == Self::Reset && driver == Driver::Stream {
+            drop(peer);
+            return None;
+        }
+        Some(self.meet(peer))
+    }
     /// The connection may be over before all of it is out.
     fn meet(self, mut peer: Peer) -> Peer {
         match self {
@@ -85,13 +93,80 @@ fn config(on_disconnect: OnDisconnect) -> Config {
     config
 }
 
+/// What serves the connections.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Driver {
+    Tokio,
+    /// The blocking server, whose poller watches a connection that waits.
+    Threads,
+    /// `web::serve_connection` over one blocking stream, for one connection.
+    Stream,
+}
+const DRIVERS: [Driver; 3] = [Driver::Tokio, Driver::Threads, Driver::Stream];
+impl Driver {
+    fn start(self, app: App, config: Config) -> Running {
+        match self {
+            Self::Tokio => Running::start(app, config),
+            Self::Threads => Running::threads(app, config),
+            Self::Stream => Running::stream(app, config),
+        }
+    }
+}
+
 struct Running {
     addr: SocketAddr,
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<Box<dyn FnOnce()>>,
     events: std_mpsc::Receiver<ListenerEvent>,
     thread: Option<std::thread::JoinHandle<io::Result<()>>>,
 }
 impl Running {
+    fn threads(app: App, config: Config) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, events) = std_mpsc::sync_channel(8);
+        let mut server = web::blocking::Server::new(app)
+            .tcp(listener)
+            .with_events(tx);
+        server.config = config;
+        server.admission.drain_timeout = Duration::from_millis(100);
+        let stop = server.shutdown_handle();
+        Self {
+            addr,
+            stop: Some(Box::new(move || stop.shutdown())),
+            events,
+            thread: Some(std::thread::spawn(move || server.serve().map(drop))),
+        }
+    }
+    /// What ended the connection is told as a listener would.
+    fn stream(app: App, config: Config) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, events) = std_mpsc::sync_channel(8);
+        let thread = std::thread::spawn(move || {
+            let stream = straumr_server::blocking::Socket::new(listener.accept()?.0)?;
+            // Whoever connects next is to be refused, not left waiting.
+            drop(listener);
+            let (info, sink) = (ContextInfo::default(), EventSink::default());
+            let (peer, id, listener) = (info.peer, info.id, info.listener);
+            if let Err(ended) = web::serve_connection(stream, &app, config, info, sink) {
+                let _told = tx.send(ListenerEvent::Failure {
+                    id,
+                    peer,
+                    listener,
+                    phase: ended.phase,
+                    cause: ended.cause,
+                    error: ended.error,
+                });
+            }
+            Ok(())
+        });
+        Self {
+            addr,
+            stop: Some(Box::new(|| {})),
+            events,
+            thread: Some(thread),
+        }
+    }
     /// On a runtime of its own, so that the peer can be a plain socket.
     fn start(app: App, config: Config) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -115,7 +190,7 @@ impl Running {
         });
         Self {
             addr,
-            stop: Some(stop),
+            stop: Some(Box::new(move || stop.send(()).unwrap_or_default())),
             events,
             thread: Some(thread),
         }
@@ -141,7 +216,7 @@ impl Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        let _sent = self.stop.take().unwrap().send(());
+        self.stop.take().unwrap()();
         let done = self.thread.take().unwrap().join();
         if !std::thread::panicking() {
             done.unwrap().unwrap();
@@ -255,25 +330,48 @@ enum Does {
     SpinsAfterRead,
 }
 
-async fn work(does: Does, mut req: Request) {
+/// Give the body to `read`, elsewhere and a little later. It is kept there.
+fn elsewhere<F: Future<Output = ()> + Send + 'static>(
+    driver: Driver,
+    body: web::Body,
+    read: impl FnOnce(web::Body) -> F + Send + 'static,
+) {
+    let after = Duration::from_millis(200);
+    if driver == Driver::Tokio {
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            read(body).await;
+        });
+    } else {
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            futures_lite::future::block_on(read(body));
+        });
+    }
+}
+
+async fn work(driver: Driver, does: Does, mut req: Request) {
     let mut byte = [0];
     match does {
         Does::Nothing | Does::Holds | Does::Spins => {}
         Does::DropsBody => drop(std::mem::replace(&mut req.body, Vec::new().into())),
         Does::Reads => assert_eq!(req.body.read(&mut byte).await.unwrap(), 1),
         Does::ReadsElsewhere => {
-            let mut body = std::mem::replace(&mut req.body, Vec::new().into());
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                assert_eq!(body.read(&mut [0]).await.unwrap(), 1);
+            let body = std::mem::replace(&mut req.body, Vec::new().into());
+            elsewhere(driver, body, |mut body| async move {
+                // Unless the client has left before that.
+                if let Ok(n) = body.read(&mut [0]).await {
+                    assert_eq!(n, 1);
+                }
                 std::future::pending::<()>().await;
             });
         }
         Does::FailsElsewhere => {
-            let mut body = std::mem::replace(&mut req.body, Vec::new().into());
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                assert_eq!(body.read(&mut [0; 20]).await.unwrap(), 10);
+            let body = std::mem::replace(&mut req.body, Vec::new().into());
+            elsewhere(driver, body, |mut body| async move {
+                if let Ok(n) = body.read(&mut [0; 20]).await {
+                    assert_eq!(n, 10);
+                }
                 body.read(&mut [0]).await.unwrap_err();
                 std::future::pending::<()>().await;
             });
@@ -285,7 +383,11 @@ async fn work(does: Does, mut req: Request) {
     }
     if matches!(does, Does::Spins | Does::SpinsAfterRead) {
         loop {
-            tokio::task::consume_budget().await;
+            if driver == Driver::Tokio {
+                tokio::task::consume_budget().await;
+            } else {
+                futures_lite::future::yield_now().await;
+            }
         }
     }
     std::future::pending::<()>().await;
@@ -299,7 +401,7 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
     const LONGER: &[u8] =
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n0123456789a\r\n";
     const HALF: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n";
-    for (does, request) in [
+    let cases = [
         (Does::Nothing, GET),
         (Does::Spins, GET),
         (Does::Holds, POST),
@@ -310,7 +412,11 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
         (Does::DropsBody, HALF),
         (Does::DropsBody, CHUNKED),
         (Does::SpinsAfterRead, HALF),
-    ] {
+    ];
+    for (driver, (does, request)) in DRIVERS
+        .into_iter()
+        .flat_map(|driver| cases.map(|case| (driver, case)))
+    {
         for end in ENDS {
             if does == Does::SpinsAfterRead && end == End::BufferedFin {
                 // That would be the body.
@@ -326,17 +432,17 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
                     enter.send(()).unwrap();
                     async move {
                         let _guard = guard;
-                        work(does, req).await;
+                        work(driver, does, req).await;
                         Response::new(FinalStatus::OK)
                     }
                 });
             }
-            let server = Running::start(app, config(OnDisconnect::EndRequest));
+            let server = driver.start(app, config(OnDisconnect::EndRequest));
             let mut peer = end.connect(server.addr);
             peer.write_all(request).unwrap();
             entered.recv_timeout(LONG).unwrap();
-            let _peer = end.meet(peer);
-            wait(&mut dropped, &format!("{does:?} {end:?}"));
+            let _peer = end.leave(peer, driver);
+            wait(&mut dropped, &format!("{driver:?} {does:?} {end:?}"));
             if does != Does::SpinsAfterRead {
                 server.left(Phase::Handler, end);
             }
@@ -347,26 +453,193 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
 /// Only its reply is given up under the other choice.
 #[test]
 fn a_handler_goes_on_unless_it_is_to_end_as_well() {
-    let (tx, mut dropped) = mpsc::unbounded_channel();
-    let (release, gate) = oneshot::channel();
-    let gate = Mutex::new(Some((gate, Guard(tx))));
+    for driver in DRIVERS {
+        let (tx, mut dropped) = mpsc::unbounded_channel();
+        let (release, gate) = oneshot::channel();
+        let gate = Mutex::new(Some((gate, Guard(tx))));
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), move |_| {
+            let (gate, guard) = gate.lock().unwrap().take().unwrap();
+            async move {
+                let _guard = guard;
+                gate.await.unwrap();
+                Response::text(FinalStatus::OK, "done")
+            }
+        });
+        let server = driver.start(app, config(OnDisconnect::EndReply));
+        let mut peer = server.connect();
+        peer.write_all(GET).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(dropped.try_recv().is_err());
+        release.send(()).unwrap();
+        assert!(rest(&mut peer).ends_with("done"));
+    }
+}
+
+/// What came while nobody asked for it is the rest of the body, in order, and the
+/// request behind it.
+#[test]
+fn a_handler_that_waits_finds_its_body_and_the_next_request_after_it() {
+    const LEN: usize = 100_000;
+    for (driver, waits) in DRIVERS.into_iter().flat_map(|d| [(d, false), (d, true)]) {
+        let (release, gate) = oneshot::channel();
+        let gate = Mutex::new(Some(gate));
+        let mut app = App::default();
+        app.route(
+            Method::POST,
+            "/",
+            BodyLimit(LEN as u64),
+            move |mut req: Request| {
+                let gate = gate.lock().unwrap().take().unwrap();
+                async move {
+                    if waits {
+                        // Somebody waits for the client meanwhile.
+                        let read = req.body.read(&mut [0; 0]);
+                        assert!(read.await.is_ok());
+                    }
+                    let mut first = [0; 3];
+                    req.body.read_exact(&mut first).await.unwrap();
+                    gate.await.unwrap();
+                    let mut body = first.to_vec();
+                    req.body.read_to_end(&mut body).await.unwrap();
+                    Response::new(FinalStatus::OK).body(body)
+                }
+            },
+        );
+        app.route(Method::GET, "/next", BodyLimit(0), |_| async {
+            Response::text(FinalStatus::OK, "next")
+        });
+        let server = driver.start(app, config(OnDisconnect::EndRequest));
+        let mut peer = server.connect();
+        let body: Vec<u8> = (b'a'..b'x').cycle().take(LEN).collect();
+        let post = format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {LEN}\r\n\r\n");
+        peer.write_all(post.as_bytes()).unwrap();
+        let mut writer = peer.try_clone().unwrap();
+        let sent = body.clone();
+        let sending = std::thread::spawn(move || {
+            for part in sent.chunks(7001) {
+                writer.write_all(part).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            writer.write_all(NEXT).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+        assert!(head(&mut peer).starts_with("HTTP/1.1 200"), "{driver:?}");
+        let mut back = vec![0; LEN];
+        peer.read_exact(&mut back).unwrap();
+        assert!(back == body, "{driver:?}: another body");
+        sending.join().unwrap();
+        assert!(head(&mut peer).starts_with("HTTP/1.1 200"), "{driver:?}");
+        let mut next = [0; 4];
+        peer.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"next");
+    }
+}
+
+/// The end of the client comes with the end of the body. What the handler makes
+/// of that is ready at once, so it goes out.
+#[test]
+fn a_handler_that_gets_its_body_answers_before_the_client_has_left() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let (gate, guard) = gate.lock().unwrap().take().unwrap();
-        async move {
-            let _guard = guard;
-            gate.await.unwrap();
-            Response::text(FinalStatus::OK, "done")
+    app.route(Method::POST, "/", BodyLimit(9), |req: Request| async move {
+        match req.body.collect(BodyLimit(9)).await {
+            Ok(body) => Response::new(FinalStatus::OK).body(body),
+            Err(_) => Response::new(FinalStatus::BAD_REQUEST),
         }
     });
-    let server = Running::start(app, config(OnDisconnect::EndReply));
+    let server = Running::threads(app, config(OnDisconnect::EndRequest));
+    for turn in 0..300 {
+        // Cut short, it is an answer as well.
+        let short = turn % 3 == 0;
+        let mut peer = server.connect();
+        peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\na")
+            .unwrap();
+        if turn % 2 == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        peer.write_all(if short { b"b" } else { b"bcd" }).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let out = rest(&mut peer);
+        if short {
+            assert!(out.starts_with("HTTP/1.1 400"), "{turn}: {out}");
+        } else {
+            assert!(out.ends_with("\r\n\r\nabcd"), "{turn}: {out}");
+        }
+    }
+}
+
+/// The new protocol begins with what was read of it while the handler waited.
+#[test]
+fn a_takeover_has_what_was_read_ahead() {
+    let (release, gate) = oneshot::channel::<()>();
+    let gate = Mutex::new(Some(gate));
+    let (tx, seen) = std_mpsc::channel();
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), move |_| {
+        let (gate, tx) = (gate.lock().unwrap().take().unwrap(), tx.clone());
+        async move {
+            gate.await.unwrap();
+            Reply::takeover(Response::switching_protocols("demo"), move |mut up| {
+                // The last of it may have come too late to be read ahead.
+                let mut all = up.leftover;
+                let have = all.len();
+                all.resize(4, 0);
+                up.stream.read_exact(&mut all[have..])?;
+                tx.send(all).unwrap();
+                Ok(())
+            })
+        }
+    });
+    let server = Running::threads(app, config(OnDisconnect::EndRequest));
     let mut peer = server.connect();
-    peer.write_all(GET).unwrap();
-    peer.shutdown(Shutdown::Write).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(dropped.try_recv().is_err());
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
+        .unwrap();
+    for part in [b"ab", b"cd"] {
+        std::thread::sleep(Duration::from_millis(30));
+        peer.write_all(part).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(30));
     release.send(()).unwrap();
-    assert!(rest(&mut peer).ends_with("done"));
+    assert_eq!(seen.recv_timeout(LONG).unwrap(), b"abcd");
+}
+
+/// A handler on a stream of the caller's ends with the time of the connection,
+/// whatever is to become of clients that leave.
+#[test]
+fn a_handler_on_a_blocking_stream_ends_with_the_connection() {
+    for mode in [OnDisconnect::Ignore, OnDisconnect::EndRequest] {
+        for request in [
+            GET,
+            &b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx"[..],
+        ] {
+            let (tx, mut dropped) = mpsc::unbounded_channel();
+            let mut app = App::default();
+            for method in [Method::GET, Method::POST] {
+                let tx = tx.clone();
+                app.route(method, "/", BodyLimit(9), move |_| {
+                    let guard = Guard(tx.clone());
+                    async move {
+                        let _guard = guard;
+                        std::future::pending::<Response>().await
+                    }
+                });
+            }
+            let mut config = config(mode);
+            config.transport.connection_timeout = Some(Duration::from_millis(100));
+            let server = Running::stream(app, config);
+            let mut peer = server.connect();
+            peer.write_all(request).unwrap();
+            wait(&mut dropped, &format!("{mode:?}"));
+            let event = server.events.recv_timeout(LONG).unwrap();
+            let ListenerEvent::Failure { phase, cause, .. } = event else {
+                panic!("no failure");
+            };
+            let over = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
+            assert_eq!((phase, cause), (Phase::Connection, over));
+        }
+    }
 }
 
 /// Input that comes during a reply is served after it as if nobody had looked,
@@ -665,6 +938,98 @@ async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
     let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
     assert_eq!(served.err().unwrap().cause, FailureCause::Cancelled(left));
     dropped.recv().await.unwrap();
+}
+
+/// The end of TLS counts, with its socket still open, and so does that of the
+/// socket under it. For a handler that waits as well, also if a read of the body
+/// has taken it.
+#[cfg(feature = "tls")]
+#[test]
+fn a_client_that_leaves_tls_ends_its_request() {
+    use straumr_server::tls::{Acceptor, Identity};
+    use straumr_tls::{
+        TlsStream,
+        tls::{ClientConfig, ClientPolicy, Connection, ProtocolVersion, RootCertStore},
+    };
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Body {
+        No,
+        /// Read by nobody.
+        Held,
+        /// Read on another thread, which waits for more of it.
+        Read,
+    }
+    for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+        for body in [Body::No, Body::Held, Body::Read] {
+            let identity = Identity::self_signed(&["localhost"]).unwrap();
+            let mut roots = RootCertStore::new();
+            roots.add_pem(&identity.certificate_pem()).unwrap();
+            let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
+                .roots(roots)
+                .server_name("localhost")
+                .build()
+                .unwrap();
+            let (tx, mut dropped) = mpsc::unbounded_channel();
+            let (enter, entered) = std_mpsc::channel();
+            let mut app = App::default();
+            for method in [Method::GET, Method::POST] {
+                let (tx, enter) = (tx.clone(), enter.clone());
+                app.route(method, "/", BodyLimit(9), move |mut req: Request| {
+                    let guard = Guard(tx.clone());
+                    let enter = enter.clone();
+                    if body == Body::Read {
+                        let body = std::mem::replace(&mut req.body, Vec::new().into());
+                        std::thread::spawn(move || {
+                            let mut body = body.blocking();
+                            assert!(matches!(body.read(&mut [0; 9]), Ok(1..)));
+                            enter.send(()).unwrap();
+                            while matches!(body.read(&mut [0; 9]), Ok(1..)) {}
+                        });
+                    } else {
+                        enter.send(()).unwrap();
+                    }
+                    async move {
+                        let (_guard, _req) = (guard, req);
+                        std::future::pending::<Response>().await
+                    }
+                });
+            }
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = socket.local_addr().unwrap();
+            let (tx, events) = std_mpsc::sync_channel(8);
+            let mut server = web::blocking::Server::new(app)
+                .tls(socket, Acceptor::new(identity).unwrap())
+                .with_events(tx);
+            server.config = config(OnDisconnect::EndRequest);
+            let stop = server.shutdown_handle();
+            let serving = std::thread::spawn(move || server.serve().unwrap());
+            let tcp = Peer::connect(addr, LONG);
+            let mut peer = TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap();
+            if body == Body::No {
+                peer.write_all(GET).unwrap();
+                peer.write_all(NEXT).unwrap();
+            } else {
+                peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nab")
+                    .unwrap();
+            }
+            entered.recv_timeout(LONG).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            peer.close().unwrap();
+            wait(&mut dropped, &format!("{version:?} {body:?}"));
+            let ListenerEvent::Failure { phase, cause, .. } = events.recv_timeout(LONG).unwrap()
+            else {
+                panic!("no failure");
+            };
+            let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
+            assert_eq!(
+                (phase, cause),
+                (Phase::Handler, FailureCause::Cancelled(left)),
+                "{version:?} {body:?}"
+            );
+            stop.shutdown();
+            serving.join().unwrap();
+        }
+    }
 }
 
 /// The end of TLS counts, with its socket still open, and so does that of the

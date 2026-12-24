@@ -8,9 +8,10 @@
 //! has no thread meanwhile, and goes on with any thread of the server. While it
 //! waits for more of its upload a thread does that. An async handler or layer
 //! that still waits when the connection is over, by `connection_timeout`, the
-//! end of `drain_timeout` or an abort, is dropped. Behind a synchronous layer
-//! it keeps that one's thread, and cannot be ended. Between requests, and before
-//! the first, a connection waits on a readiness poller (epoll, kqueue, or
+//! end of `drain_timeout` or an abort, is dropped, and with
+//! [`EndRequest`](super::OnDisconnect::EndRequest) also once its client has left.
+//! Behind a synchronous layer it keeps that one's thread, and cannot be ended.
+//! Between requests, and before the first, a connection waits on a readiness poller (epoll, kqueue, or
 //! `poll` where neither exists) and costs its socket and its parked state.
 //! So does a [`Reply::session`](super::Reply::session) between its events and
 //! while its peer is slow to take what it sent, which suits many mostly idle
@@ -64,10 +65,10 @@
 //! [`ContextInfo::stopping`] and [`ContextInfo::wait_stop`]. What is left then
 //! has its socket shut. Running code cannot be interrupted otherwise.
 use super::{
-    App, Body, Config, ContextInfo, Reply, Request, Source, Upgrade, Upgraded,
+    App, Body, Config, ContextInfo, OnDisconnect, Reply, Request, Source, Upgrade, Upgraded,
     ahead::Ahead,
     body::Feed,
-    drive::{Runs, Wire, drive},
+    drive::{Found, Runs, Wire, drive},
     h2,
     outbox::{Outbox, Owner, Rest},
     park::{Interest, Poller, Times},
@@ -80,8 +81,8 @@ use crate::{
         listener::{Events, Listen, Origin, Slot},
         transport::{Life, Socket, Transport},
     },
-    exchange::{UploadPump, UploadState, UploadStep},
-    failure::{CutShort, Failed},
+    exchange::{UploadPump, UploadState, UploadStep, Waiting},
+    failure::{CutShort, Failed, departed},
     time::Deadline,
 };
 use futures_lite::Stream as _;
@@ -93,8 +94,8 @@ use std::{
     net::TcpListener,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::SyncSender,
     },
     task::{Context, Poll, Wake, Waker, ready},
@@ -533,6 +534,7 @@ async fn parked(
                 },
                 session: Some((Arc::clone(&rung), Arc::clone(outbox))),
                 told,
+                room: false,
             };
             Parking(cell, Some(ask)).await;
             // What ended it comes before what has run out since.
@@ -633,6 +635,8 @@ enum Ask {
         /// stop or an eviction it has not been `told` of.
         session: Option<(Arc<AtomicBool>, Arc<Outbox>)>,
         told: bool,
+        /// Or when there is room, for what TLS still owes the peer.
+        room: bool,
     },
     /// To run again when the peer has taken all there is, or will not.
     Sent(Times, Arc<Outbox>),
@@ -647,7 +651,7 @@ enum Ask {
 #[derive(Default)]
 struct ParkCell(Mutex<Option<Ask>>);
 impl ParkCell {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Ask>> {
+    fn lock(&self) -> MutexGuard<'_, Option<Ask>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -762,14 +766,20 @@ impl Exec {
                 times,
                 session,
                 told,
+                room,
             }) = ask
             {
+                let interest = if room {
+                    Interest::Duplex { input: true, room }
+                } else {
+                    Interest::Input
+                };
                 let poller = std::sync::Arc::<_>::clone(&self.poller);
                 let (id, handle) = (self.slot.whose.id, self.slot.handle());
                 poller.park(
                     id,
                     self.slot.socket().clone(),
-                    Interest::Input,
+                    interest,
                     times,
                     Box::new(move |_| self.run()),
                 );
@@ -821,6 +831,88 @@ impl Exec {
     }
 }
 
+/// Read what has arrived, for a look at the peer.
+fn arrived(
+    link: &mut Socket<Transport>,
+    buf: &mut [u8],
+    left: Duration,
+    reads: &mut usize,
+) -> io::Result<Option<usize>> {
+    link.arrived(buf, left.min(link.write_timeout()), reads)
+}
+/// Look whether the peer is still there, which `owes` so much of a request body,
+/// and what to wait for before the next look. None if that is to come at once.
+fn look(link: &mut Socket<Transport>, owes: Option<u64>) -> Result<Option<Interest>, Failed> {
+    let found = link.look(
+        owes,
+        |io| io.remaining().map_err(Failed::from),
+        &mut arrived,
+    )?;
+    // Also if there is no room for input. The peer may wait for it.
+    let room = link.offer().map_err(departed)?;
+    Ok(match found {
+        Found::More => None,
+        Found::Quiet => Some(Interest::Duplex { input: true, room }),
+        Found::Full if room => Some(Interest::Duplex { input: false, room }),
+        Found::Full => Some(Interest::Called),
+    })
+}
+/// Who has the link of a connection whose client is watched.
+enum Watched<'a> {
+    Link(&'a mut Socket<Transport>),
+    Lent(&'a Lent),
+}
+impl Watched<'_> {
+    /// Before the application's turn. The next look needs to know.
+    fn turn(&self) -> usize {
+        match self {
+            Self::Link(_) => 0,
+            Self::Lent(lent) => lent.turn(),
+        }
+    }
+    fn look(&mut self, cx: &Context<'_>, turn: usize) -> Result<Option<Interest>, Failed> {
+        match self {
+            Self::Link(link) => look(link, Some(0)),
+            Self::Lent(lent) => lent.look(cx, turn),
+        }
+    }
+}
+/// Wait for `work` of the application's, until the connection is over, or until
+/// its `peer` has left if that is watched. Whether it is over is looked at before
+/// every poll, so none begins after the end was seen.
+async fn attend<T>(
+    cell: &ParkCell,
+    life: &Life,
+    mut peer: Option<Watched<'_>>,
+    work: impl Future<Output = T>,
+) -> Result<T, Failed> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        life.budget()?;
+        let turn = peer.as_ref().map_or(0, Watched::turn);
+        if let Poll::Ready(done) = work.as_mut().poll(cx) {
+            return Poll::Ready(Ok(done));
+        }
+        let Some(peer) = &mut peer else {
+            return Poll::Pending;
+        };
+        match peer.look(cx, turn)? {
+            None => cx.waker().wake_by_ref(),
+            // A stop alone is no news to the application, and the end that comes
+            // of it wakes everybody.
+            Some(interest) => {
+                *cell.lock() = Some(Ask::Any {
+                    interest,
+                    wake: None,
+                    told: true,
+                });
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// The wire of a connection whose thread may block. During an exchange the
 /// request body holds the link.
 struct Direct<'a> {
@@ -865,13 +957,15 @@ impl Wire for Direct<'_> {
                 shrink();
                 shrink_at = Deadline::NEVER;
             }
+            let link = self.link();
             let ask = Ask::Input {
                 times: Times {
                     wake: shrink_at.instant(),
-                    end: d.min(self.link().total()).instant(),
+                    end: d.min(link.total()).instant(),
                 },
                 session: None,
                 told: false,
+                room: link.io.settle(link.offer())?,
             };
             Parking(self.cell, Some(ask)).await;
         }
@@ -887,9 +981,13 @@ impl Wire for Direct<'_> {
         _owes: impl FnMut(&Context<'_>) -> Option<u64>,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        let life = self.link().io.life().clone();
-        let done = life.attend(work).await;
-        done.map_err(|reason| Failed::from(reason).during(Phase::Handler))
+        let cell = self.cell;
+        let link = self.link();
+        let life = link.io.life().clone();
+        let watched = link.on_disconnect == OnDisconnect::EndRequest;
+        let peer = watched.then_some(Watched::Link(link));
+        let done = attend(cell, &life, peer, work).await;
+        done.map_err(|failed| failed.during(Phase::Handler))
     }
     fn ahead(&mut self) -> Option<&mut Ahead> {
         self.link.as_mut().map(|link| &mut link.ahead)
@@ -910,6 +1008,7 @@ impl Wire for Direct<'_> {
             link: self.link.take().expect("returned by the exchange"),
             conn: std::mem::take(c),
             pump: cfg.pump(&state, expect),
+            left: state.left(),
             state: Arc::clone(&state),
             rest: Vec::new(),
             at: 0,
@@ -919,6 +1018,8 @@ impl Wire for Direct<'_> {
         let lease = Lease(Arc::new(Lent {
             upload: Mutex::new(Some(upload)),
             state: Arc::clone(&state),
+            begun: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
         }));
         let borrowed = Borrowed {
             lent: Arc::clone(&lease.0),
@@ -926,8 +1027,14 @@ impl Wire for Direct<'_> {
             waiting: None,
         };
         req.body = Body::new(Box::new(borrowed), Arc::clone(&state));
-        let reply = life.attend(app.serve(req, self.leave())).await;
-        let reply = reply.map_err(|reason| state.lose_wire(Phase::Handler, reason.into()));
+        let watched = cfg.on_disconnect == OnDisconnect::EndRequest;
+        let peer = watched.then_some(Watched::Lent(&lease.0));
+        let reply = attend(self.cell, &life, peer, app.serve(req, self.leave())).await;
+        // What a look has found says so already.
+        let reply = reply.map_err(|failed| match failed.phase {
+            Some(_) => failed,
+            None => state.lose_wire(Phase::Handler, failed.error),
+        });
         let upload = lease.recall().expect("lent above");
         self.link = Some(upload.link);
         *c = upload.conn;
@@ -978,9 +1085,7 @@ impl Runs for Direct<'_> {
                 }
             }
         }
-        self.link().pull(r, b, |link, buf, left, reads| {
-            link.arrived(buf, left.min(link.write_timeout()), reads)
-        })
+        self.link().pull(r, b, arrived)
     }
     fn inline(&self) -> bool {
         true
@@ -1070,6 +1175,8 @@ struct Upload {
     rest: Vec<u8>,
     at: usize,
     ended: bool,
+    /// What the parser has not delivered yet of a body with a length.
+    left: Option<u64>,
     /// The transport failed, so there is nobody to answer.
     broken: Option<Failed>,
 }
@@ -1107,6 +1214,9 @@ impl Upload {
                 Err(e) => return Some(Err(self.fail(e))),
                 Ok(UploadStep::Data([])) => {}
                 Ok(UploadStep::Data(bytes)) => {
+                    if let Some(left) = &mut self.left {
+                        *left = left.saturating_sub(bytes.len() as u64);
+                    }
                     let n = out.len().min(bytes.len());
                     out[..n].copy_from_slice(&bytes[..n]);
                     self.rest.clear();
@@ -1121,6 +1231,22 @@ impl Upload {
                 Ok(UploadStep::Read(..) | UploadStep::Continue(_)) => return None,
             }
         }
+    }
+    /// Look whether the client is still there. If not, the body says so too,
+    /// before anybody else has the connection.
+    fn look(&mut self) -> Result<Option<Interest>, Failed> {
+        if let Some(failed) = self.broken.take() {
+            return Err(failed);
+        }
+        // Whatever else follows, nobody will ask for the rest then.
+        let owes = if self.ended || self.state.is_unwanted() {
+            Some(0)
+        } else {
+            let buffered = self.conn.remaining_input().len() as u64;
+            self.left.map(|left| left.saturating_sub(buffered))
+        };
+        let found = look(&mut self.link, owes);
+        found.map_err(|failed| self.state.lose_wire(Phase::Handler, failed.error))
     }
     /// Get the parser more input, blocking. The next [`read`](Self::read)
     /// finds that, or the failure. What this takes is counted from here, not
@@ -1185,19 +1311,109 @@ impl Upload {
 struct Lent {
     upload: Mutex<Option<Upload>>,
     state: Arc<UploadState>,
+    /// How many [`Fetching`] there have been, and how many of them are done.
+    begun: AtomicUsize,
+    done: AtomicUsize,
 }
+type Held<'a> = MutexGuard<'a, Option<Upload>>;
 impl Lent {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Upload>> {
-        self.upload.lock().unwrap_or_else(|poisoned| {
-            // Bytes may be gone from the socket that never got to the parser,
-            // so nothing that follows them can be trusted.
-            self.upload.clear_poison();
-            let mut upload = poisoned.into_inner();
-            if let Some(upload) = &mut *upload {
-                upload.astray("a read of the upload panicked");
-            }
-            upload
-        })
+    fn lock(&self) -> Held<'_> {
+        let locked = self.upload.lock();
+        locked.unwrap_or_else(|poisoned| self.recover(poisoned))
+    }
+    fn recover<'a>(&'a self, poisoned: PoisonError<Held<'a>>) -> Held<'a> {
+        // Bytes may be gone from the socket that never got to the parser,
+        // so nothing that follows them can be trusted.
+        self.upload.clear_poison();
+        let mut upload = poisoned.into_inner();
+        if let Some(upload) = &mut *upload {
+            upload.astray("a read of the upload panicked");
+        }
+        upload
+    }
+    /// For whoever reads the body. The connection hears when that is done with
+    /// it.
+    fn borrow(&self) -> Reading<'_> {
+        Reading {
+            upload: self.lock(),
+            _told: Told(&self.state),
+        }
+    }
+    /// Before the application's turn. Nobody needs to tell the connection of what
+    /// happens in there: it has a look right after. What was read for the body by
+    /// now is there for the application to find.
+    fn turn(&self) -> usize {
+        self.state.stop_waiting(Waiting::Driver);
+        self.done.load(Ordering::Acquire)
+    }
+    /// Look whether the client is still there, after the application's turn. The
+    /// connection is not waited for: whoever has it, or takes it from here on, has
+    /// this one come back. That also counts if there was nothing to see, since
+    /// others can read the goodbye of TLS, and the socket never tells of it again.
+    fn look(&self, cx: &Context<'_>, turn: usize) -> Result<Option<Interest>, Failed> {
+        self.state.listen(cx);
+        // In this order, or one that ends in between would seem never to have
+        // been under way.
+        let begun = self.begun.load(Ordering::Acquire);
+        let done = self.done.load(Ordering::Acquire);
+        if done != turn {
+            // The application may have the rest of the body by now, or hear why
+            // not, and answer. It comes first, whatever became of the client.
+            return Ok(None);
+        }
+        if begun != done {
+            return Ok(Some(Interest::Called));
+        }
+        let mut upload = match self.upload.try_lock() {
+            Ok(upload) => upload,
+            Err(TryLockError::Poisoned(poisoned)) => self.recover(poisoned),
+            Err(TryLockError::WouldBlock) => return Ok(Some(Interest::Called)),
+        };
+        upload
+            .as_mut()
+            .map_or(Ok(Some(Interest::Called)), Upload::look)
+    }
+}
+/// Has the connection come back once this is dropped.
+struct Told<'a>(&'a UploadState);
+impl Drop for Told<'_> {
+    fn drop(&mut self) {
+        self.0.stir();
+    }
+}
+/// The connection while the body is read. It is given back first.
+struct Reading<'a> {
+    upload: Held<'a>,
+    _told: Told<'a>,
+}
+/// A thread that waits for the peer, for a body that is read elsewhere.
+struct Fetching {
+    /// Closed first, for whoever reads the body.
+    _done: async_channel::Sender<()>,
+    fetched: Fetched,
+}
+struct Fetched(Arc<Lent>);
+impl Fetching {
+    fn new(lent: &Arc<Lent>) -> (Self, async_channel::Receiver<()>) {
+        lent.begun.fetch_add(1, Ordering::Release);
+        let (done, waiting) = async_channel::bounded(1);
+        let fetching = Self {
+            _done: done,
+            fetched: Fetched(Arc::clone(lent)),
+        };
+        (fetching, waiting)
+    }
+    fn run(self) {
+        // The lock is free again before anybody is woken.
+        if let Some(upload) = &mut *self.fetched.0.lock() {
+            upload.wait();
+        }
+    }
+}
+impl Drop for Fetched {
+    fn drop(&mut self) {
+        self.0.done.fetch_add(1, Ordering::Release);
+        self.0.state.stir();
     }
 }
 /// Takes the connection back when the handler is done or unwinds. A body that
@@ -1245,7 +1461,7 @@ impl Feed for Borrowed {
                 ready!(waiting.as_mut().poll_next(cx));
                 self.waiting = None;
             }
-            if let Some(upload) = &mut *self.lent.lock() {
+            if let Some(upload) = &mut *self.lent.borrow().upload {
                 if let Some(result) = upload.read(buf) {
                     return Poll::Ready(result);
                 }
@@ -1261,15 +1477,8 @@ impl Feed for Borrowed {
                 let failure = BodyError::NoThread(Arc::new(error));
                 self.lent.state.fail(failure)
             })?;
-            let (done, waiting) = async_channel::bounded(1);
-            let lent = Arc::clone(&self.lent);
-            thread.run(Box::new(move || {
-                if let Some(upload) = &mut *lent.lock() {
-                    upload.wait();
-                }
-                // The lock is free by now, for whoever this wakes.
-                drop(done);
-            }));
+            let (fetching, waiting) = Fetching::new(&self.lent);
+            thread.run(Box::new(move || fetching.run()));
             self.waiting = Some(Box::pin(waiting));
         }
     }
@@ -1421,5 +1630,69 @@ impl Write for Stream {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.output(|stream, left| stream.flush_within(left))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lent() -> Arc<Lent> {
+        Arc::new(Lent {
+            upload: Mutex::default(),
+            state: Arc::default(),
+            begun: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+        })
+    }
+
+    /// Only a look after a turn of the application's in which it could see what
+    /// came of a read counts, and whoever could not look is woken.
+    #[test]
+    fn the_application_comes_first_after_a_read_for_its_body() {
+        let lent = lent();
+        let signal = Signal::here();
+        let waker = Waker::from(Arc::clone(&signal));
+        let cx = Context::from_waker(&waker);
+        let look = |turn| lent.look(&cx, turn).map_err(|failed| failed.error).unwrap();
+        // One that ends during the turn it began in.
+        let turn = lent.turn();
+        let (fetching, waiting) = Fetching::new(&lent);
+        fetching.run();
+        assert!(waiting.is_closed());
+        assert_eq!(look(turn), None);
+        // One that takes longer, and ends without having run at all.
+        let turn = lent.turn();
+        let (fetching, waiting) = Fetching::new(&lent);
+        assert_eq!(look(turn), Some(Interest::Called));
+        assert!(!signal.take() && !waiting.is_closed());
+        drop(fetching);
+        assert!(signal.take() && waiting.is_closed());
+        assert_eq!(look(turn), None);
+        let turn = lent.turn();
+        assert_eq!(look(turn), Some(Interest::Called));
+    }
+
+    /// Whoever holds the connection is not waited for, and a panic of theirs
+    /// does not pass for that.
+    #[test]
+    fn a_look_waits_for_nobody() {
+        let lent = lent();
+        let signal = Signal::here();
+        let waker = Waker::from(Arc::clone(&signal));
+        let cx = Context::from_waker(&waker);
+        let reading = lent.borrow();
+        assert!(matches!(lent.look(&cx, 0), Ok(Some(Interest::Called))));
+        assert!(!signal.take());
+        drop(reading);
+        assert!(signal.take());
+        let panics = std::panic::AssertUnwindSafe(|| {
+            let _reading = lent.borrow();
+            panic!("test panic while reading");
+        });
+        assert!(std::panic::catch_unwind(panics).is_err());
+        assert!(lent.upload.is_poisoned());
+        assert!(lent.look(&cx, 0).is_ok());
+        assert!(!lent.upload.is_poisoned());
     }
 }
