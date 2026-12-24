@@ -101,6 +101,9 @@ struct Parked {
     task: Task,
 }
 impl Parked {
+    fn watched(&self) -> bool {
+        self.look.is_none() && self.interest.watches()
+    }
     fn next(&self) -> Option<Instant> {
         self.times.next().into_iter().chain(self.look).min()
     }
@@ -283,7 +286,7 @@ impl Poller {
 
     /// Before the task runs, which can park the socket again.
     fn unwatch(&self, key: u64, parked: &Parked) {
-        if parked.look.is_none() && parked.interest.watches() {
+        if parked.watched() {
             self.sys.delete(&parked.socket, key, parked.interest);
         }
     }
@@ -498,14 +501,18 @@ impl Poller {
                 self.rung.wait(timeout);
             }
             for &key in &keys {
-                // Somebody may have claimed the registration this came from,
-                // and there may be another by now. That is woken early then,
-                // which every task has to put up with anyway.
-                if let Some(parked) = self.take(key) {
-                    self.dispatch(parked, Reason::Ready);
-                }
+                self.ready(key);
             }
             self.run_due();
+        }
+    }
+
+    /// A notification may have claimed the registration since the system
+    /// returned this key. A new socket watch tolerates spurious readiness,
+    /// but an old event must never bypass a retry delay or an application wait.
+    fn ready(self: &Arc<Self>, key: u64) {
+        if let Some(parked) = self.take_if(key, Parked::watched) {
+            self.dispatch(parked, Reason::Ready);
         }
     }
 
@@ -1122,6 +1129,56 @@ mod tests {
 
     backend!(native_backend, sys::Sys);
     backend!(poll_backend, fallback::Sys);
+
+    #[test]
+    fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
+        let poller = Arc::new(Poller {
+            clock: Instant::now,
+            threads: Threads::default(),
+            retry: Duration::from_secs(60),
+            sys: sys::Sys::new().unwrap(),
+            table: Mutex::default(),
+            rung: Rung::default(),
+        });
+        let (mut peer, socket) = pair();
+        peer.write_all(b"x").unwrap();
+        for interest in [
+            Interest::Later,
+            Interest::Called,
+            Interest::Duplex {
+                input: false,
+                room: false,
+            },
+        ] {
+            poller.park(
+                1,
+                socket.clone(),
+                Interest::Input,
+                Times::default(),
+                Box::new(drop),
+            );
+            let mut keys = Vec::new();
+            let start = Instant::now();
+            while keys.is_empty() {
+                assert!(start.elapsed() < LIMIT);
+                poller.sys.wait(&mut keys, Some(LIMIT)).unwrap();
+            }
+            // Another thread claims the task and parks again before the
+            // watcher gets to this entry in its batch.
+            assert!(poller.notify(1));
+            let serial = poller.park(
+                1,
+                socket.clone(),
+                interest,
+                Times::default(),
+                Box::new(drop),
+            );
+            poller.ready(keys[0]);
+            assert_eq!(poller.parked(), 1, "{interest:?}");
+            poller.recall(1, serial);
+        }
+        poller.finish();
+    }
 
     #[test]
     fn readiness_and_notification_claim_a_parked_task_once() {
