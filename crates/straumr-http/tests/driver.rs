@@ -3392,3 +3392,30 @@ fn driver_h2_stream_error_keeps_the_frame_error() {
     }
     panic!("lost the reason for the reset");
 }
+
+/// It did not leave the stream out, so nothing but the end follows.
+#[test]
+fn driver_h2_truncation_keeps_the_code_of_the_goaway() {
+    let goaway = |last, code| frame(7, 0, 0, &[0, 0, 0, last, 0, 0, 0, code]);
+    let head = frame(1, 4, 1, b"\x88");
+    for (data, code) in [
+        (goaway(1, 11), Some(h2::ErrorCode::ENHANCE_YOUR_CALM)),
+        (
+            [head.clone(), goaway(1, 1)].concat(),
+            Some(h2::ErrorCode::PROTOCOL_ERROR),
+        ),
+        // The later one counts, behind that of a graceful end.
+        (
+            [goaway(3, 0), goaway(1, 2)].concat(),
+            Some(h2::ErrorCode::INTERNAL_ERROR),
+        ),
+        (head, None),
+    ] {
+        let error = h2_result(data).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Truncated);
+        assert!(!error.unprocessed());
+        let why = std::error::Error::source(&error)
+            .map(|why| why.downcast_ref::<h2::conn::PeerGoAway>().unwrap().code);
+        assert_eq!(why, code);
+    }
+}

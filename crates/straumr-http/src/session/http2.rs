@@ -119,7 +119,12 @@ impl Engine for H2Engine {
     }
     fn feed(&mut self, bytes: &[u8], _: bool, now: Instant) -> Result<usize> {
         if bytes.is_empty() {
-            return Err(Error::new(ErrorKind::Truncated));
+            // A GOAWAY resets only what it leaves out. The others learn of its
+            // code here.
+            return Err(match self.conn.peer_goaway() {
+                Some(why) => Error::with_plain_source(ErrorKind::Truncated, why),
+                None => Error::new(ErrorKind::Truncated),
+            });
         }
         self.quiet = now;
         self.conn.set_time(now);

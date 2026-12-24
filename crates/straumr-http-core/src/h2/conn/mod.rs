@@ -89,7 +89,9 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind, redact::Hidden};
-pub use error::{ConnError, ConnErrorKind, Malformed, Rejection, StreamError, Violation};
+pub use error::{
+    ConnError, ConnErrorKind, Malformed, PeerGoAway, Rejection, StreamError, Violation,
+};
 use fields::ResponseFraming;
 pub use fields::{Scheme, StatusField};
 use outgoing::Section;
@@ -551,8 +553,9 @@ pub enum Event<'a> {
     },
     /// The peer sent its first `GOAWAY`: no more streams can be opened. On a
     /// client, every stream above the one it names gets [`Event::Reset`]. A
-    /// later `GOAWAY` can leave out more streams. It has no event of its own,
-    /// and its code is in the reset of each of them.
+    /// later `GOAWAY` can leave out more streams. It has no event of its own.
+    /// Its code is in the reset of each of them, and in
+    /// [`Connection::peer_goaway`].
     GoAway {
         /// The code it sent.
         code: ErrorCode,
@@ -945,8 +948,8 @@ pub struct Connection<R: Role> {
     control: u64,
     work: u64,
     credit: u32,
-    /// The last stream of the peer's latest `GOAWAY`.
-    peer_goaway: Option<StreamId>,
+    /// The peer's latest `GOAWAY`.
+    peer_goaway: Option<PeerGoAway>,
     probe: Option<[u8; 8]>,
     /// Probes sent so far, each one's payload.
     probes: u64,
@@ -1313,6 +1316,13 @@ impl<R: Role> Connection<R> {
             State::Draining { ping_acked, .. } => ping_acked && self.streams.is_empty(),
             _ => self.peer_goaway.is_some() && self.streams.is_empty(),
         }
+    }
+
+    /// The peer's latest `GOAWAY`. If the transport ends while streams are open
+    /// that it did not leave out, this is all that says why.
+    #[must_use]
+    pub const fn peer_goaway(&self) -> Option<PeerGoAway> {
+        self.peer_goaway
     }
 
     /// Whether the peer has acknowledged this side's `SETTINGS`. A driver
@@ -2084,11 +2094,11 @@ impl<R: Role> Connection<R> {
             Frame::GoAway {
                 code, last_stream, ..
             } => {
-                match self.peer_goaway.replace(last_stream) {
+                match self.peer_goaway.replace(PeerGoAway { code, last_stream }) {
                     None => self.events.push_back(Queued::GoAway(code)),
                     // The requests above the earlier one may have been sent
                     // again already.
-                    Some(earlier) if last_stream.value() > earlier.value() => {
+                    Some(earlier) if last_stream.value() > earlier.last_stream.value() => {
                         return Err(ConnErrorKind::Protocol(Violation::GoAwayRaised));
                     }
                     Some(_) => self.charge_control()?,

@@ -167,7 +167,10 @@ pub enum ErrorKind {
     /// reset the stream for it.
     Protocol,
     /// The connection ended before the answer did, or before it began. Over TLS
-    /// that is an end without the `close_notify` as well.
+    /// that is an end without the `close_notify` as well. If an HTTP/2 server had
+    /// sent a `GOAWAY` that did not leave the stream out, and then closed the
+    /// connection in order, the source is that
+    /// [`PeerGoAway`](straumr_http_core::h2::conn::PeerGoAway).
     Truncated,
     /// The reader of the request's body failed, and its error is the source, or
     /// it did not have the declared length, which is a

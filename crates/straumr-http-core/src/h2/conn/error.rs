@@ -362,6 +362,26 @@ impl core::error::Error for Malformed {
     }
 }
 
+/// The latest `GOAWAY` of the peer: see
+/// [`Connection::peer_goaway`](super::Connection::peer_goaway). It says why the
+/// peer ends the connection, also to the streams that it did not leave out.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerGoAway {
+    /// The code it sent.
+    pub code: ErrorCode,
+    /// The highest stream the peer may have acted on.
+    pub last_stream: StreamId,
+}
+
+impl fmt::Display for PeerGoAway {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the peer had sent GOAWAY ({})", self.code)
+    }
+}
+
+impl core::error::Error for PeerGoAway {}
+
 /// Why this side reset an open stream for a fault of its peer.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,6 +406,8 @@ impl StreamError {
     pub const fn code(self) -> ErrorCode {
         match self {
             Self::Frame(error) => error.code(),
+            Self::Fields(Rejection::TooManyStreams) => ErrorCode::REFUSED_STREAM,
+            Self::Fields(Rejection::TooManyInterim) => ErrorCode::CANCEL,
             Self::Fields(_) | Self::DataBeforeResponse | Self::BodyLength => {
                 ErrorCode::PROTOCOL_ERROR
             }

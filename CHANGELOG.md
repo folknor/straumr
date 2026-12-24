@@ -60,6 +60,10 @@ breaking: raise the requirements on all straumr crates together.
   requests at once no longer ends the connection. Window updates count against
   `max_unread_answers`. Added `Connection::field_blocks`. `ResponseHead::send` refuses a
   2xx to a CONNECT, and `send_trailers` refuses a CONNECT without a final response.
+  **Breaking change**: `h2::conn::ResetCause::Local` carries a `StreamError` with the
+  reason instead of the wire code, which `StreamError::code` gives. A server that closes
+  after a GOAWAY leaves its code in the new `PeerGoAway`, the source of
+  `ErrorKind::Truncated` in straumr-http.
 - **straumr-proxy**: Plain HTTP connections can be reused across paths of one origin
   when a PAC script cannot distinguish them. Changes to system settings take effect
   when a new connection opens.

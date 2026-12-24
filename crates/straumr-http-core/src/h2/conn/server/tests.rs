@@ -2977,3 +2977,14 @@ fn oversized_trailers_keep_the_limit_in_the_reset() {
         code: ErrorCode::PROTOCOL_ERROR
     }));
 }
+
+#[test]
+fn a_refused_section_has_the_code_that_its_rejection_documents() {
+    for (reason, code) in [
+        (Rejection::HeadersTooLarge, ErrorCode::PROTOCOL_ERROR),
+        (Rejection::TooManyStreams, ErrorCode::REFUSED_STREAM),
+        (Rejection::TooManyInterim, ErrorCode::CANCEL),
+    ] {
+        assert_eq!(StreamError::Fields(reason).code(), code);
+    }
+}

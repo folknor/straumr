@@ -248,7 +248,13 @@ the application never saw, of one that it has, or of the whole connection.
 When the HTTP/2 engine resets an open stream for a peer fault, `ResetCause::Local`
 keeps the `StreamError` that decided the wire code. A frame error or a rejected field
 section stays in its source chain. This includes request trailers, which can fail
-after the application has the request.
+after the application has the request. A client is told of a refused field section by
+`Event::Rejected` first. straumr-http takes that `Rejection` as the source of its error, and
+the reset that follows adds nothing.
+
+A `GOAWAY` resets only the streams that it leaves out. If the server then closes the connection
+under one that it did not, straumr-http says `Truncated` with that `PeerGoAway` as the source.
+If the connection breaks instead, the source is the error of the transport.
 
 ## `Debug`
 

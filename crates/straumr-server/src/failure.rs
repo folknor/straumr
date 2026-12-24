@@ -29,7 +29,8 @@ pub enum BodyError {
     /// It is not what the handler asked for. JSON and forms are judged once
     /// all of it is there, and a multipart form as it comes.
     Content(ContentError),
-    /// The connection failed.
+    /// The connection failed, or on HTTP/2 the stream of this request did, while
+    /// the connection can go on. The source says which.
     Io(Arc<io::Error>),
     /// This server does not hand it out: the request was refused at its head,
     /// or has been answered since. The client is not at fault.
@@ -199,7 +200,7 @@ impl fmt::Display for BodyError {
             Self::TooLarge => "the request body is larger than the application takes",
             Self::Malformed(_) => "the request body breaks HTTP",
             Self::Content(_) => "the request body has the wrong content",
-            Self::Io(_) => "the connection failed during the request body",
+            Self::Io(_) => "the request body was cut off before its end",
             Self::Unavailable => "the request body is not available any more",
             Self::NoThread(_) => "there is no thread to wait for the request body",
             Self::Invariant => "the server lost track of the request body",
