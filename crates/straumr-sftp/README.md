@@ -84,7 +84,13 @@ configuration file; supply your own program with `SshConfig::askpass` there.
 Nothing is retried automatically. If the session ends after a mutating request
 was sent and before its reply arrived, the crate returns `Error::Unconfirmed`
 (or `Error::CommitUnknown` if the rename in `upload_atomic` was lost in flight),
-and `interrupted_upload` reports any leftover temporary file.
+and `interrupted_upload` reports any leftover temporary file. `CommitUnknown` also
+means that the server refused the rename but then had no temporary file to remove,
+so the target may have been replaced all the same.
+
+After `Error::SizeMismatch` or `Error::Changed` an upload starts over, and an
+`exclusive` one is refused while its file is there. `UploadCheckpoint` says how to
+go on in it.
 
 With `tokio`, dropping a future does not cancel an in-flight request. The next
 operation waits for the reply first, `take_dropped_changes` reports what became

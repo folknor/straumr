@@ -13,6 +13,9 @@ pub(super) struct Atomic {
     path: RemotePath,
     temporary: RemotePath,
     phase: Phase,
+    /// The server said that it did not do the rename. It outlives the phase: the
+    /// answer to the removal is judged by it, in whichever call that comes.
+    rename_refused: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,12 +73,24 @@ impl<T: Transport> Client<T> {
             (AtomicStep::Open, Fate::Refused(..) | Fate::NotSent) => (P::NotPublished, L::None),
             (AtomicStep::Commit, Fate::Done) => (P::Published, L::None),
             (AtomicStep::Commit, Fate::Refused(..) | Fate::NotSent) => {
-                return self.set_phase(Phase::Owned);
+                if let Some(atomic) = &mut self.atomic {
+                    atomic.phase = Phase::Owned;
+                    atomic.rename_refused = matches!(fate, Fate::Refused(..));
+                }
+                return;
             }
             (AtomicStep::Commit, Fate::Unknown) => (P::Unknown, L::Unknown),
             (AtomicStep::Remove, Fate::Done) => (P::NotPublished, L::None),
             (AtomicStep::Remove, Fate::Refused(code, _)) if code.means_absent() => {
-                (P::NotPublished, L::None)
+                // The server had confirmed that it made the file. If it is gone
+                // after a refused rename, somebody else removed it or the rename
+                // was done after all. Over NFS a rename whose first reply was lost
+                // is sent again and finds its source gone, so a refusal with "no
+                // such file" is no exception. Whose file is at the target cannot be
+                // asked.
+                let refused = self.atomic.as_ref().is_some_and(|a| a.rename_refused);
+                let publication = if refused { P::Unknown } else { P::NotPublished };
+                (publication, L::None)
             }
             (AtomicStep::Remove, Fate::Refused(..) | Fate::NotSent) => {
                 (P::NotPublished, L::Present)
@@ -176,6 +191,7 @@ impl<T: Transport> Client<T> {
             path: path.clone(),
             temporary: temporary.clone(),
             phase: Phase::Opening,
+            rename_refused: false,
         });
         self.accepted(id).await?;
         let handle = self.transient.last().cloned().ok_or(NO_HANDLE)?;

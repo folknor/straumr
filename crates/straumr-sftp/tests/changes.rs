@@ -556,6 +556,73 @@ fn a_dropped_atomic_upload_outlives_the_next_one() {
     }
 }
 
+/// The call is dropped while the temporary file is being removed, and that then
+/// casts doubt on the refusal of the rename. Only a call that asks the server
+/// something brings it out.
+#[test]
+fn a_refused_rename_can_become_unknown_after_its_call_was_dropped() {
+    for asks in [true, false] {
+        run(async {
+            let asked = Arc::new(Notify::new());
+            let gate = Arc::new(Notify::new());
+            let (at_removal, go) = (Arc::clone(&asked), Arc::clone(&gate));
+            let mut sftp = scripted_async(EXTENSIONS, move |r| {
+                let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
+                async move {
+                    Some(match r.kind {
+                        EXTENDED => status(r.id, StatusCode::Failure.as_raw()),
+                        REMOVE => {
+                            asked.notify_one();
+                            gate.notified().await;
+                            status(r.id, StatusCode::NoSuchFile.as_raw())
+                        }
+                        kind => done(kind, r.id),
+                    })
+                }
+            })
+            .await;
+            let options = UploadOptions::default();
+            tokio::select! {
+                biased;
+                result = sftp.upload_atomic(remote("/a"), &b"x"[..], &options) => panic!("{result:?}"),
+                () = at_removal.notified() => {}
+            }
+            let mut checkpoint = UploadCheckpoint::default();
+            let missing = "/there/is/no/such/file";
+            let local = sftp.upload_file(missing, remote("/b"), &options, &mut checkpoint);
+            let error = local.await.unwrap_err();
+            assert!(matches!(error, Error::LocalFile { .. }), "{error}");
+            let [open] = sftp
+                .take_dropped_changes()
+                .uploads
+                .try_into()
+                .expect("one upload");
+            assert_eq!(open.publication, Publication::NotPublished);
+            assert_eq!(open.leftover, Leftover::Unknown);
+
+            go.notify_one();
+            let uploads = if asks {
+                stat(&mut sftp).await.unwrap();
+                let uploads = sftp.take_dropped_changes().uploads;
+                sftp.close().await.unwrap();
+                uploads
+            } else {
+                let error = sftp.close().await.unwrap_err();
+                assert!(error.to_string().contains("atomic upload of /a"), "{error}");
+                let Error::Unsettled { dropped, source } = error else {
+                    panic!("{error}");
+                };
+                assert!(source.is_none(), "{source:?}");
+                dropped.uploads
+            };
+            let [upload] = uploads.try_into().expect("one upload");
+            assert_eq!(upload.temporary, open.temporary);
+            assert_eq!(upload.publication, Publication::Unknown);
+            assert_eq!(upload.leftover, Leftover::None);
+        });
+    }
+}
+
 /// An atomic upload that was cleaned up has left nothing to tell, and none that
 /// was cut off before anything was sent leaves something behind.
 #[test]

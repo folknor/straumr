@@ -229,7 +229,7 @@ pub struct DownloadCheckpoint {
 /// is done with the old one.
 ///
 /// It is bound to one path and one [`UploadOptions::exclusive`] by its first
-/// use. Anything else is [`Error::CheckpointMismatch`] from then on. It does not
+/// use. Anything else is [`Error::CheckpointMismatch`] until it is reset. It does not
 /// hold the permissions: a later attempt with another [`UploadMode`] changes only
 /// what that attempt asks for.
 ///
@@ -238,6 +238,17 @@ pub struct DownloadCheckpoint {
 /// when it reads the answer, which its next operation does. As long as nobody
 /// has said that the file was made, each attempt asks for a new one, and fails
 /// if there is one.
+///
+/// [`Error::Changed`] and [`Error::SizeMismatch`] reset it to a new one. Both are
+/// signs that somebody else writes the file or has put another in its place, so
+/// what was known of it no longer counts, and neither does [`created`](Self::created).
+/// An exclusive upload that goes on with the reset checkpoint is then refused as
+/// long as a file is there. Of an exclusive one the error itself says that it had
+/// made the file, on the server's word or on the one given to
+/// [`resume`](Self::resume). Whether that file is still the one at the path is for
+/// the caller to find out. If it is, remove it, or go on in it with
+/// `UploadCheckpoint::resume(path, 0, true)`, which empties it first. A clone from
+/// before the reset is not reset, and must not be used.
 #[derive(Debug, Clone, Default)]
 pub struct UploadCheckpoint {
     path: Option<RemotePath>,
@@ -273,9 +284,9 @@ impl UploadCheckpoint {
         self.offset
     }
 
-    /// Whether the server has said that an exclusive upload made the file. That
-    /// upload then continues in it. This can become true without another
-    /// attempt, when a session reads the answer to an earlier one.
+    /// Whether an exclusive upload made the file, as the server has said, or the
+    /// caller to [`resume`](Self::resume). That upload then continues in it. This
+    /// can become true without another attempt, when a session reads the answer to an earlier one.
     pub fn created(&self) -> bool {
         let made = |cell: &CreationCell| cell.get() == Some(&Creation::Created);
         self.created || self.creations.iter().any(made)
@@ -325,9 +336,11 @@ impl Eq for UploadCheckpoint {}
 pub enum Publication {
     /// The target has the new contents.
     Published,
-    /// The rename was never sent, or the server reported that it failed.
+    /// The rename was never sent, or the server reported that it failed and
+    /// nothing has contradicted that.
     NotPublished,
-    /// The server has not answered the rename, or never will.
+    /// The server has not answered the rename, or never will. Or it reported that
+    /// the rename failed, but then that there is no temporary file to remove.
     Unknown,
 }
 
@@ -343,6 +356,12 @@ pub enum Leftover {
 }
 
 /// The record of an atomic upload that failed or whose future was dropped.
+///
+/// After a dropped future it says what is known so far, and all of it can still
+/// change, [`Publication::NotPublished`] included. It is final once a later call
+/// that asks the server something, such as `stat`, has returned, or the session has
+/// ended. A call that fails before that, over a local file for example, settles
+/// nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InterruptedUpload {

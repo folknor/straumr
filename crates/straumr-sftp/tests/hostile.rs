@@ -761,6 +761,63 @@ fn a_temporary_file_that_stays_is_reported() {
     );
 }
 
+/// Over NFS a rename that is sent again after it was done finds its source gone.
+#[test]
+fn a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome() {
+    let absent = StatusCode::NoSuchFile.as_raw();
+    for code in [absent, StatusCode::Failure.as_raw()] {
+        for exclusive in [false, true] {
+            let (mut sftp, log) = atomic(move |r| {
+                Some(match r.kind {
+                    EXTENDED | kind::RENAME => code,
+                    REMOVE => absent,
+                    _ => 0,
+                })
+            });
+            let options = UploadOptions {
+                exclusive,
+                ..UploadOptions::default()
+            };
+            let error = sftp
+                .upload_atomic(remote("/a"), &b"x"[..], &options)
+                .unwrap_err();
+            assert_eq!(error.status(), None);
+            assert!(!error.is_not_found());
+            let Error::CommitUnknown { temporary, source } = &error else {
+                panic!("{error}");
+            };
+            assert!(
+                matches!(&**source, Error::Status { path, .. } if *path == remote("/a")),
+                "{source}"
+            );
+            assert_eq!(source.status().map(StatusCode::as_raw), Some(code));
+            let record = sftp.interrupted_upload().unwrap();
+            assert_eq!(&record.temporary, temporary);
+            assert_eq!(record.publication, Publication::Unknown);
+            assert_eq!(record.leftover, Leftover::None);
+            assert!(sftp.is_usable());
+            let rename = if exclusive { kind::RENAME } else { EXTENDED };
+            assert!(log.lock().unwrap().ends_with(&[rename, REMOVE]));
+        }
+    }
+
+    // Without a rename nothing contradicts anything.
+    let (mut sftp, _) = atomic(move |r| {
+        Some(match r.kind {
+            WRITE => 4,
+            REMOVE => absent,
+            _ => 0,
+        })
+    });
+    let error = sftp
+        .upload_atomic(remote("/a"), &b"x"[..], &UploadOptions::default())
+        .unwrap_err();
+    assert_eq!(error.status(), Some(StatusCode::Failure));
+    let record = sftp.interrupted_upload().unwrap();
+    assert_eq!(record.publication, Publication::NotPublished);
+    assert_eq!(record.leftover, Leftover::None);
+}
+
 #[test]
 fn a_connection_lost_during_the_rename_is_an_unknown_outcome() {
     let (mut sftp, _) = atomic(|r| (r.kind != EXTENDED).then_some(0));
@@ -964,13 +1021,31 @@ fn an_exclusive_upload_continues_in_the_file_it_made() {
         .upload_with(common::remote("/a"), data, &options, &mut checkpoint)
         .unwrap_err();
     assert!(matches!(error, Error::SizeMismatch { .. }), "{error}");
-    // Someone else's file is still refused.
-    let mut fresh = UploadCheckpoint::default();
+    // Somebody else may have written to it or replaced it, so it counts as
+    // somebody else's from here on, and that is refused.
+    assert_eq!(checkpoint, UploadCheckpoint::default());
     let error = sftp
-        .upload_with(common::remote("/a"), data, &options, &mut fresh)
+        .upload_with(common::remote("/a"), data, &options, &mut checkpoint)
         .unwrap_err();
     assert_eq!(error.status(), Some(StatusCode::Failure));
-    assert!(!fresh.created());
+    assert!(!checkpoint.created());
+    // A caller who knows better goes on in it, from the start.
+    let mut known = UploadCheckpoint::resume(remote("/a"), 0, true);
+    let sent = sftp
+        .upload_with(common::remote("/a"), &b""[..], &options, &mut known)
+        .unwrap();
+    assert_eq!((sent, known.created()), (0, true));
+
+    // The same goes for a file that is shorter than the checkpoint.
+    let mut longer = UploadCheckpoint::resume(remote("/a"), 1, true);
+    let error = sftp
+        .upload_with(common::remote("/a"), data, &options, &mut longer)
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Changed(Change::ShorterThanCheckpoint)),
+        "{error}"
+    );
+    assert_eq!(longer, UploadCheckpoint::default());
 }
 
 #[test]

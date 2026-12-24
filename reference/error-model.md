@@ -199,20 +199,27 @@ of the same operation could not be made says nothing of an earlier one. Every er
 making or sending a request and from its response has a `dispatch()`. `None` establishes
 neither that something was sent nor that nothing was. What a cause says of its request
 belongs to that cause. So an `io::Error` becomes the client's own error again only if a
-response can have given it as a reader. One that carries an unprocessed error cannot come
-from there, since that request was answered: it becomes `Io`, and keeps the other as its
-source. Otherwise a writer that failed over a request of its own would say of the answered
-one that nobody acted on it.
+response gave it as a reader, which `Response` marks on the payload where it makes one. Any
+other becomes `Io` and keeps the original as its source, also if there is an error of the
+client in it: a writer that failed over a request of its own would otherwise pass that off as
+the failure of the answered one. The mark is that of a response and not of this one. If the
+writer passes on what another response gave it as a reader, `?` gives the error of that one,
+which names its own origin. Whoever has to know which side failed reads with `chunk_into`,
+whose error is typed, and writes by itself.
 
 Over SFTP, `Unconfirmed` and `CommitUnknown` say that a change was asked for and not
-answered. What decides is the last byte: a request that was not handed over in full cannot
-have been acted on, and answers that arrived before the end of the session count. What
+answered. `CommitUnknown` also says that two answers contradict each other: the server
+refused the rename, and then did not find the temporary file it had confirmed when asked to
+remove it. A refusal alone counts, on the server's word. What decides whether something was
+asked for is the last byte: a request that was not handed over in full cannot have been acted
+on, and answers that arrived before the end of the session count. What
 became of a call that was dropped is told by `take_dropped_changes`. An entry
 that can still get its answer stays there after that, and `close` fails with `Unsettled` as long as something is
 recorded that somebody has to know: a change not known to be made, an atomic upload that was
 neither published nor undone, or entries that were let go. The data of an upload has no
 entry, since its checkpoint is the account, and neither have the temporary files of an atomic
-one, which `interrupted_upload` tells of.
+one, which `interrupted_upload` tells of. What is said of an atomic upload that is still to
+be cleaned up is provisional, and a refused rename can still turn out to be unknown.
 
 A refused proxy login is remembered for the credentials it was made with. The proxy's
 answer counts only if it answers a proof of them. A provider that says the login was denied is
@@ -252,9 +259,14 @@ after the application has the request. A client is told of a refused field secti
 `Event::Rejected` first. straumr-http takes that `Rejection` as the source of its error, and
 the reset that follows adds nothing.
 
-A `GOAWAY` resets only the streams that it leaves out. If the server then closes the connection
-under one that it did not, straumr-http says `Truncated` with that `PeerGoAway` as the source.
-If the connection breaks instead, the source is the error of the transport.
+A `GOAWAY` resets only the streams that it leaves out. What ends another one after it, an
+orderly close, a reset, a failed write or a timeout, has its own kind and its own source, and
+nobody can say that it came of the `GOAWAY`. So that is a fact beside them, as the origin is:
+`straumr_http::Error::peer_goaway` has the last one that the client knew of when the request was
+done with the connection, also for one that had not begun. It comes from the record of that
+exchange, so no error from elsewhere brings one. A `GOAWAY` that raises the last stream is a
+fault of the peer and does not count. `Display` adds the code where the connection has ended,
+since no cause has it.
 
 ## `Debug`
 

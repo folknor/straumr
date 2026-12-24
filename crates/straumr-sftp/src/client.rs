@@ -1346,6 +1346,10 @@ impl<T: Transport> Client<T> {
         }
         let result = self.upload_inner(path, source, options, checkpoint).await;
         if invalidates(&result) {
+            // That an exclusive upload made the file goes too. Keeping it would let
+            // the next attempt open the path and empty what is there, just after
+            // signs that somebody else writes to it or has replaced it. A caller
+            // who has made sure of the file says so with `UploadCheckpoint::resume`.
             *checkpoint = UploadCheckpoint::default();
         }
         self.finish(result).await

@@ -63,50 +63,7 @@ reproduced.
 
 ## HTTP
 
-## STR-878 - `?` can give a response's caller the error of another request
-
-`From<io::Error> for Error` in `straumr-http/src/error.rs` gives back any `Error` that is the direct
-payload, and cannot tell whether a `Response` put it there. If a writer that a response is copied to
-uses straumr-http itself and fails with the error of its own request, then after
-`io::copy(&mut response, &mut sink)?` the kind, `origin()`, `stream()`, `dispatch()` and
-`connection_reused()` are those of the sink's request. The dangerous case is closed: an error that is
-`unprocessed()` becomes `Io` with the other as its source, so no answered request is said to be
-untouched. What is left names the wrong request. Move: mark privately what a `Response` gives as a
-reader and recover only that. The conversions inside the client and the decoder (`client.rs`,
-`decode.rs`, `session.rs`) also go through `From` and have to be handled apart, and the rule in
-`reference/error-model.md`, under "What may be repeated", changes with it. No such writer is in this
-repository. From reading.
-
 ## SFTP
-
-## STR-879 - A refused rename whose temporary file is gone counts as not published
-
-When the server refuses the rename of an atomic upload, the client removes the temporary file.
-`move_on` in `straumr-sftp/src/atomic.rs` takes "no such file" for that REMOVE as a successful cleanup and
-records `Publication::NotPublished` with `Leftover::None`. `is_settled` in `types.rs` is true of that,
-so `close` does not report such an upload if its call was dropped. But the server had confirmed that it
-made the file. If it is gone, either somebody else removed it or the rename took effect although
-the server said that it failed. The two answers contradict each other, and the state of the target is not known. It takes a faulty
-server, somebody who interferes, or a system that reports a failure for a rename that was done. Move: remember
-that a rename was refused, and record `Publication::Unknown` if the REMOVE then finds nothing. Where no
-rename was sent, `NotPublished` stays right. That a refusal alone counts as `NotPublished`, on the
-server's word, is decided and is not in question here. To settle with it: whether the call then fails with
-`CommitUnknown`, which `commit_unknown` would make of it, and the words of `Publication` and the README, which speak
-only of a rename that was not answered. A scripted server that refuses the rename and answers the
-REMOVE with status 2 would show it. From reading.
-
-## STR-880 - An exclusive upload forgets which file it made when the size is wrong
-
-After `Error::SizeMismatch` or `Error::Changed`, `Client::upload` in `straumr-sftp/src/client.rs`
-replaces the whole `UploadCheckpoint` with a new one, and `created()` is false again. The next attempt of an
-exclusive upload asks for a new file and is refused, because the file of the first one is there. The
-caller has to remove it, and can no longer tell from the checkpoint that it is its own. It takes a
-file whose size at the end is not what was written, or one that is shorter than the checkpoint when
-the upload resumes. Resetting the offset alone would let the next attempt cut the file back to nothing and go on
-in it. Open: whether that is safe. Either error can mean that somebody else has written to the file
-or put another in its place, although the caller has to rule that out. If the reset stays, the
-documentation of `UploadCheckpoint` and `invalidates_checkpoint` should say what it means for an exclusive upload. From
-reading.
 
 ## STR-882 - On Tokio a process can be left running after `Error::Spawn`
 

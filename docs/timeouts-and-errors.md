@@ -234,7 +234,10 @@ fn report(error: &dyn std::error::Error) -> String {
   error.
 - **Branch on types and accessors, not strings.**
   - `straumr-http`: `error.kind()`, `origin()`, `connect_stage()`, `stream()`,
-    `tls()`.
+    `tls()`, `peer_goaway()`. The last has the code of an HTTP/2 `GOAWAY` that came
+    before the request failed, whatever the failure then looked like. Only an
+    `io::Error` that a `Response` gave as a reader becomes its own error again
+    with `?`. Any other is `ErrorKind::Io` with the original as its source.
   - `straumr-tls`: `tls::Error::of(&io_err)` checks only the direct payload of
     a `TlsStream` error; `straumr_tls::transport_error(&io_err)` unwraps a
     transport failure beneath TLS (for example, proxy TLS beneath origin TLS).
@@ -340,7 +343,9 @@ that retrying is safe.
   dropped `send` may have queued it already.
 - **`straumr-sftp`:** If the session ends after a mutating request was sent and
   before its reply arrived, the error is `Error::Unconfirmed` (or
-  `Error::CommitUnknown` if the rename in `upload_atomic` was in flight). Check
+  `Error::CommitUnknown` if the rename in `upload_atomic` was in flight).
+  `CommitUnknown` can also come from a session that is still usable: the server
+  refused the rename, but then had no temporary file to remove. Check
   `interrupted_upload()` for leftover temporary files, and keep
   `DownloadCheckpoint` / `UploadCheckpoint` to resume transfers. On Tokio,
   dropping a future does not cancel an in-flight request: call

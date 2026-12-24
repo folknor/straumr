@@ -34,9 +34,10 @@ macro_rules! shared_methods {
             self.client.looks_usable()
         }
 
-        /// What became of the last atomic upload, if it did not succeed. The
-        /// answer gets more definite once another operation has run, and is
-        /// still there after the connection is lost.
+        /// What became of the last atomic upload, if it did not succeed. After a
+        /// dropped future that can still change until another call has asked the
+        /// server something: see [`InterruptedUpload`](crate::InterruptedUpload).
+        /// It is still there after the connection is lost.
         pub fn interrupted_upload(&self) -> Option<$crate::InterruptedUpload> {
             self.client.interrupted_upload()
         }
@@ -50,7 +51,9 @@ macro_rules! shared_methods {
         /// comes again, under the same number and with its answer, after the next
         /// operation on the server: each first waits for what dropped ones have
         /// asked for, and never fails because of what they are told. All others
-        /// are handed out once.
+        /// are handed out once. An atomic upload that is not cleaned up yet comes
+        /// again as well, and says until then only what is known so far: see
+        /// [`InterruptedUpload`](crate::InterruptedUpload).
         ///
         /// The data of a dropped `upload_with` is not here, but in its
         /// checkpoint. An exclusive file that a dropped upload made is known to
@@ -345,9 +348,11 @@ macro_rules! shared_methods {
         /// may be able to read it during the transfer.
         ///
         /// On failure the temporary file is removed if possible. In the Tokio
-        /// driver, the next operation cleans up after a dropped future.
+        /// driver, the next call that asks the server something cleans up after a
+        /// dropped future.
         /// [`Sftp::interrupted_upload`]
-        /// tells what is left. If the connection is lost during the rename the
+        /// tells what is left. If the connection is lost during the rename, or
+        /// the server refuses it and then has no temporary file to remove, the
         /// error is [`Error::CommitUnknown`]. With any other error the rename was
         /// not sent, or the server reported that it failed.
         pub $($async)? fn upload_atomic(
@@ -369,7 +374,8 @@ macro_rules! shared_methods {
         /// have been, the error is [`Error::Unsettled`] and has them all. A
         /// dropped atomic upload counts only if its outcome is not known or its
         /// temporary file is still there. Success means that each was published
-        /// or undone, not which: run another operation and ask before closing.
+        /// or undone, not which: ask before closing, after a call that asks the
+        /// server something, such as [`Sftp::stat`].
         pub $($async)? fn close(mut self) -> Result<()> {
             $run!(self.client, close())
         }

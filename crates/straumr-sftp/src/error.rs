@@ -662,8 +662,8 @@ impl fmt::Display for Failure {
 ///
 /// If the session ends before the server has answered a request that changes
 /// something, the error is [`Error::Unconfirmed`], or for the rename of an atomic
-/// upload [`Error::CommitUnknown`]. With any other error the server has answered
-/// every such request of the call, or cannot have acted on it. There are two
+/// upload [`Error::CommitUnknown`], which has one more cause. With any other error
+/// the server has answered every such request of the call, or cannot have acted on it. There are two
 /// exceptions. Of the data of an upload the checkpoint says how much is known to be
 /// written, and more can be. And what an atomic upload does to its temporary file
 /// is in `Sftp::interrupted_upload`.
@@ -790,7 +790,9 @@ pub enum Error {
     /// delivered must be discarded. Resumable transfers reset the checkpoint.
     Changed(Change),
     /// After an upload the remote file does not have the expected size.
-    /// Resumable uploads reset the checkpoint.
+    /// Resumable uploads reset the checkpoint: see
+    /// [`UploadCheckpoint`](crate::UploadCheckpoint) for what that means for an
+    /// exclusive one.
     SizeMismatch {
         /// Bytes sent.
         expected: u64,
@@ -813,13 +815,21 @@ pub enum Error {
         /// The underlying I/O error.
         source: IoCause,
     },
-    /// The connection was lost while an atomic upload was being published.
-    /// The target may have the new contents, and the temporary file may still be
-    /// there.
+    /// Nobody can tell whether an atomic upload was published. The target may have
+    /// the new contents. `Sftp::interrupted_upload` says what is known of the
+    /// temporary file.
+    ///
+    /// Either the session ended before the server answered the rename. Or the
+    /// server refused the rename, and then the temporary file, which it had
+    /// confirmed to have made, was not there to be removed: the rename was done
+    /// after all, or somebody else removed the file. The session can go on after
+    /// that.
     CommitUnknown {
         /// The temporary remote name.
         temporary: RemotePath,
-        /// What ended the connection.
+        /// What ended the session, or [`Error::Status`] with the refusal of the
+        /// rename. [`Error::status`] does not look in here, since that refusal
+        /// is in doubt.
         source: Box<Error>,
     },
 }
@@ -849,7 +859,9 @@ impl Error {
         })
     }
 
-    /// Whether a resumable transfer must discard its checkpoint.
+    /// Whether a resumable transfer must discard its checkpoint. It has done so
+    /// itself when it returns this error. An exclusive upload then no longer
+    /// counts the file as its own: see [`UploadCheckpoint`](crate::UploadCheckpoint).
     pub fn invalidates_checkpoint(&self) -> bool {
         matches!(self, Self::Changed(_) | Self::SizeMismatch { .. })
     }
@@ -975,7 +987,7 @@ impl fmt::Display for Error {
             }
             Error::CommitUnknown { temporary, .. } => write!(
                 f,
-                "lost the connection while publishing {temporary}; the outcome is unknown"
+                "cannot tell whether the atomic upload by way of {temporary} was published"
             ),
         }
     }
