@@ -952,8 +952,8 @@ struct Exchange<Upload> {
     job: Job,
     upload: Option<(Upload, Reader)>,
     left: Option<u64>,
-    // What the shared output queue holds up to the last byte of this body
-    // that is in it, or nothing.
+    // Distance through the shared queue to the last pending byte of an
+    // upload, including its head while the reader or window holds up DATA.
     tail: usize,
     success: bool,
     chunk: Vec<u8>,
@@ -975,8 +975,13 @@ impl<Upload: Copy> Exchange<Upload> {
         upload: Option<Upload>,
         now: Instant,
         cfg: &Config,
-        span: WriteSpan,
+        head: std::ops::Range<usize>,
     ) -> Self {
+        let span = WriteSpan {
+            ahead: head.start,
+            end: upload.is_none().then_some(head.end),
+            started: false,
+        };
         // With no upload the body is already complete, even while the head
         // waits to be written. Otherwise only the write that reaches the
         // end of this request can mark it complete alongside Dispatch::Sent.
@@ -1002,7 +1007,7 @@ impl<Upload: Copy> Exchange<Upload> {
             job,
             span,
             left,
-            tail: 0,
+            tail: if upload.is_some() { head.end } else { 0 },
             success: false,
             upload,
             chunk: Vec::new(),
@@ -1358,13 +1363,9 @@ impl<E: Engine> Session<E> {
         };
         let reused = std::mem::replace(&mut self.served, true);
         job.pipe().progress.begun(E::stream(key), reused);
-        let span = WriteSpan {
-            ahead,
-            end: upload.is_none().then(|| self.wire.output().len()),
-            started: false,
-        };
+        let head = ahead..self.wire.output().len();
         self.active
-            .insert(key, Exchange::new(job, upload, now, &self.cfg, span));
+            .insert(key, Exchange::new(job, upload, now, &self.cfg, head));
     }
     /// The response is over, with its head if that is all there was.
     fn complete(&mut self, key: E::Key, head: Option<Head>, excess: bool) -> Result<()> {
@@ -2332,6 +2333,36 @@ mod tests {
         assert!(w.work.session.wire.output().is_empty());
         assert!(!call.pipe.progress.upload_complete.load(SeqCst));
         assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
+    }
+
+    #[test]
+    fn h2_head_writes_are_progress_even_before_the_upload_window_opens() {
+        let (mut w, first) = wired(h2);
+        // SETTINGS_INITIAL_WINDOW_SIZE = 0. Only HEADERS can go out.
+        w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
+            .unwrap();
+        let mut call = w.queue(first, Deadline::NEVER, Body::bytes(b"abc"));
+        let s = &mut w.work.session;
+        s.written(s.wire.output().len(), w.now);
+        assert!(s.take(w.now));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(!s.uploads(&mut cx, &|| w.now));
+        let idle = s.cfg.idle_timeout;
+        let mut now = w.now;
+        for n in [1, s.wire.output().len() - 1] {
+            now += idle;
+            s.written(n, now);
+            let x = s.active.values().next().unwrap();
+            assert_eq!(x.patience().0, Deadline::after(now, idle));
+            assert_eq!(evidence(&call).dispatch, Dispatch::MaybeSent);
+        }
+        // The next write, of a PING acknowledgement, buys no more time.
+        now += idle;
+        s.received(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8], now)
+            .unwrap();
+        s.written(s.wire.output().len(), now);
+        assert!(s.judge(now, now).unwrap().acted);
+        assert_eq!(call.refusal(), ErrorKind::IdleTimeout);
     }
 
     #[test]
