@@ -11,7 +11,7 @@ use crate::{
     time::{Deadline, MAX_WAIT},
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
@@ -115,13 +115,15 @@ struct Table {
     /// Those the application has called. Each is there once for a
     /// registration, which may be gone by now.
     roused: Vec<u64>,
-    /// Counts registrations, to tell one from the next with the same key.
+    /// Counts registrations and deferred jobs, to tell one from the next with the same key.
     serial: u64,
     /// When the poller wakes up next, if it is waiting.
     next: Option<Instant>,
     /// Connections that found no thread, each bound to why it runs, with
     /// those of its times that were still ahead: each is worth another try.
-    backlog: Vec<(Times, Job)>,
+    /// Ordered by the earlier of the retry and the next such time, then
+    /// by serial so simultaneous retries keep their order.
+    backlog: BTreeMap<(Instant, u64), (Times, Job)>,
     done: bool,
 }
 impl Table {
@@ -137,8 +139,10 @@ impl Table {
         if !self.roused.is_empty() {
             return now;
         }
-        let deferred = self.backlog.iter().filter_map(|(times, _)| times.next());
-        let ends = deferred.chain(self.timers.first().map(|(at, _)| *at));
+        let deferred = self.backlog.keys().next().map(|(at, _)| *at);
+        let ends = deferred
+            .into_iter()
+            .chain(self.timers.first().map(|(at, _)| *at));
         let retry = Deadline::after(now, retry.min(MAX_WAIT));
         ends.chain(retry.instant()).min().unwrap_or(now)
     }
@@ -415,7 +419,7 @@ impl Poller {
             self.unwatch(key, &entry);
             super::sync::contained(|| drop(entry));
         }
-        for job in backlog {
+        for job in backlog.into_values() {
             super::sync::contained(|| drop(job));
         }
     }
@@ -438,14 +442,20 @@ impl Poller {
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWorkerSpawnFailed {
             kind: error.kind(),
         });
+        let retry = Deadline::after((self.clock)(), self.retry)
+            .instant()
+            .expect("bounded retry");
+        let at = times.next().map_or(retry, |next| next.min(retry));
         let mut table = self.table();
         if table.done {
             drop(table);
             drop(job);
             return;
         }
-        table.backlog.push((times, job));
-        if table.next.is_some() {
+        table.serial += 1;
+        let serial = table.serial;
+        table.backlog.insert((at, serial), (times, job));
+        if table.next.is_some_and(|next| at < next) {
             self.wake();
         }
     }
@@ -461,11 +471,7 @@ impl Poller {
             if table.done {
                 return None;
             }
-            let retry = if failed || !table.backlog.is_empty() {
-                self.retry
-            } else {
-                MAX_WAIT
-            };
+            let retry = if failed { self.retry } else { MAX_WAIT };
             let next = table.due(now, retry);
             table.next = Some(next);
             next
@@ -528,7 +534,14 @@ impl Poller {
                     expired.push((parked, Reason::Notified));
                 }
             }
-            (expired, std::mem::take(&mut table.backlog))
+            let mut backlog = Vec::new();
+            while let Some(entry) = table.backlog.first_entry() {
+                if entry.key().0 > now {
+                    break;
+                }
+                backlog.push(entry.remove());
+            }
+            (expired, backlog)
         };
         for (parked, reason) in expired {
             self.dispatch(parked, reason);
@@ -1477,35 +1490,84 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_events_do_not_retry_a_failed_dispatch_early() {
+        thread_local! {
+            static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+        }
+        let poller = Arc::new(Poller {
+            clock: || NOW.get(),
+            threads: Threads::default(),
+            retry: Duration::from_secs(10),
+            sys: sys::Sys::new().unwrap(),
+            table: Mutex::default(),
+            rung: Rung::default(),
+        });
+        let start = NOW.get();
+        let (tx, rx) = mpsc::channel();
+        poller.threads.set_barren(true);
+        for (id, times) in [
+            (1, Times::default()),
+            (2, until(start + Duration::from_secs(4))),
+        ] {
+            let tx = tx.clone();
+            poller.submit(times, Box::new(move || tx.send(id).unwrap()));
+        }
+        poller.threads.set_barren(false);
+        for second in [1, 4, 9, 10] {
+            NOW.set(start + Duration::from_secs(second));
+            poller.run_due();
+            match second {
+                4 => assert_eq!(rx.recv_timeout(LIMIT).unwrap(), 2),
+                10 => assert_eq!(rx.recv_timeout(LIMIT).unwrap(), 1),
+                _ => assert_eq!(
+                    poller.table().backlog.len(),
+                    if second == 1 { 2 } else { 1 }
+                ),
+            }
+        }
+        poller.finish();
+    }
+
+    #[test]
     fn a_failed_dispatch_keeps_the_times_still_ahead() {
         const HOUR: Duration = Duration::from_secs(3600);
         let threads = Threads::default();
         threads.set_barren(true);
         // Without its thread, so that nobody empties the backlog.
-        let poller = Poller {
-            clock: Instant::now,
+        thread_local! {
+            static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+        }
+        let poller = Arc::new(Poller {
+            clock: || NOW.get(),
             threads,
             retry: HOUR * 2,
             sys: sys::Sys::new().unwrap(),
             table: Mutex::default(),
             rung: Rung::default(),
-        };
-        let now = Instant::now();
+        });
+        let now = NOW.get();
         let end = Some(now + HOUR);
         let times = Times {
             wake: Some(now),
             end,
         };
         poller.submit(times, Box::new(|| {}));
-        let mut table = poller.table();
-        assert_eq!(table.backlog[0].0, Times { wake: None, end });
+        let table = poller.table();
+        assert_eq!(
+            table.backlog.values().next().unwrap().0,
+            Times { wake: None, end }
+        );
         assert_eq!(table.due(now, poller.retry), now + HOUR);
         // It passed before anybody could try again, so that is overdue.
         let later = now + HOUR * 2;
         assert_eq!(table.due(later, poller.retry), now + HOUR);
         // Tried after its end as well, it gets the usual retry.
-        table.backlog[0].0 = times.after(later);
-        assert_eq!(table.due(later, poller.retry), later + poller.retry);
+        drop(table);
+        NOW.set(later);
+        poller.run_due();
+        let table = poller.table();
+        assert_eq!(table.backlog.values().next().unwrap().0, Times::default());
+        assert_eq!(table.due(later, MAX_WAIT), later + poller.retry);
     }
 
     #[test]
