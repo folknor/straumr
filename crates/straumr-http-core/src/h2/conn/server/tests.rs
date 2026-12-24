@@ -2748,3 +2748,30 @@ fn control_ratio_counts_actual_work() {
         [Ev::Error(ConnErrorKind::ControlFlood)]
     );
 }
+
+#[test]
+fn an_early_response_closes_only_the_send_window() {
+    let (mut conn, _) = open(Config::new());
+    let mut c = Client::bare();
+    run(&mut conn, &c.post(1, &[]).take());
+    assert_eq!(
+        conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
+    assert_eq!(conn.open_streams(), 1);
+    assert_eq!(conn.stream_send_window(sid(1)), 0);
+    c.frame(&Frame::WindowUpdate {
+        stream: sid(1),
+        increment: 1,
+    });
+    assert!(run(&mut conn, &c.take()).is_empty());
+    assert_eq!(conn.stream_send_window(sid(1)), 0);
+    assert_eq!(
+        run(&mut conn, &c.data(1, b"x", true).take()),
+        [Ev::Data {
+            stream: 1,
+            data: b"x".to_vec(),
+            end: true,
+        }]
+    );
+}

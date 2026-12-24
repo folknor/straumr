@@ -2210,11 +2210,15 @@ impl<R: Role> Connection<R> {
     }
 
     /// How many body bytes the peer takes now on this stream, by the stream's
-    /// own window. Zero for one that is not open. The
+    /// own window. Zero once this side has ended or the stream is absent. The
     /// [connection's](Self::connection_send_window) counts as well.
     #[must_use]
     pub fn stream_send_window(&self, stream: StreamId) -> usize {
-        let window = self.streams.get(&stream.value()).map(|s| s.send_window);
+        let window = self
+            .streams
+            .get(&stream.value())
+            .filter(|s| !s.local_ended)
+            .map(|s| s.send_window);
         usize::try_from(window.unwrap_or(0)).unwrap_or(0)
     }
 
