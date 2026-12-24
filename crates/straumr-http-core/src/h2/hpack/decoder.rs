@@ -3,9 +3,9 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::table::{STATIC_LEN, Table};
+use super::table::Table;
 use super::tables::STATIC;
-use super::{HeaderField, HeaderList, HpackError, huffman, int};
+use super::{FIELD_OVERHEAD, HeaderField, HeaderList, HpackError, huffman, int};
 
 /// Where a decoded string's bytes are.
 #[derive(Clone)]
@@ -172,16 +172,34 @@ impl Decoder {
                 _ => (4, false, false),
             };
             let name_index = int::decode(block, &mut pos, prefix)?;
-            let name = if name_index == 0 {
-                self.string(block, &mut pos)?
+            // Only the list and an incremental insert can need literal bytes.
+            // Both charge the same overhead and count the full decoded name.
+            let remaining = list.budget().saturating_sub(list.size());
+            let table_limit = if index_it { self.table.max() } else { 0 };
+            let limit = remaining.max(table_limit).saturating_sub(FIELD_OVERHEAD);
+            let (name, name_len) = if name_index == 0 {
+                self.string(block, &mut pos, limit)?
             } else if let Some(&(n, _)) = STATIC.get(name_index - 1) {
-                Src::Static(n)
-            } else if name_index - 1 - STATIC_LEN < self.table.len() {
-                Src::Table(name_index)
+                (Src::Static(n), n.len())
             } else {
-                return Err(HpackError::BadIndex { index: name_index });
+                let (n, _) = self
+                    .table
+                    .get(name_index)
+                    .ok_or(HpackError::BadIndex { index: name_index })?;
+                (Src::Table(name_index), n.len())
             };
-            let value = self.string(block, &mut pos)?;
+            let (value, value_len) =
+                self.string(block, &mut pos, limit.saturating_sub(name_len))?;
+            let len = name_len + value_len;
+            if len > limit {
+                // Neither destination can use this field. Huffman strings
+                // may only have a prefix in scratch, so never resolve them.
+                list.account(len + FIELD_OVERHEAD);
+                if index_it {
+                    self.table.clear();
+                }
+                continue;
+            }
             let Self { table, scratch, .. } = self;
             let _ = list.push(HeaderField {
                 name: resolve(block, scratch, Some(table), &name),
@@ -202,18 +220,23 @@ impl Decoder {
         Ok(())
     }
 
-    /// Reads a string literal (section 5.2).
-    fn string(&mut self, block: &[u8], pos: &mut usize) -> Result<Src, HpackError> {
+    /// Reads a string literal (section 5.2), returning its full decoded length.
+    fn string(
+        &mut self,
+        block: &[u8],
+        pos: &mut usize,
+        limit: usize,
+    ) -> Result<(Src, usize), HpackError> {
         let huffman = block.get(*pos).ok_or(HpackError::Truncated)? & 0x80 != 0;
         let len = int::decode(block, pos, 7)?;
         let end = pos.checked_add(len).ok_or(HpackError::Truncated)?;
         let raw = block.get(*pos..end).ok_or(HpackError::Truncated)?;
         let src = if huffman {
             let start = self.scratch.len();
-            huffman::decode(raw, &mut self.scratch)?;
-            Src::Scratch(start..self.scratch.len())
+            let decoded = huffman::decode_bounded(raw, &mut self.scratch, limit)?;
+            (Src::Scratch(start..self.scratch.len()), decoded)
         } else {
-            Src::Block(*pos..end)
+            (Src::Block(*pos..end), len)
         };
         *pos = end;
         Ok(src)
@@ -233,5 +256,45 @@ fn resolve<'a>(
         Src::Scratch(r) => scratch.get(r.clone()).unwrap_or_default(),
         Src::Static(s) => s,
         Src::Table(i) => table.and_then(|t| t.get(*i)).map_or(&[][..], |(n, _)| n),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn oversized_huffman_literals_bound_scratch_and_keep_table_in_step() {
+        let mut decoder = Decoder::new(128);
+        let mut list = HeaderList::new(0);
+        decoder.decode(b"\x40\x01x\x01y", &mut list).unwrap();
+        let mut block = vec![0x7e]; // reuse x, evict it with a too-large value
+        let text = vec![b'a'; 8192];
+        int::encode(huffman::encoded_len(&text), 7, 0x80, &mut block);
+        huffman::encode(&text, &mut block);
+        block.extend_from_slice(b"\x40\x81\x1f\x81\x1f"); // a: a
+        decoder.decode(&block, &mut list).unwrap();
+        assert!(list.is_oversized());
+        assert_eq!(list.size(), 33 + text.len() + 34);
+        assert_eq!(decoder.table_size(), 34);
+        assert!(decoder.scratch.capacity() <= 128);
+        list.set_budget(34);
+        decoder.decode(b"\xbe", &mut list).unwrap();
+        assert_eq!(list.get("a"), Some(&b"a"[..]));
+    }
+
+    #[test]
+    fn discarded_huffman_name_still_counts_and_validates_the_value() {
+        let mut decoder = Decoder::new(4096);
+        let mut list = HeaderList::new(32);
+        // Never indexed. Each zero byte sequence of 40 bits decodes to eight '0's.
+        let mut block = vec![0x10, 0x85, 0, 0, 0, 0, 0, 0x81, 0x1f];
+        decoder.decode(&block, &mut list).unwrap();
+        assert_eq!(list.size(), 41);
+        assert!(list.is_oversized());
+        assert_eq!(decoder.scratch.capacity(), 0);
+        *block.last_mut().unwrap() = 0xff;
+        assert_eq!(decoder.decode(&block, &mut list), Err(HpackError::Huffman));
     }
 }

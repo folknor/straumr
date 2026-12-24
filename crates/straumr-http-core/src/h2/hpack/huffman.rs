@@ -158,6 +158,27 @@ pub fn encode(src: &[u8], out: &mut Vec<u8>) {
 pub fn decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
     // Each symbol takes at least 5 bits.
     out.reserve(src.len().saturating_mul(8) / 5);
+    decode_into(src, |byte| out.push(byte))
+}
+
+/// Count and validate the entire string even when only a prefix fits.
+pub(super) fn decode_bounded(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<usize, HpackError> {
+    out.reserve(limit.min(src.len().saturating_mul(8) / 5));
+    let mut len = 0;
+    decode_into(src, |byte| {
+        if len < limit {
+            out.push(byte);
+        }
+        len += 1;
+    })?;
+    Ok(len)
+}
+
+fn decode_into(src: &[u8], mut emit: impl FnMut(u8)) -> Result<(), HpackError> {
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
     let mut input = src.iter();
@@ -184,7 +205,7 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
         if let Some(&(sym, len)) = SHORT.get(usize::from(top8)) {
             let len = u32::from(len);
             if len != 0 && len <= bits {
-                out.push(sym);
+                emit(sym);
                 bits -= len;
                 acc &= (1u64 << bits) - 1;
                 continue;
@@ -208,7 +229,7 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
         }
         match found {
             Some((sym, len)) if sym != EOS => {
-                out.push(u8::try_from(sym).map_err(|_| HpackError::Huffman)?);
+                emit(u8::try_from(sym).map_err(|_| HpackError::Huffman)?);
                 bits -= len;
                 acc &= (1u64 << bits) - 1;
             }

@@ -170,14 +170,20 @@ impl Table {
         self.push(name, value);
     }
 
+    /// An indexed literal larger than the maximum evicts every entry.
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes.clear();
+        self.size = 0;
+    }
+
     /// Makes room in the table for an entry of `size`; false when none can.
     fn evict_for(&mut self, size: usize) -> bool {
         if let Some(rest) = self.max.checked_sub(size) {
             self.evict_to(rest);
             true
         } else {
-            self.evict_to(0);
-            self.clear_if_empty();
+            self.clear();
             false
         }
     }
@@ -237,7 +243,7 @@ impl Table {
             }
             by_name = Some(first);
         }
-        for i in 0..self.entries.len() {
+        for i in 0..self.len() {
             let index = STATIC_LEN + 1 + i;
             if let Some((n, v)) = self.get(index)
                 && n == name

@@ -442,3 +442,13 @@ fn table_shrink_must_be_the_first_update_after_a_rebound() {
     decoder.decode(&[0x20, 0x21], &mut list).unwrap();
     assert_eq!(decoder.table_max(), 1);
 }
+
+#[test]
+fn overflowing_list_size_exceeds_even_the_largest_budget() {
+    let mut list = HeaderList::new(usize::MAX);
+    list.size = usize::MAX - FIELD_OVERHEAD;
+    assert!(!list.push(HeaderField::new(b"x", b"")));
+    assert!(list.is_oversized());
+    assert!(list.is_empty());
+    assert_eq!(list.size(), usize::MAX);
+}

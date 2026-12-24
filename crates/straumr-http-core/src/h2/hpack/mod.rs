@@ -16,7 +16,9 @@
 //! in step with the peer's, but nothing past the budget is stored: the list
 //! reports [`is_oversized`](HeaderList::is_oversized) and the request can be
 //! refused with 431 without ending the connection. The work a block costs
-//! is linear in its length; the memory it costs is the budget.
+//! is linear in its length. Alongside the list and dynamic table, Huffman
+//! scratch holds at most the larger of their two budgets for one field.
+//! Allocations are reused across blocks.
 //!
 //! # Examples
 //!
@@ -280,7 +282,7 @@ impl HeaderList {
         self.fields.is_empty()
     }
 
-    /// The size of every field decoded, stored or not.
+    /// The size of every field decoded, stored or not, saturating at `usize::MAX`.
     #[must_use]
     pub const fn size(&self) -> usize {
         self.size
@@ -322,11 +324,17 @@ impl HeaderList {
             .map(|f| f.value)
     }
 
+    /// Count the full decoded size even when the bytes need not be retained.
+    fn account(&mut self, size: usize) -> bool {
+        let (total, overflow) = self.size.overflowing_add(size);
+        self.size = if overflow { usize::MAX } else { total };
+        self.oversized |= overflow || self.size > self.budget;
+        !self.oversized
+    }
+
     /// Adds a field if it fits the budget; returns whether it was stored.
     pub(crate) fn push(&mut self, field: HeaderField<'_>) -> bool {
-        self.size = self.size.saturating_add(field.size());
-        if self.oversized || self.size > self.budget {
-            self.oversized = true;
+        if !self.account(field.size()) {
             return false;
         }
         let at = self.bytes.len();
