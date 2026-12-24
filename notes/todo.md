@@ -87,8 +87,6 @@ straumr-tls, calls into the operating system:
 - [ ] `src/rng/mod.rs`: `getentropy` on other Unix systems, `ProcessPrng` on Windows,
   and `fcntl`. `getrandom` would do for the first two.
 - [ ] `src/rng/wasm.rs`: `random_get` of the host.
-- [ ] `src/tls/signer.rs`: `poll` while waiting for an external signer. `rustix` has a
-  safe one, and other crates here use it already. The easiest to remove.
 - [ ] `src/system/windows.rs`: CryptoAPI, for certificates and the stores of Windows.
 - [ ] `src/system/macos.rs`: Security.framework and CoreFoundation, for the same on
   macOS. Without these two there is no `SystemTrust` there.
@@ -137,12 +135,6 @@ code of their own, which is not listed here.
 
 - straumr#16: proxies for FTP alone in desktop settings, which would be a new feature.
 - straumr#25: the post-quantum profiles.
-
-## Before the release
-
-- The README says that the tests run on Windows, on macOS and with the oldest
-  supported Rust version before a release. That has not happened for the current
-  code: straumr#26.
 
 ## Only if somebody needs it
 

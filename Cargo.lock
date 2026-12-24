@@ -1655,6 +1655,7 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "idna",
+ "rustix",
  "serde_json",
  "straumr-diagnostics",
  "straumr-test-support",

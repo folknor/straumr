@@ -255,23 +255,16 @@ impl Readiness {
         #[cfg(unix)]
         {
             poll_until_ready(limit, std::time::Instant::now, |timeout| {
-                let mut pfd = sys::Pollfd {
-                    fd: std::os::fd::AsRawFd::as_raw_fd(&*self.fd),
-                    // Readability OR an error/hangup; the SignOp interprets
-                    // what actually happened on the next resume().
-                    events: sys::POLLIN | sys::POLLPRI | sys::POLLERR | sys::POLLHUP,
-                    revents: 0,
-                };
-                // SAFETY: `pfd` is a single valid pollfd; nfds = 1; `timeout`
-                // is -1 (block) or a non-negative millisecond count. `poll`
-                // only writes `revents`.
-                #[allow(unsafe_code)]
-                let rc = unsafe { sys::poll(&mut pfd as *mut sys::Pollfd, 1, timeout) };
-                if rc < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(rc > 0)
-                }
+                use rustix::event::{PollFd, PollFlags, poll};
+
+                // SignOp interprets readability, errors and hangups on resume().
+                let mut fds = [PollFd::new(self, PollFlags::IN | PollFlags::PRI)];
+                let duration = u64::try_from(timeout).ok().map(Duration::from_millis);
+                let timespec = duration
+                    .map(rustix::event::Timespec::try_from)
+                    .transpose()
+                    .expect("a poll timeout fits in a timespec");
+                Ok(poll(&mut fds, timespec.as_ref())? > 0)
             })
         }
         #[cfg(not(unix))]
@@ -325,56 +318,6 @@ impl std::os::fd::AsRawFd for Readiness {
 impl std::os::fd::AsFd for Readiness {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.fd.as_fd()
-    }
-}
-
-#[cfg(unix)]
-mod sys {
-    //! Minimal direct `poll(2)` binding. Declared inline rather than via a
-    //! foreign crate, matching the `getentropy` extern in `crate::rng`. The
-    //! `#![allow(unsafe_code)]` scope is local - the rest of the module stays
-    //! safe.
-    #![allow(unsafe_code)]
-
-    use core::ffi::c_int;
-
-    // `nfds_t` is `unsigned long` on Linux/glibc but `unsigned int` on the
-    // BSDs and Apple; match each so the C ABI is correct.
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "illumos",
-        target_os = "solaris",
-        target_os = "haiku",
-        target_os = "hurd",
-        target_os = "redox",
-        target_os = "l4re"
-    ))]
-    pub(super) type NfdsT = core::ffi::c_ulong;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "illumos",
-        target_os = "solaris",
-        target_os = "haiku",
-        target_os = "hurd",
-        target_os = "redox",
-        target_os = "l4re"
-    )))]
-    pub(super) type NfdsT = core::ffi::c_uint;
-
-    pub(super) const POLLIN: core::ffi::c_short = 0x0001;
-    pub(super) const POLLPRI: core::ffi::c_short = 0x0002;
-    pub(super) const POLLERR: core::ffi::c_short = 0x0008;
-    pub(super) const POLLHUP: core::ffi::c_short = 0x0010;
-
-    #[repr(C)]
-    pub(super) struct Pollfd {
-        pub(super) fd: c_int,
-        pub(super) events: core::ffi::c_short,
-        pub(super) revents: core::ffi::c_short,
-    }
-
-    unsafe extern "C" {
-        pub(super) fn poll(fds: *mut Pollfd, nfds: NfdsT, timeout: c_int) -> c_int;
     }
 }
 
