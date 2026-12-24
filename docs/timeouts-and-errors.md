@@ -44,6 +44,13 @@ or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off;
 | `tcp_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (not on `Config::clock`). `None` or `Duration::MAX` keeps the OS default. |
 | `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent direct address attempt. |
 
+On HTTP/2 a request can have to wait on its connection until earlier output has
+gone out. If the server takes none of that output for `idle_timeout`, or leaves no
+room for another request for `head_timeout`, the connection takes no more requests.
+Those that wait fail with `ErrorKind::ConnectionClosed`, with the `IdleTimeout` or
+`HeadTimeout` as source, and `unprocessed()` is true for them. Exchanges under way
+go on under their own timeouts.
+
 To bound a call by an outer deadline, pass a `Cutoff` to
 `BlockingClient::send_within` on blocking clients, or use `Cutoff::race` on
 Tokio.

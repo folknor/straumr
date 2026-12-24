@@ -106,7 +106,7 @@ mod pipe {
                 if self.idle()
                     && let Some(room) = &self.idle_room
                     && room
-                        .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                        .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
                         .is_err()
                 {
                     self.state = ConnState::Draining(Retirement::PoolDropped);
@@ -1195,6 +1195,18 @@ impl<Upload: Copy> Exchange<Upload> {
     }
 }
 
+/// The output queue of a shared connection has no room for another head. The
+/// requests that wait for some have no time of their own but the total, and the
+/// peer decides how long the queue stands. It can keep up the pings all the
+/// while, or send anything else that puts them off.
+#[derive(Clone, Copy)]
+struct Backlog {
+    /// The transport has to take something by then.
+    byte: Deadline,
+    /// There has to be room by then, however steadily it takes a little.
+    room: Deadline,
+}
+
 /// What came of [`Session::judge`].
 struct Verdict {
     /// The next deadline it looks at.
@@ -1321,6 +1333,8 @@ struct Session<E: Engine> {
     /// Requests whose exchange is over while their last bytes still wait in the
     /// output queue.
     departed: Vec<(WriteSpan, Arc<Progress>)>,
+    /// Since requests cannot go out. It ends in [`Self::written`].
+    backlog: Option<Backlog>,
     /// Why the connection takes no more bytes. An answer can have arrived
     /// before that: a server may refuse an upload and close. So what lies ready
     /// is still read, and nothing is written any more.
@@ -1342,6 +1356,7 @@ impl<E: Engine> Session<E> {
             turn: None,
             served: false,
             departed: Vec::new(),
+            backlog: None,
             dead: None,
             tls_peer: None,
             handshake: None,
@@ -1365,7 +1380,15 @@ impl<E: Engine> Session<E> {
     /// Take one request from the queue. Returns whether anything was done.
     fn take(&mut self, now: Instant) -> bool {
         // A request that waits here can still be sent elsewhere.
-        let room = self.wire.output().len() < BODY_BLOCK && !self.wire.overdue(now);
+        let full = self.wire.output().len() >= BODY_BLOCK;
+        // A request with the wire to itself has times that cover this.
+        if full && self.backlog.is_none() && self.wire.exclusive().is_none() {
+            self.backlog = Some(Backlog {
+                byte: Deadline::after(now, self.cfg.idle_timeout),
+                room: Deadline::after(now, self.cfg.head_timeout),
+            });
+        }
+        let room = !full && !self.wire.overdue(now);
         match self.cap.next(now, room) {
             Next::Idle => return false,
             // `tick` does it, before the queue is looked at again.
@@ -1593,10 +1616,10 @@ impl<E: Engine> Session<E> {
     }
 
     /// The limits on a peer that makes no progress: the head timeout, the idle
-    /// timeout and the pings. A pump that was held up may find them over while
-    /// what the peer did lies in the socket. So this comes after the work that
-    /// was ready, and judges as of `asked`, from before the socket was asked.
-    /// What begins here begins `now`.
+    /// timeout, those of a [`Backlog`] and the pings. A pump that was held up
+    /// may find them over while what the peer did lies in the socket. So this
+    /// comes after the work that was ready, and judges as of `asked`, from
+    /// before the socket was asked. What begins here begins `now`.
     fn judge(&mut self, asked: Instant, now: Instant) -> Result<Verdict> {
         let queued = self.wire.output().len();
         // No ping can go out on a dead connection, and none be answered.
@@ -1613,7 +1636,31 @@ impl<E: Engine> Session<E> {
                 next = next.min(end);
             }
         }
-        let acted = !failed.is_empty();
+        let mut acted = !failed.is_empty();
+        // Whoever waits for room is refused and can be sent elsewhere, and
+        // nobody is put behind them. What is under way has its own times: a
+        // response can still come in while the peer reads nothing.
+        if self.dead.is_none()
+            && let Some(backlog) = &mut self.backlog
+        {
+            let end = backlog.byte.min(backlog.room);
+            if end.passed(asked) {
+                let kind = if backlog.byte <= backlog.room {
+                    ErrorKind::IdleTimeout
+                } else {
+                    ErrorKind::HeadTimeout
+                };
+                // Once is enough: the connection takes no more requests.
+                *backlog = Backlog {
+                    byte: Deadline::NEVER,
+                    room: Deadline::NEVER,
+                };
+                self.cap.fail(self.refusal(&Error::new(kind)), false);
+                acted = true;
+            } else {
+                next = next.min(end);
+            }
+        }
         for (key, kind) in failed {
             self.end(key, None, Err(Error::new(kind)));
         }
@@ -1676,6 +1723,11 @@ impl<E: Engine> Session<E> {
             !complete
         });
         self.wire.consume(n, now);
+        if self.wire.output().len() < BODY_BLOCK {
+            self.backlog = None;
+        } else if let Some(backlog) = &mut self.backlog {
+            backlog.byte = idle_end;
+        }
         self.io_progress(now);
     }
 
@@ -2770,6 +2822,96 @@ mod tests {
         assert!(s.take(w.now));
         assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
         assert_eq!(s.active.len(), 1);
+    }
+
+    /// The peer reads nothing, or a byte now and then, and sends enough to put
+    /// off the pings. The request that waits has no total to end it.
+    #[test]
+    fn a_request_does_not_wait_forever_behind_a_full_queue() {
+        for (drips, kind) in [
+            (false, ErrorKind::IdleTimeout),
+            (true, ErrorKind::HeadTimeout),
+        ] {
+            let (mut w, first) = wired(h2);
+            w.entry.capacity().set_max(2);
+            let second = w.entry.reserve().unwrap();
+            let _busy = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
+            let start = w.now;
+            let s = &mut w.work.session;
+            s.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0], start).unwrap();
+            assert!(s.take(start));
+            s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
+                start
+            });
+            let mut call = w.queue(second, Deadline::NEVER, Body::empty());
+            let s = &mut w.work.session;
+            assert!(!s.take(start), "there is no room for it yet");
+            let step = s.cfg.idle_timeout / 2;
+            let limit = if drips {
+                s.cfg.head_timeout
+            } else {
+                s.cfg.idle_timeout
+            };
+            let mut now = start;
+            while now < start + limit {
+                assert!(!s.judge(now, now).unwrap().acted);
+                assert!(!s.take(now));
+                now += step;
+                s.received(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0], now)
+                    .unwrap();
+                if drips {
+                    s.written(1, now);
+                }
+            }
+            assert!(s.wire.output().len() >= BODY_BLOCK);
+            assert!(s.judge(now, now).unwrap().acted);
+            assert!(s.take(now));
+            let error = call.answer().err().expect("an error");
+            assert_eq!(error.kind(), ErrorKind::ConnectionClosed);
+            let cause = std::error::Error::source(&error).unwrap();
+            assert_eq!(cause.downcast_ref::<Error>().unwrap().kind(), kind);
+            assert_eq!(evidence(&call).dispatch, Dispatch::NotSent);
+            assert!(w.entry.reserve().is_none(), "nobody else is put there");
+        }
+    }
+
+    /// A response comes in while the peer reads nothing. It is not cut off, and
+    /// once there is room again no old time is held against the connection.
+    #[test]
+    fn a_full_queue_leaves_what_is_under_way_alone() {
+        let (mut w, first) = wired(h2);
+        let mut call = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
+        let start = w.now;
+        let s = &mut w.work.session;
+        assert!(s.take(start));
+        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
+            start
+        });
+        s.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0], start).unwrap();
+        s.received(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88], start)
+            .unwrap();
+        let _response = call.answer().unwrap();
+        assert!(!s.take(start));
+        let late = start + s.cfg.idle_timeout;
+        s.received(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'a'], late)
+            .unwrap();
+        assert!(s.judge(late, late).unwrap().acted);
+        assert!(s.cap.drained());
+        assert_eq!(s.active.len(), 1);
+
+        let (mut w, first) = wired(h2);
+        let _call = w.queue(first, Deadline::NEVER, Body::bytes(vec![b'x'; BODY_BLOCK]));
+        let start = w.now;
+        let s = &mut w.work.session;
+        assert!(s.take(start));
+        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
+            start
+        });
+        assert!(!s.take(start));
+        let late = start + s.cfg.idle_timeout;
+        s.written(s.wire.output().len(), late);
+        s.judge(late, late).unwrap();
+        assert!(!s.cap.drained());
     }
 
     #[test]
