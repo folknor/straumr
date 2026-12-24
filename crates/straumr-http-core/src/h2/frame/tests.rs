@@ -506,6 +506,48 @@ fn test_missing_pad_length_is_a_frame_size_error() {
     }
 }
 
+/// Padding that reaches into the mandatory fields is not a frame too short to
+/// hold them.
+#[test]
+fn test_padding_over_mandatory_fields_is_a_protocol_error() {
+    for (kind, flag, fixed) in [
+        (0x1, flags::PRIORITY, &[0, 0, 0, 3, 0][..]),
+        (0x5, 0, &[0, 0, 0, 2]),
+    ] {
+        let wire = |pad: u8, fields: &[u8]| {
+            let mut payload = vec![pad];
+            payload.extend_from_slice(fields);
+            frame(kind, flags::PADDED | flag, 1, &payload)
+        };
+        // One byte of field block, which padding may take but not pass.
+        let mut fields = fixed.to_vec();
+        fields.push(0);
+        assert!(matches!(
+            decode_one(&wire(1, &fields)),
+            Ok(Decoded::Frame { .. })
+        ));
+        for pad in [2, 6, 255] {
+            assert_eq!(
+                connection_error(&wire(pad, &fields)),
+                FrameError::Padding {
+                    kind: FrameType::new(kind)
+                }
+            );
+        }
+        // One byte short of the fields, whatever the padding says.
+        for pad in [0, 1, 255] {
+            let error = connection_error(&wire(pad, &fixed[1..]));
+            assert_eq!(
+                error,
+                FrameError::BadLength {
+                    kind: FrameType::new(kind),
+                    len: u32::try_from(fixed.len()).unwrap()
+                }
+            );
+        }
+    }
+}
+
 #[test]
 fn test_push_promise_stream_ids() {
     for (parent, promised) in [(2, 4u32), (1, 0), (1, 0x8000_0000), (1, 3)] {

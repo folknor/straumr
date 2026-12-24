@@ -76,7 +76,7 @@ pub const FIELD_OVERHEAD: usize = table::ENTRY_OVERHEAD;
 pub enum HpackError {
     /// The block ends inside a field representation.
     Truncated,
-    /// An integer over 2^32 - 1, or with more than four continuation bytes.
+    /// An integer with more than four continuation bytes.
     IntegerOverflow,
     /// A Huffman string with EOS in it, or with bad padding.
     Huffman,

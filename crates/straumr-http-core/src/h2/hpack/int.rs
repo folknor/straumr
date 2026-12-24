@@ -127,10 +127,14 @@ mod tests {
             read(&[0x1f, 0x80, 0x80, 0x80, 0x80, 0x01], 5),
             Err(HpackError::IntegerOverflow)
         );
-        // Over 32 bits in four continuation bytes.
         assert_eq!(
             read(&[0x1f, 0xff, 0xff, 0xff, 0xff, 0x7f], 5),
             Err(HpackError::IntegerOverflow)
+        );
+        // The largest value four continuation bytes can hold.
+        assert_eq!(
+            read(&[0x1f, 0xff, 0xff, 0xff, 0x7f], 5),
+            Ok((MAX_TABLE_SIZE as usize, 5))
         );
         // Overlong but within four continuation bytes: still the value.
         assert_eq!(read(&[0x1f, 0x80, 0x80, 0x80, 0x00], 5), Ok((31, 5)));

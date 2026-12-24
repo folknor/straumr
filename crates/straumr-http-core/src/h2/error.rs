@@ -127,7 +127,9 @@ pub enum FrameError {
     },
     /// The frame's length is wrong for its type (a `PING` that is not 8
     /// bytes, a `RST_STREAM` that is not 4, a `SETTINGS` that is not a
-    /// multiple of 6, a `SETTINGS` acknowledgment with a payload).
+    /// multiple of 6, a `SETTINGS` acknowledgment with a payload) or too
+    /// short for the fields its type and flags call for (a `PADDED` frame
+    /// without its pad length).
     BadLength {
         /// The frame's type.
         kind: FrameType,
@@ -146,7 +148,7 @@ pub enum FrameError {
         /// The stream it named.
         stream: StreamId,
     },
-    /// The padding is as long as the payload or longer.
+    /// The padding is longer than what the frame's mandatory fields leave.
     Padding {
         /// The frame's type.
         kind: FrameType,
@@ -165,7 +167,8 @@ pub enum FrameError {
         /// The value it carried.
         value: u32,
     },
-    /// A push must associate a client request with a server stream.
+    /// A `PUSH_PROMISE` that is not on a client's stream (an odd one), or
+    /// that does not promise a server's (an even one, not 0).
     InvalidPushStreams {
         /// The associated request stream.
         stream: StreamId,
@@ -236,7 +239,7 @@ impl fmt::Display for FrameError {
             Self::NeedsConnection { kind, stream } => {
                 write!(f, "{kind} frame on stream {}", stream.value())
             }
-            Self::Padding { kind } => write!(f, "{kind} frame padding fills the payload"),
+            Self::Padding { kind } => write!(f, "{kind} frame with too much padding"),
             Self::ZeroIncrement => f.write_str("WINDOW_UPDATE with an increment of 0"),
             Self::SelfDependency { stream } => {
                 write!(f, "stream {} depends on itself", stream.value())
@@ -245,7 +248,8 @@ impl fmt::Display for FrameError {
                 write!(f, "setting {id:#x} with the value {value} is out of range")
             }
             Self::InvalidPushStreams { stream, promised } => {
-                write!(f, "invalid PUSH_PROMISE from {stream:?} to {promised:?}")
+                let (stream, promised) = (stream.value(), promised.value());
+                write!(f, "PUSH_PROMISE on stream {stream} for stream {promised}")
             }
             Self::PriorityUpdateForZero => f.write_str("PRIORITY_UPDATE for stream 0"),
             Self::IncrementTooLarge { increment } => {

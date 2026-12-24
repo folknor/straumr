@@ -721,17 +721,22 @@ pub fn decode(input: &[u8], max_frame_size: u32) -> Result<Decoded<'_>, FrameErr
     }
 }
 
-/// Splits a padded payload into its content and padding length.
-fn unpad(h: FrameHeader, payload: &[u8]) -> Result<(&[u8], Option<u8>), FrameError> {
-    if h.flags & flags::PADDED == 0 {
-        return Ok((payload, None));
-    }
-    let (&pad, rest) = payload.split_first().ok_or_else(|| bad_length(h))?;
-    let content = rest
-        .len()
-        .checked_sub(usize::from(pad))
+/// Splits a padded payload into its content and padding length. The content
+/// starts with `fixed` bytes of mandatory fields. A frame too short for them
+/// has the wrong size (RFC 9113 section 4.2); one that holds them, but whose
+/// padding reaches into them, has bad padding (sections 6.2 and 6.6).
+fn unpad(h: FrameHeader, payload: &[u8], fixed: usize) -> Result<(&[u8], Option<u8>), FrameError> {
+    let (rest, pad) = if h.flags & flags::PADDED == 0 {
+        (payload, None)
+    } else {
+        let (&pad, rest) = payload.split_first().ok_or_else(|| bad_length(h))?;
+        (rest, Some(pad))
+    };
+    let room = rest.len().checked_sub(fixed).ok_or_else(|| bad_length(h))?;
+    let variable = room
+        .checked_sub(usize::from(pad.unwrap_or(0)))
         .ok_or(FrameError::Padding { kind: h.kind })?;
-    Ok((rest.get(..content).unwrap_or_default(), Some(pad)))
+    Ok((rest.get(..fixed + variable).unwrap_or_default(), pad))
 }
 
 // A push links a client request to a new server stream (RFC 9113
@@ -782,7 +787,7 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
     let frame = match h.kind {
         FrameType::DATA => {
             need_stream(h)?;
-            let (data, padding) = unpad(h, payload)?;
+            let (data, padding) = unpad(h, payload, 0)?;
             Frame::Data {
                 stream: h.stream,
                 end_stream: flag(flags::END_STREAM),
@@ -792,7 +797,8 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
         }
         FrameType::HEADERS => {
             need_stream(h)?;
-            let (rest, padding) = unpad(h, payload)?;
+            let fixed = if flag(flags::PRIORITY) { 5 } else { 0 };
+            let (rest, padding) = unpad(h, payload, fixed)?;
             let (priority, fragment) = if flag(flags::PRIORITY) {
                 let (p, fragment) = rest.split_first_chunk::<5>().ok_or_else(|| bad_length(h))?;
                 let p = Priority::parse(p);
@@ -857,7 +863,7 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
         }
         FrameType::PUSH_PROMISE => {
             need_stream(h)?;
-            let (rest, padding) = unpad(h, payload)?;
+            let (rest, padding) = unpad(h, payload, 4)?;
             let (promised, fragment) =
                 rest.split_first_chunk::<4>().ok_or_else(|| bad_length(h))?;
             let promised = StreamId::masked(u32::from_be_bytes(*promised));
@@ -996,7 +1002,8 @@ fn check(frame: &Frame<'_>, max_frame_size: u32) -> Result<(), FrameError> {
 ///
 /// The [`FrameError`] [`decode`] would report for the frame (a stream frame
 /// on stream 0, a payload over `max_frame_size`, a window increment of 0 or
-/// over 2^31 - 1, a stream that depends on itself). Nothing is written.
+/// over 2^31 - 1, a stream that depends on itself, a push that does not go
+/// from a client's stream to a server's). Nothing is written.
 ///
 /// # Examples
 ///
