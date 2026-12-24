@@ -1,12 +1,13 @@
 //! `straumr-fuzz TARGET SECONDS [SEED]`, or `replay TARGET FILE`.
 //!
-//! Parsers that take bytes from the network, beyond straumr-ws (which has
-//! its own package). The list of what to cover follows rama's
-//! `fuzz/fuzz_targets` (MIT OR Apache-2.0), mapped onto straumr's parsers;
-//! DER and X.509 have no rama target and are designed here. Every target must
+//! What takes bytes from the network, beyond straumr-ws (which has its own
+//! package): the parsers, and the encoder of replies. The list of parsers to
+//! cover follows rama's `fuzz/fuzz_targets` (MIT OR Apache-2.0), mapped onto
+//! straumr's; DER and X.509 have no rama target and are designed here. Every target must
 //! not panic on any input, and some check a property besides. The HTTP/1.1
-//! ones are in [`http1`].
+//! ones are in [`http1`], and the encoder's in [`gzip`].
 
+mod gzip;
 mod http1;
 mod pq;
 
@@ -513,6 +514,6 @@ const TARGETS: &[Target] = &[
 ];
 
 fn main() -> std::io::Result<()> {
-    let targets = [TARGETS, http1::TARGETS, pq::TARGETS].concat();
+    let targets = [TARGETS, http1::TARGETS, pq::TARGETS, gzip::TARGETS].concat();
     straumr_fuzz_engine::main_in(&targets, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
 }

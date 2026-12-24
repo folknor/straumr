@@ -1517,7 +1517,9 @@ dependencies = [
  "straumr-fuzz-engine",
  "straumr-http-core",
  "straumr-proxy",
+ "straumr-server",
  "straumr-tls",
+ "zlib-rs",
 ]
 
 [[package]]

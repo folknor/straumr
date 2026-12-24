@@ -135,7 +135,8 @@ limits.
   `straumr-sftp`.
 - **Fuzzing:** pure-Rust coverage-guided fuzzers live in `devtools/fuzz` (DER,
   X.509, CRL, OCSP, keys, PEM, TLS ClientHello, ML-DSA, P-384+ML-KEM-1024
-  shares, HTTP/1.1, HPACK, HTTP/2, proxy replies/URLs/bypass) and
+  shares, HTTP/1.1, HPACK, HTTP/2, proxy replies/URLs/bypass, and the gzip
+  encoder of replies, whose output `zlib-rs` has to decode) and
   `devtools/fuzz-ws` (WebSocket framing, handshakes, drivers, and differential
   fuzzing against `tungstenite`). They are run manually on demand.
 - **CPU dispatch and constant-time checks:** `straumr-tls` tests each primitive

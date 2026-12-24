@@ -65,8 +65,8 @@ ureq = { version = "3.6.0", default-features = false }
 url = "2.5.9"
 webpki-root-certs = "1.0.12"
 windows-sys = "0.101.0"
-# The other side of straumr-server's DEFLATE tests. Its default features would take
-# memory from the C library.
+# The other side of straumr-server's DEFLATE tests and straumr-fuzz's gzip target.
+# Its default features would take memory from the C library.
 zlib-rs = { version = "0.6.10", default-features = false, features = ["std"] }
 
 [workspace.package]
