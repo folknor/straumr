@@ -313,6 +313,49 @@ fn ask(stream: &mut TlsStream<Peer>) -> String {
 }
 
 #[test]
+fn custom_alpn_respects_membership_and_server_order() {
+    let id = identity();
+    let (h1, h2) = (b"http/1.1".to_vec(), b"h2".to_vec());
+    for (protocols, expected) in [
+        (vec![], &h1),
+        (vec![h1.clone()], &h1),
+        (vec![h1.clone(), h2.clone()], &h1),
+        (vec![h2.clone(), h1.clone()], &h2),
+    ] {
+        let allows_h2 = protocols.contains(&h2);
+        let config = ServerConfig::builder(ServerPolicy::public(), id.clone().into())
+            .alpn(protocols)
+            .build()
+            .unwrap();
+        for kind in APPS {
+            let server = start(kind, Acceptor::with_config(&config).unwrap(), TIME, 8);
+            let client = trust_under(only(TLSv1_3), &id).alpn(vec![h2.clone(), h1.clone()]);
+            let mut stream = connect(server.addr, client).unwrap();
+            assert_eq!(
+                stream.connection().alpn_selected(),
+                Some(expected.as_slice())
+            );
+            if expected == &h1 {
+                assert!(ask(&mut stream).contains("alpn=http/1.1"));
+            }
+            drop(stream);
+
+            let only_h2 = trust_under(only(TLSv1_3), &id).alpn(vec![h2.clone()]);
+            let opened = connect(server.addr, only_h2);
+            if allows_h2 {
+                assert_eq!(
+                    opened.unwrap().connection().alpn_selected(),
+                    Some(h2.as_slice())
+                );
+            } else {
+                assert!(opened.is_err());
+            }
+            server.finish();
+        }
+    }
+}
+
+#[test]
 fn versions_names_alpn_and_clean_close() {
     for kind in ALL {
         let id = identity();

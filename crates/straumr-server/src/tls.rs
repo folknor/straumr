@@ -341,15 +341,17 @@ impl Acceptor {
     }
 
     fn under(policy: ServerPolicy, identity: Identity) -> io::Result<Self> {
-        let config = ServerConfig::builder(policy, identity.0);
+        let config = ServerConfig::builder(policy, identity.0).alpn(vec![
+            crate::exchange::ALPN_H2.to_vec(),
+            straumr_tls::ALPN_HTTP_11.to_vec(),
+        ]);
         Self::with_config(&config.build().map_err(invalid)?)
     }
 
     /// Serve with a policy and settings of your own, such as `ClientAuth`. The identity is
     /// that of `config`. The ALPN protocols it names, best first, may be `h2` and
-    /// `http/1.1`, and if there are any, `http/1.1` is to be among them. Without
-    /// `h2` nobody speaks HTTP/2 here. It is not offered either where the driver has
-    /// none, whatever this says.
+    /// `http/1.1`. An empty list offers only `http/1.1`. A nonempty list must
+    /// include `http/1.1`. Only drivers that support HTTP/2 can select `h2`.
     ///
     /// The key can be in a device, behind a
     /// [`HandshakeSigner`](straumr_tls::tls::HandshakeSigner). While it signs, the handshake keeps to

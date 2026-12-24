@@ -149,7 +149,7 @@ pub(crate) const ALPN_H2: &[u8] = b"h2";
 pub(crate) fn listener_alpn(configured: &[Vec<u8>]) -> io::Result<Vec<Vec<u8>>> {
     use straumr_tls::ALPN_HTTP_11;
     if configured.is_empty() {
-        return Ok(vec![ALPN_H2.to_vec(), ALPN_HTTP_11.to_vec()]);
+        return Ok(vec![ALPN_HTTP_11.to_vec()]);
     }
     let refused = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     if configured.iter().any(|p| p != ALPN_HTTP_11 && p != ALPN_H2) {
