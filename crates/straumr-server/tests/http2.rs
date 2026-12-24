@@ -1884,3 +1884,33 @@ fn a_shared_window_stall_belongs_to_the_connection() {
         assert!(server.finish().is_empty());
     });
 }
+
+#[test]
+fn a_writer_panic_before_the_head_ends_only_its_stream() {
+    everywhere(|at| {
+        let mut app = app();
+        app.route(Method::GET, "/writer", BodyLimit(0), |_| async {
+            Reply::writer(ok(), Some(0), |_| panic!("empty writer"))
+        });
+        let server = start(at, app);
+        let mut client = server.client();
+        let stream = client.get("/writer");
+        let got = client.wait(stream);
+        assert_eq!(got.status, 0);
+        assert!(matches!(
+            got.reset,
+            Some(ResetCause::Peer(ErrorCode::INTERNAL_ERROR))
+        ));
+        assert!(matches!(
+            server.event(),
+            ListenerEvent::Panicked {
+                phase: Phase::Response,
+                ..
+            }
+        ));
+        let next = client.get("/");
+        assert_eq!(client.wait(next).status, 200);
+        drop(client);
+        server.finish();
+    });
+}

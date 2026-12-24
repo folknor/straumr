@@ -74,8 +74,8 @@ type Opening = Box<
         ) -> io::Result<Box<dyn blocking::Session>>
         + Send,
 >;
-/// Where a reply's body comes from. The blocking server runs the synchronous
-/// kinds on the connection's thread, the others move them off the task.
+/// Where a reply's body comes from. Only the blocking HTTP/1 driver runs
+/// synchronous sources on the connection's thread.
 pub(crate) enum Source {
     Async(Reader),
     Blocking(SyncReader),
@@ -190,7 +190,7 @@ impl Streamed {
     /// Have the worker check that a source declared empty is, which is done
     /// before the head and leaves the filters alone. The first byte settles
     /// it, so nothing may wait for a second. No head is out yet, so a panic
-    /// ends the connection as it would have in place.
+    /// ends the HTTP/1 connection or the individual HTTP/2 stream.
     pub(super) fn launch_empty(&mut self, admitted: sync::Admitted) {
         let nothing = Source::Held(Cow::Borrowed(&[]));
         self.source = Source::Async(match std::mem::replace(&mut self.source, nothing) {
@@ -469,7 +469,9 @@ impl Reply {
     /// field.
     ///
     /// On HTTP/2 they follow any body, but not a reply that is known to have
-    /// none: that ends with its head. HTTP/1.1 has room for them only behind a
+    /// none, which ends with its head. A buffered error kept after a failed
+    /// upload also loses its trailers, so it cannot fail after its head goes
+    /// out. HTTP/1.1 has room for trailers only behind a
     /// body of unknown length. Wherever they cannot go, and wherever a layer
     /// reads the body itself, the future is dropped. Nobody has to look at
     /// trailers, so they must not be the only place for what matters to a
@@ -571,7 +573,8 @@ impl Reply {
     /// far as was known when the reply came. The
     /// application's own answer stands if it is a buffered error, and any other
     /// reply has been replaced by the ordinary one for this failure. The
-    /// connection closes in either case.
+    /// HTTP/1 connection closes in either case. On HTTP/2 the other streams
+    /// continue.
     ///
     /// Content that a handler cannot use is no failed upload. That is in
     /// [`error`](Self::error) if the handler has returned it.
@@ -688,7 +691,8 @@ impl Reply {
         Self::stream(head, len, Chunks::new(stream))
     }
     /// Stream from a synchronous reader. [`blocking::Server`] reads it on the
-    /// connection's thread, other drivers on a thread pool.
+    /// connection's thread for HTTP/1. Both HTTP/2 servers and the Tokio
+    /// HTTP/1 driver use a worker from the thread pool.
     /// What a read gives goes out while the next one waits, but for the last
     /// bytes of a known length: they are held until EOF, as for a
     /// [`stream`](Self::stream). A thread pool joins small pieces that come
@@ -705,12 +709,14 @@ impl Reply {
     /// leave in blocks, or earlier with `flush`. If the closure fails, panics
     /// or writes another length than `len`, the client sees a cut-off body. One
     /// declared empty runs before the head, so the client gets a 500 instead,
-    /// or nothing after a panic, which always ends the connection.
+    /// or nothing after a panic. A panic ends the HTTP/1 connection or resets
+    /// just this stream on HTTP/2.
     /// HEAD requests never run it, unless a layer has asked for it with
     /// [`into_reader`](Self::into_reader), which always takes a thread.
     ///
-    /// On [`blocking::Server`] it runs on the connection's thread, compressed
-    /// or not. It gets a thread of its own on other drivers. Either way it
+    /// On [`blocking::Server`] with HTTP/1 it runs on the connection's thread,
+    /// compressed or not. On HTTP/2 and on the Tokio HTTP/1 driver it gets a
+    /// worker of its own. Either way it
     /// learns from a failing write that the
     /// peer has left, so write a heartbeat during quiet periods. That only
     /// helps if a [`BodyFilter`] around it lets something of it through. A
