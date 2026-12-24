@@ -44,7 +44,9 @@ limits.
   `straumr-http` does not read proxy settings on its own (pair with
   `straumr-proxy` when proxies are needed).
 - **`straumr-server`:** HTTP/1.1 server and optional web layer, whose servers
-  speak HTTP/2 as well. There is no server push and no extended `CONNECT`.
+  speak HTTP/2 as well. The web layer supports neither server push nor extended
+  `CONNECT`. The standalone HTTP/2 server engine in `straumr-http-core` can
+  enable extended `CONNECT` with `Config::new().connect_protocol(true)`.
 - **`straumr-ws`:** RFC 6455 WebSocket client and server. WebSocket extensions,
   including compression (`permessage-deflate`), are not implemented.
 - **`straumr-proxy`:** proxy discovery, `NO_PROXY` matching, HTTP `CONNECT`,
@@ -71,9 +73,8 @@ limits.
   [tls-trust.md](tls-trust.md)).
 - **HTTP parsing, redirects, and limits (`straumr-http-core`, `straumr-http`):**
   client and server share the same HTTP/1.1 grammar and framing rules so
-  smuggling shapes are rejected identically. HTTP/2 enforces default caps on
-  concurrent streams, header sizes, continuation frames, output buffering, and
-  rapid stream resets (`reset_budget`). Redirects default to `Redirect::Manual`;
+  smuggling shapes are rejected identically.
+  Redirects default to `Redirect::Manual`.
   `Redirect::Follow` refuses `https` to non-`https` downgrades, refuses
   cross-origin request bodies unless rewritten, and strips credentials and
   custom headers across origins (retaining only `Accept`, `Accept-Language`,
@@ -89,17 +90,6 @@ limits.
   length of a reply can give away a secret that is in it beside input an
   attacker chooses (BREACH), so such a route has to say
   `cache-control: no-transform`.
-  HTTP/2 is on by default in the web layer: its TLS listeners offer `h2` with
-  `Acceptor::new` and `Acceptor::private`, and with `Acceptor::with_config` only
-  if the ALPN list of the configuration names it. They select it on TLS 1.3 only.
-  On cleartext connections the server refuses an
-  HTTP/2 preface unless `Http2::prior_knowledge` is set, which vouches for
-  whoever connects. `Http2::limits` carries the caps named above. Requests whose
-  client has cancelled them count against the concurrent streams for as long as
-  their work goes on, synchronous code included, so resets cannot pile up work.
-  Only a task that the application starts by itself does not count, but for the
-  synchronous code of a route or layer that it calls. `App::max_workers` limits
-  the threads for that in any case.
   `Acceptor::private` applies the private TLS 1.3 profile. Unix socket binding
   refuses non-socket paths, including symlinks.
 - **WebSocket (`straumr-ws`):** `AcceptPolicy` rejects cross-origin requests by
@@ -122,6 +112,50 @@ limits.
   wipes its allocation with volatile writes on drop. `RemoteName::as_local`
   filters server-supplied filenames before local use. `Error::InvalidConfig`
   omits setting values.
+
+### HTTP/2 negotiation and limits
+
+The web listeners in `straumr-server` enable HTTP/2 by default. Set
+`web::Config::http2` to `None` to disable it. The blocking helper
+`web::serve_connection` always speaks HTTP/1.1.
+
+- **Built-in TLS listeners** select `h2` by ALPN only on TLS 1.3.
+  `Acceptor::new` and `Acceptor::private` prefer `h2` over `http/1.1`.
+  `Acceptor::with_config` follows the configured order. An empty list means
+  HTTP/1.1 only. A nonempty list must include `http/1.1` and may also include
+  `h2`.
+- **Cleartext and custom transports** such as streams returned by a `tcp_with`
+  hook require `Http2::prior_knowledge` to accept an HTTP/2 preface. This is
+  off by default. Enable it only for trusted peers or proxies. If the hook
+  handles TLS, the web server cannot check what it negotiated. Prior knowledge
+  never overrides the built-in TLS handshake.
+
+Both HTTP/2 engines limit incoming encoded header blocks, decoded header lists
+and the number of `CONTINUATION` frames per block. Other limits apply per
+connection.
+
+- **Concurrent streams** default to 100 on the web server. The pooled client
+  uses the lower of `ClientLimits::h2_streams` (32 by default) and the peer's
+  advertised limit.
+- **Reset protection** (`reset_budget`) ends the connection by default when
+  the count exceeds both 200 and four times the number of completed responses.
+  Both engines count resets they send for peer errors, except when the client
+  cancels after too many informational responses. Only the server counts
+  incoming resets before the response ends. The server engine counts its
+  automatic `431` replies as resets instead of completed responses.
+- **Output** is subject to a `max_output` budget when queuing body data.
+  Headers, control frames and empty end markers can still be queued when that
+  budget is full. The web server uses `Http2::limits` with three overrides.
+  It sets `max_output` to 128 KiB and disables `auto_release` and
+  `connect_protocol`.
+
+On the web server, a cancelled request keeps its stream slot while the server
+continues its work, including synchronous code that cannot be interrupted.
+Tasks spawned by the application do not reserve slots on their own. If such a
+task later calls a synchronous route or layer for the request, the request
+counts again while that code runs. This can temporarily put the connection
+over its limit. `App::max_workers` separately limits concurrent offloaded
+synchronous handlers, layers and body sources across the app.
 
 ## Testing and verification
 
