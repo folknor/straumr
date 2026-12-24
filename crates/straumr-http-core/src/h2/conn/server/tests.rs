@@ -1697,6 +1697,34 @@ fn test_extended_connect_is_off_by_default() {
 }
 
 #[test]
+fn connect_data_requires_a_successful_response() {
+    let plain: [(&[u8], &[u8]); 2] = [(b":method", b"CONNECT"), (b":authority", b"a.example:443")];
+    for fields in [&plain[..], &WS[..]] {
+        for status in [
+            None,
+            Some(crate::status::EARLY_HINTS),
+            Some(crate::status::FORBIDDEN),
+        ] {
+            let (mut conn, _) = open(Config::new().connect_protocol(true));
+            let mut c = Client::bare();
+            let events = run(&mut conn, &c.headers(1, fields, false).take());
+            assert!(matches!(events.as_slice(), [Ev::Request { .. }]));
+            if let Some(status) = status {
+                let _ = conn.send_headers(sid(1), status, &[], false).unwrap();
+            }
+            assert_eq!(
+                run(&mut conn, &c.data(1, b"pending", true).take()),
+                [Ev::Reset {
+                    stream: 1,
+                    cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+                    unprocessed: false,
+                }]
+            );
+        }
+    }
+}
+
+#[test]
 fn a_tunnel_can_end_in_just_the_sending_direction() {
     let (mut conn, mut reader) = open(Config::new());
     let plain: [(&[u8], &[u8]); 2] = [(b":method", b"CONNECT"), (b":authority", b"a.example:443")];

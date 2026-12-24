@@ -52,7 +52,8 @@ impl Scheme {
 pub(crate) struct Mapped {
     pub(crate) head: OwnedRequestHead,
     pub(crate) scheme: Option<Scheme>,
-    pub(crate) content_length: Option<u64>,
+    /// Request DATA length until a successful CONNECT opens a tunnel.
+    pub(crate) request_length: Option<u64>,
     /// Original wire method, before mapping extended CONNECT to GET.
     pub(crate) method: Kind,
     /// An extended `CONNECT`'s `:protocol` (RFC 8441).
@@ -309,7 +310,7 @@ pub(crate) fn map_request(
     Ok(Mapped {
         head,
         scheme,
-        content_length,
+        request_length: if tunnel { Some(0) } else { content_length },
         method: if extended_connect {
             Kind::Connect
         } else {
@@ -519,7 +520,7 @@ mod tests {
         assert_eq!(m.head.view().framing(), crate::BodyFraming::Chunked);
         let m = map(&with(&[(b"content-length", b"5")]), false).unwrap();
         assert_eq!(m.head.view().framing(), crate::BodyFraming::Length(5));
-        assert_eq!(m.content_length, Some(5));
+        assert_eq!(m.request_length, Some(5));
         assert_eq!(
             map(&with(&[(b"content-length", b"5")]), true).err(),
             Some(Malformed::ContentLength)

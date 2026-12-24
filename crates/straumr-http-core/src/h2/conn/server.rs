@@ -169,7 +169,7 @@ impl Connection<Server> {
                 return Ok(Step::Nothing);
             }
         };
-        s.request_length = mapped.content_length;
+        s.request_length = mapped.request_length;
         s.method = mapped.method;
         s.role.protocol = mapped.protocol;
         s.role.priority = pending.unwrap_or_else(|| self.field_priority());
