@@ -90,11 +90,11 @@ impl Origin {
             .any(|c| c.route == *route && c.protocol == Protocol::Http1)
     }
 
-    fn reserve(&self, route: &RouteKey) -> Option<Reservation> {
+    fn reserve(&self, route: &RouteKey, now: Instant) -> Option<Reservation> {
         self.connections
             .iter()
             .filter(|c| c.route == *route)
-            .find_map(|c| c.entry.reserve())
+            .find_map(|c| c.entry.reserve_at(now, None))
     }
 
     fn dialing(&self) -> usize {
@@ -243,6 +243,7 @@ impl Pool {
         key: &'a Arc<url::Origin>,
         partition: RoutePartition,
         home: &'a Home,
+        now: Instant,
         evicted: &mut bool,
     ) -> Result<Entered<'a>> {
         let mut origins = self.lock()?;
@@ -266,7 +267,7 @@ impl Pool {
         origin.prune();
         // A place can have come free since somebody had to dial for want of one.
         // Whoever can have it neither waits for that dial nor shares its failure.
-        if let Some(reservation) = origin.reserve(&route) {
+        if let Some(reservation) = origin.reserve(&route, now) {
             return Ok(Entered::Ahead(Checkout::Reused(reservation)));
         }
         let guard = if self.shares_dials && !fell_back {
@@ -278,14 +279,20 @@ impl Pool {
         } else {
             None
         };
-        self.take(key, route, home, guard, origins)
+        self.take(key, route, home, guard, now, origins)
             .map(Entered::Ahead)
     }
 
     /// Keep the original place in the gate queue while watching matching
     /// connections. A wake promises nothing: another checkout may win it.
-    async fn available(&self, key: &Arc<url::Origin>, route: &RouteKey) -> Result<Reservation> {
+    async fn available(
+        &self,
+        key: &Arc<url::Origin>,
+        route: &RouteKey,
+        clock: &dyn Clock,
+    ) -> Result<Reservation> {
         loop {
+            let now = clock.now();
             let watch = self.lock()?.get_mut(key).map(|origin| {
                 if origin.change.as_ref().is_some_and(|(tx, _)| tx.is_closed()) {
                     origin.change = None;
@@ -297,7 +304,7 @@ impl Pool {
                     .connections
                     .iter()
                     .filter(|c| c.route == *route)
-                    .find_map(|c| c.entry.reserve_or_watch(tx));
+                    .find_map(|c| c.entry.reserve_at(now, Some(tx)));
                 // Keep both ends alive while registered. Eviction under
                 // the pool lock must never close a channel and run a waker.
                 (place, tx.clone(), rx.clone())
@@ -325,11 +332,12 @@ impl Pool {
         let timeout = || Error::timeout(ConnectStage::Pool, deadline.end());
         // The clock is the caller's own code, so it is not asked with the
         // lock held.
-        if deadline.expired() {
+        let now = deadline.clock().now();
+        if deadline.end().passed(now) {
             return Err(timeout());
         }
         let mut evicted = false;
-        let entered = self.enter(key, partition, home, &mut evicted);
+        let entered = self.enter(key, partition, home, now, &mut evicted);
         if evicted {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpOriginsEvicted {
                 count: 1
@@ -344,24 +352,29 @@ impl Pool {
                 }
                 let wait = futures_lite::future::or(
                     async { Ok(Ready::Dial(gate.lock_arc().await)) },
-                    async { self.available(key, &route).await.map(Ready::Place) },
+                    async {
+                        self.available(key, &route, deadline.clock().as_ref())
+                            .await
+                            .map(Ready::Place)
+                    },
                 );
                 let guard = match deadline.race(wait, timeout()).await? {
                     Ready::Dial(guard) => guard,
                     Ready::Place(place) => return Ok(Checkout::Reused(place)),
                 };
+                let now = deadline.clock().now();
                 if let Some(error) = guard.clone() {
                     drop(guard);
                     // As in `enter`: that dial may not be needed any more. Nothing
                     // pins the origin behind a failed gate, so it can be gone.
-                    let reused = self.lock()?.get(key).and_then(|o| o.reserve(&route));
+                    let reused = self.lock()?.get(key).and_then(|o| o.reserve(&route, now));
                     if let Some(reservation) = reused {
                         return Ok(Checkout::Reused(reservation));
                     }
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailureReused);
                     return Err(error);
                 }
-                self.take(key, route, home, Some(guard), self.lock()?)?
+                self.take(key, route, home, Some(guard), now, self.lock()?)?
             }
         };
         if let Checkout::Dial(ticket) = &checkout
@@ -386,12 +399,13 @@ impl Pool {
         route: RouteKey,
         home: &'a Home,
         guard: Option<Guard>,
+        now: Instant,
         mut origins: MutexGuard<'_, Origins>,
     ) -> Result<Checkout<'a>> {
         let origin = origins.get_mut(key).ok_or_else(Error::invariant)?;
         let fell_back = origin.fell_back(&route);
         origin.prune();
-        if let Some(reservation) = origin.reserve(&route) {
+        if let Some(reservation) = origin.reserve(&route, now) {
             return Ok(Checkout::Reused(reservation));
         }
         if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
@@ -444,6 +458,37 @@ mod tests {
     }
     fn deadline() -> Cutoff {
         Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(1))
+    }
+
+    #[tokio::test]
+    async fn checkout_observes_idle_expiry_before_the_pump_runs() {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+
+        let cfg = Config {
+            max_connections_per_host: 1,
+            ..Config::default()
+        };
+        let timeout = cfg.idle_pool.unwrap().timeout.get();
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let clock = straumr_test_support::HandClock::new();
+        let end = Cutoff::after(clock.handle(), Duration::MAX);
+        let checkout = || pool.checkout(&a, Shared, &home, &end);
+        let Checkout::Dial(ticket) = checkout().await.unwrap() else {
+            panic!()
+        };
+        let (io, _peer) = tokio::io::duplex(4096);
+        let transport = Transport::origin(io.compat(), Protocol::Http1);
+        drop(
+            ticket
+                .connected(transport, &settings(&cfg), end.clock())
+                .unwrap(),
+        );
+        tokio::task::yield_now().await;
+        assert!(clock.waits(timeout));
+        clock.slip(timeout);
+        assert!(matches!(checkout().await, Ok(Checkout::Dial(_))));
     }
 
     #[tokio::test(start_paused = true)]
@@ -992,7 +1037,7 @@ mod tests {
                         return false;
                     }
                     let home = home();
-                    let entered = self.pool.enter(&self.key, Shared, &home, &mut false);
+                    let entered = self.pool.enter(&self.key, Shared, &home, Instant::now(), &mut false);
                     matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.slot.granted())
                 });
             }

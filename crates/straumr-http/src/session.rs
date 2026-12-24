@@ -25,7 +25,7 @@ mod slots;
 
 pub(crate) use home::{Home, HomeId};
 
-use pipe::{Bin, Capacity, Ending, Expiry, IdleSince, Job, Line, Next};
+use pipe::{Bin, Capacity, Ending, Expiry, Job, Line, Next};
 pub(crate) use pipe::{Entry, Head, Progress, Reservation};
 pub(crate) use slots::{Slot, Slots};
 
@@ -80,10 +80,10 @@ mod pipe {
         /// Places that need the wire. A complete body still waiting for its
         /// reader does not.
         leases: usize,
-        /// Reservations ever made, wrapping. An idle period is known by the
-        /// count it began at, so one that ended and began again between two
-        /// looks is not taken for the first.
-        made: u64,
+        /// Set when the pump observes an idle wire. The next reservation
+        /// checks and clears it under this same lock, even if the timer
+        /// has fired but the pump has yet to run.
+        idle_end: Option<Deadline>,
         /// The connection failed before any request began on it, and the pump
         /// still looks whether the peer said why. Requests wait for that.
         settling: bool,
@@ -144,12 +144,6 @@ mod pipe {
         fn idle(&self) -> bool {
             self.state == ConnState::Open && self.used == 0
         }
-    }
-
-    /// When the pump saw the wire fall idle, and at which reservation count.
-    pub(super) struct IdleSince {
-        at: Instant,
-        made: u64,
     }
 
     /// The answer to whether an idle connection's time is up.
@@ -310,24 +304,14 @@ mod pipe {
         /// Retire the connection if nobody has leased it for `timeout`. The
         /// time runs from when the pump first saw it idle, which the wake of
         /// the last lease asks it to do at once.
-        pub(super) fn expire(
-            &self,
-            since: &mut Option<IdleSince>,
-            now: Instant,
-            timeout: Duration,
-        ) -> Expiry {
+        pub(super) fn expire(&self, now: Instant, timeout: Duration) -> Expiry {
             let mut shared = self.lock();
             if shared.leases != 0 {
-                *since = None;
                 return Expiry::Leased;
             }
-            let made = shared.made;
-            let idle = match since.take() {
-                Some(idle) if idle.made == made => idle,
-                _ => IdleSince { at: now, made },
-            };
-            let end = Deadline::after(idle.at, timeout);
-            *since = Some(idle);
+            let end = *shared
+                .idle_end
+                .get_or_insert_with(|| Deadline::after(now, timeout));
             if !end.passed(now) {
                 return Expiry::At(end);
             }
@@ -561,17 +545,26 @@ mod pipe {
             let shared = self.cap.lock();
             !shared.idle() && !shared.leaving()
         }
+        #[cfg(test)]
         pub fn reserve(&self) -> Option<Reservation> {
-            let mut shared = self.cap.lock();
-            shared.available().then(|| self.place(&mut shared))
+            self.reserve_at(Instant::now(), None)
         }
         /// Check and subscribe under the same lock that frees a place.
-        pub fn reserve_or_watch(&self, change: &Sender<()>) -> Option<Reservation> {
+        pub fn reserve_at(&self, now: Instant, change: Option<&Sender<()>>) -> Option<Reservation> {
             let mut shared = self.cap.lock();
+            if shared.state != ConnState::Open {
+                return None;
+            }
+            if shared.idle_end.is_some_and(|end| end.passed(now)) {
+                shared.drain(Retirement::IdleTimeout);
+                drop(shared);
+                self.cap.wake.wake();
+                return None;
+            }
             if shared.available() {
                 return Some(self.place(&mut shared));
             }
-            if shared.state == ConnState::Open {
+            if let Some(change) = change {
                 shared.room = Some(change.clone());
             }
             None
@@ -580,7 +573,7 @@ mod pipe {
             shared.leave_idle();
             shared.used += 1;
             shared.leases += 1;
-            shared.made = shared.made.wrapping_add(1);
+            shared.idle_end = None;
             Reservation {
                 hold: Hold(Arc::new(Place {
                     cap: self.capacity(),
@@ -1322,7 +1315,6 @@ struct Session<E: Engine> {
     active: BTreeMap<E::Key, Exchange<E::Upload>>,
     cfg: Arc<Settings>,
     cap: Arc<Capacity>,
-    idle_since: Option<IdleSince>,
     turn: Option<E::Key>,
     /// A request has begun here before.
     served: bool,
@@ -1347,7 +1339,6 @@ impl<E: Engine> Session<E> {
             active: BTreeMap::new(),
             cfg,
             cap,
-            idle_since: None,
             turn: None,
             served: false,
             departed: Vec::new(),
@@ -1590,10 +1581,7 @@ impl<E: Engine> Session<E> {
                 return Ok(None);
             }
             if let Some(pool) = self.cfg.idle_pool {
-                match self
-                    .cap
-                    .expire(&mut self.idle_since, now, pool.timeout.get())
-                {
+                match self.cap.expire(now, pool.timeout.get()) {
                     // Its job is on the way, or its drop wakes the pump.
                     Expiry::Leased => {}
                     Expiry::At(end) => next = next.min(end),
@@ -2870,7 +2858,7 @@ mod tests {
         assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
 
         // Reserved and dropped between two looks: a new idle period.
-        drop(entry.reserve().unwrap());
+        drop(entry.reserve_at(idle + step, None).unwrap());
         let idle = idle + step;
         assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
         assert_eq!(s.tick(idle + step).unwrap(), until(idle + timeout));
@@ -2878,7 +2866,9 @@ mod tests {
         // The time is up just as a caller has the connection, and still when
         // its request is queued. The request is served.
         let late = idle + timeout;
-        let reservation = entry.reserve().unwrap();
+        let reservation = entry
+            .reserve_at(late - Duration::from_nanos(1), None)
+            .unwrap();
         assert_eq!(s.tick(late).unwrap(), never);
         let mut send = std::pin::pin!(reservation.start(
             Request::get("http://example.test/").unwrap(),
