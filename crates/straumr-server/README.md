@@ -220,15 +220,19 @@ certificates or custom policies. Handlers read negotiated TLS details from
 
 ## HTTP/2 and gRPC
 
-By default both web servers speak HTTP/2 with every client that asks for it in a
-TLS 1.3 handshake, and HTTP/1.1 with the others. With `Acceptor::with_config`,
-HTTP/2 is there only if the ALPN list of the configuration names `h2`: list `h2`
-and `http/1.1`, the preferred one first. An empty list, which is what a
-`ServerConfig` has unless you set one, offers only `http/1.1`, and a list without
-`http/1.1` is refused. Handlers are the same for both versions. Set
-`Config::http2` to `None` to turn it off, or change its `limits`, such as the
-number of requests that one connection may have at a time. Behind a proxy that
-speaks cleartext HTTP/2 to the server, turn on `Http2::prior_knowledge`.
+By default both web servers prefer `h2` over `http/1.1` in TLS 1.3. On TLS 1.2
+they offer only `http/1.1`. A client that omits ALPN gets HTTP/1.1. If it sends
+an ALPN list, the handshake needs a common protocol. For example, a client
+offering only `h2` cannot connect over TLS 1.2.
+
+With `Acceptor::with_config`, list the protocols in server preference order.
+An empty list (the `ServerConfig` default) offers only `http/1.1`. A nonempty
+list must include `http/1.1` and may also include `h2`.
+
+Both versions use the same routes, middleware and handlers. Set `Config::http2`
+to `None` to disable HTTP/2, or change its `limits`, such as the number of
+concurrent requests per connection. Behind a proxy that speaks cleartext
+HTTP/2 to the server, turn on `Http2::prior_knowledge`.
 
 On HTTP/2 a handler can read on in the request while its reply is being sent, and
 `Reply::trailers` says how it went behind the last byte. That is what a gRPC

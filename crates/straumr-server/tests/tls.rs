@@ -407,6 +407,14 @@ fn versions_names_alpn_and_clean_close() {
             assert!(s.connection().received_close_notify());
             assert!(rest.ends_with(&want), "{rest}");
         }
+        // Without a common protocol there is no HTTP/1.1 fallback.
+        let client = trust_under(only(TLSv1_2), &id).alpn(vec![h2]);
+        let error = connect(server.addr, client).err().unwrap();
+        assert_eq!(
+            straumr_tls::tls::Error::of(&error).and_then(straumr_tls::tls::Error::peer_alert),
+            Some(straumr_tls::tls::AlertDescription::NoApplicationProtocol),
+            "{kind:?}: {error:?}"
+        );
         server.finish();
     }
 }
