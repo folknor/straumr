@@ -39,7 +39,7 @@ or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off;
 | `idle_timeout` | 30 s | Time without progress during a request upload or response body (bytes sent, received, or released by the body reader). Waiting only for the final head uses `head_timeout`. |
 | `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `Request::timeout`. |
 | `continue_timeout` | 1 s | Wait for `100 Continue` when `Request::expect_continue` is set before sending the request body anyway. |
-| `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 keepalive PING cadence and reply limit (`ErrorKind::PingTimeout`). Set `ping_interval` to `None` or `Duration::MAX` to disable. |
+| `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). Set `ping_interval` to `None` or `Duration::MAX` to disable. |
 | `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. Set `idle_pool` to `None` to disable reuse. |
 | `tcp_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (not on `Config::clock`). `None` or `Duration::MAX` keeps the OS default. |
 | `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent direct address attempt. |
@@ -71,8 +71,8 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
 | `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
 | `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (blocking) / 60 s, 90 s (Tokio `web`) | OS TCP keepalive idle time and Linux `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
-| `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts. |
-| `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while no request is open and no reply waits to be taken. |
+| `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts. A block that is late ends the connection, and the requests that are open on it. |
+| `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
 | `Admission::handshake_timeout` | 10 s | TLS handshake (or Tokio accept hook), starting once the connection has its slot. |
 | `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Duration::MAX` evicts only idle connections. |
@@ -261,9 +261,10 @@ ends it.
 After these times the server closes the connection without an answer, and what the
 client has not read by then can be lost:
 
-- at a stop, and after the client's own `GOAWAY`: `linger_timeout`. If a reply is
-  still unconfirmed, `write_timeout` from when the connection became idle, if that is
-  later. `drain_timeout` ends it all at a stop.
+- at a stop, after the client's own `GOAWAY`, and after the one request that a
+  connection takes with `ExchangeConfig::keep_alive` off: `linger_timeout`. If a
+  reply is still unconfirmed, `write_timeout` from when the connection became idle, if
+  that is later. `drain_timeout` ends it all at a stop.
 - if another peer needs the place, or no request came in time: `linger_timeout` from
   when the connection became idle. One that has been idle for longer, or has
   confirmed its last reply, is closed at once. That no request came in time is

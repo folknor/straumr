@@ -964,24 +964,40 @@ fn h2_a_431_during_a_stop_has_the_time_of_a_reply() {
 
 #[test]
 fn h2_an_idle_head_timeout_does_not_wait_for_room_for_goaway() {
-    let app = App::default();
+    let mut app = App::default();
+    let endless = |_| std::future::pending::<Response>();
+    app.route(Method::GET, "/", BodyLimit(0), endless);
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
     cfg.transport.write_timeout = Duration::MAX;
-    let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut link = crate::web::drive::memory_link();
-    let client = ClientConn::new(crate::h2::conn::Config::default());
-    answer(&mut conn, &mut link, client.output());
-    assert!(conn.engine.output().is_empty());
+    // The work on a request that its client has cancelled may still go on.
+    for works in [false, true] {
+        let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut link = crate::web::drive::memory_link();
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        let mut short = 0;
+        if works {
+            let stream = client.send_request(&parts(Method::GET), true).unwrap();
+            client.reset(stream, ErrorCode::CANCEL);
+            client.send_request(&parts(Method::GET), true).unwrap();
+            short = 1;
+        }
+        let wire = client.output();
+        answer(&mut conn, &mut link, &wire[..wire.len() - short]);
+        assert!(conn.engine.output().is_empty());
+        let mut stuck = Stuck(link, false);
+        let waits = conn.poll(&mut cx, |c, cx| c.turn(&mut stuck, cx));
+        assert!(waits.is_pending());
+        assert_eq!(conn.idle.is_none(), works);
 
-    later(cfg.exchange.head_timeouts.head);
-    let mut stuck = Stuck(link, false);
-    assert!(matches!(
-        conn.poll(&mut cx, |c, cx| c.turn(&mut stuck, cx)),
-        Poll::Ready(Over { result: Ok(()), .. })
-    ));
-    assert!(!conn.engine.output().is_empty());
+        later(cfg.exchange.head_timeouts.head);
+        assert!(matches!(
+            conn.poll(&mut cx, |c, cx| c.turn(&mut stuck, cx)),
+            Poll::Ready(Over { result: Ok(()), .. })
+        ));
+        assert!(!conn.engine.output().is_empty());
+    }
 }
 
 #[test]
