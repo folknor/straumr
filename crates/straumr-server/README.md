@@ -38,7 +38,7 @@ fn main() -> std::io::Result<()> {
         }
         Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| match body {
             Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
-            // 400, 408 or 413, as it was.
+            // Preserve the status of the body error.
             Err(error) => Response::new(error.status()),
         })
     })?;
@@ -100,9 +100,12 @@ fn main() -> io::Result<()> {
 ```
 
 - **Handlers and errors:** Handlers and middleware return `Response`, `Reply`,
-  or a `Result` with `io::Error` or `BodyError`. Application I/O errors become
-  500; request body failures become the matching 4xx. Middleware can inspect
-  failures with `Reply::error()`.
+  or a `Result` with `io::Error` or `BodyError`. A returned `BodyError` uses
+  `BodyError::status()`, even when passed through `io::Error`. For example,
+  an oversized upload gives 413, an unavailable body gives 500, and failure
+  to start an upload thread gives 503. Ordinary application I/O errors give
+  500. Middleware can inspect returned errors with `Reply::error()` and
+  upload failures with `Reply::upload_failure()`.
 - **Listeners:** Add as many listeners as needed with `tcp`, `tls`, `unix`, and
   `bind_unix`. They share admission and shutdown (`shutdown()` drains within
   `drain_timeout`; `abort()` stops immediately). `request.info.listener`
@@ -259,8 +262,14 @@ app.route(Method::POST, "/echo.Echo/Talk", BodyLimit(1 << 30), |req| async move 
 });
 ```
 
-A stop tells the clients and lets their requests finish. There are no upgrades on
-HTTP/2: a WebSocket client uses HTTP/1.1, on the same listener.
+This example needs HTTP/2. On HTTP/1.1 the request body closes when the
+app returns its reply. On HTTP/2, a read error in the example cuts the
+stream short and the client gets no success trailer. A reply known to have
+zero length ends with its headers, so it cannot send trailers.
+
+Graceful shutdown tells HTTP/2 clients to stop sending new requests and gives
+existing requests up to the drain timeout to finish. There are no upgrades on
+HTTP/2. A WebSocket client uses HTTP/1.1 on the same listener.
 
 ## WebSocket
 

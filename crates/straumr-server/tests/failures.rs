@@ -206,6 +206,25 @@ fn sized(path: &str, body: &str) -> Vec<u8> {
 }
 
 #[test]
+fn returned_body_errors_keep_their_status_through_io() {
+    let thread = BodyError::NoThread(Arc::new(io::Error::other("no thread")));
+    for (error, status) in [
+        (BodyError::TooLarge, 413),
+        (BodyError::Unavailable, 500),
+        (thread, 503),
+    ] {
+        let wrapped = io::Error::from(error.clone());
+        for reply in [Reply::from(error), Reply::from(wrapped)] {
+            assert_eq!(reply.response().status(), status);
+            assert_eq!(
+                BodyError::of(reply.error().unwrap()).unwrap().status(),
+                status
+            );
+        }
+    }
+}
+
+#[test]
 fn a_body_gives_the_status_that_says_whose_fault_it_was() {
     const PART: &str = "--b\r\nContent-Disposition: form-data; name=n\r\n\r\n";
     const QUOTED: &str = "secret";
