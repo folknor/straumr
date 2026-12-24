@@ -887,13 +887,20 @@ impl Drop for Running {
     }
 }
 
-/// A cancelled listener drops its JoinSet. Synchronous work can outlive
-/// those tasks and still needs the same stop signal as on normal shutdown.
-struct StopOnDrop<'a>(&'a watch::Sender<bool>);
+/// Cancellation ends admission just like a normal stop. Account for every
+/// waiting socket and signal even workers that outlive the JoinSet.
+struct StopOnDrop<'a, S> {
+    server: &'a Server,
+    stop: &'a watch::Sender<bool>,
+    pending: AdmissionQueue<(S, Peer, usize, u64, Instant)>,
+}
 
-impl Drop for StopOnDrop<'_> {
+impl<S> Drop for StopOnDrop<'_, S> {
     fn drop(&mut self) {
-        self.0.send_replace(true);
+        for (_, peer, listener, id, _) in self.pending.drain() {
+            self.server.reject(id, peer, listener);
+        }
+        self.stop.send_replace(true);
     }
 }
 
@@ -1159,7 +1166,6 @@ impl Server {
         let cut = Arc::new(OnceLock::new());
         let limit = self.admission.max_connections;
         let (stop, _) = watch::channel(false);
-        let signal = StopOnDrop(&stop);
         let pressure = Arc::new(Pressure::default());
         pressure.lock().grace = self.admission.head_grace;
         // This loop alone gives places away. Others only make room.
@@ -1168,8 +1174,12 @@ impl Server {
         let threads = Threads::new(self.worker_idle_timeout);
         let mut id = 0u64;
         tokio::pin!(shutdown);
-        let mut pending =
-            AdmissionQueue::new(self.admission, self.config.transport.connection_timeout);
+        let mut signal = StopOnDrop {
+            server: &self,
+            stop: &stop,
+            pending: AdmissionQueue::new(self.admission, self.config.transport.connection_timeout),
+        };
+        let pending = &mut signal.pending;
         let mut retries = vec![AcceptBackoff::default(); listeners.len()];
         let mut cursor = 0;
         let clock = self.config.transport.clocks.monotonic;
@@ -1345,9 +1355,6 @@ impl Server {
         // whom nobody will ever answer, and a successor cannot have the
         // address.
         drop(listeners);
-        for (_, peer, listener, id, _) in pending.drain() {
-            self.reject(id, peer, listener);
-        }
         drop(signal);
         report!(Diagnostic::ServerStopping { forced: false });
         let drained = Deadline::after(clock(), self.admission.drain_timeout);

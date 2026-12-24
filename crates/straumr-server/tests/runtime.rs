@@ -1881,3 +1881,38 @@ async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_the_listener_reports_queued_rejections() {
+    use straumr_server::ListenerEvent;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, events) = std::sync::mpsc::sync_channel(4);
+    let mut server = Server::new(App::default()).with_events(tx);
+    server.admission.max_connections = 1;
+    server.admission.max_pending = 1;
+    server.admission.head_grace = Duration::MAX;
+    server.admission.admission_timeout = Duration::MAX;
+    let stats = server.admission_stats();
+    let serving = tokio::spawn(server.tcp(listener, std::future::pending()));
+    let _busy = TcpStream::connect(addr).await.unwrap();
+    let _queued = TcpStream::connect(addr).await.unwrap();
+    let _overflow = TcpStream::connect(addr).await.unwrap();
+    // The overflow rejection proves that the queue is full.
+    timeout(LONG, async {
+        while stats.rejected() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+    assert_eq!(stats.rejected(), 2);
+    for (id, total) in [(3, 1), (2, 2)] {
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ListenerEvent::Rejected { id: seen, total: count, .. } if (seen, count) == (id, total)
+        ));
+    }
+}
