@@ -85,6 +85,10 @@ limits.
   concurrent connections, 16 queued, 10 s handshake timeout, 5 s admission
   timeout, 2 s head grace, 30 s drain timeout by default), and routes declare a
   `BodyLimit`. CORS is off by default (`permissive_cors` is opt-in).
+  Compression is too. Once an app has turned it on with `App::compress`, the
+  length of a reply can give away a secret that is in it beside input an
+  attacker chooses (BREACH), so such a route has to say
+  `cache-control: no-transform`.
   `Acceptor::private` applies the private TLS 1.3 profile. Unix socket binding
   refuses non-socket paths, including symlinks.
 - **WebSocket (`straumr-ws`):** `AcceptPolicy` rejects cross-origin requests by

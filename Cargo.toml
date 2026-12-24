@@ -21,6 +21,7 @@ base64 = "0.23.1"
 blocking = "1.7.0"
 boa_engine = { version = "0.22.0", default-features = false }
 bytes = "1.12.2"
+crc32fast = { version = "1.5.6", default-features = false, features = ["std"] }
 futures-core = { version = "0.3.34", default-features = false }
 futures-io = "0.3.34"
 futures-lite = "2.7.0"
@@ -64,6 +65,9 @@ ureq = { version = "3.6.0", default-features = false }
 url = "2.5.9"
 webpki-root-certs = "1.0.12"
 windows-sys = "0.101.0"
+# The other side of straumr-server's DEFLATE tests. Its default features would take
+# memory from the C library.
+zlib-rs = { version = "0.6.10", default-features = false, features = ["std"] }
 
 [workspace.package]
 version = "0.0.1"

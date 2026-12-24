@@ -3,7 +3,7 @@
 # http-send and http-idle drive straumr_http::BlockingClient against a loopback peer the
 # instrument starts as a process of its own, so every count they report is
 # the client's. http-reply runs the web server and a plain client in the
-# instrument. What each measures and how to read it is in its script's
+# instrument, and http-compress an application without a connection. What each measures and how to read it is in its script's
 # header comment.
 
 [bench.http-send]
@@ -59,3 +59,22 @@ params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = 
 params.reply = { choices = ["buffered", "reader", "writer", "pieces", "chunked-pieces", "flushes"], default = "buffered", help = "buffered, reader (sized), writer (chunked): two bytes; pieces, chunked-pieces: 64 KiB from a reader that gives 64 bytes a read; flushes: 64 KiB from a writer that flushes every 64 bytes" }
 params.depth = { integer = "u32", min = 1, max = 64, default = "1", help = "requests sent at a time" }
 params.requests = { integer = "u64", min = 1, default = "20000", help = "requests in the window; enough for the 64 KiB kinds, take 500000 or so for the others" }
+
+[data.fixtures.json.roads]
+file = "devtools/bench/fixtures/json/roads.json"
+
+[bench.http-compress]
+script_file = "../benches/http/http-compress.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Compress one large JSON reply after another in the web layer, without a connection"
+version = 1
+date = 2026-12-24
+changelog = [
+  { version = 1, date = 2026-12-24, note = "First version" },
+]
+params.coding = { choices = ["gzip", "zstd"], default = "gzip", help = "what the client accepts" }
+params.body = { from = "data.fixtures.json", default = "roads", help = "the body: a MiB of made-up map data" }
+params.requests = { integer = "u64", min = 1, default = "5000", help = "requests in the window (2 to 3 ms each in calibration)" }

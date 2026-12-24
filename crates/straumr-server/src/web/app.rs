@@ -83,6 +83,8 @@ pub struct App {
     pub(super) routes: Router<RouteEntry>,
     pub(super) layers: Vec<Layer>,
     cors: bool,
+    #[cfg(feature = "compression")]
+    pub(super) compression: Option<super::Compression>,
     pub(super) workers: Arc<sync::Workers>,
 }
 impl App {
@@ -171,6 +173,12 @@ impl App {
     pub(super) async fn serve(&self, mut req: Request, leave: sync::Leave) -> Reply {
         let head = req.head.view();
         let refusal = crate::exchange::expectation_refusal(&head, req.route_unknown_expectations);
+        // The head goes to the layers.
+        #[cfg(feature = "compression")]
+        let compression = self
+            .compression
+            .as_ref()
+            .map(|options| (super::coding::Preferences::of(&head), options));
         let upload = Arc::clone(&req.body.state);
         if refusal.is_none()
             && self.cors
@@ -217,6 +225,11 @@ impl App {
         let reply = match reply.settled(upload) {
             Ok(reply) => reply,
             Err(task) => task.await,
+        };
+        #[cfg(feature = "compression")]
+        let reply = match compression {
+            Some((accepts, options)) => reply.compress_for(accepts, options),
+            None => reply,
         };
         self.decorate(reply)
     }

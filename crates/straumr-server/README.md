@@ -108,9 +108,16 @@ fn main() -> io::Result<()> {
   `Reply::chunks`, `Reply::reader`, or `Reply::writer`, and server-sent events
   with `Reply::events`, `Reply::sse`, or `Reply::sse_chunks` (async event
   streams send automatic heartbeats configured by `Config::heartbeat` and
-  `Config::silence`). Transform bodies with `Reply::filter_body` and
-  `Reply::compress`. Set `Config::on_disconnect` to end quiet replies or pending
+  `Config::silence`). Transform bodies with `Reply::filter_body`. Set `Config::on_disconnect` to end quiet replies or pending
   requests when a client disconnects.
+- **Compression:** `App::compress` sends the replies of an app with gzip or
+  zstd, `Reply::compress` a single one. `Compression` has a minimum length and
+  the media types that are worth it, by default all but images other than SVG,
+  audio, video and what is compressed already. A reply with
+  `cache-control: no-transform`, an `etag` or a `content-encoding` stays as it
+  is. Say `no-transform` on live streams, and on pages that have a secret beside
+  something reflected from the request. For another encoder there are
+  `Reply::filter_body` and `web::coding::ranked`.
 
 ### Without a connection
 

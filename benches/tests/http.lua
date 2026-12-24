@@ -201,3 +201,38 @@ test("http-reply wants the chunks of a chunked kind", function()
         assert(r.outcome == case[2], r.outcome)
     end
 end)
+
+local function compressed(requests, coding)
+    return block({
+        "setup_ms=5.0", "window_ms=12000.5", "teardown_ms=0.5", "coding=" .. coding,
+        "requests=" .. requests, "body_bytes=1049331", "compressed_bytes=263734",
+        "mb_per_s=437.2",
+    })
+end
+
+test("http-compress passes its params and keeps the block", function()
+    local r = run {
+        bench = "http-compress",
+        params = { "--requests", "5000" },
+        calls = { { exit = 0, stderr = compressed(5000, "gzip") } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    local argv = r.calls[1].argv
+    assert(argv[1] == "http-compress", argv[1])
+    assert(argv[2] == "--body" and string.find(argv[3], "roads"), argv[3])
+    assert(argv[4] == "--coding" and argv[5] == "gzip", argv[4])
+    assert(argv[6] == "--requests" and argv[7] == "5000", argv[6])
+    assert(r.calls[1].measured == true, "the instrument is the measured call")
+    assert(r.record.child.compressed_bytes == 263734, "compressed_bytes")
+end)
+
+test("http-compress refuses a short run and another coding", function()
+    for _, stderr in ipairs({ compressed(10, "gzip"), compressed(5000, "zstd") }) do
+        local r = run {
+            bench = "http-compress",
+            params = { "--requests", "5000" },
+            calls = { { exit = 0, stderr = stderr } },
+        }
+        assert(r.outcome == "failed", r.outcome)
+    end
+end)

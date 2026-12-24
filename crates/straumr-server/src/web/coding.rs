@@ -15,18 +15,34 @@ fn quality(s: &str) -> Option<u16> {
 }
 use straumr_http_core::ContentCoding;
 
+/// What a request accepts, kept without its head.
+#[derive(Clone, Copy)]
+pub(super) struct Preferences([u16; ContentCoding::ALL.len()]);
+impl Preferences {
+    pub fn of(h: &RequestHead<'_>) -> Self {
+        Self(weights(h))
+    }
+    #[cfg(feature = "compression")]
+    pub fn accept(self, coding: ContentCoding) -> bool {
+        self.0[coding as usize] != 0
+    }
+    pub fn ranked(self) -> impl Iterator<Item = ContentCoding> {
+        let mut choices = ContentCoding::ALL.map(|c| (self.0[c as usize], c));
+        choices.sort_by_key(|(q, _)| std::cmp::Reverse(*q));
+        choices
+            .into_iter()
+            .filter_map(|(q, c)| (q != 0).then_some(c))
+    }
+}
+
 /// Equal weights favor zstd, br, gzip, then identity.
 /// Walk acceptable choices in preference order so disk variants can
 /// be checked lazily, including their freshness.
 pub fn ranked(h: &RequestHead<'_>) -> impl Iterator<Item = ContentCoding> + use<> {
-    let weights = weights(h);
-    let mut choices = ContentCoding::ALL.map(|c| (weights[c as usize], c));
-    choices.sort_by_key(|(q, _)| std::cmp::Reverse(*q));
-    choices
-        .into_iter()
-        .filter_map(|(q, c)| (q != 0).then_some(c))
+    Preferences::of(h).ranked()
 }
 
+#[cfg(feature = "files")]
 pub(super) fn unavailable() -> super::Reply {
     crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE)
         .header("vary", "Accept-Encoding")

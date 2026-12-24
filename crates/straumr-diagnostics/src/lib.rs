@@ -82,9 +82,6 @@ pub enum Event {
     ServerExecutorFallback {
         id: u64,
     },
-    ServerCompressionSetupFailed {
-        kind: std::io::ErrorKind,
-    },
     ServerLingerLimit {
         id: u64,
     },

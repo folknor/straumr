@@ -614,8 +614,11 @@ fn independent_codecs() {
         ("gzip;q=0.5, zstd;q=0.4", "gzip"),
         ("gzip;q=0.5, identity;q=1", ""),
     ] {
-        let reply = Reply::from(Response::text(straumr_server::FinalStatus::OK, "x"))
-            .compress(&head(&format!("Accept-Encoding: {v}\r\n")).view());
+        let reply = Reply::from(Response::text(
+            straumr_server::FinalStatus::OK,
+            &"x".repeat(256),
+        ))
+        .compress(&head(&format!("Accept-Encoding: {v}\r\n")).view());
         assert_eq!(
             reply
                 .response()
@@ -624,6 +627,158 @@ fn independent_codecs() {
             expected.as_bytes()
         );
     }
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn compression_leaves_what_does_not_gain() {
+    use straumr_server::web::{BodyFilter, Compression};
+    struct Swallow;
+    impl BodyFilter for Swallow {
+        fn push(&mut self, _: &[u8], _: &mut Vec<u8>) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn length(&self, _: Option<u64>) -> Option<u64> {
+            Some(0)
+        }
+    }
+    let ok = || Response::new(straumr_server::FinalStatus::OK);
+    let sized = |n: usize| Reply::from(ok().body(vec![b'x'; n]));
+    let typed = |kind: &[u8]| Reply::from(ok().header("content-type", kind).body(vec![b'x'; 300]));
+    let from = |len| Reply::reader(ok(), len, std::io::Cursor::new([b'x'; 9]));
+    for (what, reply, gains) in [
+        ("a short body", sized(255), false),
+        ("the shortest that gains", sized(256), true),
+        ("a short stream", from(Some(9)), false),
+        ("a stream of unknown length", from(None), true),
+        ("nothing left", sized(300).filter_body(Swallow), false),
+        ("json", typed(b"application/json; charset=utf-8"), true),
+        ("an image", typed(b"IMAGE/PNG ;x=\"y\""), false),
+        ("a vector image", typed(b"image/SVG+xml"), true),
+        ("no type anybody could read", typed(b"image/\xff"), true),
+    ] {
+        let taken = head("Accept-Encoding: gzip\r\n");
+        let r = reply.compress(&taken.view());
+        let coded = r.response().header_value("content-encoding").is_some();
+        assert_eq!(coded, gains, "{what}");
+        // Another client might get another answer.
+        let vary = r.response().header_value("vary");
+        assert_eq!(vary, Some(&b"Accept-Encoding"[..]), "{what}");
+    }
+    // Gain is no permission, so it is not asked where the client insists.
+    let insists = head("Accept-Encoding: gzip, identity;q=0\r\n");
+    let picky = Compression {
+        min_length: u64::MAX,
+        worth_compressing: |_| false,
+        ..Compression::default()
+    };
+    let mut out = Vec::new();
+    let r = sized(0).compress_with(&insists.view(), picky);
+    r.write_to(&mut out).unwrap();
+    let empty = [
+        31, 139, 8, 0, 0, 0, 0, 0, 4, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert_eq!(out, empty);
+
+    // A refusal varies by all that the reply did.
+    let refuses = head("Accept-Encoding: identity;q=0\r\n");
+    let r = sized(9)
+        .header("vary", "Accept-Language")
+        .compress(&refuses.view());
+    assert_eq!(r.response().status(), 406);
+    let vary: Vec<_> = r.response().header_list("vary").collect();
+    assert_eq!(vary, [&b"Accept-Language"[..], b"Accept-Encoding"]);
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn an_app_compresses_what_its_layers_have_let_through() {
+    use straumr_server::{FinalStatus, Method, web::Compression};
+    let mut app = App::default();
+    app.permissive_cors();
+    app.compress(Compression::default());
+    let text = "original ".repeat(100);
+    let page = text.clone();
+    app.layer(move |req, next| {
+        let page = page.clone();
+        async move {
+            // The client's preferences count, whatever happens to the request.
+            let mut req = req;
+            req.head = head("");
+            let reply = next.run(req).await;
+            assert_eq!(reply.response().header_value("content-encoding"), None);
+            if reply.response().status() == 200 {
+                assert_eq!(reply.response().body_bytes(), Some(page.as_bytes()));
+            }
+            reply.header("seen", "yes")
+        }
+    });
+    let mut inner = App::default();
+    inner.compress(Compression {
+        gzip_os: 3,
+        ..Compression::default()
+    });
+    let page = text.clone();
+    inner.blocking_route(Method::GET, "/path", BodyLimit(0), move |_| {
+        Response::text(FinalStatus::OK, &page)
+    });
+    let page = text.clone();
+    app.blocking_route(Method::GET, "/path", BodyLimit(0), move |_| {
+        Response::text(FinalStatus::OK, &page)
+    });
+    let page = text.clone();
+    app.blocking_route(Method::GET, "/private", BodyLimit(0), move |_| {
+        Response::text(FinalStatus::OK, &page).header("cache-control", "no-transform")
+    });
+    let mut outer = App::default();
+    outer.compress(Compression::default());
+    outer.route(Method::GET, "/path", BodyLimit(0), {
+        let inner = Arc::new(inner);
+        move |req| {
+            let inner = Arc::clone(&inner);
+            async move { inner.call(req).await }
+        }
+    });
+    let ask = |app: &App, path: &str| {
+        let wire = format!("GET {path} HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n");
+        let mut conn = straumr_http_core::ServerConn::new();
+        assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+        let Ok(straumr_http_core::ServerEvent::Request(h)) = conn.poll() else {
+            panic!("request")
+        };
+        app.call_blocking(Request::new(h.to_owned(), Vec::new()))
+    };
+    let gunzip = |reply: Reply| {
+        let mut packed = Vec::new();
+        reply.write_to(&mut packed).unwrap();
+        let mut plain = vec![0; 1000];
+        let mut dec = zlib_rs::Inflate::new(true, 31);
+        dec.decompress(&packed, &mut plain, zlib_rs::InflateFlush::Finish)
+            .unwrap();
+        plain.truncate(usize::try_from(dec.total_out()).unwrap());
+        (packed, String::from_utf8(plain).unwrap())
+    };
+
+    let reply = ask(&app, "/path");
+    let response = reply.response();
+    assert_eq!(
+        response.header_value("content-encoding"),
+        Some(&b"gzip"[..])
+    );
+    assert_eq!(response.header_value("seen"), Some(&b"yes"[..]));
+    let vary: Vec<_> = response.header_list("vary").collect();
+    assert_eq!(vary, [&b"Accept-Encoding"[..], b"Origin"]);
+    assert_eq!(gunzip(reply).1, text);
+
+    let reply = ask(&app, "/private");
+    assert_eq!(reply.response().body_bytes(), Some(text.as_bytes()));
+    let reply = ask(&app, "/missing");
+    assert_eq!(reply.response().status(), 404);
+    assert_eq!(reply.response().header_value("content-encoding"), None);
+
+    // The app that was asked first has done it, and nobody does it again.
+    let (packed, plain) = gunzip(ask(&outer, "/path"));
+    assert_eq!((packed[9], plain), (3, text));
 }
 
 #[cfg(feature = "compression")]
@@ -1209,8 +1364,11 @@ fn http10_compression_ends_at_close() {
         "/",
         BodyLimit(0),
         |req| async move {
-            Reply::from(Response::text(straumr_server::FinalStatus::OK, "payload"))
-                .compress(&req.head.view())
+            Reply::from(Response::text(
+                straumr_server::FinalStatus::OK,
+                &"payload".repeat(40),
+            ))
+            .compress(&req.head.view())
         },
     );
     let out = block_on(app.exchange(
@@ -1225,7 +1383,7 @@ fn http10_compression_ends_at_close() {
     assert!(!head.contains("transfer-encoding:") && !head.contains("content-length:"));
     let body = &out[end + 4..];
     assert!(body.starts_with(&[31, 139, 8]));
-    assert!(body.ends_with(&7u32.to_le_bytes()));
+    assert!(body.ends_with(&280u32.to_le_bytes()));
 }
 
 #[test]
@@ -1304,7 +1462,11 @@ fn coding_aliases_exclusions_and_ties_agree() {
             assert_eq!(r.header_value("vary"), Some(&b"Accept-Encoding"[..]));
         };
         check(
-            Reply::from(Response::text(straumr_server::FinalStatus::OK, "x")).compress(&h.view()),
+            Reply::from(Response::text(
+                straumr_server::FinalStatus::OK,
+                &"x".repeat(256),
+            ))
+            .compress(&h.view()),
         );
         for _ in 0..2 {
             check(embedded(&h.view(), "text/plain", &variants));
@@ -1419,15 +1581,15 @@ fn web_contract_compression_respects_representation_metadata() {
         ("Repr-Digest", "sha-256=:YWJj:"),
         ("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT"),
     ] {
-        let response =
-            Response::text(straumr_server::FinalStatus::OK, "original").header(name, value);
+        let text = "original".repeat(40);
+        let response = Response::text(straumr_server::FinalStatus::OK, &text).header(name, value);
         let reply = Reply::from(response).compress(&h.view());
         assert_eq!(
             reply.response().header_value("content-encoding"),
             None,
             "{name}"
         );
-        assert_eq!(reply.response().body_bytes(), Some(&b"original"[..]));
+        assert_eq!(reply.response().body_bytes(), Some(text.as_bytes()));
     }
 }
 

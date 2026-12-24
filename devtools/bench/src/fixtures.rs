@@ -38,6 +38,8 @@
 //!   (`-traditional` writes PKCS#1 `RSA PRIVATE KEY`, which the instrument
 //!   reads). The generator checks each one present parses and has its bits,
 //!   and notes each one missing.
+//! * `json/roads.json`: a MiB of made-up map data, the body the compression
+//!   bench sends.
 //!
 //! The PKI manifests carry the verification instant, strictly inside every
 //! validity window and CRL currency window of the fixture: it is part of
@@ -105,6 +107,7 @@ fn generate(args: &mut Args, report: &mut Report) -> Outcome {
     written += tls_fixture(&out.join("tls/ecdsa-p256"), Kind::Ecdsa)?;
     written += tls_fixture(&out.join("tls/rsa2048"), Kind::Rsa)?;
     written += rsa_fixtures(&out.join("rsa"))?;
+    written += json_fixture(&out.join("json"))?;
     report.put("files_written", written);
     report.put("out", out.display());
     Ok(())
@@ -512,6 +515,81 @@ fn tls_fixture(dir: &Path, kind: Kind) -> Result<u64, Failure> {
     n += write(dir, "leaf.der", leaf_cert.to_der())?;
     n += write(dir, "leaf-key.p8", &leaf_key.pkcs8())?;
     Ok(n)
+}
+
+/// The answer of a map server to a query for roads: ways with a few tags out
+/// of a small vocabulary and a line of coordinates, each near the last. No data
+/// of anybody's is in it. Encoders see what they see in such an answer: keys
+/// that repeat every few dozen bytes, and digits that do not.
+fn json_fixture(dir: &Path) -> Result<u64, Failure> {
+    const BYTES: usize = 1 << 20;
+    const KINDS: [&str; 6] = [
+        "residential",
+        "unclassified",
+        "tertiary",
+        "service",
+        "track",
+        "motorway_link",
+    ];
+    const SURFACES: [&str; 4] = ["asphalt", "gravel", "paving_stones", "ground"];
+    const FIRST: [&str; 12] = [
+        "Birke", "Skole", "Kirke", "Strand", "Skov", "Mølle", "Enge", "Bakke", "Sø", "Vester",
+        "Nørre", "Sønder",
+    ];
+    const LAST: [&str; 6] = ["vej", "gade", "allé", "vænget", "stien", "parken"];
+
+    let mut drbg = HmacDrbg::<Sha256>::new(b"straumr-bench/json", b"straumr-bench fixtures", &[]);
+    let mut draw = |below: u64| -> Result<u64, Failure> {
+        let mut bytes = [0; 8];
+        drbg.generate(&mut bytes, &[])
+            .map_err(failed("fixture randomness"))?;
+        Ok(u64::from_le_bytes(bytes) % below)
+    };
+    let mut text = String::from("{\"elements\":[");
+    let mut id = 4_000_000;
+    while text.len() < BYTES {
+        if !text.ends_with('[') {
+            text.push(',');
+        }
+        id += 1 + draw(5_000)?;
+        let mut pick = |from: &[&'static str]| -> Result<&'static str, Failure> {
+            let at = usize::try_from(draw(from.len() as u64)?).map_err(|e| e.to_string())?;
+            Ok(from[at])
+        };
+        let (kind, surface) = (pick(&KINDS)?, pick(&SURFACES)?);
+        let (first, last) = (pick(&FIRST)?, pick(&LAST)?);
+        text.push_str(&format!(
+            "{{\"type\":\"way\",\"id\":{id},\"tags\":{{\"highway\":\"{kind}\""
+        ));
+        if draw(3)? > 0 {
+            text.push_str(&format!(",\"name\":\"{first}{last}\""));
+        }
+        if draw(2)? > 0 {
+            text.push_str(&format!(",\"surface\":\"{surface}\""));
+        }
+        if draw(4)? == 0 {
+            text.push_str(&format!(",\"maxspeed\":\"{}\"", 30 + 10 * draw(6)?));
+        }
+        text.push_str("},\"geometry\":[");
+        // In units of 1e-7 degrees.
+        let mut lat = 545_000_000 + draw(30_000_000)?;
+        let mut lon = 80_000_000 + draw(45_000_000)?;
+        for i in 0..2 + draw(24)? {
+            if i > 0 {
+                text.push(',');
+            }
+            lat = lat + draw(6_000)? - 3_000;
+            lon = lon + draw(9_000)? - 4_500;
+            text.push_str(&format!(
+                "{{\"lat\":{},\"lon\":{}}}",
+                lat as f64 / 1e7,
+                lon as f64 / 1e7
+            ));
+        }
+        text.push_str("]}");
+    }
+    text.push_str("]}");
+    write(dir, "roads.json", text.as_bytes())
 }
 
 /// Copies the 2048-bit test key and checks the `openssl`-made ones.

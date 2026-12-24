@@ -16,12 +16,15 @@
 //!   client's `Clock`.
 //! * `http-peer` (`peer`): the loopback server both drive; not a bench.
 //!
-//! The third is about the server and runs it in the instrument's process:
+//! Two are about the server and run it in the instrument's process:
 //!
 //! * `http-reply` (`reply`): a fixed number of replies of one kind from a web
 //!   server over one connection.
+//! * `http-compress` (`compress`): a fixed number of compressed replies from
+//!   an application called without one.
 
 mod clock;
+mod compress;
 mod idle;
 mod peer;
 mod reply;
@@ -43,6 +46,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "http-send" => send::run(args, report, markers),
         "http-idle" => idle::run(args, report, markers),
         "http-reply" => reply::run(args, report, markers),
+        "http-compress" => compress::run(args, report, markers),
         "http-peer" => peer::run(args),
         _ => return None,
     })

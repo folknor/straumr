@@ -792,6 +792,16 @@ impl Reply {
         self.body = ReplyBody::Stream(body);
         self
     }
+    /// How long the body is as it stands, if that is known.
+    #[cfg(feature = "compression")]
+    pub(super) fn length(&self) -> Option<u64> {
+        match &self.body {
+            ReplyBody::Stream(body) => body.length(&self.response),
+            ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
+                self.response.body_bytes().map(|bytes| bytes.len() as u64)
+            }
+        }
+    }
     /// Whether an application has made this as an answer that is complete by
     /// itself.
     pub(super) fn buffered(&self) -> bool {

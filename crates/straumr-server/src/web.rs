@@ -69,7 +69,7 @@ pub mod coding;
 #[cfg(feature = "compression")]
 mod compress;
 #[cfg(feature = "compression")]
-pub use compress::Compression;
+pub use compress::{Compression, ZstdLevel, worth_compressing};
 pub mod conditional;
 #[cfg(feature = "files")]
 pub mod files;

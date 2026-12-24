@@ -29,6 +29,7 @@ compress-lib | https://github.com/jamesgober/compress-lib
 Commit 3e0460b62ac313be6ee8b910ca7cc45f1b4e5267
 License: MIT (LICENSES/compress-lib-MIT)
 MIT: Copyright (c) 2026 James Gober
-Its src/deflate encoder and Huffman tables, progress and checksum/crc32, in src/web/compress/ here.
-Extracted the fast streaming encoder, removed dictionary, configuration,
-reset, sync flush and decoder paths, adapted errors and gzip integration.
+Its construction of Huffman codes, in src/web/compress/huffman.rs here, and from its src/deflate
+encoder the symbol tables, the choice between the forms of a block and the coding of the code
+lengths, in src/web/compress/deflate.rs. The search for matches, the writing of symbols and the
+streaming around them are not its own.

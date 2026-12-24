@@ -1598,8 +1598,10 @@ version = "0.0.1"
 dependencies = [
  "async-channel",
  "base64",
+ "crc32fast",
  "futures-lite",
  "mzstd",
+ "proptest",
  "rustix",
  "serde",
  "serde_json",
@@ -1614,6 +1616,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "windows-sys 0.101.0",
+ "zlib-rs",
 ]
 
 [[package]]

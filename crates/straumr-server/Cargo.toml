@@ -14,6 +14,8 @@ exclude = ["/tests"]
 all-features = true
 
 [dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
+zlib-rs.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
@@ -32,7 +34,7 @@ json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]
 multipart = ["web"]
 files = ["web"]
-compression = ["web", "dep:mzstd"]
+compression = ["web", "dep:mzstd", "dep:crc32fast"]
 stub = []
 
 [dependencies]
@@ -46,6 +48,7 @@ base64 = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true, optional = true }
+crc32fast = { workspace = true, optional = true }
 mzstd = { workspace = true, features = ["std", "compression"], optional = true }
 tokio = { workspace = true, features = ["net", "rt", "time", "sync", "macros", "io-util"], optional = true }
 tokio-util = { workspace = true, features = ["compat"], optional = true }
