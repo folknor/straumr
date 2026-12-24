@@ -83,7 +83,7 @@ impl Request {
             method,
             target: target.into(),
             fields: FieldBlock::default(),
-            body: OutBody::Full(Cow::Borrowed(&[])),
+            body: OutBody::Empty,
             close: false,
             upgrade: false,
             has_host: false,
@@ -485,10 +485,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn body_bytes(&self) -> Option<&[u8]> {
-        match &self.body {
-            OutBody::Full(b) => Some(b),
-            _ => None,
-        }
+        self.body.bytes()
     }
 
     /// The value of the first header named `name` added to this request.

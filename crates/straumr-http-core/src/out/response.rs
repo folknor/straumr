@@ -49,7 +49,14 @@ pub struct Response<S = crate::FinalStatus> {
 }
 
 impl Response {
-    /// A response with this status, no extra headers, and an empty body.
+    /// A response with this status, no extra headers, and no body.
+    ///
+    /// The client is told `content-length: 0`, but not in answer to `HEAD`:
+    /// nothing was said here of what `GET` would be sent, and a wrong length
+    /// is worse than none (RFC 9110 section 8.6). A handler for `HEAD` that
+    /// knows it says so with [`content_length`](Self::content_length), and so
+    /// does an empty [`body`](Self::body) for a length of zero. A `205` is
+    /// always empty, and says that to `HEAD` too.
     ///
     /// # Examples
     ///
@@ -72,7 +79,7 @@ impl<S: Copy> Response<S> {
         Self {
             status,
             fields: FieldBlock::default(),
-            body: OutBody::Full(Cow::Borrowed(&[])),
+            body: OutBody::Empty,
             close: false,
             upgrade: false,
             has_date: false,
@@ -235,7 +242,8 @@ impl<S: Copy> Response<S> {
     }
 
     /// Sets the whole body; it is sent with `content-length`. Static data
-    /// (an embedded asset) is borrowed rather than copied.
+    /// (an embedded asset) is borrowed rather than copied. For `HEAD` the
+    /// length alone is sent, that of an empty body included.
     ///
     /// # Examples
     ///
@@ -285,6 +293,23 @@ impl<S: Copy> Response<S> {
         self
     }
 
+    /// Takes back whatever was said of a body, as in a new response.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{FinalStatus, OutgoingBody, Response};
+    ///
+    /// let r = Response::text(FinalStatus::OK, "hi").without_body();
+    /// assert_eq!(r.outgoing_body(), OutgoingBody::Empty);
+    /// assert_eq!(r.header_value("content-type"), Some(&b"text/plain; charset=utf-8"[..]));
+    /// ```
+    #[must_use]
+    pub fn without_body(mut self) -> Self {
+        self.body = OutBody::Empty;
+        self
+    }
+
     /// Closes the connection after this response, unless it is a `101` or a
     /// 2xx to `CONNECT`, which hand the connection over.
     ///
@@ -321,7 +346,7 @@ impl<S: Copy> Response<S> {
     pub fn clear(&mut self, status: S) {
         self.status = status;
         self.fields.clear();
-        self.body = OutBody::Full(Cow::Borrowed(&[]));
+        self.body = OutBody::Empty;
         self.close = false;
         self.upgrade = false;
         self.has_date = false;
@@ -361,10 +386,7 @@ impl<S: Copy> Response<S> {
     /// ```
     #[must_use]
     pub fn body_bytes(&self) -> Option<&[u8]> {
-        match &self.body {
-            OutBody::Full(b) => Some(b),
-            _ => None,
-        }
+        self.body.bytes()
     }
 
     /// The value of the first header named `name` added to this response
@@ -446,8 +468,9 @@ impl<S: Copy> Response<S> {
         self
     }
 
-    /// How the body will be sent: [`OutgoingBody::Full`] with the length of
-    /// a body set with [`body`](Self::body), [`OutgoingBody::Length`] for
+    /// How the body will be sent: [`OutgoingBody::Empty`] if nothing was said
+    /// of one, [`OutgoingBody::Full`] with the length of a body set with
+    /// [`body`](Self::body), [`OutgoingBody::Length`] for
     /// [`content_length`](Self::content_length), [`OutgoingBody::Chunked`]
     /// for [`chunked`](Self::chunked).
     ///
@@ -456,21 +479,24 @@ impl<S: Copy> Response<S> {
     /// ```
     /// use straumr_http_core::{OutgoingBody, Response};
     ///
+    /// assert_eq!(Response::new(straumr_http_core::FinalStatus::OK).outgoing_body(), OutgoingBody::Empty);
     /// assert_eq!(Response::text(straumr_http_core::FinalStatus::OK, "hi").outgoing_body(), OutgoingBody::Full(2));
     /// assert_eq!(Response::new(straumr_http_core::FinalStatus::OK).content_length(9).outgoing_body(), OutgoingBody::Length(9));
     /// assert_eq!(Response::new(straumr_http_core::FinalStatus::OK).chunked().outgoing_body(), OutgoingBody::Chunked);
     /// ```
+    #[inline]
     #[must_use]
     pub fn outgoing_body(&self) -> OutgoingBody {
         match &self.body {
+            OutBody::Empty => OutgoingBody::Empty,
             OutBody::Full(b) => OutgoingBody::Full(b.len() as u64),
             OutBody::Length(n) => OutgoingBody::Length(*n),
             OutBody::Chunked => OutgoingBody::Chunked,
         }
     }
 
-    /// Takes a full body out of the response, leaving it empty, so that a
-    /// filter can stream it some other way; `None` for a streamed body.
+    /// Takes a full body out of the response, leaving it without one, so that
+    /// a filter can stream it some other way; `None` for a streamed body.
     ///
     /// # Examples
     ///
@@ -481,9 +507,13 @@ impl<S: Copy> Response<S> {
     /// assert_eq!(straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).chunked().take_body(), None);
     /// ```
     pub fn take_body(&mut self) -> Option<Cow<'static, [u8]>> {
-        match &mut self.body {
-            OutBody::Full(b) => Some(core::mem::take(b)),
-            _ => None,
+        match core::mem::replace(&mut self.body, OutBody::Empty) {
+            OutBody::Empty => Some(Cow::Borrowed(&[])),
+            OutBody::Full(b) => Some(b),
+            streamed => {
+                self.body = streamed;
+                None
+            }
         }
     }
 

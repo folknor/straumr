@@ -7,17 +7,19 @@ use crate::h2::frame::StreamId;
 use crate::h2::hpack::HeaderField;
 use crate::headers::FieldBlock;
 use crate::method::Kind;
-use crate::status::{ResponseKind, must_be_empty, response_kind};
-use crate::{HttpDate, InvalidState, Method, OutgoingBody, Response, Status, UsageError};
+use crate::status::{ResponseKind, response_kind};
+use crate::write::Announced;
+use crate::{HttpDate, InvalidState, Method, Response, Status, UsageError};
 
 /// A [`Response`] that has been checked, as an HTTP/2 head.
 ///
 /// What [`crate::ServerConn::respond`] refuses on HTTP/1.1 is refused here too:
 /// an error of the builder, or a body where the method or status allows none.
-/// The framing says the same, with a `content-length` if the length is known. The
-/// connection is not HTTP/1.1's to manage, so [`Response::close`] means nothing
-/// here, and a `426` goes out without its `connection` and `upgrade` fields,
-/// which HTTP/2 does not have.
+/// The framing says the same, with a `content-length` if the length is known, and
+/// for `HEAD` only if it was declared, see [`Response::new`]. The connection is
+/// not HTTP/1.1's to manage, so [`Response::close`] means nothing here, and a
+/// `426` goes out without its `connection` and `upgrade` fields, which HTTP/2
+/// does not have.
 ///
 /// Nothing of a connection is needed to make one, so it can be done wherever
 /// the response is.
@@ -68,22 +70,9 @@ impl ResponseHead {
         if matches!(kind, ResponseKind::HandOff(_)) {
             return Err(UsageError::InvalidState(InvalidState::IncompleteUpgrade));
         }
-        let framed = matches!(kind, ResponseKind::Body | ResponseKind::Head);
-        let length = match response.outgoing_body() {
-            OutgoingBody::Empty => Some(0),
-            OutgoingBody::Full(n) | OutgoingBody::Length(n) => Some(n),
-            OutgoingBody::Chunked => None,
-        };
-        let empty = match response.outgoing_body() {
-            OutgoingBody::Empty | OutgoingBody::Full(0) => true,
-            OutgoingBody::Length(0) => framed,
-            _ => false,
-        };
-        if (!framed || must_be_empty(kind, status)) && !empty {
-            return Err(UsageError::BodyNotAllowed);
-        }
+        let announced = response.outgoing_body().announce(kind, status)?;
         let mut fields = FieldBlock::default();
-        if let Some(length) = length.filter(|_| framed) {
+        if let Announced::Length(length) = announced {
             let digits = alloc::string::ToString::to_string(&length);
             fields.push("content-length", digits.as_bytes(), usize::MAX)?;
         }
@@ -102,7 +91,7 @@ impl ResponseHead {
             status,
             fields,
             kind,
-            has_body: kind == ResponseKind::Body && length != Some(0),
+            has_body: kind == ResponseKind::Body && announced != Announced::Length(0),
         })
     }
 
@@ -157,8 +146,9 @@ mod tests {
     /// has a body on one has it on the other, and a length is declared alike.
     #[test]
     fn test_it_agrees_with_http_1() {
-        let bodies: [fn(Response) -> Response; 6] = [
+        let bodies: [fn(Response) -> Response; 7] = [
             |r| r,
+            |r| r.body(&b""[..]),
             |r| r.body(&b"abc"[..]),
             |r| r.content_length(0),
             |r| r.content_length(3),
@@ -169,6 +159,7 @@ mod tests {
             for code in 200..=599 {
                 for body in bodies {
                     let response = body(Response::new(FinalStatus::new(code).unwrap()));
+                    let undeclared = Response::new(FinalStatus::new(code).unwrap());
                     let head = ResponseHead::new(&method, &response, &date());
                     let mut one = crate::ServerConn::new();
                     let request = alloc::format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -186,6 +177,11 @@ mod tests {
                                 .lines()
                                 .find_map(|line| line.strip_prefix("content-length: "));
                             assert_eq!(length.as_ref().map(|(_, n)| &n[..]), said, "{code}");
+                            // To HEAD zero has to be declared, or known of 205.
+                            if method == Method::HEAD && response == undeclared {
+                                let reset = (code == 205).then_some("0");
+                                assert_eq!(said, reset, "{code}");
+                            }
                             // An empty body is a stream of none there.
                             let empty = said == Some("0");
                             let follows = plan != crate::BodyPlan::None && !empty;

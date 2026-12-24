@@ -1548,6 +1548,7 @@ pub(crate) async fn drive(
         req.threads = Some(threads.clone());
         req.whose = Some(whose.clone());
         let framing = req.head.view().framing();
+        let method = req.head.view().method();
         let state = Arc::new(UploadState::wire(
             framing,
             cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX)),
@@ -1562,6 +1563,7 @@ pub(crate) async fn drive(
                 .await?
         };
         tell(&whose, &mut reply, state.failure());
+        reply.answers(&method);
         // What was dropped behind the request was not read either.
         let unread = !state.finished() || lost(w);
         Exchange::before_reply(&mut c, unread, w.stopping());

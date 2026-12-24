@@ -13,7 +13,7 @@ use super::{
     sync::contained,
 };
 use crate::{
-    BodyError, BodyFraming, Cancelled, HeadErrors, Http2Error, PeerError, Phase,
+    BodyError, BodyFraming, Cancelled, HeadErrors, Http2Error, Method, PeerError, Phase,
     exchange::{BLOCK, HeadFailure, UploadState},
     failure::{Failed, departed},
     time::Deadline,
@@ -707,7 +707,7 @@ impl<'a> Conn<'a> {
         };
         let limit = cfg.exchange.limits.max_body().0;
         if matches!(framing, BodyFraming::Length(n) if n > limit) {
-            self.too_large(&mut known);
+            self.too_large(&mut known, &head.view().method());
         } else {
             let mut req = Request::new(head, Vec::new());
             if framing != BodyFraming::None {
@@ -759,7 +759,7 @@ impl<'a> Conn<'a> {
         Running::Here(Box::pin(job.run()))
     }
     /// The engine of HTTP/1.1 refuses such a head itself.
-    fn too_large(&self, stream: &mut Stream<'_>) {
+    fn too_large(&self, stream: &mut Stream<'_>, method: &Method) {
         let error = PeerError::BodyTooLarge;
         self.whose
             .failure(Phase::Head, HeadFailure::Parse(error).failed());
@@ -769,11 +769,12 @@ impl<'a> Conn<'a> {
         };
         response = self.app.decorate(response.into()).response;
         let date = self.cfg.transport.clocks.date();
-        // Not that of a HEAD: those have no body to be too large.
-        match ResponseHead::new(&crate::Method::GET, &response, &date) {
+        match ResponseHead::new(method, &response, &date) {
             Ok(head) => {
+                if head.has_body() {
+                    stream.block = response.take_body().unwrap_or_default().into_owned();
+                }
                 stream.head = Some(head);
-                stream.block = response.take_body().unwrap_or_default().into_owned();
                 stream.end = Some(End::Whole(None));
             }
             Err(_) => stream.end = Some(End::Broken),

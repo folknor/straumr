@@ -751,6 +751,48 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
     }
 }
 
+/// The filters of such an answer run early, and what comes of them has a length.
+#[test]
+fn a_filtered_answer_to_a_failed_upload_tells_head_no_length_of_its_own() {
+    let failed = "HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n";
+    for (method, declared, length) in [
+        ("HEAD", false, None),
+        ("HEAD", true, Some("content-length: 2")),
+        ("POST", false, Some("content-length: 2")),
+    ] {
+        let mut app = App::default();
+        // One around the handler, and one around the settled reply of the app.
+        let layer = || {
+            let finish = |out: &mut Vec<u8>| {
+                out.push(b'!');
+                Ok(())
+            };
+            filter(same, finish, |n| n.map(|n| n + 1)).0
+        };
+        for route in [Method::HEAD, Method::POST] {
+            app.route(route, "/", BodyLimit(9), move |req| async move {
+                assert!(req.body.collect(BodyLimit(9)).await.is_err());
+                let answer = Response::new(FinalStatus::new(422).unwrap());
+                let answer = if declared {
+                    answer.body(&b""[..])
+                } else {
+                    answer
+                };
+                Reply::from(answer).filter_body(layer())
+            });
+        }
+        app.layer(move |req, next| async move { next.run(req).await.filter_body(layer()) });
+        let wire = format!("{method} / {failed}");
+        let out = block_on(app.exchange(wire.as_bytes(), Config::default())).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 422 "), "{out}");
+        let said = out.lines().find(|line| line.starts_with("content-length"));
+        assert_eq!(said, length, "{method} {declared}: {out}");
+        let body = if method == "HEAD" { "" } else { "!!" };
+        assert!(out.ends_with(&format!("\r\n\r\n{body}")), "{out}");
+    }
+}
+
 #[test]
 fn a_filtered_buffered_reply_needs_no_patience() {
     let mut app = App::default();

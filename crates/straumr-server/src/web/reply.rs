@@ -5,7 +5,7 @@ use super::{
     sse, sync,
 };
 use crate::{
-    BodyError, Cancelled, FailureCause, OutgoingBody, Response,
+    BodyError, Cancelled, FailureCause, Method, OutgoingBody, Response,
     exchange::UploadState,
     failure::{Failed, Kept},
 };
@@ -402,8 +402,12 @@ pub struct Reply {
     pub(super) body: ReplyBody,
     /// Boxed, since few replies have any.
     pub(super) trouble: Option<Box<Trouble>>,
-    pub(super) offload: Option<sync::Offload>,
+    /// Boxed, since only a synchronous body has one.
+    pub(super) offload: Option<Box<sync::Offload>>,
     pub(super) trailers: Option<Pending>,
+    /// Filters were put around a response that says nothing of a body. The
+    /// length they announce does not tell what `GET` would be sent either.
+    undeclared: bool,
 }
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
@@ -454,6 +458,7 @@ impl Reply {
             trouble: None,
             offload: None,
             trailers: None,
+            undeclared: false,
         }
     }
     /// Send fields after the body, which its source has only settled by then: a
@@ -491,6 +496,16 @@ impl Reply {
         self.trailers = Some(Box::pin(trailers));
         self
     }
+    /// The last thing before it is sent in answer to a request with this
+    /// method. [`Response::new`] tells `HEAD` no length that was not declared,
+    /// and neither does a layer that has filtered such a response.
+    pub(super) fn answers(&mut self, method: &Method) {
+        if self.undeclared && *method == Method::HEAD {
+            let response = std::mem::replace(&mut self.response, crate::invalid_response());
+            self.response = response.without_body();
+            self.body = ReplyBody::Buffered;
+        }
+    }
     pub(super) fn trouble(&mut self) -> &mut Trouble {
         self.trouble.get_or_insert_default()
     }
@@ -514,7 +529,7 @@ impl Reply {
         } else if let ReplyBody::Stream(body) = &self.body
             && body.offloads(false)
         {
-            self.offload = Some(offload);
+            self.offload = Some(Box::new(offload));
         }
     }
     fn invalid(message: &'static str) -> Self {
@@ -610,6 +625,7 @@ impl Reply {
             self.response = Response::new(status);
             self.body = ReplyBody::Buffered;
             self.offload = None;
+            self.undeclared = false;
             self.trouble().replaced = Some(Arc::downgrade(&upload));
         }
         self.trailers = None;
@@ -860,7 +876,9 @@ impl Reply {
     /// that [`BodyFilter::length`] gives, or none. A filter that takes
     /// everything away announces a length of zero, which goes into the head
     /// only if the body was declared empty to begin with. Otherwise the head
-    /// would have to wait for all of it.
+    /// would have to wait for all of it. In answer to HEAD nothing is said of
+    /// the length if the response said nothing of a body, see
+    /// [`Response::new`].
     ///
     /// The source is held to what it declared, and every filter to what it
     /// announced. A failure cuts the body off, which a peer on HTTP/1.0
@@ -889,6 +907,7 @@ impl Reply {
         let mut body = match self.body {
             ReplyBody::Upgrade(_) => return self,
             ReplyBody::Buffered => {
+                self.undeclared |= self.response.outgoing_body() == OutgoingBody::Empty;
                 let bytes = self.response.take_body().unwrap();
                 let chain = Some(Box::new(Chain::new(Some(bytes.len() as u64))));
                 let source = Source::Held(bytes);
@@ -1009,7 +1028,7 @@ impl Reply {
         };
         let length = body.length(&self.response);
         if body.offloads(false) {
-            let admitted = self.offload.unwrap_or_else(own).admit()?;
+            let admitted = self.offload.map_or_else(own, |offload| *offload).admit()?;
             body.launch(admitted, &self.response);
         } else {
             body.join();

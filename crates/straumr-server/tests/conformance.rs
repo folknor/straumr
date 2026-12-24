@@ -228,6 +228,9 @@ const ROWS: &[Row] = &[
     row("chunks and trailers are decoded, and the connection stays",
         &["POST /echo HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n2\nab\n1;x=y\nc\n0\nT: 1\n\nGET /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabcHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2),
+    row("HEAD is told a length only if one was declared",
+        &["HEAD /bare HTTP/1.1\nHost: a\n\nHEAD /empty HTTP/1.1\nHost: a\n\nGET /bare HTTP/1.1\nHost: a\n\nHEAD /bare HTTP/1.0\nConnection: keep-alive\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\nconnection: keep-alive\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 5),
     Row { needs: Needs::HeadDecision, ..row("an unknown path keeps the connection",
         &["GET /missing HTTP/1.1\nHost: a\n\nPOST /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 404 Not Found\ncontent-length: 0\nDATE\n\nHTTP/1.1 405 Method Not Allowed\ncontent-length: 0\nDATE\nallow: GET, HEAD\n\n", 0) },
@@ -440,6 +443,9 @@ const ROWS: &[Row] = &[
     Row { needs: Needs::WebBody, ..row("a filter around a buffered body",
         &["GET /filter-text HTTP/1.1\nHost: a\n\nHEAD /filter-text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\nHELLO!HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\n", 2) },
+    Row { needs: Needs::WebBody, ..row("filters around a response without a body fill it, and tell HEAD nothing",
+        &["GET /filter-bare HTTP/1.1\nHost: a\n\nHEAD /filter-bare HTTP/1.1\nHost: a\n\nHEAD /filter-empty HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\n!?HTTP/1.1 200 OK\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 1\nDATE\n\n", 3) },
     Row { needs: Needs::WebBody, ..row("a 204 has nothing to filter",
         &["GET /filter204 HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 204 No Content\nDATE\n\n", 1) },
@@ -742,6 +748,8 @@ fn plain(head: &RequestHead<'_>) -> Option<Response> {
         ("CONNECT", "nc.test:443") => Response::new(FinalStatus::NO_CONTENT),
         ("CONNECT", "no.test:443") => Response::new(FinalStatus::FORBIDDEN),
         (_, "/text") => ok.body(TEXT),
+        (_, "/bare") => ok,
+        (_, "/empty") => ok.body(&b""[..]),
         (_, "/outdated") => Response::upgrade_required("demo"),
         (_, "/invalid") => ok.header("bad name", "x"),
         (_, "/full204") => Response::new(FinalStatus::NO_CONTENT).body(&b"x"[..]),
@@ -753,7 +761,15 @@ fn plain(head: &RequestHead<'_>) -> Option<Response> {
 type Complete = fn(Result<Vec<u8>, BodyError>) -> Response;
 fn callback(calls: Calls) -> impl Fn(&RequestHead<'_>) -> Decision<Complete> + Send + Sync {
     let mut routes = Router::default();
-    for path in ["/text", "/invalid", "/full204", "/switch", "/outdated"] {
+    for path in [
+        "/text",
+        "/bare",
+        "/empty",
+        "/invalid",
+        "/full204",
+        "/switch",
+        "/outdated",
+    ] {
         routes.insert(Method::GET, path, ());
     }
     for path in ["/echo", "/early"] {
@@ -816,7 +832,14 @@ fn app(row: &Row, calls: &Calls) -> App {
             async move { reply }
         });
     };
-    for path in ["/text", "/invalid", "/full204", "/outdated"] {
+    for path in [
+        "/text",
+        "/bare",
+        "/empty",
+        "/invalid",
+        "/full204",
+        "/outdated",
+    ] {
         get(path, |req| plain(&req.head.view()).unwrap().into());
     }
     get("/switch", |_| {
@@ -932,6 +955,15 @@ fn app(row: &Row, calls: &Calls) -> App {
     });
     get("/filter-text", |_| {
         Reply::from(Response::new(FinalStatus::OK).body(TEXT))
+            .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
+    });
+    get("/filter-bare", |_| {
+        Reply::from(Response::new(FinalStatus::OK))
+            .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
+            .filter_body(Upper(Ok(b"?"), |n| n.checked_add(1)))
+    });
+    get("/filter-empty", |_| {
+        Reply::from(Response::new(FinalStatus::OK).body(&b""[..]))
             .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
     });
     get("/filter204", |_| {

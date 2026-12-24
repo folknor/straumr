@@ -517,6 +517,30 @@ const ROWS: &[Row] = &[
             })
         },
     },
+    Row {
+        section: "RFC 9110 8.6",
+        statement: "a server MUST NOT send Content-Length in a response to HEAD unless it is what GET would have been sent",
+        check: || {
+            use straumr_http_core::FinalStatus;
+            let head = b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n";
+            let bare = Response::new(FinalStatus::OK);
+            for (response, declared) in [
+                (bare.clone(), false),
+                (Response::new(FinalStatus::NOT_FOUND), false),
+                (bare.clone().body(&b""[..]), true),
+                (bare.content_length(0), true),
+            ] {
+                let (out, _) = answer(head, &response)?;
+                ensure(
+                    contains(&out, b"content-length: 0") == declared
+                        && !contains(&out, b"transfer-encoding")
+                        && !contains(&out, b"connection"),
+                    "HEAD was told a length nobody declared, or not one that was",
+                )?;
+            }
+            Ok(())
+        },
+    },
     // ---- RFC 9112 section 7: chunked coding -------------------------------
     Row {
         section: "RFC 9112 7.1",

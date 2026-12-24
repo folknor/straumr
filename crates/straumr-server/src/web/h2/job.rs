@@ -79,6 +79,7 @@ impl<A: Deref<Target = App>> Job<A> {
             trouble.error = None;
         }
         drive::tell(&whose, &mut reply, failure);
+        reply.answers(&method);
         let told = failure.is_some();
         if mail.is_over() {
             return Ok(());

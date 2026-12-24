@@ -23,10 +23,10 @@ use straumr_http_core::{
     },
 };
 use straumr_server::{
-    Admission, BodyError, BodyLimit, Cancelled, FailureCause, FinalStatus, Http2Error,
+    Admission, BodyError, BodyLimit, Cancelled, FailureCause, FinalStatus, HeadErrors, Http2Error,
     ListenerEvent, Method, Phase, Response,
     tls::{Acceptor, Identity},
-    web::{App, Body, Config, Http2, OnDisconnect, Reply, Trailers, blocking, runtime},
+    web::{App, Body, BodyFilter, Config, Http2, OnDisconnect, Reply, Trailers, blocking, runtime},
 };
 use straumr_test_support::Peer;
 use straumr_tls::{
@@ -833,6 +833,75 @@ fn a_body_that_is_too_large_is_refused() {
         assert_eq!(client.wait(fits).status, 200);
         drop(client);
         server.finish();
+    });
+}
+
+/// RFC 9110 section 8.6: a length told to HEAD is that of GET, or left out.
+#[test]
+fn head_is_told_no_length_that_nobody_declared() {
+    /// Changes nothing.
+    struct Same;
+    impl BodyFilter for Same {
+        fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+            out.extend_from_slice(data);
+            Ok(())
+        }
+        fn length(&self, source: Option<u64>) -> Option<u64> {
+            source
+        }
+    }
+    everywhere(|at| {
+        for errors in [HeadErrors::Detailed, HeadErrors::Empty] {
+            let mut app = app();
+            for (path, filtered, declared) in [
+                ("/bare", false, false),
+                ("/empty", false, true),
+                ("/filter-bare", true, false),
+                ("/filter-empty", true, true),
+            ] {
+                app.route(Method::GET, path, BodyLimit(0), |_| async {
+                    ok().body(&b"content"[..])
+                });
+                app.route(Method::HEAD, path, BodyLimit(0), move |_| async move {
+                    let head = if declared { ok().body(&b""[..]) } else { ok() };
+                    let reply = Reply::from(head);
+                    if filtered {
+                        reply.filter_body(Same)
+                    } else {
+                        reply
+                    }
+                });
+            }
+            let server = start_with(at, app, |setup| {
+                let exchange = &mut setup.config.exchange;
+                exchange.head_errors = errors;
+                exchange.limits = exchange.limits.with_max_body(BodyLimit(1000));
+            });
+            let mut client = server.client();
+            for (path, length) in [
+                ("/bare", None),
+                ("/empty", Some("0")),
+                ("/filter-bare", None),
+                ("/filter-empty", Some("0")),
+            ] {
+                let head = client.ask(Method::HEAD, path, &[], true);
+                let got = client.wait(head);
+                assert_eq!((got.status, got.body.len()), (200, 0), "{path}");
+                assert_eq!(field(&got.fields, "content-length"), length, "{path}");
+            }
+            // It can announce content too, more than there may be.
+            let declared = [("content-length", "1001")];
+            let post = client.ask(Method::POST, "/collect", &declared, false);
+            let detail = client.wait(post).body.len().to_string();
+            let head = client.ask(Method::HEAD, "/", &declared, false);
+            let got = client.wait(head);
+            assert_eq!((got.status, got.body.len()), (413, 0));
+            let length = (errors == HeadErrors::Detailed).then_some(&detail[..]);
+            assert_eq!(field(&got.fields, "content-length"), length);
+            assert!(errors == HeadErrors::Empty || detail != "0");
+            drop(client);
+            server.finish();
+        }
     });
 }
 

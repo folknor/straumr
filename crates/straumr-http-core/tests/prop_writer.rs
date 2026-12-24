@@ -125,7 +125,8 @@ proptest! {
             response = response.header(n, v);
         }
         response = match &body {
-            Body::None { .. } => response,
+            Body::None { as_full: false } => response,
+            Body::None { as_full: true } => response.body(&b""[..]),
             Body::Full(b) => response.body(b.clone()),
             Body::Length(b) => response.content_length(b.len() as u64),
             Body::Chunked(_) => response.chunked(),

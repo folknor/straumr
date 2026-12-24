@@ -493,7 +493,7 @@ fn write_request(
     if !request.has_host {
         return Err(UsageError::MissingHost);
     }
-    if request.expect_continue == Continue::Wait && matches!(request.body, OutBody::Full(_)) {
+    if request.expect_continue == Continue::Wait && request.body.bytes().is_some() {
         return Err(UsageError::InvalidState(
             crate::InvalidState::ExpectNeedsStream,
         ));
@@ -501,7 +501,8 @@ fn write_request(
     let method = Kind::from(request.method());
     let expects_body = matches!(method, Kind::Post | Kind::Put | Kind::Patch);
     let mut encoder = match &request.body {
-        OutBody::Full(b) if b.is_empty() && !expects_body => Encoder::Discard,
+        body if !expects_body && body.bytes().is_some_and(<[u8]>::is_empty) => Encoder::Discard,
+        OutBody::Empty => Encoder::Length(BodyLength::new(0)),
         OutBody::Full(b) => Encoder::Length(BodyLength::new(b.len() as u64)),
         OutBody::Length(n) => Encoder::Length(BodyLength::new(*n)),
         OutBody::Chunked => Encoder::Chunked,
@@ -523,7 +524,7 @@ fn write_request(
     }
     // Issue before emitting the head so exhaustion leaves the output intact.
     let upload = match request.body {
-        OutBody::Full(_) => ReqWrite::Sent,
+        OutBody::Empty | OutBody::Full(_) => ReqWrite::Sent,
         OutBody::Length(_) | OutBody::Chunked if request.expect_continue == Continue::Wait => {
             ReqWrite::WaitingContinue(BodyToken::issue()?, encoder)
         }

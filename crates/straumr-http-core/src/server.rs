@@ -18,9 +18,9 @@ use crate::{
         scanner::{HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
     },
     preface::is_h2_preface,
-    status::{HandOff, ResponseKind, must_be_empty, response_kind, write_status_line},
+    status::{HandOff, ResponseKind, response_kind, write_status_line},
     wire::{push_framing, push_last_chunk_with_trailers, write_field},
-    write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef},
+    write::{Announced, BodyPlan, OutgoingBody, Output, ResponseHeadRef},
 };
 
 /// What a [`ServerConn`] has for the caller after [`poll`](ServerConn::poll).
@@ -729,8 +729,9 @@ impl ServerConn {
     /// for a streamed body ([`Response::chunked`],
     /// [`Response::content_length`]) that still has content to send. Pass
     /// its token to [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
-    /// For `HEAD` a streamed body's framing fields are written but the plan
-    /// is `None`, and body calls are refused.
+    /// For `HEAD` the framing fields of the body are written but the plan is
+    /// `None`, and body calls are refused. A response that says nothing of a
+    /// body has none to write there, see [`Response::new`].
     /// Started before the request body was read, either kind is the last
     /// thing on the connection: to use the body, read it first.
     /// After a parse error, one response may still be sent; it is marked
@@ -931,7 +932,7 @@ impl ServerConn {
             return Err(e);
         }
         let status = interim.status();
-        if !matches!(&interim.body, OutBody::Full(b) if b.is_empty()) {
+        if !interim.body.bytes().is_some_and(<[u8]>::is_empty) {
             return Err(UsageError::BodyNotAllowed);
         }
         let RequestPhase::Active(exchange) = &mut self.state else {
@@ -1393,31 +1394,19 @@ impl ServerConn {
             ));
         }
         let kind = response_kind(self.answer_method(), status.as_status());
-        let send_framing = matches!(kind, ResponseKind::Body | ResponseKind::Head);
-        if !send_framing && !matches!(body, OutgoingBody::Empty | OutgoingBody::Full(0)) {
-            return Err(UsageError::BodyNotAllowed);
-        }
-        // One of unknown length is refused as well: that of a 205 is known.
-        if must_be_empty(kind, status.as_status())
-            && !matches!(
-                body,
-                OutgoingBody::Empty | OutgoingBody::Full(0) | OutgoingBody::Length(0)
-            )
-        {
-            return Err(UsageError::BodyNotAllowed);
-        }
+        let announced = body.announce(kind, status.as_status())?;
         let mut persistence = self.response_persistence(kind, upgrade, spec.close())?;
-        let encoder = match body {
-            OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),
-            OutgoingBody::Full(n) | OutgoingBody::Length(n) => Encoder::Length(BodyLength::new(n)),
-            OutgoingBody::Chunked if version == Version::Http10 => {
+        let framing = match announced {
+            Announced::Nothing => None,
+            Announced::Length(n) => Some(Encoder::Length(BodyLength::new(n))),
+            Announced::Unmeasured if version == Version::Http10 => {
                 // HEAD ends at the blank line even without a known length.
                 if kind == ResponseKind::Body {
                     persistence = persistence.restrict(CloseReason::UntilClose);
                 }
-                Encoder::CloseDelimited
+                Some(Encoder::CloseDelimited)
             }
-            OutgoingBody::Chunked => Encoder::Chunked,
+            Announced::Unmeasured => Some(Encoder::Chunked),
         };
 
         // The engine alone decides whether content follows the head. An
@@ -1436,7 +1425,7 @@ impl ServerConn {
         Ok(HeadPlan {
             version,
             has_date,
-            framing: send_framing.then_some(encoder),
+            framing,
             persistence,
             body,
         })
@@ -1786,11 +1775,7 @@ impl HeadSource for Response {
 
     #[inline]
     fn body(&self) -> OutgoingBody {
-        match &self.body {
-            OutBody::Full(b) => OutgoingBody::Full(b.len() as u64),
-            OutBody::Length(n) => OutgoingBody::Length(*n),
-            OutBody::Chunked => OutgoingBody::Chunked,
-        }
+        self.outgoing_body()
     }
 
     #[inline]
