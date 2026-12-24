@@ -649,9 +649,9 @@ impl App {
     /// [`Reply`], or a [`Result`] of either with an [`io::Error`] or a
     /// [`BodyError`](crate::BodyError), so `?` works.
     ///
-    /// On [`blocking::Server`](super::blocking::Server) it runs on the
-    /// connection's thread, unless a layer has moved the request away from
-    /// it. Other drivers run it on a worker thread, up to
+    /// For HTTP/1.1 on [`blocking::Server`](super::blocking::Server) it runs on
+    /// the connection's thread, unless a layer has moved the request away from
+    /// it. HTTP/2 and the other drivers run it on a worker thread, up to
     /// [`max_workers`](Self::max_workers) at once, and answer 503 beyond that.
     ///
     /// ```
@@ -809,8 +809,8 @@ impl App {
     /// });
     /// ```
     ///
-    /// Outside [`blocking::Server`](super::blocking::Server) the rest of the
-    /// request moves to one worker thread, under
+    /// But for HTTP/1.1 on [`blocking::Server`](super::blocking::Server), the
+    /// rest of the request moves to one worker thread, under
     /// [`max_workers`](Self::max_workers). An async layer behind this one that
     /// moves the request on, to a task of its own for one, moves it off that
     /// thread: a synchronous handler then needs a worker of its own.
@@ -829,8 +829,8 @@ impl App {
         }));
     }
     /// Maximum concurrent offloaded synchronous handlers, layers and body
-    /// sources for this app. The blocking server runs synchronous handlers,
-    /// layers and body sources inline, but for requests that a layer
+    /// sources for this app. On HTTP/2 all of them are. For HTTP/1.1 the
+    /// blocking server runs them inline, but for requests that a layer
     /// moves to another thread. The default is 256.
     pub fn max_workers(&mut self, limit: usize) {
         self.workers.limit.store(limit, Ordering::Relaxed);

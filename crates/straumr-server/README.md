@@ -100,12 +100,15 @@ fn main() -> io::Result<()> {
 ```
 
 - **Handlers and errors:** Handlers and middleware return `Response`, `Reply`,
-  or a `Result` with `io::Error` or `BodyError`. A returned `BodyError` uses
-  `BodyError::status()`, even when passed through `io::Error`. For example,
-  an oversized upload gives 413, an unavailable body gives 500, and failure
-  to start an upload thread gives 503. Ordinary application I/O errors give
-  500. Middleware can inspect returned errors with `Reply::error()` and
-  upload failures with `Reply::upload_failure()`.
+  or a `Result` with `io::Error` or `BodyError`. A `BodyError`, also inside the
+  `io::Error` of a failed read, gives its `BodyError::status()`: a 4xx if the
+  client is at fault, such as 408 for a slow upload and 413 for one that is too
+  large, and otherwise 500, or 503 if the system had no thread to receive the
+  upload. Ordinary application I/O errors give 500. If the upload has failed by
+  the time a handler answers, its own answer is sent only if that is a buffered
+  4xx or 5xx, and otherwise the one for the failure. Middleware can inspect
+  returned errors with `Reply::error()` and upload failures with
+  `Reply::upload_failure()`.
 - **Listeners:** Add as many listeners as needed with `tcp`, `tls`, `unix`, and
   `bind_unix`. They share admission and shutdown (`shutdown()` drains within
   `drain_timeout`; `abort()` stops immediately). `request.info.listener`
@@ -114,8 +117,9 @@ fn main() -> io::Result<()> {
   `Reply::chunks`, `Reply::reader`, or `Reply::writer`, and server-sent events
   with `Reply::events`, `Reply::sse`, or `Reply::sse_chunks` (async event
   streams send automatic heartbeats configured by `Config::heartbeat` and
-  `Config::silence`). Transform bodies with `Reply::filter_body`. Set `Config::on_disconnect` to end quiet replies or pending
-  requests when a client disconnects, or cancels one of HTTP/2.
+  `Config::silence`). Transform bodies with `Reply::filter_body`. Set
+  `Config::on_disconnect` to end a quiet reply or a pending request when its
+  client disconnects or, on HTTP/2, cancels it.
 - **Limits on concurrency:** `Concurrency::with_queue` lets so many run at once,
   and so many more wait, for a time you set, before the answer is 503. Give the
   same one to as many routes as should share it: `App::collected_route` receives
@@ -228,14 +232,21 @@ they offer only `http/1.1`. A client that omits ALPN gets HTTP/1.1. If it sends
 an ALPN list, the handshake needs a common protocol. For example, a client
 offering only `h2` cannot connect over TLS 1.2.
 
-With `Acceptor::with_config`, list the protocols in server preference order.
-An empty list (the `ServerConfig` default) offers only `http/1.1`. A nonempty
-list must include `http/1.1` and may also include `h2`.
+With `Acceptor::with_config`, HTTP/2 needs `h2` in the ALPN list of the
+`ServerConfig`, and still TLS 1.3. List the protocols in server preference
+order. An empty list (the `ServerConfig` default) offers only `http/1.1`. A
+nonempty list must include `http/1.1`.
 
 Both versions use the same routes, middleware and handlers. Set `Config::http2`
 to `None` to disable HTTP/2, or change its `limits`, such as the number of
 concurrent requests per connection. Behind a proxy that speaks cleartext
-HTTP/2 to the server, turn on `Http2::prior_knowledge`.
+HTTP/2 to the server, turn on `Http2::prior_knowledge`. For a stream of your
+own, `web::runtime::serve_connection` can speak HTTP/2 (over TLS, after
+`Acceptor::accept_http2`), and `web::serve_connection` speaks only HTTP/1.1.
+
+On HTTP/2, synchronous handlers, layers and body sources run on worker threads,
+on `web::blocking::Server` too. `App::max_workers` bounds them, and a request
+that finds no free worker gets 503.
 
 On HTTP/2 a handler can read on in the request while its reply is being sent, and
 `Reply::trailers` says how it went behind the last byte. That is what a gRPC
@@ -262,10 +273,11 @@ app.route(Method::POST, "/echo.Echo/Talk", BodyLimit(1 << 30), |req| async move 
 });
 ```
 
-This example needs HTTP/2. On HTTP/1.1 the request body closes when the
-app returns its reply. On HTTP/2, a read error in the example cuts the
-stream short and the client gets no success trailer. A reply known to have
-zero length ends with its headers, so it cannot send trailers.
+This example needs HTTP/2. On HTTP/1.1 nothing more can be read of the request
+body once the app has returned its reply. If a read fails in the example, the
+stream is reset and the client gets no trailers. A reply that is known to have
+no body ends with its headers and drops its trailers. If a call fails before its
+first message, answer without a body and put `grpc-status` among the headers.
 
 Graceful shutdown tells HTTP/2 clients to stop sending new requests and gives
 existing requests up to the drain timeout to finish. There are no upgrades on

@@ -45,8 +45,8 @@ limits.
   `straumr-proxy` when proxies are needed).
 - **`straumr-server`:** HTTP/1.1 server and optional web layer, whose servers
   speak HTTP/2 as well. The web layer supports neither server push nor extended
-  `CONNECT`. The standalone HTTP/2 server engine in `straumr-http-core` can
-  enable extended `CONNECT` with `Config::new().connect_protocol(true)`.
+  `CONNECT`. The HTTP/2 server engine of `straumr-http-core`, used by itself,
+  accepts extended `CONNECT` if `h2::conn::Config::connect_protocol` is on.
 - **`straumr-ws`:** RFC 6455 WebSocket client and server. WebSocket extensions,
   including compression (`permessage-deflate`), are not implemented.
 - **`straumr-proxy`:** proxy discovery, `NO_PROXY` matching, HTTP `CONNECT`,
@@ -73,13 +73,13 @@ limits.
   [tls-trust.md](tls-trust.md)).
 - **HTTP parsing, redirects, and limits (`straumr-http-core`, `straumr-http`):**
   client and server share the same HTTP/1.1 grammar and framing rules so
-  smuggling shapes are rejected identically.
-  Redirects default to `Redirect::Manual`.
-  `Redirect::Follow` refuses `https` to non-`https` downgrades, refuses
-  cross-origin request bodies unless rewritten, and strips credentials and
-  custom headers across origins (retaining only `Accept`, `Accept-Language`,
-  `Accept-Encoding`, and `User-Agent`). `SchemePolicy` can restrict cleartext
-  (`HttpsOnly`, `HttpsOrLoopback`). `wire_limit`, `body_limit`, and
+  smuggling shapes are rejected identically. For HTTP/2 see
+  [below](#http2-negotiation-and-limits). Redirects default to
+  `Redirect::Manual`. `Redirect::Follow` refuses `https` to non-`https`
+  downgrades, refuses cross-origin request bodies unless rewritten, and strips
+  credentials and custom headers across origins (retaining only `Accept`,
+  `Accept-Language`, `Accept-Encoding`, and `User-Agent`). `SchemePolicy` can
+  restrict cleartext (`HttpsOnly`, `HttpsOrLoopback`). `wire_limit`, `body_limit`, and
   `ClientLimits::buffered_body` (32 MiB default) bound response memory. Errors
   and `Debug` output omit URLs, header values, and bodies.
 - **HTTP server (`straumr-server`):** listeners share `Admission` limits (256
@@ -124,38 +124,72 @@ The web listeners in `straumr-server` enable HTTP/2 by default. Set
   `Acceptor::with_config` follows the configured order. An empty list means
   HTTP/1.1 only. A nonempty list must include `http/1.1` and may also include
   `h2`.
-- **Cleartext and custom transports** such as streams returned by a `tcp_with`
-  hook require `Http2::prior_knowledge` to accept an HTTP/2 preface. This is
-  off by default. Enable it only for trusted peers or proxies. If the hook
-  handles TLS, the web server cannot check what it negotiated. Prior knowledge
-  never overrides the built-in TLS handshake.
+- **Cleartext listeners, and streams returned by a `tcp_with` hook,** accept
+  HTTP/2 only with `Http2::prior_knowledge`. This is off by default. Enable it
+  only for trusted peers or proxies. If the hook handles TLS, the web server
+  cannot check what it negotiated. Prior knowledge never overrides the built-in
+  TLS handshake.
+- **A stream of your own** in `web::runtime::serve_connection` is treated as
+  cleartext too, unless `ContextInfo::tls` has the `Info` of its TLS handshake.
+  Then the protocol negotiated there applies.
+- **The pooled client** (`straumr-http`) speaks HTTP/1.1 unless
+  `Config::protocol` is `Protocol::Http2`. It then offers `h2` and `http/1.1`
+  by ALPN over TLS, and speaks HTTP/2 without negotiation over cleartext.
 
-Both HTTP/2 engines limit incoming encoded header blocks, decoded header lists
-and the number of `CONTINUATION` frames per block. Other limits apply per
-connection.
+The limits below keep a peer from using up memory or processing time. The web
+server takes them from `Http2::limits`, whose defaults are given here, except
+that it sets `max_output`, `auto_release` and `connect_protocol` itself. The
+client has settings for some of them in `ClientLimits`, and uses the same
+defaults for the others.
 
-- **Concurrent streams** default to 100 on the web server. The pooled client
-  uses the lower of `ClientLimits::h2_streams` (32 by default) and the peer's
-  advertised limit.
-- **Reset protection** (`reset_budget`) ends the connection by default when
-  the count exceeds both 200 and four times the number of completed responses.
-  Both engines count resets they send for peer errors, except when the client
-  cancels after too many informational responses. Only the server counts
-  incoming resets before the response ends. The server engine counts its
-  automatic `431` replies as resets instead of completed responses.
-- **Output** is subject to a `max_output` budget when queuing body data.
-  Headers, control frames and empty end markers can still be queued when that
-  budget is full. The web server uses `Http2::limits` with three overrides.
-  It sets `max_output` to 128 KiB and disables `auto_release` and
-  `connect_protocol`.
+- **Header size:** a decoded header list may take 16 KiB on the server
+  (`max_header_list_size`) and 64 KiB on the client
+  (`ClientLimits::h2_response_header_list_size`), counting 32 bytes for each
+  field beside its name and value. A request whose headers are over that is
+  answered with `431`, and one whose response headers are over it fails on the
+  client. The connection goes on.
+- **Header blocks:** one encoded block may take 64 KiB (`max_header_block`) and
+  32 `CONTINUATION` frames (`max_continuations`). The client allows a few more
+  frames, and larger blocks if its header list limit is raised above 64 KiB.
+  Anything over that ends the connection.
+- **Concurrent streams** (`max_concurrent_streams`) default to 100 per
+  connection on the web server, which refuses requests beyond that. The pooled
+  client opens as many as `ClientLimits::h2_streams` (32 by default) or the
+  server's advertised limit allows, whichever is lower.
+- **Received body data** that the application has not read is bounded by the
+  flow-control windows: on the server 256 KiB per request (`stream_window`) and
+  1 MiB per connection (`connection_window`). The client starts with 64 KiB and
+  8 MiB (`ClientLimits::h2_stream_window` and `h2_connection_window`) and can
+  raise each to 16 MiB on a fast connection.
+- **Rapid resets** (`reset_budget`): a peer can cause work cheaply by starting
+  requests and resetting them at once. The connection ends when the resets
+  exceed both 200 and four times the number of completed responses. The server
+  counts requests that the client resets before their response is complete, and
+  those that it rejects itself because they are malformed, too large, or more
+  than may be open at once. The client counts responses that it rejects as
+  malformed or too large.
+- **Control frames** (`control_budget`), such as `PING` and `SETTINGS`, cost work
+  but bring no request or body. The connection ends when they exceed both 1000
+  and ten times the number of requests, responses and body frames, or when more
+  than 1000 come with none of those between them.
+- **Output** that the peer does not read is bounded in two ways. Body data
+  waits while the output is full (`max_output`), at 128 KiB on the web server
+  and 256 KiB on the client. Headers and control frames can still be queued
+  then, but the connection ends when more than 1000 answers to the peer's own
+  frames, such as `PING` acknowledgments and resets, wait unread
+  (`max_unread_answers`).
 
-On the web server, a cancelled request keeps its stream slot while the server
-continues its work, including synchronous code that cannot be interrupted.
-Tasks spawned by the application do not reserve slots on their own. If such a
-task later calls a synchronous route or layer for the request, the request
-counts again while that code runs. This can temporarily put the connection
-over its limit. `App::max_workers` separately limits concurrent offloaded
-synchronous handlers, layers and body sources across the app.
+On the web server, a cancelled request keeps its place among the concurrent
+streams while the server continues its work, including synchronous code that
+cannot be interrupted. So a client cannot pile up work by cancelling requests
+and sending new ones. By default (`OnDisconnect::Ignore`) a handler goes on
+although its client has cancelled. Tasks spawned by the application do not
+count on their own. If such a task later calls a synchronous route or layer for
+the request, the request counts again while that code runs. This can temporarily
+put the connection over its limit. `App::max_workers` (256 by default)
+separately limits the synchronous handlers, layers and body sources that run on
+worker threads, across the app. On HTTP/2 all of them do, and a request that
+finds no free worker gets a `503`.
 
 ## Testing and verification
 
