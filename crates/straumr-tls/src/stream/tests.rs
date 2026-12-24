@@ -50,9 +50,10 @@ struct Pipe {
     closing: ErrorKind,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     closes: usize,
-    /// Every asynchronous read, write and flush panics.
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    /// Every read, write and flush panics, after it did its work.
     broken: bool,
+    /// Whether the waits were suspended when it panicked.
+    suspended: Option<bool>,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     wakers: [Option<core::task::Waker>; 2],
     /// A write found no room.
@@ -87,8 +88,8 @@ impl Pipe {
             closing: ErrorKind::NotConnected,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             closes: 0,
-            #[cfg(any(feature = "tokio", feature = "futures-io"))]
             broken: false,
+            suspended: None,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             wakers: [None, None],
             refused: false,
@@ -113,6 +114,12 @@ impl Pipe {
             self.waited[way] += 1;
         }
     }
+    fn give_way(&mut self) {
+        if self.broken {
+            self.suspended = self.waits.as_ref().map(Waits::suspended);
+            std::panic::panic_any("the transport");
+        }
+    }
     fn collect(&mut self) {
         self.peer.pop_into(&mut self.inbox).unwrap();
     }
@@ -133,6 +140,7 @@ impl Read for Pipe {
         self.inbox.drain(..n);
         self.room = self.room_after_read.take().unwrap_or(self.room);
         self.full = self.full_after_read.take().unwrap_or(self.full);
+        self.give_way();
         Ok(n)
     }
 }
@@ -153,6 +161,7 @@ impl Write for Pipe {
         let n = data.len().min(self.room);
         self.room -= n;
         self.unflushed.extend_from_slice(&data[..n]);
+        self.give_way();
         Ok(n)
     }
     #[expect(
@@ -160,6 +169,7 @@ impl Write for Pipe {
         reason = "The peer has to take whatever the stream under test sends"
     )]
     fn flush(&mut self) -> io::Result<()> {
+        self.give_way();
         if let Some(kind) = self.flushes.pop_front() {
             return Err(kind.into());
         }
@@ -1415,6 +1425,126 @@ fn a_panic_as_the_secrets_go_changes_nothing() {
     }
 }
 
+fn panics<T>(call: impl FnOnce() -> T) {
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+    assert_eq!(
+        panic.err().unwrap().downcast_ref(),
+        Some(&"the transport"),
+        "another panic"
+    );
+}
+
+/// The transport passed on a part of a record, or took input, and that is not known here.
+/// The next call would send the part again, or go on behind the gap.
+#[test]
+fn a_blocking_transport_that_panics_ends_both_directions() {
+    type Call = fn(&mut TlsStream<Pipe>);
+    let calls: [(&str, Call); 6] = [
+        ("write", |s| drop(s.write(b"x"))),
+        ("flush", |s| drop(s.flush())),
+        ("close", |s| drop(s.close())),
+        ("key update", |s| drop(s.request_key_update())),
+        ("read", |s| drop(s.read(&mut [0]))),
+        ("read past output", |s| drop(s.read_past_output(&mut [0]))),
+    ];
+    for version in [TLS12, TLS13] {
+        for (name, call) in calls {
+            if name == "key update" && version == TLS12 {
+                continue;
+            }
+            let dropped = Arc::default();
+            // The session drops that, and a second panic must not get in the way of the first.
+            let mut s = open_logged(version, Arc::new(Brittle(Arc::clone(&dropped))));
+            s.get_mut().say(b"theirs");
+            s.get_mut().room = 7;
+            s.get_mut().broken = true;
+            assert!(remembers(&s));
+            panics(|| call(&mut s));
+            assert_eq!(dropped.load(Ordering::Relaxed), 1, "{name}");
+            assert!(!remembers(&s), "{name}");
+            assert!(!s.output_owed(), "{name}");
+
+            // It works again, and is left alone.
+            s.get_mut().broken = false;
+            s.get_mut().room = usize::MAX;
+            let (reads, sent) = (s.get_ref().reads, s.get_ref().unflushed.len());
+            for _ in 0..2 {
+                for error in [
+                    s.write(b"x").unwrap_err(),
+                    s.flush().unwrap_err(),
+                    s.close().unwrap_err(),
+                    s.request_key_update().unwrap_err(),
+                    s.read(&mut [0]).unwrap_err(),
+                    s.read_past_output(&mut [0]).unwrap_err(),
+                ] {
+                    assert_eq!(error.kind(), ErrorKind::Other, "{name}");
+                    assert!(transport_error(&error).is_none(), "nobody said it");
+                }
+            }
+            assert_eq!(s.get_ref().reads, reads, "{name}");
+            assert_eq!(s.get_ref().unflushed.len(), sent, "{name}");
+            assert!(s.into_parts().is_err(), "{name}");
+        }
+    }
+}
+
+/// What was read before the panic is still handed out, with the end behind it if the peer
+/// had said one.
+#[test]
+fn a_blocking_transport_that_panics_does_not_hide_what_came_before() {
+    for version in [TLS12, TLS13] {
+        for ended in [false, true] {
+            let mut s = open(version);
+            s.get_mut().say(b"data");
+            if ended {
+                say_goodbye(&mut s);
+            }
+            assert_eq!(s.read(&mut [0]).unwrap(), 1);
+            assert_eq!(s.connection().received_close_notify(), ended);
+            s.get_mut().broken = true;
+            panics(|| s.flush());
+            assert!(!remembers(&s));
+            let mut rest = [0; 8];
+            assert_eq!(s.read(&mut rest).unwrap(), 3);
+            assert_eq!(&rest[..3], b"ata");
+            for _ in 0..2 {
+                match s.read(&mut rest) {
+                    Ok(n) => assert!(ended && n == 0),
+                    Err(error) => assert!(!ended && error.kind() == ErrorKind::Other),
+                }
+            }
+            assert_eq!(kind(s.write(b"x")), ErrorKind::Other);
+        }
+    }
+}
+
+/// The first failure of a direction stays what it was.
+#[test]
+fn a_panic_replaces_no_failure_from_before() {
+    let mut s = open(TLS13);
+    s.get_mut().silence = ErrorKind::ConnectionReset;
+    assert_eq!(kind(s.read(&mut [0])), ErrorKind::ConnectionReset);
+    s.get_mut().broken = true;
+    panics(|| s.flush());
+    assert_eq!(kind(s.read(&mut [0])), ErrorKind::ConnectionReset);
+    assert_eq!(kind(s.flush()), ErrorKind::Other);
+}
+
+/// The wait for input is allowed again after a panic in a read that had no room.
+#[test]
+fn a_panic_in_a_read_without_room_leaves_no_wait_suspended() {
+    let mut s = open(TLS13);
+    s.get_mut().waits = Some(Waits::default());
+    s.get_mut().room = 0;
+    assert_eq!(s.write(b"x").unwrap(), 1);
+    s.get_mut().say(b"theirs");
+    s.get_mut().broken = true;
+    panics(|| s.read(&mut [0]));
+    assert_eq!(s.get_ref().suspended, Some(true), "it could have waited");
+    assert!(!s.get_ref().waits.as_ref().unwrap().suspended());
+    assert_eq!(kind(s.read(&mut [0])), ErrorKind::Other);
+}
+
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod sides {
     use super::*;
@@ -1434,9 +1564,7 @@ mod sides {
             way: usize,
             op: impl FnOnce(&mut Pipe) -> io::Result<T>,
         ) -> Poll<io::Result<T>> {
-            if io.broken {
-                panic_any("the transport");
-            }
+            io.give_way();
             match op(io) {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     io.wakers[way] = Some(cx.waker().clone());
@@ -1811,11 +1939,6 @@ mod sides {
         assert_eq!(failed(tasks.read(&mut s)), ErrorKind::InvalidData);
         assert!(tasks.woken().1);
         assert_eq!(failed(tasks.flush(&mut s)), ErrorKind::InvalidData);
-    }
-
-    fn panics<T>(poll: impl FnOnce() -> Poll<T>) {
-        let panic = catch_unwind(AssertUnwindSafe(poll)).err().unwrap();
-        assert_eq!(panic.downcast_ref(), Some(&"the transport"));
     }
 
     /// Whoever sleeps on the other side is told, and the transport is left alone: it

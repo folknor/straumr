@@ -88,9 +88,11 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// [`SigningKey::External`](crate::tls::SigningKey::External) nobody has failed, and
 /// nothing is sent.
 ///
-/// If the transport panics in an asynchronous call, the panic goes on there and
-/// the stream has failed in both directions. What was decrypted before is still
-/// handed out, and an end that the peer had said by then is still the end.
+/// If the transport panics in a call of an open stream, blocking or asynchronous, the panic goes
+/// on there and the stream has failed in both directions. It does not use the transport again.
+/// A direction that had failed before keeps that failure, and the other one has an error of the
+/// kind [`Other`](ErrorKind::Other). What was decrypted before is
+/// still handed out, and an end that the peer had said by then is still the end.
 ///
 /// # The end of the stream
 ///
@@ -669,11 +671,13 @@ impl<S: Read + Write> TlsStream<S> {
     /// the way and nothing was asked. Once this returns, one update is on its
     /// way, and a failure to send it is reported by the next write or flush.
     pub fn request_key_update(&mut self) -> io::Result<()> {
-        self.writable()?;
-        self.push()?;
-        self.conn.request_key_update().map_err(invalid)?;
-        drop(self.push());
-        Ok(())
+        self.unless_it_panics(|s| {
+            s.writable()?;
+            s.push()?;
+            s.conn.request_key_update().map_err(invalid)?;
+            drop(s.push());
+            Ok(())
+        })
     }
     /// Sends and flushes everything owed. `WouldBlock` leaves the rest for the
     /// next time, and any other failure is final.
@@ -736,9 +740,11 @@ impl<S: Read + Write> TlsStream<S> {
     /// [`WouldBlock`](ErrorKind::WouldBlock) nothing more can be written, and
     /// another call goes on.
     pub fn close(&mut self) -> io::Result<()> {
-        self.output.check()?;
-        self.ask_goodbye();
-        self.push()
+        self.unless_it_panics(|s| {
+            s.output.check()?;
+            s.ask_goodbye();
+            s.push()
+        })
     }
 
     /// As [`read`](Read::read), over a transport that never waits, although
@@ -756,7 +762,7 @@ impl<S: Read + Write> TlsStream<S> {
     /// It also gets what the peer sent before it closed, once the output has
     /// [failed](TlsStream#errors-and-going-on-after-one).
     pub fn read_past_output(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.read_plain(out, false)
+        self.unless_it_panics(|s| s.read_plain(out, false))
     }
 
     fn read_plain(&mut self, out: &mut [u8], send_first: bool) -> io::Result<usize> {
@@ -845,8 +851,10 @@ impl<S: Read + Write> TlsStream<S> {
 }
 impl<S: Read + Write> Write for TlsStream<S> {
     fn flush(&mut self) -> io::Result<()> {
-        self.flush_owed = true;
-        self.push()
+        self.unless_it_panics(|s| {
+            s.flush_owed = true;
+            s.push()
+        })
     }
     /// Once the engine has accepted the bytes they are written: the count
     /// is returned even when pushing their records to the transport then
@@ -854,21 +862,23 @@ impl<S: Read + Write> Write for TlsStream<S> {
     /// latched and reported by the next write, flush or close, and by a read
     /// unless the peer had closed its side.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.writable()?;
-        // Earlier output that cannot be delivered fails this call before
-        // any of `buf` is taken.
-        self.push()?;
-        let n = buf.len().min(DRIVER_WRITE_CHUNK);
-        if n > 0 {
-            self.conn.send(&buf[..n]).map_err(invalid)?;
-            drop(self.push());
-        }
-        Ok(n)
+        self.unless_it_panics(|s| {
+            s.writable()?;
+            // Earlier output that cannot be delivered fails this call before
+            // any of `buf` is taken.
+            s.push()?;
+            let n = buf.len().min(DRIVER_WRITE_CHUNK);
+            if n > 0 {
+                s.conn.send(&buf[..n]).map_err(invalid)?;
+                drop(s.push());
+            }
+            Ok(n)
+        })
     }
 }
 impl<S: Read + Write> Read for TlsStream<S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.read_plain(out, true)
+        self.unless_it_panics(|s| s.read_plain(out, true))
     }
 }
 

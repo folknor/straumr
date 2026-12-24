@@ -22,18 +22,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## TLS
 
-## STR-889 - A `LocalSigner` that gets no random bytes reports no event
-
-`ConfigRng` in `straumr-tls/src/tls/connection/mod.rs`, through which the engines draw, reports
-`TlsEntropyUnavailable` when the configured `EntropySource` fails. `Connection::drive_signer` hands
-that source to `HandshakeSigner::start_sign` as it is (`signer_entropy`), and the adapter in
-`LocalSigner::start_sign` (`tls/signer.rs`) only passes the failure on. So the same key reports the event if it is
-installed as a `SigningKey` and not if it is installed with `Identity::with_signer(LocalSigner)`. The caller
-gets the error in both cases, in the second as `Error::SignerFailed` with the other as its cause. It takes an
-RSA or ML-DSA key and a source that fails just at the signature. Move: report at the draw, by giving signers the source in a
-wrapper that does so, such as `ConfigRng` itself. Not by looking at the error: one that a device's own
-signer returns need not be about the configured source. From reading, not run.
-
 ## STR-904 - A sound certificate is called malformed for a policy qualifier that is not known
 
 `parse_certificate_policies` in `straumr-tls/src/x509/cert/parse.rs` gives `Error::Malformed` if the `certificatePolicies`
@@ -44,22 +32,11 @@ once, so it hides a real fault later in the extension. For names of unknown form
 `subjectAltName` there is `Error::UnsupportedName`, which comes only once the rest of that extension is found in order
 (`walk_general_names`). It takes an authority that marks the policies critical and uses a qualifier of its own. Move: the
 same order here, with an error that says that this crate reads no further. No variant of `x509::Error` fits:
-`UnsupportedName` is about names and `LimitExceeded` about counts. From reading, not run.
-
-## STR-906 - A blocking `TlsStream` goes on after its transport panicked
-
-An asynchronous call whose transport panics ends the stream in both directions (`attend` and `lose_transport` in
-`straumr-tls/src/stream/asynchronous.rs`), and the documentation of `TlsStream` promises that for asynchronous calls only. In
-the blocking driver, `push` and `receive` in `straumr-tls/src/stream.rs` call the transport with nothing around it, so
-no failure is kept. If a `write` passes some bytes on and then panics, the place in the queued ciphertext has not
-moved, and the next call that sends offers the same bytes again. The peer gets part of a record twice and
-ends the connection over a record that does not open. If a `read` panics after it has taken input, that input is
-missing in the same way. The secrets also stay until the stream is dropped, and an exporter still answers. No forged or
-repeated data is accepted. It takes a transport of the caller's that panics, and a caller that catches that and uses the
-stream again. Two places are not affected: a panic in a constructor, the `wait` of `new_awaiting` included, drops the stream, and
-`tell_peer` runs on an open stream only after both directions have failed. Move: end the stream as `lose_transport` does, by a
-guard around those calls or a `catch_unwind`, and say so in the documentation for both kinds of call. From reading, not
-reproduced.
+`UnsupportedName` is about names and `LimitExceeded` about counts. Another shape to weigh, not argued out: the parser
+only notes such a qualifier, and `CaRole::check_critical_extensions` refuses the certificate with
+`UnsupportedCritical`, as it does for any critical extension that is not known. That needs no new error and hides no
+fault elsewhere in the certificate, but `Certificate::parse_der` would then accept it, so every reader of
+decoded certificates has to be gone through first. From reading, not run.
 
 ## HTTP
 

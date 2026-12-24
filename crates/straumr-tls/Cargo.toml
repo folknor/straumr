@@ -58,6 +58,7 @@ rustix = { workspace = true, features = ["event"] }
 windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"]}
 
 [dev-dependencies]
+straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
 # For the README.
 straumr-time = { workspace = true, features = ["socket"] }

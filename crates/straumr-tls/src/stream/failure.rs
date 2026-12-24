@@ -9,7 +9,7 @@ use crate::tls::Error;
 use alloc::sync::Arc;
 use core::fmt;
 use std::io::{self, ErrorKind};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// The payload of an error that is about the transport under TLS. Its source
 /// is what the transport said.
@@ -42,6 +42,19 @@ impl core::error::Error for TransportError {
     }
 }
 
+/// The payload of the error that a call which panicked leaves behind. Nobody knows here
+/// whose code it was, so it does not count as something the transport said.
+#[derive(Debug)]
+struct Panicked;
+
+impl fmt::Display for Panicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an earlier call of the TLS stream panicked")
+    }
+}
+
+impl core::error::Error for Panicked {}
+
 /// What the transport under a [`TlsStream`](crate::TlsStream) said, if the
 /// stream passed that on as its own error. `None` for an error that is the
 /// transport's own, as one with a code of the operating system is, and for an
@@ -61,6 +74,8 @@ pub(super) enum Failure {
     System(i32),
     /// Anything else the transport said, under the kind it is reported with.
     Below(ErrorKind, Arc<io::Error>),
+    /// A call panicked, most likely in the transport.
+    Panicked,
 }
 
 impl Failure {
@@ -90,6 +105,7 @@ impl Failure {
             Self::Own(kind, error) => io::Error::new(*kind, error.clone()),
             Self::System(code) => io::Error::from_raw_os_error(*code),
             Self::Below(kind, error) => io::Error::new(*kind, TransportError(Arc::clone(error))),
+            Self::Panicked => io::Error::other(Panicked),
         }
     }
 
@@ -151,6 +167,30 @@ impl<S> TlsStream<S> {
     pub(super) fn end_output(&mut self, failure: Failure) {
         self.output.set(failure);
         self.forget_if_over();
+    }
+    /// After a panic the transport is not used again in either direction. An end that
+    /// the peer had already said needs no more input, and is still reached behind the data
+    /// before it.
+    pub(super) fn end_after_panic(&mut self) {
+        self.end_output(Failure::Panicked);
+        if !self.conn.received_close_notify() {
+            self.end_input(Failure::Panicked);
+        }
+    }
+    /// Runs one call of an open blocking stream. If it panics, the stream has failed before
+    /// the panic goes on: a write may have passed on a part of a record, and a read may have
+    /// taken input that is lost with it.
+    ///
+    /// It goes around the whole call. The end drops things of the caller's, whose own
+    /// panics can only be contained once the first one has been caught.
+    pub(super) fn unless_it_panics<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> T {
+        match catch_unwind(AssertUnwindSafe(|| call(self))) {
+            Ok(result) => result,
+            Err(panic) => {
+                self.end_after_panic();
+                resume_unwind(panic)
+            }
+        }
     }
     /// Has the session forget its secrets once no record will be opened or sealed any more and
     /// something failed (RFC 8446 §6). To be called after everything that ends a direction: a

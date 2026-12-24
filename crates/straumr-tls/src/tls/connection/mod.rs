@@ -52,6 +52,15 @@ impl ConfigRng {
 
 impl RngCore for ConfigRng {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+        super::EntropySource::try_fill(self, dest)
+    }
+}
+
+/// For a [`HandshakeSigner`](super::HandshakeSigner), which is given the source itself. The
+/// failure is reported where it was asked for bytes: an error that a signer returns need
+/// not be about this source, and one that copes without it returns none.
+impl super::EntropySource for ConfigRng {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
         self.0.try_fill(dest).inspect_err(|_| {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);
         })
@@ -132,7 +141,7 @@ pub struct Connection {
     /// Transparent pluggable signer (from [`Identity::with_signer`](super::Identity::with_signer)),
     /// brokered by [`Connection::drive`]. Absent for built-in keys and manual signing.
     signer: Option<alloc::sync::Arc<dyn super::signer::HandshakeSigner>>,
-    signer_entropy: Arc<dyn super::EntropySource>,
+    signer_entropy: ConfigRng,
     /// What a client offered in its first hello.
     offer: Option<Arc<super::Offer>>,
     /// The in-flight external signing operation, while [`Connection::drive`] is
@@ -173,7 +182,7 @@ impl Connection {
         Ok(Connection {
             session: Session::new(engine),
             signer: engines.signer.clone(),
-            signer_entropy: Arc::clone(&engines.rng),
+            signer_entropy: ConfigRng::new(&engines.rng),
             offer: Some(Arc::clone(&engines.offer)),
             active_sign: None,
             received: 0,
@@ -224,7 +233,7 @@ impl Connection {
         Connection {
             session: Session::new(engine),
             signer: engines.signer.clone(),
-            signer_entropy: Arc::clone(&engines.rng),
+            signer_entropy: ConfigRng::new(&engines.rng),
             offer: None,
             active_sign: None,
             received: 0,
@@ -378,7 +387,7 @@ impl Connection {
             let op = {
                 let signer = self.signer.as_ref().ok_or(Error::InappropriateState)?;
                 signer
-                    .start_sign(req.scheme, &req.message, &*self.signer_entropy)
+                    .start_sign(req.scheme, &req.message, &self.signer_entropy)
                     .map_err(super::SignerFailure::of)?
             };
             self.active_sign = Some(op);

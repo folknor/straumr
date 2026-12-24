@@ -457,7 +457,7 @@ impl<S> TlsStream<S> {
         let result = match catch_unwind(AssertUnwindSafe(|| poll(self, cx))) {
             Ok(result) => result,
             Err(panic) => {
-                self.lose_transport();
+                self.end_after_panic();
                 let [reader, writer] = core::mem::take(&mut self.waiting.waiters);
                 let (own, other) = match side {
                     Side::Reader => (reader, writer),
@@ -496,17 +496,6 @@ impl<S> TlsStream<S> {
             }
         });
         result
-    }
-
-    /// It panicked, so it is not used again in either direction. An end that the peer
-    /// had already said needs no more input, and is still reached behind the data
-    /// before it.
-    fn lose_transport(&mut self) {
-        let failure = Failure::output(io::Error::other("the transport panicked"));
-        self.end_output(failure.clone());
-        if !self.conn.received_close_notify() {
-            self.end_input(failure);
-        }
     }
 
     // The caller sees the protocol error, so there is no later poll to
