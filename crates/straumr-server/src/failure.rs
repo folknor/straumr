@@ -558,6 +558,9 @@ impl Kept {
         if let Some(busy) = error.get_ref().and_then(|e| e.downcast_ref()) {
             return io::Error::new(kind, crate::web::NoWorker::clone(busy));
         }
+        if let Some(busy) = error.get_ref().and_then(|e| e.downcast_ref()) {
+            return io::Error::new(kind, crate::web::NoPlace::clone(busy));
+        }
         if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>()) {
             return io::Error::new(kind, *reason);
         }
@@ -616,6 +619,7 @@ impl fmt::Debug for Shown<'_> {
             let ours = ours
                 || payload.is::<Kept>()
                 || payload.is::<Silent>()
+                || payload.is::<crate::web::NoPlace>()
                 || payload.is::<crate::web::NoWorker>();
             #[cfg(feature = "tls")]
             let ours = ours

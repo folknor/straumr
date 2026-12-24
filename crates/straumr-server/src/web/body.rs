@@ -232,6 +232,19 @@ impl Body {
     /// passed on to another app has the limits of all its routes.
     pub async fn collect(mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         self.budget.restrict_collection(cap);
+        self.rest().await
+    }
+    /// Receive all that is still to come, and keep the body, which has ended
+    /// then. With `blocks` it is waited for on the calling thread.
+    pub(super) async fn receive(&mut self, blocks: bool) -> Result<Vec<u8>, BodyError> {
+        self.budget.restrict_collection(BodyLimit(u64::MAX));
+        let before = self.blocks;
+        self.blocks |= blocks;
+        let data = self.rest().await;
+        self.blocks = before;
+        data
+    }
+    async fn rest(&mut self) -> Result<Vec<u8>, BodyError> {
         let mut data = Vec::new();
         // Incoming yields between packets. Growing the read buffer to its
         // capacity on each poll would repeatedly clear the same spare bytes.

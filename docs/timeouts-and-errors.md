@@ -54,7 +54,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. |
+| `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers drop an async handler that still waits then. Synchronous code cannot be interrupted. |
 | `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each 16 KiB block. |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. |
 | `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
@@ -68,6 +68,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
 | `web::Config::upload_timeout` | 30 s | Wait for each 16 KiB of decoded request body progress. |
 | `web::Config::upload_total` | `None` | Total time to read a request body. |
+| `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503. `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
 | `web::Config::idle_buffer_timeout` | 1 s | Time to retain connection buffers while idle between keep-alive requests before shrinking them. |
@@ -154,7 +155,8 @@ the HTTP client's or WebSocket dialer's clock), `straumr-ws` via
 `straumr-sftp` via `SessionOptions::clock` (`ssh`'s own connect timeout and
 blocking local readers/writers still keep to real time), and `straumr-server`
 via `TransportConfig::clocks` (`Clocks { monotonic, wall }`, where `wall`
-supplies the HTTP `Date` header).
+supplies the HTTP `Date` header). A `web::Concurrency` limit can be shared by
+several servers, so its timeout goes by the system's clock whatever theirs is.
 
 ## Blocking sockets: use `TimedSocket`, not bare `TcpStream` timeouts
 

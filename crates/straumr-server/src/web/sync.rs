@@ -2,7 +2,7 @@
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker, and what is nested in one stays there.
 use super::{
-    App, ContextInfo, Next, Reader, Reply, Request, Task, Whose,
+    App, Concurrency, ContextInfo, Next, NoPlace, Place, Reader, Reply, Request, Task, Whose,
     drive::BLOCK,
     filter::{self, BodySink, Chain},
 };
@@ -92,8 +92,9 @@ thread_local! {
     static SCOPE: Cell<Option<NonZeroU64>> = const { Cell::new(None) };
 }
 /// Leave for a chain of layers to block: it holds on the thread of the
-/// [`scoped`] call that gave it, until that call returns. Moved to any other
-/// thread, or found again later on the same one, it is void.
+/// [`scoped`] or [`lend`] call that gave it, until that call returns. Moved to
+/// any other thread, or found again later on the same one, it is void. A
+/// connection has one for all its life, which holds wherever that is run.
 ///
 /// The owner of the scope can still spend its own thread badly. A layer that
 /// drives a runtime of its own right there, and has the rest of the chain
@@ -101,6 +102,11 @@ thread_local! {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Leave(Option<NonZeroU64>);
 impl Leave {
+    /// For one owner, that [lends](lend) it to a thread at a time.
+    pub fn new() -> Self {
+        static IDS: AtomicU64 = AtomicU64::new(1);
+        Self(NonZeroU64::new(IDS.fetch_add(1, Ordering::Relaxed)))
+    }
     /// That of the call in progress on this thread, if any.
     pub fn here() -> Self {
         Self(SCOPE.get())
@@ -113,16 +119,29 @@ impl Leave {
 /// thread to the chain. A waker or runtime handle can follow a task to
 /// another thread and cannot grant permission to block there.
 pub(crate) fn scoped<T>(call: impl FnOnce(Leave) -> T) -> T {
-    static IDS: AtomicU64 = AtomicU64::new(1);
+    let leave = Leave::new();
+    lend(leave, || call(leave))
+}
+/// Let this thread block for whoever has this leave. No other may have it at
+/// the same time.
+pub(crate) fn lend<T>(leave: Leave, call: impl FnOnce() -> T) -> T {
     struct Restore(Option<NonZeroU64>, PhantomData<*const ()>);
     impl Drop for Restore {
         fn drop(&mut self) {
             SCOPE.set(self.0);
         }
     }
-    let scope = NonZeroU64::new(IDS.fetch_add(1, Ordering::Relaxed));
-    let _outer = Restore(SCOPE.replace(scope), PhantomData);
-    call(Leave(scope))
+    let _outer = Restore(SCOPE.replace(leave.0), PhantomData);
+    call()
+}
+
+/// Run somebody else's code where its panic would hit the wrong one. The panic
+/// hook has told of it. What it was thrown with is not dropped: that is the
+/// same code, and may panic again.
+pub(super) fn contained(call: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(call)) {
+        std::mem::forget(payload);
+    }
 }
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
@@ -397,6 +416,14 @@ fn no_thread(whose: &Whose, error: io::Error) -> NoWorker {
     whose.failure(Phase::Spawn, Failed::internal(busy.clone().into()));
     busy
 }
+/// Wait for a place, and report it if the system has no thread for that.
+async fn admitted(limit: &Concurrency, whose: &Whose) -> Result<Place, NoPlace> {
+    limit.acquire().await.inspect_err(|busy| {
+        if matches!(busy, NoPlace::NoThread(_)) {
+            whose.failure(Phase::Spawn, Failed::internal(busy.clone().into()));
+        }
+    })
+}
 
 /// There is no worker to run a synchronous body: as many run as
 /// [`App::max_workers`] allows, or the system has no thread to give, which is
@@ -453,9 +480,7 @@ impl Drop for Panicked {
         self.owing.panicked(self.phase);
         // It is the application's, and this may run in the middle of another
         // panic, where a second one would end the process.
-        if let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-            std::mem::forget(again);
-        }
+        contained(|| drop(payload));
     }
 }
 /// Do a job on a worker for whoever has the other end of `tx`, unless nobody
@@ -647,57 +672,127 @@ impl App {
         limit: BodyLimit,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) {
-        self.synchronous(method, path, limit, None, handler);
+        let handler = Arc::new(handler);
+        self.synchronous(method, path, limit, move |workers, req, leave, whose| {
+            let handler = Arc::clone(&handler);
+            workers.run(req, leave, whose, move |req| handler(req).into())
+        });
     }
-    fn synchronous<R: Into<Reply>>(
+    fn synchronous<F: Future<Output = Reply> + Send + 'static>(
         &mut self,
         method: crate::Method,
         path: &str,
         limit: BodyLimit,
-        slots: Option<Arc<Workers>>,
-        handler: impl Fn(Request) -> R + Send + Sync + 'static,
+        call: impl Fn(Arc<Workers>, Request, Leave, Whose) -> F + Send + Sync + 'static,
     ) {
-        let workers = std::sync::Arc::<_>::clone(&self.workers);
-        let handler = Arc::new(handler);
-        let call = move |req, leave, whose| -> Task<Reply> {
-            let (workers, handler) = (Arc::clone(&workers), Arc::clone(&handler));
-            let slots = slots.clone();
-            Box::pin(async move {
-                let slot = match slots.map(|slots| slots.permit()) {
-                    Some(None) => return unavailable(),
-                    slot => slot,
-                };
-                let job = move |req| {
-                    let _slot = slot;
-                    handler(req).into()
-                };
-                workers.run(req, leave, whose, job).await
-            })
+        let workers = Arc::clone(&self.workers);
+        let handler = move |req, leave, whose| -> Task<Reply> {
+            Box::pin(call(Arc::clone(&workers), req, leave, whose))
         };
-        self.routes.insert_app(
-            method,
-            path,
-            super::app::RouteEntry {
-                limit,
-                handler: Arc::new(call),
-            },
-        );
+        let handler = Arc::new(handler);
+        let entry = super::app::RouteEntry { limit, handler };
+        self.routes.insert_app(method, path, entry);
     }
-    /// A [`blocking_route`](Self::blocking_route) with a limit of its own: at
-    /// most `parallel` calls at once on any driver, no waiting queue, 503
-    /// beyond. Offloaded calls also count against [`max_workers`](Self::max_workers).
-    /// An executing handler retains its slot until it returns, even
-    /// after shutdown.
+    /// A [`blocking_route`](Self::blocking_route) under a [`Concurrency`] limit,
+    /// on any driver. Routes given the same one share its places. A call that
+    /// gets none is answered with 503. One that waits for its place has no
+    /// thread on [`blocking::Server`](super::blocking::Server) and on Tokio,
+    /// unless it is behind a [`sync_layer`](Self::sync_layer), which holds its
+    /// own.
+    ///
+    /// The place is taken before the handler starts and given back once it has
+    /// returned, even if nobody waits for the reply any more. So it covers the
+    /// upload that the handler reads, and a slow client can keep it for as long
+    /// as `upload_timeout` and `upload_total` allow. If the handler needs all
+    /// of a small upload anyway, [`collected_route`](Self::collected_route) is
+    /// the better one. It does not cover the body of a streamed reply, or the
+    /// time it takes to send one.
+    ///
+    /// Offloaded calls also count against [`max_workers`](Self::max_workers),
+    /// for which nobody waits: there can be a 503 for want of a worker after the
+    /// wait for the place.
     pub fn sync_route<R: Into<Reply>>(
         &mut self,
         method: crate::Method,
         path: &str,
         limit: BodyLimit,
-        parallel: usize,
+        parallel: &Concurrency,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) {
-        let slots = Arc::new(Workers::new(parallel));
-        self.synchronous(method, path, limit, Some(slots), handler);
+        let (parallel, handler) = (parallel.clone(), Arc::new(handler));
+        self.synchronous(method, path, limit, move |workers, req, leave, whose| {
+            let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
+            async move {
+                let place = match admitted(&parallel, &whose).await {
+                    Ok(place) => place,
+                    Err(busy) => return busy.into(),
+                };
+                let job = move |req| {
+                    let _place = place;
+                    handler(req).into()
+                };
+                workers.run(req, leave, whose, job).await
+            }
+        });
+    }
+    /// A [`sync_route`](Self::sync_route) whose upload is received before the
+    /// call waits for its place, so no client holds one by being slow. The
+    /// handler gets the bytes beside the request, whose body has ended. An upload
+    /// that fails is answered as a handler does that passes the
+    /// [`BodyError`](crate::BodyError) on, and the handler is not called.
+    ///
+    /// Every connection can have up to `limit` bytes in memory for this,
+    /// whatever the [`Concurrency`] limit. Only if that has no room for another
+    /// caller by the time the head is there, the 503 comes before the upload.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Concurrency}};
+    ///
+    /// // Four at once, for both routes together. Another 64 wait for ten seconds.
+    /// let queries = Concurrency::with_queue(4, 64, Duration::from_secs(10));
+    /// let mut app = App::default();
+    /// for path in ["/query", "/batch"] {
+    ///     app.collected_route(Method::POST, path, BodyLimit(1 << 20), &queries, |_, body| {
+    ///         Response::new(FinalStatus::OK).body(body)
+    ///     });
+    /// }
+    /// ```
+    pub fn collected_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        parallel: &Concurrency,
+        handler: impl Fn(Request, Vec<u8>) -> R + Send + Sync + 'static,
+    ) {
+        let (parallel, handler) = (parallel.clone(), Arc::new(handler));
+        self.synchronous(
+            method,
+            path,
+            limit,
+            move |workers, mut req, leave, whose| {
+                let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
+                async move {
+                    if parallel.is_full() {
+                        return unavailable();
+                    }
+                    let data = match req.body.receive(leave.holds()).await {
+                        Ok(data) => data,
+                        Err(error) => return error.into(),
+                    };
+                    let place = match admitted(&parallel, &whose).await {
+                        Ok(place) => place,
+                        Err(busy) => return busy.into(),
+                    };
+                    let job = move |req| {
+                        let _place = place;
+                        handler(req, data).into()
+                    };
+                    workers.run(req, leave, whose, job).await
+                }
+            },
+        );
     }
     /// A layer written as a plain function. Call [`SyncNext::run`] for the
     /// reply of the remaining chain, or return early without it.
@@ -1614,7 +1709,7 @@ mod tests {
                 rest.await
             }
         });
-        app.sync_route(Method::GET, "/", BodyLimit(0), 1, |_| {
+        app.sync_route(Method::GET, "/", BodyLimit(0), &Concurrency::new(1), |_| {
             Response::new(FinalStatus::OK)
         });
         let mut held = Box::pin(app.call(Request::new(head(), Vec::new())));

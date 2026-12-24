@@ -1,7 +1,8 @@
 //! Where the connections of [`super::blocking::Server`] wait without a
 //! thread: between requests, before the first one, between the messages of a
-//! parked session, and for the peer to take what one has sent. One thread watches them all through the system's
-//! readiness poller (epoll on Linux and Android, kqueue on the BSDs and
+//! parked session, for the peer to take what one has sent, and while the
+//! application waits for something of its own. One thread watches them all
+//! through the system's readiness poller (epoll on Linux and Android, kqueue on the BSDs and
 //! macOS, `poll` elsewhere) and hands each that has work to the server's
 //! [`Threads`], which reuses threads that have just finished.
 use super::sync::{Job, Threads};
@@ -35,6 +36,9 @@ pub(crate) enum Interest {
     Room,
     /// Room, but not before the poller's retry time has passed.
     Later,
+    /// Nothing of the socket: the application waits, and calls
+    /// [`Poller::rouse`] through its waker.
+    Called,
 }
 
 pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
@@ -69,6 +73,8 @@ struct Parked {
     /// When to look at a socket the system did not take for watching, or was
     /// not given. There is no word of it otherwise. None if it is watched.
     look: Option<Instant>,
+    /// It is on the list of those the application has called.
+    roused: bool,
     task: Task,
 }
 impl Parked {
@@ -83,6 +89,9 @@ struct Table {
     /// The next time of each of the parked, and no others: a session parks
     /// again for every message, always with the same one.
     timers: BTreeSet<(Instant, u64)>,
+    /// Those the application has called. Each is there once for a
+    /// registration, which may be gone by now.
+    roused: Vec<u64>,
     /// Counts registrations, to tell one from the next with the same key.
     serial: u64,
     /// When the poller wakes up next, if it is waiting.
@@ -102,6 +111,9 @@ impl Table {
     }
     /// The next moment something is due, `retry` from now at the latest.
     fn due(&self, now: Instant, retry: Duration) -> Instant {
+        if !self.roused.is_empty() {
+            return now;
+        }
         let deferred = self.backlog.iter().filter_map(|(times, _)| times.next());
         let ends = deferred.chain(self.timers.first().map(|(at, _)| *at));
         let retry = Deadline::after(now, retry.min(MAX_WAIT));
@@ -198,10 +210,9 @@ impl Poller {
             return 0;
         }
         let later = interest == Interest::Later;
-        let refused = if later {
-            None
-        } else {
-            self.sys.add(&socket, key, interest).err()
+        let refused = match interest {
+            Interest::Later | Interest::Called => None,
+            Interest::Input | Interest::Room => self.sys.add(&socket, key, interest).err(),
         };
         // An immediate retry could just park again. Keep the key so a
         // notification or stop can still find a refused registration.
@@ -219,6 +230,7 @@ impl Poller {
             serial,
             times,
             look,
+            roused: false,
             task,
         };
         if let Some(at) = parked.next() {
@@ -243,7 +255,7 @@ impl Poller {
 
     /// Before the task runs, which can park the socket again.
     fn unwatch(&self, key: u64, parked: &Parked) {
-        if parked.look.is_none() {
+        if parked.look.is_none() && parked.interest != Interest::Called {
             self.sys.delete(&parked.socket, key, parked.interest);
         }
     }
@@ -279,6 +291,23 @@ impl Poller {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Have the watcher run a connection whose application waits, soon. This is
+    /// what a waker does, so it may be anywhere, under anybody's lock: it reads
+    /// no clock, and neither runs nor drops anything of the application's.
+    pub fn rouse(&self, key: u64) {
+        let mut table = self.table();
+        let Some(parked) = table.parked.get_mut(&key) else {
+            return;
+        };
+        if parked.interest != Interest::Called || std::mem::replace(&mut parked.roused, true) {
+            return;
+        }
+        table.roused.push(key);
+        if table.next.is_some() {
+            self.wake();
         }
     }
 
@@ -332,7 +361,8 @@ impl Poller {
 
     /// Drop what waits for room under this key.
     pub fn forget(&self, key: u64) {
-        drop(self.take_if(key, |parked| parked.interest != Interest::Input));
+        let room = |parked: &Parked| matches!(parked.interest, Interest::Room | Interest::Later);
+        drop(self.take_if(key, room));
     }
 
     /// The server is stopping: everyone hears of it.
@@ -345,19 +375,24 @@ impl Poller {
         }
     }
 
-    /// Drop whoever is still parked and end the poller's thread.
+    /// Drop whoever is still parked and end the poller's thread. What panics
+    /// while it is dropped takes nobody else along: its connection reports it.
     pub fn finish(&self) {
         let mut table = self.table();
         table.done = true;
         table.timers.clear();
+        table.roused.clear();
         self.wake();
         let parked = std::mem::take(&mut table.parked);
         let backlog = std::mem::take(&mut table.backlog);
         drop(table);
-        for (key, entry) in &parked {
-            self.unwatch(*key, entry);
+        for (key, entry) in parked {
+            self.unwatch(key, &entry);
+            super::sync::contained(|| drop(entry));
         }
-        drop((parked, backlog));
+        for job in backlog {
+            super::sync::contained(|| drop(job));
+        }
     }
 
     /// Give a connection a thread of the server's.
@@ -460,6 +495,12 @@ impl Poller {
                 let over = parked.times.next().is_some_and(|at| at <= now);
                 let reason = if over { Reason::Expired } else { Reason::Ready };
                 expired.push((parked, reason));
+            }
+            for key in std::mem::take(&mut table.roused) {
+                if table.parked.get(&key).is_some_and(|parked| parked.roused) {
+                    let parked = table.claim(key).expect("just seen");
+                    expired.push((parked, Reason::Notified));
+                }
             }
             (expired, std::mem::take(&mut table.backlog))
         };
@@ -564,7 +605,7 @@ mod sys {
             let flags = EventFlags::ONESHOT
                 | match interest {
                     Interest::Input => EventFlags::IN | EventFlags::RDHUP,
-                    Interest::Room | Interest::Later => EventFlags::OUT,
+                    Interest::Room | Interest::Later | Interest::Called => EventFlags::OUT,
                 };
             Ok(epoll::add(
                 &self.epoll,
@@ -663,7 +704,7 @@ mod sys {
             let fd = socket.fd().as_raw_fd();
             match interest {
                 Interest::Input => EventFilter::Read(fd),
-                Interest::Room | Interest::Later => EventFilter::Write(fd),
+                Interest::Room | Interest::Later | Interest::Called => EventFilter::Write(fd),
             }
         }
         pub fn add(&self, socket: &Endpoint, key: u64, interest: Interest) -> io::Result<()> {
@@ -796,7 +837,7 @@ mod fallback {
                 for (_, (socket, interest)) in watched() {
                     fds.push(socket.poll_fd(match interest {
                         Interest::Input => READABLE,
-                        Interest::Room | Interest::Later => PollFlags::OUT,
+                        Interest::Room | Interest::Later | Interest::Called => PollFlags::OUT,
                     }));
                 }
                 let limit = timeout.map(timespec);
@@ -1111,6 +1152,63 @@ mod tests {
         poller.park(5, gone, Interest::Input, Times::default(), task(tx, 5));
         let gone = Err(mpsc::RecvTimeoutError::Disconnected);
         assert_eq!(rx.recv_timeout(LIMIT), gone);
+    }
+
+    /// Only one that waits for that, once for each registration, and never on
+    /// the thread that calls.
+    #[test]
+    fn whoever_is_roused_runs_on_a_thread_of_the_server() {
+        let (poller, watcher) =
+            Poller::start(Instant::now, Threads::default(), Duration::from_secs(60)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let park = |interest| {
+            let (_peer, socket) = pair();
+            let tx = tx.clone();
+            let task = Box::new(move |why| tx.send((why, thread::current().id())).unwrap());
+            poller.park(1, socket, interest, Times::default(), task);
+        };
+        poller.rouse(1);
+        for _ in 0..3 {
+            park(Interest::Called);
+            assert!(!poller.notify(1));
+            poller.forget(1);
+            for _ in 0..100 {
+                poller.rouse(1);
+            }
+            let (why, ran) = rx.recv_timeout(LIMIT).unwrap();
+            assert_eq!(why, Reason::Notified);
+            assert_ne!(ran, thread::current().id());
+        }
+        park(Interest::Later);
+        poller.rouse(1);
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        poller.end(watcher);
+
+        // Without the watcher, to see what is left in the table.
+        let poller = Arc::new(Poller {
+            clock: Instant::now,
+            threads: Threads::default(),
+            retry: Duration::from_secs(60),
+            sys: sys::Sys::new().unwrap(),
+            table: Mutex::default(),
+            rung: Rung::default(),
+        });
+        let (_peer, socket) = pair();
+        poller.park(
+            1,
+            socket,
+            Interest::Called,
+            Times::default(),
+            Box::new(drop),
+        );
+        assert!(poller.table().timers.is_empty());
+        for _ in 0..100 {
+            poller.rouse(1);
+        }
+        assert_eq!(poller.table().roused, [1]);
+        let now = Instant::now();
+        assert_eq!(poller.table().due(now, poller.retry), now);
+        poller.finish();
     }
 
     /// A ring is for a connection that waits for input. The rest is for the

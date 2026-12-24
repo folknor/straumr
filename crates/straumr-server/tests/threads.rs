@@ -11,7 +11,7 @@ use straumr_server::{
     BodyError, BodyLimit, EventSink, ListenerEvent, Phase, Response,
     blocking::ShutdownHandle,
     web::{
-        App, Peer, Reply, Request, Upgraded,
+        App, Concurrency, Peer, Reply, Request, Upgraded,
         blocking::{Event, Next, Notify, Server, Stream},
         sse,
     },
@@ -112,7 +112,7 @@ fn plain_handlers_layers_and_errors() {
         straumr_server::Method::GET,
         "/none",
         BodyLimit(0),
-        0,
+        &Concurrency::new(0),
         |_| -> Response { unreachable!() },
     );
     app.route(
@@ -1300,9 +1300,13 @@ fn a_session_that_sends_more_than_it_may_leave_waits_for_its_peer() {
 fn limited_routes_share_the_app_offload_budget() {
     let mut app = App::default();
     app.max_workers(0);
-    app.sync_route(straumr_server::Method::GET, "/", BodyLimit(0), 1, |_| {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT)
-    });
+    app.sync_route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        &Concurrency::new(1),
+        |_| Response::new(straumr_server::FinalStatus::NO_CONTENT),
+    );
     let request = get("/");
     let reply = futures_lite::future::block_on(app.exchange(&request, Default::default())).unwrap();
     assert!(reply.starts_with(b"HTTP/1.1 503"));

@@ -40,7 +40,7 @@ fn app() -> App {
         straumr_server::Method::POST,
         "/echo",
         BodyLimit(4096),
-        2,
+        &straumr_server::web::Concurrency::new(2),
         |req| {
             let mut data = Vec::new();
             req.body.blocking().read_to_end(&mut data).unwrap();

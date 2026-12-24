@@ -3,9 +3,14 @@
 //! A connection has a thread while it has work: a request, its upload, its
 //! streamed reply, a session taken over. Synchronous handlers
 //! ([`App::blocking_route`]) may block as they like. Async ones work too, as
-//! long as they need no particular runtime. One that waits for more of its
-//! upload has a second thread do that. Between requests, and before the
-//! first, a connection waits on a readiness poller instead (epoll, kqueue, or
+//! long as they need no particular runtime. One that waits, for a
+//! [`Concurrency`](super::Concurrency) limit, a channel or a timer of its own,
+//! has no thread meanwhile, and goes on with any thread of the server. While it
+//! waits for more of its upload a thread does that. An async handler or layer
+//! that still waits when the connection is over, by `connection_timeout`, the
+//! end of `drain_timeout` or an abort, is dropped. Behind a synchronous layer
+//! it keeps that one's thread, and cannot be ended. Between requests, and before
+//! the first, a connection waits on a readiness poller (epoll, kqueue, or
 //! `poll` where neither exists) and costs its socket and its parked state.
 //! So does a [`Reply::session`](super::Reply::session) between its events and
 //! while its peer is slow to take what it sent, which suits many mostly idle
@@ -67,7 +72,7 @@ use crate::{
         ShutdownHandle, StopToken, Stream as _,
         endpoint::{self, Security},
         listener::{Events, Listen, Origin, Slot},
-        transport::{Socket, Transport},
+        transport::{Life, Socket, Transport},
     },
     exchange::{UploadPump, UploadState, UploadStep},
     failure::{CutShort, Failed},
@@ -276,8 +281,17 @@ impl Worker {
             std::sync::Arc::<_>::clone(slot),
             std::sync::Arc::<_>::clone(&cell),
         );
+        let life = Life::new(&self.config.transport, origin.start, Some(slot));
+        let end = life.total();
         let future = Box::pin(async move {
-            if let Err(failed) = worker.run(&owned, origin, &inner).await {
+            let mut ending = Ending {
+                slot: &owned,
+                life,
+                done: false,
+            };
+            let ran = worker.run(&owned, origin, &inner).await;
+            ending.done = true;
+            if let Err(failed) = ran {
                 let phase = failed.phase.unwrap_or_else(|| owned.current());
                 // Cutting a handshake short is part of stopping, and of making
                 // room.
@@ -290,8 +304,15 @@ impl Worker {
         Exec {
             future,
             cell,
-            poller: std::sync::Arc::<_>::clone(&self.poller),
-            slot: std::sync::Arc::<_>::clone(slot),
+            poller: Arc::clone(&self.poller),
+            call: Arc::new(Call {
+                key: slot.whose.id,
+                made: AtomicBool::new(false),
+                poller: Arc::downgrade(&self.poller),
+            }),
+            leave: super::sync::Leave::new(),
+            end,
+            slot: Arc::clone(slot),
         }
     }
 
@@ -373,6 +394,24 @@ impl Worker {
                 ended.map_err(upgraded)
             }
             Upgrade::State(_) => unreachable!("refused before the 101"),
+        }
+    }
+}
+
+/// Reports a connection that is dropped while the application still waits,
+/// since the server has ended.
+struct Ending<'a> {
+    slot: &'a Slot,
+    life: Life,
+    done: bool,
+}
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        // A panic is reported as one.
+        if !self.done && !thread::panicking() && self.slot.current() == Phase::Handler {
+            let reason = self.life.budget().err().unwrap_or(Cancelled::Forced);
+            let failed = Failed::from(reason).during(Phase::Handler);
+            self.slot.failure(failed);
         }
     }
 }
@@ -618,15 +657,43 @@ impl Future for Parking<'_> {
 /// How long a read of a connection taken over may take unless told otherwise.
 const READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Runs a connection on whatever thread it has. A wait for the socket parks
-/// it, and the thread goes. Any other wait, such as an async handler's, keeps
-/// the thread, as `block_on` does.
+/// Runs a connection on whatever thread it has. Any wait parks it, and the
+/// thread goes: one for the socket says so with an [`Ask`], and anything else is
+/// the application's, which wakes it.
 struct Exec {
     future: Pin<Box<dyn Future<Output = ()> + Send>>,
     cell: Arc<ParkCell>,
     poller: Arc<Poller>,
+    call: Arc<Call>,
+    /// That of its synchronous code to block. The connection has only one thread
+    /// at a time, so it is the same on each: what waited in the middle of a
+    /// request goes on in place.
+    leave: super::sync::Leave,
+    /// When `connection_timeout` ends it, whatever it waits for.
+    end: Deadline,
     // Dropped last, like the reference of every worker.
     slot: Arc<Slot>,
+}
+/// The waker of a connection. It is the same one all along, and an old one
+/// costs a poll at most. It holds nothing of the connection.
+struct Call {
+    key: u64,
+    /// Since the last poll began. Whoever makes it rouses the connection. If
+    /// that is not parked yet, it sees this once it is.
+    made: AtomicBool,
+    poller: Weak<Poller>,
+}
+impl Wake for Call {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.made.swap(true, Ordering::AcqRel)
+            && let Some(poller) = self.poller.upgrade()
+        {
+            poller.rouse(self.key);
+        }
+    }
 }
 pub(super) struct Signal {
     thread: thread::Thread,
@@ -657,13 +724,14 @@ impl Exec {
     /// The connection owns the thread for as long as this takes, so its
     /// synchronous code may run in place.
     fn run(self) {
-        super::sync::scoped(|_| self.advance());
+        super::sync::lend(self.leave, || self.advance());
     }
     fn advance(mut self) {
-        let signal = Signal::here();
-        let waker = Waker::from(std::sync::Arc::<_>::clone(&signal));
+        let waker = Waker::from(Arc::clone(&self.call));
         let mut cx = Context::from_waker(&waker);
         loop {
+            // What was called for by now is there for this poll to find.
+            self.call.made.swap(false, Ordering::AcqRel);
             if self.future.as_mut().poll(&mut cx).is_ready() {
                 return;
             }
@@ -703,17 +771,26 @@ impl Exec {
                 }
                 return;
             }
-            if !signal.take() {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerExecutorFallback {
-                    id: self.slot.whose.id,
-                });
-                loop {
-                    thread::park();
-                    if signal.take() {
-                        break;
-                    }
-                }
+            if self.call.made.load(Ordering::Acquire) {
+                continue;
             }
+            let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
+            let times = Times {
+                wake: None,
+                end: self.end.instant(),
+            };
+            poller.park(
+                call.key,
+                self.slot.socket().clone(),
+                Interest::Called,
+                times,
+                Box::new(move |_| self.run()),
+            );
+            // As above.
+            if call.made.load(Ordering::Acquire) {
+                poller.rouse(call.key);
+            }
+            return;
         }
     }
 }
@@ -792,6 +869,15 @@ impl Wire for Direct<'_> {
             link.arrived(buf, left.min(link.write_timeout()), reads)
         })
     }
+    async fn handle<T>(
+        &mut self,
+        _owes: impl FnMut(&Context<'_>) -> Option<u64>,
+        work: impl Future<Output = T>,
+    ) -> Result<T, Failed> {
+        let life = self.link().io.life().clone();
+        let done = life.attend(work).await;
+        done.map_err(|reason| Failed::from(reason).during(Phase::Handler))
+    }
     fn ahead(&mut self) -> Option<&mut Ahead> {
         self.link.as_mut().map(|link| &mut link.ahead)
     }
@@ -804,6 +890,9 @@ impl Wire for Direct<'_> {
         state: Arc<UploadState>,
     ) -> Result<Reply, Failed> {
         let expect = req.head.view().expects_continue();
+        // The upload has the connection meanwhile, and whoever waits for that
+        // has the upload.
+        let life = self.link().io.life().clone();
         let upload = Upload {
             link: self.link.take().expect("returned by the exchange"),
             conn: std::mem::take(c),
@@ -823,14 +912,15 @@ impl Wire for Direct<'_> {
             threads: req.threads.clone().unwrap_or_else(super::Threads::shared),
             waiting: None,
         };
-        req.body = Body::new(Box::new(borrowed), state);
-        let reply = app.serve(req, self.leave()).await;
+        req.body = Body::new(Box::new(borrowed), Arc::clone(&state));
+        let reply = life.attend(app.serve(req, self.leave())).await;
+        let reply = reply.map_err(|reason| state.lose_wire(Phase::Handler, reason.into()));
         let upload = lease.recall().expect("lent above");
         self.link = Some(upload.link);
         *c = upload.conn;
         match upload.broken {
             Some(failed) => Err(failed),
-            None => Ok(reply),
+            None => reply,
         }
     }
     fn inline(&self) -> bool {

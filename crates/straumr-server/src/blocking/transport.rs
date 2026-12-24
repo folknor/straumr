@@ -6,10 +6,55 @@ use crate::{
 };
 use std::sync::Arc;
 
+/// What ends a connection whatever it does: a stop of the server, or its own
+/// time. It can be asked without the connection.
+#[derive(Clone)]
+pub(crate) struct Life {
+    slot: Option<Arc<Slot>>,
+    total: Deadline,
+    clock: fn() -> Instant,
+}
+impl Life {
+    pub(crate) fn new(config: &TransportConfig, start: Instant, slot: Option<&Arc<Slot>>) -> Self {
+        Self {
+            slot: slot.cloned(),
+            total: Deadline::after(start, config.connection_timeout.unwrap_or(Duration::MAX)),
+            clock: config.clocks.monotonic,
+        }
+    }
+    /// When `connection_timeout` ends the connection.
+    #[cfg(feature = "web")]
+    pub(crate) fn total(&self) -> Deadline {
+        self.total
+    }
+    /// The time, and the end by what is known now, from one clock sample.
+    pub(crate) fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
+        let (now, drain) = match &self.slot {
+            Some(slot) => slot.check(self.clock)?,
+            None => ((self.clock)(), Deadline::NEVER),
+        };
+        if self.total.passed(now) {
+            return Err(Cancelled::ConnectionDeadline);
+        }
+        Ok((now, self.total.min(drain)))
+    }
+    /// Wait for `work` of the application's, until the connection is over. That
+    /// is looked at before every poll, so none begins after the end was seen.
+    /// Whoever polls this has to come back at the end.
+    #[cfg(feature = "web")]
+    pub(crate) async fn attend<T>(&self, work: impl Future<Output = T>) -> Result<T, Cancelled> {
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| {
+            self.budget()?;
+            work.as_mut().poll(cx).map(Ok)
+        })
+        .await
+    }
+}
+
 pub(crate) struct Conn {
     config: TransportConfig,
-    total: Deadline,
-    slot: Option<std::sync::Arc<Slot>>,
+    life: Life,
     /// Whom to report for.
     whose: Whose,
     /// What the connection is doing. A slot says so to other threads too.
@@ -26,12 +71,10 @@ impl Conn {
         slot: Option<&std::sync::Arc<Slot>>,
         whose: Whose,
     ) -> Self {
-        let total = Deadline::after(start, config.connection_timeout.unwrap_or(Duration::MAX));
         Self {
             config,
-            total,
+            life: Life::new(&config, start, slot),
             whose: slot.map_or(whose, |slot| slot.whose.clone()),
-            slot: slot.cloned(),
             phase: Cell::new(Phase::Setup),
             discarded: Cell::new(false),
             ended: Cell::new(false),
@@ -43,7 +86,7 @@ impl Conn {
     }
 
     pub(super) fn slot(&self) -> Option<&Slot> {
-        self.slot.as_deref()
+        self.life.slot.as_deref()
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -69,15 +112,15 @@ impl Conn {
 
     /// Take one clock sample for all the deadlines on an operation.
     fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
-        let (now, drain) = match self.slot() {
-            Some(slot) => slot.check(|| self.now())?,
-            None => (self.now(), Deadline::NEVER),
-        };
-        if self.total.passed(now) {
-            self.phase(Phase::Connection);
-            return Err(Cancelled::ConnectionDeadline);
-        }
-        Ok((now, self.total.min(drain)))
+        self.life.budget().inspect_err(|reason| {
+            if *reason == Cancelled::ConnectionDeadline {
+                self.phase(Phase::Connection);
+            }
+        })
+    }
+    #[cfg(feature = "web")]
+    pub(crate) fn life(&self) -> &Life {
+        &self.life
     }
 
     pub(crate) fn remaining(&self) -> Result<Duration, Cancelled> {
@@ -404,7 +447,7 @@ impl Transport {
                 acceptor.connection(),
                 tcp.map_err(|kind| Failed::internal(kind.into()))?,
                 Some(Arc::clone(slot)),
-                end.min(conn.total),
+                end.min(conn.life.total),
                 conn.config.clocks.monotonic,
             );
             let stream = stream.map_err(Failed::wire);
@@ -530,9 +573,8 @@ impl Socket<Transport> {
     pub fn write_timeout(&self) -> Duration {
         self.io.write_timeout()
     }
-    /// When `connection_timeout` ends the connection.
     pub fn total(&self) -> Deadline {
-        self.io.total
+        self.io.life.total
     }
     /// Read what has arrived. TLS may have to answer it first, and that has
     /// until `end` and no longer than a `write` may take.

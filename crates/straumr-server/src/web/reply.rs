@@ -341,9 +341,10 @@ impl From<Response> for Reply {
 /// A 500, or the [`status`](BodyError::status) of a [`BodyError`] if the error
 /// is that of a request body, see [`BodyError::of`]. No other error is taken for
 /// the client's fault, whatever its kind. Logging layers find it in
-/// [`Reply::error`]. A [`NoWorker`](super::NoWorker)
-/// is no failure of the handler: it gives the 503 without a cause that every
-/// other part of a request gives that finds no worker.
+/// [`Reply::error`]. A [`NoWorker`](super::NoWorker) or
+/// [`NoPlace`](super::NoPlace) is no failure of the handler: it gives the 503
+/// without a cause that every other part of a request gives that finds no worker
+/// or no place.
 impl From<io::Error> for Reply {
     fn from(error: io::Error) -> Self {
         if let Some(body) = BodyError::of(&error) {
@@ -352,7 +353,7 @@ impl From<io::Error> for Reply {
         }
         if error
             .get_ref()
-            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<sync::NoWorker>)
+            .is_some_and(|e| e.is::<sync::NoWorker>() || e.is::<super::NoPlace>())
         {
             return sync::unavailable();
         }

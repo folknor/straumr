@@ -854,7 +854,7 @@ fn synchronous_tile_requests_reuse_the_only_worker_slot() {
         straumr_server::Method::GET,
         "/tiles/:z/:x/:y",
         BodyLimit(0),
-        1,
+        &straumr_server::web::Concurrency::new(1),
         |r| {
             assert_eq!(r.param("z").map(RawPath::as_str), Some("3"));
             assert_eq!(r.param("x").map(RawPath::as_str), Some("2"));

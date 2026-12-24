@@ -66,9 +66,9 @@ pub enum OnDisconnect {
     /// while it waits. Work that has to be finished whatever the client does
     /// belongs in a task of its own. Synchronous code cannot be interrupted, and
     /// neither can async code that it calls, behind a synchronous layer for
-    /// one: that goes on, and its reply is dropped. The drivers without Tokio wait
-    /// for every handler, and this does no more there than
-    /// [`EndReply`](Self::EndReply).
+    /// one: that goes on, and its reply is dropped. The drivers without Tokio do
+    /// not look for a client that leaves while a handler is at work, and this does
+    /// no more there than [`EndReply`](Self::EndReply).
     EndRequest,
 }
 impl OnDisconnect {

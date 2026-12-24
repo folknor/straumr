@@ -89,6 +89,9 @@ const _: () = {
     assert::<EventSink>();
     #[cfg(feature = "web")]
     {
+        assert::<web::Concurrency>();
+        assert::<web::Place>();
+        error::<web::NoPlace>();
         error::<web::NoWorker>();
         error::<web::forwarded::WalkError>();
     }

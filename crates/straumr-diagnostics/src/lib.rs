@@ -79,9 +79,6 @@ pub enum Event {
     ServerPollWorkerSpawnFailed {
         kind: std::io::ErrorKind,
     },
-    ServerExecutorFallback {
-        id: u64,
-    },
     ServerLingerLimit {
         id: u64,
     },

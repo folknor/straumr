@@ -56,7 +56,8 @@ own, use `blocking::serve_connection` or `web::serve_connection`.
 
 With `web`, a connection holds a thread only while it has work. Between
 requests, idle keep-alive connections wait on the OS readiness poller (epoll,
-kqueue, or `poll`).
+kqueue, or `poll`). An async handler that waits for something has no thread
+either, and is dropped if the connection's time or the drain time ends first.
 
 ```rust,no_run
 use std::{io, net::TcpListener};
@@ -110,6 +111,12 @@ fn main() -> io::Result<()> {
   streams send automatic heartbeats configured by `Config::heartbeat` and
   `Config::silence`). Transform bodies with `Reply::filter_body`. Set `Config::on_disconnect` to end quiet replies or pending
   requests when a client disconnects.
+- **Limits on concurrency:** `Concurrency::with_queue` lets so many run at once,
+  and so many more wait, for a time you set, before the answer is 503. Give the
+  same one to as many routes as should share it: `App::collected_route` receives
+  the upload before the wait, `App::sync_route` leaves it to the handler, and
+  `Concurrency::acquire` is for handlers and layers. A request that waits has no
+  thread, unless it is behind a `sync_layer`.
 - **Compression:** `App::compress` sends the replies of an app with gzip or
   zstd, `Reply::compress` a single one. `Compression` has a minimum length and
   the media types that are worth it, by default all but images other than SVG,
