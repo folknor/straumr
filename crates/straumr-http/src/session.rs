@@ -1278,6 +1278,10 @@ trait Engine: Send + 'static {
     fn stop_upload(&mut self) {}
     fn release(&mut self, _key: Self::Key, _n: usize) {}
     fn feed(&mut self, bytes: &[u8], idle: bool, now: Instant) -> Result<usize>;
+    /// An exchange whose input is still too short to produce an event.
+    fn receiving(&self) -> Option<Self::Key> {
+        None
+    }
     /// `seen` hears of every response head, before anything is done with it that
     /// can fail or take its time.
     fn poll<'a>(
@@ -1476,6 +1480,12 @@ impl<E: Engine> Session<E> {
         loop {
             let n = self.wire.feed(bytes, self.active.is_empty(), now)?;
             self.drain(now, n < bytes.len())?;
+            if n > 0
+                && let Some(key) = self.wire.receiving()
+                && let Some(x) = self.active.get_mut(&key)
+            {
+                x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
+            }
             if n == bytes.len() {
                 return Ok(());
             }
@@ -2438,6 +2448,36 @@ mod tests {
         assert!(w.work.session.wire.output().is_empty());
         assert!(!call.pipe.progress.upload_complete.load(SeqCst));
         assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
+    }
+
+    #[test]
+    fn h2_partial_data_keeps_only_its_own_exchange_alive() {
+        let (mut w, first) = wired(h2);
+        w.entry.capacity().set_max(2);
+        let second = w.entry.reserve().unwrap();
+        let mut one = w.sent(first, Body::empty());
+        let mut two = w.sent(second, Body::empty());
+        w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        for stream in [1, 3] {
+            w.received(&[0, 0, 1, 1, 4, 0, 0, 0, stream, 0x88]).unwrap();
+        }
+        let _first = one.answer().unwrap();
+        let _second = two.answer().unwrap();
+        let s = &mut w.work.session;
+        let step = s.cfg.idle_timeout / 2;
+        let mut now = w.now;
+        s.received(&[0, 0, 4, 0, 1, 0], now).unwrap();
+        for bytes in [&[0, 0, 1, b'a'][..], b"b", b"c"] {
+            now += step;
+            s.received(bytes, now).unwrap();
+            s.judge(now, now).unwrap();
+        }
+        assert_eq!(
+            s.active.keys().map(|id| id.value()).collect::<Vec<_>>(),
+            [1]
+        );
+        s.received(b"d", now + step).unwrap();
+        assert!(s.active.is_empty());
     }
 
     #[test]

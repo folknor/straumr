@@ -36,13 +36,18 @@ or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off;
 | --- | --- | --- |
 | `connect_timeout` | 10 s | Pool wait, DNS lookup, dial, TLS handshake, and proxy handshake (capped by `total_timeout` and any caller `Cutoff`). |
 | `head_timeout` | 120 s | Time from admission on a connection until the final response head arrives. Overridable per request with `Request::head_timeout`. |
-| `idle_timeout` | 30 s | Time without progress on an active exchange (bytes sent, received, or released by the body reader). |
+| `idle_timeout` | 30 s | Time without progress during a request upload or response body (bytes sent, received, or released by the body reader). Waiting only for the final head uses `head_timeout`. |
 | `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `Request::timeout`. |
 | `continue_timeout` | 1 s | Wait for `100 Continue` when `Request::expect_continue` is set before sending the request body anyway. |
 | `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 keepalive PING cadence and reply limit (`ErrorKind::PingTimeout`). Set `ping_interval` to `None` or `Duration::MAX` to disable. |
 | `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. Set `idle_pool` to `None` to disable reuse. |
 | `tcp_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (not on `Config::clock`). `None` or `Duration::MAX` keeps the OS default. |
 | `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent direct address attempt. |
+
+While the body reader has buffered bytes to take, the idle limit does not
+end the exchange. The total limit still applies. On HTTP/2, bytes of an
+incomplete DATA frame or field block count for the receiving stream as soon
+as the frame header identifies it.
 
 On HTTP/2 a request can have to wait on its connection until earlier output has
 gone out. If the server takes none of that output for `idle_timeout`, or leaves no
