@@ -255,6 +255,7 @@ async fn answer(
                 ..Part::default()
             })
             .await?;
+            page.mail.flushed().await.map_err(|Over| gone())?;
             continue;
         }
         let trailers = trailing(page, trailers).await?;
@@ -304,4 +305,59 @@ async fn buffered(
         page.publish(Part { head, block, end }).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BodyFraming, FinalStatus, Response};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        task::Waker,
+    };
+
+    #[test]
+    fn chunks_wait_for_the_previous_piece_to_pass_flow_control() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&polls);
+        let pieces = futures_lite::stream::poll_fn(move |_| {
+            let n = count.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready((n == 0).then_some(Ok(b"first")))
+        });
+        let reply = Reply::chunks(Response::new(FinalStatus::OK), None, pieces)
+            .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) });
+        let clock = std::time::Instant::now;
+        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, clock);
+        let mail = Mail::new(
+            1,
+            Arc::default(),
+            Arc::new(state),
+            clock,
+            std::time::Duration::MAX,
+        );
+        let mut page = Page {
+            mail: &mail,
+            cfg: &Config::default(),
+        };
+        let app = App::default();
+        let whose = Whose::default();
+        let method = Method::GET;
+        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &method, reply));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert!(mail.collect().unwrap().head.is_some());
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(mail.collect().unwrap().block, b"first");
+        // The connection has the block but the stream window is shut.
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        // Only after sending all of it does the connection ask for more.
+        assert!(mail.collect().is_none());
+        assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            mail.collect().unwrap().end,
+            Some(End::Whole(Some(_)))
+        ));
+    }
 }

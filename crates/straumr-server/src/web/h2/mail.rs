@@ -121,6 +121,8 @@ struct Inner {
     give_up: Deadline,
 
     part: Option<Part>,
+    /// The connection has taken a block and has yet to ask for more.
+    sending: bool,
     spare: Vec<u8>,
     writer: Option<Waker>,
     alarm: Deadline,
@@ -175,6 +177,7 @@ impl Mail {
                 progress: 0,
                 give_up: Deadline::NEVER,
                 part: None,
+                sending: false,
                 spare: Vec::new(),
                 writer: None,
                 alarm: Deadline::NEVER,
@@ -268,11 +271,17 @@ impl Mail {
     /// The next part of the response. There is room for another one then.
     pub fn collect(&self) -> Option<Part> {
         let mut inner = lock(&self.inner);
-        let part = inner.part.take()?;
+        // Stream::refill only calls again when the engine has accepted the
+        // entire block, even if that took several window updates.
+        let part = inner.part.take();
+        if part.is_none() && !inner.sending {
+            return None;
+        }
+        inner.sending = part.as_ref().is_some_and(|part| !part.block.is_empty());
         let writer = inner.writer.take();
         drop(inner);
         writer.into_iter().for_each(Waker::wake);
-        Some(part)
+        part
     }
     /// Give the buffer of a part back.
     pub fn recycle(&self, mut block: Vec<u8>) {
@@ -356,6 +365,25 @@ impl Mail {
             inner.part = part.take();
             self.ring(inner);
             Poll::Ready(Ok(()))
+        })
+        .await
+    }
+    /// Wait for the last published block to pass both flow-control windows
+    /// before asking a streamed source for more and starting its silence timer.
+    pub async fn flushed(&self) -> Result<(), Over> {
+        std::future::poll_fn(|cx| {
+            let waker = cx.waker().clone();
+            let mut inner = lock(&self.inner);
+            if inner.over {
+                return Poll::Ready(Err(Over));
+            }
+            if inner.part.is_none() && !inner.sending {
+                return Poll::Ready(Ok(()));
+            }
+            let old = inner.writer.replace(waker);
+            drop(inner);
+            drop(old);
+            Poll::Pending
         })
         .await
     }
