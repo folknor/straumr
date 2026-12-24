@@ -222,8 +222,10 @@ certificates or custom policies. Handlers read negotiated TLS details from
 
 By default both web servers speak HTTP/2 with every client that asks for it in a
 TLS 1.3 handshake, and HTTP/1.1 with the others. With `Acceptor::with_config`,
-list `h2` and `http/1.1` in preference order to enable both. An empty ALPN list
-offers only `http/1.1`. Handlers are the same for both. Set
+HTTP/2 is there only if the ALPN list of the configuration names `h2`: list `h2`
+and `http/1.1`, the preferred one first. An empty list, which is what a
+`ServerConfig` has unless you set one, offers only `http/1.1`, and a list without
+`http/1.1` is refused. Handlers are the same for both versions. Set
 `Config::http2` to `None` to turn it off, or change its `limits`, such as the
 number of requests that one connection may have at a time. Behind a proxy that
 speaks cleartext HTTP/2 to the server, turn on `Http2::prior_knowledge`.

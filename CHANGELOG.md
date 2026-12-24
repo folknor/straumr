@@ -7,7 +7,9 @@ breaking: raise the requirements on all straumr crates together.
 ## Unreleased
 
 - **straumr-server**: Both the blocking and Tokio web servers now speak HTTP/2. By
-  default they offer it over TLS 1.3. Set `Http2::prior_knowledge` for cleartext.
+  default they offer it over TLS 1.3. With `tls::Acceptor::with_config` the ALPN list has
+  to name `h2` and `http/1.1`: an empty list offers HTTP/1.1 alone. Set
+  `Http2::prior_knowledge` for cleartext.
   **Breaking change**: add `http2` to literals of `web::Config`. Set it to `None` for
   HTTP/1.1 alone. For a custom Tokio stream, pass the information from
   `tls::Acceptor::accept_http2` in `ContextInfo::tls` to `web::runtime::serve_connection`
@@ -46,6 +48,18 @@ breaking: raise the requirements on all straumr crates together.
   servers can prepare a reply with `h2::conn::ResponseHead`, inspect send windows,
   discard received bytes, check for a partial head and shrink idle buffers. They can
   also use `ping` and `awaiting_ping`, including while draining a connection.
+- **straumr-server**: A graceful stop removes the path of a Unix socket before it waits
+  for the requests under way, on `web::blocking::Server` and `web::runtime::Local::serve`
+  as well.
+- **straumr-http**: `IdlePool::max_per_host` closes the excess as soon as connections
+  become idle, and a connection past `IdlePool::timeout` is never used again. An HTTP/2
+  connection whose server takes no more output stops taking requests after
+  `idle_timeout` or `head_timeout`. Those that wait on it fail as unprocessed.
+- **straumr-http-core**: HTTP/2 announces freed window credit as soon as the peer runs
+  out, so bodies that nobody reads no longer stop other uploads. Cancelling many
+  requests at once no longer ends the connection. Window updates count against
+  `max_unread_answers`. Added `Connection::field_blocks`. `ResponseHead::send` refuses a
+  2xx to a CONNECT, and `send_trailers` refuses a CONNECT without a final response.
 - **straumr-proxy**: Plain HTTP connections can be reused across paths of one origin
   when a PAC script cannot distinguish them. Changes to system settings take effect
   when a new connection opens.

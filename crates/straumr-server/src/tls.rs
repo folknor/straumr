@@ -22,12 +22,13 @@
 //! and under the server's handshake timeout. Handlers find the negotiated
 //! [`Info`] in `blocking::Context::tls` or `web::ContextInfo::tls`.
 //!
-//! A web server answers ALPN with `h2` or `http/1.1`, whichever the client
-//! offers. It prefers `h2`, unless the configuration given to
-//! [`Acceptor::with_config`] says otherwise. That is for TLS 1.3 alone, and for as
-//! long as its `web::Config::http2` is there. The callback server speaks `http/1.1` only. A
-//! client that offers only other
-//! protocols is refused, and one that offers none is served HTTP/1.1. Connections close
+//! With [`Acceptor::new`] and [`Acceptor::private`] a web server answers ALPN with
+//! `h2` if the client offers it, and else with `http/1.1`. With
+//! [`Acceptor::with_config`] the ALPN list of the configuration decides, and `h2` has
+//! to be in it. In any case `h2` is for TLS 1.3 alone, and for as long as
+//! `web::Config::http2` is there. The callback server speaks `http/1.1` only. A
+//! client that offers nothing the server can choose is refused, and one that does not
+//! use ALPN is served HTTP/1.1. Connections close
 //! with a close_notify alert. A peer that cuts the transport without one is
 //! reported as [`std::io::ErrorKind::UnexpectedEof`], and a response this side
 //! had to abandon is never followed by the alert, so the client can tell. One of TLS 1.2
@@ -351,7 +352,8 @@ impl Acceptor {
     /// Serve with a policy and settings of your own, such as `ClientAuth`. The identity is
     /// that of `config`. The ALPN protocols it names, best first, may be `h2` and
     /// `http/1.1`. An empty list offers only `http/1.1`. A nonempty list must
-    /// include `http/1.1`. Only drivers that support HTTP/2 can select `h2`.
+    /// include `http/1.1`, and any other name is an error. `h2` is chosen on TLS 1.3
+    /// alone, and only by a driver that speaks HTTP/2 and has it turned on.
     ///
     /// The key can be in a device, behind a
     /// [`HandshakeSigner`](straumr_tls::tls::HandshakeSigner). While it signs, the handshake keeps to

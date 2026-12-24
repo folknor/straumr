@@ -328,7 +328,8 @@ fn custom_alpn_respects_membership_and_server_order() {
             .build()
             .unwrap();
         for kind in APPS {
-            let server = start(kind, Acceptor::with_config(&config).unwrap(), TIME, 8);
+            let acceptor = Acceptor::with_config(&config).unwrap();
+            let server = start(kind, acceptor.clone(), TIME, 8);
             let client = trust_under(only(TLSv1_3), &id).alpn(vec![h2.clone(), h1.clone()]);
             let mut stream = connect(server.addr, client).unwrap();
             assert_eq!(
@@ -340,6 +341,8 @@ fn custom_alpn_respects_membership_and_server_order() {
             }
             drop(stream);
 
+            // A new certificate does not change what is offered.
+            acceptor.set_identity(id.clone()).unwrap();
             let only_h2 = trust_under(only(TLSv1_3), &id).alpn(vec![h2.clone()]);
             let opened = connect(server.addr, only_h2);
             if allows_h2 {
@@ -348,7 +351,13 @@ fn custom_alpn_respects_membership_and_server_order() {
                     Some(h2.as_slice())
                 );
             } else {
-                assert!(opened.is_err());
+                let error = opened.err().unwrap();
+                assert_eq!(
+                    straumr_tls::tls::Error::of(&error)
+                        .and_then(straumr_tls::tls::Error::peer_alert),
+                    Some(straumr_tls::tls::AlertDescription::NoApplicationProtocol),
+                    "{kind:?}: {error:?}"
+                );
             }
             server.finish();
         }
