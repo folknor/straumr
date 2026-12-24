@@ -239,15 +239,6 @@ at whether a new timer still notifies the reactor.
 
 ## Proxy
 
-## STR-894 - Digest with a `-sess` algorithm draws a client nonce that it throws away
-
-`Session::authorization` in `straumr-proxy/src/auth/digest.rs` draws 16 random bytes first. With a
-`-sess` algorithm it then uses the client nonce that the session already has, if it has one, as every request with the
-same nonce of the proxy must. So each login after the first fails with `Error::Entropy` if the source fails, although it
-needs no random bytes. It takes a proxy whose challenge picked here is a `-sess` one, and a source that fails
-after it has worked. Move: draw only if the session has no client nonce. Two requests can be the first at
-once, so the one that comes second still has to take the nonce of the other, as `get_or_init` does now. From reading.
-
 ## STR-401 - An inline PAC script of macOS is not read
 
 System Configuration can hold the text of a script (`ProxyAutoConfigJavaScript`)

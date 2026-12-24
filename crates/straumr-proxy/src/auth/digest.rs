@@ -164,18 +164,22 @@ impl Session {
         uri: &str,
         entropy: &dyn EntropySource,
     ) -> Result<http::HeaderValue> {
-        let mut cnonce = [0u8; 16];
-        entropy
-            .try_fill(&mut cnonce)
-            .inspect_err(|_| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
-            })
-            .map_err(Error::Entropy)?;
-        let fresh = crate::util::hex(&cnonce);
-        let cnonce = if self.sess {
-            self.shared.cnonce.get_or_init(|| fresh).clone()
+        let cnonce = if let Some(existing) = self.shared.cnonce.get() {
+            existing.clone()
         } else {
-            fresh
+            let mut cnonce = [0u8; 16];
+            entropy
+                .try_fill(&mut cnonce)
+                .inspect_err(|_| {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+                })
+                .map_err(Error::Entropy)?;
+            let fresh = crate::util::hex(&cnonce);
+            if self.sess {
+                self.shared.cnonce.get_or_init(|| fresh).clone()
+            } else {
+                fresh
+            }
         };
         // A shared session assigns unique counts, but concurrent requests can
         // arrive out of order. Squid with nonce_strictness enabled rejects them.
@@ -398,6 +402,14 @@ mod tests {
             .unwrap();
         assert_eq!(field(&v, "nc"), "00000002");
     }
+    struct UnexpectedDraw;
+
+    impl EntropySource for UnexpectedDraw {
+        fn try_fill(&self, _: &mut [u8]) -> std::result::Result<(), straumr_tls::rng::RngError> {
+            panic!("a session already has its client nonce")
+        }
+    }
+
     /// Whether a proxy keeps the key of the first request or computes it anew.
     #[test]
     fn a_session_key_has_one_client_nonce() {
@@ -407,10 +419,15 @@ mod tests {
             let pick = || Session::pick(&Challenges::new([c.as_bytes()])).unwrap().0;
             let first = pick();
             let again = pick().counting_with(&first);
-            let [a, b] = [&first, &again].map(|s| {
-                let value = s.authorization(&login, "GET", "/", &straumr_tls::rng::OsRng);
-                value.unwrap()
-            });
+            let a = first
+                .authorization(&login, "GET", "/", &straumr_tls::rng::OsRng)
+                .unwrap();
+            let entropy: &dyn EntropySource = if same {
+                &UnexpectedDraw
+            } else {
+                &straumr_tls::rng::OsRng
+            };
+            let b = again.authorization(&login, "GET", "/", entropy).unwrap();
             assert_eq!(field(&a, "cnonce") == field(&b, "cnonce"), same);
             assert_eq!(field(&b, "nc"), "00000002");
         }
