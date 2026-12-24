@@ -1786,3 +1786,36 @@ setTimeout(() => fail('too slow'), 8000).unref();
         assert!(events.is_empty(), "{at:?} {events:?}");
     }
 }
+
+/// With both windows exhausted no reply can progress. A stream timeout
+/// applies only while the connection still has room.
+#[test]
+fn a_shared_window_stall_belongs_to_the_connection() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.config.transport.write_timeout = MOMENT;
+        });
+        let mut client = server.client_with(
+            conn::Config::default()
+                .stream_window(65_535)
+                .connection_window(65_535)
+                .auto_release(false),
+        );
+        let stream = client.get("/large");
+        client.until(|client| client.on(stream).body.len() == 65_535);
+        // A write timeout cuts off the socket without a TLS close alert.
+        while !client.eof && !client.on(stream).over() {
+            if let Err(error) = client.receive() {
+                assert!(at.1);
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                break;
+            }
+        }
+        assert!(!client.on(stream).over());
+        assert_eq!(
+            failures(&[server.event()]),
+            [(Phase::Response, FailureCause::Timeout)]
+        );
+        assert!(server.finish().is_empty());
+    });
+}

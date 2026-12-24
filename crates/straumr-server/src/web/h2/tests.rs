@@ -244,3 +244,15 @@ fn an_upload_must_make_progress_before_its_deadline() {
         }
     }
 }
+
+#[test]
+fn a_write_across_a_block_boundary_counts_towards_the_next_block() {
+    let start = Instant::now();
+    let budget = Duration::from_secs(1);
+    let mut stall = Stall::default();
+    stall.moved(BLOCK - 1);
+    stall.moved(BLOCK);
+    stall.watch(true, start);
+    stall.moved(1);
+    assert_eq!(stall.end(budget), Deadline::NEVER);
+}

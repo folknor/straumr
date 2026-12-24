@@ -197,7 +197,7 @@ impl Stall {
     fn moved(&mut self, n: usize) {
         self.moved += n;
         if self.moved >= BLOCK {
-            self.moved = 0;
+            self.moved %= BLOCK;
             self.spent = Duration::ZERO;
             // What is left of the wait is that for the next block.
             self.since = None;
@@ -935,8 +935,8 @@ impl<'a> Conn<'a> {
             }
             let pending = stream.pending() > 0 && stream.head.is_none();
             let shut = pending && self.engine.stream_send_window(id(number)) == 0;
-            starved |= pending && !shut && !room;
-            stream.stall.watch(shut, now);
+            starved |= pending && !room;
+            stream.stall.watch(shut && room, now);
             let until = stream.stall.end(budget);
             // Without its input there will never be room.
             if until.passed(now) || (self.eof && pending && (shut || !room)) {
