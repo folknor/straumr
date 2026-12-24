@@ -31,7 +31,7 @@ pub(crate) use crate::fields::is_h2_connection_specific as is_connection_specifi
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
-    /// `http` (cleartext HTTP/2, behind a trusted proxy only).
+    /// `http` (cleartext HTTP/2, which needs prior knowledge).
     Http,
     /// `https`.
     Https,

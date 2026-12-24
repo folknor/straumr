@@ -239,6 +239,12 @@ layer settles the status by the upload of the request it passed on, and the serv
 by the original one. A reply that already answers another failed upload does not count as the
 answer to this one.
 
+On HTTP/2 a request can fail and leave its connection in peace. That is reported in the same
+way, by the connection, with the phase that the request was in. Only the connection knows why a
+stream has ended, so it alone tells, and the work on the request, which learns of it by an error
+too, keeps silent. What the protocol calls the client's fault is an `Http2Error`: of a request
+the application never saw, of one that it has, or of the whole connection.
+
 ## `Debug`
 
 `Debug` ends up in the panic messages of people who never saw the URL in it. It prints a

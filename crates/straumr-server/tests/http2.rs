@@ -1,0 +1,1278 @@
+//! HTTP/2 on both servers of an `App`, over TLS and with prior knowledge. The
+//! client is the engine of straumr-http-core with a blocking socket.
+#![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
+use std::{
+    collections::BTreeMap,
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener},
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use straumr_http_core::{
+    Authority, OriginForm,
+    h2::{
+        ErrorCode,
+        conn::{self, ClientConn, Event, RequestMarks, RequestParts, ResetCause, Scheme},
+        frame::StreamId,
+        hpack::{HeaderField, HeaderList},
+    },
+};
+use straumr_server::{
+    Admission, BodyError, BodyLimit, Cancelled, FailureCause, FinalStatus, Http2Error,
+    ListenerEvent, Method, Phase, Response,
+    tls::{Acceptor, Identity},
+    web::{App, Body, Config, Http2, OnDisconnect, Reply, Trailers, blocking, runtime},
+};
+use straumr_test_support::Peer;
+use straumr_tls::{
+    TlsStream,
+    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore},
+};
+
+const TIME: Duration = Duration::from_secs(8);
+const MOMENT: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Threads,
+    Tokio,
+}
+type At = (Kind, bool);
+
+/// Run every combination at once, and say which it was that failed, and how.
+fn everywhere(test: impl Fn(At) + Sync) {
+    let all = [Kind::Threads, Kind::Tokio];
+    let all = all
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)]);
+    let failed: Vec<_> = thread::scope(|scope| {
+        let test = &test;
+        let runs: Vec<_> = all.map(|at| (at, scope.spawn(move || test(at)))).collect();
+        let failed = runs.into_iter().filter_map(|(at, run)| {
+            let panic = run.join().err()?;
+            let text = panic.downcast_ref::<String>().cloned();
+            let text = text.or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+            Some((at, text))
+        });
+        failed.collect()
+    });
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+struct Running {
+    addr: SocketAddr,
+    identity: Option<Identity>,
+    events: Mutex<mpsc::Receiver<ListenerEvent>>,
+    stop: Box<dyn Fn() + Send + Sync>,
+    join: thread::JoinHandle<()>,
+}
+
+struct Setup {
+    config: Config,
+    admission: Admission,
+    left: usize,
+}
+
+fn start(at: At, app: App) -> Running {
+    start_with(at, app, |_| {})
+}
+fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Running {
+    let identity = tls.then(|| Identity::self_signed(&["localhost"]).unwrap());
+    let acceptor = identity.clone().map(|id| Acceptor::new(id).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, events) = mpsc::sync_channel(256);
+    let mut config = Config::default();
+    config.http2.as_mut().unwrap().prior_knowledge = true;
+    config.on_disconnect = OnDisconnect::EndRequest;
+    let mut setup = Setup {
+        config,
+        admission: Admission::default(),
+        left: 0,
+    };
+    set(&mut setup);
+    let Setup {
+        config,
+        admission,
+        left,
+    } = setup;
+    let (stop, join): (Box<dyn Fn() + Send + Sync>, _) = match kind {
+        Kind::Threads => {
+            let server = blocking::Server::new(app);
+            let mut server = match acceptor {
+                Some(acceptor) => server.tls(listener, acceptor),
+                None => server.tcp(listener),
+            }
+            .with_events(tx);
+            (server.admission, server.config) = (admission, config);
+            let stop = server.shutdown_handle();
+            let join = thread::spawn(move || assert_eq!(server.serve().unwrap(), left));
+            (Box::new(move || stop.shutdown()), join)
+        }
+        Kind::Tokio => {
+            listener.set_nonblocking(true).unwrap();
+            let mut server = runtime::Server::new(app).with_events(tx);
+            (server.admission, server.config) = (admission, config);
+            let (stop, mut stopped) = tokio::sync::watch::channel(false);
+            let join = thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let served = runtime.block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let stop = async {
+                        stopped.wait_for(|v| *v).await.unwrap();
+                    };
+                    match acceptor {
+                        Some(acceptor) => server.tls(listener, acceptor, stop).await,
+                        None => server.tcp(listener, stop).await,
+                    }
+                });
+                served.unwrap();
+            });
+            let stop = move || {
+                stop.send_replace(true);
+            };
+            (Box::new(stop), join)
+        }
+    };
+    Running {
+        addr,
+        identity,
+        events: Mutex::new(events),
+        stop,
+        join,
+    }
+}
+
+trait Stream: Read + Write + Send {}
+impl<S: Read + Write + Send> Stream for S {}
+
+impl Running {
+    fn stream(&self, alpn: &[&[u8]]) -> Box<dyn Stream> {
+        self.stream_on(Peer::connect(self.addr, TIME), alpn)
+    }
+    fn stream_on(&self, socket: Peer, alpn: &[&[u8]]) -> Box<dyn Stream> {
+        let Some(identity) = &self.identity else {
+            return Box::new(socket);
+        };
+        let mut roots = RootCertStore::new();
+        roots.add_pem(&identity.certificate_pem()).unwrap();
+        let config = ClientConfig::builder(ClientPolicy::public().tls13_only())
+            .roots(roots)
+            .server_name("localhost")
+            .alpn(alpn.iter().map(|name| name.to_vec()).collect())
+            .build()
+            .unwrap();
+        let client = Connection::client(&config).unwrap();
+        let stream = TlsStream::new(socket, client).unwrap();
+        assert_eq!(stream.connection().alpn_selected(), alpn.first().copied());
+        Box::new(stream)
+    }
+    fn client(&self) -> Client {
+        self.client_with(conn::Config::default().auto_release(true))
+    }
+    fn client_with(&self, config: conn::Config) -> Client {
+        Client::new(self.stream(&[b"h2", b"http/1.1"]), config)
+    }
+    fn event(&self) -> ListenerEvent {
+        let events = self.events.lock().unwrap();
+        events.recv_timeout(TIME).expect("nothing was reported")
+    }
+    /// Stop, and return what the server has reported.
+    fn finish(self) -> Vec<ListenerEvent> {
+        (self.stop)();
+        self.join.join().unwrap();
+        self.events.into_inner().unwrap().iter().collect()
+    }
+}
+
+type Fields = Vec<(String, String)>;
+fn list(fields: &HeaderList) -> Fields {
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    let fields = fields.iter();
+    fields.map(|f| (text(f.name), text(f.value))).collect()
+}
+fn field<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
+    let found = fields.iter().find(|(n, _)| n == name);
+    found.map(|(_, value)| &value[..])
+}
+
+/// What has come on one stream.
+#[derive(Default, Debug)]
+struct Got {
+    interim: Vec<u16>,
+    status: u16,
+    fields: Fields,
+    body: Vec<u8>,
+    trailers: Option<Fields>,
+    ended: bool,
+    reset: Option<ResetCause>,
+}
+impl Got {
+    fn over(&self) -> bool {
+        self.ended || self.reset.is_some()
+    }
+}
+
+struct Client {
+    io: Box<dyn Stream>,
+    conn: ClientConn,
+    got: BTreeMap<u32, Got>,
+    goaway: Option<ErrorCode>,
+    eof: bool,
+}
+impl Client {
+    fn new(io: Box<dyn Stream>, config: conn::Config) -> Self {
+        Self {
+            io,
+            conn: ClientConn::new(config),
+            got: BTreeMap::new(),
+            goaway: None,
+            eof: false,
+        }
+    }
+    fn ask(&mut self, method: Method, path: &str, fields: &[(&str, &str)], end: bool) -> StreamId {
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(n, v)| HeaderField::new(n.as_bytes(), v.as_bytes()))
+            .collect();
+        let parts = RequestParts {
+            method,
+            scheme: Scheme::Https,
+            authority: Authority::parse("localhost").unwrap(),
+            path: OriginForm::parse(path),
+            fields: &fields,
+            marks: RequestMarks::default(),
+        };
+        let stream = self.conn.send_request(&parts, end).unwrap();
+        self.got.insert(stream.value(), Got::default());
+        self.flush().unwrap();
+        stream
+    }
+    fn get(&mut self, path: &str) -> StreamId {
+        self.ask(Method::GET, path, &[], true)
+    }
+    fn post(&mut self, path: &str) -> StreamId {
+        self.ask(Method::POST, path, &[], false)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        while !self.conn.output().is_empty() {
+            let n = self.io.write(self.conn.output())?;
+            self.conn.consume_output(n);
+        }
+        self.io.flush()
+    }
+    /// Send all of it, and take whatever comes meanwhile.
+    fn send(&mut self, stream: StreamId, mut data: &[u8], end: bool) {
+        loop {
+            let n = self.conn.send_data(stream, data, end).unwrap();
+            data = &data[n..];
+            self.flush().unwrap();
+            if data.is_empty() {
+                return;
+            }
+            self.receive().unwrap();
+        }
+    }
+    fn on(&self, stream: StreamId) -> &Got {
+        &self.got[&stream.value()]
+    }
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "only the end of the connection is for the test to judge"
+    )]
+    fn receive(&mut self) -> io::Result<()> {
+        assert!(!self.eof, "the server has left: {:?}", self.goaway);
+        let mut buf = [0; 16 * 1024];
+        let n = self.io.read(&mut buf)?;
+        if n == 0 {
+            self.eof = true;
+            return Ok(());
+        }
+        let mut input = &buf[..n];
+        loop {
+            let taken = self.conn.feed(input);
+            input = &input[taken..];
+            while let Some(event) = self.conn.poll().unwrap() {
+                match event {
+                    Event::Response {
+                        stream,
+                        status,
+                        fields,
+                        end_stream,
+                    } => {
+                        let got = self.got.get_mut(&stream.value()).unwrap();
+                        assert_eq!(got.status, 0);
+                        got.status = status.status.as_u16();
+                        got.fields = list(fields);
+                        got.ended = end_stream;
+                    }
+                    Event::Informational { stream, status, .. } => {
+                        let got = self.got.get_mut(&stream.value()).unwrap();
+                        got.interim.push(status.status.as_u16());
+                    }
+                    Event::Data {
+                        stream,
+                        data,
+                        end_stream,
+                    } => {
+                        let got = self.got.get_mut(&stream.value()).unwrap();
+                        got.body.extend_from_slice(data);
+                        got.ended = end_stream;
+                    }
+                    Event::Trailers { stream, fields } => {
+                        let got = self.got.get_mut(&stream.value()).unwrap();
+                        got.trailers = Some(list(fields));
+                        got.ended = true;
+                    }
+                    Event::Reset { stream, cause, .. } => {
+                        self.got.get_mut(&stream.value()).unwrap().reset = Some(cause);
+                    }
+                    Event::GoAway { code } => self.goaway = Some(code),
+                    _ => {}
+                }
+            }
+            if input.is_empty() {
+                break;
+            }
+        }
+        // Whether the server still listens is its own business.
+        drop(self.flush());
+        Ok(())
+    }
+    fn until(&mut self, done: impl Fn(&Self) -> bool) {
+        while !done(self) {
+            self.receive().unwrap();
+        }
+    }
+    fn wait(&mut self, stream: StreamId) -> &Got {
+        self.until(|client| client.on(stream).over());
+        self.on(stream)
+    }
+    /// The end of the connection, which the server says before it leaves.
+    fn dismissed(&mut self) {
+        self.until(|client| client.eof);
+        assert_eq!(self.goaway, Some(ErrorCode::NO_ERROR));
+    }
+}
+
+fn ok() -> Response {
+    Response::new(FinalStatus::OK)
+}
+
+/// The body as it comes, block by block.
+fn echo(body: Body) -> impl futures_lite::Stream<Item = io::Result<Vec<u8>>> + Send {
+    futures_lite::stream::unfold(body, |mut body| async move {
+        let mut block = vec![0; 8 * 1024];
+        match futures_lite::AsyncReadExt::read(&mut body, &mut block).await {
+            Ok(0) => None,
+            Ok(n) => {
+                block.truncate(n);
+                Some((Ok(block), body))
+            }
+            Err(error) => Some((Err(error), body)),
+        }
+    })
+}
+
+/// An app with what most of the tests ask for.
+fn app() -> App {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |req| async move {
+        let head = req.head.view();
+        let host = head.header("host").unwrap().to_vec();
+        ok().body(host)
+    });
+    app.blocking_route(
+        Method::POST,
+        "/collect",
+        BodyLimit(1 << 24),
+        |req| match req.body.blocking().collect(BodyLimit(1 << 24)) {
+            Ok(body) => Reply::from(ok().body(body.len().to_string().into_bytes())),
+            Err(error) => error.into(),
+        },
+    );
+    app.route(
+        Method::POST,
+        "/echo",
+        BodyLimit(1 << 24),
+        |req| async move {
+            Reply::chunks(ok().chunked(), None, echo(req.body))
+                .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) })
+        },
+    );
+    app.route(Method::POST, "/refuse", BodyLimit(1 << 24), |_| async {
+        Response::new(FinalStatus::FORBIDDEN).body(&b"no"[..])
+    });
+    app.route(Method::GET, "/large", BodyLimit(0), |_| async {
+        ok().body(vec![7; LARGE])
+    });
+    app
+}
+const LARGE: usize = 1 << 20;
+/// The least that there is without a change of the settings.
+const WINDOW: u32 = 65_535;
+
+fn failures(events: &[ListenerEvent]) -> Vec<(Phase, FailureCause)> {
+    let events = events.iter().filter_map(|event| match event {
+        ListenerEvent::Failure { phase, cause, .. } => Some((*phase, *cause)),
+        _ => None,
+    });
+    events.collect()
+}
+
+#[test]
+fn many_requests_share_a_connection() {
+    everywhere(|at| {
+        let server = start(at, app());
+        let mut client = server.client();
+        let gets: Vec<_> = (0..50).map(|_| client.get("/")).collect();
+        let head = client.ask(Method::HEAD, "/", &[], true);
+        let lost = client.get("/lost");
+        let large = client.get("/large");
+        let posts: Vec<_> = (0..10).map(|_| client.post("/collect")).collect();
+        for (i, post) in posts.iter().enumerate() {
+            client.send(*post, &vec![b'x'; i * 20_000], true);
+        }
+        for get in gets {
+            let got = client.wait(get);
+            assert_eq!((got.status, &got.body[..]), (200, &b"localhost"[..]));
+            assert_eq!(field(&got.fields, "content-length"), Some("9"));
+            assert!(field(&got.fields, "date").is_some());
+            assert!(field(&got.fields, "connection").is_none());
+        }
+        for (i, post) in posts.into_iter().enumerate() {
+            let want = (i * 20_000).to_string();
+            assert_eq!(client.wait(post).body, want.as_bytes());
+        }
+        let got = client.wait(head);
+        assert_eq!((got.status, got.body.len()), (200, 0));
+        assert_eq!(field(&got.fields, "content-length"), Some("9"));
+        assert_eq!(client.wait(lost).status, 404);
+        assert_eq!(client.wait(large).body, vec![7; LARGE]);
+        (server.stop)();
+        client.dismissed();
+        let events = server.finish();
+        assert!(events.is_empty(), "{events:?}");
+    });
+}
+
+/// What gRPC asks of a server: both directions at once, each under its window,
+/// and the status behind the last message, or in the place of all of them.
+#[test]
+fn a_call_streams_both_ways_and_ends_with_trailers() {
+    everywhere(|at| {
+        let mut app = app();
+        app.route(Method::POST, "/fail", BodyLimit(1 << 20), |_| async {
+            ok().header("grpc-status", "12")
+        });
+        let server = start(at, app);
+        let window = conn::Config::default()
+            .stream_window(WINDOW)
+            .auto_release(true);
+        let mut client = server.client_with(window);
+        let call = client.ask(Method::POST, "/echo", &[("te", "trailers")], false);
+        // The answer begins before anything is asked.
+        client.until(|client| client.on(call).status == 200);
+        let mut sent = Vec::new();
+        for round in 1..=20u8 {
+            let message = vec![round; usize::from(round) * 10_000];
+            sent.extend_from_slice(&message);
+            client.send(call, &message, false);
+            client.until(|client| client.on(call).body.len() >= sent.len());
+            assert!(client.on(call).body == sent, "{round}");
+        }
+        let failed = client.post("/fail");
+        client.send(failed, b"a message", true);
+        let got = client.wait(failed);
+        assert!(got.trailers.is_none() && got.body.is_empty());
+        assert_eq!(field(&got.fields, "grpc-status"), Some("12"));
+        client.send(call, b"", true);
+        let got = client.wait(call);
+        assert!(got.reset.is_none());
+        let trailers = got.trailers.as_ref().unwrap();
+        assert_eq!(field(trailers, "grpc-status"), Some("0"));
+        drop(client);
+        // The client may leave before it is told to.
+        server.finish();
+    });
+}
+
+/// Counts those that were let go of.
+struct Guard(Arc<AtomicUsize>);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+fn reaches(count: &AtomicUsize, n: usize) {
+    let start = Instant::now();
+    while count.load(Ordering::SeqCst) < n {
+        assert!(start.elapsed() < TIME, "it goes on");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// An app whose `/forever` never answers, with the count of those that were
+/// begun and of those that were dropped.
+fn endless() -> (App, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (begun, dropped): (Arc<AtomicUsize>, Arc<AtomicUsize>) = Default::default();
+    let mut app = app();
+    let counts = (Arc::clone(&begun), Arc::clone(&dropped));
+    app.route(Method::GET, "/forever", BodyLimit(0), move |_| {
+        let guard = Guard(Arc::clone(&counts.1));
+        counts.0.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let _guard = guard;
+            std::future::pending::<Response>().await
+        }
+    });
+    (app, begun, dropped)
+}
+
+#[test]
+fn a_cancelled_request_ends_alone() {
+    everywhere(|at| {
+        let (app, begun, dropped) = endless();
+        let server = start(at, app);
+        let mut client = server.client();
+        let gone = client.get("/forever");
+        let call = client.post("/echo");
+        client.send(call, b"one", false);
+        reaches(&begun, 1);
+        client.conn.reset(gone, ErrorCode::CANCEL);
+        client.flush().unwrap();
+        reaches(&dropped, 1);
+        let left = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            failures(&[server.event()]),
+            [(Phase::Handler, FailureCause::Cancelled(left))]
+        );
+        client.send(call, b"two", true);
+        assert_eq!(client.wait(call).body, b"onetwo");
+        assert!(client.on(call).trailers.is_some());
+        // The same for a client that is gone altogether.
+        client.get("/forever");
+        reaches(&begun, 2);
+        drop(client);
+        reaches(&dropped, 2);
+        let events = server.finish();
+        let [(Phase::Handler, FailureCause::Cancelled(Cancelled::PeerDisconnected(_)))] =
+            failures(&events)[..]
+        else {
+            panic!("{events:?}");
+        };
+    });
+}
+
+/// What a client does not take is held up alone, for as long as the connection
+/// has room for the rest.
+#[test]
+fn a_stream_that_is_not_read_holds_up_no_other() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.config.transport.write_timeout = MOMENT * 2;
+        });
+        let mut client = server.client_with(
+            conn::Config::default()
+                .stream_window(100_000)
+                .connection_window(300_000)
+                .auto_release(false),
+        );
+        let stuck = client.get("/large");
+        client.until(|client| client.on(stuck).body.len() == 100_000);
+        for _ in 0..100 {
+            let other = client.get("/");
+            let n = client.wait(other).body.len();
+            client.conn.release(other, n);
+        }
+        // It is given up in the end, and only that one.
+        let cause = client.wait(stuck).reset.unwrap();
+        assert!(matches!(cause, ResetCause::Peer(ErrorCode::CANCEL)));
+        assert_eq!(client.on(stuck).body.len(), 100_000);
+        assert_eq!(
+            failures(&[server.event()]),
+            [(Phase::Response, FailureCause::Timeout)]
+        );
+        let next = client.get("/");
+        assert_eq!(client.wait(next).status, 200);
+        (server.stop)();
+        client.dismissed();
+        let events = server.finish();
+        assert!(events.is_empty(), "{events:?}");
+    });
+}
+
+/// It reads nothing at all, not even with its system.
+#[test]
+fn a_client_that_takes_nothing_is_cut_off() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.config.transport.write_timeout = MOMENT;
+        });
+        let socket = Peer::connect_with_buffer(server.addr, 1 << 14, TIME);
+        let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
+        let mut client = Client::new(
+            stream,
+            conn::Config::default()
+                .stream_window(1 << 30)
+                .connection_window(1 << 30),
+        );
+        for _ in 0..32 {
+            client.get("/large");
+        }
+        assert_eq!(
+            failures(&[server.event()]),
+            [(Phase::Response, FailureCause::Timeout)]
+        );
+        let events = server.finish();
+        assert!(events.is_empty(), "{events:?}");
+    });
+}
+
+#[test]
+fn a_stop_lets_the_requests_finish_and_takes_no_more() {
+    everywhere(|at| {
+        let server = start(at, app());
+        let mut idle = server.client();
+        let first = idle.get("/");
+        idle.wait(first);
+        // Not a request yet, and a client that has asked for nothing.
+        let mut fresh = server.client();
+        fresh.flush().unwrap();
+        fresh.until(|client| client.conn.settings_acked());
+        let mut client = server.client();
+        let call = client.post("/echo");
+        client.send(call, b"before", false);
+        client.until(|client| client.on(call).body.len() == 6);
+        (server.stop)();
+        idle.dismissed();
+        fresh.dismissed();
+        client.until(|client| client.goaway.is_some());
+        assert!(!client.conn.can_open());
+        client.send(call, b" after", true);
+        let got = client.wait(call);
+        assert_eq!(got.body, b"before after");
+        assert!(got.trailers.is_some());
+        client.dismissed();
+        let events = server.finish();
+        assert!(events.is_empty(), "{events:?}");
+    });
+}
+
+#[test]
+fn the_drain_time_and_that_of_the_connection_end_it_all() {
+    everywhere(|at| {
+        for stops in [true, false] {
+            let (app, begun, dropped) = endless();
+            let server = start_with(at, app, |setup| {
+                if stops {
+                    setup.admission.drain_timeout = MOMENT;
+                    // The blocking server counts those it has to cut off.
+                    setup.left = 1;
+                } else {
+                    setup.config.transport.connection_timeout = Some(MOMENT);
+                }
+            });
+            let mut client = server.client();
+            client.get("/forever");
+            reaches(&begun, 1);
+            if stops {
+                (server.stop)();
+            }
+            let start = Instant::now();
+            while client.receive().is_ok() && !client.eof {}
+            assert!(start.elapsed() < TIME / 2, "{at:?}");
+            reaches(&dropped, 1);
+            let events = server.finish();
+            let reason = if stops {
+                Cancelled::DrainExpired
+            } else {
+                Cancelled::ConnectionDeadline
+            };
+            let told: Vec<_> = failures(&events).into_iter().map(|(_, c)| c).collect();
+            assert_eq!(told, [FailureCause::Cancelled(reason)], "{at:?} {events:?}");
+        }
+    });
+}
+
+#[test]
+fn an_idle_connection_makes_room_and_says_so() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.admission.max_connections = 1;
+            setup.admission.admission_timeout = TIME;
+        });
+        let mut old = server.client();
+        let first = old.get("/");
+        assert_eq!(old.wait(first).status, 200);
+        let mut new = server.client();
+        let second = new.get("/");
+        assert_eq!(new.wait(second).status, 200);
+        old.dismissed();
+        // One with a request does not.
+        let call = new.post("/echo");
+        new.send(call, b"a", false);
+        new.until(|client| client.on(call).body.len() == 1);
+        let addr = server.addr;
+        let waiting = thread::spawn(move || {
+            let mut socket = Peer::connect(addr, TIME);
+            // Whatever that is to the server, it is an answer or the end.
+            let _sent = socket.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+            let _end = socket.read_to_end(&mut Vec::new());
+        });
+        thread::sleep(MOMENT);
+        assert!(!waiting.is_finished());
+        new.send(call, b"b", true);
+        assert_eq!(new.wait(call).body, b"ab");
+        new.dismissed();
+        waiting.join().unwrap();
+        server.finish();
+    });
+}
+
+#[test]
+fn a_quiet_client_is_dismissed_in_time() {
+    everywhere(|at| {
+        for asks in [false, true] {
+            let server = start_with(at, app(), |setup| {
+                let timeouts = &mut setup.config.exchange.head_timeouts;
+                timeouts.idle = Some(if asks { MOMENT } else { TIME });
+                timeouts.head = if asks { TIME } else { MOMENT };
+            });
+            let mut client = server.client();
+            client.flush().unwrap();
+            if asks {
+                let first = client.get("/");
+                client.wait(first);
+            }
+            let start = Instant::now();
+            client.dismissed();
+            let took = start.elapsed();
+            assert!(took > MOMENT / 2 && took < TIME / 2, "{at:?} {took:?}");
+            let told = failures(&server.finish());
+            assert_eq!(told, [(Phase::Head, FailureCause::Timeout)]);
+        }
+    });
+}
+
+#[test]
+fn a_client_that_asks_first_is_told_to_go_on_by_whoever_reads() {
+    everywhere(|at| {
+        let server = start(at, app());
+        let mut client = server.client();
+        let expects = [("expect", "100-continue"), ("content-length", "5")];
+        let refused = client.ask(Method::POST, "/refuse", &expects, false);
+        let got = client.wait(refused);
+        assert_eq!((got.status, got.interim.len()), (403, 0));
+        let taken = client.ask(Method::POST, "/collect", &expects, false);
+        client.until(|client| client.on(taken).interim == [100]);
+        assert_eq!(client.on(taken).status, 0);
+        client.send(taken, b"hello", true);
+        assert_eq!(client.wait(taken).body, b"5");
+        drop(client);
+        server.finish();
+    });
+}
+
+/// It has the answer without having sent the rest, and the connection the room
+/// that the rest would have taken.
+#[test]
+fn a_body_that_nobody_reads_is_not_waited_for() {
+    everywhere(|at| {
+        let server = start(at, app());
+        let mut client = server.client();
+        for _ in 0..40 {
+            let post = client.post("/refuse");
+            // As much as a window has room for, or the answer comes first.
+            let _sent = client.conn.send_data(post, &[0; 60_000], false);
+            client.flush().unwrap();
+            let got = client.wait(post);
+            assert_eq!((got.status, &got.body[..]), (403, &b"no"[..]));
+            client.until(|client| client.on(post).reset.is_some());
+            let cause = client.on(post).reset.unwrap();
+            assert!(matches!(cause, ResetCause::Peer(ErrorCode::NO_ERROR)));
+        }
+        let post = client.post("/collect");
+        client.send(post, &vec![0; 1 << 20], true);
+        assert_eq!(client.wait(post).body, (1 << 20).to_string().as_bytes());
+        (server.stop)();
+        client.dismissed();
+        let events = server.finish();
+        assert!(events.is_empty(), "{events:?}");
+    });
+}
+
+#[test]
+fn a_body_that_is_too_large_is_refused() {
+    everywhere(|at| {
+        let mut app = app();
+        app.route(Method::POST, "/small", BodyLimit(1000), |req| async move {
+            match req.body.collect(BodyLimit(1000)).await {
+                Ok(_) => Reply::from(ok()),
+                Err(error) => error.into(),
+            }
+        });
+        let server = start(at, app);
+        let mut client = server.client();
+        let declared = [("content-length", "1001")];
+        let announced = client.ask(Method::POST, "/small", &declared, false);
+        assert_eq!(client.wait(announced).status, 413);
+        let found_out = client.post("/small");
+        client.send(found_out, &[0; 1001], false);
+        assert_eq!(client.wait(found_out).status, 413);
+        let fits = client.post("/small");
+        client.send(fits, &[0; 1000], true);
+        assert_eq!(client.wait(fits).status, 200);
+        drop(client);
+        server.finish();
+    });
+}
+
+/// The server is asked for no more at a time than it has agreed to, whatever
+/// becomes of the streams: work that goes on without its client counts too.
+#[test]
+fn work_that_outlives_its_stream_keeps_its_place() {
+    everywhere(|at| {
+        let (app, begun, dropped) = endless();
+        let server = start_with(at, app, |setup| {
+            setup.config.on_disconnect = OnDisconnect::Ignore;
+            let limits = &mut setup.config.http2.as_mut().unwrap().limits;
+            *limits = limits.max_concurrent_streams(3);
+            setup.admission.drain_timeout = MOMENT;
+            setup.left = 1;
+        });
+        let mut client = server.client();
+        client.flush().unwrap();
+        client.until(|client| client.conn.stream_limit() == 3);
+        for n in 1..=3 {
+            let stream = client.get("/forever");
+            reaches(&begun, n);
+            client.conn.reset(stream, ErrorCode::CANCEL);
+            client.flush().unwrap();
+        }
+        let more = client.get("/forever");
+        let cause = client.wait(more).reset.unwrap();
+        assert!(matches!(cause, ResetCause::Peer(ErrorCode::REFUSED_STREAM)));
+        assert_eq!(begun.load(Ordering::SeqCst), 3);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        server.finish();
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+    });
+}
+
+/// Each has a thread of its own, on a connection that has one at most.
+#[test]
+fn synchronous_handlers_of_one_connection_run_at_once() {
+    everywhere(|at| {
+        let mut app = app();
+        app.max_workers(4);
+        let meeting = Arc::new(Barrier::new(4));
+        let met = Arc::clone(&meeting);
+        app.blocking_route(Method::GET, "/meet", BodyLimit(0), move |_| {
+            met.wait();
+            ok().body(&b"met"[..])
+        });
+        app.route(Method::GET, "/written", BodyLimit(0), |_| async {
+            Reply::writer(ok().chunked(), None, |out| {
+                for _ in 0..64 {
+                    out.write_all(&[1; 10_000])?;
+                }
+                Ok(())
+            })
+        });
+        let server = start(at, app);
+        let mut client = server.client();
+        let meets: Vec<_> = (0..4).map(|_| client.get("/meet")).collect();
+        for meet in meets {
+            assert_eq!(client.wait(meet).body, b"met");
+        }
+        let written: Vec<_> = (0..3).map(|_| client.get("/written")).collect();
+        for written in written {
+            assert_eq!(client.wait(written).body, vec![1; 640_000]);
+        }
+        // There are four places, and none is waited for.
+        let three: Vec<_> = (0..3).map(|_| client.get("/meet")).collect();
+        thread::sleep(MOMENT);
+        let last = client.get("/meet");
+        assert_eq!(client.wait(last).status, 200);
+        for meet in three {
+            assert_eq!(client.wait(meet).status, 200);
+        }
+        drop(client);
+        server.finish();
+    });
+}
+
+#[test]
+fn a_panic_ends_one_request_and_a_broken_reply_too() {
+    everywhere(|at| {
+        let mut app = app();
+        app.route(Method::GET, "/panic", BodyLimit(0), |_| async {
+            if true {
+                panic!("on purpose");
+            }
+            ok()
+        });
+        app.route(Method::GET, "/short", BodyLimit(0), |_| async {
+            Reply::stream(ok(), Some(9), &b"part"[..])
+        });
+        app.route(Method::GET, "/switch", BodyLimit(0), |_| async {
+            Reply::upgrade(Response::switching_protocols("websocket"), ())
+        });
+        app.route(Method::GET, "/trailers", BodyLimit(0), |_| async {
+            Reply::from(ok().body(&b"x"[..]))
+                .trailers(async { Ok(Trailers::new().field("content-length", "9")) })
+        });
+        let server = start(at, app);
+        let mut client = server.client();
+        let call = client.post("/echo");
+        client.send(call, b"one", false);
+        let broken = |cause| matches!(cause, ResetCause::Peer(ErrorCode::INTERNAL_ERROR));
+        let panic = client.get("/panic");
+        let got = client.wait(panic);
+        assert!(got.status == 0 && broken(got.reset.unwrap()));
+        let event = server.event();
+        let ListenerEvent::Panicked { phase, .. } = event else {
+            panic!("{event:?}");
+        };
+        assert_eq!(phase, Phase::Handler);
+        // The trailers are known before anything of the second is sent.
+        for (path, status) in [("/short", 200), ("/trailers", 0)] {
+            let short = client.get(path);
+            let got = client.wait(short);
+            assert!(got.status == status && !got.ended && broken(got.reset.unwrap()));
+            let told = failures(&[server.event()]);
+            assert_eq!(told, [(Phase::Response, FailureCause::Application)]);
+        }
+        let switch = client.get("/switch");
+        assert_eq!(client.wait(switch).status, 500);
+        let ListenerEvent::Failure { error, .. } = server.event() else {
+            panic!("the refusal is told");
+        };
+        assert!(
+            error
+                .get_ref()
+                .unwrap()
+                .is::<straumr_server::HandoffRefused>()
+        );
+        client.send(call, b"two", true);
+        assert_eq!(client.wait(call).body, b"onetwo");
+        drop(client);
+        server.finish();
+    });
+}
+
+#[test]
+fn a_client_that_breaks_the_rules_is_told_and_reported() {
+    everywhere(|at| {
+        let server = start(at, app());
+        let mut stream = server.stream(&[b"h2", b"http/1.1"]);
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .unwrap();
+        // DATA on stream zero, where the settings should come first.
+        stream.write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, 9]).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        // A GOAWAY is the last frame.
+        drop(stream);
+        let goaway = answer.windows(5).any(|w| w == [0, 0, 8, 7, 0]);
+        assert!(goaway, "{answer:?}");
+        let told = failures(&server.finish());
+        let [(_, FailureCause::Http2(Http2Error::Connection(error)))] = told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::PROTOCOL_ERROR);
+    });
+}
+
+/// Only those get it that ask, by a way they are allowed to.
+#[test]
+fn http2_is_agreed_on() {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    everywhere(|(kind, tls)| {
+        for http2 in [
+            None,
+            Some(Http2::default()),
+            Some(Http2 {
+                prior_knowledge: true,
+                ..Http2::default()
+            }),
+        ] {
+            let server = start_with((kind, tls), app(), |setup| setup.config.http2 = http2);
+            let read = |alpn: &[&[u8]], sent: &[u8]| {
+                let mut stream = server.stream(alpn);
+                stream.write_all(sent).unwrap();
+                let mut answer = Vec::new();
+                stream.read_to_end(&mut answer).unwrap();
+                String::from_utf8_lossy(&answer).into_owned()
+            };
+            let one: &[&[u8]] = if http2.is_none() {
+                &[b"http/1.1", b"h2"]
+            } else {
+                &[b"http/1.1"]
+            };
+            assert!(read(one, GET).starts_with("HTTP/1.1 200"));
+            assert!(read(&[], GET).starts_with("HTTP/1.1 200"));
+            let prior = http2.is_some_and(|http2| http2.prior_knowledge);
+            if tls || !prior {
+                // It is not to change its mind.
+                let answer = read(one, PREFACE);
+                assert!(answer.starts_with("HTTP/1.1 505"), "{answer}");
+            }
+            if if tls { http2.is_some() } else { prior } {
+                let mut client = server.client();
+                let get = client.get("/");
+                assert_eq!(client.wait(get).status, 200);
+                // Both on the same listener.
+                assert!(read(one, GET).starts_with("HTTP/1.1 200"));
+            }
+            server.finish();
+        }
+    });
+}
+
+/// A reply that is quiet for a while, between two things that it has to say.
+#[test]
+fn a_quiet_event_stream_has_heartbeats_and_a_silent_source_ends() {
+    everywhere(|at| {
+        let mut app = app();
+        app.route(Method::GET, "/events", BodyLimit(0), |_| async {
+            Reply::sse(futures_lite::io::AsyncReadExt::chain(
+                &b"data: 1\n\n"[..],
+                Never,
+            ))
+        });
+        app.route(Method::GET, "/silent", BodyLimit(0), |_| async {
+            Reply::stream(ok(), None, Never)
+        });
+        let server = start_with(at, app, |setup| {
+            setup.config.silence = MOMENT * 2;
+            setup.config.heartbeat = straumr_server::NonZeroDuration::new(MOMENT / 4).unwrap();
+        });
+        let mut client = server.client();
+        let events = client.get("/events");
+        client.until(|client| {
+            let body = String::from_utf8_lossy(&client.on(events).body);
+            body.starts_with("data: 1\n\n") && body.matches("\n:").count() > 3
+        });
+        let silent = client.get("/silent");
+        assert!(client.wait(silent).reset.is_some());
+        let told = failures(&[server.event()]);
+        assert_eq!(told, [(Phase::Response, FailureCause::Application)]);
+        assert!(!client.on(events).over());
+        drop(client);
+        server.finish();
+    });
+}
+struct Never;
+impl futures_lite::AsyncRead for Never {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut [u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// A client that stops half way loses its request, and the handler is told.
+#[test]
+fn an_upload_that_stops_has_a_time() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| setup.config.upload_timeout = MOMENT);
+        let mut client = server.client();
+        let post = client.post("/collect");
+        client.send(post, b"part", false);
+        assert_eq!(client.wait(post).status, 408);
+        let ListenerEvent::Failure { error, .. } = server.event() else {
+            panic!("it is told");
+        };
+        assert!(matches!(BodyError::of(&error), Some(BodyError::Timeout(_))));
+        let get = client.get("/");
+        assert_eq!(client.wait(get).status, 200);
+        drop(client);
+        server.finish();
+    });
+}
+
+/// Chunks have room for them behind the last one. Nothing else has.
+#[test]
+fn trailers_reach_a_client_of_http1() {
+    everywhere(|at| {
+        let mut app = app();
+        app.route(Method::GET, "/counted", BodyLimit(0), |_| async {
+            Reply::stream(ok(), None, &b"abc"[..])
+                .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) })
+        });
+        let server = start(at, app);
+        let mut stream = server.stream(&[b"http/1.1"]);
+        stream
+            .write_all(b"GET /counted HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(
+            answer.ends_with("3\r\nabc\r\n0\r\ngrpc-status: 0\r\n\r\n"),
+            "{answer}"
+        );
+        server.finish();
+    });
+}
+
+/// How often the clock of [`a_connection_that_waits_does_nothing`] was asked.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whatever it waits for, it is left alone until that comes.
+#[test]
+fn a_connection_that_waits_does_nothing() {
+    fn clock() -> Instant {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        Instant::now()
+    }
+    for at in [
+        (Kind::Threads, false),
+        (Kind::Threads, true),
+        (Kind::Tokio, false),
+        (Kind::Tokio, true),
+    ] {
+        let (app, begun, dropped) = endless();
+        let server = start_with(at, app, |setup| {
+            setup.config.transport.clocks.monotonic = clock;
+            setup.config.on_disconnect = OnDisconnect::Ignore;
+            setup.admission.drain_timeout = MOMENT * 3;
+            setup.left = 1;
+        });
+        let quiet = |what: &str| {
+            thread::sleep(MOMENT / 3);
+            let before = ASKED.load(Ordering::Relaxed);
+            thread::sleep(MOMENT);
+            let asked = ASKED.load(Ordering::Relaxed) - before;
+            assert!(asked < 200, "{at:?} {what}: {asked}");
+        };
+        let config = conn::Config::default()
+            .stream_window(WINDOW)
+            .auto_release(false);
+        let mut client = server.client_with(config);
+        let first = client.get("/");
+        client.wait(first);
+        quiet("idle");
+        client.get("/forever");
+        reaches(&begun, 1);
+        quiet("a handler");
+        let stuck = client.get("/large");
+        client.until(|client| client.on(stuck).body.len() == WINDOW as usize);
+        quiet("a full window");
+        let post = client.post("/collect");
+        client.send(post, b"part", false);
+        quiet("an upload");
+        client.conn.reset(stuck, ErrorCode::CANCEL);
+        client.send(post, b"", true);
+        client.wait(post);
+        drop(client);
+        quiet("nobody there");
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        (server.stop)();
+        quiet("a stop");
+        server.finish();
+        reaches(&dropped, 1);
+    }
+}
+
+/// It takes some of it at a time, on the last of the buffers in between, while
+/// it has something to say itself.
+#[test]
+fn a_slow_client_gets_all_of_it() {
+    everywhere(|at| {
+        let server = start(at, app());
+        let socket = Peer::connect_with_buffer(server.addr, 1 << 14, TIME);
+        let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
+        let config = conn::Config::default()
+            .stream_window(1 << 30)
+            .connection_window(1 << 30)
+            .auto_release(true);
+        let mut client = Client::new(stream, config);
+        let large: Vec<_> = (0..8).map(|_| client.get("/large")).collect();
+        thread::sleep(MOMENT);
+        let post = client.post("/collect");
+        client.send(post, &vec![0; 1 << 20], true);
+        for stream in large {
+            assert_eq!(client.wait(stream).body, vec![7; LARGE]);
+        }
+        assert_eq!(client.wait(post).body, (1 << 20).to_string().as_bytes());
+        drop(client);
+        server.finish();
+    });
+}
+
+/// A client that shares no code with this server.
+#[test]
+fn node_speaks_with_both_servers() {
+    const SCRIPT: &str = r#"
+const http2 = require('http2');
+const [url, ca] = process.argv.slice(1);
+const client = http2.connect(url, ca ? { ca: require('fs').readFileSync(ca) } : {});
+client.on('error', fail);
+function fail(e) { console.error(e); process.exit(1); }
+const ask = (head, parts) => new Promise((ok, bad) => {
+  const r = client.request(head, { endStream: !parts });
+  let status, trailers, body = '';
+  r.setEncoding('latin1');
+  r.on('response', h => status = h[':status']);
+  r.on('trailers', h => trailers = h['grpc-status']);
+  r.on('data', d => { body += d; if (parts && parts.length) r.write(parts.shift()); else if (parts) { r.end(); parts = null; } });
+  r.on('end', () => ok([status, trailers, parts === undefined ? body.length : body]));
+  r.on('error', bad);
+  if (parts) r.write(parts.shift());
+});
+setTimeout(() => fail('too slow'), 8000).unref();
+(async () => {
+  const all = [ask({ ':path': '/large' }), ask({ ':path': '/lost' })];
+  for (let i = 0; i < 20; i++) all.push(ask({ ':path': '/' }));
+  all.push(ask({ ':path': '/echo', ':method': 'POST' }, ['one', 'two', 'three'].map(s => s.repeat(1000))));
+  process.stdout.write(JSON.stringify(await Promise.all(all)));
+  client.close();
+})().catch(fail);"#;
+    for at in [
+        (Kind::Threads, false),
+        (Kind::Threads, true),
+        (Kind::Tokio, false),
+        (Kind::Tokio, true),
+    ] {
+        let server = start(at, app());
+        let scratch = straumr_test_support::Scratch::new("server-http2");
+        let mut args = vec!["-e".to_owned(), SCRIPT.to_owned()];
+        if let Some(identity) = &server.identity {
+            let path = scratch.path().join("ca.pem");
+            std::fs::write(&path, identity.certificate_pem()).unwrap();
+            args.push(format!("https://localhost:{}", server.addr.port()));
+            args.push(path.to_str().unwrap().to_owned());
+        } else {
+            args.push(format!("http://{}", server.addr));
+        }
+        let out = straumr_test_support::require_peer("node")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{at:?} {out:?}");
+        // Node names the port as well, which has as many digits.
+        let host = server.addr.to_string().len();
+        let gets = format!("[200,null,{host}],").repeat(20);
+        let echo = ["one", "two", "three"].map(|s| s.repeat(1000)).concat();
+        let want = format!("[[200,null,{LARGE}],[404,null,0],{gets}[200,\"0\",\"{echo}\"]]");
+
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), want, "{at:?}");
+        let events = server.finish();
+        assert!(events.is_empty(), "{at:?} {events:?}");
+    }
+}

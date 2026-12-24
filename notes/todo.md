@@ -39,18 +39,6 @@ Without another engine: run the script in a process of its own with a memory
 limit. Open question: a library has no binary of its own to start, so the
 application would have to supply one or let itself be started again.
 
-### HTTP/2 in the server
-
-`straumr-http-core` has the server side of HTTP/2, and `straumr-server` does not
-use it. So we maintain code that is exposed to attack, and publish it, without a
-driver of ours that exercises it.
-
-- Recommended: give the server HTTP/2, after the first release. gRPC cannot do
-  without it. Behind a reverse proxy that speaks HTTP/1.1 to the server its
-  absence is hardly noticed.
-- Otherwise: remove the server side until something needs it.
-- A server that offers `h2` should select it only on TLS 1.3.
-
 ### All unsafe code, for review
 
 Everything that uses `unsafe`, listed on 2026-12-23 at the owner's request, also where

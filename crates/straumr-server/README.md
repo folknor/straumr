@@ -1,6 +1,7 @@
 # straumr-server
 
-A pure-Rust HTTP/1.1 server built on the sans-IO core of `straumr-http-core`.
+A pure-Rust HTTP server built on the sans-IO core of `straumr-http-core`. The
+small server speaks HTTP/1.1, the `web` layer HTTP/1.1 and HTTP/2.
 The default build gives you the router and a small blocking callback server.
 Optional features add the `web` application layer (routing, streaming bodies,
 middleware, SSE, and upgrades on plain threads or Tokio), TLS, request/response
@@ -110,7 +111,7 @@ fn main() -> io::Result<()> {
   with `Reply::events`, `Reply::sse`, or `Reply::sse_chunks` (async event
   streams send automatic heartbeats configured by `Config::heartbeat` and
   `Config::silence`). Transform bodies with `Reply::filter_body`. Set `Config::on_disconnect` to end quiet replies or pending
-  requests when a client disconnects.
+  requests when a client disconnects, or cancels one of HTTP/2.
 - **Limits on concurrency:** `Concurrency::with_queue` lets so many run at once,
   and so many more wait, for a time you set, before the answer is 503. Give the
   same one to as many routes as should share it: `App::collected_route` receives
@@ -208,13 +209,50 @@ server.tls(listener, acceptor, stop).await?;
 # }
 ```
 
-Use `Identity::from_pem(chain, key)` for real certificates and
+The web servers offer HTTP/2 there, see below. Use `Identity::from_pem(chain, key)` for real certificates and
 `acceptor.set_identity(identity)` to reload them while running.
 `Acceptor::private` restricts connections to TLS 1.3 with hybrid key exchange
 and P-384 certificates (matching `straumr_tls::tls::ClientPolicy::private()`),
 and `Acceptor::with_config` accepts a custom `ServerConfig` for client
 certificates or custom policies. Handlers read negotiated TLS details from
 `request.info.tls` or `Context::tls()`.
+
+## HTTP/2 and gRPC
+
+By default both web servers speak HTTP/2 with every client that asks for it in a
+TLS 1.3 handshake, and HTTP/1.1 with the others. The ALPN list of a
+`ServerConfig` of your own can have another order, or leave `h2` out. Handlers are the same for both. Set
+`Config::http2` to `None` to turn it off, or change its `limits`, such as the
+number of requests that one connection may have at a time. Behind a proxy that
+speaks cleartext HTTP/2 to the server, turn on `Http2::prior_knowledge`.
+
+On HTTP/2 a handler can read on in the request while its reply is being sent, and
+`Reply::trailers` says how it went behind the last byte. That is what a gRPC
+service needs. Its framing and messages are for a crate of your choice, or your
+own code:
+
+```rust
+use futures_lite::{AsyncReadExt, stream};
+use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Reply, Trailers}};
+
+let mut app = App::default();
+app.route(Method::POST, "/echo.Echo/Talk", BodyLimit(1 << 30), |req| async move {
+    let head = Response::new(FinalStatus::OK).header("content-type", "application/grpc");
+    let messages = stream::unfold(req.body, |mut body| async move {
+        let mut block = vec![0; 8192];
+        match body.read(&mut block).await {
+            Ok(0) => None,
+            Ok(n) => Some((Ok(block[..n].to_vec()), body)),
+            Err(error) => Some((Err(error), body)),
+        }
+    });
+    Reply::chunks(head, None, messages)
+        .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) })
+});
+```
+
+A stop tells the clients and lets their requests finish. There are no upgrades on
+HTTP/2: a WebSocket client uses HTTP/1.1, on the same listener.
 
 ## WebSocket
 

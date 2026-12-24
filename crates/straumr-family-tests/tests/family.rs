@@ -81,10 +81,23 @@ fn app() -> App {
 }
 
 fn identity() -> (Acceptor, RootCertStore) {
+    let (acceptor, _, roots) = identities();
+    (acceptor, roots)
+}
+/// For both versions of HTTP, for the first alone, and what a client trusts.
+fn identities() -> (Acceptor, Acceptor, RootCertStore) {
     let identity = Identity::self_signed(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
-    (Acceptor::new(identity).unwrap(), roots)
+    let http1 = tls::ServerConfig::builder(tls::ServerPolicy::public(), identity.clone().into())
+        .alpn(vec![b"http/1.1".to_vec()])
+        .build()
+        .unwrap();
+    (
+        Acceptor::new(identity).unwrap(),
+        Acceptor::with_config(&http1).unwrap(),
+        roots,
+    )
 }
 
 fn client_tls(roots: RootCertStore) -> tls::ClientConfig {
@@ -153,6 +166,14 @@ fn client_config(roots: RootCertStore, proxy: Option<SocketAddr>) -> http::Confi
         connector,
         total_timeout: LIMIT,
         ..http::Config::default()
+    }
+}
+
+/// The same for a client that would rather have HTTP/2.
+fn newer(config: http::Config) -> http::Config {
+    http::Config {
+        protocol: Protocol::Http2,
+        ..config
     }
 }
 
@@ -226,19 +247,28 @@ mod asynchronous {
         time::timeout,
     };
 
-    async fn origin() -> (SocketAddr, RootCertStore, JoinHandle<()>) {
+    async fn origin(protocol: Protocol) -> (SocketAddr, RootCertStore, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (acceptor, roots) = identity();
+        let (both, http1, roots) = identities();
+        let acceptor = if protocol == Protocol::Http2 {
+            both
+        } else {
+            http1
+        };
         let task = tokio::spawn(async move {
             timeout(LIMIT, async {
                 let socket = listener.accept().await.unwrap().0;
-                let (stream, _) = acceptor.accept_async(socket).await.unwrap();
+                let (stream, tls) = acceptor.accept_async(socket).await.unwrap();
+                let info = web::ContextInfo {
+                    tls: Some(tls),
+                    ..web::ContextInfo::default()
+                };
                 if let Some(up) = web::runtime::serve_connection(
                     stream,
                     &app(),
                     server_config(),
-                    web::ContextInfo::default(),
+                    info,
                     EventSink::default(),
                 )
                 .await
@@ -260,16 +290,22 @@ mod asynchronous {
     }
 
     #[tokio::test]
-    async fn family_http1_and_connect() {
-        for through_proxy in [false, true] {
-            let (address, roots, server) = origin().await;
+    async fn family_versions_and_connect() {
+        for (through_proxy, protocol) in [
+            (false, Protocol::Http1),
+            (true, Protocol::Http1),
+            (false, Protocol::Http2),
+            (true, Protocol::Http2),
+        ] {
+            let (address, roots, server) = origin(protocol).await;
             let proxy = through_proxy.then(|| tunnel(address, 1));
-            let client = http::Client::tokio(client_config(roots, proxy.as_ref().map(|p| p.0)));
+            let client =
+                http::Client::tokio(newer(client_config(roots, proxy.as_ref().map(|p| p.0))));
             let response = client
                 .send(Request::get(&url(address)).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.protocol, Protocol::Http1);
+            assert_eq!(response.protocol, protocol);
             assert_eq!(response.status, 200);
             assert_eq!(response.text().await.unwrap(), "family");
             drop(client);
@@ -282,26 +318,33 @@ mod asynchronous {
 
     #[tokio::test]
     async fn family_streaming() {
-        let (address, roots, server) = origin().await;
-        let client = http::Client::tokio(client_config(roots, None));
-        let request = Request::new(Method::POST, &format!("{}/echo", url(address)))
-            .unwrap()
-            .body(Body::tokio(PAYLOAD, None));
-        let mut response = client.send(request).await.unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(response.headers["transfer-encoding"], "chunked");
-        let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await.unwrap() {
-            data.extend(chunk);
+        for protocol in [Protocol::Http1, Protocol::Http2] {
+            let (address, roots, server) = origin(protocol).await;
+            let client = http::Client::tokio(newer(client_config(roots, None)));
+            let request = Request::new(Method::POST, &format!("{}/echo", url(address)))
+                .unwrap()
+                .body(Body::tokio(PAYLOAD, None));
+            let mut response = client.send(request).await.unwrap();
+            assert_eq!(
+                (response.status.as_u16(), response.protocol),
+                (200, protocol)
+            );
+            let chunked = response.headers.contains_key("transfer-encoding");
+            assert_eq!(chunked, protocol == Protocol::Http1);
+            let mut data = Vec::new();
+            while let Some(chunk) = response.chunk().await.unwrap() {
+                data.extend(chunk);
+            }
+            assert!(response.upload_complete());
+            assert_eq!(data, PAYLOAD);
+            drop(client);
+            server.await.unwrap();
         }
-        assert!(response.upload_complete());
-        assert_eq!(data, PAYLOAD);
-        server.await.unwrap();
     }
 
     #[tokio::test]
     async fn family_websocket_tls() {
-        let (address, roots, server) = origin().await;
+        let (address, roots, server) = origin(Protocol::Http1).await;
         timeout(LIMIT, async {
             let socket = TcpStream::connect(address).await.unwrap();
             let stream =
@@ -347,12 +390,15 @@ mod asynchronous {
                 },
             ));
 
-            let client = http::Client::tokio(client_config(roots.clone(), None));
+            let client = http::Client::tokio(newer(client_config(roots.clone(), None)));
             let response = client
                 .send(Request::get(&url(address)).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status, 200);
+            assert_eq!(
+                (response.status.as_u16(), response.protocol),
+                (200, Protocol::Http2)
+            );
             assert_eq!(response.text().await.unwrap(), "family");
 
             let socket = TcpStream::connect(address).await.unwrap();
@@ -377,7 +423,7 @@ mod asynchronous {
 
     #[tokio::test]
     async fn family_ureq_to_tokio_server() {
-        let (address, roots, server) = origin().await;
+        let (address, roots, server) = origin(Protocol::Http1).await;
         tokio::task::spawn_blocking(move || {
             let agent = ureq_agent(roots);
             let mut response = agent.get(url(address)).call().unwrap();
@@ -740,4 +786,44 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
         }
         peer.join().unwrap();
     }
+}
+
+/// Many at once over the one connection that a pool needs, on the server
+/// without a runtime.
+#[test]
+fn family_http2_without_a_runtime() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (acceptor, roots) = identity();
+    let server = web::blocking::Server::new(app()).tls(listener, acceptor);
+    let stop = server.shutdown_handle();
+    let task = thread::spawn(move || server.serve().unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let client = http::Client::tokio(newer(client_config(roots, None)));
+        let asked = (0..20).map(|n| {
+            let (client, url) = (client.clone(), url(address));
+            tokio::spawn(async move {
+                let request = if n % 2 == 0 {
+                    Request::get(&url).unwrap()
+                } else {
+                    Request::new(Method::POST, &format!("{url}/echo"))
+                        .unwrap()
+                        .body(Body::tokio(PAYLOAD, None))
+                };
+                let response = client.send(request).await.unwrap();
+                assert_eq!(response.protocol, Protocol::Http2);
+                let want = if n % 2 == 0 { b"family" } else { PAYLOAD };
+                assert_eq!(response.bytes().await.unwrap(), want);
+            })
+        });
+        for asked in asked.collect::<Vec<_>>() {
+            asked.await.unwrap();
+        }
+    });
+    stop.shutdown();
+    assert_eq!(task.join().unwrap(), 0);
 }

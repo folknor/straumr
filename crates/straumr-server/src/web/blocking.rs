@@ -22,6 +22,11 @@
 //! synchronous one runs on the connection's thread, also behind filters or
 //! compressed, and holds it for as long as it takes.
 //!
+//! A connection of HTTP/2 has many requests at a time and at most one thread, which
+//! its async handlers and sources take turns on. Synchronous ones each run on
+//! another thread there, under [`App::max_workers`], and beyond that the answer is
+//! 503.
+//!
 //! ```no_run
 //! use std::{io, net::TcpListener, time::Duration};
 //! use straumr_server::{BodyLimit, Response, web::{App, Request, blocking::Server}};
@@ -62,7 +67,8 @@ use super::{
     App, Body, Config, ContextInfo, Reply, Request, Source, Upgrade, Upgraded,
     ahead::Ahead,
     body::Feed,
-    drive::{Wire, drive},
+    drive::{Runs, Wire, drive},
+    h2,
     outbox::{Outbox, Owner, Rest},
     park::{Interest, Poller, Times},
 };
@@ -630,6 +636,13 @@ enum Ask {
     },
     /// To run again when the peer has taken all there is, or will not.
     Sent(Times, Arc<Outbox>),
+    /// To run again for whatever comes first of what `interest` names, a call, a
+    /// stop or an eviction, unless it has been `told` of that.
+    Any {
+        interest: Interest,
+        wake: Option<Instant>,
+        told: bool,
+    },
 }
 #[derive(Default)]
 struct ParkCell(Mutex<Option<Ask>>);
@@ -774,18 +787,31 @@ impl Exec {
             if self.call.made.load(Ordering::Acquire) {
                 continue;
             }
+            let (interest, wake, told) = match ask {
+                Some(Ask::Any {
+                    interest,
+                    wake,
+                    told,
+                }) => (interest, wake, Some(told)),
+                _ => (Interest::Called, None, None),
+            };
             let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
             let times = Times {
-                wake: None,
+                wake,
                 end: self.end.instant(),
             };
+            let handle = self.slot.handle();
             poller.park(
                 call.key,
                 self.slot.socket().clone(),
-                Interest::Called,
+                interest,
                 times,
                 Box::new(move |_| self.run()),
             );
+            // As above.
+            if told == Some(false) && handle.woken(call.key) {
+                poller.notify(call.key);
+            }
             // As above.
             if call.made.load(Ordering::Acquire) {
                 poller.rouse(call.key);
@@ -856,19 +882,6 @@ impl Wire for Direct<'_> {
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         self.link().close(unread)
     }
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
-        if let Source::Blocking(reader) = r {
-            loop {
-                match reader.read(b) {
-                    Err(e) if e.kind() == ErrorKind::Interrupted => self.alive()?,
-                    result => return result.map_err(Failed::application),
-                }
-            }
-        }
-        self.link().pull(r, b, |link, buf, left, reads| {
-            link.arrived(buf, left.min(link.write_timeout()), reads)
-        })
-    }
     async fn handle<T>(
         &mut self,
         _owes: impl FnMut(&Context<'_>) -> Option<u64>,
@@ -923,15 +936,21 @@ impl Wire for Direct<'_> {
             None => reply,
         }
     }
-    fn inline(&self) -> bool {
-        true
-    }
-    fn alive(&self) -> Result<(), Cancelled> {
-        let link = self.link.as_ref().expect("returned by the exchange");
-        link.remaining().map(drop)
-    }
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::Takeover(_) | Upgrade::Session(_))
+    }
+    fn multiplexes(&self) -> bool {
+        true
+    }
+    async fn multiplex(&mut self, start: h2::Start<'_>) -> Result<(), Failed> {
+        self.slot().never_waits();
+        let mut line = Line {
+            wire: self,
+            input: false,
+            room: false,
+            told: false,
+        };
+        h2::serve(&mut line, start).await
     }
     fn phase(&mut self, phase: Phase) {
         self.link().io.phase(phase);
@@ -947,6 +966,90 @@ impl Wire for Direct<'_> {
     }
     fn resume(&mut self) {
         self.slot().resume();
+    }
+}
+impl Runs for Direct<'_> {
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
+        if let Source::Blocking(reader) = r {
+            loop {
+                match reader.read(b) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => self.alive()?,
+                    result => return result.map_err(Failed::application),
+                }
+            }
+        }
+        self.link().pull(r, b, |link, buf, left, reads| {
+            link.arrived(buf, left.min(link.write_timeout()), reads)
+        })
+    }
+    fn inline(&self) -> bool {
+        true
+    }
+    fn alive(&self) -> Result<(), Cancelled> {
+        let link = self.link.as_ref().expect("returned by the exchange");
+        link.remaining().map(drop)
+    }
+}
+
+/// The socket of an HTTP/2 connection. Nothing here waits, so the connection
+/// has its thread only while something moves. What was not ready since the last
+/// time it parked is what it parks for.
+struct Line<'l, 'd> {
+    wire: &'l mut Direct<'d>,
+    input: bool,
+    room: bool,
+    /// It has heard of the stop, or that it has to make room.
+    told: bool,
+}
+impl<'d> h2::Link for Line<'_, 'd> {
+    type Wire = Direct<'d>;
+    fn wire(&mut self) -> &mut Self::Wire {
+        self.wire
+    }
+    fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let (read, owes) = self.wire.link().read_at_once(buf)?;
+        self.room |= owes;
+        self.input |= read.is_none();
+        read.map_or(Poll::Pending, |n| Poll::Ready(Ok(n)))
+    }
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let wrote = self.wire.link().write_at_once(data)?;
+        self.room |= wrote.is_none();
+        wrote.map_or(Poll::Pending, |n| Poll::Ready(Ok(n)))
+    }
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let done = self.wire.link().flush_at_once()?;
+        self.room |= done.is_none();
+        done.map_or(Poll::Pending, |()| Poll::Ready(Ok(())))
+    }
+    fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
+        if end.passed(self.wire.link().now()) {
+            return Poll::Ready(());
+        }
+        let interest = Interest::Duplex {
+            input: std::mem::take(&mut self.input),
+            room: std::mem::take(&mut self.room),
+        };
+        *self.wire.cell.lock() = Some(Ask::Any {
+            interest,
+            wake: end.instant(),
+            told: self.told,
+        });
+        Poll::Pending
+    }
+    fn poll_stop(&mut self, _: &mut Context<'_>) -> Poll<()> {
+        if self.wire.slot().stopping() {
+            self.told = true;
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+    fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
+        if self.wire.slot().evicted() {
+            self.told = true;
+            return Poll::Ready(());
+        }
+        Poll::Pending
     }
 }
 

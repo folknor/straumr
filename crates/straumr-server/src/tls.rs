@@ -22,8 +22,12 @@
 //! and under the server's handshake timeout. Handlers find the negotiated
 //! [`Info`] in `blocking::Context::tls` or `web::ContextInfo::tls`.
 //!
-//! The server answers ALPN with `http/1.1`. A client that offers only other
-//! protocols is refused, and one that offers none is served. Connections close
+//! A web server answers ALPN with `h2` or `http/1.1`, whichever the client
+//! offers. It prefers `h2`, unless the configuration given to
+//! [`Acceptor::with_config`] says otherwise. That is for TLS 1.3 alone, and for as
+//! long as its `web::Config::http2` is there. The callback server speaks `http/1.1` only. A
+//! client that offers only other
+//! protocols is refused, and one that offers none is served HTTP/1.1. Connections close
 //! with a close_notify alert. A peer that cuts the transport without one is
 //! reported as [`std::io::ErrorKind::UnexpectedEof`], and a response this side
 //! had to abandon is never followed by the alert, so the client can tell. One of TLS 1.2
@@ -270,7 +274,7 @@ pub struct Info {
     /// The host name the client asked for. Compare it with the Host header
     /// before relying on it: a client may send two different names.
     pub server_name: Option<String>,
-    /// `http/1.1`, or nothing if the client did not offer ALPN.
+    /// `h2` or `http/1.1`, or nothing if the client did not offer ALPN.
     pub alpn: Option<Vec<u8>>,
     /// The protocol version, the cipher suite, the group of the key exchange and
     /// whether this server asked for another key share, which costs a round trip.
@@ -310,7 +314,14 @@ impl Info {
 
 /// Starts TLS on accepted connections. Clones share one configuration.
 #[derive(Clone)]
-pub struct Acceptor(Arc<RwLock<Arc<ServerConfig>>>);
+pub struct Acceptor(Arc<RwLock<Arc<Offers>>>);
+
+/// One configuration for drivers of either kind.
+struct Offers {
+    /// With HTTP/2, unless the application has left that out.
+    all: ServerConfig,
+    http1: ServerConfig,
+}
 
 impl Acceptor {
     /// For clients of others: [`ServerPolicy::public`], and no client certificates.
@@ -335,7 +346,10 @@ impl Acceptor {
     }
 
     /// Serve with a policy and settings of your own, such as `ClientAuth`. The identity is
-    /// that of `config`. `config` may name no ALPN protocol but `http/1.1`.
+    /// that of `config`. The ALPN protocols it names, best first, may be `h2` and
+    /// `http/1.1`, and if there are any, `http/1.1` is to be among them. Without
+    /// `h2` nobody speaks HTTP/2 here. It is not offered either where the driver has
+    /// none, whatever this says.
     ///
     /// The key can be in a device, behind a
     /// [`HandshakeSigner`](straumr_tls::tls::HandshakeSigner). While it signs, the handshake keeps to
@@ -353,21 +367,23 @@ impl Acceptor {
     /// identity sign is an error. On error nothing changes.
     pub fn set_identity(&self, identity: Identity) -> io::Result<()> {
         let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let config = slot.to_builder().identity(identity.0).build();
+        let config = slot.all.to_builder().identity(identity.0).build();
         *slot = prepare(&config.map_err(invalid)?)?;
         Ok(())
     }
 
-    pub(crate) fn connection(&self) -> Connection {
+    /// For a driver that speaks HTTP/2 or does not.
+    pub(crate) fn connection(&self, http2: bool) -> Connection {
         // Building the connection must not hold up a swap.
-        let config = Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner));
-        Connection::server(&config)
+        let offers = Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner));
+        Connection::server(if http2 { &offers.all } else { &offers.http1 })
     }
 
     /// Perform the handshake on a socket within `budget`. The stream makes it
     /// non-blocking, as `blocking::Socket` does. This is for accept loops of
     /// your own, together with `web::serve_connection`.
-    /// `web::blocking::Server` does it for you. Call it on the connection's
+    /// `web::blocking::Server` does it for you, and speaks HTTP/2 as well, which
+    /// is not offered here. Call it on the connection's
     /// thread, not in the accept loop.
     pub fn accept(&self, socket: TcpStream, budget: Duration) -> io::Result<Stream> {
         self.accept_with_clock(socket, budget, Instant::now)
@@ -382,10 +398,15 @@ impl Acceptor {
     ) -> io::Result<Stream> {
         let end = crate::time::Deadline::after(clock(), budget);
         let socket = crate::blocking::Socket::new(socket)?.release();
-        Stream::accept(self.connection(), Arc::new(socket), None, end, clock)
+        Stream::accept(self.connection(false), Arc::new(socket), None, end, clock)
     }
 
     /// Perform the handshake on any Tokio stream. Put a timeout around it.
+    ///
+    /// The client may have chosen HTTP/2. `web::runtime::serve_connection` speaks it
+    /// if it is told: put the [`Info`] into `ContextInfo::tls`. For anything else on the
+    /// stream, leave `h2` out of what the acceptor was
+    /// [made with](Self::with_config).
     ///
     /// If you serve the stream with `web::runtime::serve_connection` and an
     /// `OnDisconnect` that looks for clients that leave, call
@@ -395,17 +416,32 @@ impl Acceptor {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let stream = straumr_tls::TlsStream::new_async(io, self.connection()).await?;
+        self.accept_any(io, true).await
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) async fn accept_any<S>(
+        &self,
+        io: S,
+        http2: bool,
+    ) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let stream = straumr_tls::TlsStream::new_async(io, self.connection(http2)).await?;
         let info = Info::new(stream.connection())?;
         Ok((stream, info))
     }
 }
 
-fn prepare(config: &ServerConfig) -> io::Result<Arc<ServerConfig>> {
+fn prepare(config: &ServerConfig) -> io::Result<Arc<Offers>> {
     config.check_automatic_signing().map_err(invalid)?;
     let alpn = crate::exchange::listener_alpn(config.alpn_protocols())?;
-    let config = config.to_builder().alpn(alpn).build().map_err(invalid)?;
-    Ok(Arc::new(config))
+    let offer = |alpn| config.to_builder().alpn(alpn).build().map_err(invalid);
+    Ok(Arc::new(Offers {
+        all: offer(alpn)?,
+        http1: offer(vec![straumr_tls::ALPN_HTTP_11.to_vec()])?,
+    }))
 }
 
 #[cfg(test)]

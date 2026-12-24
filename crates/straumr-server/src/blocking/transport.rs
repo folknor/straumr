@@ -432,10 +432,12 @@ impl Transport {
         }
     }
 
+    /// With HTTP/2 on offer if the driver speaks it.
     pub(super) fn open(
         conn: &Conn,
         slot: &Arc<Slot>,
         _handshake: Duration,
+        _http2: bool,
     ) -> Result<Self, Failed> {
         #[cfg(feature = "tls")]
         if let endpoint::Security::Tls(acceptor) = slot.socket().security() {
@@ -444,7 +446,7 @@ impl Transport {
             conn.left(end).map_err(Failed::wire)?;
             let tcp = slot.tcp().ok_or(io::ErrorKind::Unsupported);
             let stream = crate::tls::Stream::accept(
-                acceptor.connection(),
+                acceptor.connection(_http2),
                 tcp.map_err(|kind| Failed::internal(kind.into()))?,
                 Some(Arc::clone(slot)),
                 end.min(conn.life.total),
@@ -551,7 +553,7 @@ impl Socket<Transport> {
         web: &crate::web::Config,
     ) -> Result<Self, Failed> {
         let io = Conn::new(web.transport, start, Some(slot), Whose::default());
-        let stream = Transport::open(&io, slot, admission.handshake_timeout)?;
+        let stream = Transport::open(&io, slot, admission.handshake_timeout, web.http2.is_some())?;
         Ok(Self {
             stream,
             io,
@@ -604,6 +606,38 @@ impl Socket<Transport> {
         let read = read.map_err(|error| self.io.blame(error))?;
         self.remaining()?;
         Ok(read)
+    }
+    /// The same, and TLS waits for no room either. Whether it has output then
+    /// that needs some.
+    pub fn read_at_once(&mut self, buf: &mut [u8]) -> io::Result<(Option<usize>, bool)> {
+        if let Some(n) = self.held(buf, Deadline::NEVER)? {
+            return Ok((Some(n), false));
+        }
+        self.at_once(|stream| match stream {
+            Transport::Plain(socket) | Transport::Queued(socket, _) => {
+                Ok((socket.try_read(buf)?, false))
+            }
+            #[cfg(feature = "tls")]
+            Transport::Tls(stream, _) => stream.borrow_mut().read_at_once(buf),
+        })
+    }
+    /// Write what there is room for. `None` if there is none.
+    pub fn write_at_once(&self, data: &[u8]) -> io::Result<Option<usize>> {
+        self.at_once(|stream| match stream {
+            Transport::Plain(socket) | Transport::Queued(socket, _) => socket.try_write(data),
+            #[cfg(feature = "tls")]
+            Transport::Tls(stream, _) => stream.borrow_mut().write_at_once(data),
+        })
+    }
+    pub fn flush_at_once(&self) -> io::Result<Option<()>> {
+        self.at_once(|stream| match stream {
+            Transport::Plain(_) | Transport::Queued(..) => Ok(Some(())),
+            #[cfg(feature = "tls")]
+            Transport::Tls(stream, _) => stream.borrow_mut().flush_at_once(),
+        })
+    }
+    fn at_once<T>(&self, op: impl FnOnce(&Transport) -> io::Result<T>) -> io::Result<T> {
+        op(&self.stream).map_err(|error| self.io.blame(error))
     }
     pub fn read(&mut self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {
         if let Some(n) = self.held(buf, d)? {

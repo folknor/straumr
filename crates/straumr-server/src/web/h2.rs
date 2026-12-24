@@ -1,0 +1,1143 @@
+//! HTTP/2. One [`Conn`] owns the engine and, through a [`Link`], the socket. It
+//! alone reads, writes, keeps the time and decides what is sent next. The work on
+//! each request runs beside it, see [`job`], and the two talk through a
+//! [`mail`].
+mod job;
+mod mail;
+#[cfg(test)]
+mod tests;
+
+use super::{
+    App, Body, Config, ContextInfo, OnDisconnect, Request, Threads, Whose,
+    drive::{Runs, Wire},
+    sync::contained,
+};
+use crate::{
+    BodyError, BodyFraming, Cancelled, HeadErrors, Http2Error, PeerError, Phase,
+    exchange::{BLOCK, HeadFailure, UploadState},
+    failure::{Failed, departed},
+    time::Deadline,
+};
+use job::Job;
+use mail::{Bell, Caller, End, Incoming, Mail, Part};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
+};
+use straumr_http_core::{
+    OwnedRequestHead,
+    h2::{
+        ErrorCode,
+        conn::{
+            ConnError, Event, PriorityParams, ResetCause, ResponseHead, ResponsePlan, SendError,
+            ServerConn,
+        },
+        frame::StreamId,
+        hpack::HeaderField,
+    },
+};
+
+/// How the server speaks HTTP/2: to the clients of a TLS listener that ask for
+/// it, on TLS 1.3 alone, and with [`prior_knowledge`](Self::prior_knowledge) to
+/// others. The same application serves both versions. What is different:
+///
+/// - A connection carries many requests at a time, as many as
+///   `limits.max_concurrent_streams`. Work that goes on although its client has
+///   cancelled it counts too. On Tokio listeners each has a task of its own.
+///   Synchronous handlers and body sources get a thread of their own on every
+///   server, under [`App::max_workers`]: the connection has at most one.
+/// - A handler can go on reading the request body after it has answered, for as
+///   long as the reply is being sent. The connection's window is shared by all its
+///   requests, so whoever keeps a body without reading it holds up the others.
+///   Drop it instead.
+/// - There are no upgrades. A 101, and a 2xx to `CONNECT`, gives a 500 with
+///   [`HandoffRefused`](crate::HandoffRefused).
+/// - [`Response::close`](crate::Response::close) and an error that would end an
+///   HTTP/1.1 connection end the one request.
+///
+/// The head of a request is presented as one of HTTP/1.1, whose version it has as
+/// well, with the authority as its `host`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Http2 {
+    /// What a client may do, and how much it may have under way. The server
+    /// sets three of these itself: `auto_release`, `connect_protocol` and
+    /// `max_output`.
+    pub limits: crate::h2::conn::Config,
+    /// Also speak HTTP/2 with a client that begins with that, without having
+    /// asked. This is for connections whose encryption the server knows nothing
+    /// of: cleartext, or a stream from the hook of a
+    #[cfg_attr(
+        feature = "tokio",
+        doc = "[`tcp_with`](super::runtime::Server::tcp_with)."
+    )]
+    #[cfg_attr(not(feature = "tokio"), doc = "`tcp_with`.")]
+    /// On those of its own TLS listeners the handshake decides.
+    ///
+    /// Off by default. To turn it on is to vouch for whoever is at the other end,
+    /// a proxy for one: HTTP/2 asks more of a TLS connection than HTTP/1.1 does,
+    /// and nobody checks that here.
+    pub prior_knowledge: bool,
+}
+
+/// Bytes to have ready for the socket at once.
+const OUTPUT: u32 = 64 * 1024;
+/// How often one poll of the connection goes round before others get a turn.
+const ROUNDS: usize = 32;
+
+/// The connection as something to poll. Each call leaves word for `cx`, if it is
+/// not ready.
+pub(super) trait Link {
+    type Wire: Wire;
+    fn wire(&mut self) -> &mut Self::Wire;
+    /// Zero is the end of the peer's input.
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+    /// Called again with the same bytes, and maybe more behind them.
+    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>>;
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    /// There is nothing to do until whatever was not ready is, or until `end`.
+    /// Ready at that time, or some time before it.
+    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()>;
+    /// The server stops. Not asked again after that.
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+    /// The connection has to make room. Not asked again after that.
+    fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+    /// If requests are to run as tasks of their own.
+    #[cfg(feature = "tokio")]
+    fn shared(&self) -> Option<Arc<App>> {
+        None
+    }
+}
+
+/// What the driver knows as HTTP/2 begins.
+pub(crate) struct Start<'a> {
+    pub app: &'a App,
+    pub cfg: Config,
+    pub http2: Http2,
+    pub info: &'a ContextInfo,
+    pub whose: Whose,
+    pub threads: &'a Threads,
+    /// What has been read already.
+    pub input: Vec<u8>,
+    /// Since when the client can send its first request.
+    pub since: Instant,
+}
+
+/// Serve the connection to its end, which includes the goodbye.
+pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(), Failed> {
+    let mut conn = Conn::new(start);
+    #[cfg(feature = "tokio")]
+    {
+        conn.shared = link.shared();
+    }
+    let Over { result, close } =
+        std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.turn(link, cx))).await;
+    let closed = match close {
+        Some(unread) => link.wire().close(unread).await.map_err(Failed::wire),
+        None => Ok(()),
+    };
+    // Whatever still runs has no connection any more, but the place of one.
+    std::future::poll_fn(|cx| conn.poll(cx, |conn, cx| conn.outlive(link, cx))).await;
+    result.and(closed)
+}
+
+struct Over {
+    result: Result<(), Failed>,
+    /// Say goodbye, and whether there may be unread input.
+    close: Option<bool>,
+}
+enum Turn<T> {
+    Again,
+    Wait,
+    Over(T),
+}
+
+/// Time in which something should have moved, but has not. It counts only while
+/// the peer is what everything waits for, and starts again with every block.
+#[derive(Default)]
+struct Stall {
+    since: Option<Instant>,
+    spent: Duration,
+    moved: usize,
+}
+impl Stall {
+    fn moved(&mut self, n: usize) {
+        self.moved += n;
+        if self.moved >= BLOCK {
+            self.moved = 0;
+            self.spent = Duration::ZERO;
+            // What is left of the wait is that for the next block.
+            self.since = None;
+        }
+    }
+    fn watch(&mut self, waits: bool, now: Instant) {
+        if waits {
+            self.since.get_or_insert(now);
+        } else if let Some(since) = self.since.take() {
+            self.spent += now.saturating_duration_since(since);
+        }
+    }
+    fn end(&self, budget: Duration) -> Deadline {
+        match (self.since, straumr_time::limit(budget)) {
+            (Some(since), Some(budget)) => {
+                Deadline::after(since, budget.saturating_sub(self.spent))
+            }
+            _ => Deadline::NEVER,
+        }
+    }
+}
+
+enum Running<'a> {
+    /// Polled by the connection.
+    Here(Pin<Box<dyn Future<Output = ()> + Send + 'a>>),
+    #[cfg(feature = "tokio")]
+    Task(tokio::task::JoinHandle<()>),
+}
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        match self {
+            // What it holds is the application's, and may panic.
+            Self::Here(work) => {
+                let work = std::mem::replace(work, Box::pin(async {}));
+                contained(|| drop(work));
+            }
+            #[cfg(feature = "tokio")]
+            Self::Task(task) => task.abort(),
+        }
+    }
+}
+
+/// A request, from its head until neither its stream nor its work is left.
+struct Stream<'a> {
+    mail: Arc<Mail>,
+    waker: Waker,
+    work: Option<Running<'a>>,
+    /// The engine still has it.
+    open: bool,
+    /// All of the request is there.
+    complete: bool,
+    received: u64,
+    /// It wants to be told to send its body.
+    expects: bool,
+    urgency: u8,
+    head: Option<ResponseHead>,
+    block: Vec<u8>,
+    at: usize,
+    end: Option<End>,
+    stall: Stall,
+    until: Deadline,
+}
+impl Stream<'_> {
+    fn pending(&self) -> usize {
+        self.block.len() - self.at
+    }
+    /// Get the next part of the reply, if there is nothing left of the last.
+    fn refill(&mut self) -> bool {
+        if !self.open || self.head.is_some() || self.end.is_some() || self.pending() > 0 {
+            return false;
+        }
+        let Some(Part { head, block, end }) = self.mail.collect() else {
+            return false;
+        };
+        (self.head, self.end, self.at) = (head, end, 0);
+        let old = std::mem::replace(&mut self.block, block);
+        if old.capacity() > 0 {
+            self.mail.recycle(old);
+        }
+        true
+    }
+    /// The engine has it no more, and whoever works on it is told.
+    fn shut(&mut self) {
+        self.open = false;
+        (self.head, self.end, self.at) = (None, None, 0);
+        self.block = Vec::new();
+        self.stall = Stall::default();
+        self.mail.over();
+    }
+    /// The client has left it, or all of them.
+    fn abandon(&mut self, lost: Option<BodyError>, policy: OnDisconnect) {
+        if let Some(lost) = lost.filter(|_| !self.complete) {
+            self.mail.state.lose(lost);
+        }
+        let ends = match policy {
+            OnDisconnect::Ignore => false,
+            OnDisconnect::EndReply => self.mail.phase() == Phase::Response,
+            OnDisconnect::EndRequest => true,
+        };
+        self.shut();
+        if ends {
+            self.work = None;
+        }
+    }
+}
+impl Drop for Stream<'_> {
+    fn drop(&mut self) {
+        self.work = None;
+        // Now that nobody leaves another waker there.
+        self.mail.over();
+    }
+}
+
+struct Conn<'a> {
+    app: &'a App,
+    #[cfg(feature = "tokio")]
+    shared: Option<Arc<App>>,
+    cfg: Config,
+    max_streams: usize,
+    info: &'a ContextInfo,
+    whose: Whose,
+    threads: &'a Threads,
+    engine: ServerConn,
+    bell: Arc<Bell>,
+    streams: BTreeMap<u32, Stream<'a>>,
+    /// Read before this began, or not taken by the engine yet.
+    input: Vec<u8>,
+    /// What the socket has taken, and up to where that is not only answers to
+    /// frames.
+    written: u64,
+    owed: u64,
+    flushed: bool,
+    stall: Stall,
+    /// The last stream served of each urgency.
+    turns: [u32; 8],
+    round: usize,
+    eof: bool,
+    draining: bool,
+    /// Since when nothing is asked of the server.
+    idle: Option<Instant>,
+    /// Not before the first request: there is a time for that.
+    served: bool,
+    /// Since when a field block is on its way.
+    head: Option<Instant>,
+    shrunk: bool,
+    /// How long to wait for a client that has been told to stop.
+    farewell: Option<Deadline>,
+    /// Everything has been said once the output is out.
+    last: Option<Result<(), Failed>>,
+}
+
+fn id(stream: u32) -> StreamId {
+    StreamId::masked(stream)
+}
+fn left_out(error: impl Into<io::Error>) -> BodyError {
+    BodyError::Io(Arc::new(error.into()))
+}
+
+impl<'a> Conn<'a> {
+    fn new(start: Start<'a>) -> Self {
+        let Start {
+            app,
+            cfg,
+            http2,
+            info,
+            whose,
+            threads,
+            input,
+            since,
+        } = start;
+        let limits = http2
+            .limits
+            .auto_release(false)
+            .connect_protocol(false)
+            // A frame always fits while there is room at all.
+            .max_output(2 * OUTPUT);
+        Self {
+            app,
+            #[cfg(feature = "tokio")]
+            shared: None,
+            cfg,
+            max_streams: limits.get_max_concurrent_streams() as usize,
+            info,
+            whose,
+            threads,
+            engine: ServerConn::new(limits),
+            bell: Arc::default(),
+            streams: BTreeMap::new(),
+            input,
+            written: 0,
+            owed: 0,
+            flushed: true,
+            stall: Stall::default(),
+            turns: [0; 8],
+            round: 0,
+            eof: false,
+            draining: false,
+            idle: Some(since),
+            served: false,
+            head: None,
+            shrunk: false,
+            farewell: None,
+            last: None,
+        }
+    }
+    fn now(&self) -> Instant {
+        (self.cfg.transport.clocks.monotonic)()
+    }
+    /// Go on for as long as anything moves, but not for ever.
+    fn poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut turn: impl FnMut(&mut Self, &mut Context<'_>) -> Turn<T>,
+    ) -> Poll<T> {
+        for _ in 0..ROUNDS {
+            match turn(self, cx) {
+                Turn::Again => {}
+                Turn::Wait => return Poll::Pending,
+                Turn::Over(over) => return Poll::Ready(over),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn turn<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
+        if let Err(over) = link.wire().alive() {
+            // The time for all of it is up, whatever the policy.
+            self.abandon(None.as_ref());
+            self.streams.clear();
+            return Turn::Over(Over {
+                result: Err(over.into()),
+                close: None,
+            });
+        }
+        if link.poll_evicted(cx).is_ready() {
+            return self.make_room(link, cx);
+        }
+        if !self.draining && link.poll_stop(cx).is_ready() {
+            self.drain();
+        }
+        let mut moved = !self.input.is_empty();
+        if self.last.is_none() {
+            moved |= self.hear(cx);
+            if let Err(error) = self.digest(link) {
+                self.finish(Err(Http2Error::Connection(error).into()));
+            }
+            moved |= self.fill();
+        }
+        match self.write(link, cx) {
+            Ok(wrote) => moved |= wrote,
+            Err(error) => return Turn::Over(self.cut_off(link, Failed::wire(error))),
+        }
+        if self.last.is_some() {
+            if self.engine.output().is_empty() && self.flushed {
+                let result = self.last.take().unwrap_or(Ok(()));
+                // A client may still send, unless there was nothing left between
+                // the two.
+                let unread = !self.eof && result.is_err();
+                return Turn::Over(Over {
+                    result,
+                    close: Some(unread),
+                });
+            }
+        } else if self.input.is_empty() && !self.eof {
+            let mut buf = [0; BLOCK];
+            match link.poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(0)) => {
+                    self.end_of_input();
+                    moved = true;
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.input.extend_from_slice(&buf[..n]);
+                    moved = true;
+                }
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                    moved = true;
+                }
+                Poll::Ready(Err(error)) => {
+                    let failed = if self.idle.is_none() {
+                        departed(error)
+                    } else {
+                        Failed::wire(error)
+                    };
+                    return Turn::Over(self.cut_off(link, failed));
+                }
+                Poll::Pending => {}
+            }
+        }
+        // However much goes on, the time of whoever waits runs out.
+        self.round = (self.round + 1) % ROUNDS;
+        if moved && self.round != 0 {
+            return Turn::Again;
+        }
+        match self.settle(link, cx) {
+            Turn::Wait if moved => Turn::Again,
+            turn => turn,
+        }
+    }
+
+    /// See what the requests have to say.
+    fn hear(&mut self, cx: &Context<'_>) -> bool {
+        let rung = self.bell.answer(cx);
+        let any = !rung.is_empty();
+        for number in rung {
+            let Some(stream) = self.streams.get_mut(&number) else {
+                continue;
+            };
+            let look = stream.mail.look();
+            stream.until = look.until;
+            if stream.open {
+                self.engine.release(id(number), look.taken);
+                self.engine.discard(id(number), look.dropped);
+                if look.wanted && std::mem::take(&mut stream.expects) && stream.head.is_none() {
+                    // The engine refuses it once there is a final head.
+                    let status = straumr_http_core::status::CONTINUE;
+                    let _told = self.engine.send_headers(id(number), status, &[], false);
+                }
+            }
+            if look.due
+                && let Some(Running::Here(work)) = &mut stream.work
+            {
+                let done = work.as_mut().poll(&mut Context::from_waker(&stream.waker));
+                if done.is_ready() {
+                    // It may have been called once more than it takes to finish.
+                    stream.work = None;
+                }
+            }
+            stream.refill();
+            // It may have rung again by now, to say that it is done.
+            if look.done {
+                stream.work = None;
+                if !stream.open {
+                    self.streams.remove(&number);
+                }
+            }
+        }
+        any
+    }
+
+    /// Hand the engine what was read, and deal with what it makes of that.
+    fn digest<L: Link>(&mut self, link: &mut L) -> Result<(), ConnError> {
+        let mut input = std::mem::take(&mut self.input);
+        let mut fed = 0;
+        self.engine.set_time(self.now());
+        loop {
+            let taken = self.engine.feed(&input[fed..]);
+            fed += taken;
+            while let Some(event) = self.engine.poll()? {
+                match event {
+                    Event::Request {
+                        stream,
+                        head,
+                        priority,
+                        end_stream,
+                        ..
+                    } => self.request(link, stream, head, priority, end_stream),
+                    Event::Data {
+                        stream,
+                        data,
+                        end_stream,
+                    } => {
+                        let n = data.len();
+                        let wanted = match self.streams.get_mut(&stream.value()) {
+                            Some(known) => known.take(data, end_stream, &self.cfg),
+                            None => false,
+                        };
+                        if !wanted {
+                            self.engine.discard(stream, n);
+                        }
+                    }
+                    Event::Trailers { stream, .. } => {
+                        if let Some(known) = self.streams.get_mut(&stream.value()) {
+                            known.take(&[], true, &self.cfg);
+                        }
+                    }
+                    Event::Reset { stream, cause, .. } => self.reset_by_peer(stream.value(), cause),
+                    Event::Rejected { reason, .. } => {
+                        let refused = Http2Error::Request(reason);
+                        self.whose.failure(Phase::Head, refused.into());
+                    }
+                    Event::Priority { stream, priority } => {
+                        if let Some(known) = self.streams.get_mut(&stream.value()) {
+                            known.urgency = priority.urgency;
+                        }
+                    }
+                    // Room is looked at with every pass, and a client that goes
+                    // away has nothing more to ask.
+                    _ => {}
+                }
+            }
+            if self.last.is_some() || taken == 0 {
+                break;
+            }
+        }
+        input.drain(..fed);
+        if !input.is_empty() {
+            self.input = input;
+        }
+        Ok(())
+    }
+
+    fn request<L: Link>(
+        &mut self,
+        link: &mut L,
+        stream: StreamId,
+        head: OwnedRequestHead,
+        priority: PriorityParams,
+        complete: bool,
+    ) {
+        // Before the application has seen it, so the client can try again
+        // elsewhere.
+        if self.draining || self.streams.len() >= self.max_streams {
+            self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
+            return;
+        }
+        if self.idle.take().is_some() {
+            if !link.wire().head(false) {
+                self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
+                if link.wire().stopping() {
+                    self.drain();
+                } else {
+                    // Somebody else has the place.
+                    self.engine.close(ErrorCode::NO_ERROR);
+                    self.finish(Ok(()));
+                }
+                return;
+            }
+            link.wire().phase(Phase::Handler);
+        }
+        self.served = true;
+        self.shrunk = false;
+
+        let cfg = self.cfg;
+        let clock = cfg.transport.clocks.monotonic;
+        let framing = head.view().framing();
+        let total = cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX));
+        let state = Arc::new(UploadState::duplex(framing, total, clock));
+        let mail = Mail::new(
+            stream.value(),
+            Arc::clone(&self.bell),
+            Arc::clone(&state),
+            clock,
+            cfg.upload_timeout,
+        );
+        let mut known = Stream {
+            waker: Waker::from(Arc::new(Caller(Arc::clone(&mail)))),
+            mail: Arc::clone(&mail),
+            work: None,
+            open: true,
+            complete,
+            received: 0,
+            expects: head.view().expects_continue(),
+            urgency: priority.urgency.min(7),
+            head: None,
+            block: Vec::new(),
+            at: 0,
+            end: None,
+            stall: Stall::default(),
+            until: Deadline::NEVER,
+        };
+        let limit = cfg.exchange.limits.max_body().0;
+        if matches!(framing, BodyFraming::Length(n) if n > limit) {
+            self.too_large(&mut known);
+        } else {
+            let mut req = Request::new(head, Vec::new());
+            if framing != BodyFraming::None {
+                req.body = Body::new(Box::new(Incoming(Arc::clone(&mail))), state);
+            }
+            req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
+            req.info = self.info.clone();
+            req.threads = Some(self.threads.clone());
+            req.whose = Some(self.whose.clone());
+            known.work = Some(self.start(req, mail));
+        }
+        self.streams.insert(stream.value(), known);
+        if !cfg.exchange.keep_alive {
+            self.drain();
+        }
+    }
+    fn start(&self, req: Request, mail: Arc<Mail>) -> Running<'a> {
+        let (cfg, whose) = (self.cfg, self.whose.clone());
+        #[cfg(feature = "tokio")]
+        if let Some(app) = self.shared.clone() {
+            let job = Job {
+                app,
+                req,
+                mail,
+                cfg,
+                whose,
+            };
+            return Running::Task(tokio::spawn(job.run()));
+        }
+        let app = self.app;
+        // The first poll comes with the ring.
+        mail.call();
+        let job = Job {
+            app,
+            req,
+            mail,
+            cfg,
+            whose,
+        };
+        Running::Here(Box::pin(job.run()))
+    }
+    /// The engine of HTTP/1.1 refuses such a head itself.
+    fn too_large(&self, stream: &mut Stream<'_>) {
+        let error = PeerError::BodyTooLarge;
+        self.whose
+            .failure(Phase::Head, HeadFailure::Parse(error).failed());
+        let mut response = match self.cfg.exchange.head_errors {
+            HeadErrors::Detailed => crate::Response::from_error(&error),
+            HeadErrors::Empty => crate::Response::new(error.status()),
+        };
+        response = self.app.decorate(response.into()).response;
+        let date = self.cfg.transport.clocks.date();
+        // Not that of a HEAD: those have no body to be too large.
+        match ResponseHead::new(&crate::Method::GET, &response, &date) {
+            Ok(head) => {
+                stream.head = Some(head);
+                stream.block = response.take_body().unwrap_or_default().into_owned();
+                stream.end = Some(End::Whole(None));
+            }
+            Err(_) => stream.end = Some(End::Broken),
+        }
+    }
+
+    fn reset_by_peer(&mut self, number: u32, cause: ResetCause) {
+        let Some(stream) = self.streams.get_mut(&number) else {
+            return;
+        };
+        let phase = stream.mail.phase();
+        let (lost, failed) = match cause {
+            ResetCause::Peer(_) => {
+                let left = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset);
+                (left_out(left), Failed::from(left))
+            }
+            _ => {
+                let fault = Http2Error::Stream(cause);
+                (left_out(fault), fault.into())
+            }
+        };
+        stream.abandon(Some(lost), self.cfg.on_disconnect);
+        if stream.work.is_none() {
+            self.streams.remove(&number);
+        }
+        self.whose.failure(phase, failed);
+    }
+
+    fn end_of_input(&mut self) {
+        self.eof = true;
+        if self.engine.receiving_head() {
+            let cut = HeadFailure::Parse(PeerError::UnexpectedEof).failed();
+            self.whose.failure(Phase::Head, cut);
+        }
+        if self.cfg.on_disconnect.watches() {
+            let busy = self.streams.values().any(|stream| stream.open);
+            let result = if busy {
+                Err(super::drive::gone())
+            } else {
+                Ok(())
+            };
+            return self.finish(result);
+        }
+        for stream in self.streams.values_mut() {
+            if stream.open && !std::mem::replace(&mut stream.complete, true) {
+                let cut = BodyError::Malformed(PeerError::UnexpectedEof);
+                let _told = stream.mail.state.fail(cut);
+                stream.mail.stir();
+            }
+        }
+    }
+
+    /// Put into the output what fits, one block of each stream at a time. The
+    /// more urgent come first, and those of one urgency take turns.
+    fn fill(&mut self) -> bool {
+        let mut any = false;
+        while self.engine.output().len() < OUTPUT as usize {
+            let room = self.engine.connection_send_window() > 0;
+            let ready = |(number, stream): (&u32, &Stream<'_>)| {
+                let ready = stream.open
+                    && if stream.head.is_some() {
+                        true
+                    } else if stream.pending() > 0 {
+                        room && self.engine.stream_send_window(id(*number)) > 0
+                    } else {
+                        stream.end.is_some()
+                    };
+                let behind = *number <= self.turns[usize::from(stream.urgency)];
+                ready.then_some((stream.urgency, behind, *number))
+            };
+            let Some((urgency, _, number)) = self.streams.iter().filter_map(ready).min() else {
+                break;
+            };
+            self.turns[usize::from(urgency)] = number;
+            self.send(number);
+            self.owed = self.written + self.engine.output().len() as u64;
+            any = true;
+        }
+        any
+    }
+    fn send(&mut self, number: u32) {
+        let Some(stream) = self.streams.get_mut(&number) else {
+            return;
+        };
+        match stream.send(number, &mut self.engine) {
+            Ok(false) => {
+                stream.refill();
+                return;
+            }
+            Ok(true) => {
+                if !stream.complete {
+                    // It need not send the rest (RFC 9113 section 8.1).
+                    self.engine.reset(id(number), ErrorCode::NO_ERROR);
+                }
+            }
+            Err(refused) => {
+                if let Some(error) = refused {
+                    let failed = Failed::internal(io::Error::other(error));
+                    self.whose.failure(Phase::Response, failed);
+                    stream.work = None;
+                }
+                self.engine.reset(id(number), ErrorCode::INTERNAL_ERROR);
+            }
+        }
+        stream.shut();
+        if stream.work.is_none() {
+            self.streams.remove(&number);
+        }
+    }
+
+    fn write<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> io::Result<bool> {
+        let mut any = false;
+        for _ in 0..ROUNDS {
+            if self.engine.output().is_empty() {
+                break;
+            }
+            match link.poll_write(cx, self.engine.output()) {
+                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Ok(n)) => {
+                    self.engine.consume_output(n);
+                    self.written += n as u64;
+                    self.stall.moved(n);
+                    self.flushed = false;
+                    any = true;
+                }
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                Poll::Ready(Err(error)) => return Err(error),
+                Poll::Pending => return Ok(any),
+            }
+        }
+        if !self.flushed
+            && self.engine.output().is_empty()
+            && let Poll::Ready(done) = link.poll_flush(cx)
+        {
+            done?;
+            self.flushed = true;
+            any = true;
+        }
+        Ok(any)
+    }
+
+    /// Nothing moves. See whether that is all, and how long it may last.
+    fn settle<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
+        let now = self.now();
+        let budget = self.cfg.transport.write_timeout;
+        let silent = self.engine.output().is_empty() && self.flushed;
+        let room = self.engine.connection_send_window() > 0;
+        let mut starved = false;
+        let mut end = Deadline::NEVER;
+        let mut late = Vec::new();
+        for (&number, stream) in &mut self.streams {
+            if stream.until.passed(now) {
+                stream.until = stream.mail.tick(now);
+            }
+            end = end.min(stream.until);
+            if !stream.open {
+                continue;
+            }
+            let pending = stream.pending() > 0 && stream.head.is_none();
+            let shut = pending && self.engine.stream_send_window(id(number)) == 0;
+            starved |= pending && !shut && !room;
+            stream.stall.watch(shut, now);
+            let until = stream.stall.end(budget);
+            // Without its input there will never be room.
+            if until.passed(now) || (self.eof && pending && (shut || !room)) {
+                late.push(number);
+            }
+            end = end.min(until);
+        }
+        if !late.is_empty() {
+            for number in late {
+                self.give_up(number);
+            }
+            return Turn::Again;
+        }
+        self.stall.watch(!silent || starved, now);
+        if silent && !starved {
+            self.stall = Stall::default();
+        }
+        let until = self.stall.end(budget);
+        if until.passed(now) {
+            let slow = crate::time::expired();
+            return Turn::Over(self.cut_off(link, Failed::wire(slow)));
+        }
+        end = end.min(until);
+        if self.last.is_some() {
+            return self.wait(link, cx, end);
+        }
+
+        let open = self.streams.values().any(|stream| stream.open);
+        if self.engine.is_done() || (self.eof && !open) {
+            self.finish(Ok(()));
+            return Turn::Again;
+        }
+        if self.draining && !open && silent {
+            let linger = self.cfg.transport.linger_timeout;
+            let until = *self
+                .farewell
+                .get_or_insert_with(|| Deadline::after(now, linger));
+            if until.passed(now) {
+                self.engine.close(ErrorCode::NO_ERROR);
+                self.finish(Ok(()));
+                return Turn::Again;
+            }
+            end = end.min(until);
+        }
+        match self.heads(link, now) {
+            Some(until) => self.wait(link, cx, end.min(until)),
+            None => Turn::Again,
+        }
+    }
+    /// How long the client may take for its next request. None if it has had
+    /// that time.
+    fn heads<L: Link>(&mut self, link: &mut L, now: Instant) -> Option<Deadline> {
+        let timeouts = self.cfg.exchange.head_timeouts;
+        let busy = !self.streams.is_empty()
+            || self.engine.open_streams() > 0
+            // What a client has asked for and does not take is not its idleness.
+            || self.written < self.owed;
+        let mut kept = true;
+        if !busy && self.idle.is_none() {
+            self.idle = Some(now);
+            self.head = None;
+            link.wire().phase(Phase::Head);
+            kept = link.wire().idle(now);
+        }
+        let begun = self.engine.receiving_head();
+        if let Some(since) = self.idle.filter(|_| self.served)
+            && begun != self.head.is_some()
+        {
+            if begun {
+                link.wire().resume();
+            } else {
+                kept &= link.wire().idle(since);
+            }
+        }
+        if !kept {
+            self.engine.close(ErrorCode::NO_ERROR);
+            self.finish(Ok(()));
+            return None;
+        }
+        if begun {
+            self.head.get_or_insert(now);
+        } else {
+            self.head = None;
+        }
+        let head = |since| Deadline::after(since, timeouts.head);
+        let mut end = self.head.map_or(Deadline::NEVER, head);
+        if let Some(since) = self.idle {
+            let first = !self.served;
+            if first {
+                end = end.min(head(since));
+            } else if !begun {
+                let idle = timeouts.idle.unwrap_or(timeouts.head);
+                end = Deadline::after(since, idle);
+            }
+            // Before the first request there is nothing to let go of.
+            if self.served && !self.shrunk {
+                let retained = Deadline::after(since, self.cfg.idle_buffer_timeout);
+                if retained.passed(now) {
+                    self.engine.shrink_idle_above(self.cfg.idle_buffer_bytes);
+                    self.shrunk = true;
+                } else {
+                    end = end.min(retained);
+                }
+            }
+        }
+        if !end.passed(now) || self.draining {
+            return Some(if self.draining { Deadline::NEVER } else { end });
+        }
+        self.whose
+            .failure(Phase::Head, HeadFailure::Timeout.failed());
+        self.engine.close(ErrorCode::NO_ERROR);
+        self.finish(Ok(()));
+        None
+    }
+    fn wait<T, L: Link>(&self, link: &mut L, cx: &mut Context<'_>, end: Deadline) -> Turn<T> {
+        match link.poll_wait(cx, end) {
+            Poll::Ready(()) => Turn::Again,
+            Poll::Pending => Turn::Wait,
+        }
+    }
+
+    /// The client takes none of a reply. Its other requests go on.
+    fn give_up(&mut self, number: u32) {
+        let failed = if self.eof {
+            super::drive::gone()
+        } else {
+            Failed::wire(crate::time::expired())
+        };
+        self.whose.failure(Phase::Response, failed);
+        self.engine.reset(id(number), ErrorCode::CANCEL);
+        if let Some(mut stream) = self.streams.remove(&number) {
+            stream.shut();
+        }
+    }
+
+    /// Take no more requests, and let the client know.
+    fn drain(&mut self) {
+        self.draining = true;
+        self.engine.shutdown();
+    }
+    /// What the connection is at: a handler, if there is still one.
+    fn phase(&self) -> Phase {
+        let open = self.streams.values().filter(|stream| stream.open);
+        let phases = open.map(|stream| stream.mail.phase());
+        phases.fold(Phase::Head, |all, one| match (all, one) {
+            (Phase::Handler, _) | (_, Phase::Handler) => Phase::Handler,
+            _ => one,
+        })
+    }
+    /// Nothing more is to come from here but what the engine has.
+    fn finish(&mut self, result: Result<(), Failed>) {
+        if self.last.is_none() {
+            let phase = self.phase();
+            let result = result.map_err(|failed| failed.during(phase));
+            let lost = match &result {
+                Err(Failed {
+                    cause: crate::FailureCause::Http2(fault),
+                    ..
+                }) => left_out(*fault),
+                _ => left_out(Cancelled::PeerDisconnected(
+                    io::ErrorKind::ConnectionAborted,
+                )),
+            };
+            self.abandon(Some(&lost));
+            self.last = Some(result);
+        }
+    }
+    fn abandon(&mut self, lost: Option<&BodyError>) {
+        let policy = self.cfg.on_disconnect;
+        self.streams.retain(|_, stream| {
+            if stream.open {
+                stream.abandon(lost.cloned(), policy);
+            }
+            stream.work.is_some()
+        });
+    }
+    /// The socket has failed, or the client has taken nothing for too long.
+    fn cut_off<L: Link>(&mut self, link: &mut L, failed: Failed) -> Over {
+        let busy = self.idle.is_none();
+        let phase = if self.last.is_some() {
+            Phase::Linger
+        } else {
+            self.phase()
+        };
+        let lost = left_out(Cancelled::PeerDisconnected(failed.error.kind()));
+        self.abandon(Some(&lost));
+        let result = match self.last.take() {
+            // That there was no more to say is all there is to report.
+            Some(Err(failed)) => Err(failed),
+            // The server ends it itself then, and has said so to the client.
+            _ if !busy && (self.draining || link.wire().stopping()) => Ok(()),
+            _ => Err(failed.during(phase)),
+        };
+        Over {
+            result,
+            close: None,
+        }
+    }
+    /// Another peer has the place. No request is lost with this one, and there
+    /// is no time to wait for its client.
+    fn make_room<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
+        self.engine.close(ErrorCode::NO_ERROR);
+        self.finish(Ok(()));
+        let _tried = self.write(link, cx);
+        Turn::Over(Over {
+            result: Ok(()),
+            close: Some(!self.eof),
+        })
+    }
+
+    /// Wait for the work that goes on without its client.
+    fn outlive<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<()> {
+        if self.streams.is_empty() || link.wire().alive().is_err() {
+            self.streams.clear();
+            return Turn::Over(());
+        }
+        // Nobody is left to be told, but it is not to be woken for that again.
+        self.draining = self.draining || link.poll_stop(cx).is_ready();
+        if self.hear(cx) {
+            return Turn::Again;
+        }
+        let now = self.now();
+        let mut end = Deadline::NEVER;
+        for stream in self.streams.values_mut() {
+            if stream.until.passed(now) {
+                stream.until = stream.mail.tick(now);
+            }
+            end = end.min(stream.until);
+        }
+        self.wait(link, cx, end)
+    }
+}
+
+impl Stream<'_> {
+    /// Bytes of the body, and whether that is all of it. False if the bytes are
+    /// not wanted.
+    fn take(&mut self, data: &[u8], last: bool, cfg: &Config) -> bool {
+        self.complete |= last;
+        self.received += data.len() as u64;
+        if self.received > cfg.exchange.limits.max_body().0 {
+            let _told = self
+                .mail
+                .state
+                .fail(BodyError::Malformed(PeerError::BodyTooLarge));
+            self.mail.stir();
+            return false;
+        }
+        // It has begun by itself.
+        self.expects = false;
+        self.mail.deliver(data, last)
+    }
+    /// The next block, or whatever else is due. Whether that ends the stream. An
+    /// error without a cause has been told.
+    fn send(&mut self, number: u32, engine: &mut ServerConn) -> Result<bool, Option<SendError>> {
+        let stream = id(number);
+        if let Some(head) = self.head.take() {
+            self.expects = false;
+            if head.send(engine, stream).map_err(Some)? == ResponsePlan::Ended {
+                return Ok(true);
+            }
+        }
+        let last = matches!(self.end, Some(End::Whole(None)));
+        if self.pending() > 0 {
+            let rest = &self.block[self.at..];
+            let n = engine.send_data(stream, rest, last).map_err(Some)?;
+            self.at += n;
+            self.stall.moved(n);
+            if self.pending() > 0 {
+                return Ok(false);
+            }
+        } else if last {
+            engine.send_data(stream, &[], true).map_err(Some)?;
+        }
+        match self.end.take() {
+            None => Ok(false),
+            Some(End::Whole(None)) => Ok(true),
+            Some(End::Whole(Some(trailers))) => {
+                let fields = trailers.checked().unwrap_or_default();
+                let fields: Vec<_> = fields
+                    .into_iter()
+                    .map(|(name, value)| HeaderField::new(name.as_bytes(), value))
+                    .collect();
+                engine.send_trailers(stream, &fields).map_err(Some)?;
+                Ok(true)
+            }
+            Some(End::Broken) => Err(None),
+        }
+    }
+}

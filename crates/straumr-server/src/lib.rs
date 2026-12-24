@@ -1,4 +1,5 @@
-//! HTTP/1.1 server with a sans-IO engine and optional streaming handlers.
+//! HTTP server with a sans-IO engine and optional streaming handlers. The callback
+//! server speaks HTTP/1.1, and those of the web layer HTTP/2 as well.
 //!
 //! Feed bytes to [`straumr_http_core::ServerConn`] to drive HTTP without transport I/O. With
 //! [`blocking::Server`], the handler receives each validated head and decides
@@ -58,9 +59,15 @@ mod exchange;
 mod failure;
 pub use events::{EventSink, ListenerEvent};
 pub use exchange::{HandoffRefused, HeadErrors};
+#[cfg(feature = "web")]
+pub use failure::Http2Error;
 pub use failure::{
     BodyError, Cancelled, ConnectionError, ContentError, FailureCause, Format, Phase, UploadLimit,
 };
+/// The HTTP/2 engine, for the limits of [`web::Http2`] and the reasons in an
+/// [`Http2Error`].
+#[cfg(feature = "web")]
+pub use straumr_http_core::h2;
 pub mod router;
 
 /// Compiles the examples of the README.
@@ -91,6 +98,7 @@ const _: () = {
     {
         assert::<web::Concurrency>();
         assert::<web::Place>();
+        error::<Http2Error>();
         error::<web::NoPlace>();
         error::<web::NoWorker>();
         error::<web::forwarded::WalkError>();
@@ -141,6 +149,10 @@ pub struct TransportConfig {
     /// web servers, whose bodies have no bounded size, allow it for the head
     /// and again for each block of 16 KiB. The odd bytes of a buffered body go
     /// out with the head if both fit in one block, and share its time.
+    ///
+    /// On HTTP/2 each block of a connection's output has it, for as long as the
+    /// client takes none of what waits for it. A reply that waits for its own
+    /// window alone has it by itself, and is reset after that. The others go on.
     pub write_timeout: Duration,
     pub linger_timeout: Duration,
     pub linger_bytes: usize,

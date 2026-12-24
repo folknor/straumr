@@ -2481,6 +2481,111 @@ fn test_attack_oversized_requests() {
     assert_eq!(evs.len(), 200);
 }
 
+/// The connection has them back, the stream does not.
+#[test]
+fn bytes_that_are_let_go_of_leave_the_window_of_their_stream_alone() {
+    let config = Config::new()
+        .stream_window(65_535)
+        .connection_window(65_535);
+    let (mut conn, mut reader) = open(config);
+    let mut c = Client::bare();
+    c.post(1, &[]);
+    run(&mut conn, &c.take());
+    let block = [0; 16_384];
+    for _ in 0..2 {
+        run(&mut conn, &c.data(1, &block, false).take());
+    }
+    assert!(reader.read(&mut conn).is_empty());
+    conn.discard(sid(1), usize::MAX);
+    let window = |stream, inc| Out::Window { stream, inc };
+    assert_eq!(reader.read(&mut conn), [window(0, 32_768)]);
+    // They count once.
+    conn.discard(sid(1), 1);
+    conn.release(sid(1), 1);
+    conn.reset(sid(1), ErrorCode::NO_ERROR);
+    assert_eq!(reader.read(&mut conn).len(), 1);
+}
+
+/// Wherever the input stops, nothing of it is lost.
+#[test]
+fn a_quiet_connection_lets_go_of_its_buffers() {
+    let (mut conn, mut reader) = open(Config::new());
+    let mut c = Client::bare();
+    let wire = c.get(1, "/a").get(3, "/b").take();
+    let mut events = Vec::new();
+    for byte in &wire {
+        events.extend(run(&mut conn, core::slice::from_ref(byte)));
+        conn.shrink_idle_above(0);
+    }
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        [conn.input.capacity(), conn.synth.capacity()],
+        [0, 0],
+        "nothing is left in them"
+    );
+    let sent = conn.send_headers(sid(1), crate::status::OK, &[], true);
+    assert_eq!(sent, Ok(ResponsePlan::Ended));
+    conn.shrink_idle_above(0);
+    assert_eq!(reader.read(&mut conn).len(), 1);
+    assert!(conn.out.capacity() > 0);
+    conn.shrink_idle_above(usize::MAX);
+    assert!(conn.out.capacity() > 0);
+    conn.shrink_idle_above(0);
+    assert_eq!(conn.out.capacity(), 0);
+}
+
+#[test]
+fn the_send_windows_are_told() {
+    let (mut conn, _) = open(Config::new());
+    run(&mut conn, &Client::bare().get(1, "/").take());
+    let windows = |conn: &ServerConn| {
+        let stream = conn.stream_send_window(sid(1));
+        (stream, conn.connection_send_window())
+    };
+    assert_eq!(windows(&conn), (65_535, 65_535));
+    let sent = conn.send_headers(sid(1), crate::status::OK, &[], false);
+    assert_eq!(sent, Ok(ResponsePlan::Body));
+    assert_eq!(conn.send_data(sid(1), &[0; 100], true), Ok(100));
+    assert_eq!(windows(&conn), (0, 65_435));
+}
+
+/// Wherever it stops, but for the bytes ahead of the type.
+#[test]
+fn a_field_block_that_has_begun_is_told() {
+    let (mut conn, _) = open(Config::new());
+    let mut c = Client::bare();
+    let wire = c.get(1, "/").take();
+    for at in 0..wire.len() {
+        run(&mut conn, &wire[at..=at]);
+        assert_eq!(conn.receiving_head(), (3..wire.len() - 1).contains(&at));
+    }
+    c.wire = wire;
+    // The flags are at 4: without END_HEADERS the rest is still to come.
+    let mut open_ended = Client::bare();
+    let mut wire = open_ended.get(3, "/").take();
+    wire[4] &= !4;
+    run(&mut conn, &wire);
+    assert!(conn.receiving_head());
+    run(
+        &mut conn,
+        &open_ended
+            .frame(&Frame::Continuation {
+                stream: sid(3),
+                end_headers: true,
+                fragment: &[],
+            })
+            .take(),
+    );
+    assert!(!conn.receiving_head());
+    let mut ping = Client::bare();
+    let ping = ping.frame(&Frame::Ping {
+        ack: false,
+        payload: [0; 8],
+    });
+    run(&mut conn, &ping.take()[..10]);
+    assert!(!conn.receiving_head());
+}
+
 #[test]
 fn writable_accounts_for_other_streams_between_polls() {
     let (mut conn, mut reader) = open(Config::new().max_output(10));

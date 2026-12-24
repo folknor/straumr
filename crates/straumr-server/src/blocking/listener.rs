@@ -91,11 +91,19 @@ impl Registry {
 struct Entry {
     socket: Endpoint,
     reading_head: bool,
+    /// The connection says goodbye itself, and is told that it has to by the
+    /// poller. Only force shuts its socket.
+    #[cfg(feature = "web")]
+    polite: bool,
     /// This server has shut both sides of the socket.
     shut: bool,
 }
 impl Entry {
     fn wake(&mut self, force: bool) {
+        #[cfg(feature = "web")]
+        if self.polite && !force {
+            return;
+        }
         self.shut |= self.socket.wake(force);
     }
 }
@@ -566,8 +574,18 @@ impl Slot {
             .is_some_and(|entry| entry.reading_head)
     }
 
+    /// From here on the connection never waits but on the poller, and says
+    /// goodbye itself if the server stops or wants the place.
+    #[cfg(feature = "web")]
+    pub fn never_waits(&self) {
+        let mut state = self.stop().lock();
+        if let Some(entry) = state.places.holder_mut(self.whose.id) {
+            (entry.reading_head, entry.polite) = (false, true);
+        }
+    }
+
     /// Whether another peer is to have the place. That peer waits for it.
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls", feature = "web"))]
     pub fn evicted(&self) -> bool {
         self.stop().lock().places.evicted(self.whose.id)
     }
@@ -627,6 +645,8 @@ impl Slot {
         let entry = Entry {
             socket: socket.clone(),
             reading_head,
+            #[cfg(feature = "web")]
+            polite: false,
             shut: false,
         };
         events.stop.lock().places.admit(1, Instant::now(), entry);
@@ -779,7 +799,7 @@ impl Server {
         let (listen, config) = self.into_listener();
         listen.serve(move |slot, origin| {
             let mut driver = Driver::new(config, origin.start, Some(slot), Whose::default());
-            match Transport::open(&driver.io, slot, config.admission.handshake_timeout) {
+            match Transport::open(&driver.io, slot, config.admission.handshake_timeout, false) {
                 Ok(stream) => {
                     driver.transport = Some(stream);
                     let mut stream = driver.transport.as_ref().expect("installed above");
@@ -1059,6 +1079,8 @@ impl Listen {
             let entry = Entry {
                 socket: peer.socket.clone(),
                 reading_head: true,
+                #[cfg(feature = "web")]
+                polite: false,
                 shut: false,
             };
             state.places.admit(peer.id, now, entry);
@@ -1203,6 +1225,8 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     let entry = Entry {
         socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
         reading_head: false,
+        #[cfg(feature = "web")]
+        polite: false,
         shut: false,
     };
     stop.lock().places.admit(1, Instant::now(), entry);
@@ -1219,6 +1243,8 @@ fn draining() -> (ShutdownHandle, straumr_test_support::Peer) {
     let entry = Entry {
         socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
         reading_head: false,
+        #[cfg(feature = "web")]
+        polite: false,
         shut: false,
     };
     let stop = ShutdownHandle::default();

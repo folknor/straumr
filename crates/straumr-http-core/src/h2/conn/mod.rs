@@ -81,6 +81,8 @@ mod error;
 mod fields;
 mod outgoing;
 mod priority;
+mod response;
+pub use response::ResponseHead;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -976,7 +978,7 @@ type Fail = ConnErrorKind;
 
 impl<R: Role> Connection<R> {
     /// A connection that has accepted a socket (after TLS and ALPN `h2`,
-    /// or behind a trusted proxy for cleartext). Its `SETTINGS` are already
+    /// or with prior knowledge). Its `SETTINGS` are already
     /// in [`output`](Self::output): the server preface needs no wait.
     fn with_config(config: Config) -> Self {
         // The synthetic HTTP/1 head also has its own parser ceilings.
@@ -1203,6 +1205,33 @@ impl<R: Role> Connection<R> {
         self.check_writable = next.is_some();
         self.last_writable = next.unwrap_or(last);
         next.map(StreamId::masked)
+    }
+
+    /// Lets go of every buffer that holds nothing and has room for more than
+    /// `retained_bytes`, for a connection that is quiet. The HPACK tables stay:
+    /// the peer mirrors them.
+    pub fn shrink_idle_above(&mut self, retained_bytes: usize) {
+        self.apply_consume();
+        if self.start >= self.input.len() {
+            self.input.clear();
+            self.start = 0;
+        }
+        if self.collecting.is_none() {
+            self.block.clear();
+        }
+        self.outbound.clear();
+        self.synth.clear();
+        for buffer in [
+            &mut self.input,
+            &mut self.out,
+            &mut self.block,
+            &mut self.outbound,
+            &mut self.synth,
+        ] {
+            if buffer.is_empty() && buffer.capacity() > retained_bytes {
+                buffer.shrink_to_fit();
+            }
+        }
     }
 
     /// Whether the connection is finished: closed, or drained with nothing
@@ -2111,6 +2140,49 @@ impl<R: Role> Connection<R> {
         s.held -= n;
         self.stream_released(stream, n);
         self.release_connection(n);
+    }
+
+    /// Gives `n` bytes handed out in [`Event::Data`] back to the peer's
+    /// connection window alone, for an application that has let go of the
+    /// body: the other streams have the room, and this one gets no more than
+    /// is left of its own. Capped as in [`release`](Self::release).
+    pub fn discard(&mut self, stream: StreamId, n: usize) {
+        let Some(s) = self.streams.get_mut(&stream.value()) else {
+            return;
+        };
+        let n = u32::try_from(n).unwrap_or(u32::MAX).min(s.held);
+        s.held -= n;
+        self.release_connection(n);
+    }
+
+    /// How many body bytes the peer takes now on this stream, by the stream's
+    /// own window. Zero for one that is not open. The
+    /// [connection's](Self::connection_send_window) counts as well.
+    #[must_use]
+    pub fn stream_send_window(&self, stream: StreamId) -> usize {
+        let window = self.streams.get(&stream.value()).map(|s| s.send_window);
+        usize::try_from(window.unwrap_or(0)).unwrap_or(0)
+    }
+
+    /// How many body bytes the peer takes now on all streams together.
+    #[must_use]
+    pub fn connection_send_window(&self) -> usize {
+        usize::try_from(self.send_window).unwrap_or(0)
+    }
+
+    /// Whether the peer has begun a field block and owes the rest of it. Ask
+    /// once [`poll`](Self::poll) has nothing more. A driver that bounds the time
+    /// for a request head needs this, since a block can stop anywhere, and no
+    /// event tells of it.
+    #[must_use]
+    pub fn receiving_head(&self) -> bool {
+        const TYPE: usize = 3;
+        self.collecting.is_some()
+            || (self.preface != Preface::Magic
+                && self
+                    .input
+                    .get(self.start + self.pending_consume + TYPE)
+                    .is_some_and(|&kind| kind == frame::FrameType::HEADERS.value()))
     }
 
     /// Encodes and writes a field section, the one way any goes out.

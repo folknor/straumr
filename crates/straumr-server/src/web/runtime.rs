@@ -36,6 +36,7 @@ use super::{
     Whose,
     ahead::Ahead,
     drive::{self, Wire},
+    h2,
 };
 use crate::{
     Cancelled, ConnectionError, EventSink, ListenerEvent, Phase,
@@ -158,6 +159,8 @@ struct Socket<'a, S> {
     stop: watch::Receiver<bool>,
     place: &'a Held,
     can_upgrade: bool,
+    /// On a listener, whose requests can have tasks of their own.
+    shared: Option<Arc<App>>,
     head: bool,
     inlet: Inlet,
     whose: Whose,
@@ -317,6 +320,9 @@ async fn timed<T>(
 struct Handshake {
     clock: fn() -> Instant,
     budget: Duration,
+    /// Whether to offer HTTP/2.
+    #[cfg(feature = "tls")]
+    http2: bool,
 }
 impl Handshake {
     /// The opening says whose failure its own is. An error of its that looks
@@ -524,6 +530,62 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         }
         result
     }
+    async fn handle<T>(
+        &mut self,
+        mut owes: impl FnMut(&Context<'_>) -> Option<u64>,
+        work: impl Future<Output = T>,
+    ) -> Result<T, Failed> {
+        if self.cfg.on_disconnect != OnDisconnect::EndRequest {
+            return Ok(work.await);
+        }
+        let mut work = std::pin::pin!(work);
+        poll_fn(|cx| {
+            if let Poll::Ready(done) = work.as_mut().poll(cx) {
+                return Poll::Ready(Ok(done));
+            }
+            let owes = owes(cx);
+            let gone = self.inlet.poll_gone(cx, &mut self.stream, owes);
+            gone.map(Err)
+        })
+        .await
+    }
+    fn multiplexes(&self) -> bool {
+        true
+    }
+    async fn multiplex(&mut self, start: h2::Start<'_>) -> Result<(), Failed> {
+        h2::serve(&mut Line::new(self), start).await
+    }
+    fn ahead(&mut self) -> Option<&mut Ahead> {
+        Some(&mut self.inlet.ahead)
+    }
+    fn takes(&self, upgrade: &Upgrade) -> bool {
+        self.can_upgrade && matches!(upgrade, Upgrade::State(_))
+    }
+    fn phase(&mut self, phase: Phase) {
+        *self.phase = phase;
+    }
+    fn stopping(&self) -> bool {
+        *self.stop.borrow()
+    }
+    fn idle(&mut self, since: Instant) -> bool {
+        self.place.enter(Stage::Idle(since))
+    }
+    fn resume(&mut self) {
+        let _kept = self.place.head();
+    }
+    fn head(&mut self, head: bool) -> bool {
+        self.head = head;
+        if self.stopping() {
+            return false;
+        }
+        if head {
+            self.place.head()
+        } else {
+            self.place.enter(Stage::Busy)
+        }
+    }
+}
+impl<S: AsyncRead + AsyncWrite + Unpin> drive::Runs for Socket<'_, S> {
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
         let clock = self.cfg.transport.clocks.monotonic;
         let end = Deadline::after(clock(), self.cfg.silence);
@@ -571,56 +633,73 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         }
         Ok(n)
     }
-    async fn handle<T>(
-        &mut self,
-        mut owes: impl FnMut(&Context<'_>) -> Option<u64>,
-        work: impl Future<Output = T>,
-    ) -> Result<T, Failed> {
-        if self.cfg.on_disconnect != OnDisconnect::EndRequest {
-            return Ok(work.await);
-        }
-        let mut work = std::pin::pin!(work);
-        poll_fn(|cx| {
-            if let Poll::Ready(done) = work.as_mut().poll(cx) {
-                return Poll::Ready(Ok(done));
-            }
-            let owes = owes(cx);
-            let gone = self.inlet.poll_gone(cx, &mut self.stream, owes);
-            gone.map(Err)
-        })
-        .await
-    }
-    fn ahead(&mut self) -> Option<&mut Ahead> {
-        Some(&mut self.inlet.ahead)
-    }
     fn alive(&self) -> Result<(), Cancelled> {
         connected(self.total, (self.cfg.transport.clocks.monotonic)())
     }
-    fn takes(&self, upgrade: &Upgrade) -> bool {
-        self.can_upgrade && matches!(upgrade, Upgrade::State(_))
-    }
-    fn phase(&mut self, phase: Phase) {
-        *self.phase = phase;
-    }
-    fn stopping(&self) -> bool {
-        *self.stop.borrow()
-    }
-    fn idle(&mut self, since: Instant) -> bool {
-        self.place.enter(Stage::Idle(since))
-    }
-    fn resume(&mut self) {
-        let _kept = self.place.head();
-    }
-    fn head(&mut self, head: bool) -> bool {
-        self.head = head;
-        if self.stopping() {
-            return false;
+}
+/// The socket of an HTTP/2 connection, with what it waits for besides. Waiters
+/// for a notification keep their place in the queue only while they live.
+struct Line<'s, 'p, S> {
+    socket: &'s mut Socket<'p, S>,
+    stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+    evicted: Pin<Box<dyn Future<Output = ()> + Send>>,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+impl<'s, 'p, S> Line<'s, 'p, S> {
+    fn new(socket: &'s mut Socket<'p, S>) -> Self {
+        let (mut stop, wake) = (socket.stop.clone(), Arc::clone(&socket.place.wake));
+        Self {
+            socket,
+            stop: Box::pin(async move { stopped(&mut stop).await }),
+            evicted: Box::pin(async move { wake.notified().await }),
+            timer: None,
         }
-        if head {
-            self.place.head()
-        } else {
-            self.place.enter(Stage::Busy)
+    }
+}
+/// The connection has a bound of its own on how long it goes on. The budget of
+/// its task may be used up by a request that is polled before the socket, every
+/// time.
+fn unbudgeted<T>(cx: &mut Context<'_>, poll: impl FnMut(&mut Context<'_>) -> Poll<T>) -> Poll<T> {
+    std::pin::pin!(tokio::task::unconstrained(poll_fn(poll))).poll(cx)
+}
+impl<'p, S: AsyncRead + AsyncWrite + Unpin> h2::Link for Line<'_, 'p, S> {
+    type Wire = Socket<'p, S>;
+    fn wire(&mut self) -> &mut Self::Wire {
+        self.socket
+    }
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let Socket { inlet, stream, .. } = &mut *self.socket;
+        unbudgeted(cx, |cx| inlet.poll_read(cx, stream, buf))
+    }
+    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let data = crate::blocking::endpoint::first(data);
+        let stream = &mut self.socket.stream;
+        unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_write(cx, data))
+    }
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let stream = &mut self.socket.stream;
+        unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_flush(cx))
+    }
+    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
+        if end == Deadline::NEVER {
+            return Poll::Pending;
         }
+        let left = end.left((self.socket.cfg.transport.clocks.monotonic)());
+        let at = tokio::time::Instant::now() + left.min(MAX_WAIT);
+        let timer = self
+            .timer
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        timer.as_mut().reset(at);
+        timer.as_mut().poll(cx)
+    }
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.stop.as_mut().poll(cx)
+    }
+    fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.evicted.as_mut().poll(cx)
+    }
+    fn shared(&self) -> Option<Arc<App>> {
+        self.socket.shared.clone()
     }
 }
 /// How a connection of the listener ended without a failure.
@@ -636,6 +715,7 @@ struct Host<'a> {
     total: Deadline,
     place: &'a Held,
     can_upgrade: bool,
+    shared: Option<Arc<App>>,
     threads: &'a Threads,
     phase: &'a mut Phase,
     whose: Whose,
@@ -655,6 +735,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         stop: info.shutdown.clone().unwrap_or(rx),
         place: host.place,
         can_upgrade: host.can_upgrade,
+        shared: host.shared,
         head: true,
         inlet: Inlet::default(),
         whose: host.whose.clone(),
@@ -706,6 +787,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 total,
                 place: &place,
                 can_upgrade: true,
+                shared: None,
                 threads: &Threads::shared(),
                 phase: &mut phase,
                 whose,
@@ -983,7 +1065,11 @@ impl Server {
             move |s, handshake: Handshake| {
                 let acceptor = acceptor.clone();
                 async move {
-                    let opening = async { acceptor.accept_async(s).await.map_err(Failed::wire) };
+                    let http2 = handshake.http2;
+                    let opening = async {
+                        let opened = acceptor.accept_any(s, http2).await;
+                        opened.map_err(Failed::wire)
+                    };
                     let (mut stream, info) = handshake.within(opening).await?;
                     // A client that has left is to be heard of at once.
                     stream.end_before_answer();
@@ -1120,6 +1206,8 @@ impl Server {
             let handshake = Handshake {
                 clock: cfg.transport.clocks.monotonic,
                 budget: self.admission.handshake_timeout,
+                #[cfg(feature = "tls")]
+                http2: cfg.http2.is_some(),
             };
             // Before the task, which may be dropped without ever running.
             let place = Held::admit(Arc::clone(&pressure), id, clock);
@@ -1175,6 +1263,7 @@ impl Server {
                             total,
                             place: &place,
                             can_upgrade: hooks.1.is_some(),
+                            shared: Some(Arc::clone(&app)),
                             threads: &threads,
                             phase: &mut *phase,
                             whose: whose.clone(),

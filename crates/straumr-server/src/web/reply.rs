@@ -15,10 +15,13 @@ use std::{
     borrow::Cow,
     io::{self, Write as _},
     pin::Pin,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
     task::{Context, Poll},
 };
-use straumr_http_core::BodyLength;
+use straumr_http_core::{
+    BodyLength,
+    fields::{is_trailer_forbidden, validate_field},
+};
 
 /// An asynchronous body, or a synchronous one that runs on a worker.
 pub(crate) enum Reader {
@@ -321,6 +324,77 @@ pub(super) struct Trouble {
     /// that of a request a layer made, and gone.
     replaced: Option<Weak<UploadState>>,
 }
+pub(super) type Pending = Pin<Box<dyn Future<Output = io::Result<Trailers>> + Send>>;
+/// The fields of [`Reply::trailers`]. As on a [`Response`], the first field that
+/// may not be sent is reported when they are, and breaks the reply off. No
+/// field may be one that says how to read or route the message, or who may:
+/// [`UsageError::TrailerNotAllowed`](crate::UsageError::TrailerNotAllowed).
+#[derive(Clone, Default)]
+pub struct Trailers {
+    fields: Vec<(String, Vec<u8>)>,
+    error: Option<crate::UsageError>,
+}
+impl Trailers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[must_use]
+    pub fn field(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
+        let value = value.as_ref();
+        let checked = if is_trailer_forbidden(name) {
+            Err(crate::UsageError::TrailerNotAllowed)
+        } else {
+            validate_field(name, value)
+        };
+        match checked {
+            Ok(()) => self.fields.push((name.to_ascii_lowercase(), value.into())),
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
+        }
+        self
+    }
+    pub(super) fn checked(&self) -> io::Result<Vec<(&str, &[u8])>> {
+        match self.error {
+            Some(error) => Err(error.into()),
+            None => Ok(self.fields.iter().map(|(n, v)| (&n[..], &v[..])).collect()),
+        }
+    }
+}
+/// Shows the names of the fields and the lengths of the values.
+impl std::fmt::Debug for Trailers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fields = self.fields.iter().map(|(name, value)| (name, value.len()));
+        f.debug_map().entries(fields).finish()
+    }
+}
+/// The trailers as the end of a body, so that whatever watches over a source
+/// does so over them.
+pub(super) struct Closing {
+    trailers: Pending,
+    done: Arc<Mutex<Option<Trailers>>>,
+}
+impl Closing {
+    pub fn watch(trailers: Pending) -> (Source, Arc<Mutex<Option<Trailers>>>) {
+        let done = Arc::default();
+        let closing = Self {
+            trailers,
+            done: Arc::clone(&done),
+        };
+        (Source::Async(Reader::plain(closing)), done)
+    }
+}
+impl AsyncRead for Closing {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let trailers = std::task::ready!(self.trailers.as_mut().poll(cx))?;
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(trailers);
+        Poll::Ready(Ok(0))
+    }
+}
 /// A buffered response, a response with a producer, or a protocol handoff.
 /// Use [Self::header] to add fields without replacing the body or its framing.
 pub struct Reply {
@@ -329,6 +403,7 @@ pub struct Reply {
     /// Boxed, since few replies have any.
     pub(super) trouble: Option<Box<Trouble>>,
     pub(super) offload: Option<sync::Offload>,
+    pub(super) trailers: Option<Pending>,
 }
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
@@ -378,7 +453,43 @@ impl Reply {
             body,
             trouble: None,
             offload: None,
+            trailers: None,
         }
+    }
+    /// Send fields after the body, which its source has only settled by then: a
+    /// digest, or the status of a call as gRPC has it. The future is awaited once
+    /// the body has come to a good end, and may take as long as
+    /// [`Config::silence`](super::Config::silence). An error breaks the reply
+    /// off, so whoever only wants to say that something went wrong does so in a
+    /// field.
+    ///
+    /// On HTTP/2 they follow any body, but not a reply that is known to have
+    /// none: that ends with its head. HTTP/1.1 has room for them only behind a
+    /// body of unknown length. Wherever they cannot go, and wherever a layer
+    /// reads the body itself, the future is dropped. Nobody has to look at
+    /// trailers, so they must not be the only place for what matters to a
+    /// client in general.
+    ///
+    /// ```
+    /// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Config, Reply, Trailers}};
+    /// use futures_lite::future::block_on;
+    ///
+    /// let mut app = App::default();
+    /// app.route(Method::GET, "/", BodyLimit(0), |_| async {
+    ///     let body = &b"rows"[..];
+    ///     let done = async { Ok(Trailers::new().field("server-timing", "db;dur=53")) };
+    ///     Reply::stream(Response::new(FinalStatus::OK), None, body).trailers(done)
+    /// });
+    /// let bytes = block_on(app.exchange(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", Config::default()));
+    /// assert!(bytes.unwrap().ends_with(b"rows\r\n0\r\nserver-timing: db;dur=53\r\n\r\n"));
+    /// ```
+    #[must_use]
+    pub fn trailers(
+        mut self,
+        trailers: impl Future<Output = io::Result<Trailers>> + Send + 'static,
+    ) -> Self {
+        self.trailers = Some(Box::pin(trailers));
+        self
     }
     pub(super) fn trouble(&mut self) -> &mut Trouble {
         self.trouble.get_or_insert_default()
@@ -463,15 +574,19 @@ impl Reply {
     /// has this done for the request it passed on, and so has the app for the
     /// one it was given. Few have to wait for that, and the task of a request
     /// is not to carry around what those need.
-    pub(super) fn settled(mut self, upload: Arc<UploadState>) -> Result<Self, super::Task<Self>> {
-        let Some(failure) = upload.failure() else {
+    pub(super) fn settled(
+        mut self,
+        upload: Arc<UploadState>,
+        failure: Option<BodyError>,
+    ) -> Result<Self, super::Task<Self>> {
+        let Some(failure) = failure else {
             if let Some(trouble) = &mut self.trouble {
                 trouble.upload = None;
             }
             return Ok(self);
         };
         let status = failure.status();
-        self.trouble().upload = Some(failure.clone());
+        self.trouble().upload = Some(failure);
         Err(Box::pin(self.answer_upload(upload, status)))
     }
     async fn answer_upload(mut self, upload: Arc<UploadState>, status: crate::FinalStatus) -> Self {
@@ -497,6 +612,7 @@ impl Reply {
             self.offload = None;
             self.trouble().replaced = Some(Arc::downgrade(&upload));
         }
+        self.trailers = None;
         // It rules out reuse, streaming and handoff.
         let response = std::mem::replace(&mut self.response, crate::invalid_response());
         self.response = response.close();

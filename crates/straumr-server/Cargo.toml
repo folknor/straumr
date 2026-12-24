@@ -1,6 +1,6 @@
 [package]
 name = "straumr-server"
-description = "Pure-Rust HTTP/1.1 server with a sans-IO core."
+description = "Pure-Rust HTTP/1.1 and HTTP/2 server with a sans-IO core."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

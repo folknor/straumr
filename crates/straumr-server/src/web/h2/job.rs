@@ -1,0 +1,289 @@
+//! The work on one request, from its head to the last of its reply. It does no
+//! I/O of its own: what it has goes into the [`Mail`], and so do its timers.
+use super::mail::{End, Mail, Over, Part};
+use crate::{
+    Cancelled, HandoffRefused, Method, Phase,
+    exchange::BLOCK,
+    failure::{Failed, silent},
+    time::Deadline,
+    web::{
+        App, Config, Reply, ReplyBody, Request, Source, Trailers, Whose,
+        drive::{self, Runs, Unsent},
+        sync,
+    },
+};
+use futures_lite::{AsyncRead, FutureExt as _};
+use std::{
+    future::poll_fn,
+    io,
+    ops::Deref,
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+use straumr_http_core::{BodyLength, UsageError, h2::conn::ResponseHead};
+
+/// `A` is however the app is held where this runs.
+pub(super) struct Job<A> {
+    pub app: A,
+    pub req: Request,
+    pub mail: Arc<Mail>,
+    pub cfg: Config,
+    pub whose: Whose,
+}
+impl<A: Deref<Target = App>> Job<A> {
+    /// A panic belongs to the one request. The others on the connection go on.
+    pub async fn run(self) {
+        let (mail, whose) = (Arc::clone(&self.mail), self.whose.clone());
+        let done = AssertUnwindSafe(self.work()).catch_unwind().await;
+        let failed = match done {
+            Ok(done) => done,
+            Err(payload) => {
+                whose.panicked(mail.phase());
+                sync::contained(|| drop(payload));
+                Err(None)
+            }
+        };
+        if let Err(failed) = failed {
+            if let Some(failed) = failed {
+                whose.failure(mail.phase(), failed);
+            }
+            let end = Some(End::Broken);
+            let _gone = mail
+                .publish(Part {
+                    end,
+                    ..Part::default()
+                })
+                .await;
+        }
+        mail.done();
+    }
+    /// An error is still to be reported, if there is anything to say.
+    async fn work(self) -> Result<(), Option<Failed>> {
+        let Self {
+            app,
+            req,
+            mail,
+            cfg,
+            whose,
+        } = self;
+        let method = req.head.view().method();
+        let mut reply = app.serve(req, sync::Leave::default()).await;
+        // The loss of the client is told by the connection.
+        let state = Arc::clone(&mail.state);
+        let failure = state.failure().filter(|_| !state.lost());
+        drive::tell(&whose, &mut reply, failure);
+        let told = failure.is_some();
+        if mail.is_over() {
+            return Ok(());
+        }
+        mail.set_phase(Phase::Response);
+        let mut page = Page {
+            mail: &mail,
+            cfg: &cfg,
+        };
+        let sent = answer(&mut page, &app, &whose, &method, reply).await;
+        // The body goes on beside the reply, and can fail as long.
+        if !told
+            && !state.lost()
+            && let Some(error) = state.failure()
+        {
+            whose.upload_failure(error);
+        }
+        match sent {
+            Ok(()) => Ok(()),
+            // Nobody wants it, and why that is has been said.
+            Err(_) if mail.is_over() => Ok(()),
+            Err(failed) => Err(Some(failed)),
+        }
+    }
+}
+
+/// Where the reply to one request is made.
+struct Page<'a> {
+    mail: &'a Mail,
+    cfg: &'a Config,
+}
+impl Page<'_> {
+    async fn publish(&self, part: Part) -> Result<(), Failed> {
+        let sent = self.mail.publish(part).await;
+        sent.map_err(|Over| gone().into())
+    }
+}
+fn gone() -> Cancelled {
+    Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset)
+}
+impl Runs for Page<'_> {
+    async fn source(&mut self, source: &mut Source, out: &mut [u8]) -> Result<usize, Failed> {
+        let clock = self.cfg.transport.clocks.monotonic;
+        let end = Deadline::after(clock(), self.cfg.silence);
+        let reader = source.reader();
+        let beat = self.cfg.beat().filter(|_| reader.beats());
+        let next = || beat.map_or(Deadline::NEVER, |every| Deadline::after(clock(), every));
+        let mut tick = next();
+        poll_fn(|cx: &mut Context<'_>| {
+            loop {
+                if end.passed(clock()) {
+                    return Poll::Ready(Err(silent()));
+                }
+                if let Poll::Ready(read) = Pin::new(&mut *reader).poll_read(cx, out) {
+                    let read = read.map_err(Failed::application);
+                    if read.is_ok() && end.passed(clock()) {
+                        return Poll::Ready(Err(silent()));
+                    }
+                    return Poll::Ready(read);
+                }
+                if !tick.passed(clock()) {
+                    self.mail.wake_at(cx, end.min(tick));
+                    return Poll::Pending;
+                }
+                reader.beat();
+                tick = next();
+            }
+        })
+        .await
+    }
+    fn alive(&self) -> Result<(), Cancelled> {
+        if self.mail.is_over() {
+            return Err(gone());
+        }
+        Ok(())
+    }
+}
+
+async fn answer(
+    page: &mut Page<'_>,
+    app: &App,
+    whose: &Whose,
+    method: &Method,
+    mut reply: Reply,
+) -> Result<(), Failed> {
+    let clocks = page.cfg.transport.clocks;
+    let head = |reply: &Reply| ResponseHead::new(method, &reply.response, &clocks.date());
+    let usage = |error: UsageError| io::Error::new(io::ErrorKind::InvalidInput, error);
+    // A stream is not a connection that anybody could take over.
+    let switches = reply.response.status().as_status().hands_off(method);
+    let ready = if switches || matches!(reply.body, ReplyBody::Upgrade(_)) {
+        Err(Unsent::Refused(Failed::application(HandoffRefused.into())))
+    } else {
+        match head(&reply) {
+            Err(error) => Err(Unsent::Refused(Failed::application(usage(error)))),
+            Ok(head) if head.takes_body() => {
+                let furnished = drive::furnish(page, whose, &mut reply).await;
+                furnished.map(|admitted| (head, admitted))
+            }
+            Ok(head) => Ok((head, None)),
+        }
+    };
+    let (head, admitted) = match ready {
+        Ok(ready) => ready,
+        Err(unsent) => {
+            reply = unsent.stand_in(app, whose)?.into();
+            let head = head(&reply).map_err(|error| Failed::internal(usage(error)))?;
+            (head, None)
+        }
+    };
+    let trailers = reply.trailers.take();
+    if !head.has_body() {
+        return page
+            .publish(Part {
+                head: Some(head),
+                end: Some(End::Whole(None)),
+                ..Part::default()
+            })
+            .await;
+    }
+    let ReplyBody::Stream(mut body) = reply.body else {
+        let bytes = reply.response.take_body().unwrap_or_default();
+        return buffered(page, head, &bytes, trailers).await;
+    };
+    let mut length = match reply.response.outgoing_body() {
+        crate::OutgoingBody::Length(n) => Some(BodyLength::new(n)),
+        _ => None,
+    };
+    if let Some(admitted) = admitted {
+        body.launch(admitted, &reply.response);
+    }
+    page.publish(Part {
+        head: Some(head),
+        ..Part::default()
+    })
+    .await?;
+    let mismatch = |error: UsageError| Failed::application(io::Error::other(error));
+    let held = matches!(body.source, Source::Held(_));
+    body.join();
+    let source = &mut body.source;
+    loop {
+        let mut block = page.mail.buffer();
+        block.resize(BLOCK, 0);
+        let n = drive::pull(page, source, held, &mut block).await?;
+        block.truncate(n);
+        if let Some(left) = &mut length {
+            if n == 0 {
+                left.finish().map_err(mismatch)?;
+            }
+            left.consume(n).map_err(mismatch)?;
+        }
+        // Once all that was announced is on the wire there is no way to signal
+        // a late source error. Hold the final block.
+        let last = n > 0 && length.is_some_and(|left| left.remaining() == 0);
+        if last {
+            drive::expect_eof(page, source, held).await?;
+        }
+        if n > 0 && !last {
+            page.publish(Part {
+                block,
+                ..Part::default()
+            })
+            .await?;
+            continue;
+        }
+        let trailers = trailing(page, trailers).await?;
+        return page
+            .publish(Part {
+                block,
+                end: Some(End::Whole(trailers)),
+                ..Part::default()
+            })
+            .await;
+    }
+}
+
+/// Those that can be sent.
+async fn trailing(
+    page: &mut Page<'_>,
+    trailers: Option<super::super::reply::Pending>,
+) -> Result<Option<Trailers>, Failed> {
+    let Some(trailers) = trailers else {
+        return Ok(None);
+    };
+    let trailers = drive::ended(page, trailers).await?;
+    let none = trailers.checked().map_err(Failed::application)?.is_empty();
+    Ok((!none).then_some(trailers))
+}
+
+async fn buffered(
+    page: &mut Page<'_>,
+    head: ResponseHead,
+    bytes: &[u8],
+    trailers: Option<super::super::reply::Pending>,
+) -> Result<(), Failed> {
+    let mut head = Some(head);
+    let mut trailers = Some(trailers);
+    let mut blocks = bytes.chunks(BLOCK).peekable();
+    while let Some(bytes) = blocks.next() {
+        let mut block = page.mail.buffer();
+        block.extend_from_slice(bytes);
+        let end = match blocks.peek() {
+            Some(_) => None,
+            None => {
+                let trailers = trailers.take().flatten();
+                Some(End::Whole(trailing(page, trailers).await?))
+            }
+        };
+        let head = head.take();
+        page.publish(Part { head, block, end }).await?;
+    }
+    Ok(())
+}

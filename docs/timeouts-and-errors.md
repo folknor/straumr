@@ -55,18 +55,18 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `TransportConfig::connection_timeout` | `None` | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers drop an async handler that still waits then. Synchronous code cannot be interrupted. |
-| `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each 16 KiB block. |
-| `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. |
+| `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each 16 KiB block. On HTTP/2, each 16 KiB that the connection sends, and each 16 KiB of one reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
+| `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to acknowledge a `GOAWAY` once nothing is under way. |
 | `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
 | `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (blocking) / 60 s, 90 s (Tokio `web`) | OS TCP keepalive idle time and Linux `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
-| `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. |
-| `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. |
+| `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts. |
+| `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while no request is open and no reply waits to be taken. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
 | `Admission::handshake_timeout` | 10 s | TLS handshake (or Tokio accept hook), starting once the connection has its slot. |
 | `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Duration::MAX` evicts only idle connections. |
 | `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`. |
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
-| `web::Config::upload_timeout` | 30 s | Wait for each 16 KiB of decoded request body progress. |
+| `web::Config::upload_timeout` | 30 s | Wait for each 16 KiB of decoded request body progress. On HTTP/2 it counts only while the handler waits for the body and has not answered. |
 | `web::Config::upload_total` | `None` | Total time to read a request body. |
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503. `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
@@ -231,6 +231,12 @@ fn report(error: &dyn std::error::Error) -> String {
   - `straumr-server`: `FailureCause` and `Phase` on `ConnectionError` and
     `ListenerEvent::Failure`; `BodyError::of(&io_err)` on request body reads.
 
+On HTTP/2 a failure of one request is reported like that of a connection, with the
+`id` of the connection, which goes on. A client that cancels a request is
+`Cancelled::PeerDisconnected(ConnectionReset)`. A client that breaks the protocol
+is `FailureCause::Http2`: `Http2Error::Connection` ends the connection,
+`Http2Error::Request` and `Http2Error::Stream` end one request.
+
 ## Telling a timeout from a lost connection
 
 On a blocking stream, a write, flush, or close can be repeated only after
@@ -259,7 +265,8 @@ How each crate separates its own time limits from a broken connection:
   `FailureCause::Transport` and `FailureCause::Cancelled(Cancelled::PeerDisconnected(_))`
   mark a lost client; `Cancelled::ConnectionDeadline` marks `connection_timeout`.
   The server sends `408 Request Timeout` only for its own head and body budgets,
-  never for an OS timeout on a dead socket.
+  never for an OS timeout on a dead socket. On HTTP/2 a client that sends no
+  request in time gets a `GOAWAY` instead.
 - **`straumr-proxy`:** `Error::Timeout { step, limit, shared_out }` reports a
   time limit (distinguishing `TimeLimit::Connector` from `TimeLimit::Caller` and
   whether only one route's share expired), separate from `Error::Closed`,

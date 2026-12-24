@@ -267,7 +267,7 @@ impl Connection<Server> {
     }
 
     /// A connection that has accepted a socket (after TLS and ALPN `h2`,
-    /// or behind a trusted proxy for cleartext). Its `SETTINGS` are already
+    /// or from a client known to speak HTTP/2). Its `SETTINGS` are already
     /// in [`output`](Self::output): the server preface needs no wait.
     #[must_use]
     pub fn new(config: Config) -> Self {

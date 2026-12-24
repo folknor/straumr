@@ -317,13 +317,31 @@ fn versions_names_alpn_and_clean_close() {
     for kind in ALL {
         let id = identity();
         let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
-        for (version, alpn) in [(TLSv1_2, true), (TLSv1_3, true), (TLSv1_3, false)] {
-            let mut config = trust_under(only(version), &id);
-            if alpn {
-                config = config.alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        let (h1, h2) = (b"http/1.1".to_vec(), b"h2".to_vec());
+        let both = vec![h2.clone(), h1.clone()];
+        for (version, alpn) in [
+            (TLSv1_2, both.clone()),
+            (TLSv1_3, both),
+            (TLSv1_3, vec![h1.clone()]),
+            (TLSv1_3, Vec::new()),
+        ] {
+            let mut s = connect(
+                server.addr,
+                trust_under(only(version), &id).alpn(alpn.clone()),
+            )
+            .unwrap();
+            // The web servers speak HTTP/2, on TLS 1.3 alone.
+            let web = kind != Kind::Blocking && version == TLSv1_3;
+            let chosen = if web && alpn.contains(&h2) {
+                Some(&h2[..])
+            } else {
+                alpn.last().map(|_| &h1[..])
+            };
+            assert_eq!(s.connection().alpn_selected(), chosen);
+            if chosen == Some(&h2) {
+                continue;
             }
-            let mut s = connect(server.addr, config).unwrap();
-            let seen = if alpn { "http/1.1" } else { "-" };
+            let seen = if chosen.is_some() { "http/1.1" } else { "-" };
             let group = match version {
                 TLSv1_2 => "secp384r1",
                 _ => "X25519MLKEM768",
@@ -1251,7 +1269,10 @@ fn openssl_s_client() {
             (out.status.success(), text)
         };
         for (flag, version) in [("-tls1_2", "TLSv1_2"), ("-tls1_3", "TLSv1_3")] {
-            let (ok, text) = run(flag, "h2,http/1.1", LAST);
+            let web = kind != Kind::Blocking && flag == "-tls1_3";
+            // It has no HTTP/2 to go on with, and is served what it says.
+            let offer = if web { "http/1.1" } else { "h2,http/1.1" };
+            let (ok, text) = run(flag, offer, LAST);
             assert!(ok, "{text}");
             let body = format!("sni=localhost alpn=http/1.1 certs=0 {version}");
             assert!(text.contains(&body), "{text}");
@@ -1259,6 +1280,10 @@ fn openssl_s_client() {
             assert!(!text.contains("unexpected eof"), "{text}");
 
             let (ok, text) = run(flag, "h2", LAST);
+            if web {
+                assert!(text.contains("ALPN protocol: h2"), "{text}");
+                continue;
+            }
             assert!(!ok && !text.contains("HTTP/1.1 200"), "{text}");
             if kind != Kind::Tokio {
                 assert!(text.contains("no application protocol"), "{text}");
@@ -1344,11 +1369,14 @@ fn identities_and_configuration() {
         }
         assert!(Identity::from_pem(&cert, &cert).is_err());
     }
-    let h2 = ServerConfig::builder(ServerPolicy::public(), identity().into())
-        .alpn(vec![b"h2".to_vec()])
-        .build()
-        .unwrap();
-    assert!(Acceptor::with_config(&h2).is_err());
+    let accepts = |alpn: &[&[u8]]| {
+        let config = ServerConfig::builder(ServerPolicy::public(), identity().into())
+            .alpn(alpn.iter().map(|name| name.to_vec()).collect());
+        Acceptor::with_config(&config.build().unwrap()).is_ok()
+    };
+    assert!(accepts(&[b"http/1.1"]) && accepts(&[b"http/1.1", b"h2"]));
+    // A client of TLS 1.2 would be left without any.
+    assert!(!accepts(&[b"h2"]) && !accepts(&[b"http/1.1", b"other"]));
     assert!(Identity::self_signed(&["not a name"]).is_err());
 }
 

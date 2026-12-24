@@ -20,6 +20,7 @@ use std::{
     io,
     panic::{AssertUnwindSafe, resume_unwind},
     pin::Pin,
+    sync::PoisonError,
     task::{self, Poll, Waker},
     thread,
 };
@@ -48,6 +49,10 @@ use straumr_http_core::BodyLength;
 /// says so itself, as it does without this. A TLS 1.2 client that has said goodbye gets
 /// its answer to that if there is room for it at once.
 ///
+/// On HTTP/2 a client can also cancel one request, and leaves that one alone.
+/// Every server notices at once, also while a handler is at work, since it
+/// reads on in any case.
+///
 #[cfg_attr(
     all(feature = "tls", feature = "tokio"),
     doc = "A [`TlsStream`](straumr_tls::TlsStream) of your own, from the hook of [`tcp_with`](super::runtime::Server::tcp_with) or for [`serve_connection`](super::runtime::serve_connection), needs [`end_before_answer`](straumr_tls::TlsStream::end_before_answer). Without it a TLS 1.2 client that reads nothing any more is seen leaving only when its connection ends."
@@ -66,7 +71,7 @@ pub enum OnDisconnect {
     /// while it waits. Work that has to be finished whatever the client does
     /// belongs in a task of its own. Synchronous code cannot be interrupted, and
     /// neither can async code that it calls, behind a synchronous layer for
-    /// one: that goes on, and its reply is dropped. The drivers without Tokio do
+    /// one: that goes on, and its reply is dropped. On HTTP/1.1 the drivers without Tokio do
     /// not look for a client that leaves while a handler is at work, and this does
     /// no more there than [`EndReply`](Self::EndReply).
     EndRequest,
@@ -109,6 +114,9 @@ pub struct Config {
     pub heartbeat: crate::NonZeroDuration,
     /// Whether a client that leaves ends the work on its request.
     pub on_disconnect: OnDisconnect,
+    /// HTTP/2, for the clients that want it. `None` leaves everybody with
+    /// HTTP/1.1. [`serve_connection`] does so in any case.
+    pub http2: Option<Http2>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -123,6 +131,7 @@ impl Default for Config {
             silence: Duration::from_secs(60),
             heartbeat: crate::NonZeroDuration::new(Duration::from_secs(15)).unwrap(),
             on_disconnect: OnDisconnect::Ignore,
+            http2: Some(Http2::default()),
         }
     }
 }
@@ -132,7 +141,24 @@ pub struct Upgraded<S> {
     pub state: Box<dyn Any + Send>,
     pub info: ContextInfo,
 }
-pub(crate) trait Wire {
+/// Where the application's part of a reply runs.
+pub(crate) trait Runs {
+    /// Read the source of a reply. What goes wrong with it is the
+    /// application's, its silence included, and not the connection's.
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
+        r.reader().read(b).await.map_err(Failed::application)
+    }
+    /// Whether the driver may block, so that producers can write through it.
+    fn inline(&self) -> bool {
+        false
+    }
+    /// Fails once a stop or a deadline has ended the connection. It does not
+    /// look at the peer: that takes a write, or [`OnDisconnect`].
+    fn alive(&self) -> Result<(), Cancelled> {
+        Ok(())
+    }
+}
+pub(crate) trait Wire: Runs {
     /// Zero is the end of the peer's input and nothing else. A driver that ends
     /// the wait for a head itself, to stop or to make room, says
     /// [`CutShort`](crate::failure::CutShort).
@@ -154,11 +180,6 @@ pub(crate) trait Wire {
     }
     async fn write(&mut self, b: &[u8], deadline: Deadline) -> io::Result<()>;
     async fn close(&mut self, unread: bool) -> io::Result<()>;
-    /// Read the source of a reply. What goes wrong with it is the
-    /// application's, its silence included, and not the connection's.
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
-        r.reader().read(b).await.map_err(Failed::application)
-    }
     /// Wait for the application's part of a request. A driver may end that with
     /// the peer's departure, and asks before each look how much of the request
     /// body the peer still `owes`, see [`Ahead::wants`].
@@ -190,11 +211,8 @@ pub(crate) trait Wire {
         req.body = body;
         Box::pin(upload.run(self, c, &cfg, Box::pin(app.call(req)))).await
     }
-    /// Whether the driver may block, so that producers can write through it.
-    fn inline(&self) -> bool {
-        false
-    }
-    /// The same for the application's synchronous code. Ask for every request:
+    /// Whether the application's synchronous code may block as well, see
+    /// [`inline`](Runs::inline). Ask for every request:
     /// a connection that has waited may be on another thread.
     fn leave(&self) -> sync::Leave {
         if self.inline() {
@@ -203,10 +221,13 @@ pub(crate) trait Wire {
             sync::Leave::default()
         }
     }
-    /// Fails once a stop or a deadline has ended the connection. It does not
-    /// look at the peer: that takes a write, or [`OnDisconnect`].
-    fn alive(&self) -> Result<(), Cancelled> {
-        Ok(())
+    /// Whether this driver can speak HTTP/2, with [`multiplex`](Self::multiplex).
+    fn multiplexes(&self) -> bool {
+        false
+    }
+    /// Go on with HTTP/2 to the end of the connection.
+    async fn multiplex(&mut self, _start: h2::Start<'_>) -> Result<(), Failed> {
+        unreachable!("this driver does not say that it can")
     }
     /// Whether this driver can deliver this kind of handoff. Check before
     /// committing a switching response.
@@ -396,6 +417,14 @@ impl<S: Stream> Wire for Socket<S> {
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         self.io.close(&mut self.stream, unread)
     }
+    fn ahead(&mut self) -> Option<&mut Ahead> {
+        Some(&mut self.ahead)
+    }
+    fn phase(&mut self, phase: Phase) {
+        self.io.phase(phase);
+    }
+}
+impl<S: Stream> Runs for Socket<S> {
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
         // Not every stream looks at its input if it may not wait at all.
         const GLANCE: Duration = Duration::from_millis(1);
@@ -408,18 +437,19 @@ impl<S: Stream> Wire for Socket<S> {
             }
         })
     }
-    fn ahead(&mut self) -> Option<&mut Ahead> {
-        Some(&mut self.ahead)
-    }
     fn alive(&self) -> Result<(), Cancelled> {
         self.io.remaining().map(drop)
     }
-    fn phase(&mut self, phase: Phase) {
-        self.io.phase(phase);
-    }
 }
 struct Memory<'a>(&'a [u8], Vec<u8>, Phase);
+impl Runs for Memory<'_> {}
 impl Wire for Memory<'_> {
+    fn multiplexes(&self) -> bool {
+        true
+    }
+    async fn multiplex(&mut self, start: h2::Start<'_>) -> Result<(), Failed> {
+        h2::serve(self, start).await
+    }
     fn takes(&self, _: &Upgrade) -> bool {
         // App::exchange returns bytes only.
         false
@@ -449,9 +479,37 @@ impl Wire for Memory<'_> {
         self.2 = phase;
     }
 }
+impl h2::Link for Memory<'_> {
+    type Wire = Self;
+    fn wire(&mut self) -> &mut Self {
+        self
+    }
+    fn poll_read(&mut self, _: &mut task::Context<'_>, b: &mut [u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(io::Read::read(&mut self.0, b))
+    }
+    fn poll_write(&mut self, _: &mut task::Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        self.1.extend_from_slice(b);
+        Poll::Ready(Ok(b.len()))
+    }
+    fn poll_flush(&mut self, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_wait(&mut self, _: &mut task::Context<'_>, _: Deadline) -> Poll<()> {
+        Poll::Pending
+    }
+    fn poll_stop(&mut self, _: &mut task::Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+    fn poll_evicted(&mut self, _: &mut task::Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
 impl App {
     /// Exercise the entire HTTP path in memory. Use only with finite replies:
     /// no source is silent for too long here, and none gets a heartbeat.
+    /// With [`Http2::prior_knowledge`] this is HTTP/2 if the input begins with it.
+    /// The replies have to fit into the windows that the input opens, since
+    /// nothing comes after it.
     /// Await it in a Tokio runtime if the handlers need one: workers find it
     /// as they do under [`call`](Self::call).
     pub async fn exchange(&self, input: &[u8], config: Config) -> Result<Vec<u8>, ConnectionError> {
@@ -884,8 +942,8 @@ impl<W: Wire> filter::BodySink for Sink<'_, W> {
 /// Read a source that has been joined or launched, or a synchronous one on a
 /// driver that may block. One that was `held` in memory is never silent, but
 /// its filters may take longer than the connection has.
-async fn pull(
-    w: &mut impl Wire,
+pub(super) async fn pull(
+    w: &mut impl Runs,
     source: &mut Source,
     held: bool,
     buf: &mut [u8],
@@ -902,7 +960,11 @@ async fn pull(
         w.source(source, buf).await
     }
 }
-async fn expect_eof(w: &mut impl Wire, source: &mut Source, held: bool) -> Result<(), Failed> {
+pub(super) async fn expect_eof(
+    w: &mut impl Runs,
+    source: &mut Source,
+    held: bool,
+) -> Result<(), Failed> {
     if w.inline()
         && let Source::Push(producer) = source
     {
@@ -914,8 +976,16 @@ async fn expect_eof(w: &mut impl Wire, source: &mut Source, held: bool) -> Resul
     length.map_err(|error| Failed::application(io::Error::other(error)))
 }
 
+/// Wait for the trailers of a body that has ended, under the terms of its source.
+pub(super) async fn ended(w: &mut impl Runs, trailers: reply::Pending) -> Result<Trailers, Failed> {
+    let (mut source, done) = reply::Closing::watch(trailers);
+    w.source(&mut source, &mut [0]).await?;
+    let done = done.lock().unwrap_or_else(PoisonError::into_inner).take();
+    Ok(done.unwrap_or_default())
+}
+
 /// Why a reply's head did not go out.
-enum Unsent {
+pub(super) enum Unsent {
     /// There is no worker for its body: all are taken, or the system has no
     /// thread to give.
     Busy,
@@ -924,11 +994,27 @@ enum Unsent {
     /// There is nobody left to answer.
     Gone(Failed),
 }
+impl Unsent {
+    /// What the client gets in the place of the reply, if there is one.
+    pub(super) fn stand_in(self, app: &App, whose: &Whose) -> Result<crate::Response, Failed> {
+        let response = match self {
+            Self::Gone(failed) => return Err(failed),
+            Self::Refused(failed) => {
+                whose.failure(Phase::Response, failed);
+                crate::invalid_response()
+            }
+            Self::Busy => crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE),
+        };
+        // What the discarded reply had of these headers does not count: an
+        // invalid one has lost every header that came after its error.
+        Ok(app.decorate(response.into()).response)
+    }
+}
 
 /// Check before the head that a source declared empty is, and with it all of
 /// a body that is announced as empty.
 async fn check_empty(
-    w: &mut impl Wire,
+    w: &mut impl Runs,
     body: &mut reply::Streamed,
     admitted: Option<sync::Admitted>,
     whole: bool,
@@ -948,30 +1034,22 @@ async fn check_empty(
     Ok(())
 }
 
-/// Write a reply's head into `out`, and return its plan with the worker its
-/// body will run on, if it needs one. In this order: validate, reserve the
-/// worker, check that a body declared empty is, commit. A reply that cannot
-/// be sent anyway takes no worker and runs none of the application's code,
-/// and nothing that was found out here can still refuse the head. The worker
-/// is a place under the app's limit and a thread that waits for the body.
-async fn commit(
-    w: &mut impl Wire,
-    c: &mut ServerConn,
-    site: &Site<'_>,
+/// What the body of a reply needs before its head goes out, which only one that
+/// is sent does: a worker, if it runs on one, and a look at it if it was
+/// declared empty. The worker is a place under the app's limit and a thread
+/// that waits for the body.
+pub(super) async fn furnish(
+    w: &mut impl Runs,
+    whose: &Whose,
     reply: &mut Reply,
-    out: &mut Vec<u8>,
-) -> Result<(BodyPlan, Option<sync::Admitted>), Unsent> {
-    let mut prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
+) -> Result<Option<sync::Admitted>, Unsent> {
     let mut admitted = None;
-    // A response without content never runs its producer and needs no worker.
-    if let ReplyBody::Stream(body) = &mut reply.body
-        && prepared.streams()
-    {
+    if let ReplyBody::Stream(body) = &mut reply.body {
         if body.offloads(w.inline()) {
             let mut offload = reply.offload.take().expect("set by Next::run");
             // The reply may come from another app, which was called with a
             // request of its own.
-            offload.whose = site.whose.clone();
+            offload.whose = whose.clone();
             admitted = Some(offload.admit().map_err(|_| Unsent::Busy)?);
         }
         if body.declared(&reply.response) == Some(0) {
@@ -984,6 +1062,30 @@ async fn commit(
             })?;
         }
     }
+    Ok(admitted)
+}
+
+/// Write a reply's head into `out`, and return its plan with the worker its
+/// body will run on, if it needs one. In this order: validate, reserve the
+/// worker, check that a body declared empty is, commit. A reply that cannot
+/// be sent anyway takes no worker and runs none of the application's code,
+/// and nothing that was found out here can still refuse the head.
+async fn commit(
+    w: &mut impl Wire,
+    c: &mut ServerConn,
+    site: &Site<'_>,
+    reply: &mut Reply,
+    out: &mut Vec<u8>,
+) -> Result<(BodyPlan, Option<sync::Admitted>), Unsent> {
+    let prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
+    // A response without content never runs its producer and needs no worker.
+    let admitted = if prepared.streams() {
+        furnish(w, site.whose, reply).await?
+    } else {
+        None
+    };
+    // Nothing has touched the engine since.
+    let mut prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
     out.clear();
     let date = site.cfg.transport.clocks.date();
     // The source may have taken its time, and the head must not promise what
@@ -992,6 +1094,25 @@ async fn commit(
         prepared.close();
     }
     Ok((prepared.commit(Some(&date), out), admitted))
+}
+
+/// Report what went wrong before the reply was there.
+pub(super) fn tell(whose: &Whose, reply: &mut Reply, upload: Option<&BodyError>) {
+    // A handler that passes a failed upload on is reported for both: it
+    // may as well have failed on something else after that.
+    let (error, spoiled) = match reply.trouble.take() {
+        Some(trouble) => (trouble.error, trouble.spoiled),
+        None => (None, None),
+    };
+    if let Some(error) = error {
+        whose.failure(Phase::Handler, Failed::handler(error));
+    }
+    if let Some(e) = upload {
+        whose.upload_failure(e);
+    }
+    if let Some(error) = spoiled {
+        whose.failure(Phase::Response, Failed::application(error));
+    }
 }
 
 /// Settles the upload however its exchange ends, also when the connection's
@@ -1065,17 +1186,7 @@ async fn answer(
     let (plan, mut admitted) = match sent {
         Ok(sent) => sent,
         Err(unsent) => {
-            let response = match unsent {
-                Unsent::Gone(failed) => return Err(failed),
-                Unsent::Refused(failed) => {
-                    whose.failure(Phase::Response, failed);
-                    crate::invalid_response()
-                }
-                Unsent::Busy => crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE),
-            };
-            // What the discarded reply had of these headers does not count: an
-            // invalid one has lost every header that came after its error.
-            let response = app.decorate(response.into()).response;
+            let response = unsent.stand_in(app, whose)?;
             let date = clocks.date();
             let last = w.stopping() || lost(w);
             let response = if last { response.close() } else { response };
@@ -1084,6 +1195,9 @@ async fn answer(
             (plan, None)
         }
     };
+    // Nothing but a chunked body has room for them here.
+    let chunked = reply.response.outgoing_body() == crate::OutgoingBody::Chunked;
+    let trailers = reply.trailers.take().filter(|_| chunked);
     let rest = match plan {
         BodyPlan::Raw => with_head(out, reply.response.body_bytes().unwrap_or_default()),
         _ => &[],
@@ -1150,8 +1264,14 @@ async fn answer(
                     }
                 }
             }
+            let trailers = match trailers {
+                Some(trailers) => ended(w, trailers).await?,
+                None => Trailers::default(),
+            };
+            let trailers = trailers.checked().map_err(Failed::application)?;
             out.clear();
-            c.end_body(token, out).map_err(|error| engine(&error))?;
+            c.end_body_with_trailers(token, &trailers, out)
+                .map_err(|error| engine(&error))?;
             if !out.is_empty() {
                 send(w, cfg, out).await?;
             }
@@ -1190,6 +1310,38 @@ pub(crate) async fn drive(
 ) -> Result<Option<(Vec<u8>, Upgrade)>, Failed> {
     info.clocks = cfg.transport.clocks;
     let now = cfg.transport.clocks.monotonic;
+    let since = now();
+    let http2 = cfg.http2.filter(|_| w.multiplexes());
+    #[cfg(feature = "tls")]
+    let (encrypted, chosen) = {
+        let tls = info.tls.as_deref();
+        let alpn = tls.and_then(|tls| tls.alpn.as_deref());
+        (tls.is_some(), alpn == Some(crate::exchange::ALPN_H2))
+    };
+    #[cfg(not(feature = "tls"))]
+    let (encrypted, chosen) = (false, false);
+    if chosen {
+        let Some(http2) = http2 else {
+            // Whoever made the handshake should not have offered it.
+            let refused = "HTTP/2 was agreed on with the client, and is off";
+            let refused = io::Error::new(io::ErrorKind::InvalidInput, refused);
+            return Err(Failed::internal(refused));
+        };
+        let start = h2::Start {
+            app,
+            cfg,
+            http2,
+            info,
+            whose,
+            threads,
+            input: Vec::new(),
+            since,
+        };
+        return w.multiplex(start).await.map(|()| None);
+    }
+    // A client that agreed on something else has to keep to it. The engine only
+    // looks for a preface where the connection begins.
+    let prior = http2.filter(|http2| http2.prior_knowledge && !encrypted);
     let (mut exchange, mut c) = Exchange::new(cfg.exchange, now);
     let mut bufs = Out::default();
     let site = Site {
@@ -1275,6 +1427,26 @@ pub(crate) async fn drive(
                         break Err(HeadFailure::Timeout);
                     }
                 }
+                Head::Failed(HeadFailure::Parse(crate::PeerError::Http2Preface))
+                    if let Some(http2) = prior =>
+                {
+                    let mut input = c.remaining_input().to_vec();
+                    if let Some(ahead) = w.ahead() {
+                        input.extend_from_slice(ahead.rest());
+                        ahead.clear();
+                    }
+                    let start = h2::Start {
+                        app,
+                        cfg,
+                        http2,
+                        info,
+                        whose,
+                        threads,
+                        input,
+                        since,
+                    };
+                    return w.multiplex(start).await.map(|()| None);
+                }
                 Head::Failed(error) => break Err(error),
             }
         };
@@ -1332,21 +1504,7 @@ pub(crate) async fn drive(
             w.exchange(&mut c, app, cfg, req, Arc::clone(&state))
                 .await?
         };
-        // A handler that passes a failed upload on is reported for both: it
-        // may as well have failed on something else after that.
-        let (error, spoiled) = match reply.trouble.take() {
-            Some(trouble) => (trouble.error, trouble.spoiled),
-            None => (None, None),
-        };
-        if let Some(error) = error {
-            whose.failure(Phase::Handler, Failed::handler(error));
-        }
-        if let Some(e) = state.failure() {
-            whose.upload_failure(e);
-        }
-        if let Some(error) = spoiled {
-            whose.failure(Phase::Response, Failed::application(error));
-        }
+        tell(&whose, &mut reply, state.failure());
         // What was dropped behind the request was not read either.
         let unread = !state.finished() || lost(w);
         Exchange::before_reply(&mut c, unread, w.stopping());

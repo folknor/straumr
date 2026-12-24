@@ -43,8 +43,8 @@ limits.
   engines and a pooled client. Requests are never retried automatically.
   `straumr-http` does not read proxy settings on its own (pair with
   `straumr-proxy` when proxies are needed).
-- **`straumr-server`:** HTTP/1.1 server and optional web layer (no HTTP/2
-  server).
+- **`straumr-server`:** HTTP/1.1 server and optional web layer, whose servers
+  speak HTTP/2 as well. There is no server push and no extended `CONNECT`.
 - **`straumr-ws`:** RFC 6455 WebSocket client and server. WebSocket extensions,
   including compression (`permessage-deflate`), are not implemented.
 - **`straumr-proxy`:** proxy discovery, `NO_PROXY` matching, HTTP `CONNECT`,
@@ -89,6 +89,12 @@ limits.
   length of a reply can give away a secret that is in it beside input an
   attacker chooses (BREACH), so such a route has to say
   `cache-control: no-transform`.
+  HTTP/2 is on by default in the web layer: its TLS listeners offer `h2` and
+  select it on TLS 1.3 only. On cleartext connections the server refuses an
+  HTTP/2 preface unless `Http2::prior_knowledge` is set, which vouches for
+  whoever connects. `Http2::limits` carries the caps named above. Requests whose
+  client has cancelled them count against the concurrent streams for as long as
+  their work goes on, so resets cannot pile up work.
   `Acceptor::private` applies the private TLS 1.3 profile. Unix socket binding
   refuses non-socket paths, including symlinks.
 - **WebSocket (`straumr-ws`):** `AcceptPolicy` rejects cross-origin requests by

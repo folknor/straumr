@@ -39,6 +39,29 @@ pub(crate) enum Interest {
     /// Nothing of the socket: the application waits, and calls
     /// [`Poller::rouse`] through its waker.
     Called,
+    /// Either of these, a ring or a call, whichever comes first: a connection
+    /// with many things under way. With neither it waits like one that is called.
+    Duplex {
+        input: bool,
+        room: bool,
+    },
+}
+impl Interest {
+    fn input(self) -> bool {
+        matches!(self, Self::Input | Self::Duplex { input: true, .. })
+    }
+    fn room(self) -> bool {
+        matches!(
+            self,
+            Self::Room | Self::Later | Self::Duplex { room: true, .. }
+        )
+    }
+    fn watches(self) -> bool {
+        self.input() || self.room()
+    }
+    fn hears_calls(self) -> bool {
+        matches!(self, Self::Called | Self::Duplex { .. })
+    }
 }
 
 pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
@@ -210,9 +233,10 @@ impl Poller {
             return 0;
         }
         let later = interest == Interest::Later;
-        let refused = match interest {
-            Interest::Later | Interest::Called => None,
-            Interest::Input | Interest::Room => self.sys.add(&socket, key, interest).err(),
+        let refused = if later || !interest.watches() {
+            None
+        } else {
+            self.sys.add(&socket, key, interest).err()
         };
         // An immediate retry could just park again. Keep the key so a
         // notification or stop can still find a refused registration.
@@ -255,7 +279,7 @@ impl Poller {
 
     /// Before the task runs, which can park the socket again.
     fn unwatch(&self, key: u64, parked: &Parked) {
-        if parked.look.is_none() && parked.interest != Interest::Called {
+        if parked.look.is_none() && parked.interest.watches() {
             self.sys.delete(&parked.socket, key, parked.interest);
         }
     }
@@ -285,7 +309,8 @@ impl Poller {
     /// Run a connection now that waits for input. False if there is none: one
     /// whose peer has output to take first is not to be bothered.
     pub fn notify(self: &Arc<Self>, key: u64) -> bool {
-        match self.take_if(key, |parked| parked.interest == Interest::Input) {
+        let hears = |interest| matches!(interest, Interest::Input | Interest::Duplex { .. });
+        match self.take_if(key, |parked| hears(parked.interest)) {
             Some(parked) => {
                 self.dispatch(parked, Reason::Notified);
                 true
@@ -302,7 +327,7 @@ impl Poller {
         let Some(parked) = table.parked.get_mut(&key) else {
             return;
         };
-        if parked.interest != Interest::Called || std::mem::replace(&mut parked.roused, true) {
+        if !parked.interest.hears_calls() || std::mem::replace(&mut parked.roused, true) {
             return;
         }
         table.roused.push(key);
@@ -499,6 +524,7 @@ impl Poller {
             for key in std::mem::take(&mut table.roused) {
                 if table.parked.get(&key).is_some_and(|parked| parked.roused) {
                     let parked = table.claim(key).expect("just seen");
+                    self.unwatch(key, &parked);
                     expired.push((parked, Reason::Notified));
                 }
             }
@@ -602,11 +628,13 @@ mod sys {
         /// Watch until the next event, which removes the watch but for
         /// [`delete`](Self::delete).
         pub fn add(&self, socket: &Endpoint, key: u64, interest: Interest) -> io::Result<()> {
-            let flags = EventFlags::ONESHOT
-                | match interest {
-                    Interest::Input => EventFlags::IN | EventFlags::RDHUP,
-                    Interest::Room | Interest::Later | Interest::Called => EventFlags::OUT,
-                };
+            let mut flags = EventFlags::ONESHOT;
+            if interest.input() {
+                flags |= EventFlags::IN | EventFlags::RDHUP;
+            }
+            if interest.room() {
+                flags |= EventFlags::OUT;
+            }
             Ok(epoll::add(
                 &self.epoll,
                 socket.fd(),
@@ -700,20 +728,30 @@ mod sys {
             }
             Ok(())
         }
-        fn filter(socket: &Endpoint, interest: Interest) -> EventFilter {
+        /// One for each direction, which fire apart.
+        fn filters(socket: &Endpoint, interest: Interest) -> impl Iterator<Item = EventFilter> {
             let fd = socket.fd().as_raw_fd();
-            match interest {
-                Interest::Input => EventFilter::Read(fd),
-                Interest::Room | Interest::Later | Interest::Called => EventFilter::Write(fd),
-            }
+            let input = interest.input().then_some(EventFilter::Read(fd));
+            let room = interest.room().then_some(EventFilter::Write(fd));
+            input.into_iter().chain(room)
         }
         pub fn add(&self, socket: &Endpoint, key: u64, interest: Interest) -> io::Result<()> {
             let flags = EventFlags::ADD | EventFlags::ONESHOT;
-            self.change(Self::filter(socket, interest), flags, narrow(key)?)
+            let narrowed = narrow(key)?;
+            for filter in Self::filters(socket, interest) {
+                if let Err(error) = self.change(filter, flags, narrowed) {
+                    // Nothing is watched then, and nobody deletes it.
+                    self.delete(socket, key, interest);
+                    return Err(error);
+                }
+            }
+            Ok(())
         }
         pub fn delete(&self, socket: &Endpoint, _key: u64, interest: Interest) {
             // Found by its descriptor and filter, and gone already if it fired.
-            let _delete_result = self.change(Self::filter(socket, interest), EventFlags::DELETE, 0);
+            for filter in Self::filters(socket, interest) {
+                let _delete_result = self.change(filter, EventFlags::DELETE, 0);
+            }
         }
         pub fn ring(&self) {
             self.bell.ring();
@@ -835,10 +873,14 @@ mod fallback {
                 let mut fds = Vec::with_capacity(set.len() + 1);
                 fds.push(PollFd::new(&self.bell.0, PollFlags::IN));
                 for (_, (socket, interest)) in watched() {
-                    fds.push(socket.poll_fd(match interest {
-                        Interest::Input => READABLE,
-                        Interest::Room | Interest::Later | Interest::Called => PollFlags::OUT,
-                    }));
+                    let mut flags = PollFlags::empty();
+                    if interest.input() {
+                        flags |= READABLE;
+                    }
+                    if interest.room() {
+                        flags |= PollFlags::OUT;
+                    }
+                    fds.push(socket.poll_fd(flags));
                 }
                 let limit = timeout.map(timespec);
                 match poll(&mut fds, limit.as_ref()) {
@@ -852,7 +894,7 @@ mod fallback {
                 let mut waiting = Vec::new();
                 for (fd, (key, (_, interest))) in fds[1..].iter().zip(watched()) {
                     let events = fd.revents();
-                    if *interest != Interest::Input && no_room_yet(events) {
+                    if !interest.input() && no_room_yet(events) {
                         waiting.push(*key);
                     } else if !events.is_empty() {
                         keys.push(*key);
@@ -976,6 +1018,21 @@ mod tests {
                 }
                 assert_eq!(keys, [10]);
                 sys.delete(&socket, 10, Interest::Room);
+                // Whichever comes first of the two, and nothing once deleted.
+                for (input, room) in [(true, true), (false, true), (true, false)] {
+                    let both = Interest::Duplex { input, room };
+                    keys.clear();
+                    sys.add(&socket, 11, both).unwrap();
+                    while keys.is_empty() && Instant::now() < end {
+                        sys.wait(&mut keys, Some(Duration::from_secs(1))).unwrap();
+                    }
+                    assert!(keys.contains(&11) && keys.iter().all(|key| *key == 11));
+                    sys.delete(&socket, 11, both);
+                }
+                keys.clear();
+                sys.wait(&mut keys, Some(Duration::from_millis(20)))
+                    .unwrap();
+                assert!(keys.is_empty(), "{keys:?}");
                 socket.shutdown(std::net::Shutdown::Write).unwrap();
                 reading.join().unwrap();
             }
@@ -1178,6 +1235,18 @@ mod tests {
             let (why, ran) = rx.recv_timeout(LIMIT).unwrap();
             assert_eq!(why, Reason::Notified);
             assert_ne!(ran, thread::current().id());
+        }
+        // One with a socket to wait for as well hears both, whatever that says.
+        for (input, room) in [(false, false), (true, false)] {
+            for ring in [true, false] {
+                park(Interest::Duplex { input, room });
+                if ring {
+                    assert!(poller.notify(1));
+                } else {
+                    poller.rouse(1);
+                }
+                assert!(rx.recv_timeout(LIMIT).is_ok());
+            }
         }
         park(Interest::Later);
         poller.rouse(1);

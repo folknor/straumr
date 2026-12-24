@@ -32,7 +32,7 @@ See the [straumr-http README](crates/straumr-http/README.md),
 [straumr-fetch.rs](crates/straumr-http/examples/straumr-fetch.rs), and
 [pooled_client.rs](crates/straumr-http/examples/pooled_client.rs).
 
-**HTTP/1.1 server** - use `straumr-server`. All features are off by default (the
+**HTTP server** - use `straumr-server` (HTTP/1.1, and HTTP/2 with `web`). All features are off by default (the
 default build gives the router and a minimal blocking callback server over plain
 HTTP). Enable `web` for routes, streaming, middleware, SSE, and upgrades; add
 `tls` for HTTPS and `tokio` for Tokio listeners:
@@ -110,7 +110,7 @@ verification on Windows and macOS via `SystemTrust` /
 | --- | --- |
 | [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509 and trust roots, with hybrid post-quantum key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
 | [straumr-http](crates/straumr-http) | Pooled HTTP/1.1 and HTTP/2 client |
-| [straumr-server](crates/straumr-server) | HTTP/1.1 server and web layer |
+| [straumr-server](crates/straumr-server) | HTTP/1.1 server, and a web layer that speaks HTTP/2 as well |
 | [straumr-ws](crates/straumr-ws) | WebSocket framing, handshakes, dialing, and drivers |
 | [straumr-proxy](crates/straumr-proxy) | Proxy discovery, HTTP CONNECT, and SOCKS tunnels |
 | [straumr-sftp](crates/straumr-sftp) | SFTP client over the system `ssh` binary |

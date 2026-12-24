@@ -138,18 +138,27 @@ pub(crate) enum HeadFailure {
     Timeout,
 }
 
-// This exchange always drives ServerConn. Keep the TLS offer beside the
-// decision to refuse an HTTP/2 preface on the same listener.
+/// The protocol name of HTTP/2 over TLS.
+#[cfg(feature = "tls")]
+pub(crate) const ALPN_H2: &[u8] = b"h2";
+
+/// What a TLS listener offers whose driver speaks both versions. HTTP/1.1 is
+/// always among it: not every driver has the other one, and the TLS crate keeps
+/// `h2` from a handshake of TLS 1.2.
 #[cfg(feature = "tls")]
 pub(crate) fn listener_alpn(configured: &[Vec<u8>]) -> io::Result<Vec<Vec<u8>>> {
     use straumr_tls::ALPN_HTTP_11;
-    if configured.iter().any(|p| p != ALPN_HTTP_11) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "this server only speaks http/1.1",
-        ));
+    if configured.is_empty() {
+        return Ok(vec![ALPN_H2.to_vec(), ALPN_HTTP_11.to_vec()]);
     }
-    Ok(vec![ALPN_HTTP_11.to_vec()])
+    let refused = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    if configured.iter().any(|p| p != ALPN_HTTP_11 && p != ALPN_H2) {
+        return refused("this server only speaks h2 and http/1.1");
+    }
+    if !configured.iter().any(|p| p == ALPN_HTTP_11) {
+        return refused("this server cannot leave out http/1.1");
+    }
+    Ok(configured.to_vec())
 }
 
 impl HeadErrors {
@@ -390,6 +399,8 @@ pub(crate) struct UploadState {
     /// The upload's total deadline, for bytes and an end the driver had
     /// already read when it passed.
     total: Option<(Deadline, fn() -> Instant)>,
+    /// The peer can go on sending it while the answer is under way.
+    duplex: bool,
 }
 /// Who waits for an upload, and has to hear that nobody wants the rest.
 #[cfg(feature = "web")]
@@ -410,6 +421,8 @@ struct UploadFlow {
     /// The exchange has moved on to its reply, or the application has dropped
     /// the body. In-process bodies stay open.
     closed: bool,
+    /// The application has answered.
+    answered: bool,
     /// The connection is lost, so no answer goes out, whatever is made of the
     /// failure.
     lost: bool,
@@ -430,6 +443,14 @@ impl UploadState {
             }),
             total: Some((total, now)),
             ..Self::default()
+        }
+    }
+    /// For an exchange whose two directions have nothing to do with each other:
+    /// whoever has the body can go on reading while the answer is sent.
+    pub fn duplex(framing: BodyFraming, total: Deadline, now: fn() -> Instant) -> Self {
+        Self {
+            duplex: true,
+            ..Self::wire(framing, total, now)
         }
     }
     /// The declared bytes that are still to be delivered. Before the first
@@ -535,7 +556,25 @@ impl UploadState {
         }
         Ok(())
     }
-    /// The application has answered, or let go of the body. What it did not
+    /// The application has answered. How the upload had failed by then is what
+    /// the answer is judged by. That is the end of it, unless the exchange is a
+    /// [`duplex`](Self::duplex) one: whatever fails later concerns the reader
+    /// alone.
+    pub fn answer(&self) -> Option<BodyError> {
+        if !self.duplex {
+            self.close();
+            return self.failure().cloned();
+        }
+        let mut flow = self.flow();
+        flow.answered = true;
+        let failure = self.failure().cloned();
+        drop(flow);
+        failure
+    }
+    pub fn answered(&self) -> bool {
+        self.flow().answered
+    }
+    /// The exchange is over, or the application has let go of the body. What it did not
     /// read, it cannot read any more, and the state no longer changes: what
     /// the peer does from here on is not held against the request.
     pub fn close(&self) {

@@ -67,7 +67,8 @@ impl Next {
             let mut reply = task.await;
             // Before any layer sees it, since one may start the body itself.
             reply.attach(offload);
-            match reply.settled(upload) {
+            let failure = upload.failure().cloned();
+            match reply.settled(upload, failure) {
                 Ok(reply) => reply,
                 Err(task) => task.await,
             }
@@ -184,8 +185,8 @@ impl App {
             && self.cors
             && let Some(reply) = cors::preflight(&head)
         {
-            upload.close();
-            return match Reply::from(reply).settled(upload) {
+            let failure = upload.answer();
+            return match Reply::from(reply).settled(upload, failure) {
                 Ok(reply) => reply,
                 Err(task) => task.await,
             };
@@ -219,10 +220,10 @@ impl App {
             },
         };
         let reply = next.run(req).await;
-        // Everything below, and the driver after it, sees the upload as it is
+        // Everything below, and the driver after it, goes by the upload as it is
         // now, whoever still holds the body.
-        upload.close();
-        let reply = match reply.settled(upload) {
+        let failure = upload.answer();
+        let reply = match reply.settled(upload, failure) {
             Ok(reply) => reply,
             Err(task) => task.await,
         };

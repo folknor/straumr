@@ -107,8 +107,9 @@ impl Accepted {
             Self::Tcp(stream) => Box::new(stream),
             #[cfg(feature = "tls")]
             Self::Tls(socket, acceptor) => {
+                let http2 = _handshake.http2;
                 let opening = async {
-                    let opened = acceptor.accept_async(socket).await;
+                    let opened = acceptor.accept_any(socket, http2).await;
                     opened.map_err(Failed::wire)
                 };
                 let (mut stream, info) = _handshake.within(opening).await?;

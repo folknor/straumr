@@ -3,6 +3,10 @@
 //! Unknown-length replies use chunked framing for HTTP/1.1. For HTTP/1.0
 //! the connection closes to mark the end of the body.
 //!
+//! The servers speak HTTP/2 with the clients that ask for it, on TLS 1.3 or by
+//! [`Http2::prior_knowledge`], and the application is the same. gRPC needs that, and
+//! the trailers of [`Reply::trailers`].
+//!
 //! Set the route limit in bytes. For an upload, stream to temporary storage
 //! and publish only after the reader returns EOF. The same application runs
 //! on [`blocking::Server`], which needs no async runtime, on a Tokio listener
@@ -54,10 +58,12 @@ pub use build::RequestBuilder;
 pub use concurrency::{Concurrency, NoPlace, Place};
 pub use filter::BodyFilter;
 pub use params::{Params, RawPath};
-pub use reply::Reply;
 use reply::{Producer, Reader, ReplyBody, Source, SyncReader, Upgrade};
+pub use reply::{Reply, Trailers};
 pub mod blocking;
 pub(crate) mod drive;
+mod h2;
+pub use h2::Http2;
 #[cfg(unix)]
 mod local;
 pub(crate) mod outbox;
@@ -101,7 +107,8 @@ pub struct ContextInfo {
     /// Set by [`blocking::Server`].
     pub stop: Option<StopToken>,
     /// Set by the TLS listeners. With `tls::Acceptor::accept`, copy it from
-    /// the stream.
+    /// the stream, and with `accept_async` from beside it. The driver sees there
+    /// that the client has chosen HTTP/2.
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<crate::tls::Info>>,
 }

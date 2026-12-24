@@ -5,6 +5,8 @@
 use crate::{FinalStatus, PeerError};
 use std::{error::Error, fmt, io, sync::Arc};
 pub use straumr_diagnostics::ServerPhase as Phase;
+#[cfg(feature = "web")]
+use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
 
 /// Why a request body could not be had. It is the direct payload of every
 /// [`io::Error`] that reading a [`web::Body`](crate::web::Body) gives, see
@@ -254,6 +256,53 @@ impl From<Cancelled> for io::Error {
     }
 }
 
+/// What a client did wrong on an HTTP/2 connection.
+#[cfg(feature = "web")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Http2Error {
+    /// It broke a rule or a budget of the whole connection, which has ended.
+    Connection(ConnError),
+    /// A request was turned down before the application saw it. The connection
+    /// goes on.
+    Request(Rejection),
+    /// A request that the application has was reset for the client's fault. The
+    /// connection goes on.
+    Stream(ResetCause),
+}
+#[cfg(feature = "web")]
+impl fmt::Display for Http2Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Connection(_) => "the client broke HTTP/2",
+            Self::Request(_) => "a request was refused",
+            Self::Stream(_) => "a request was reset",
+        })
+    }
+}
+#[cfg(feature = "web")]
+impl Error for Http2Error {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::Connection(error) => error,
+            Self::Request(error) => error,
+            Self::Stream(error) => error,
+        })
+    }
+}
+#[cfg(feature = "web")]
+impl From<Http2Error> for io::Error {
+    fn from(error: Http2Error) -> Self {
+        Self::new(io::ErrorKind::InvalidData, error)
+    }
+}
+#[cfg(feature = "web")]
+impl From<Http2Error> for Failed {
+    fn from(error: Http2Error) -> Self {
+        Self::new(FailureCause::Http2(error), error.into())
+    }
+}
+
 /// Whose failure it was, decided where it happened and not from the error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -263,6 +312,9 @@ pub enum FailureCause {
     Timeout,
     /// The client broke HTTP.
     Malformed(PeerError),
+    /// The client broke HTTP/2, or a limit of it.
+    #[cfg(feature = "web")]
+    Http2(Http2Error),
     /// The client sent content that the handler cannot use.
     Content,
     /// The client sent more than a limit of the application allows.
@@ -287,6 +339,10 @@ impl FailureCause {
     pub(crate) fn wire(error: &io::Error) -> Self {
         if let Some(reason) = crate::time::cancelled(error) {
             return Self::Cancelled(reason);
+        }
+        #[cfg(feature = "web")]
+        if let Some(broken) = error.get_ref().and_then(|e| e.downcast_ref::<Http2Error>()) {
+            return Self::Http2(*broken);
         }
         #[cfg(feature = "tls")]
         {
@@ -564,6 +620,9 @@ impl Kept {
         if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>()) {
             return io::Error::new(kind, *reason);
         }
+        if let Some(broken) = error.get_ref().and_then(|e| e.downcast_ref::<Http2Error>()) {
+            return io::Error::new(kind, *broken);
+        }
         if let Some(usage) = error
             .get_ref()
             .and_then(|e| e.downcast_ref::<crate::UsageError>())
@@ -617,6 +676,7 @@ impl fmt::Debug for Shown<'_> {
                 || crate::time::is_expired(self.0);
             #[cfg(feature = "web")]
             let ours = ours
+                || payload.is::<Http2Error>()
                 || payload.is::<Kept>()
                 || payload.is::<Silent>()
                 || payload.is::<crate::web::NoPlace>()

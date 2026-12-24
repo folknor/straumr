@@ -1,0 +1,464 @@
+//! What a request and the connection it came on have to say to each other. The
+//! two run apart, on different threads maybe, and only the connection touches
+//! the engine and the socket.
+//!
+//! No code of anybody else's runs under a lock: wakers are cloned, dropped and
+//! called outside, and so is a body let go of.
+use crate::{
+    BodyError, Phase, UploadLimit,
+    exchange::{BLOCK, UploadState},
+    time::Deadline,
+    web::{Trailers, body::Feed},
+};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::{Context, Poll, Wake, Waker},
+    time::{Duration, Instant},
+};
+use straumr_http_core::h2::conn::ResponseHead;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Rung by the mail of each stream that has something for the connection.
+#[derive(Default)]
+pub(super) struct Bell(Mutex<Rung>);
+#[derive(Default)]
+struct Rung {
+    /// Each at most once, which its mail sees to.
+    streams: Vec<u32>,
+    owner: Option<Waker>,
+}
+impl Bell {
+    fn ring(&self, stream: u32) {
+        let mut rung = lock(&self.0);
+        rung.streams.push(stream);
+        let owner = rung.owner.take();
+        drop(rung);
+        if let Some(owner) = owner {
+            owner.wake();
+        }
+    }
+    /// The streams that have rung since. If there are none, `cx` is woken by
+    /// the next.
+    pub fn answer(&self, cx: &Context<'_>) -> Vec<u32> {
+        let waker = cx.waker().clone();
+        let mut rung = lock(&self.0);
+        let old = if rung.streams.is_empty() {
+            rung.owner.replace(waker)
+        } else {
+            rung.owner.take()
+        };
+        let streams = std::mem::take(&mut rung.streams);
+        drop(rung);
+        drop(old);
+        streams
+    }
+}
+
+/// The next part of a response, in this order: a head, bytes and an end.
+#[derive(Default)]
+pub(super) struct Part {
+    pub head: Option<ResponseHead>,
+    pub block: Vec<u8>,
+    pub end: Option<End>,
+}
+pub(super) enum End {
+    /// All of it is there.
+    Whole(Option<Trailers>),
+    /// There will be no more, and what there was is not all.
+    Broken,
+}
+
+/// What the connection learns from a look at the mail.
+pub(super) struct Look {
+    /// Whoever works on the request is to be polled.
+    pub due: bool,
+    /// Bytes that the application has taken.
+    pub taken: usize,
+    /// Bytes that nobody will take any more.
+    pub dropped: usize,
+    /// It waits for the body, and has nothing of it yet.
+    pub wanted: bool,
+    /// The work on the request is over.
+    pub done: bool,
+    /// When to [tick](Mail::tick).
+    pub until: Deadline,
+}
+
+pub(super) struct Mail {
+    stream: u32,
+    bell: Arc<Bell>,
+    pub state: Arc<UploadState>,
+    clock: fn() -> Instant,
+    /// Time for each 16 KiB of the body.
+    pace: Duration,
+    inner: Mutex<Inner>,
+}
+struct Inner {
+    listed: bool,
+    due: bool,
+    done: bool,
+    /// The connection wakes nobody before this unless it is told to.
+    armed: Deadline,
+    phase: Phase,
+    /// The exchange is over: nothing comes in, and nothing goes out.
+    over: bool,
+
+    data: Vec<u8>,
+    at: usize,
+    ended: bool,
+    unwanted: bool,
+    taken: usize,
+    dropped: usize,
+    reader: Option<Waker>,
+    /// Since when the reader waits, what it has waited for before that, and what
+    /// has come of it.
+    waits: Option<Instant>,
+    waited: Duration,
+    progress: usize,
+    give_up: Deadline,
+
+    part: Option<Part>,
+    spare: Vec<u8>,
+    writer: Option<Waker>,
+    alarm: Deadline,
+}
+impl Inner {
+    fn until(&self) -> Deadline {
+        self.give_up.min(self.alarm)
+    }
+    /// The reader is done waiting, for whatever reason.
+    fn stop_waiting(&mut self) -> Option<Waker> {
+        self.give_up = Deadline::NEVER;
+        self.reader.take()
+    }
+}
+
+impl Mail {
+    pub fn new(
+        stream: u32,
+        bell: Arc<Bell>,
+        state: Arc<UploadState>,
+        clock: fn() -> Instant,
+        pace: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stream,
+            bell,
+            state,
+            clock,
+            pace,
+            inner: Mutex::new(Inner {
+                listed: false,
+                due: false,
+                done: false,
+                armed: Deadline::NEVER,
+                phase: Phase::Handler,
+                over: false,
+                data: Vec::new(),
+                at: 0,
+                ended: false,
+                unwanted: false,
+                taken: 0,
+                dropped: 0,
+                reader: None,
+                waits: None,
+                waited: Duration::ZERO,
+                progress: 0,
+                give_up: Deadline::NEVER,
+                part: None,
+                spare: Vec::new(),
+                writer: None,
+                alarm: Deadline::NEVER,
+            }),
+        })
+    }
+    /// The last thing under the lock for whoever has something for the
+    /// connection.
+    fn ring(&self, mut inner: MutexGuard<'_, Inner>) {
+        if std::mem::replace(&mut inner.listed, true) {
+            return;
+        }
+        drop(inner);
+        self.bell.ring(self.stream);
+    }
+
+    // The connection's side.
+
+    /// What there is to tell since the last look. The mark goes under the same
+    /// lock, so whatever comes after this rings again.
+    pub fn look(&self) -> Look {
+        let mut inner = lock(&self.inner);
+        inner.listed = false;
+        inner.armed = inner.until();
+        Look {
+            due: std::mem::take(&mut inner.due),
+            taken: std::mem::take(&mut inner.taken),
+            dropped: std::mem::take(&mut inner.dropped),
+            wanted: inner.reader.is_some() && !inner.ended && inner.at == inner.data.len(),
+            done: inner.done,
+            until: inner.armed,
+        }
+    }
+    /// Bytes of the body, and whether these were the last. False if nobody
+    /// wants them.
+    pub fn deliver(&self, data: &[u8], last: bool) -> bool {
+        let now = (self.clock)();
+        let mut inner = lock(&self.inner);
+        inner.ended |= last;
+        let wanted = !(inner.unwanted || inner.over);
+        if wanted {
+            let at = std::mem::take(&mut inner.at);
+            inner.data.drain(..at);
+            inner.data.extend_from_slice(data);
+        }
+        if let Some(since) = inner.waits.take() {
+            inner.waited += now.saturating_duration_since(since);
+        }
+        inner.progress += data.len();
+        if inner.progress >= BLOCK {
+            inner.progress %= BLOCK;
+            inner.waited = Duration::ZERO;
+        }
+        let reader = inner.stop_waiting();
+        drop(inner);
+        reader.into_iter().for_each(Waker::wake);
+        wanted
+    }
+    /// The body has failed, and its state knows of that.
+    pub fn stir(&self) {
+        let reader = lock(&self.inner).stop_waiting();
+        reader.into_iter().for_each(Waker::wake);
+    }
+    /// The next part of the response. There is room for another one then.
+    pub fn collect(&self) -> Option<Part> {
+        let mut inner = lock(&self.inner);
+        let part = inner.part.take()?;
+        let writer = inner.writer.take();
+        drop(inner);
+        writer.into_iter().for_each(Waker::wake);
+        Some(part)
+    }
+    /// Give the buffer of a part back.
+    pub fn recycle(&self, mut block: Vec<u8>) {
+        block.clear();
+        let mut inner = lock(&self.inner);
+        if inner.spare.capacity() == 0 && !inner.over {
+            std::mem::swap(&mut inner.spare, &mut block);
+        }
+    }
+    /// Wake whoever has waited for long enough. When to come back.
+    pub fn tick(&self, now: Instant) -> Deadline {
+        let mut inner = lock(&self.inner);
+        let reader = if inner.give_up.passed(now) {
+            inner.stop_waiting()
+        } else {
+            None
+        };
+        let writer = if inner.alarm.passed(now) {
+            inner.alarm = Deadline::NEVER;
+            inner.writer.take()
+        } else {
+            None
+        };
+        inner.armed = inner.until();
+        let until = inner.armed;
+        drop(inner);
+        reader.into_iter().chain(writer).for_each(Waker::wake);
+        until
+    }
+    /// The stream has ended, whatever its request still does. Everybody who
+    /// waits for something is told. Again once the request is gone as well, whose
+    /// waker is not to stay here.
+    pub fn over(&self) {
+        self.state.close();
+        let mut inner = lock(&self.inner);
+        inner.over = true;
+        let wakers = [inner.stop_waiting(), inner.writer.take()];
+        let buffers = (
+            std::mem::take(&mut inner.data),
+            std::mem::take(&mut inner.spare),
+            inner.part.take(),
+        );
+        inner.at = 0;
+        drop(inner);
+        drop(buffers);
+        wakers.into_iter().flatten().for_each(Waker::wake);
+    }
+    pub fn phase(&self) -> Phase {
+        lock(&self.inner).phase
+    }
+
+    // The request's side.
+
+    pub fn set_phase(&self, phase: Phase) {
+        lock(&self.inner).phase = phase;
+    }
+    pub fn is_over(&self) -> bool {
+        lock(&self.inner).over
+    }
+    /// A buffer to fill.
+    pub fn buffer(&self) -> Vec<u8> {
+        std::mem::take(&mut lock(&self.inner).spare)
+    }
+    /// Hand over the next part, once the connection has taken the last one. An
+    /// error means that nobody will.
+    pub async fn publish(&self, part: Part) -> Result<(), Over> {
+        let mut part = Some(part);
+        std::future::poll_fn(move |cx| {
+            let waker = cx.waker().clone();
+            let mut inner = lock(&self.inner);
+            if inner.over {
+                return Poll::Ready(Err(Over));
+            }
+            if inner.part.is_some() {
+                let old = inner.writer.replace(waker);
+                drop(inner);
+                drop(old);
+                return Poll::Pending;
+            }
+            inner.part = part.take();
+            self.ring(inner);
+            Poll::Ready(Ok(()))
+        })
+        .await
+    }
+    /// Have the task of `cx` woken at `end` at the latest.
+    pub fn wake_at(&self, cx: &Context<'_>, end: Deadline) {
+        let waker = cx.waker().clone();
+        let mut inner = lock(&self.inner);
+        let old = inner.writer.replace(waker);
+        inner.alarm = end;
+        let sooner = inner.until() < inner.armed;
+        if sooner {
+            self.ring(inner);
+        } else {
+            drop(inner);
+        }
+        drop(old);
+    }
+    /// There is nothing more to come from here.
+    pub fn done(&self) {
+        let mut inner = lock(&self.inner);
+        inner.done = true;
+        self.ring(inner);
+    }
+    /// Have the connection poll the request.
+    pub fn call(&self) {
+        let mut inner = lock(&self.inner);
+        inner.due = true;
+        self.ring(inner);
+    }
+
+    fn poll_data(&self, cx: &Context<'_>, out: &mut [u8]) -> Poll<Result<usize, BodyError>> {
+        let waker = cx.waker().clone();
+        let now = (self.clock)();
+        let mut inner = lock(&self.inner);
+        if inner.over {
+            return Poll::Ready(Err(BodyError::Unavailable));
+        }
+        let n = out.len().min(inner.data.len() - inner.at);
+        if n > 0 {
+            out[..n].copy_from_slice(&inner.data[inner.at..inner.at + n]);
+            inner.at += n;
+            inner.taken += n;
+            let empty = inner.at == inner.data.len();
+            // A body that comes slowly keeps no large buffer.
+            let old = (empty && inner.data.capacity() > BLOCK).then(|| {
+                inner.at = 0;
+                std::mem::take(&mut inner.data)
+            });
+            // What is left goes back with the next look at the latest, which a
+            // reader that waits asks for.
+            if inner.taken >= BLOCK {
+                self.ring(inner);
+            } else {
+                drop(inner);
+            }
+            drop(old);
+            return Poll::Ready(Ok(n));
+        }
+        if inner.ended {
+            return Poll::Ready(Ok(0));
+        }
+        let total = self.state.total();
+        // The reply is under way, and only the total holds for the rest.
+        let (end, limit) = if self.state.answered() {
+            (total, UploadLimit::Total)
+        } else {
+            let since = *inner.waits.get_or_insert(now);
+            let left = match straumr_time::limit(self.pace) {
+                Some(pace) => pace.saturating_sub(inner.waited),
+                None => Duration::MAX,
+            };
+            let end = Deadline::after(since, left);
+            if end < total {
+                (end, UploadLimit::Progress)
+            } else {
+                (total, UploadLimit::Total)
+            }
+        };
+        if end.passed(now) {
+            drop(inner);
+            return Poll::Ready(Err(self.state.fail(BodyError::Timeout(limit))));
+        }
+        inner.give_up = end;
+        let waited = inner.reader.replace(waker);
+        // It may be the first to ask, or have made room.
+        if waited.is_none() || inner.until() < inner.armed {
+            self.ring(inner);
+        } else {
+            drop(inner);
+        }
+        drop(waited);
+        Poll::Pending
+    }
+    fn let_go(&self) {
+        let mut inner = lock(&self.inner);
+        inner.unwanted = true;
+        inner.dropped += inner.data.len() - inner.at;
+        inner.at = 0;
+        let data = std::mem::take(&mut inner.data);
+        let reader = inner.stop_waiting();
+        if inner.dropped + inner.taken > 0 {
+            self.ring(inner);
+        } else {
+            drop(inner);
+        }
+        drop((data, reader));
+    }
+}
+/// The stream has ended.
+#[derive(Debug)]
+pub(super) struct Over;
+
+/// Has the connection poll a request that has no task of its own.
+pub(super) struct Caller(pub Arc<Mail>);
+impl Wake for Caller {
+    fn wake(self: Arc<Self>) {
+        self.0.call();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.call();
+    }
+}
+
+/// The body of a request, as it comes in.
+pub(super) struct Incoming(pub Arc<Mail>);
+impl Feed for Incoming {
+    fn poll_feed(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+        _: bool,
+    ) -> Poll<Result<usize, BodyError>> {
+        self.0.poll_data(cx, out)
+    }
+}
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        self.0.let_go();
+    }
+}

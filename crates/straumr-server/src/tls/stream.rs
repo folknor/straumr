@@ -32,6 +32,9 @@ struct Wire {
     write_end: Deadline,
     /// Reads left in a probe, none of which waits.
     probe: Option<usize>,
+    /// Nothing waits, output included: whoever has the stream waits for both.
+    #[cfg(feature = "web")]
+    restless: bool,
     /// Sending the close_notify, which a stop is no reason to leave out.
     closing: bool,
     /// Where the output of a parked session goes.
@@ -196,7 +199,12 @@ impl Wire {
 
 impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(feature = "web")]
+        let restless = self.restless;
+        #[cfg(not(feature = "web"))]
+        let restless = false;
         let n = match &mut self.probe {
+            _ if restless => (&*self.socket).read(buf)?,
             Some(0) => return Err(ErrorKind::WouldBlock.into()),
             Some(left) => {
                 *left -= 1;
@@ -229,6 +237,11 @@ impl Read for Wire {
 
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(feature = "web")]
+        if self.restless {
+            self.remaining()?;
+            return (&*self.socket).write(endpoint::first(buf));
+        }
         // Whole, whether or not there is room. What fails here ends the stream.
         #[cfg(feature = "web")]
         if let Some(outbox) = &self.outbox {
@@ -306,6 +319,8 @@ impl Stream {
             read_end: end,
             write_end: end,
             probe: None,
+            #[cfg(feature = "web")]
+            restless: false,
             closing: false,
             #[cfg(feature = "web")]
             outbox: None,
@@ -372,6 +387,44 @@ impl Stream {
     #[cfg(feature = "web")]
     pub(crate) fn queue(&mut self, outbox: Arc<crate::web::outbox::Outbox>) {
         self.tls.get_mut().outbox = Some(outbox);
+    }
+
+    /// Do `op` without a wait for anything. `None` if it cannot go on now, and
+    /// whether that is for want of room, whatever else it needs.
+    #[cfg(feature = "web")]
+    fn at_once<T>(
+        &mut self,
+        op: impl FnOnce(&mut TlsStream<Wire>) -> io::Result<T>,
+    ) -> io::Result<(Option<T>, bool)> {
+        self.tls.get_mut().restless = true;
+        let done = op(&mut self.tls);
+        self.tls.get_mut().restless = false;
+        match done {
+            Ok(done) => Ok((Some(done), self.tls.output_owed())),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok((None, self.tls.output_owed())),
+            Err(e) => Err(e),
+        }
+    }
+    /// Read what has arrived, also while there is no room for output.
+    #[cfg(feature = "web")]
+    pub(crate) fn read_at_once(&mut self, buf: &mut [u8]) -> io::Result<(Option<usize>, bool)> {
+        self.at_once(|tls| {
+            let read = tls.read_past_output(buf);
+            // An answer to the peer goes out with whatever there is room for.
+            // If it cannot, the next output says so.
+            if tls.output_owed() {
+                drop(tls.flush());
+            }
+            read
+        })
+    }
+    #[cfg(feature = "web")]
+    pub(crate) fn write_at_once(&mut self, data: &[u8]) -> io::Result<Option<usize>> {
+        Ok(self.at_once(|tls| tls.write(data))?.0)
+    }
+    #[cfg(feature = "web")]
+    pub(crate) fn flush_at_once(&mut self) -> io::Result<Option<()>> {
+        Ok(self.at_once(Write::flush)?.0)
     }
 
     fn start(&mut self, read: Duration, write: Duration) {
@@ -473,6 +526,8 @@ mod tests {
             read_end: Deadline::NEVER,
             write_end: Deadline::NEVER,
             probe: None,
+            #[cfg(feature = "web")]
+            restless: false,
             closing: false,
             #[cfg(feature = "web")]
             outbox: None,
