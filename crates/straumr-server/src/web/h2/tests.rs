@@ -938,6 +938,58 @@ fn h2_a_client_that_said_goodbye_may_leave_at_once() {
     }
 }
 
+/// It is no departure of the client's, and both sides see which error it was.
+#[cfg(feature = "tls")]
+#[test]
+fn h2_a_reader_hears_of_a_failure_of_tls() {
+    use straumr_tls::tls;
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+    let mut link = crate::web::drive::memory_link();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    client.send_request(&parts(Method::POST), false).unwrap();
+    conn.input = client.output().to_vec();
+    conn.digest(&mut link).unwrap();
+    let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
+    let forged = Failed::wire(io::Error::other(tls::Error::BadRecordMac));
+    let over = conn.cut_off(&mut link, forged);
+    let failed = over.result.unwrap_err();
+    assert_eq!(failed.cause, crate::FailureCause::Tls);
+    let Some(BodyError::Io(lost)) = mail.state.failure() else {
+        panic!("{:?}", mail.state.failure());
+    };
+    for error in [&failed.error, &**lost] {
+        let error = tls::Error::of(error);
+        assert!(matches!(error, Some(tls::Error::BadRecordMac)), "{error:?}");
+    }
+}
+
+/// Its bytes may be thrown away with the stream, but the upload has not failed.
+#[test]
+fn h2_a_whole_upload_does_not_fail_with_its_connection() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    for whole in [false, true] {
+        let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
+        let mut link = crate::web::drive::memory_link();
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        let stream = client.send_request(&parts(Method::POST), false).unwrap();
+        client.send_data(stream, b"part", whole).unwrap();
+        conn.input = client.output().to_vec();
+        conn.digest(&mut link).unwrap();
+        let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
+        // The driver is dropped in the middle.
+        drop(conn);
+        let reason = match mail.state.failure() {
+            Some(BodyError::Io(error)) => crate::time::cancelled(error),
+            None => None,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(reason, (!whole).then_some(Cancelled::Forced));
+    }
+}
+
 #[test]
 fn h2_a_431_during_a_stop_has_the_time_of_a_reply() {
     let app = App::default();

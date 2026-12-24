@@ -36,7 +36,7 @@ use super::{
     Whose,
     ahead::Ahead,
     blocking::waits,
-    drive::{self, Wire},
+    drive::{self, Cut, Wire},
     h2,
 };
 use crate::{
@@ -52,7 +52,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::SyncSender,
     },
     task::{Context, Poll},
@@ -160,6 +160,7 @@ struct Socket<'a, S> {
     total: Deadline,
     stop: watch::Receiver<bool>,
     place: &'a Held,
+    ends: Arc<Ends>,
     can_upgrade: bool,
     /// On a listener, whose requests can have tasks of their own.
     shared: Option<h2::Shared>,
@@ -365,10 +366,16 @@ impl Handshake {
 async fn bounded<T>(
     clock: fn() -> Instant,
     end: Deadline,
+    ends: &Ends,
     settled: impl FnOnce(&T) -> bool,
     task: impl Future<Output = Result<T, Failed>>,
 ) -> Result<T, Unfinished> {
-    let done = within(clock, end, task).await.ok_or(Unfinished::Over)?;
+    let mut task = std::pin::pin!(task);
+    let Some(done) = within(clock, end, task.as_mut()).await else {
+        // The task is dropped after this, and says why to whoever it leaves.
+        ends.over.store(true, Ordering::Release);
+        return Err(Unfinished::Over);
+    };
     match done {
         Err(failed)
             if failed.cause == crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline) =>
@@ -377,6 +384,23 @@ async fn bounded<T>(
         }
         Ok(done) if !settled(&done) && end.passed(clock()) => Err(Unfinished::Over),
         result => result.map_err(Unfinished::Failed),
+    }
+}
+/// Why the task of a connection is dropped, by whoever does that and before it
+/// is done.
+#[derive(Default)]
+pub(crate) struct Ends {
+    /// The time of the connection was up.
+    over: AtomicBool,
+    /// Set by the server. Unset if somebody has dropped that.
+    server: Arc<OnceLock<Cancelled>>,
+}
+impl Ends {
+    pub(super) fn known(&self) -> Option<Cancelled> {
+        if self.over.load(Ordering::Acquire) {
+            return Some(Cancelled::ConnectionDeadline);
+        }
+        self.server.get().copied()
     }
 }
 /// Why a connection did not get to its end.
@@ -481,6 +505,9 @@ impl Inlet {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
+    fn cut(&self) -> Cut {
+        Cut::Task(Arc::clone(&self.ends))
+    }
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
         let input = self.input(b, d).await;
         self.settle(input)
@@ -747,6 +774,7 @@ enum Ended {
 struct Host<'a> {
     total: Deadline,
     place: &'a Held,
+    ends: Arc<Ends>,
     can_upgrade: bool,
     shared: Option<h2::Shared>,
     threads: &'a Threads,
@@ -768,6 +796,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         total: host.total,
         stop: info.shutdown.clone().unwrap_or(rx),
         place: host.place,
+        ends: host.ends,
         can_upgrade: host.can_upgrade,
         shared: host.shared,
         head: true,
@@ -809,9 +838,11 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         clock(),
         cfg.transport.connection_timeout.unwrap_or(Duration::MAX),
     );
+    let ends = Arc::<Ends>::default();
     let served = bounded(
         clock,
         total,
+        &ends,
         |_| false,
         connection(
             stream,
@@ -821,6 +852,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             Host {
                 total,
                 place: &place,
+                ends: Arc::clone(&ends),
                 can_upgrade: true,
                 shared: None,
                 threads: &Threads::shared(),
@@ -880,15 +912,14 @@ struct Running {
     whose: Whose,
     phase: Phase,
     ended: Ending,
-    /// Why the server drops it. Unset if somebody has dropped the server.
-    cut: Arc<OnceLock<Cancelled>>,
+    ends: Arc<Ends>,
     done: bool,
 }
 impl Drop for Running {
     fn drop(&mut self) {
         if !self.done && self.ended.is_none() && !waits(self.phase) {
-            let reason = self.cut.get().copied().unwrap_or(Cancelled::Forced);
-            self.whose.failure(self.phase, reason.into());
+            let cut = Cut::Task(Arc::clone(&self.ends));
+            self.whose.failure(self.phase, cut.reason().into());
         }
     }
 }
@@ -1265,7 +1296,10 @@ impl Server {
             let place = Held::admit(Arc::clone(&pressure), id, clock);
             let hooks = std::sync::Arc::<_>::clone(&hooks);
             let threads = Threads::clone(&threads);
-            let cut = Arc::clone(&cut);
+            let ends = Arc::new(Ends {
+                server: Arc::clone(&cut),
+                ..Ends::default()
+            });
             let alive = alive.clone();
             let tcp = self.config.transport.tcp;
             tasks.spawn(async move {
@@ -1276,7 +1310,7 @@ impl Server {
                     whose,
                     phase: Phase::Setup,
                     ended: None,
-                    cut,
+                    ends: Arc::clone(&ends),
                     done: false,
                 };
                 let (phase, whose) = (&mut running.phase, &running.whose);
@@ -1288,6 +1322,7 @@ impl Server {
                 let result = std::panic::AssertUnwindSafe(bounded(
                     clock,
                     total,
+                    &ends,
                     |ended| *ended == Ended::Cut,
                     async {
                         let setup = stream.setup(tcp, cfg.transport.write_timeout);
@@ -1317,6 +1352,7 @@ impl Server {
                         let host = Host {
                             total,
                             place: &place,
+                            ends: Arc::clone(&ends),
                             can_upgrade: hooks.1.is_some(),
                             shared: Some(h2::Shared {
                                 app: Arc::clone(&app),
@@ -1897,6 +1933,7 @@ async fn an_interruption_is_no_error_to_http2() {
         total: Deadline::NEVER,
         stop,
         place: &place,
+        ends: Arc::default(),
         can_upgrade: false,
         shared: None,
         head: true,
@@ -1930,6 +1967,7 @@ async fn idle_buffers_expire_even_with_empty_lines_ready() {
         total: Deadline::NEVER,
         stop,
         place: &place,
+        ends: Arc::default(),
         can_upgrade: false,
         shared: None,
         head: true,

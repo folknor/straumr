@@ -4,7 +4,7 @@ use crate::{
     Progress, ServerConn,
     blocking::{
         Stream,
-        transport::{Conn, Socket},
+        transport::{Conn, Life, Socket},
     },
     exchange::{
         Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting, instead, prepare,
@@ -157,7 +157,34 @@ pub(crate) trait Runs {
         Ok(())
     }
 }
+/// Says why a connection has ended whose driver is dropped in the middle, to
+/// whoever still reads a request body of it. Asked once that happens.
+#[derive(Clone)]
+pub(crate) enum Cut {
+    /// Only whoever drives it can drop it.
+    Dropped,
+    Life(Life),
+    #[cfg(feature = "tokio")]
+    Task(Arc<super::runtime::Ends>),
+}
+impl Cut {
+    pub fn reason(&self) -> Cancelled {
+        let known = match self {
+            Self::Dropped => None,
+            Self::Life(life) => life.budget().err(),
+            #[cfg(feature = "tokio")]
+            Self::Task(ends) => ends.known(),
+        };
+        known.unwrap_or(Cancelled::Forced)
+    }
+    /// What a body says that is lost with the driver. A panic is none of the
+    /// connection's ends, and is told as one.
+    pub fn lost(&self) -> Option<BodyError> {
+        (!thread::panicking()).then(|| BodyError::Io(Arc::new(self.reason().into())))
+    }
+}
 pub(crate) trait Wire: Runs {
+    fn cut(&self) -> Cut;
     /// Zero is the end of the peer's input and nothing else. A driver that ends
     /// the wait for a head itself, to stop or to make room, says
     /// [`CutShort`](crate::failure::CutShort).
@@ -439,6 +466,9 @@ fn glance<S: Stream>(
     }
 }
 impl<S: Stream> Wire for Socket<S> {
+    fn cut(&self) -> Cut {
+        Cut::Life(self.io.life().clone())
+    }
     /// On this thread, which nobody else needs. Nothing tells of input here, so
     /// there is a look at it now and then.
     async fn handle<T>(
@@ -502,6 +532,9 @@ pub(super) fn memory_link() -> impl h2::Link {
 }
 impl Runs for Memory<'_> {}
 impl Wire for Memory<'_> {
+    fn cut(&self) -> Cut {
+        Cut::Dropped
+    }
     fn multiplexes(&self) -> bool {
         true
     }
@@ -1177,11 +1210,19 @@ pub(super) fn tell(whose: &Whose, reply: &mut Reply, upload: Option<&BodyError>)
 }
 
 /// Settles the upload however its exchange ends, also when the connection's
-/// task is dropped while the handler still waits.
-struct Settle(Arc<UploadState>);
+/// task is dropped while the handler still waits. Whoever has the body on
+/// another thread hears why then.
+struct Settle {
+    state: Arc<UploadState>,
+    /// None once the exchange has come to its own end.
+    cut: Option<Cut>,
+}
 impl Drop for Settle {
     fn drop(&mut self) {
-        self.0.close();
+        if let Some(lost) = self.cut.as_ref().and_then(Cut::lost) {
+            self.state.lose(lost);
+        }
+        self.state.close();
     }
 }
 
@@ -1562,9 +1603,18 @@ pub(crate) async fn drive(
             let leave = w.leave();
             w.handle(|_| Some(0), app.serve(req, leave)).await?
         } else {
-            let _settle = Settle(Arc::clone(&state));
-            w.exchange(&mut c, app, cfg, req, Arc::clone(&state))
-                .await?
+            let cut = Some(w.cut());
+            let mut exchange =
+                std::pin::pin!(w.exchange(&mut c, app, cfg, req, Arc::clone(&state)));
+            // Dropped before the exchange, whose end would tell the reader that
+            // there is no more, and not why.
+            let mut settle = Settle {
+                state: Arc::clone(&state),
+                cut,
+            };
+            let reply = exchange.as_mut().await;
+            settle.cut = None;
+            reply?
         };
         tell(&whose, &mut reply, state.failure());
         reply.answers(&method);

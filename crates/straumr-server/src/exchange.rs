@@ -380,7 +380,7 @@ impl HeadFailure {
                 FailureCause::Malformed(*e),
                 io::Error::new(io::ErrorKind::InvalidData, *e),
             ),
-            Self::Timeout => Failed::new(FailureCause::Timeout, io::ErrorKind::TimedOut.into()),
+            Self::Timeout => Failed::new(FailureCause::Timeout, crate::time::expired()),
         }
     }
 }
@@ -520,10 +520,8 @@ impl UploadState {
     /// The connection failed with `error` while the body was wanted: the
     /// driver returns this, and who still reads the body is told as well.
     pub fn lose_wire(&self, phase: crate::Phase, error: io::Error) -> Failed {
-        let cause = crate::FailureCause::wire(&error);
-        let kept = crate::failure::Kept::new(error);
-        self.lose(BodyError::Io(kept.share()));
-        Failed::new(cause, kept.into_error()).during(phase)
+        let failed = Failed::wire(error).shared(|lost| self.lose(lost.clone()));
+        failed.during(phase)
     }
     pub fn lost(&self) -> bool {
         self.flow().lost

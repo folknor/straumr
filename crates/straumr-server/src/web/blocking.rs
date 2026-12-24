@@ -68,7 +68,7 @@ use super::{
     App, Body, Config, ContextInfo, OnDisconnect, Reply, Request, Source, Upgrade, Upgraded,
     ahead::Ahead,
     body::Feed,
-    drive::{Found, Runs, Wire, drive},
+    drive::{Cut, Found, Runs, Wire, drive},
     h2,
     outbox::{Outbox, Owner, Rest},
     park::{Interest, Poller, Times},
@@ -297,7 +297,7 @@ impl Worker {
         let future = Box::pin(async move {
             let mut ending = Ending {
                 slot: &owned,
-                life,
+                cut: Cut::Life(life),
                 done: false,
             };
             let ran = worker.run(&owned, origin, &inner).await;
@@ -422,7 +422,7 @@ pub(super) fn waits(phase: Phase) -> bool {
 /// ended: one that came to park too late to hear of that.
 struct Ending<'a> {
     slot: &'a Slot,
-    life: Life,
+    cut: Cut,
     done: bool,
 }
 impl Drop for Ending<'_> {
@@ -430,8 +430,7 @@ impl Drop for Ending<'_> {
         // A panic is reported as one.
         let phase = self.slot.current();
         if !self.done && !thread::panicking() && !waits(phase) {
-            let reason = self.life.budget().err().unwrap_or(Cancelled::Forced);
-            let failed = Failed::from(reason).during(phase);
+            let failed = Failed::from(self.cut.reason()).during(phase);
             self.slot.failure(failed);
         }
     }
@@ -1001,6 +1000,10 @@ impl Direct<'_> {
     }
 }
 impl Wire for Direct<'_> {
+    fn cut(&self) -> Cut {
+        let link = self.link.as_ref().expect("returned by the exchange");
+        Cut::Life(link.io.life().clone())
+    }
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
         let link = self.link();
         let read = link.read(b, d);
@@ -1755,7 +1758,7 @@ mod tests {
             let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
             let ending = Ending {
                 slot: &slot,
-                life,
+                cut: Cut::Life(life),
                 done: false,
             };
             slot.meet(Fate::Forced);

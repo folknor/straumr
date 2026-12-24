@@ -537,38 +537,314 @@ fn endless() -> (App, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     (app, begun, dropped)
 }
 
+/// Add a `/hold` that reads four bytes of its body on a thread of its own, and
+/// then waits for more. With the count of those that do, and what each was told
+/// in the end, which the handler passes on as well.
+fn hold(app: &mut App) -> (Arc<AtomicUsize>, mpsc::Receiver<BodyError>) {
+    let (tx, told) = mpsc::channel();
+    let begun = Arc::<AtomicUsize>::default();
+    let count = Arc::clone(&begun);
+    app.blocking_route(Method::POST, "/hold", BodyLimit(100), move |req| {
+        let mut body = req.body.blocking();
+        body.read_exact(&mut [0; 4])?;
+        count.fetch_add(1, Ordering::SeqCst);
+        let error = body.read(&mut [0; 4]).unwrap_err();
+        // It stays that way.
+        let again = body.read(&mut [0; 4]).unwrap_err();
+        assert_eq!(format!("{again:?}"), format!("{error:?}"));
+        tx.send(BodyError::of(&error).unwrap().clone()).unwrap();
+        Err::<Response, _>(error)
+    });
+    (begun, told)
+}
+fn holding() -> (App, Arc<AtomicUsize>, mpsc::Receiver<BodyError>) {
+    let mut app = app();
+    let (begun, told) = hold(&mut app);
+    (app, begun, told)
+}
+fn payload<E: std::error::Error + Copy + 'static>(error: &io::Error) -> Option<E> {
+    error.get_ref()?.downcast_ref().copied()
+}
+/// What the reader of a body was told of the end of its connection.
+fn lost(told: &mpsc::Receiver<BodyError>) -> Arc<io::Error> {
+    match told.recv_timeout(TIME).expect("the reader still waits") {
+        BodyError::Io(error) => error,
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn a_cancelled_request_ends_alone() {
     everywhere(|at| {
-        let (app, begun, dropped) = endless();
+        let (mut app, begun, dropped) = endless();
+        let (held, told) = hold(&mut app);
         let server = start(at, app);
         let mut client = server.client();
-        let gone = client.get("/forever");
         let call = client.post("/echo");
         client.send(call, b"one", false);
-        reaches(&begun, 1);
-        client.conn.reset(gone, ErrorCode::CANCEL);
-        client.flush().unwrap();
-        reaches(&dropped, 1);
         let left = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset);
-        assert_eq!(
-            failures(&[server.event()]),
-            [(Phase::Handler, FailureCause::Cancelled(left))]
-        );
+        for (n, code) in [ErrorCode::CANCEL, ErrorCode::INTERNAL_ERROR]
+            .into_iter()
+            .enumerate()
+        {
+            let gone = client.get("/forever");
+            let hold = client.post("/hold");
+            client.send(hold, b"part", false);
+            reaches(&begun, n + 1);
+            reaches(&held, n + 1);
+            for stream in [gone, hold] {
+                client.conn.reset(stream, code);
+                client.flush().unwrap();
+                let event = server.event();
+                let ListenerEvent::Failure {
+                    phase: Phase::Handler,
+                    cause: FailureCause::Cancelled(cause),
+                    error,
+                    ..
+                } = event
+                else {
+                    panic!("{event:?}");
+                };
+                assert_eq!(cause, left);
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                assert_eq!(payload(&error), Some(ResetCause::Peer(code)));
+            }
+            reaches(&dropped, n + 1);
+            assert_eq!(payload(&lost(&told)), Some(ResetCause::Peer(code)));
+        }
         client.send(call, b"two", true);
         assert_eq!(client.wait(call).body, b"onetwo");
         assert!(client.on(call).trailers.is_some());
         // The same for a client that is gone altogether.
         client.get("/forever");
-        reaches(&begun, 2);
+        reaches(&begun, 3);
         drop(client);
-        reaches(&dropped, 2);
+        reaches(&dropped, 3);
         let events = server.finish();
         let [(Phase::Handler, FailureCause::Cancelled(Cancelled::PeerDisconnected(_)))] =
             failures(&events)[..]
         else {
             panic!("{events:?}");
         };
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    /// The client breaks a rule.
+    Broken,
+    Left,
+    /// The client takes nothing.
+    Slow,
+    /// The next head is not there in time.
+    Late,
+    /// `connection_timeout`.
+    Time,
+    /// `drain_timeout`.
+    Drain,
+}
+fn ending(end: Ends) -> impl Fn(&mut Setup) {
+    move |setup| match end {
+        Ends::Broken | Ends::Left => {}
+        Ends::Slow => setup.config.transport.write_timeout = MOMENT,
+        Ends::Late => setup.config.exchange.head_timeouts.head = MOMENT * 2,
+        Ends::Time => setup.config.transport.connection_timeout = Some(MOMENT * 3),
+        Ends::Drain => {
+            setup.admission.drain_timeout = MOMENT;
+            setup.left = 1;
+        }
+    }
+}
+
+/// It gets the error that the listener reports, or a copy, and not that the
+/// client has left if it has not.
+#[test]
+fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
+    everywhere(|at| {
+        for (end, policy) in [
+            (Ends::Broken, OnDisconnect::EndRequest),
+            (Ends::Broken, OnDisconnect::Ignore),
+            (Ends::Left, OnDisconnect::EndRequest),
+            (Ends::Slow, OnDisconnect::EndRequest),
+            (Ends::Slow, OnDisconnect::Ignore),
+            (Ends::Late, OnDisconnect::EndRequest),
+            (Ends::Late, OnDisconnect::Ignore),
+            (Ends::Time, OnDisconnect::EndRequest),
+            (Ends::Drain, OnDisconnect::EndRequest),
+        ] {
+            let (app, begun, told) = holding();
+            let server = start_with(at, app, |setup| {
+                ending(end)(setup);
+                setup.config.on_disconnect = policy;
+            });
+            let wide = conn::Config::default()
+                .stream_window(1 << 30)
+                .connection_window(1 << 30);
+            let mut client = slow_client(&server, wide);
+            let hold = client.post("/hold");
+            client.send(hold, b"part", false);
+            reaches(&begun, 1);
+            match end {
+                // DATA on stream zero.
+                Ends::Broken => {
+                    let frame = [0, 0, 1, 0, 0, 0, 0, 0, 0, 9];
+                    client.io.write_all(&frame).unwrap();
+                    client.io.flush().unwrap();
+                }
+                Ends::Slow => {
+                    for _ in 0..32 {
+                        client.get("/large");
+                    }
+                }
+                // HEADERS that others have to follow.
+                Ends::Late => {
+                    let frame = [0, 0, 1, 1, 1, 0, 0, 0, 3, 0x82];
+                    client.io.write_all(&frame).unwrap();
+                    client.io.flush().unwrap();
+                }
+                Ends::Drain => (server.stop)(),
+                Ends::Left | Ends::Time => {}
+            }
+            let kept = (end != Ends::Left).then_some(client);
+            let error = lost(&told);
+            // Or the goodbye would fail as well.
+            if let Some(mut client) = kept {
+                let mut buf = vec![0; 1 << 16];
+                while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
+            }
+            let events = server.finish();
+            let causes = failures(&events);
+            let [(_, cause)] = causes[..] else {
+                panic!("{at:?} {end:?} {policy:?}: {events:?}");
+            };
+            let same = match end {
+                Ends::Broken => {
+                    payload(&error).is_some_and(|fault| cause == FailureCause::Http2(fault))
+                }
+                Ends::Slow | Ends::Late => {
+                    error.kind() == io::ErrorKind::TimedOut && cause == FailureCause::Timeout
+                }
+                Ends::Left | Ends::Time | Ends::Drain => {
+                    let reason = payload::<Cancelled>(&error).unwrap();
+                    let expected = match end {
+                        Ends::Time => reason == Cancelled::ConnectionDeadline,
+                        Ends::Drain => reason == Cancelled::DrainExpired,
+                        _ => matches!(reason, Cancelled::PeerDisconnected(_)),
+                    };
+                    expected && cause == FailureCause::Cancelled(reason)
+                }
+            };
+            assert!(same, "{at:?} {end:?} {policy:?}: {error:?} {events:?}");
+        }
+    });
+}
+
+/// The same over HTTP/1.1, whose driver may be dropped as well.
+#[test]
+fn whoever_reads_a_body_over_http1_hears_that_the_time_is_up() {
+    everywhere(|at| {
+        for (end, reason) in [
+            (Ends::Time, Cancelled::ConnectionDeadline),
+            (Ends::Drain, Cancelled::DrainExpired),
+        ] {
+            let (app, begun, told) = holding();
+            let server = start_with(at, app, ending(end));
+            let mut stream = server.stream(&[b"http/1.1"]);
+            stream
+                .write_all(b"POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\npart")
+                .unwrap();
+            stream.flush().unwrap();
+            reaches(&begun, 1);
+            if end == Ends::Drain {
+                (server.stop)();
+            }
+            let error = lost(&told);
+            assert_eq!(payload(&error), Some(reason), "{at:?} {end:?} {error:?}");
+            let events = server.finish();
+            let causes: Vec<_> = failures(&events).into_iter().map(|(_, c)| c).collect();
+            assert_eq!(causes, [FailureCause::Cancelled(reason)], "{at:?} {end:?}");
+        }
+    });
+}
+
+/// Nobody has set a reason then.
+#[test]
+fn whoever_reads_a_body_hears_of_an_abort() {
+    let forced = Some(Cancelled::Forced);
+    let hold = |addr, begun: &AtomicUsize| {
+        let socket = Box::new(Peer::connect(addr, TIME));
+        let mut client = Client::new(socket, conn::Config::default());
+        let hold = client.post("/hold");
+        client.send(hold, b"part", false);
+        reaches(begun, 1);
+        client
+    };
+
+    let (app, begun, told) = holding();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut server = blocking::Server::new(app).tcp(listener);
+    server.config.http2.as_mut().unwrap().prior_knowledge = true;
+    let stop = server.shutdown_handle();
+    let serving = thread::spawn(move || server.serve().unwrap());
+    let client = hold(addr, &begun);
+    stop.abort();
+    serving.join().unwrap();
+    assert_eq!(payload(&lost(&told)), forced);
+    drop(client);
+
+    let (app, begun, told) = holding();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut server = runtime::Server::new(app);
+    server.config.http2.as_mut().unwrap().prior_knowledge = true;
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = runtime.spawn(server.tcp(listener, std::future::pending()));
+    let client = hold(addr, &begun);
+    serving.abort();
+    assert_eq!(payload(&lost(&told)), forced);
+    drop(client);
+}
+
+/// The client takes none of the reply, while the body is still read beside it.
+#[test]
+fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
+    everywhere(|at| {
+        let mut app = app();
+        let (tx, told) = mpsc::channel();
+        app.route(Method::POST, "/both", BodyLimit(100), move |req| {
+            let (tx, mut body) = (tx.clone(), req.body.blocking());
+            thread::spawn(move || {
+                let error = body.read(&mut [0; 4]).unwrap_err();
+                tx.send(BodyError::of(&error).unwrap().clone()).unwrap();
+            });
+            async { ok().body(vec![7; LARGE]) }
+        });
+        let server = start_with(at, app, |setup| {
+            setup.config.transport.write_timeout = MOMENT;
+        });
+        let config = conn::Config::default()
+            .stream_window(100_000)
+            .connection_window(300_000)
+            .auto_release(false);
+        let mut client = server.client_with(config);
+        let both = client.post("/both");
+        let cause = client.wait(both).reset.unwrap();
+        assert!(matches!(cause, ResetCause::Peer(ErrorCode::CANCEL)));
+        assert_eq!(lost(&told).kind(), io::ErrorKind::TimedOut);
+        let get = client.get("/");
+        assert_eq!(client.wait(get).status, 200);
+        (server.stop)();
+        client.dismissed();
+        let causes = failures(&server.finish());
+        let given_up = (Phase::Response, FailureCause::Timeout);
+        assert_eq!(causes, [given_up], "{at:?}");
     });
 }
 

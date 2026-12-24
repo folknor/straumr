@@ -33,7 +33,8 @@ pub enum BodyError {
     /// the connection can go on. The source says which.
     Io(Arc<io::Error>),
     /// This server does not hand it out: the request was refused at its head,
-    /// or has been answered since. The client is not at fault.
+    /// or its reply is over since, sent or broken off. The client is not at
+    /// fault.
     Unavailable,
     /// The system gave this server no thread to wait for the client on.
     NoThread(Arc<io::Error>),
@@ -341,6 +342,12 @@ impl FailureCause {
         if let Some(reason) = crate::time::cancelled(error) {
             return Self::Cancelled(reason);
         }
+        // The client may cancel a request, with whatever code.
+        #[cfg(feature = "web")]
+        if let Some(ResetCause::Peer(_)) = error.get_ref().and_then(|e| e.downcast_ref()) {
+            let kind = io::ErrorKind::ConnectionReset;
+            return Self::Cancelled(Cancelled::PeerDisconnected(kind));
+        }
         #[cfg(feature = "web")]
         if let Some(broken) = error.get_ref().and_then(|e| e.downcast_ref::<Http2Error>()) {
             return Self::Http2(*broken);
@@ -467,6 +474,17 @@ impl Failed {
     pub fn during(self, phase: Phase) -> Self {
         let over = self.cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline);
         self.at(if over { Phase::Connection } else { phase })
+    }
+    /// Also `tell` whoever still reads a body that this has ended. Both sides
+    /// get the same error.
+    #[cfg(feature = "web")]
+    pub fn shared(self, tell: impl FnOnce(&BodyError)) -> Self {
+        let kept = Kept::new(self.error);
+        tell(&BodyError::Io(kept.share()));
+        Self {
+            error: kept.into_error(),
+            ..self
+        }
     }
     /// Whether this server ended the operation itself, to stop or to give the
     /// place to another peer. What failed before that is no such thing, even
@@ -608,6 +626,9 @@ impl Kept {
         if let Some(code) = error.raw_os_error() {
             return io::Error::from_raw_os_error(code);
         }
+        if crate::time::is_expired(error) {
+            return crate::time::expired();
+        }
         let kind = lasting(error.kind());
         if let Some(body) = BodyError::of(error) {
             return io::Error::new(kind, body.clone());
@@ -623,6 +644,9 @@ impl Kept {
         }
         if let Some(broken) = error.get_ref().and_then(|e| e.downcast_ref::<Http2Error>()) {
             return io::Error::new(kind, *broken);
+        }
+        if let Some(reset) = error.get_ref().and_then(|e| e.downcast_ref::<ResetCause>()) {
+            return io::Error::new(kind, *reset);
         }
         if let Some(usage) = error
             .get_ref()
@@ -678,6 +702,7 @@ impl fmt::Debug for Shown<'_> {
             #[cfg(feature = "web")]
             let ours = ours
                 || payload.is::<Http2Error>()
+                || payload.is::<ResetCause>()
                 || payload.is::<Kept>()
                 || payload.is::<Silent>()
                 || payload.is::<crate::web::NoPlace>()
@@ -809,7 +834,14 @@ mod tests {
     #[cfg(feature = "web")]
     #[test]
     fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
-        let shared: [fn() -> io::Error; 4] = [
+        let cancel = ResetCause::Peer(straumr_http_core::h2::ErrorCode::CANCEL);
+        let reset = |e: &io::Error| e.get_ref().and_then(|e| e.downcast_ref()).copied();
+        let shared: [fn() -> io::Error; 6] = [
+            || {
+                let code = straumr_http_core::h2::ErrorCode::CANCEL;
+                io::Error::new(io::ErrorKind::ConnectionReset, ResetCause::Peer(code))
+            },
+            crate::time::expired,
             || io::Error::other(crate::UsageError::BodyLengthMismatch),
             || BodyError::TooLarge.into(),
             || Cancelled::Forced.into(),
@@ -828,6 +860,17 @@ mod tests {
                         .copied()
                 };
                 assert_eq!(usage(&error), usage(&make()));
+                assert_eq!(reset(&error), reset(&make()));
+                assert!(reset(&error).is_none_or(|cause: ResetCause| cause == cancel));
+                assert_eq!(
+                    crate::time::is_expired(&error),
+                    crate::time::is_expired(&make())
+                );
+                assert_eq!(FailureCause::wire(&error), FailureCause::wire(&make()));
+                assert_eq!(
+                    format!("{:?}", Shown(&error)),
+                    format!("{:?}", Shown(&make()))
+                );
                 assert_eq!(
                     BodyError::of(&error).is_some(),
                     BodyError::of(&make()).is_some()
@@ -839,6 +882,12 @@ mod tests {
                 drop(told);
             }
         }
+        // With any code it is the client's doing, and breaks no rule.
+        let cancelled = FailureCause::wire(&io::Error::other(cancel));
+        let left = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset);
+        assert_eq!(cancelled, FailureCause::Cancelled(left));
+        assert!(format!("{:?}", Shown(&io::Error::other(cancel))).contains("CANCEL"));
+
         let kept = Kept::new(io::Error::new(io::ErrorKind::WouldBlock, Foreign));
         let told = kept.told();
         assert_eq!(told.kind(), io::ErrorKind::Other);
