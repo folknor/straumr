@@ -1277,6 +1277,11 @@ impl<'a> Conn<'a> {
                 self.drain();
             }
             None => {
+                // An idle peer has no time left to read. Try the GOAWAY,
+                // but do not wait out a fresh write budget for it.
+                if self.idle.is_some() {
+                    self.farewell = Some(Deadline::at(now));
+                }
                 self.engine.close(ErrorCode::NO_ERROR);
                 self.finish(Ok(()));
             }
