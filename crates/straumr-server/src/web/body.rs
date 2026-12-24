@@ -165,8 +165,11 @@ impl Body {
         // A failed upload can never yield another byte. Release its feed now,
         // even if the handler keeps the Body. On HTTP/2 this returns unread
         // bytes to the connection window, including on a local limit or timeout.
+        // The state is closed first, as when the Body is dropped: the driver of
+        // HTTP/1 takes a feed that is gone for a demand unless that says that
+        // nobody wants the rest, and would go on reading from the peer.
         if matches!(result, Poll::Ready(Err(_))) && self.state.failure().is_some() {
-            self.source = None;
+            self.refuse();
         }
         result
     }
@@ -317,5 +320,52 @@ impl BlockingBody {
     #[cfg(feature = "form")]
     pub fn form<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> Result<T, BodyError> {
         block_on(self.0.form(cap))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BodyFraming, time::Deadline};
+    use std::{sync::Mutex, time::Instant};
+
+    /// The driver of HTTP/1 asks the state whether anybody wants the rest once
+    /// the feed is gone, and reads on from the peer if that does not say no.
+    #[test]
+    fn a_failed_read_closes_the_upload_before_it_lets_go_of_the_feed() {
+        struct Source(Arc<UploadState>, Arc<Mutex<Vec<bool>>>);
+        impl Feed for Source {
+            fn poll_feed(
+                &mut self,
+                _: &mut Context<'_>,
+                out: &mut [u8],
+                _: bool,
+            ) -> Poll<Result<usize, BodyError>> {
+                out.fill(1);
+                Poll::Ready(Ok(out.len()))
+            }
+        }
+        impl Drop for Source {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0.closed());
+            }
+        }
+        let state = Arc::new(UploadState::wire(
+            BodyFraming::Chunked,
+            Deadline::NEVER,
+            Instant::now,
+        ));
+        let gone = Arc::default();
+        let source = Source(Arc::clone(&state), Arc::clone(&gone));
+        let mut body = Body::new(Box::new(source), state);
+        body.enter(BodyLimit(1)).unwrap();
+        assert_eq!(block_on(body.read(&mut [0; 2])).unwrap(), 1);
+        assert!(gone.lock().unwrap().is_empty());
+        for _ in 0..2 {
+            let error = block_on(body.read(&mut [0])).unwrap_err();
+            assert!(matches!(error, BodyError::TooLarge));
+            // The body is still held, and says why it failed.
+            assert_eq!(*gone.lock().unwrap(), [true]);
+        }
     }
 }

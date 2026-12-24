@@ -477,6 +477,44 @@ fn a_handler_goes_on_unless_it_is_to_end_as_well() {
     }
 }
 
+/// Its upload has failed and it still has the body. Nobody wants the rest of it,
+/// so the driver does not read on, and does not find out that the client has left.
+#[test]
+fn a_handler_that_keeps_a_failed_body_goes_on_without_its_client() {
+    const LONGER: &[u8] =
+        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n0123456789a\r\n";
+    for driver in DRIVERS {
+        let (failed, seen) = std_mpsc::channel();
+        let (finish, told) = oneshot::channel::<()>();
+        let (done, finished) = std_mpsc::channel();
+        let (tx, mut dropped) = mpsc::unbounded_channel();
+        let once = Mutex::new(Some((Guard(tx), told)));
+        let mut app = App::default();
+        app.route(Method::POST, "/", BodyLimit(10), move |mut req| {
+            let (guard, told) = once.lock().unwrap().take().unwrap();
+            let (failed, done) = (failed.clone(), done.clone());
+            async move {
+                assert_eq!(req.body.read(&mut [0; 20]).await.unwrap(), 10);
+                let error = req.body.read(&mut [0]).await.unwrap_err();
+                failed.send(error.to_string()).unwrap();
+                told.await.unwrap();
+                done.send(()).unwrap();
+                drop(guard);
+                Response::text(FinalStatus::OK, "done")
+            }
+        });
+        let server = driver.start(app, config(OnDisconnect::Ignore));
+        let mut peer = End::Reset.connect(server.addr);
+        peer.write_all(LONGER).unwrap();
+        seen.recv_timeout(LONG).unwrap();
+        let _other = End::Reset.leave(peer, driver);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(dropped.try_recv().is_err(), "{driver:?}: it was dropped");
+        finish.send(()).unwrap();
+        finished.recv_timeout(LONG).unwrap();
+    }
+}
+
 /// What came while nobody asked for it is the rest of the body, in order, and the
 /// request behind it.
 #[test]

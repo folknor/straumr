@@ -298,6 +298,10 @@ async fn buffered(
             Some(_) => None,
             None => {
                 let trailers = trailers.take().flatten();
+                if trailers.is_some() {
+                    // Their time begins once the client has let the rest through.
+                    page.mail.flushed().await.map_err(|Over| gone())?;
+                }
                 Some(End::Whole(trailing(page, trailers).await?))
             }
         };
@@ -359,5 +363,47 @@ mod tests {
             mail.collect().unwrap().end,
             Some(End::Whole(Some(_)))
         ));
+    }
+
+    #[test]
+    fn trailers_of_a_buffered_reply_wait_for_flow_control() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&polls);
+        let response = Response::new(FinalStatus::OK).body(vec![1_u8; BLOCK + 1]);
+        let reply = Reply::from(response).trailers(async move {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(Trailers::new().field("grpc-status", "0"))
+        });
+        let clock = std::time::Instant::now;
+        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, clock);
+        let mail = Mail::new(
+            1,
+            Arc::default(),
+            Arc::new(state),
+            clock,
+            std::time::Duration::MAX,
+        );
+        let mut page = Page {
+            mail: &mail,
+            cfg: &Config::default(),
+        };
+        let app = App::default();
+        let whose = Whose::default();
+        let method = Method::GET;
+        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &method, reply));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        let first = mail.collect().unwrap();
+        assert!(first.head.is_some() && first.end.is_none());
+        assert_eq!(first.block.len(), BLOCK);
+        // The connection has the block but the stream window is shut.
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+        assert!(mail.collect().is_none());
+        assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        let last = mail.collect().unwrap();
+        assert_eq!(last.block, [1]);
+        assert!(matches!(last.end, Some(End::Whole(Some(_)))));
     }
 }
