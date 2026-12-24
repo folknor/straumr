@@ -471,9 +471,7 @@ fn pki_public_hosts() {
         ),
     ] {
         let tcp = TcpStream::connect((host, 443)).unwrap_or_else(|e| panic!("{host}: {e}"));
-        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        tcp.set_write_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        let tcp = straumr_test_support::Peer::new(tcp, Duration::from_secs(10));
         let cfg = ClientConfig::builder(ClientPolicy::public())
             .server_name(name)
             .roots(roots)
@@ -577,9 +575,7 @@ fn survey(
                 break;
             }
         }
-        let mut tcp = tcp?;
-        tcp.set_read_timeout(Some(limit))?;
-        tcp.set_write_timeout(Some(limit))?;
+        let mut tcp = straumr_test_support::Peer::new(tcp?, limit);
         if smtp {
             // Nothing follows the last reply before TLS, so the buffer is empty.
             let mut lines = BufReader::new(tcp.try_clone()?);

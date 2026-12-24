@@ -16,7 +16,7 @@ use std::{
 };
 
 use common::{client_frame, close_payload, server_frame};
-use straumr_test_support::HandClock;
+use straumr_test_support::{HandClock, Peer};
 use straumr_time::{Waits, Watch, without_waiting};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
@@ -142,7 +142,7 @@ fn test_blocking_every_cut_of_a_transcript() {
 /// A stream with a deadline over a whole exchange: every read and write must
 /// end before it, and fails with `TimedOut` from then on, at once.
 struct Deadline {
-    stream: TcpStream,
+    stream: Peer,
     until: Option<Instant>,
     /// How many bytes to read before `until` is soon.
     then_soon: Option<usize>,
@@ -166,7 +166,7 @@ impl Deadline {
 
 impl Read for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(self.left()?)?;
+        self.stream.set_read_timeout(self.left()?);
         let n = self.stream.read(buf)?;
         if let Some(left) = &mut self.then_soon {
             *left -= n;
@@ -181,7 +181,7 @@ impl Read for Deadline {
 
 impl Write for Deadline {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(self.left()?)?;
+        self.stream.set_write_timeout(self.left()?);
         self.stream.write(buf)
     }
 
@@ -208,7 +208,7 @@ fn test_blocking_stream_deadline_ends_the_read() {
     });
     let url = WsUrl::parse(&format!("ws://{addr}/devtools/page/1")).unwrap();
     let stream = Deadline {
-        stream: TcpStream::connect((url.host(), url.port())).unwrap(),
+        stream: Peer::connect((url.host(), url.port()), None),
         until: None,
         then_soon: None,
     };
@@ -434,10 +434,8 @@ fn test_blocking_close_waits_for_its_echo() {
 fn test_blocking_unanswered_close_times_out() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, _) = listener.accept().unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_millis(20)))
-        .unwrap();
+    let mut stream = Peer::accept(&listener, None);
+    stream.set_read_timeout(Some(Duration::from_millis(20)));
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(200)));
     let mut ws = WebSocket::from_upgraded(stream, &[], conn);

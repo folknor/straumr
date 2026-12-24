@@ -122,8 +122,7 @@ fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
     use std::io::Write;
     let closed = ClosedPort::new();
     let (address, task) = tunnel(closed.address(), 1);
-    let mut client = std::net::TcpStream::connect_timeout(&address, LIMIT).unwrap();
-    client.set_write_timeout(Some(LIMIT)).unwrap();
+    let mut client = straumr_test_support::Peer::connect(address, LIMIT);
     client
         .write_all(b"CONNECT localhost:0 HTTP/1.1\r\n\r\n")
         .unwrap();

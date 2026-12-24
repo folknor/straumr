@@ -636,10 +636,7 @@ mod tests {
         .unwrap();
         let peer = std::thread::spawn(move || {
             let accept = || {
-                let socket = listener.accept().unwrap().0;
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                let socket = straumr_test_support::Peer::accept(&listener, Duration::from_secs(2));
                 TlsStream::new(socket, Connection::server(&server))
             };
             assert_eq!(accept().unwrap().connection().peer_server_name(), None);

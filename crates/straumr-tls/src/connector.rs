@@ -184,6 +184,10 @@ impl<In: Transport> Connector<In> for Dialler {
 }
 /// What has no code of the system stays as it is, since ureq says two things of its own
 /// here: that the agent was shut down, and a refusal where there was no address to try.
+///
+/// On macOS the code can be `EINVAL` for a peer that resets at once: it is what the system
+/// says to `TCP_NODELAY` then, which ureq sets after the connect. A connect can fail with it
+/// for reasons of its own, so it is not made a reset here.
 fn dialled(error: Error) -> Error {
     match error {
         Error::Io(error) if error.raw_os_error().is_some() => Failure::Dial(error).into(),

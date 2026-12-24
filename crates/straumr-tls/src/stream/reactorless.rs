@@ -496,10 +496,8 @@ mod tests {
     fn cancelled_wait_releases_the_descriptor() {
         use std::io::Read;
         use std::os::unix::net::UnixStream;
-        let (device, mut peer) = UnixStream::pair().unwrap();
-        // Before the worker can close the other end: macOS refuses every option
-        // of a socket whose peer is gone.
-        peer.set_read_timeout(Some(LONG)).unwrap();
+        let (device, peer) = UnixStream::pair().unwrap();
+        let mut peer = straumr_test_support::Peer::new(peer, LONG);
         let readiness = crate::tls::Readiness::new(device.into());
         let worker = Worker::new().unwrap();
         {

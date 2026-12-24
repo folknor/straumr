@@ -111,16 +111,26 @@ where
 /// A linger time of zero, which resets, is no wait and stays.
 pub(crate) fn no_linger(socket: &socket2::SockRef<'_>) -> io::Result<()> {
     if socket.linger()?.is_some_and(|time| !time.is_zero()) {
-        socket.set_linger(None)?;
+        linger(socket, None)?;
     }
     Ok(())
+}
+
+/// One that macOS refuses because the connection is over is no failure: nothing is
+/// left to wait for or to reset, and the next read says how it ended.
+fn linger(socket: &socket2::SockRef<'_>, time: Option<Duration>) -> io::Result<()> {
+    #[expect(clippy::disallowed_methods, reason = "a refusal is dealt with here")]
+    match socket.set_linger(time) {
+        Err(error) if crate::refused_as_over(&error) => Ok(()),
+        result => result,
+    }
 }
 
 /// A connected socket for [`serve_connection`](super::serve_connection), here
 /// or in `web`. It is non-blocking in here, and so is every clone of it: leave
 /// the mode alone until [`into_inner`](Self::into_inner). A TCP linger time
-/// other than zero is turned off for good. Shutting a clone down ends whatever
-/// the driver waits for.
+/// other than zero is turned off for good, except on macOS if the connection is
+/// over already. Shutting a clone down ends whatever the driver waits for.
 #[derive(Debug)]
 pub struct Socket<S = TcpStream>(S);
 
@@ -331,7 +341,7 @@ impl Endpoint {
     /// End the connection with a reset when it is closed.
     #[cfg(feature = "stub")]
     pub(crate) fn reset_on_close(&self) -> io::Result<()> {
-        each!(self, s => socket2::SockRef::from(s).set_linger(Some(Duration::ZERO)))
+        each!(self, s => linger(&s.into(), Some(Duration::ZERO)))
     }
     pub(super) fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()> {
         each!(self, s => s.set_nonblocking(true))?;
@@ -386,8 +396,8 @@ impl Source {
         match self {
             Self::Tcp(listener, security) => listener.accept().map(|(s, peer)| {
                 // It came with the listener's setting, perhaps before this
-                // server had the listener. This fails for a connection that
-                // is lost already, which is no failure of the listener.
+                // server had the listener. Whatever goes wrong with one
+                // connection is no failure of the listener.
                 drop(no_linger(&(&s).into()));
                 (
                     Endpoint::Tcp(Arc::new(s), security.clone()),
@@ -435,6 +445,7 @@ pub(crate) fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStrea
             "unexpected peer on TCP wake socket",
         ));
     }
+    #[expect(clippy::disallowed_methods, reason = "both ends are held here")]
     writer.set_nodelay(true)?;
     reader.set_nonblocking(true)?;
     writer.set_nonblocking(true)?;
@@ -526,7 +537,11 @@ mod tests {
         let (_peer, socket) = pair();
         let mut socket = socket.into_inner().unwrap();
         let short = Duration::from_millis(30);
-        socket.set_read_timeout(Some(short)).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the peer is held here, and it is about the calls of the system"
+        )]
+        socket.set_read_timeout(Some(short)).unwrap(); // held-peer
         let start = Instant::now();
         assert!(socket.read(&mut [0; 8]).is_err());
         assert!(start.elapsed() >= short / 2, "it did not wait");
@@ -538,6 +553,7 @@ mod tests {
         let socket = socket.into_inner().unwrap();
         for (set, kept) in [(5, None), (0, Some(Duration::ZERO))] {
             let set = Some(Duration::from_secs(set));
+            #[expect(clippy::disallowed_methods, reason = "the peer is held here")]
             socket2::SockRef::from(&socket).set_linger(set).unwrap();
             let clone = Socket::new(socket.try_clone().unwrap()).unwrap();
             let linger = socket2::SockRef::from(clone.get_ref()).linger().unwrap();
@@ -546,6 +562,7 @@ mod tests {
 
         // Also one that was connected before the listener got here.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        #[expect(clippy::disallowed_methods, reason = "a listener has no peer")]
         socket2::SockRef::from(&listener)
             .set_linger(Some(Duration::from_secs(5)))
             .unwrap();
@@ -556,6 +573,33 @@ mod tests {
         let (socket, _) = source.accept().unwrap();
         let linger = each!(&socket, s => socket2::SockRef::from(s).linger()).unwrap();
         assert_eq!(linger, None);
+    }
+
+    /// macOS takes no option of it any more. The driver finds the end all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_that_is_over_is_set_up_without_a_failure() {
+        let (peer, socket) = pair();
+        let socket = socket.into_inner().unwrap();
+        linger(&(&socket).into(), Some(Duration::from_secs(5))).unwrap();
+        drop(peer);
+        // Once the peer's end is here, this shuts the other direction as well.
+        assert_eq!((&socket).read(&mut [0]).unwrap(), 0);
+        socket.shutdown(Shutdown::Write).unwrap();
+        let mut socket = Socket::new(socket).unwrap();
+        let limit = Duration::from_secs(5);
+        // Or macOS has refused nothing, and this shows nothing there.
+        let lingers = socket2::SockRef::from(socket.get_ref()).linger().unwrap();
+        assert_eq!(lingers.is_some(), cfg!(target_vendor = "apple"));
+        assert_eq!(socket.read_within(&mut [0], limit, limit).unwrap(), 0);
+        let tcp = crate::TcpOptions {
+            keepalive: Some(limit),
+            user_timeout_floor: Some(limit),
+        };
+        let endpoint = Endpoint::Tcp(Arc::new(socket.0), Security::Plain);
+        endpoint.setup(tcp, limit).unwrap();
+        #[cfg(feature = "stub")]
+        endpoint.reset_on_close().unwrap();
     }
 
     /// Also of a writer whose peer has closed its own side, and takes nothing.

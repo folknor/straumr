@@ -1,11 +1,13 @@
-//! Host dependencies, filesystem isolation, closed ports and a clock moved by
-//! hand for workspace tests.
+//! Host dependencies, filesystem isolation, connected peers, closed ports and a
+//! clock moved by hand for workspace tests.
 #![forbid(unsafe_code)]
 
 mod clock;
 mod net;
+mod peer;
 pub use clock::HandClock;
 pub use net::ClosedPort;
+pub use peer::Peer;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -133,31 +133,6 @@ Tests and tools, which are not in the published packages except for the first:
 Dependencies such as `rustix`, `socket2`, `tokio`, `windows-sys` and Boa have unsafe
 code of their own, which is not listed here.
 
-### No test may set a socket option while the peer can already be gone
-
-**Decided 2026-12-23: this race is to go systematically, not test by test.**
-
-macOS answers EINVAL to every `setsockopt` on a socket that is shut in both
-directions, and closing one end of a `UnixStream` does that to the other. So
-`set_read_timeout(..).unwrap()` on one end fails if a thread or a client has closed
-the other end by then. Linux does not mind, so nothing here shows it: it fails now
-and then in the macOS workflow. It made a run for 0.0.1 fail in straumr-tls
-(`cancelled_wait_releases_the_descriptor`), and a test of straumr-http
-(`unix_socket_carries_host_and_keeps_deadlines`) had it too. Both are fixed in
-efe4ad1. The other tests were searched by reading only.
-
-- [ ] One way for tests to get a socket: a function in `straumr-test-support` that
-  gives a connected pair, or an accepted connection, with its timeouts set before
-  anybody else has the other end.
-- [ ] Move the tests of all crates to it, those over TCP included.
-- [ ] A text rule in `brokkr.toml` that refuses `set_read_timeout`,
-  `set_write_timeout` and the like in tests outside that function, so that it cannot
-  come back.
-- [ ] Look at the published code for the same: wherever it sets an option on a socket
-  that is already connected, a peer that has gone must not turn into a wrong error.
-  The blocking server is said to handle it already.
-- [ ] Rejected already: ignoring EINVAL in the tests, which would hide real faults.
-
 ### In `bz`
 
 - straumr#16: proxies for FTP alone in desktop settings, which would be a new feature.

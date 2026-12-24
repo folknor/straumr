@@ -2,10 +2,11 @@
 #![cfg(feature = "system-trust")]
 use std::{
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use straumr_test_support::Peer;
 use straumr_tls::{
     SystemTrust, TlsStream,
     tls::{
@@ -14,6 +15,8 @@ use straumr_tls::{
     },
     x509::{Certificate, Time, Validity},
 };
+
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// A server for one connection, with a fresh self-signed certificate.
 fn serve() -> (u16, Vec<u8>, thread::JoinHandle<()>) {
@@ -42,7 +45,7 @@ fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind((address, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let peer = thread::spawn(move || {
-        let socket = timed(listener.accept().unwrap().0);
+        let socket = Peer::accept(&listener, LIMIT);
         // The client may refuse.
         let Ok(mut tls) = TlsStream::new(socket, Connection::server(&config)) else {
             return;
@@ -60,12 +63,6 @@ fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
         tls.close().unwrap();
     });
     (port, der, peer)
-}
-fn timed(socket: TcpStream) -> TcpStream {
-    let limit = Some(Duration::from_secs(60));
-    socket.set_read_timeout(limit).unwrap();
-    socket.set_write_timeout(limit).unwrap();
-    socket
 }
 fn reason(e: &io::Error) -> &Error {
     e.get_ref()
@@ -102,7 +99,7 @@ fn system_handshakes() {
                 config = config.dangerously_accept_invalid_hostnames();
             }
             let config = config.build().unwrap();
-            let socket = timed(TcpStream::connect(("127.0.0.1", port)).unwrap());
+            let socket = Peer::connect(("127.0.0.1", port), LIMIT);
             match TlsStream::new(socket, Connection::client(&config).unwrap()) {
                 Ok(mut tls) => {
                     assert_eq!(refusal, None);

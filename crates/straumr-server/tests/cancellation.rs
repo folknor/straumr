@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use straumr_server::{
     BodyError, Cancelled, FailureCause, ListenerEvent, PeerError, Phase, Response, blocking::*,
 };
+use straumr_test_support::Peer;
 
 const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx";
 const TIME: Duration = Duration::from_secs(3);
@@ -26,11 +27,8 @@ fn server() -> Server {
     .unwrap()
 }
 
-fn client(s: &Server) -> TcpStream {
-    let c = TcpStream::connect(s.local_addr().unwrap()).unwrap();
-    c.set_read_timeout(Some(TIME)).unwrap();
-    c.set_write_timeout(Some(TIME)).unwrap();
-    c
+fn client(s: &Server) -> Peer {
+    Peer::connect(s.local_addr().unwrap(), TIME)
 }
 
 struct Permit(Arc<AtomicBool>);
@@ -100,7 +98,11 @@ fn exercise(end: End, claim: bool) {
     )
     .unwrap();
     let stop = s.shutdown_handle();
-    let mut c = client(&s);
+    let mut c = if end == End::Reset {
+        Peer::connect_to_reset(s.local_addr().unwrap(), TIME)
+    } else {
+        client(&s)
+    };
     let (event, events) = mpsc::sync_channel(4);
     let s = s.with_events(event);
     let queue = Arc::new(Mutex::new(None::<Job>));
@@ -136,13 +138,7 @@ fn exercise(end: End, claim: bool) {
     match end {
         End::Abort => stop.abort(),
         End::Deadline => {}
-        End::Reset => {
-            // Without lingering, a close resets the connection.
-            socket2::SockRef::from(&c)
-                .set_linger(Some(Duration::ZERO))
-                .unwrap();
-            drop(c);
-        }
+        End::Reset => drop(c),
         End::Reply => {
             claimed.as_ref().unwrap().1.send(()).unwrap();
             let mut out = Vec::new();

@@ -418,10 +418,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
-            let socket = listener.accept().unwrap().0;
-            socket
-                .set_read_timeout(Some(Duration::from_secs(30)))
-                .unwrap();
+            let socket = straumr_test_support::Peer::accept(&listener, Duration::from_secs(30));
             straumr_tls::TlsStream::new(socket, Connection::server(&server)).map(|_| ())
         });
         let client = futures_lite::future::block_on(futures_lite::future::or(

@@ -7,9 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-straumr-time.workspace = true
-
-[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+straumr-time = { workspace = true, features = ["socket"] }
 socket2.workspace = true
 
 [lints]

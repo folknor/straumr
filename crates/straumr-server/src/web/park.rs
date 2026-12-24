@@ -849,6 +849,7 @@ mod tests {
         net::{TcpListener, TcpStream},
         sync::mpsc,
     };
+    use straumr_test_support::Peer;
 
     /// A poller that goes wrong fails the test, and does not hold it up.
     const LIMIT: Duration = Duration::from_secs(5);
@@ -866,9 +867,9 @@ mod tests {
             end: Some(end),
         }
     }
-    fn pair() -> (TcpStream, Endpoint) {
+    fn pair() -> (Peer, Endpoint) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = Peer::connect(listener.local_addr().unwrap(), LIMIT);
         let (server, _) = listener.accept().unwrap();
         server.set_nonblocking(true).unwrap();
         (
@@ -917,7 +918,6 @@ mod tests {
                 // A full socket is not reported for its unread input, nor for
                 // the end of it.
                 client.shutdown(std::net::Shutdown::Write).unwrap();
-                client.set_read_timeout(Some(LIMIT)).unwrap();
                 fill(tcp(&socket));
                 let end = Instant::now() + LIMIT;
                 sys.add(&socket, 10, Interest::Room).unwrap();
@@ -1303,7 +1303,6 @@ mod tests {
             }
             sys.delete(&socket, 7, Interest::Input);
             drop(socket);
-            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
             waiting.join().unwrap().unwrap();
         });

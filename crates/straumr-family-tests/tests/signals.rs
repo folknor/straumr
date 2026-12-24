@@ -78,8 +78,11 @@ fn under_signals<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
 fn silent() -> (TcpStream, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    socket.set_read_timeout(Some(TIMEOUT)).unwrap();
-    socket.set_write_timeout(Some(TIMEOUT)).unwrap();
+    // A bare socket, to see what the system does with it.
+    #[expect(clippy::disallowed_methods, reason = "nobody has accepted it yet")]
+    socket.set_read_timeout(Some(TIMEOUT)).unwrap(); // held-peer
+    #[expect(clippy::disallowed_methods, reason = "nobody has accepted it yet")]
+    socket.set_write_timeout(Some(TIMEOUT)).unwrap(); // held-peer
     (socket, listener)
 }
 

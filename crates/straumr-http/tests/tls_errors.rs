@@ -2,12 +2,13 @@
 #![cfg(all(feature = "high-level-client", feature = "blocking"))]
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     sync::Arc,
     thread,
     time::Duration,
 };
 use straumr_http::*;
+use straumr_test_support::Peer;
 use straumr_tls::{
     tls::{
         ClientAuth, ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity,
@@ -28,14 +29,11 @@ fn identity() -> (Identity, RootCertStore) {
     roots.add_der(chain[0].clone()).unwrap();
     (Identity::new(chain, SigningKey::Ecdsa(key)).unwrap(), roots)
 }
-fn serve(f: impl FnOnce(TcpStream) + Send + 'static) -> (SocketAddr, thread::JoinHandle<()>) {
+fn serve(f: impl FnOnce(Peer) + Send + 'static) -> (SocketAddr, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
-        let socket = listener.accept().unwrap().0;
-        let limit = Some(Duration::from_secs(10));
-        socket.set_read_timeout(limit).unwrap();
-        f(socket);
+        f(Peer::accept(&listener, Duration::from_secs(10)));
     });
     (address, peer)
 }

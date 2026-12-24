@@ -38,6 +38,7 @@ use straumr_server::{
     stub::{self, Rule, Stub},
     web::{self, App, ContextInfo, Reply, runtime},
 };
+use straumr_test_support::Peer;
 
 const WATCHDOG: Duration = Duration::from_secs(10);
 /// The budget that runs out in a row about running out.
@@ -1168,16 +1169,18 @@ impl tokio::io::AsyncWrite for ByByte {
 /// The same peer on a socket. A driver that gave up may reset it.
 fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u8> {
     let ahead = queued.then(|| {
-        let mut ahead = TcpStream::connect(addr).unwrap();
-        ahead.set_read_timeout(Some(WATCHDOG)).unwrap();
+        let mut ahead = Peer::connect(addr, WATCHDOG);
         ahead.write_all(b"POST /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n")
             .unwrap();
         // Its own head is done with once this arrives.
         ahead.read_exact(&mut [0; CONTINUE.len()]).unwrap();
         ahead
     });
-    let mut peer = TcpStream::connect(addr).unwrap();
-    peer.set_read_timeout(Some(WATCHDOG)).unwrap();
+    let mut peer = if matches!(end, End::Reset) {
+        Peer::connect_to_reset(addr, WATCHDOG)
+    } else {
+        Peer::connect(addr, WATCHDOG)
+    };
     let mut out = Vec::new();
     for (i, segment) in segments.iter().enumerate() {
         while i > 0 && !out.ends_with(CONTINUE) {
@@ -1205,12 +1208,7 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u
     match end {
         End::Eof => peer.shutdown(Shutdown::Write).unwrap(),
         End::Stall(_) => {}
-        End::Reset => {
-            socket2::SockRef::from(&peer)
-                .set_linger(Some(Duration::ZERO))
-                .unwrap();
-            return out;
-        }
+        End::Reset => return out,
     }
     if let Err(error) = peer.read_to_end(&mut out) {
         assert_eq!(error.kind(), ErrorKind::ConnectionReset);

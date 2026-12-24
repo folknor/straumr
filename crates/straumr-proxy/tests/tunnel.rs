@@ -3,7 +3,7 @@ mod support;
 use futures_lite::{AsyncReadExt, AsyncWriteExt, future::block_on};
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
@@ -17,7 +17,7 @@ use straumr_proxy::{
     ConnectError, ConnectStep, DialError, DialStep, DialTarget, Error, Proxy, ProxyConnector,
     ProxyTlsFault, Resolver, Route, RouteTaken, SocksReply, Target, TimeLimit, TlsPolicy,
 };
-use straumr_test_support::{ClosedPort, HandClock};
+use straumr_test_support::{ClosedPort, HandClock, Peer};
 use support::*;
 
 fn resolver(routes: &[&str]) -> Resolver {
@@ -101,12 +101,12 @@ impl<T, F: Future<Output = Result<T, ConnectError>>> Attempt<F> {
 }
 /// Takes what `hear` reads from each connection, and then says nothing more until
 /// the client goes. It counts those it has heard out.
-fn silent_after(hear: impl Fn(&mut TcpStream) + Send + Sync + 'static) -> (SocketAddr, Asked) {
+fn silent_after(hear: impl Fn(&mut Peer) + Send + Sync + 'static) -> (SocketAddr, Asked) {
     let asked = Asked::default();
     let count = Arc::clone(&asked);
     let addr = serve(move |mut s| {
         // Real time has no say in when it ends.
-        s.set_read_timeout(None).unwrap();
+        s.set_read_timeout(None);
         hear(&mut s);
         count.fetch_add(1, SeqCst);
         drop(std::io::copy(&mut s, &mut std::io::sink()));
@@ -114,17 +114,17 @@ fn silent_after(hear: impl Fn(&mut TcpStream) + Send + Sync + 'static) -> (Socke
     (addr, asked)
 }
 type Asked = Arc<AtomicUsize>;
-fn whole_head(s: &mut TcpStream) {
+fn whole_head(s: &mut Peer) {
     assert!(head(s).ends_with(b"\r\n\r\n"));
 }
 /// The record with the ClientHello.
-fn client_hello(s: &mut TcpStream) {
+fn client_hello(s: &mut Peer) {
     let mut header = [0; 5];
     s.read_exact(&mut header).unwrap();
     let length = u16::from_be_bytes([header[3], header[4]]);
     s.read_exact(&mut vec![0; length.into()]).unwrap();
 }
-fn socks_greeting(s: &mut TcpStream) {
+fn socks_greeting(s: &mut Peer) {
     let mut greeting = [0; 2];
     s.read_exact(&mut greeting).unwrap();
     s.read_exact(&mut vec![0; greeting[1].into()]).unwrap();
@@ -615,7 +615,7 @@ fn timeouts() {
         );
         assert!(expected, "{e:?}");
     };
-    type Hear = fn(&mut TcpStream);
+    type Hear = fn(&mut Peer);
     for (scheme, hear, expected) in [
         ("http", whole_head as Hear, ConnectStep::Handshake),
         ("socks5h", socks_greeting, ConnectStep::Handshake),
@@ -786,7 +786,7 @@ fn an_answer_that_comes_too_late_is_not_followed_up() {
     let asked = Asked::default();
     let greeted = Arc::clone(&asked);
     let addr = serve(move |mut s| {
-        s.set_read_timeout(None).unwrap();
+        s.set_read_timeout(None);
         socks_greeting(&mut s);
         greeted.fetch_add(1, SeqCst);
         late.lock().unwrap().recv().unwrap();

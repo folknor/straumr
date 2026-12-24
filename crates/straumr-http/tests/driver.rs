@@ -1,7 +1,7 @@
 #![cfg(all(feature = "high-level-client", feature = "blocking"))]
 use std::{
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -11,20 +11,21 @@ use std::{
 };
 use straumr_http::*;
 use straumr_http_core::h2;
+use straumr_test_support::Peer;
 
 const T: Duration = Duration::from_millis(70);
+/// Of one read and one write of a server here.
+const LIMIT: Duration = Duration::from_secs(3);
 fn setup() -> Config {
     Config {
         total_timeout: Duration::from_secs(3),
         ..Config::default()
     }
 }
-fn accept(listener: &TcpListener) -> TcpStream {
-    let (s, _) = listener.accept().unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    s
+fn accept(listener: &TcpListener) -> Peer {
+    Peer::accept(listener, LIMIT)
 }
-fn head(s: &mut TcpStream) -> String {
+fn head(s: &mut Peer) -> String {
     let mut buf = Vec::new();
     while !buf.ends_with(b"\r\n\r\n") {
         let mut b = [0];
@@ -37,7 +38,7 @@ fn head(s: &mut TcpStream) -> String {
 /// frames unread or still on their way makes the system reset the connection,
 /// and a reset on Windows discards what the client had not read yet: the answer
 /// under test.
-fn until_closed(s: &mut TcpStream) {
+fn until_closed(s: &mut Peer) {
     drop(s.shutdown(std::net::Shutdown::Write));
     drop(io::copy(s, &mut io::sink()));
 }
@@ -47,7 +48,7 @@ fn dialled(error: &Error) -> &socket::DialError {
         .and_then(|e| e.downcast_ref())
         .unwrap()
 }
-fn server(f: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
+fn server(f: impl FnOnce(Peer) + Send + 'static) -> (String, thread::JoinHandle<()>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", l.local_addr().unwrap());
     (url, thread::spawn(move || f(accept(&l))))
@@ -56,7 +57,7 @@ fn server(f: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHa
     clippy::unwrap_in_result,
     reason = "A malformed fixture request or a panicked peer must fail the test independently of the HTTP result"
 )]
-fn exchange(cfg: Config, serve: impl FnOnce(&mut TcpStream) + Send + 'static) -> Result<Vec<u8>> {
+fn exchange(cfg: Config, serve: impl FnOnce(&mut Peer) + Send + 'static) -> Result<Vec<u8>> {
     let (url, t) = server(move |mut s| {
         head(&mut s);
         serve(&mut s);
@@ -202,10 +203,10 @@ fn late_h1_peer() -> (String, thread::JoinHandle<()>) {
         assert!(head(&mut s).contains("expect: 100-continue"));
         // Nothing but the peer's word releases the upload.
         thread::sleep(T);
-        s.set_nonblocking(true).unwrap();
+        s.set_read_timeout(Some(Duration::ZERO));
         let early = s.read(&mut [0]).map_err(|e| e.kind());
         assert_eq!(early, Err(io::ErrorKind::WouldBlock));
-        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(LIMIT));
         s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
         let mut body = [0; 4];
         s.read_exact(&mut body).unwrap();
@@ -943,7 +944,7 @@ fn debug_output_has_header_names_and_no_values() {
 }
 /// Reads until the client has had enough. A peer that hung up after a while
 /// could be found gone before the timeout under test is judged.
-fn hold(s: &mut TcpStream) {
+fn hold(s: &mut Peer) {
     drop(io::copy(s, &mut io::sink()));
 }
 #[test]
@@ -1108,14 +1109,14 @@ fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
     data.extend_from_slice(bytes);
     data
 }
-fn read_frame(s: &mut TcpStream) -> (u8, Vec<u8>) {
+fn read_frame(s: &mut Peer) -> (u8, Vec<u8>) {
     let mut h = [0; 9];
     s.read_exact(&mut h).unwrap();
     let mut b = vec![0; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
     s.read_exact(&mut b).unwrap();
     (h[3], b)
 }
-fn h2_peer(f: impl FnOnce(&mut TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
+fn h2_peer(f: impl FnOnce(&mut Peer) + Send + 'static) -> (String, thread::JoinHandle<()>) {
     server(move |mut s| {
         let mut preface = [0; 24];
         s.read_exact(&mut preface).unwrap();
@@ -1428,7 +1429,6 @@ fn driver_pool_expiry_and_unread_drop() {
 fn driver_reuses_the_only_connection_as_soon_as_a_response_ends() {
     const ROUNDS: usize = 500;
     let (url, t) = server(|mut s| {
-        s.set_nodelay(true).unwrap();
         for _ in 0..ROUNDS {
             head(&mut s);
             s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
@@ -2682,15 +2682,13 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     let scratch = straumr_test_support::Scratch::new("driver-unix");
     let path = scratch.path().join("s.sock");
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    // The client's time passes only once its request is here. It could hang up
-    // before the accept otherwise, and macOS then refuses the read timeout.
+    // The client's time passes only once its request is here.
     let clock = Manual::new();
     let hand = Arc::<Manual>::clone(&clock);
     let serve = thread::spawn(move || {
         let mut heads = Vec::new();
         for answer in [true, false] {
-            let (mut s, _) = l.accept().unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut s = Peer::new(l.accept().unwrap().0, LIMIT);
             let mut buf = Vec::new();
             while !buf.ends_with(b"\r\n\r\n") {
                 let mut b = [0];
@@ -2831,8 +2829,7 @@ fn unix_socket_on_tokio() {
     let path = scratch.path().join("s.sock");
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let serve = thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut s = Peer::new(l.accept().unwrap().0, LIMIT);
         let mut buf = Vec::new();
         while !buf.ends_with(b"\r\n\r\n") {
             let mut b = [0];
@@ -2868,7 +2865,7 @@ fn buffered_helpers_have_a_separate_limit() {
         },
         ..setup()
     };
-    let reply = |s: &mut TcpStream| {
+    let reply = |s: &mut Peer| {
         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
             .unwrap();
     };

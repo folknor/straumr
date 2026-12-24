@@ -3,7 +3,7 @@
 use futures_lite::AsyncReadExt as _;
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::{Shutdown, TcpStream},
+    net::{Shutdown, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex, mpsc as std_mpsc},
     task::{Context, Poll},
@@ -14,6 +14,7 @@ use straumr_server::{
     Response,
     web::{self, App, Config, ContextInfo, OnDisconnect, Reply, Request, runtime},
 };
+use straumr_test_support::Peer;
 use tokio::sync::{mpsc, oneshot};
 
 const LONG: Duration = Duration::from_secs(10);
@@ -50,15 +51,19 @@ enum End {
 }
 const ENDS: [End; 3] = [End::Fin, End::Reset, End::BufferedFin];
 impl End {
+    /// A client that will [meet](Self::meet) this end.
+    fn connect(self, addr: SocketAddr) -> Peer {
+        match self {
+            Self::Reset => Peer::connect_to_reset(addr, LONG),
+            Self::Fin | Self::BufferedFin => Peer::connect(addr, LONG),
+        }
+    }
     /// The connection may be over before all of it is out.
-    fn meet(self, mut peer: TcpStream) -> TcpStream {
+    fn meet(self, mut peer: Peer) -> Peer {
         match self {
             Self::Fin => peer.shutdown(Shutdown::Write).unwrap(),
             Self::Reset => {
-                // Without lingering, a close resets the connection.
-                let socket = socket2::SockRef::from(&peer);
-                socket.set_linger(Some(Duration::ZERO)).unwrap();
-                let other = TcpStream::connect(peer.peer_addr().unwrap()).unwrap();
+                let other = Peer::connect(peer.peer_addr().unwrap(), LONG);
                 drop(peer);
                 return other;
             }
@@ -81,7 +86,7 @@ fn config(on_disconnect: OnDisconnect) -> Config {
 }
 
 struct Running {
-    addr: std::net::SocketAddr,
+    addr: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
     events: std_mpsc::Receiver<ListenerEvent>,
     thread: Option<std::thread::JoinHandle<io::Result<()>>>,
@@ -115,11 +120,8 @@ impl Running {
             thread: Some(thread),
         }
     }
-    fn connect(&self) -> TcpStream {
-        let peer = TcpStream::connect(self.addr).unwrap();
-        peer.set_read_timeout(Some(LONG)).unwrap();
-        peer.set_write_timeout(Some(LONG)).unwrap();
-        peer
+    fn connect(&self) -> Peer {
+        Peer::connect(self.addr, LONG)
     }
     /// The one failure so far is that the client has left.
     fn left(&self, phase: Phase, end: End) {
@@ -147,7 +149,7 @@ impl Drop for Running {
     }
 }
 
-fn head(peer: &mut TcpStream) -> String {
+fn head(peer: &mut Peer) -> String {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -156,7 +158,7 @@ fn head(peer: &mut TcpStream) -> String {
     }
     String::from_utf8(head).unwrap()
 }
-fn rest(peer: &mut TcpStream) -> String {
+fn rest(peer: &mut Peer) -> String {
     let mut out = Vec::new();
     peer.read_to_end(&mut out).unwrap();
     String::from_utf8(out).unwrap()
@@ -196,7 +198,7 @@ fn a_quiet_source_is_dropped_when_the_client_leaves() {
             let mut config = config(mode);
             config.silence = Duration::MAX;
             let server = Running::start(app, config);
-            let mut peer = server.connect();
+            let mut peer = end.connect(server.addr);
             peer.write_all(GET).unwrap();
             assert!(head(&mut peer).starts_with("HTTP/1.1 200"));
             let _peer = end.meet(peer);
@@ -330,7 +332,7 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
                 });
             }
             let server = Running::start(app, config(OnDisconnect::EndRequest));
-            let mut peer = server.connect();
+            let mut peer = end.connect(server.addr);
             peer.write_all(request).unwrap();
             entered.recv_timeout(LONG).unwrap();
             let _peer = end.meet(peer);
@@ -461,7 +463,7 @@ fn the_blocking_drivers_drop_a_quiet_source_as_well() {
             config.silence = Duration::MAX;
             let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = socket.local_addr().unwrap();
-            let mut peer = TcpStream::connect(addr).unwrap();
+            let mut peer = end.connect(addr);
             let (stop, serving) = if listener {
                 let mut server = web::blocking::Server::new(app).tcp(socket);
                 server.config = config;
@@ -501,7 +503,7 @@ fn the_blocking_server_keeps_a_pipelined_upload() {
         Ok::<_, straumr_server::BodyError>(Response::new(FinalStatus::OK).body(body))
     });
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = TcpStream::connect(socket.local_addr().unwrap()).unwrap();
+    let mut peer = Peer::connect(socket.local_addr().unwrap(), LONG);
     let mut server = web::blocking::Server::new(app).tcp(socket);
     server.config = config(OnDisconnect::EndReply);
     let stop = server.shutdown_handle();
@@ -717,8 +719,7 @@ fn a_client_that_leaves_tls_has_left() {
                 });
             })
         };
-        let tcp = TcpStream::connect(addr).unwrap();
-        tcp.set_read_timeout(Some(LONG)).unwrap();
+        let tcp = Peer::connect(addr, LONG);
         let below = tcp.try_clone().unwrap();
         let mut peer = TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap();
         peer.write_all(GET).unwrap();

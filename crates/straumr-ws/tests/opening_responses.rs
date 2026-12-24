@@ -460,16 +460,17 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
-        stream.set_read_timeout(None).unwrap();
+        #[expect(clippy::disallowed_methods, reason = "the peer is held here")]
         stream
             .set_write_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+            .unwrap(); // held-peer
         let observer = stream.try_clone().unwrap();
         // Somebody else changes one while the opening waits.
         let changed = Some(Duration::from_secs(5));
         let peer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            observer.set_read_timeout(changed).unwrap();
+            #[expect(clippy::disallowed_methods, reason = "this thread has both ends")]
+            observer.set_read_timeout(changed).unwrap(); // held-peer
             let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
             peer.write_all(if accepting { request } else { REFUSAL })
                 .unwrap();

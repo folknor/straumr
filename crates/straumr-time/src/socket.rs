@@ -1,6 +1,7 @@
 use crate::{Deadline, MAX_WAIT, Waits, Watch, over, waits::PACE};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
     net::sockopt::{set_socket_linger, socket_linger},
 };
 #[cfg(unix)]
@@ -87,10 +88,17 @@ family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
 /// A socket that lingers makes whoever closes it wait, and Winsock does not close a
 /// non-blocking one at all then. A linger time of zero, which resets, is no wait.
 fn no_linger(socket: &TcpStream) -> io::Result<()> {
-    if socket_linger(socket)?.is_some_and(|time| !time.is_zero()) {
-        set_socket_linger(socket, None)?;
+    if socket_linger(socket)?.is_none_or(|time| time.is_zero()) {
+        return Ok(());
     }
-    Ok(())
+    #[expect(clippy::disallowed_methods, reason = "a refusal is dealt with here")]
+    match set_socket_linger(socket, None) {
+        // macOS says this to every option of a socket that is shut in both directions,
+        // which a reset by the peer does too. What came before that can still be read,
+        // and the next call says how the connection ended.
+        Err(Errno::INVAL) if cfg!(target_vendor = "apple") => Ok(()),
+        result => Ok(result?),
+    }
 }
 
 /// A connected socket for blocking code, whose timeouts hold.
@@ -135,9 +143,9 @@ fn no_linger(socket: &TcpStream) -> io::Result<()> {
 /// shut it down, which ends a call that waits. If this is dropped, clones that are left
 /// stay non-blocking.
 ///
-/// A TCP linger time other than zero is turned off for good. `SO_RCVLOWAT` has to be 1,
-/// as it is unless somebody sets it: a wait for input goes by it, even if less was asked
-/// for.
+/// A TCP linger time other than zero is turned off for good, except on macOS if the
+/// connection is over already. `SO_RCVLOWAT` has to be 1, as it is unless somebody sets
+/// it: a wait for input goes by it, even if less was asked for.
 pub struct TimedSocket<S = TcpStream> {
     /// Shared only for as long as an exchange waits.
     socket: Arc<S>,
@@ -819,8 +827,11 @@ mod tests {
         let (near, _far) = pair();
         let socket = near.into_inner().unwrap();
         let [read, write] = [Some(MS * 40), Some(MS * 80)];
-        socket.set_read_timeout(read).unwrap();
-        socket.set_write_timeout(write).unwrap();
+        #[expect(clippy::disallowed_methods, reason = "the peer is held here")]
+        socket.set_read_timeout(read).unwrap(); // held-peer
+        #[expect(clippy::disallowed_methods, reason = "the peer is held here")]
+        socket.set_write_timeout(write).unwrap(); // held-peer
+        #[expect(clippy::disallowed_methods, reason = "the peer is held here")]
         set_socket_linger(&socket, Some(Duration::from_secs(3))).unwrap();
         let mut near = TimedSocket::new(socket).unwrap();
         assert_eq!([near.read_timeout(), near.write_timeout()], [read, write]);
@@ -832,9 +843,30 @@ mod tests {
         assert_eq!(socket.timeouts().unwrap(), [read, write]);
         assert_eq!(socket_linger(&socket).unwrap(), None);
         // It is a reset, which waits for nobody.
+        #[expect(clippy::disallowed_methods, reason = "the peer is held here")]
         set_socket_linger(&socket, Some(Duration::ZERO)).unwrap();
         let near = TimedSocket::new(socket).unwrap();
         assert_eq!(socket_linger(near.get_ref()).unwrap(), Some(Duration::ZERO));
+    }
+
+    /// macOS takes no option of it any more.
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_that_is_over_is_taken() {
+        let (near, far) = pair();
+        let socket = near.into_inner().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "the peer is held here")]
+        set_socket_linger(&socket, Some(Duration::from_secs(3))).unwrap();
+        drop(far);
+        // Once the peer's end is here, this shuts the other direction as well.
+        assert_eq!((&socket).read(&mut [0]).unwrap(), 0);
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut near = TimedSocket::new(socket).unwrap();
+        // Or macOS has refused nothing, and this shows nothing there.
+        let lingers = socket_linger(near.get_ref()).unwrap().is_some();
+        assert_eq!(lingers, cfg!(target_vendor = "apple"));
+        near.set_read_timeout(Some(MS * 5000));
+        assert_eq!(near.read(&mut [0]).unwrap(), 0);
     }
 
     #[cfg(unix)]

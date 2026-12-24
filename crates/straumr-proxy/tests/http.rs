@@ -247,10 +247,7 @@ async fn the_tokio_client() {
 /// origin, or one inside the other.
 mod whose_tls {
     use super::*;
-    use std::{
-        io::{self, Read, Write},
-        net::TcpStream,
-    };
+    use std::io::{self, Read, Write};
     use straumr_http::{ErrorKind, TlsPeer};
     use straumr_proxy::{
         Error, Exchange, LoginError, LoginProvider, LoginScheme, Proxy, ProxyTlsFault,
@@ -269,7 +266,7 @@ mod whose_tls {
         /// It hangs up without a `close_notify`.
         Cut,
     }
-    fn break_off(socket: &mut TcpStream, end: End) {
+    fn break_off(socket: &mut straumr_test_support::Peer, end: End) {
         if end == End::Garbage {
             let record = [&[23, 3, 3, 0, 32][..], &[0; 32]].concat();
             drop(socket.write_all(&record));
@@ -511,7 +508,7 @@ mod clocks {
     fn silent(clock: &Arc<HandClock>, time: Duration) -> std::net::SocketAddr {
         let clock = Arc::clone(clock);
         serve(move |mut s| {
-            s.set_read_timeout(None).unwrap();
+            s.set_read_timeout(None);
             assert!(head(&mut s).ends_with(b"\r\n\r\n"));
             clock.advance(time);
             drop(std::io::copy(&mut s, &mut std::io::sink()));

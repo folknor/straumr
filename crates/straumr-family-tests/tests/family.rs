@@ -1,6 +1,6 @@
 use std::{
     io::{self, BufRead, BufReader, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -12,6 +12,7 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, Reply},
 };
+use straumr_test_support::Peer;
 use straumr_tls::{
     TlsConnector, TlsStream,
     tls::{self, Connection, RootCertStore},
@@ -19,7 +20,7 @@ use straumr_tls::{
 use straumr_ws as ws;
 
 mod common;
-use common::{LIMIT, accept_until, socket_timeouts, tunnel};
+use common::{LIMIT, accept_until, tunnel};
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
 
 fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
@@ -199,8 +200,7 @@ fn family_blocking_streaming() {
 #[test]
 fn family_blocking_websocket_tls() {
     let (address, roots, server) = blocking_origin();
-    let socket = TcpStream::connect(address).unwrap();
-    socket_timeouts(&socket).unwrap();
+    let socket = Peer::connect(address, LIMIT);
     let stream = TlsStream::new(socket, Connection::client(&client_tls(roots)).unwrap()).unwrap();
     let mut ws =
         ws::blocking::connect(stream, &format!("localhost:{}", address.port()), "/ws").unwrap();
@@ -629,9 +629,9 @@ fn reply_once(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
-        let mut socket = accept_until(&listener, Instant::now() + LIMIT).unwrap();
-        socket_timeouts(&socket).unwrap();
-        let mut input = BufReader::new(&socket);
+        let socket = accept_until(&listener, Instant::now() + LIMIT).unwrap();
+        let mut socket = Peer::new(socket, LIMIT);
+        let mut input = BufReader::new(&mut socket);
         let mut request = String::new();
         while !request.ends_with("\r\n\r\n") {
             assert_ne!(input.read_line(&mut request).unwrap(), 0);

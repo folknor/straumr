@@ -100,6 +100,16 @@ def main():
         if alone and (sweep not in config["lint_sweep"] or sweep.get("when", "always") != "always"):
             errors.append(f"{name} sweep: must be a lint sweep of every check")
 
+    # Clippy reads the nearest clippy.toml alone.
+    bans = read(ROOT / "clippy.toml")["disallowed-methods"]
+    for path in sorted(paths):
+        own = path.parent / "clippy.toml"
+        if own.is_file():
+            kept = read(own).get("disallowed-methods", [])
+            for ban in bans:
+                if ban not in kept:
+                    errors.append(f"{own.relative_to(ROOT)}: missing {ban['path']} of the root's")
+
     members = config.get("member_check", {})
     if members.get("when") != "always":
         errors.append("member_check: must run in every check")

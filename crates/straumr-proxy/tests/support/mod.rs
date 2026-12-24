@@ -24,6 +24,7 @@ use straumr_proxy::{
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     },
 };
+use straumr_test_support::Peer;
 
 pub const LIMIT: Duration = Duration::from_secs(20);
 
@@ -57,15 +58,14 @@ pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
 pub type Log = Arc<Mutex<Vec<Vec<u8>>>>;
 
 /// Serve every connection on its own thread.
-pub fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
+pub fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let f = Arc::new(f);
     thread::spawn(move || {
         for socket in listener.incoming().flatten() {
             let f = Arc::clone(&f);
-            socket.set_read_timeout(Some(LIMIT)).unwrap();
-            thread::spawn(move || f(socket));
+            thread::spawn(move || f(Peer::new(socket, LIMIT)));
         }
     });
     addr
@@ -104,7 +104,7 @@ pub fn until_gone(
     let (gone, heads) = mpsc::channel();
     let addr = serve(move |mut s| {
         // Only the client ends it, not the time.
-        s.set_read_timeout(None).unwrap();
+        s.set_read_timeout(None);
         let mut seen = Vec::new();
         loop {
             let mut head = Vec::new();
@@ -214,14 +214,15 @@ pub fn proxy(rules: Rules) -> (SocketAddr, Log) {
 /// The servers here listen on 127.0.0.1. Windows puts `::1` first for
 /// `localhost` and takes two seconds to find that nobody is there, more than
 /// some tests give a proxy for its answer.
-fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
+fn dial(host: &str, port: u16) -> io::Result<Peer> {
     if host == "localhost" {
-        return TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+        let up = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+        return Ok(Peer::new(up, None));
     }
     let mut last = io::ErrorKind::NotFound.into();
     for addr in (host, port).to_socket_addrs()? {
         match TcpStream::connect(addr) {
-            Ok(s) => return Ok(s),
+            Ok(up) => return Ok(Peer::new(up, None)),
             Err(e) => last = e,
         }
     }
@@ -276,7 +277,7 @@ impl Sent<'_> {
         io.flush()
     }
 }
-fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<TcpStream> {
+fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<Peer> {
     let mut sent = Sent {
         bytes: Vec::new(),
         log: Some(log),
@@ -290,11 +291,7 @@ fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<
     clippy::unwrap_in_result,
     reason = "The test peer expects the recorded handshake to be ASCII"
 )]
-fn negotiate(
-    io: &mut (impl Read + Write),
-    rules: &Rules,
-    sent: &mut Sent<'_>,
-) -> io::Result<TcpStream> {
+fn negotiate(io: &mut (impl Read + Write), rules: &Rules, sent: &mut Sent<'_>) -> io::Result<Peer> {
     let log = &mut sent.bytes;
     let refuse = || Err(io::Error::other("refused"));
     match take(io, log)? {
@@ -377,8 +374,8 @@ fn negotiate(
         }
     }
 }
-fn splice(client: TcpStream, up: TcpStream) {
-    let copy = |mut from: TcpStream, mut to: TcpStream| {
+fn splice(client: Peer, up: Peer) {
+    let copy = |mut from: Peer, mut to: Peer| {
         drop(io::copy(&mut from, &mut to));
         drop(to.shutdown(Shutdown::Write));
     };
@@ -387,10 +384,10 @@ fn splice(client: TcpStream, up: TcpStream) {
     copy(up, client);
 }
 /// One thread for both ways, since a TLS session cannot be split.
-fn relay(mut tls: TlsStream<TcpStream>, mut up: TcpStream) {
+fn relay(mut tls: TlsStream<Peer>, mut up: Peer) {
     let tick = Some(Duration::from_millis(5));
-    tls.get_mut().set_read_timeout(tick).unwrap();
-    up.set_read_timeout(tick).unwrap();
+    tls.get_mut().set_read_timeout(tick);
+    up.set_read_timeout(tick);
     let mut buf = [0; 16384];
     let idle = |e: &io::Error| {
         matches!(

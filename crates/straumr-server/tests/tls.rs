@@ -2,7 +2,7 @@
 #![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     process::Stdio,
     sync::mpsc,
     thread::{self, JoinHandle},
@@ -14,6 +14,7 @@ use straumr_server::{
     tls::{Acceptor, Identity, Info},
     web::{self, App, ContextInfo, Reply, runtime},
 };
+use straumr_test_support::Peer;
 use straumr_tls::{
     TlsStream,
     tls::{
@@ -282,18 +283,15 @@ fn only(version: straumr_tls::tls::ProtocolVersion) -> ClientPolicy {
     ClientPolicy::public().versions(&[version])
 }
 
-fn tcp(addr: SocketAddr) -> TcpStream {
-    let socket = TcpStream::connect(addr).unwrap();
-    socket.set_read_timeout(Some(TIME)).unwrap();
-    socket.set_write_timeout(Some(TIME)).unwrap();
-    socket
+fn tcp(addr: SocketAddr) -> Peer {
+    Peer::connect(addr, TIME)
 }
 
 #[expect(
     clippy::unwrap_in_result,
     reason = "Invalid fixture configuration must fail independently of the transport result"
 )]
-fn connect(addr: SocketAddr, config: ClientConfigBuilder) -> io::Result<TlsStream<TcpStream>> {
+fn connect(addr: SocketAddr, config: ClientConfigBuilder) -> io::Result<TlsStream<Peer>> {
     TlsStream::new(
         tcp(addr),
         Connection::client(&config.build().unwrap()).unwrap(),
@@ -301,7 +299,7 @@ fn connect(addr: SocketAddr, config: ClientConfigBuilder) -> io::Result<TlsStrea
 }
 
 /// One keep-alive exchange whose body ends in the negotiated version.
-fn ask(stream: &mut TlsStream<TcpStream>) -> String {
+fn ask(stream: &mut TlsStream<Peer>) -> String {
     stream.write_all(GET).unwrap();
     let mut out = String::new();
     while !out.contains("TLSv1_") || !out.ends_with(['2', '3']) {

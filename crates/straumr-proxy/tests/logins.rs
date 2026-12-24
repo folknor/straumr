@@ -3,7 +3,7 @@ mod support;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -18,6 +18,7 @@ use straumr_proxy::{
         tls::EntropySource,
     },
 };
+use straumr_test_support::Peer;
 use support::*;
 
 fn through(url: &str) -> ProxyConnector {
@@ -37,7 +38,7 @@ fn greet(s: &mut (impl Read + Write)) {
     assert_eq!(&back, b"ping");
 }
 /// After a 200 the proxy is the target: it greets, then echoes.
-fn be_target(s: &mut TcpStream) {
+fn be_target(s: &mut Peer) {
     drop(s.write_all(b"hello\n"));
     let mut buf = [0; 64];
     while let Ok(n @ 1..) = s.read(&mut buf) {
@@ -82,7 +83,7 @@ impl DigestProxy {
     fn heads(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
-    fn connection(&self, s: &mut TcpStream) {
+    fn connection(&self, s: &mut Peer) {
         loop {
             let head = String::from_utf8(head(s)).unwrap();
             if head.is_empty() {
@@ -302,7 +303,7 @@ fn ntlm_on_one_connection() {
     let seen = std::sync::Arc::<_>::clone(&connections);
     let addr = serve(move |mut s| {
         seen.fetch_add(1, SeqCst);
-        let reply = |s: &mut TcpStream, challenge: &str| {
+        let reply = |s: &mut Peer, challenge: &str| {
             let text = format!(
                 "HTTP/1.1 407 Login\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n"
             );

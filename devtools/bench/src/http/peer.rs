@@ -147,6 +147,7 @@ enum Action {
 }
 
 fn h2_connection(stream: &mut TcpStream, send_continue: bool) -> Result<(), Failure> {
+    #[expect(clippy::disallowed_methods, reason = "the run is over if it fails")]
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
     let mut conn = ServerConn::new(conn::Config::new());
     let mut buf = vec![0; 64 * 1024];

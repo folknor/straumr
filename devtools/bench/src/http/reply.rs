@@ -302,9 +302,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let server = Running::start(driver == "tokio", kind).map_err(|e| format!("starting: {e}"))?;
     let peer = TcpStream::connect(server.address)
         .and_then(|peer| {
+            #[expect(clippy::disallowed_methods, reason = "the server here keeps it open")]
             peer.set_nodelay(true)?;
             // Not for ever, should a reply not end.
-            peer.set_read_timeout(Some(Duration::from_secs(30)))?;
+            #[expect(clippy::disallowed_methods, reason = "the server here keeps it open")]
+            peer.set_read_timeout(Some(Duration::from_secs(30)))?; // held-peer
             Ok(peer)
         })
         .map_err(|e| format!("connecting: {e}"))?;

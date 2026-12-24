@@ -6,13 +6,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use straumr_test_support::Peer;
 
 pub const LIMIT: Duration = Duration::from_secs(5);
-
-pub fn socket_timeouts(socket: &TcpStream) -> io::Result<()> {
-    socket.set_read_timeout(Some(LIMIT))?;
-    socket.set_write_timeout(Some(LIMIT))
-}
 
 pub fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<TcpStream> {
     listener.set_nonblocking(true)?;
@@ -54,19 +50,18 @@ fn allow_disconnect(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-pub type Peer = thread::JoinHandle<io::Result<()>>;
+pub type Served = thread::JoinHandle<io::Result<()>>;
 
 /// The clients make their attempts in order. Each gets its own bound.
 pub fn serve(
     count: usize,
     mut handle: impl FnMut(TcpStream) -> io::Result<()> + Send + 'static,
-) -> (SocketAddr, Peer) {
+) -> (SocketAddr, Served) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let task = thread::spawn(move || {
         for _ in 0..count {
             let socket = accept_until(&listener, Instant::now() + LIMIT)?;
-            socket_timeouts(&socket)?;
             handle(socket)?;
         }
         Ok(())
@@ -74,9 +69,9 @@ pub fn serve(
     (address, task)
 }
 
-pub fn tunnel(origin: SocketAddr, count: usize) -> (SocketAddr, Peer) {
+pub fn tunnel(origin: SocketAddr, count: usize) -> (SocketAddr, Served) {
     serve(count, move |socket| {
-        let mut peer = BufReader::new(socket);
+        let mut peer = BufReader::new(Peer::new(socket, LIMIT));
         let mut line = String::new();
         peer.read_line(&mut line)?;
         if line != format!("CONNECT localhost:{} HTTP/1.1\r\n", origin.port()) {
@@ -97,8 +92,7 @@ pub fn tunnel(origin: SocketAddr, count: usize) -> (SocketAddr, Peer) {
                 break;
             }
         }
-        let mut upstream = TcpStream::connect_timeout(&origin, LIMIT)?;
-        socket_timeouts(&upstream)?;
+        let mut upstream = Peer::new(TcpStream::connect_timeout(&origin, LIMIT)?, LIMIT);
         peer.get_mut()
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         let mut output = peer.get_ref().try_clone()?;

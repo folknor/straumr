@@ -1087,9 +1087,9 @@ impl Listen {
         };
         let transport = &self.transport;
         if let Err(error) = slot.socket().setup(transport.tcp, transport.write_timeout) {
-            // It fails on macOS once both sides are shut: the peer reset the
-            // connection, or a stop came first. That is no reason to keep
-            // everybody else waiting, and costs one accepted peer each time.
+            // Not for a peer that has gone. If a stop has shut the connection,
+            // nothing that fails afterwards is worth a word. And that is no reason
+            // to keep everybody else waiting: it costs one accepted peer each time.
             if !slot.closing() {
                 slot.failure(Failed::wire(error));
             }
@@ -1211,10 +1211,10 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
 }
 
 #[cfg(test)]
-fn draining() -> (ShutdownHandle, TcpStream) {
+fn draining() -> (ShutdownHandle, straumr_test_support::Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = straumr_test_support::Peer::connect(address, Duration::from_secs(5));
     let socket = listener.accept().unwrap().0;
     let entry = Entry {
         socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),

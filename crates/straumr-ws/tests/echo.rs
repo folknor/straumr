@@ -5,17 +5,20 @@
 
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     thread,
     time::Duration,
 };
 
+use straumr_test_support::Peer;
 use straumr_ws::{ClientHandshake, CloseCode, Connection, Event, ServerHandshake, WsError};
+
+const LIMIT: Duration = Duration::from_secs(10);
 
 /// Reads until `parse` reports a complete head (`Ok(Some)`) or refuses it;
 /// returns its result and the bytes that arrived after the head.
 fn read_head<T, E>(
-    stream: &mut TcpStream,
+    stream: &mut Peer,
     parse: impl Fn(&[u8]) -> Result<Option<(T, usize)>, E>,
 ) -> Result<(T, Vec<u8>), E> {
     let mut buf = Vec::new();
@@ -44,7 +47,7 @@ enum Got {
 /// Polls until an event other than `NeedInput` arrives, reading as needed
 /// and flushing the output after every poll, including after an error,
 /// whose Close frame is in the output. Returns an owned copy.
-fn next(conn: &mut Connection, stream: &mut TcpStream) -> Got {
+fn next(conn: &mut Connection, stream: &mut Peer) -> Got {
     loop {
         let got = match conn.poll() {
             Ok(Event::Text(t)) => Some(Got::Text(t.to_string())),
@@ -72,7 +75,7 @@ fn next(conn: &mut Connection, stream: &mut TcpStream) -> Got {
     }
 }
 
-fn flush(conn: &mut Connection, stream: &mut TcpStream) {
+fn flush(conn: &mut Connection, stream: &mut Peer) {
     let out = conn.output();
     if !out.is_empty() && stream.write_all(out).is_ok() {
         let n = out.len();
@@ -82,7 +85,7 @@ fn flush(conn: &mut Connection, stream: &mut TcpStream) {
 
 /// Serves one echo connection; returns how it ended (`None`: refused at
 /// the handshake).
-fn echo_server(mut stream: TcpStream) -> Option<Got> {
+fn echo_server(mut stream: Peer) -> Option<Got> {
     let (handshake, rest) = match read_head(&mut stream, ServerHandshake::from_head) {
         Ok(found) => found,
         Err(e) => {
@@ -126,23 +129,14 @@ fn echo_server(mut stream: TcpStream) -> Option<Got> {
 fn spawn_server() -> (SocketAddr, thread::JoinHandle<Option<Got>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        echo_server(stream)
-    });
+    let server = thread::spawn(move || echo_server(Peer::accept(&listener, LIMIT)));
     (addr, server)
 }
 
 /// Connects and completes the handshake; returns the stream, the client
 /// connection, and the subprotocol the server chose.
-fn connect(
-    addr: SocketAddr,
-    handshake: &ClientHandshake,
-) -> (TcpStream, Connection, Option<String>) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+fn connect(addr: SocketAddr, handshake: &ClientHandshake) -> (Peer, Connection, Option<String>) {
+    let mut stream = Peer::connect(addr, LIMIT);
     let mut request = Vec::new();
     handshake
         .write_request(&addr.to_string(), "/echo", &mut request)
@@ -223,7 +217,7 @@ fn test_echo_protocol_error_close_reaches_peer() {
 #[test]
 fn test_echo_localhost_refusal_written() {
     let (addr, server) = spawn_server();
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut stream = Peer::connect(addr, LIMIT);
     stream
         .write_all(
             b"GET /echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -240,7 +234,7 @@ fn test_echo_localhost_refusal_written() {
 #[test]
 fn test_echo_foreign_origin_refused_by_policy() {
     let (addr, server) = spawn_server();
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut stream = Peer::connect(addr, LIMIT);
     let mut request = Vec::new();
     ClientHandshake::new()
         .with_origin("http://evil.example")

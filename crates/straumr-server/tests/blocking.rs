@@ -1,11 +1,12 @@
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use straumr_server::blocking::{Config, Decision, Server, Stream, serve_connection};
 use straumr_server::{BodyError, BodyLimit, ListenerEvent, Phase, RequestHead, Response};
+use straumr_test_support::Peer;
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -17,18 +18,11 @@ fn echo(_: &RequestHead<'_>) -> Answer {
     })
 }
 
-fn connect(addr: std::net::SocketAddr) -> TcpStream {
-    let stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream
+fn connect(addr: std::net::SocketAddr) -> Peer {
+    Peer::connect(addr, Duration::from_secs(3))
 }
 
-fn head(stream: &mut TcpStream) -> Vec<u8> {
+fn head(stream: &mut Peer) -> Vec<u8> {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -379,13 +373,7 @@ fn test_tcp_backpressure_ends_the_response_write() {
     // A small, fixed receive window. Windows tunes its own up to 16 MiB,
     // which with the sender's backlog takes the whole body in, and then the
     // write never waits at all.
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    socket.set_recv_buffer_size(64 * 1024).unwrap();
-    socket.connect(&addr.into()).unwrap();
-    let mut stream = TcpStream::from(socket);
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    let mut stream = Peer::connect_with_buffer(addr, 64 * 1024, Duration::from_secs(3));
     stream.write_all(GET).unwrap();
     // Require actual body progress before withholding further window space.
     assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));

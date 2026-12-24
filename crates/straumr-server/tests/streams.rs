@@ -4,7 +4,7 @@
 use futures_lite::stream::{self, Stream, StreamExt as _};
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     pin::Pin,
     sync::mpsc,
     task::{Context, Poll},
@@ -17,6 +17,7 @@ use straumr_server::{
     Response, blocking,
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, sse},
 };
+use straumr_test_support::Peer;
 #[cfg(feature = "tokio")]
 use tokio::io::AsyncWriteExt as _;
 
@@ -76,13 +77,12 @@ fn get_seen(
         async { reply }
     });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    peer.set_read_timeout(Some(LONG)).unwrap();
+    let mut peer = Peer::connect(listener.local_addr().unwrap(), LONG);
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
         .unwrap();
     let (info, events) = (ContextInfo::default(), EventSink::default());
     let mut out = Vec::new();
-    let mut read = |peer: &mut TcpStream| {
+    let mut read = |peer: &mut Peer| {
         let mut block = [0; 4096];
         let start = Instant::now();
         loop {
@@ -408,10 +408,9 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
     server.config = config(Duration::MAX, SHORT);
     let stop = server.shutdown_handle();
     let serving = std::thread::spawn(move || server.serve());
-    let mut peer = TcpStream::connect(addr).unwrap();
+    let mut peer = Peer::connect(addr, LONG);
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .unwrap();
-    peer.set_read_timeout(Some(LONG)).unwrap();
     let mut out = Vec::new();
     while !String::from_utf8_lossy(&out).contains(beat()) {
         let mut byte = [0];

@@ -7,6 +7,7 @@ use straumr_server::{
         *,
     },
 };
+use straumr_test_support::Peer as Client;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -978,7 +979,7 @@ async fn late_panic(listener: usize, len: Option<u64>) {
 /// its own. One thread runs that, so nothing may wait for the peer on it.
 struct Moved {
     runtime: tokio::runtime::Handle,
-    peer: std::net::TcpStream,
+    peer: Client,
     stop: straumr_server::blocking::ShutdownHandle,
     serving: std::thread::JoinHandle<io::Result<usize>>,
     /// Keeps the runtime going.
@@ -997,8 +998,7 @@ impl Moved {
             own.block_on(async { drop(end.await) });
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        peer.set_read_timeout(Some(LONG)).unwrap();
+        let peer = Client::connect(listener.local_addr().unwrap(), LONG);
         let app = app(runtime.clone());
         let mut server = blocking::Server::new(app).tcp(listener);
         server.config.upload_timeout = patience;
@@ -1453,8 +1453,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
         },
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    peer.set_read_timeout(Some(LONG)).unwrap();
+    let mut peer = Client::connect(listener.local_addr().unwrap(), LONG);
     let (events, failures) = std::sync::mpsc::sync_channel(8);
     let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
     server.config.transport.clocks.monotonic = clock;
@@ -1612,18 +1611,10 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
 /// make a peer any less idle.
 #[test]
 fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
-    use std::{
-        io::{Read, Write},
-        net::TcpStream,
-    };
+    use std::io::{Read, Write};
     fn talk(addr: std::net::SocketAddr) {
-        let connect = || {
-            let peer = TcpStream::connect(addr).unwrap();
-            peer.set_read_timeout(Some(LONG)).unwrap();
-            peer
-        };
         let ask = || {
-            let mut peer = connect();
+            let mut peer = Client::connect(addr, LONG);
             peer.write_all(GET).unwrap();
             let mut out = Vec::new();
             while !out.ends_with(b"\r\n\r\n") {
@@ -1639,7 +1630,7 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
         std::thread::sleep(SHORT);
         let _third = ask();
         assert_eq!(old.read(&mut [0]).unwrap(), 0);
-        young.set_read_timeout(Some(SHORT)).unwrap();
+        young.set_read_timeout(Some(SHORT));
         assert!(young.read(&mut [0]).is_err());
     }
     let app = || {

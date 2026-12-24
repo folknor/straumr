@@ -16,6 +16,7 @@ use straumr_server::{
         sse,
     },
 };
+use straumr_test_support::Peer as Client;
 use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Endpoint, Message, Transport, blocking::WebSocket,
 };
@@ -41,10 +42,8 @@ impl Running {
         let join = thread::spawn(move || server.serve());
         Self { addr, stop, join }
     }
-    fn connect(&self) -> TcpStream {
-        let peer = TcpStream::connect(self.addr).unwrap();
-        peer.set_read_timeout(Some(TIME)).unwrap();
-        peer
+    fn connect(&self) -> Client {
+        Client::connect(self.addr, TIME)
     }
     /// Everything the server sends for one request before it closes.
     fn ask(&self, request: &[u8]) -> String {
@@ -853,7 +852,7 @@ const FLOOD: usize = 16 << 20;
 fn demo<S: straumr_server::web::blocking::Session>(
     configure: impl FnOnce(&mut Server),
     open: impl Fn(Upgraded<Stream>, Notify) -> io::Result<S> + Clone + Send + Sync + 'static,
-) -> (Running, impl Fn(&Running) -> TcpStream) {
+) -> (Running, impl Fn(&Running) -> Client) {
     let mut app = App::default();
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
         Reply::session(Response::switching_protocols("demo"), open.clone())
@@ -862,12 +861,7 @@ fn demo<S: straumr_server::web::blocking::Session>(
     configure(&mut server);
     let connect = |server: &Running| {
         // A small window that stays so, or there may be room for it all.
-        let peer = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
-        let peer = peer.unwrap();
-        peer.set_recv_buffer_size(1 << 16).unwrap();
-        peer.connect(&server.addr.into()).unwrap();
-        let mut peer = TcpStream::from(peer);
-        peer.set_read_timeout(Some(TIME)).unwrap();
+        let mut peer = Client::connect_with_buffer(server.addr, 1 << 16, TIME);
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
         )

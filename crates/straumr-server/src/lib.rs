@@ -293,7 +293,29 @@ impl TcpOptions {
         user_timeout_floor: Some(Duration::from_secs(90)),
     };
 
+    /// A connection that is over takes no option on macOS, see [`refused_as_over`]. There
+    /// it goes on without them, and the next call on it says what has become of it,
+    /// as on the other systems.
     fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
+        match self.set(socket, write_timeout) {
+            Err(error)
+                if refused_as_over(&error)
+                    // From TCP itself, which has let go of the connection.
+                    || cfg!(target_vendor = "apple")
+                        && error.kind() == std::io::ErrorKind::ConnectionReset =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// macOS takes every value that can be set here.
+    fn set(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`apply` knows what a refusal means"
+        )]
         socket.set_tcp_nodelay(true)?;
         if let Some(idle) = self.keepalive.and_then(straumr_time::limit) {
             // socket2 truncates to the platform unit. Zero is not a
@@ -315,6 +337,10 @@ impl TcpOptions {
             // default. Unix keeps its own.
             #[cfg(windows)]
             let keepalive = keepalive.with_interval(Duration::from_secs(1));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "`apply` knows what a refusal means"
+            )]
             socket.set_tcp_keepalive(&keepalive)?;
         }
         #[cfg(target_os = "linux")]
@@ -322,12 +348,24 @@ impl TcpOptions {
             // A signed count of milliseconds, where zero is the default.
             const LONGEST: Duration = Duration::from_millis(i32::MAX as u64);
             let bound = socket_timer(floor.max(write_timeout), Duration::from_millis(1));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Linux takes it whatever the peer has done"
+            )]
             socket.set_tcp_user_timeout(Some(bound.min(LONGEST)))?;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = write_timeout;
         Ok(())
     }
+}
+
+/// Whether a valid socket option was refused because the connection is over. macOS
+/// says `EINVAL` to every option of a socket that is shut in both directions, which
+/// a reset by the peer does too. Input that came before that can still be read. It is
+/// taken for granted that no filter of the network says the same to a valid one.
+fn refused_as_over(error: &std::io::Error) -> bool {
+    cfg!(target_vendor = "apple") && error.kind() == std::io::ErrorKind::InvalidInput
 }
 
 /// Bias the value so socket2's truncation to whole ticks rounds up.

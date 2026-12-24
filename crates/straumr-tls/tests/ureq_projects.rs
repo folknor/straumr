@@ -4,11 +4,12 @@ mod support;
 
 use std::{
     io::{self, Cursor, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use straumr_test_support::Peer;
 use straumr_tls::{
     TlsConnector, TlsStream, UreqFailure,
     tls::{
@@ -73,7 +74,7 @@ fn observed(tls: TlsConnector) -> (TlsConnector, Seen) {
     (tls, seen)
 }
 
-fn accept(listener: &TcpListener) -> TcpStream {
+fn accept(listener: &TcpListener) -> Peer {
     let deadline = Instant::now() + GUARD;
     let socket = loop {
         match listener.accept() {
@@ -86,13 +87,10 @@ fn accept(listener: &TcpListener) -> TcpStream {
             Err(error) => panic!("accept failed: {error}"),
         }
     };
-    socket.set_nonblocking(false).unwrap();
-    socket.set_read_timeout(Some(GUARD)).unwrap();
-    socket.set_write_timeout(Some(GUARD)).unwrap();
-    socket
+    Peer::new(socket, GUARD)
 }
 
-fn secure(socket: TcpStream, config: &ServerConfig) -> io::Result<TlsStream<TcpStream>> {
+fn secure(socket: Peer, config: &ServerConfig) -> io::Result<TlsStream<Peer>> {
     TlsStream::new(socket, Connection::server(config))
 }
 
@@ -310,17 +308,12 @@ fn ureq_projects_streams() {
         assert!(!request.to_ascii_lowercase().contains("transfer-encoding:"));
         // While the client is waiting for 100, it must send no body records.
         let socket = tls.get_mut();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(30)))
-            .unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(30)));
         let error = socket
             .peek(&mut [0; 1])
             .expect_err("body arrived before 100");
-        assert!(matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        ));
-        socket.set_read_timeout(Some(GUARD)).unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        socket.set_read_timeout(Some(GUARD));
         tls.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
         let mut part = [0; CHUNK.len()];
         for _ in 0..4 {
@@ -792,7 +785,7 @@ fn ureq_does_not_take_a_cut_behind_a_100_for_the_end_of_a_body() {
 }
 
 /// A record that nobody made with the keys of the connection.
-fn forge(mut socket: &TcpStream) {
+fn forge(socket: &mut Peer) {
     let mut record = [0; 5 + 32];
     record[..5].copy_from_slice(&[23, 3, 3, 0, 32]);
     socket.write_all(&record).unwrap();
@@ -826,7 +819,7 @@ fn ureq_tells_a_cut_from_a_forgery_at_every_point() {
                 head(&mut tls);
                 tls.write_all(answer).unwrap();
                 if forgery {
-                    forge(tls.get_ref());
+                    forge(tls.get_mut());
                 }
             });
             let response = agent(config().build(), trusting(roots)).get(&url).call();
@@ -934,7 +927,7 @@ fn ureq_tells_what_failed_below_the_tunnel() {
                     let mut tls = TlsStream::new(proxy, Connection::server(cfg)).unwrap();
                     head(&mut tls);
                     if forgery {
-                        forge(tls.get_ref().get_ref());
+                        forge(tls.get_mut().get_mut());
                     }
                 } else {
                     // All of the first hello, so that closing resets nothing.
@@ -943,7 +936,7 @@ fn ureq_tells_what_failed_below_the_tunnel() {
                     let length = usize::from(u16::from_be_bytes([start[3], start[4]]));
                     proxy.read_exact(&mut vec![0; length]).unwrap();
                     if forgery {
-                        forge(proxy.get_ref());
+                        forge(proxy.get_mut());
                     }
                 }
             });

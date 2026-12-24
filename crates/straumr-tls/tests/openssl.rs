@@ -6,6 +6,7 @@ use std::{
     process::{Child, Stdio},
     time::{Duration, Instant},
 };
+use straumr_test_support::Peer as Socket;
 use straumr_tls::{
     TlsStream,
     tls::{
@@ -43,13 +44,8 @@ fn accept_addr(peer: &mut Peer) -> std::net::SocketAddr {
         }
     }
 }
-fn bound(s: TcpStream) -> TcpStream {
-    // A socket accepted from the non-blocking listener is non-blocking too
-    // on Windows (Unix does not pass the mode on).
-    s.set_nonblocking(false).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-    s.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
-    s
+fn bound(s: TcpStream) -> Socket {
+    Socket::new(s, Duration::from_secs(4))
 }
 
 fn exchange(code: u16, suite: &str, group: &str, kind: &str, scheme: &str) {
@@ -83,7 +79,7 @@ enum Damage {
 
 /// OpenSSL supplies a real hello. Change just its key_exchange and keep
 /// every enclosing TLS vector well framed, so rejection tests the group.
-fn damaged_hello(socket: &mut TcpStream, client_hello: bool, damage: Damage) -> Vec<u8> {
+fn damaged_hello(socket: &mut Socket, client_hello: bool, damage: Damage) -> Vec<u8> {
     fn length(bytes: &[u8], at: usize) -> usize {
         usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]))
     }
@@ -799,7 +795,7 @@ fn openssl_staples_for_the_whole_chain() {
 
 /// Waits for the whole first record on `socket` without taking it, and returns
 /// the extension types of the ClientHello in it.
-fn offered_extensions(socket: &TcpStream) -> Vec<u16> {
+fn offered_extensions(socket: &Socket) -> Vec<u16> {
     let mut wire = vec![0; 16 * 1024];
     let start = Instant::now();
     let record = loop {
@@ -829,7 +825,7 @@ fn offered_extensions(socket: &TcpStream) -> Vec<u16> {
 
 /// Waits until a protected record has begun to arrive on `socket` behind the
 /// ClientHello, without taking anything.
-fn wait_for_early_data(socket: &TcpStream) {
+fn wait_for_early_data(socket: &Socket) {
     const APPLICATION_DATA: u8 = 23;
     let mut wire = vec![0; 16 * 1024];
     let start = Instant::now();

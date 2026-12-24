@@ -11,7 +11,7 @@ use futures_lite::future::block_on;
 use std::{
     collections::HashMap,
     io::{self, ErrorKind, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -33,6 +33,7 @@ use straumr_server::{
         runtime,
     },
 };
+use straumr_test_support::Peer;
 
 const TIME: Duration = Duration::from_secs(10);
 const SHORT: Duration = Duration::from_millis(150);
@@ -89,10 +90,8 @@ fn serve<T: Send + 'static>(
     (done, events.iter().collect())
 }
 
-fn connect(addr: SocketAddr) -> TcpStream {
-    let peer = TcpStream::connect(addr).unwrap();
-    peer.set_read_timeout(Some(TIME)).unwrap();
-    peer
+fn connect(addr: SocketAddr) -> Peer {
+    Peer::connect(addr, TIME)
 }
 fn ask(addr: SocketAddr, wire: &[u8], stay: bool) -> String {
     let mut peer = connect(addr);

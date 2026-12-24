@@ -22,7 +22,7 @@ fn status(key: &str) -> usize {
         .parse()
         .unwrap()
 }
-fn exchange(s: &mut TcpStream) {
+fn exchange(s: &mut (impl Read + Write)) {
     s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
     let mut head = vec![];
     let mut byte = [0];
@@ -75,10 +75,7 @@ fn scale_idle_blocking() {
         exchange(s);
     }
     println!("a second request on each in {:?}", start.elapsed());
-    let mut extra = TcpStream::connect(addr).unwrap();
-    extra
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    let mut extra = straumr_test_support::Peer::connect(addr, Duration::from_secs(2));
     exchange(&mut extra);
     stop.shutdown();
     assert_eq!(running.join().unwrap().unwrap(), 0);

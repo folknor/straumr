@@ -356,10 +356,8 @@ fn stub_keeps_alive_and_sends_continue_before_collection() {
         },
     )
     .unwrap();
-    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
-        .unwrap();
+    let mut client =
+        straumr_test_support::Peer::connect(stub.addr, std::time::Duration::from_secs(1));
     client
         .write_all(
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n",
@@ -418,10 +416,8 @@ fn web_contract_inspection_does_not_block_the_next_call() {
     )])
     .unwrap();
     let before = stub.calls();
-    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
+    let mut client =
+        straumr_test_support::Peer::connect(stub.addr, std::time::Duration::from_secs(2));
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
         .unwrap();
@@ -449,10 +445,8 @@ fn web_contract_zero_cut_off_closes_even_without_a_payload() {
         },
     )
     .unwrap();
-    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
+    let mut client =
+        straumr_test_support::Peer::connect(stub.addr, std::time::Duration::from_secs(2));
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
         .unwrap();

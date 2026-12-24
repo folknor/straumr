@@ -514,6 +514,19 @@ pattern = 'CARGO_TARGET_TMPDIR|\.\./\.\./target'
 paths = ["crates/**/*.rs"]
 message = "use the test support Scratch directory for test output"
 
+# macOS refuses a timeout on a socket whose peer has gone, so a test that sets one
+# fails now and then. Clippy's list in clippy.toml knows the types and is the check
+# itself. This is for what it does not see: doctests, and code for other platforms. A
+# setter that returns a result is the system's, and ours return nothing.
+[[textlint]]
+name = "no-kernel-timeouts"
+pattern = '(?:\bdrop\([^;]*)?\.set_(?:read|write)_timeout\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*(?:\.\s*[a-z_]+|\?|\)\s*;)[^\n]*'
+paths = ["crates/**/*.rs", "devtools/**/*.rs"]
+region = "code"
+multiline = true
+allow_marker = "// held-peer"
+message = "use straumr_test_support::Peer in tests and straumr_time::TimedSocket elsewhere; docs/lints.md has the exceptions"
+
 [[textlint]]
 name = "test-peer-resolution"
 pattern = 'Command::new\("(openssl|curl|node|ssh|ssh-keygen|sshd|sftp-server|gzip|zstd)"\)'

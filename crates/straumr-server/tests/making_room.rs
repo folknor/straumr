@@ -3,7 +3,7 @@
 #![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -14,6 +14,7 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
 };
+use straumr_test_support::Peer;
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, RootCertStore},
@@ -181,17 +182,14 @@ trait Stream: Read + Write + Send {}
 impl<S: Read + Write + Send> Stream for S {}
 
 impl Running {
-    fn tcp(&self) -> TcpStream {
-        let socket = TcpStream::connect(self.addr).unwrap();
-        socket.set_read_timeout(Some(TIME)).unwrap();
-        socket.set_write_timeout(Some(TIME)).unwrap();
-        socket
+    fn tcp(&self) -> Peer {
+        Peer::connect(self.addr, TIME)
     }
     /// A client that is ready to send its request.
     fn client(&self) -> Box<dyn Stream> {
         self.client_on(self.tcp())
     }
-    fn client_on(&self, socket: TcpStream) -> Box<dyn Stream> {
+    fn client_on(&self, socket: Peer) -> Box<dyn Stream> {
         let Some(identity) = &self.identity else {
             return Box::new(socket);
         };
@@ -431,11 +429,8 @@ fn an_accept_hook_makes_room() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let clients = tokio::task::spawn_blocking(move || {
-            let mut old = TcpStream::connect(addr).unwrap();
-            let mut new = TcpStream::connect(addr).unwrap();
-            for peer in [&old, &new] {
-                peer.set_read_timeout(Some(TIME)).unwrap();
-            }
+            let mut old = Peer::connect(addr, TIME);
+            let mut new = Peer::connect(addr, TIME);
             new.write_all(LAST).unwrap();
             served(&mut new);
             gone(&mut old);

@@ -4,7 +4,7 @@
 use futures_lite::{AsyncReadExt as _, future::block_on, io::Cursor};
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -18,6 +18,7 @@ use straumr_server::{
     BodyError, BodyLimit, EventSink, FinalStatus, Method, OwnedRequestHead, Response, UsageError,
     web::{self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, blocking::Server},
 };
+use straumr_test_support::Peer;
 
 const TIME: Duration = Duration::from_secs(10);
 
@@ -516,10 +517,9 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
 }
 
 /// A connection to the server, or to a driver that needs a worker.
-fn serve(app: App, server: bool, config: Config) -> (TcpStream, impl FnOnce()) {
+fn serve(app: App, server: bool, config: Config) -> (Peer, impl FnOnce()) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    peer.set_read_timeout(Some(TIME)).unwrap();
+    let peer = Peer::connect(listener.local_addr().unwrap(), TIME);
     let mut stop = None;
     let task = if server {
         let mut server = Server::new(app).tcp(listener);

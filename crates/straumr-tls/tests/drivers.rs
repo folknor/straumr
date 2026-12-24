@@ -1,10 +1,11 @@
 mod support;
 use std::{
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     thread,
     time::Duration,
 };
+use straumr_test_support::Peer;
 use straumr_tls::{
     TlsStream,
     tls::{
@@ -30,15 +31,7 @@ fn serving(versions: &[straumr_tls::tls::ProtocolVersion]) -> ServerConfig {
     let policy = ServerPolicy::public().versions(versions);
     ServerConfig::builder(policy, identity).build().unwrap()
 }
-fn limited(socket: TcpStream) -> TcpStream {
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    socket
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    socket
-}
+const LIMIT: Duration = Duration::from_secs(5);
 #[test]
 fn drivers_close_and_truncation() {
     for version in [TLSv1_2, TLSv1_3] {
@@ -46,11 +39,9 @@ fn drivers_close_and_truncation() {
             let (listener, cfg, roots) = local();
             let addr = listener.local_addr().unwrap();
             let peer = thread::spawn(move || {
-                let mut s = TlsStream::new(
-                    limited(listener.accept().unwrap().0),
-                    Connection::server(&cfg),
-                )
-                .unwrap();
+                let mut s =
+                    TlsStream::new(Peer::accept(&listener, LIMIT), Connection::server(&cfg))
+                        .unwrap();
                 s.write_all(&[5; 40000]).unwrap();
                 if clean {
                     s.close().unwrap();
@@ -63,7 +54,7 @@ fn drivers_close_and_truncation() {
                 .build()
                 .unwrap();
             let mut s = TlsStream::new(
-                limited(TcpStream::connect(addr).unwrap()),
+                Peer::connect(addr, LIMIT),
                 Connection::client(&cfg).unwrap(),
             )
             .unwrap();
@@ -92,7 +83,7 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
     let addr = listener.local_addr().unwrap();
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let attacker = thread::spawn(move || {
-        let mut socket = limited(listener.accept().unwrap().0);
+        let mut socket = Peer::accept(&listener, LIMIT);
         let _ = socket.read(&mut [0; 4096]).unwrap();
         // A plaintext warning-level close_notify record.
         socket.write_all(&[21, 0x03, 0x03, 0, 2, 1, 0]).unwrap();
@@ -106,7 +97,7 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
         .build()
         .unwrap();
     let err = TlsStream::new(
-        limited(TcpStream::connect(addr).unwrap()),
+        Peer::connect(addr, LIMIT),
         Connection::client(&cfg).unwrap(),
     )
     .expect_err("an injected close_notify must fail the handshake");
@@ -145,7 +136,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
         let (listener, cfg, _) = local();
         let addr = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
-            let io = limited(listener.accept().unwrap().0);
+            let io = Peer::accept(&listener, LIMIT);
             let err =
                 TlsStream::new(io, Connection::server(&cfg)).expect_err("untrusted handshake");
             assert!(
@@ -160,7 +151,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
             .server_name("localhost")
             .build()
             .unwrap();
-        let io = limited(TcpStream::connect(addr).unwrap());
+        let io = Peer::connect(addr, LIMIT);
         let err = TlsStream::new(io, Connection::client(&client).unwrap())
             .expect_err("empty trust store");
         assert!(
@@ -370,13 +361,10 @@ fn drivers_refuse_plain_text() {
 
     // The server still waits for the peer, so only the first bytes can tell.
     let (listener, cfg, _) = local();
-    let mut plain = limited(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    let mut plain = Peer::connect(listener.local_addr().unwrap(), LIMIT);
     plain.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-    let error = TlsStream::new(
-        limited(listener.accept().unwrap().0),
-        Connection::server(&cfg),
-    )
-    .unwrap_err();
+    let error =
+        TlsStream::new(Peer::accept(&listener, LIMIT), Connection::server(&cfg)).unwrap_err();
     assert_eq!(
         error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
         Some(&Error::NotTls)
@@ -488,10 +476,10 @@ mod http {
                 listener.local_addr().unwrap().port()
             );
             let peer = thread::spawn(move || {
-                let socket = limited(listener.accept().unwrap().0);
+                let mut socket = Peer::accept(&listener, LIMIT);
                 if mode == "handshake" {
                     let mut bytes = [0; 5];
-                    (&socket).read_exact(&mut bytes).unwrap();
+                    socket.read_exact(&mut bytes).unwrap();
                     thread::sleep(Duration::from_secs(1));
                     return;
                 }
@@ -586,7 +574,7 @@ fn public_versions() {
             .build()
             .unwrap();
         let mut stream = TlsStream::new(
-            limited(TcpStream::connect("example.com:443").unwrap()),
+            Peer::connect("example.com:443", LIMIT),
             Connection::client(&cfg).unwrap(),
         )
         .unwrap();
@@ -989,7 +977,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
         atomic::{AtomicBool, Ordering},
     };
     struct Hangup {
-        inner: TcpStream,
+        inner: Peer,
         gone: Arc<AtomicBool>,
     }
     impl Read for Hangup {
@@ -1012,11 +1000,8 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
         let (listener, cfg, roots) = local();
         let addr = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
-            let mut s = TlsStream::new(
-                limited(listener.accept().unwrap().0),
-                Connection::server(&cfg),
-            )
-            .unwrap();
+            let mut s =
+                TlsStream::new(Peer::accept(&listener, LIMIT), Connection::server(&cfg)).unwrap();
             s.write_all(&[3; 1000]).unwrap();
             s.close().unwrap();
         });
@@ -1027,7 +1012,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
             .unwrap();
         let gone = Arc::new(AtomicBool::new(false));
         let transport = Hangup {
-            inner: limited(TcpStream::connect(addr).unwrap()),
+            inner: Peer::connect(addr, LIMIT),
             gone: Arc::clone(&gone),
         };
         let mut s = TlsStream::new(transport, Connection::client(&cfg).unwrap()).unwrap();
@@ -1150,11 +1135,8 @@ fn drivers_count_accepted_bytes_when_the_flush_fails() {
     let (listener, cfg, roots) = local();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
-        let mut s = TlsStream::new(
-            limited(listener.accept().unwrap().0),
-            Connection::server(&cfg),
-        )
-        .unwrap();
+        let mut s =
+            TlsStream::new(Peer::accept(&listener, LIMIT), Connection::server(&cfg)).unwrap();
         let mut got = [0; 5];
         s.read_exact(&mut got).unwrap();
         got
@@ -1165,7 +1147,7 @@ fn drivers_count_accepted_bytes_when_the_flush_fails() {
         .build()
         .unwrap();
     let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let io = FailingFlush::new(limited(TcpStream::connect(addr).unwrap()), &fail);
+    let io = FailingFlush::new(Peer::connect(addr, LIMIT), &fail);
     let mut s = TlsStream::new(io, Connection::client(&cfg).unwrap()).unwrap();
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(s.write(b"hello").unwrap(), 5);

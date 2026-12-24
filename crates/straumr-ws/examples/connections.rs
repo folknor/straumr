@@ -69,6 +69,7 @@ async fn serve(
     mut updates: broadcast::Receiver<PreparedMessage>,
     open: Arc<AtomicUsize>,
 ) -> Result<()> {
+    #[expect(clippy::disallowed_methods, reason = "every client has to stay")]
     stream.set_nodelay(true)?;
     let (mut ws, _) = ws::accept_with(stream, &policy).await?;
     // One round of traffic each, so that none of them is a fresh one.
@@ -157,6 +158,7 @@ async fn client(addr: SocketAddr, count: usize) -> Result<()> {
         let source = Ipv4Addr::new(127, 0, 0, 1 + u8::try_from(i / PER_ADDRESS)?);
         socket.bind(SocketAddr::from((source, 0)))?;
         let stream = socket.connect(addr).await?;
+        #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
         stream.set_nodelay(true)?;
         let mut ws = ws::connect(stream, &addr.to_string(), "/").await?;
         ws.send("hello").await?;

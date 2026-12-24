@@ -17,7 +17,7 @@ use std::{
 
 use straumr_http::{Clock, Connect, Protocol, Sleep, Target, TlsPeer, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
-use straumr_test_support::{ClosedPort, HandClock};
+use straumr_test_support::{ClosedPort, HandClock, Peer};
 use straumr_tls::{
     TlsStream,
     ec::{BoxedEcdsaPrivateKey, CurveId},
@@ -37,15 +37,14 @@ const LIMIT: Duration = Duration::from_secs(20);
 const SHORT: Duration = Duration::from_millis(200);
 
 /// Serves every connection on its own thread.
-fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
+fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let f = Arc::new(f);
     thread::spawn(move || {
         for socket in listener.incoming().flatten() {
-            socket.set_read_timeout(Some(LIMIT)).unwrap();
             let f = Arc::clone(&f);
-            thread::spawn(move || f(socket));
+            thread::spawn(move || f(Peer::new(socket, LIMIT)));
         }
     });
     addr
@@ -137,20 +136,20 @@ fn proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |mut client| {
-        client.set_read_timeout(None).unwrap();
+        client.set_read_timeout(None);
         let head = String::from_utf8(read_head(&mut client)).unwrap();
         let place = head.split(' ').nth(1).unwrap_or_default().to_owned();
         let connect = head.starts_with("CONNECT ");
         seen.lock().unwrap().push(head);
         let up = match TcpStream::connect(place.replace("localhost", "127.0.0.1")) {
-            Ok(up) if connect => up,
+            Ok(up) if connect => Peer::new(up, None),
             _ => {
                 drop(client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"));
                 return;
             }
         };
         client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
-        let copy = |mut from: TcpStream, mut to: TcpStream| {
+        let copy = |mut from: Peer, mut to: Peer| {
             drop(io::copy(&mut from, &mut to));
             drop(to.shutdown(Shutdown::Write));
         };
@@ -239,7 +238,7 @@ fn works(url: &str, dialer: &Dialer) {
 
 /// A socket that takes only so much, and then says that.
 struct Choked {
-    stream: TcpStream,
+    stream: Peer,
     room: usize,
     full: io::ErrorKind,
 }
@@ -274,10 +273,8 @@ fn choked(full: io::ErrorKind) -> blocking::WebSocket<TlsStream<Choked>> {
         .dangerously_accept_invalid_certificates()
         .build()
         .unwrap();
-    let stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(LIMIT)).unwrap();
     let choked = Choked {
-        stream,
+        stream: Peer::connect(addr, LIMIT),
         room: usize::MAX,
         full,
     };
@@ -337,7 +334,7 @@ fn test_every_report_of_a_failure_has_its_cause() {
         // Read below the WebSocket: the next to ask hears it repeated.
         let (client, server) = (session.get_mut(), TcpListener::bind("127.0.0.1:0").unwrap());
         let mut peer = TcpStream::connect(server.local_addr().unwrap()).unwrap();
-        client.stream = server.accept().unwrap().0;
+        client.stream = Peer::accept(&server, LIMIT);
         peer.write_all(&garbage).unwrap();
         peer
     };
@@ -686,7 +683,7 @@ fn silent_while(clock: &Arc<HandClock>) -> SocketAddr {
     let clock = Arc::clone(clock);
     serve(move |mut s| {
         // However long either takes: only the clock counts.
-        s.set_read_timeout(None).unwrap();
+        s.set_read_timeout(None);
         let mut start = [0; 5];
         s.read_exact(&mut start).unwrap();
         if start[0] == 22 {

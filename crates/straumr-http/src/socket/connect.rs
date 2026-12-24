@@ -242,6 +242,7 @@ fn prepare(addr: SocketAddr, keepalive: Option<Duration>) -> Result<socket2::Soc
     })?;
     let tune = || {
         socket.set_nonblocking(true)?;
+        #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
         socket.set_tcp_nodelay(true)?;
         if let Some(time) = keepalive.and_then(straumr_time::limit) {
             let keepalive = socket2::TcpKeepalive::new().with_time(time);
@@ -252,6 +253,7 @@ fn prepare(addr: SocketAddr, keepalive: Option<Duration>) -> Result<socket2::Soc
             // default. Unix keeps its own.
             #[cfg(windows)]
             let keepalive = keepalive.with_interval(Duration::from_secs(1));
+            #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
             socket.set_tcp_keepalive(&keepalive)?;
         }
         Ok(())
@@ -330,6 +332,10 @@ fn check(socket: &socket2::SockRef<'_>, peer: &socket2::SockAddr) -> Result<(), 
     if !to_itself(&local, peer) {
         return Ok(());
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "it is its own peer, and is given up either way"
+    )]
     drop(socket.set_linger(Some(Duration::ZERO)));
     Err(Fault::Port(io::ErrorKind::AddrInUse.into()))
 }

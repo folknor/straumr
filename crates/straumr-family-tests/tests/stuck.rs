@@ -9,7 +9,7 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_test_support::HandClock;
+use straumr_test_support::{HandClock, Peer};
 use straumr_time::TimedSocket;
 use straumr_tls::{
     TlsStream,
@@ -43,12 +43,10 @@ fn configs() -> (ClientConfig, ServerConfig) {
     (client, server)
 }
 
-fn sockets() -> (TimedSocket, TcpStream) {
+fn sockets() -> (TimedSocket, Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let server = listener.accept().unwrap().0;
-    server.set_read_timeout(Some(LIMIT)).unwrap();
-    server.set_write_timeout(Some(LIMIT)).unwrap();
+    let server = Peer::accept(&listener, LIMIT);
     (TimedSocket::new(client).unwrap(), server)
 }
 
@@ -158,8 +156,7 @@ fn a_peer_that_takes_nothing_is_heard_over_a_socket() {
 /// Both ends are in the middle of a message, and both only read.
 #[test]
 fn two_ends_that_are_stuck_get_each_other_going() {
-    let (mut client, server) = sockets();
-    let mut server = TimedSocket::new(server).unwrap();
+    let (mut client, mut server) = sockets();
     client.set_write_timeout(Some(WRITE));
     server.set_write_timeout(Some(WRITE));
     let socket = client.get_ref().try_clone().unwrap();

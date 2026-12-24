@@ -56,7 +56,9 @@ fn blocking_server(port: u16) -> Result<()> {
     let policy = AcceptPolicy::new().with_limits(limits());
     for stream in listener.incoming() {
         let stream = stream?;
-        stream.set_nodelay(true)?;
+        // Only for speed. macOS refuses it if the client has gone already.
+        #[expect(clippy::disallowed_methods, reason = "a refusal is no failure")]
+        drop(stream.set_nodelay(true));
         let policy = policy.clone();
         let _ = thread::spawn(move || {
             if let Ok((ws, _)) = blocking::accept_with(stream, &policy) {
@@ -83,7 +85,9 @@ async fn tokio_server(port: u16) -> Result<()> {
     let policy = AcceptPolicy::new().with_limits(limits());
     loop {
         let (stream, _) = listener.accept().await?;
-        stream.set_nodelay(true)?;
+        // Only for speed. macOS refuses it if the client has gone already.
+        #[expect(clippy::disallowed_methods, reason = "a refusal is no failure")]
+        drop(stream.set_nodelay(true));
         let policy = policy.clone();
         drop(tokio::spawn(async move {
             if let Ok((ws, _)) = ws::accept_with(stream, &policy).await {
@@ -101,6 +105,7 @@ fn blocking_client(port: u16) -> Result<()> {
     let host = format!("127.0.0.1:{port}");
     let open = |path: &str| -> Result<blocking::WebSocket<TcpStream>> {
         let stream = TcpStream::connect(&host)?;
+        #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
         stream.set_nodelay(true)?;
         let handshake = ClientHandshake::try_new()?.with_limits(limits());
         Ok(blocking::connect_with(stream, &host, path, &handshake)?.0)
@@ -117,6 +122,7 @@ async fn tokio_client(port: u16) -> Result<()> {
     let host = format!("127.0.0.1:{port}");
     let open = async |path: &str| -> Result<ws::WebSocket<tokio::net::TcpStream>> {
         let stream = tokio::net::TcpStream::connect(&host).await?;
+        #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
         stream.set_nodelay(true)?;
         let handshake = ClientHandshake::try_new()?.with_limits(limits());
         Ok(ws::connect_with(stream, &host, path, &handshake).await?.0)

@@ -673,12 +673,8 @@ impl Drop for Pump {
 mod tests {
     use super::{super::Threads, *};
     use crate::{blocking::endpoint::Security, time::is_expired};
-    use socket2::{Domain, Socket, Type};
-    use std::{
-        io::Read,
-        net::{TcpListener, TcpStream},
-        sync::mpsc,
-    };
+    use std::{io::Read, net::TcpListener, sync::mpsc};
+    use straumr_test_support::Peer;
 
     const SOON: Duration = Duration::from_secs(5);
     const SHORT: Duration = Duration::from_millis(100);
@@ -687,7 +683,7 @@ mod tests {
     const LOTS: usize = 16 << 20;
 
     struct Rig {
-        peer: TcpStream,
+        peer: Peer,
         socket: Endpoint,
         poller: Arc<Poller>,
         watcher: thread::JoinHandle<()>,
@@ -701,12 +697,8 @@ mod tests {
         fn retrying(limit: usize, timeout: Duration, retry: Duration) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             // A small window that stays so, or there may be room for it all.
-            let peer = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-            peer.set_recv_buffer_size(1 << 16).unwrap();
-            peer.connect(&listener.local_addr().unwrap().into())
-                .unwrap();
-            let peer = TcpStream::from(peer);
-            peer.set_read_timeout(Some(SOON)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = Peer::connect_with_buffer(address, 1 << 16, SOON);
             let socket = listener.accept().unwrap().0;
             socket.set_nonblocking(true).unwrap();
             let socket = Endpoint::Tcp(Arc::new(socket), Security::Plain);
@@ -851,7 +843,7 @@ mod tests {
         rig.push(LOTS);
         rig.push(LOTS);
         thread::scope(|scope| {
-            let mut peer = &rig.peer;
+            let mut peer = rig.peer.try_clone().unwrap();
             scope.spawn(move || {
                 thread::sleep(SHORT);
                 // It goes no further than it must, so there is no more.
@@ -921,7 +913,8 @@ mod tests {
             let other = scope.spawn(|| rig.outbox.push(b"x", SOON));
             thread::sleep(SHORT);
             assert!(!other.is_finished());
-            (&rig.peer).read_exact(&mut vec![0; LOTS]).unwrap();
+            let mut peer = rig.peer.try_clone().unwrap();
+            peer.read_exact(&mut vec![0; LOTS]).unwrap();
             assert_eq!(other.join().unwrap().unwrap(), None);
         });
         assert!(matches!(rig.settled(), Rest::Sent));
@@ -1003,7 +996,7 @@ mod tests {
         rig.push(LOTS);
         rig.outbox.set_timeout(SHORT * 10);
         thread::scope(|scope| {
-            let mut peer = &rig.peer;
+            let mut peer = rig.peer.try_clone().unwrap();
             scope.spawn(move || {
                 // Slower than that in all, but never for nearly as long.
                 for _ in 0..16 {

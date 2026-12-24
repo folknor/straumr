@@ -8,6 +8,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+use straumr_test_support::Peer;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -21,14 +22,11 @@ pub(crate) struct Server {
 
 impl Server {
     #[cfg(any(feature = "pac", target_os = "macos"))]
-    pub(crate) fn new(serve: impl FnMut(TcpStream) + Send + 'static) -> Self {
+    pub(crate) fn new(serve: impl FnMut(Peer) + Send + 'static) -> Self {
         Self::on(TcpListener::bind("127.0.0.1:0").unwrap(), serve)
     }
 
-    pub(crate) fn on(
-        listener: TcpListener,
-        mut serve: impl FnMut(TcpStream) + Send + 'static,
-    ) -> Self {
+    pub(crate) fn on(listener: TcpListener, mut serve: impl FnMut(Peer) + Send + 'static) -> Self {
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
@@ -38,11 +36,8 @@ impl Server {
                     return;
                 }
                 let Ok(peer) = peer else { continue };
-                // So that no peer holds the thread for good. It fails on macOS
-                // for one that is gone already, which holds nothing.
-                drop(peer.set_read_timeout(Some(LIMIT)));
-                drop(peer.set_write_timeout(Some(LIMIT)));
-                serve(peer);
+                // So that no peer holds the thread for good.
+                serve(Peer::new(peer, LIMIT));
             }
         });
         Self {

@@ -113,6 +113,8 @@ let_underscore_must_use = "deny"
 # Async safety
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
+# What clippy.toml lists: the options of connected sockets
+disallowed_methods = "deny"
 # Type safety
 large_enum_variant = "deny"
 clone_on_ref_ptr = "deny"

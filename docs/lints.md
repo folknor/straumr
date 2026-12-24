@@ -33,9 +33,33 @@ Left out, on purpose:
   the rustc level, and the rustdoc link lints with them. The rustdoc lints do
   nothing without a rustdoc phase in the check, which costs check time
   (`check-time.md`); they are not adopted until that is measured.
-- natle's `print_stdout`, `print_stderr` and `disallowed_methods` guard its
-  logging and environment owners. Straumr routes event logging through the
-  optional adapter in `straumr-diagnostics`.
+- natle's `print_stdout` and `print_stderr` guard its logging owner. Straumr
+  routes event logging through the optional adapter in `straumr-diagnostics`.
+
+## Options of connected sockets
+
+macOS answers `EINVAL` to every `setsockopt` on a socket that is shut in both
+directions. The peer can do that at any moment: by closing its end of a Unix
+socket, or with a reset over TCP. Linux takes the option all the same, so code that
+sets one and expects no failure works here and fails there now and then.
+
+`disallowed_methods` is therefore denied, and `clippy.toml` lists the setters of
+the standard library, socket2, rustix, Tokio and async-net. What to do instead:
+
+- In a test, `straumr_test_support::Peer` is the other end of a connection. It keeps
+  its timeouts beside the socket, so they can be set at any time, and its
+  constructors set a small receive buffer or an end with a reset before they connect.
+  A test never ignores the error, which would hide real faults.
+- Outside tests, a timeout belongs to `straumr_time::TimedSocket`. An option is set
+  before the connect if there is one. On an accepted socket the refusal is no failure:
+  the code goes on, reads what has come before that, and hears then how the connection
+  ended.
+- Whatever is left has an `#[expect(clippy::disallowed_methods, reason = "...")]` that
+  says why a peer that has gone does no harm there, in a test for instance that it holds
+  the other end itself.
+
+Clippy reads only the nearest `clippy.toml`. That of `straumr-proxy` repeats the list,
+and the `workspace` script compares the two.
 
 ## unsafe
 
@@ -90,7 +114,8 @@ is added to `allow` only after reading its licence, with the crate named in a
 comment if only one crate needs it.
 
 The separate `workspace` script checks dependency inheritance, production
-features that mention dev-only dependencies, and that the sweeps with every
+features that mention dev-only dependencies, that a crate's own `clippy.toml` has the
+root's list, and that the sweeps with every
 feature (`all`, `windows-all`, `macos-all`) list every package and feature.
 
 ## Other platforms
@@ -121,6 +146,10 @@ In `brokkr.toml`, all text-only and fast:
   the transient findings folder; they carry the context inline instead.
 - `build-scripts-set-no-rustc-env`: a changing build-script env recompiles
   the package graph on every check.
+- `no-kernel-timeouts`: the timeouts of the system's sockets, where clippy does not
+  see them: in doctests, and in code for other platforms. It goes by the result
+  that those setters return and ours do not, so it can miss one. A line that has an
+  `expect` for clippy ends in `// held-peer`.
 - `tls-no-allow-dead-code`: `straumr-tls` code unused on some targets carries
   a per-item, cfg-scoped `expect(dead_code, reason = ...)`, never an `allow`,
   so the exception fails once the code is used or gone.
