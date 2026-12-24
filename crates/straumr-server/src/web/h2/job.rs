@@ -3,7 +3,7 @@
 use super::mail::{End, Mail, Over, Part};
 use crate::{
     BodyError, Cancelled, HandoffRefused, Method, Phase,
-    exchange::{BLOCK, UploadState},
+    exchange::{BLOCK, UploadFailure, UploadState},
     failure::{Failed, silent},
     time::Deadline,
     web::{
@@ -72,7 +72,7 @@ impl<A: Deref<Target = App>> Job<A> {
         let mut reply = app.serve(req, sync::Leave::default()).await;
         // The loss of the client is told by the connection.
         let state = Arc::clone(&mail.state);
-        let failure = state.failure().filter(|_| !state.lost());
+        let failure = upload_failure(&state);
         if let Some(trouble) = &mut reply.trouble
             && learned(trouble.error.as_ref(), &state, &mail)
         {
@@ -81,20 +81,18 @@ impl<A: Deref<Target = App>> Job<A> {
         drive::tell(&whose, &mut reply, failure);
         reply.answers(&method);
         let told = failure.is_some();
-        if mail.is_over() {
-            return Ok(());
-        }
-        mail.set_phase(Phase::Response);
-        let mut page = Page {
-            mail: &mail,
-            cfg: &cfg,
+        let sent = if mail.is_over() {
+            Ok(())
+        } else {
+            mail.set_phase(Phase::Response);
+            let mut page = Page {
+                mail: &mail,
+                cfg: &cfg,
+            };
+            answer(&mut page, &app, &whose, &method, reply).await
         };
-        let sent = answer(&mut page, &app, &whose, &method, reply).await;
         // The body goes on beside the reply, and can fail as long.
-        if !told
-            && !state.lost()
-            && let Some(error) = state.failure()
-        {
+        if !told && let Some(error) = upload_failure(&state) {
             whose.upload_failure(error);
         }
         match sent {
@@ -106,13 +104,20 @@ impl<A: Deref<Target = App>> Job<A> {
     }
 }
 
+fn upload_failure(state: &UploadState) -> Option<&BodyError> {
+    match state.first_failure()? {
+        UploadFailure::Body(error) => Some(error),
+        UploadFailure::Connection(_) => None,
+    }
+}
+
 /// Whether a handler has only passed on what a read of the body has told it of
 /// the end of its stream.
 fn learned(error: Option<&io::Error>, state: &UploadState, mail: &Mail) -> bool {
-    match (error.and_then(BodyError::of), state.failure()) {
+    match (error.and_then(BodyError::of), state.first_failure()) {
         (Some(BodyError::Unavailable), _) => mail.is_over(),
-        (Some(BodyError::Io(error)), Some(BodyError::Io(loss))) => {
-            state.lost() && Arc::ptr_eq(error, loss)
+        (Some(BodyError::Io(error)), Some(UploadFailure::Connection(BodyError::Io(loss)))) => {
+            Arc::ptr_eq(error, loss)
         }
         _ => false,
     }
@@ -319,6 +324,29 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
         task::Waker,
     };
+
+    #[test]
+    fn a_reset_only_accounts_for_its_own_upload_error() {
+        for failed_first in [false, true] {
+            let state = UploadState::duplex(
+                BodyFraming::Chunked,
+                Deadline::NEVER,
+                std::time::Instant::now,
+            );
+            if failed_first {
+                let _first = state.fail(BodyError::TooLarge);
+            }
+            state.lose(BodyError::Io(Arc::new(
+                io::ErrorKind::ConnectionReset.into(),
+            )));
+            assert!(state.lost());
+            if failed_first {
+                assert!(matches!(upload_failure(&state), Some(BodyError::TooLarge)));
+            } else {
+                assert!(upload_failure(&state).is_none());
+            }
+        }
+    }
 
     #[test]
     fn chunks_wait_for_the_previous_piece_to_pass_flow_control() {

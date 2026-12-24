@@ -394,13 +394,28 @@ impl HeadFailure {
 #[cfg(feature = "web")]
 #[derive(Default)]
 pub(crate) struct UploadState {
-    failure: std::sync::OnceLock<BodyError>,
+    failure: std::sync::OnceLock<UploadFailure>,
     flow: std::sync::Mutex<UploadFlow>,
     /// The upload's total deadline, for bytes and an end the driver had
     /// already read when it passed.
     total: Option<(Deadline, fn() -> Instant)>,
     /// The peer can go on sending it while the answer is under way.
     duplex: bool,
+}
+/// Record who reports the first failure together with the error. Losing the
+/// connection later cannot change whose failure the reader saw.
+#[cfg(feature = "web")]
+pub(crate) enum UploadFailure {
+    Body(BodyError),
+    Connection(BodyError),
+}
+#[cfg(feature = "web")]
+impl UploadFailure {
+    fn error(&self) -> &BodyError {
+        match self {
+            Self::Body(error) | Self::Connection(error) => error,
+        }
+    }
 }
 /// Who waits for an upload, and has to hear that nobody wants the rest.
 #[cfg(feature = "web")]
@@ -467,16 +482,23 @@ impl UploadState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     pub fn failure(&self) -> Option<&BodyError> {
+        self.first_failure().map(UploadFailure::error)
+    }
+    pub fn first_failure(&self) -> Option<&UploadFailure> {
         self.failure.get()
     }
     /// Record the first failure, unless the exchange no longer waits for one,
     /// and return what a reader is told from here on.
     pub fn fail(&self, failure: BodyError) -> BodyError {
-        let flow = self.flow();
+        self.record(UploadFailure::Body(failure))
+    }
+    fn record(&self, failure: UploadFailure) -> BodyError {
+        let mut flow = self.flow();
+        flow.lost |= matches!(failure, UploadFailure::Connection(_));
         if flow.closed {
             return self.gone();
         }
-        let failure = self.failure.get_or_init(|| failure).clone();
+        let failure = self.failure.get_or_init(|| failure).error().clone();
         Self::unwanted(flow);
         failure
     }
@@ -493,8 +515,7 @@ impl UploadState {
     }
     /// The same for a failure that nobody is left to be told of over there.
     pub fn lose(&self, failure: BodyError) {
-        self.flow().lost = true;
-        let _told = self.fail(failure);
+        let _told = self.record(UploadFailure::Connection(failure));
     }
     /// The connection failed with `error` while the body was wanted: the
     /// driver returns this, and who still reads the body is told as well.
@@ -542,8 +563,8 @@ impl UploadState {
             return Err(self.gone());
         }
         if expired {
-            let failure = || BodyError::Timeout(UploadLimit::Total);
-            let failure = self.failure.get_or_init(failure).clone();
+            let failure = || UploadFailure::Body(BodyError::Timeout(UploadLimit::Total));
+            let failure = self.failure.get_or_init(failure).error().clone();
             Self::unwanted(flow);
             return Err(failure);
         }
