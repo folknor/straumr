@@ -152,30 +152,25 @@ could not run rather than that the certificate was refused.
 ## Using with `ureq`
 
 Enable the `ureq` feature (which turns off `ureq`'s default features; enable
-`json`, `gzip`, etc. on your own `ureq` dependency). For direct requests,
-`TlsConnector::agent` builds a complete agent. With an HTTP/HTTPS proxy, chain
-`ConnectProxyConnector`, `TcpConnector`, and `TlsConnector`:
+`json`, `gzip`, etc. on your own `ureq` dependency). `TlsConnector::agent`
+builds a complete agent:
 
 ```rust
 use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, ConfigError, RootCertStore}};
-use ureq::{Agent, unversioned::{
-    resolver::DefaultResolver,
-    transport::{ConnectProxyConnector, Connector, TcpConnector},
-}};
+use ureq::Agent;
 
 fn agent() -> Result<Agent, ConfigError> {
     let config = ClientConfig::builder(ClientPolicy::public())
         .roots(RootCertStore::mozilla())
         .build()?;
-    Ok(Agent::with_parts(
-        Agent::config_builder().build(),
-        ().chain(ConnectProxyConnector::default())
-            .chain(TcpConnector::default())
-            .chain(TlsConnector::new(&config)?),
-        DefaultResolver::default(),
-    ))
+    Ok(TlsConnector::new(&config)?.agent(Agent::config_builder().build()))
 }
 ```
+
+The agent uses the HTTP, HTTPS or SOCKS proxy of its `ureq` configuration. By
+default `ureq` looks for one in the environment. Set `.proxy(None)` if you never want one.
+Only for a transport of your own is there a need to chain the connectors by hand
+with `Agent::with_parts`.
 
 `TlsConnector` speaks HTTP/1.1, ignores `ureq`'s `tls_config`, refuses a
 `ClientConfig` with a client identity, and reports handshake metadata via

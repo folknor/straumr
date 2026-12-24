@@ -130,7 +130,11 @@ impl core::error::Error for Failure {
 /// This names a layer and gives no advice. Whether the server has acted on the request, or
 /// may get it twice, is for the caller to know.
 ///
-/// With a proxy over TLS each of these can be about the way to the proxy as well.
+/// With a proxy each of these can be about the way to the proxy as well. What an HTTP or HTTPS
+/// proxy answers has an error of ureq's own, and there is `None` for it here. A refusal is
+/// `ureq::Error::ConnectProxyFailed`, and so is an HTTP proxy that closes the connection
+/// before it has answered. A SOCKS proxy that refuses, or closes the connection before it has
+/// answered, is [`Io`](Self::Io).
 ///
 /// # What it cannot tell
 ///
@@ -183,12 +187,13 @@ pub enum UreqFailure<'a> {
     /// with something that only it understands. ureq itself gives `UnexpectedEof` for an answer
     /// that is not complete though the server closed TLS as it should, which its decompression
     /// can turn into an error of its own, and `NotConnected` for an agent that was shut down.
+    /// What a SOCKS proxy refuses is here with only a text of ureq's to say why.
     Io(&'a io::Error),
 }
 
 impl<'a> UreqFailure<'a> {
     /// What failed, or `None` for what only ureq has a name for: a status, a broken rule of
-    /// HTTP, a limit on sizes, a refusal by a proxy, a chain that gave no connection.
+    /// HTTP, a limit on sizes, a refusal by an HTTP proxy, a chain that gave no connection.
     ///
     /// ```
     /// # use straumr_tls::UreqFailure;

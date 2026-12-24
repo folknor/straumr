@@ -54,7 +54,6 @@ compiler's check, and on building for the baseline.
 | ct/barrier | Empty assembly barriers constrain register optimization. They access no memory and issue no optional instructions. |
 | zeroize | Exclusive slices provide the extent. Volatile byte stores reach word alignment, whole words stay within the slice, then a byte tail. Spare storage uses MaybeUninit. String erasure leaves valid UTF-8. |
 | rng/{mod,linux_getrandom,wasm} | Writable slices supply the pointer and byte count to the platform RNG or host import. Linux handles short reads and EINTR and rejects zero or oversized progress. The syscall assembly declares register inputs, outputs and clobbers. The test writer uses the supplied remaining buffer. |
-| tls/signer | poll receives one live repr(C) pollfd. The token now shares an OwnedFd across clones. A raw descriptor borrowed only until the next resume could be recycled while safe code still held a token. A retained token delays close. The device test reads the original byte after dropping the operation. |
 
 ## Secret-dependent work
 

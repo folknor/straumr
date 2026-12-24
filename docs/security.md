@@ -181,8 +181,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   `src/cipher/`), volatile memory wiping (`src/zeroize.rs`,
   `src/bignum/uint.rs`), inline-assembly constant-time barrier
   (`src/ct/barrier.rs`), OS entropy calls (`src/rng/`), Windows CryptoAPI and
-  macOS Security.framework bindings (`src/system/`), Unix `poll` for external
-  signers (`src/tls/signer.rs`), and test-only Valgrind Memcheck requests
+  macOS Security.framework bindings (`src/system/`), and test-only Valgrind Memcheck requests
   (`src/mldsa/memcheck.rs`). See [CPU.md](../crates/straumr-tls/CPU.md).
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP
   (`src/system/winhttp.rs`), Windows SSPI (`src/auth/sspi.rs`), and macOS

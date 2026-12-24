@@ -136,8 +136,8 @@ body and rewraps others. So the connector for it gives a failure of TLS or of th
 under it, at whatever moment, in a type that ureq does not look into, and `UreqFailure` reads
 that. Only a timeout goes back as ureq's own, unless ureq would go on after it on a stream that is
 over. An `io::Error` without the mark is nobody's: it can come from the reader of a request body.
-An I/O error of the lookup, and what the system says to a dial, are marked only where the
-connector makes the agent itself.
+An I/O error of the lookup, and what the system says to a dial or while a proxy is asked for
+the way, are marked only where the connector makes the agent itself.
 
 An HTTP error keeps the `tls::Error` and its `TlsPeer` beside its source, and `tls()` gives
 both, also on the errors of straumr-proxy and on the dial errors of straumr-ws. `None` means

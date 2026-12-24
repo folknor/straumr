@@ -23,7 +23,10 @@ default = ["webpki-roots", "public-suffix"]
 # multi-label public suffix (`*.co.uk`) match nothing. Without it, only
 # single-label suffixes (`*.com`) are refused.
 public-suffix = []
-ureq = ["dep:ureq"]
+# With SOCKS, since ureq reads a proxy from the environment. In a chain without
+# it ureq goes to the server directly if it looks up the host itself, as it does
+# for socks4 and socks5.
+ureq = ["dep:ureq", "ureq/socks-proxy"]
 webpki-roots = ["dep:webpki-root-certs"]
 # Add the system's root bundle to RootCertStore::configured. Outside Unix only
 # what SSL_CERT_FILE or SSL_CERT_DIR names is added.

@@ -15,8 +15,8 @@ use ureq::{
     Agent, Error, Timeout,
     unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
     unversioned::transport::{
-        Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, TcpConnector, Transport,
-        TransportAdapter,
+        Buffers, ConnectProxyConnector, ConnectionDetails, Connector, LazyBuffers, NextTimeout,
+        SocksConnector, TcpConnector, Transport, TransportAdapter,
         time::{Duration, Instant},
     },
 };
@@ -84,7 +84,7 @@ impl TlsConnector {
     ///     .roots(RootCertStore::mozilla())
     ///     .build()?;
     /// let agent = TlsConnector::new(&config)?
-    ///     .agent(ureq::Agent::config_builder().proxy(None).build());
+    ///     .agent(ureq::Agent::config_builder().build());
     /// # }
     /// # Ok::<(), straumr_tls::tls::ConfigError>(())
     /// ```
@@ -103,18 +103,31 @@ impl TlsConnector {
         })
     }
 
-    /// Builds a ureq agent with the default resolver and TCP followed by TLS. An `https` URL
-    /// whose host cannot be verified as a name or an address fails before it is looked up.
+    /// Builds a ureq agent with the default resolver, that goes to the server directly or
+    /// through the proxy in `config`, or in the configuration of a request. An `https` URL
+    /// whose host cannot be verified as a name or an address fails before it is looked up or a
+    /// proxy hears of it.
     ///
-    /// Set `config` with `proxy(None)` for direct requests. For proxy tunnels
-    /// or custom transports, chain this connector after the appropriate
-    /// transport and construct the agent with `Agent::with_parts`. Such a host is then
-    /// refused once the chain comes to this connector, and [`UreqFailure`] knows less
-    /// about a lookup or a dial that failed.
+    /// ureq looks for a proxy in the environment, and with its `win-system-proxy` in the
+    /// settings of Windows, unless the configuration is built with one or with `proxy(None)`
+    /// for none. HTTP and HTTPS proxies are asked for a tunnel with
+    /// `CONNECT`, also for an `http` URL, and SOCKS proxies work too. TLS to an HTTPS proxy
+    /// is that of this connector, and so has to satisfy the same [`ClientConfig`].
+    ///
+    /// For a transport of your own, chain this connector after it and construct the agent with
+    /// `Agent::with_parts`. A host that cannot be verified is then refused once the chain
+    /// comes to this connector, and [`UreqFailure`] knows less about a lookup or a dial that
+    /// failed. A proxy is used only if the chain has a connector for it: without one, ureq may
+    /// go to the server directly.
     pub fn agent(self, config: ureq::config::Config) -> Agent {
+        // Whichever has a connection first is the way, and the rest pass it on.
+        let way =
+            ().chain(SocksConnector::default())
+                .chain(ConnectProxyConnector::default())
+                .chain(TcpConnector::default());
         Agent::with_parts(
             config,
-            ().chain(Dialler(TcpConnector::default())).chain(self),
+            Dialler(way).chain(self),
             NamedHosts(DefaultResolver::default()),
         )
     }
@@ -146,6 +159,14 @@ fn reference_name(uri: &ureq::http::Uri) -> Result<ReferenceName, Failure> {
     .ok_or(Failure::ServerName)
 }
 
+/// What [`reference_name`] refuses, for whoever comes before TLS.
+fn named(uri: &ureq::http::Uri) -> Result<(), Failure> {
+    if uri.scheme() == Some(&ureq::http::uri::Scheme::HTTPS) {
+        reference_name(uri)?;
+    }
+    Ok(())
+}
+
 /// Looks up no host for TLS that could not be verified afterwards.
 #[derive(Debug)]
 struct NamedHosts(DefaultResolver);
@@ -156,9 +177,7 @@ impl Resolver for NamedHosts {
         config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, Error> {
-        if uri.scheme() == Some(&ureq::http::uri::Scheme::HTTPS) {
-            reference_name(uri)?;
-        }
+        named(uri)?;
         self.0.resolve(uri, config, timeout).map_err(looked_up)
     }
 }
@@ -169,21 +188,26 @@ fn looked_up(error: Error) -> Error {
     }
 }
 
-/// TCP that says of what the system refused that it was the connection.
+/// The way to the server, that says of what the system refused that it was the connection.
+///
+/// It asks no proxy for a host that could not be verified afterwards. Most proxies look up the
+/// host themselves, and then [`NamedHosts`] is never asked about it.
 #[derive(Debug)]
-struct Dialler(TcpConnector);
-impl<In: Transport> Connector<In> for Dialler {
-    type Out = <TcpConnector as Connector<In>>::Out;
+struct Dialler<C>(C);
+impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
+    type Out = C::Out;
     fn connect(
         &self,
         details: &ConnectionDetails,
         previous: Option<In>,
     ) -> Result<Option<Self::Out>, Error> {
+        named(details.uri)?;
         self.0.connect(details, previous).map_err(dialled)
     }
 }
-/// What has no code of the system stays as it is, since ureq says two things of its own
-/// here: that the agent was shut down, and a refusal where there was no address to try.
+/// What has no code of the system stays as it is, since ureq says things of its own here: that
+/// the agent was shut down, a refusal where there was no address to try, and what a SOCKS
+/// proxy answered.
 ///
 /// On macOS the code can be `EINVAL` for a peer that resets at once: it is what the system
 /// says to `TCP_NODELAY` then, which ureq sets after the connect. A connect can fail with it
