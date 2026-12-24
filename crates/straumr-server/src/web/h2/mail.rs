@@ -500,3 +500,41 @@ impl Drop for Incoming {
         self.0.let_go();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BodyFraming, BodyLimit, web::Body};
+    use futures_lite::future::block_on;
+
+    #[test]
+    fn a_failed_read_returns_unread_credit_before_the_body_is_dropped() {
+        for expired in [false, true] {
+            let clock = Instant::now;
+            let total = if expired {
+                Deadline::at(clock())
+            } else {
+                Deadline::NEVER
+            };
+            let state = Arc::new(UploadState::duplex(BodyFraming::Chunked, total, clock));
+            let mail = Mail::new(1, Arc::default(), Arc::clone(&state), clock, Duration::MAX);
+            let mut body = Body::new(Box::new(Incoming(Arc::clone(&mail))), state);
+            body.enter(BodyLimit(0)).unwrap();
+            assert!(mail.deliver(&[1; BLOCK], false));
+            for _ in 0..2 {
+                let error = block_on(body.read(&mut [0])).unwrap_err();
+                if expired {
+                    assert!(matches!(error, BodyError::Timeout(UploadLimit::Total)));
+                } else {
+                    assert!(matches!(error, BodyError::TooLarge));
+                }
+            }
+            let look = mail.look();
+            // A route limit consumes one probe byte. A timeout consumes none.
+            assert_eq!(look.taken, usize::from(!expired));
+            assert_eq!(look.dropped, BLOCK - look.taken);
+            drop(body);
+            assert_eq!(mail.look().dropped, 0);
+        }
+    }
+}

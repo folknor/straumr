@@ -161,9 +161,26 @@ impl Body {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<Result<usize, BodyError>> {
+        let result = self.poll_source(cx, buf);
+        // A failed upload can never yield another byte. Release its feed now,
+        // even if the handler keeps the Body. On HTTP/2 this returns unread
+        // bytes to the connection window, including on a local limit or timeout.
+        if matches!(result, Poll::Ready(Err(_))) && self.state.failure().is_some() {
+            self.source = None;
+        }
+        result
+    }
+    fn poll_source(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<Result<usize, BodyError>> {
         // Whoever polled last need not be the one who does now.
         self.stop_waiting();
         let Some(source) = &mut self.source else {
+            if let Some(error) = self.state.failure() {
+                return Poll::Ready(Err(error.clone()));
+            }
             return Poll::Ready(if buf.is_empty() || self.state.finished() {
                 Ok(0)
             } else {
