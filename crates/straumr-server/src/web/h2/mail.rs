@@ -134,6 +134,12 @@ impl Inner {
         self.give_up = Deadline::NEVER;
         self.reader.take()
     }
+    /// Nobody takes what is left, and it goes back to the client's window.
+    fn discard(&mut self) -> Vec<u8> {
+        self.dropped += self.data.len() - self.at;
+        self.at = 0;
+        std::mem::take(&mut self.data)
+    }
 }
 
 impl Mail {
@@ -205,6 +211,12 @@ impl Mail {
     /// Bytes of the body, and whether these were the last. False if nobody
     /// wants them.
     pub fn deliver(&self, data: &[u8], last: bool) -> bool {
+        // Whoever keeps a body that has failed cannot read it, and is not to
+        // hold up the others with it.
+        if self.state.failure().is_some() {
+            self.stir();
+            return false;
+        }
         let now = (self.clock)();
         let mut inner = lock(&self.inner);
         // A wake at the deadline does not guarantee a poll before the
@@ -239,9 +251,18 @@ impl Mail {
         reader.into_iter().for_each(Waker::wake);
         wanted
     }
-    /// The body has failed, and its state knows of that.
+    /// The body has failed, and its state knows of that, unless nobody has the
+    /// body any more.
     pub fn stir(&self) {
-        let reader = lock(&self.inner).stop_waiting();
+        let mut inner = lock(&self.inner);
+        let data = inner.discard();
+        let reader = inner.stop_waiting();
+        if inner.dropped > 0 {
+            self.ring(inner);
+        } else {
+            drop(inner);
+        }
+        drop(data);
         reader.into_iter().for_each(Waker::wake);
     }
     /// The next part of the response. There is room for another one then.
@@ -437,9 +458,7 @@ impl Mail {
     fn let_go(&self) {
         let mut inner = lock(&self.inner);
         inner.unwanted = true;
-        inner.dropped += inner.data.len() - inner.at;
-        inner.at = 0;
-        let data = std::mem::take(&mut inner.data);
+        let data = inner.discard();
         let reader = inner.stop_waiting();
         if inner.dropped + inner.taken > 0 {
             self.ring(inner);

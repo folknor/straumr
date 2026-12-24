@@ -1555,6 +1555,71 @@ fn a_synchronous_handler_keeps_its_place_until_it_returns() {
     });
 }
 
+/// The same if whoever called it has given it up by itself, after the client did.
+#[test]
+fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
+    everywhere(|at| {
+        let gate = Arc::new(Barrier::new(2));
+        let begun = Arc::new(AtomicUsize::new(0));
+        let quit = Arc::new(AtomicUsize::new(0));
+        let mut app = app();
+        let (waits, count) = (Arc::clone(&gate), Arc::clone(&begun));
+        app.blocking_route(Method::GET, "/busy", BodyLimit(0), move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            waits.wait();
+            ok()
+        });
+        let told = Arc::clone(&quit);
+        app.layer(move |req, next| {
+            let told = Arc::clone(&told);
+            async move {
+                if req.head.view().path() != "/busy" {
+                    return next.run(req).await;
+                }
+                let late = std::future::poll_fn(|cx| {
+                    if told.load(Ordering::SeqCst) == 0 {
+                        cx.waker().wake_by_ref();
+                        return std::task::Poll::Pending;
+                    }
+                    std::task::Poll::Ready(Reply::from(ok()))
+                });
+                futures_lite::future::or(next.run(req), late).await
+            }
+        });
+        let server = start_with(at, app, |setup| {
+            setup.config.on_disconnect = OnDisconnect::Ignore;
+            let limits = &mut setup.config.http2.as_mut().unwrap().limits;
+            *limits = limits.max_concurrent_streams(1);
+        });
+        let mut client = server.client();
+        client.flush().unwrap();
+        client.until(|client| client.conn.stream_limit() == 1);
+        let busy = client.get("/busy");
+        reaches(&begun, 1);
+        client.conn.reset(busy, ErrorCode::CANCEL);
+        client.flush().unwrap();
+        // The server has heard of it.
+        server.event();
+        quit.store(1, Ordering::SeqCst);
+        thread::sleep(MOMENT / 3);
+        let refused = client.get("/");
+        let cause = client.wait(refused).reset.unwrap();
+        assert!(matches!(cause, ResetCause::Peer(ErrorCode::REFUSED_STREAM)));
+        gate.wait();
+        let start = Instant::now();
+        loop {
+            let next = client.get("/");
+            if client.wait(next).status == 200 {
+                break;
+            }
+            assert!(start.elapsed() < TIME, "it never gets the place back");
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(client);
+        server.finish();
+    });
+}
+
 /// The time of the connection runs out over work that it has left behind. Its
 /// driver is still told what has ended it.
 #[test]

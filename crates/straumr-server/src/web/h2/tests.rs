@@ -3,7 +3,10 @@ use crate::{BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn, web:
 use futures_lite::future::block_on;
 use straumr_http_core::{
     Authority, OriginForm,
-    h2::conn::{RequestMarks, RequestParts, Scheme},
+    h2::{
+        conn::{RequestMarks, RequestParts, Scheme},
+        frame::{self, Frame, SettingId},
+    },
 };
 
 /// Only a wait for the peer counts, and a block starts it again.
@@ -383,4 +386,254 @@ fn an_engine_generated_431_also_needs_confirmation() {
     assert_eq!(reply, Some(431));
     assert!(!conn.confirmed());
     assert_eq!(conn.owed, conn.said());
+}
+
+fn conn<'a>(
+    app: &'a App,
+    cfg: Config,
+    info: &'a ContextInfo,
+    threads: &'a Threads,
+    since: Instant,
+) -> Conn<'a> {
+    Conn::new(Start {
+        app,
+        cfg,
+        http2: Http2::default(),
+        info,
+        whose: Whose::default(),
+        threads,
+        input: Vec::new(),
+        since,
+    })
+}
+fn parts(method: Method) -> RequestParts<'static> {
+    RequestParts {
+        method,
+        scheme: Scheme::Http,
+        authority: Authority::parse("example.com").unwrap(),
+        path: OriginForm::parse("/"),
+        fields: &[],
+        marks: RequestMarks::default(),
+    }
+}
+
+/// Nobody can read it any more, whoever still keeps it.
+#[test]
+fn a_body_that_has_failed_holds_no_shared_credit() {
+    let clock = Instant::now;
+    let state = Arc::new(UploadState::duplex(
+        BodyFraming::Chunked,
+        Deadline::NEVER,
+        clock,
+    ));
+    let mail = Mail::new(1, Arc::default(), state, clock, Duration::MAX);
+    let _kept = Incoming(Arc::clone(&mail));
+    assert!(mail.deliver(&[0; 10], false));
+    let error = BodyError::Malformed(PeerError::BodyTooLarge);
+    let _told = mail.state.fail(error);
+    mail.stir();
+    assert_eq!(mail.look().dropped, 10);
+    assert!(!mail.deliver(&[0; 5], false));
+    assert_eq!(mail.look().dropped, 0);
+}
+
+/// Trailers that are refused have been received as well.
+#[test]
+fn refused_trailers_leave_the_next_head_its_time() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let cfg = Config::default();
+    let since = Instant::now();
+    let mut conn = conn(&app, cfg, &info, &threads, since);
+    let mut link = crate::web::drive::memory_link();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let stream = client.send_request(&parts(Method::POST), false).unwrap();
+    let mut wire = client.output().to_vec();
+    client.consume_output(wire.len());
+    // Trailers have to end the stream.
+    let trailers = Frame::Headers {
+        stream,
+        end_stream: false,
+        end_headers: true,
+        priority: None,
+        fragment: &[0x82],
+        padding: None,
+    };
+    frame::encode(&trailers, 16_384, &mut wire).unwrap();
+    let last = wire.pop().unwrap();
+    conn.input = wire;
+    conn.digest(&mut link).unwrap();
+    let deadline = |start| Some(Deadline::after(start, cfg.exchange.head_timeouts.head));
+    assert_eq!(conn.heads(&mut link, since), deadline(since));
+
+    client.send_request(&parts(Method::GET), true).unwrap();
+    let next = client.output();
+    conn.input = vec![last];
+    conn.input.extend_from_slice(&next[..next.len() - 1]);
+    conn.digest(&mut link).unwrap();
+    assert!(conn.streams.values().all(|stream| !stream.open));
+    let later = since + Duration::from_secs(1);
+    assert_eq!(conn.heads(&mut link, later), deadline(later));
+}
+
+/// Trailers for a request that was given up are received without any event.
+#[test]
+fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let cfg = Config::default();
+    let since = Instant::now();
+    let mut conn = conn(&app, cfg, &info, &threads, since);
+    let mut link = crate::web::drive::memory_link();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let stream = client.send_request(&parts(Method::POST), false).unwrap();
+    conn.input = client.output().to_vec();
+    client.consume_output(usize::MAX);
+    conn.digest(&mut link).unwrap();
+    conn.engine.reset(stream, ErrorCode::CANCEL);
+
+    client.send_trailers(stream, &[]).unwrap();
+    client.send_request(&parts(Method::GET), true).unwrap();
+    let wire = client.output();
+    // Empty trailers are a frame header alone.
+    let (begun, rest) = wire.split_at(8);
+    conn.input = begun.to_vec();
+    conn.digest(&mut link).unwrap();
+    let deadline = |start| Some(Deadline::after(start, cfg.exchange.head_timeouts.head));
+    assert_eq!(conn.heads(&mut link, since), deadline(since));
+
+    let later = since + Duration::from_secs(1);
+    // Still the same block.
+    assert_eq!(conn.heads(&mut link, later), deadline(since));
+    conn.input = rest[..rest.len() - 1].to_vec();
+    conn.digest(&mut link).unwrap();
+    assert!(conn.engine.receiving_head());
+    assert_eq!(conn.heads(&mut link, later), deadline(later));
+}
+
+/// Replies wait while the client has no window for the connection. That it
+/// opens one for as long as no stream can use it, or for a byte, is no progress.
+#[test]
+fn a_window_opened_for_a_moment_does_not_renew_the_time() {
+    thread_local! {
+        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(FinalStatus::OK).body(vec![7; 200_000])
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cfg = Config::default();
+    cfg.transport.clocks.monotonic = || NOW.get();
+    cfg.transport.write_timeout = Duration::from_secs(10);
+    let mut conn = conn(&app, cfg, &info, &threads, NOW.get());
+    let mut link = crate::web::drive::memory_link();
+    let mut client = ClientConn::new(
+        crate::h2::conn::Config::default()
+            .stream_window(65_535)
+            .connection_window(65_535),
+    );
+    for _ in 0..2 {
+        client.send_request(&parts(Method::GET), true).unwrap();
+    }
+    let mut step = |conn: &mut Conn<'_>, input: &[u8]| {
+        let mut cx = Context::from_waker(Waker::noop());
+        conn.input.extend_from_slice(input);
+        loop {
+            let mut moved = conn.hear(&cx);
+            conn.digest(&mut link).unwrap();
+            moved |= conn.fill();
+            moved |= conn.write(&mut link, &mut cx).unwrap();
+            if !moved {
+                return conn.settle(&mut link, &mut cx);
+            }
+        }
+    };
+    let window = |size| {
+        let mut wire = Vec::new();
+        let settings = [(SettingId::INITIAL_WINDOW_SIZE, size)];
+        frame::settings_frame(&settings, 16_384, &mut wire).unwrap();
+        wire
+    };
+    assert!(matches!(step(&mut conn, client.output()), Turn::Wait));
+    assert_eq!(conn.engine.connection_send_window(), 0);
+
+    NOW.set(NOW.get() + Duration::from_secs(6));
+    let mut opened = window(0);
+    let update = Frame::WindowUpdate {
+        stream: StreamId::ZERO,
+        increment: 1,
+    };
+    frame::encode(&update, 16_384, &mut opened).unwrap();
+    assert!(matches!(step(&mut conn, &opened), Turn::Wait));
+    assert_eq!(conn.engine.connection_send_window(), 1);
+    assert!(matches!(step(&mut conn, &window(65_535)), Turn::Wait));
+    assert_eq!(conn.engine.connection_send_window(), 0);
+
+    NOW.set(NOW.get() + Duration::from_secs(6));
+    assert!(matches!(
+        step(&mut conn, &[]),
+        Turn::Over(Over { result: Err(_), .. })
+    ));
+}
+
+/// The socket has no room, or every call on it is interrupted.
+struct Stuck<L>(L, bool);
+impl<L: Link> Stuck<L> {
+    fn call<T>(&self) -> Poll<io::Result<T>> {
+        if self.1 {
+            Poll::Ready(Err(io::ErrorKind::Interrupted.into()))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+impl<L: Link> Link for Stuck<L> {
+    type Wire = L::Wire;
+    fn wire(&mut self) -> &mut Self::Wire {
+        self.0.wire()
+    }
+    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+        self.call()
+    }
+    fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        self.call()
+    }
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.call()
+    }
+    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
+        self.0.poll_wait(cx, end)
+    }
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.poll_stop(cx)
+    }
+    fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.poll_evicted(cx)
+    }
+    fn release(&mut self) {
+        self.0.release();
+    }
+}
+
+#[test]
+fn a_connection_that_has_ended_waits_for_room_and_tries_again_if_interrupted() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cx = Context::from_waker(Waker::noop());
+    let since = Instant::now();
+    let mut conn = conn(&app, Config::default(), &info, &threads, since);
+    // It has read something that it will not look at any more.
+    conn.input = vec![0];
+    conn.finish(Ok(()));
+    let full = &mut Stuck(crate::web::drive::memory_link(), false);
+    assert!(matches!(conn.turn(full, &mut cx), Turn::Wait));
+
+    let interrupted = &mut Stuck(crate::web::drive::memory_link(), true);
+    assert!(matches!(conn.turn(interrupted, &mut cx), Turn::Again));
+    // The same with nothing left but to flush.
+    conn.engine.consume_output(usize::MAX);
+    conn.flushed = false;
+    assert!(matches!(conn.turn(interrupted, &mut cx), Turn::Again));
+    assert!(!conn.flushed);
 }

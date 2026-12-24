@@ -245,7 +245,8 @@ struct Stream<'a> {
     mail: Arc<Mail>,
     waker: Waker,
     work: Option<Running<'a>>,
-    /// The connection has let go of it before it heard that it was done.
+    /// The connection has let go of it, or its client has, before its work was
+    /// done.
     cut: bool,
     /// The synchronous work there is for it, which nobody can drop.
     busy: Arc<AtomicUsize>,
@@ -301,6 +302,9 @@ impl Stream<'_> {
             OnDisconnect::EndReply => self.mail.phase() == Phase::Response,
             OnDisconnect::EndRequest => true,
         };
+        // Also if the work is let go on. It can end before synchronous code does
+        // that it has called.
+        self.cut |= self.work.is_some();
         self.shut();
         if ends {
             self.halt();
@@ -358,8 +362,9 @@ struct Conn<'a> {
     idle: Option<Instant>,
     /// Not before the first request: there is a time for that.
     served: bool,
-    /// Since when a field block is on its way.
-    head: Option<Instant>,
+    /// The field block on its way, by the number of those before it, and since
+    /// when it is.
+    head: Option<(u64, Instant)>,
     /// The idle slot has been marked busy receiving a head.
     resumed: bool,
     shrunk: bool,
@@ -471,8 +476,10 @@ impl<'a> Conn<'a> {
             self.stopped = true;
             self.drain();
         }
-        let mut moved = !self.input.is_empty();
+        let mut moved = false;
         if self.last.is_none() {
+            // Nobody takes what is left of it after that.
+            moved = !self.input.is_empty();
             moved |= self.hear(cx);
             if let Err(error) = self.digest(link) {
                 self.finish(Err(Http2Error::Connection(error).into()));
@@ -597,14 +604,6 @@ impl<'a> Conn<'a> {
             let taken = self.engine.feed(&input[fed..]);
             fed += taken;
             while let Some(event) = self.engine.poll()? {
-                // One read can finish a field block and begin another.
-                // The latter gets its own time even if we never slept.
-                if matches!(
-                    &event,
-                    Event::Request { .. } | Event::Trailers { .. } | Event::Rejected { .. }
-                ) {
-                    self.head = None;
-                }
                 match event {
                     Event::Request {
                         stream,
@@ -634,6 +633,8 @@ impl<'a> Conn<'a> {
                     }
                     Event::Reset { stream, cause, .. } => self.reset_by_peer(stream.value(), cause),
                     Event::Rejected { reason, .. } => {
+                        // An idle connection has buffers again for that.
+                        self.shrunk = false;
                         if matches!(reason, Rejection::HeadersTooLarge) {
                             // The engine queued a 431 without going through fill.
                             self.owed = self.said();
@@ -916,7 +917,10 @@ impl<'a> Conn<'a> {
                     self.flushed = false;
                     any = true;
                 }
-                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                // Nobody else wakes us for another try.
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                    any = true;
+                }
                 Poll::Ready(Err(error)) => return Err(error),
                 Poll::Pending => return Ok(any),
             }
@@ -925,8 +929,11 @@ impl<'a> Conn<'a> {
             && self.engine.output().is_empty()
             && let Poll::Ready(done) = link.poll_flush(cx)
         {
-            done?;
-            self.flushed = true;
+            match done {
+                Ok(()) => self.flushed = true,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
             any = true;
         }
         Ok(any)
@@ -938,7 +945,7 @@ impl<'a> Conn<'a> {
         let budget = self.cfg.transport.write_timeout;
         let silent = self.engine.output().is_empty() && self.flushed;
         let room = self.engine.connection_send_window() > 0;
-        let mut starved = false;
+        let (mut blocked, mut starved) = (false, false);
         let mut end = Deadline::NEVER;
         let mut late = Vec::new();
         for (&number, stream) in &mut self.streams {
@@ -951,6 +958,7 @@ impl<'a> Conn<'a> {
             }
             let pending = stream.pending() > 0 && stream.head.is_none();
             let shut = pending && self.engine.stream_send_window(id(number)) == 0;
+            blocked |= pending;
             starved |= pending && !room;
             stream.stall.watch(shut && room, now);
             let until = stream.stall.end(budget);
@@ -967,7 +975,9 @@ impl<'a> Conn<'a> {
             return Turn::Again;
         }
         self.stall.watch(!silent || starved, now);
-        if silent && !starved {
+        // A client that opens its window for a moment, while there is still a reply
+        // that waits, has taken nothing yet and gets no new time for that.
+        if silent && !blocked {
             self.stall = Stall::default();
         }
         let until = self.stall.end(budget);
@@ -1072,12 +1082,17 @@ impl<'a> Conn<'a> {
             return None;
         }
         if begun {
-            self.head.get_or_insert(now);
+            // One read can finish a field block and begin another, with or
+            // without an event for the first. The latter gets its own time.
+            let block = self.engine.field_blocks();
+            if self.head.is_none_or(|(known, _)| known != block) {
+                self.head = Some((block, now));
+            }
         } else {
             self.head = None;
         }
         let head = |since| Deadline::after(since, timeouts.head);
-        let mut end = self.head.map_or(Deadline::NEVER, head);
+        let mut end = self.head.map_or(Deadline::NEVER, |(_, since)| head(since));
         if let Some(since) = self.idle {
             let first = !self.served;
             if first {
