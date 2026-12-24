@@ -253,10 +253,11 @@ is `FailureCause::Http2`: `Http2Error::Connection` ends the connection,
 
 Before the server closes an HTTP/2 connection that has nothing under way, it makes
 sure that the client has read its last reply. Unless an earlier answer says so
-already, it asks with a `PING` and waits for the answer. A stop always sends one,
-also if there was no reply, and if the last reply comes after that, the server asks
-again. No thread waits, and it is not reported if the client leaves during that wait,
-or if `connection_timeout` ends it.
+already, it asks with a `PING` and waits for the answer. While the client can
+still send, a stop sends one even if there was no reply. If the last reply
+comes after that, the server asks again. No thread waits. The server reports
+no failure if the client leaves during that wait or if `connection_timeout`
+ends it.
 After these times the server closes the connection without an answer, and what the
 client has not read by then can be lost:
 
@@ -271,7 +272,10 @@ client has not read by then can be lost:
 It is idle once no request has work under way and the system has taken all of the
 replies.
 
-A client that ends its sending side is sent the rest, and is not asked.
+Once the server sees the end of the client's sending side, it sends no more
+probes. With the default `OnDisconnect::Ignore`, it continues sending replies
+as far as the remaining flow-control windows allow. `OnDisconnect::EndReply`
+and `OnDisconnect::EndRequest` treat that same EOF as a disconnect.
 
 ## Telling a timeout from a lost connection
 

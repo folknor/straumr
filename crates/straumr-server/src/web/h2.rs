@@ -1252,7 +1252,9 @@ impl<'a> Conn<'a> {
 
     /// Take no more requests, and let the client know.
     fn drain(&mut self) {
-        if !self.draining {
+        // After EOF no more requests can arrive and no PING can be
+        // answered. The open streams already finish under the EOF path.
+        if !self.draining && !self.eof {
             self.draining = true;
             self.engine.shutdown();
             self.drained = self.said();

@@ -983,3 +983,39 @@ fn h2_an_idle_head_timeout_does_not_wait_for_room_for_goaway() {
     ));
     assert!(!conn.engine.output().is_empty());
 }
+
+#[test]
+fn h2_a_stop_after_eof_sends_the_reply_without_a_probe() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, Config::default(), &info, &threads, Instant::now());
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let stream = client.send_request(&parts(Method::GET), true).unwrap();
+    conn.input = client.output().to_vec();
+    client.consume_output(usize::MAX);
+    conn.digest(&mut crate::web::drive::memory_link()).unwrap();
+    conn.end_of_input();
+    conn.drain();
+    let cx = Context::from_waker(Waker::noop());
+    while conn.hear(&cx) {
+        conn.fill();
+    }
+
+    let wire = conn.engine.output();
+    assert_eq!(client.feed(wire), wire.len());
+    let mut replied = false;
+    while let Some(event) = client.poll().unwrap() {
+        if let Event::Response { stream: id, .. } = event {
+            replied |= id == stream;
+        }
+    }
+    assert!(replied);
+    let mut rest = wire;
+    while !rest.is_empty() {
+        let frame::Decoded::Frame { frame, len } = frame::decode(rest, 16_384).unwrap() else {
+            panic!("incomplete output");
+        };
+        assert!(!matches!(frame, Frame::Ping { .. }));
+        rest = &rest[len..];
+    }
+}
