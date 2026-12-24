@@ -256,3 +256,31 @@ fn a_write_across_a_block_boundary_counts_towards_the_next_block() {
     stall.moved(1);
     assert_eq!(stall.end(budget), Deadline::NEVER);
 }
+
+/// Five readers can consume the whole shared window without any of them
+/// reading a full block. They may keep their bodies while awaiting other work.
+#[test]
+fn short_reads_return_shared_credit_without_another_poll() {
+    let bell = Arc::new(Bell::default());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut bodies = Vec::new();
+    let mut buf = vec![0; 65_535 / 5];
+    for number in [1, 3, 5, 7, 9] {
+        let clock = Instant::now;
+        let state = Arc::new(UploadState::duplex(
+            BodyFraming::Chunked,
+            Deadline::NEVER,
+            clock,
+        ));
+        let mail = Mail::new(number, Arc::clone(&bell), state, clock, Duration::MAX);
+        assert!(mail.deliver(&buf, false));
+        let mut body = Incoming(mail);
+        assert!(
+            matches!(body.poll_feed(&mut cx, &mut buf, false), Poll::Ready(Ok(n)) if n == buf.len())
+        );
+        bodies.push(body);
+    }
+    assert_eq!(bell.answer(&cx), [1, 3, 5, 7, 9]);
+    let taken: usize = bodies.iter().map(|body| body.0.look().taken).sum();
+    assert_eq!(taken, 65_535);
+}

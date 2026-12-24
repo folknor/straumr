@@ -407,13 +407,10 @@ impl Mail {
                 inner.at = 0;
                 std::mem::take(&mut inner.data)
             });
-            // What is left goes back with the next look at the latest, which a
-            // reader that waits asks for.
-            if inner.taken >= BLOCK {
-                self.ring(inner);
-            } else {
-                drop(inner);
-            }
+            // Several short reads on different streams can exhaust the
+            // connection window. Ring even if the reader never polls again.
+            // The bell coalesces reads until the next look.
+            self.ring(inner);
             drop(old);
             return Poll::Ready(Ok(n));
         }
