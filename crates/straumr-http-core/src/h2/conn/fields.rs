@@ -59,7 +59,7 @@ pub(crate) struct Mapped {
     pub(crate) protocol: Option<alloc::boxed::Box<[u8]>>,
 }
 
-use crate::grammar::{field_text_run, is_tchar, trim_ows};
+use crate::grammar::{HostPort, field_text_run, is_tchar, trim_ows};
 
 /// A regular field name: a token of lowercase characters.
 pub(crate) fn check_name(name: &[u8]) -> Result<(), Malformed> {
@@ -135,6 +135,24 @@ struct Pseudo<'a> {
     protocol: Option<&'a [u8]>,
 }
 
+/// RFC 9113 section 8.3.1 compares the entities named by Host and
+/// :authority. Keep the original :authority spelling for the mapped head.
+fn same_authority(authority: &[u8], host: &[u8], scheme: Option<Scheme>) -> bool {
+    // The HTTP/1.1 parser checks the common value. Its Host grammar also
+    // allows names that are not concrete endpoints.
+    if authority.eq_ignore_ascii_case(host) {
+        return true;
+    }
+    let (Some(a), Some(h)) = (HostPort::parse(authority), HostPort::parse(host)) else {
+        return false;
+    };
+    let default_port = scheme.map(|s| match s {
+        Scheme::Http => 80,
+        Scheme::Https => 443,
+    });
+    a.host.eq_ignore_ascii_case(&h.host) && a.port.or(default_port) == h.port.or(default_port)
+}
+
 /// Checks a request's field section and maps it onto an HTTP/1.1 head.
 /// `synth` is scratch space for the HTTP/1.1 rendering; `slots` holds the
 /// parser's field records. `extended` accepts `:protocol` (this side
@@ -205,8 +223,8 @@ pub(crate) fn map_request(
         None
     } else {
         match p.scheme.ok_or(Malformed::MissingPseudo)? {
-            b"https" => Some(Scheme::Https),
-            b"http" => Some(Scheme::Http),
+            s if s.eq_ignore_ascii_case(b"https") => Some(Scheme::Https),
+            s if s.eq_ignore_ascii_case(b"http") => Some(Scheme::Http),
             _ => return Err(Malformed::Scheme),
         }
     };
@@ -221,7 +239,7 @@ pub(crate) fn map_request(
         path
     };
     let authority = match (p.authority, host) {
-        (Some(a), Some(h)) if !a.eq_ignore_ascii_case(h) => return Err(Malformed::Authority),
+        (Some(a), Some(h)) if !same_authority(a, h, scheme) => return Err(Malformed::Authority),
         (Some(a), _) => Some(a),
         (None, h) => h,
     };
@@ -454,6 +472,45 @@ mod tests {
         assert_eq!(h.framing(), crate::BodyFraming::None);
         assert_eq!(m.scheme, Some(Scheme::Https));
         assert_eq!(m.method, Kind::Get);
+    }
+
+    #[test]
+    fn scheme_names_are_case_insensitive() {
+        for (name, expected) in [
+            (b"HTTP".as_slice(), Scheme::Http),
+            (b"HtTpS", Scheme::Https),
+        ] {
+            let mut fields = BASE;
+            fields[1].1 = name;
+            assert_eq!(map(&fields, true).unwrap().scheme, Some(expected));
+        }
+    }
+
+    #[test]
+    fn host_comparison_uses_the_request_scheme_and_preserves_authority() {
+        for (scheme, authority, host) in [
+            ("https", "example.com", "EXAMPLE.com:443"),
+            ("http", "example.com:80", "example.com"),
+            ("https", "example.com:", "example.com"),
+            ("https", "[::1]:8443", "[0:0:0:0:0:0:0:1]:8443"),
+        ] {
+            let mut fields = BASE.to_vec();
+            fields[1].1 = scheme.as_bytes();
+            fields[2].1 = authority.as_bytes();
+            fields.push((b"host", host.as_bytes()));
+            let mapped = map(&fields, true).unwrap();
+            assert_eq!(mapped.head.view().host(), Some(authority));
+        }
+        for host in ["example.com:80", "other.com:443", "example.com:65536"] {
+            let fields = with(&[(b"host", host.as_bytes())]);
+            assert_eq!(map(&fields, true).err(), Some(Malformed::Authority));
+        }
+        let connect = &[
+            (b":method".as_slice(), b"CONNECT".as_slice()),
+            (b":authority", b"example.com:443"),
+            (b"host", b"example.com"),
+        ];
+        assert_eq!(map(connect, false).err(), Some(Malformed::Authority));
     }
 
     #[test]
