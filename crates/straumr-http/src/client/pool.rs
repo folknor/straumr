@@ -3,7 +3,7 @@ use super::*;
 use async_lock::MutexGuardArc;
 use std::sync::{
     Mutex, MutexGuard, Weak,
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
@@ -46,6 +46,7 @@ type Guard = MutexGuardArc<Option<Error>>;
 
 struct Origin {
     last_checkout: u64,
+    idle_room: Arc<AtomicUsize>,
     connections: Vec<Connection>,
     gates: HashMap<RouteKey, Weak<Gate>>,
     // A generation ends on checkin or when a watched connection gains
@@ -57,9 +58,10 @@ struct Origin {
 }
 
 impl Origin {
-    fn new(number: u64) -> Self {
+    fn new(number: u64, max_idle: usize) -> Self {
         Self {
             last_checkout: number,
+            idle_room: Arc::new(AtomicUsize::new(max_idle)),
             connections: Vec::new(),
             gates: HashMap::new(),
             change: None,
@@ -113,21 +115,9 @@ impl Origin {
         spare.map(|at| self.connections.swap_remove(at)).is_some()
     }
 
-    fn prune(&mut self, max_idle: usize) {
-        let mut idle = 0;
-        self.connections.retain(|c| {
-            idle += usize::from(c.entry.idle());
-            !c.entry.leaving() && (idle <= max_idle || !c.entry.idle())
-        });
+    fn prune(&mut self) {
+        self.connections.retain(|c| !c.entry.leaving());
     }
-}
-
-/// The origin of a checkout that is under way. Its dial or its hold on the gate
-/// keeps it from being evicted, so it is there.
-fn known<'a>(origins: &'a mut Origins, key: &Arc<url::Origin>) -> &'a mut Origin {
-    origins
-        .entry(Arc::clone(key))
-        .or_insert_with(|| Origin::new(0))
 }
 
 fn full(limit: PoolLimit) -> Error {
@@ -180,7 +170,8 @@ impl DialTicket<'_> {
         let (entry, reservation) =
             session::spawn(slot, transport, Arc::clone(cfg), home, Arc::clone(clock))?;
         let mut origins = pool.lock()?;
-        let origin = known(&mut origins, key);
+        let origin = origins.get_mut(key).ok_or_else(Error::invariant)?;
+        entry.share_idle_room(Arc::clone(&origin.idle_room));
         origin.connections.push(Connection {
             route,
             protocol,
@@ -210,7 +201,9 @@ impl DialTicket<'_> {
             && let Some(guard) = &mut self.gate
             && let Ok(mut origins) = self.pool.lock()
         {
-            known(&mut origins, self.key).gates.remove(&self.route);
+            if let Some(origin) = origins.get_mut(self.key) {
+                origin.gates.remove(&self.route);
+            }
             **guard = Some(error.clone());
         }
         drop(self);
@@ -266,11 +259,11 @@ impl Pool {
         }
         let origin = origins
             .entry(Arc::clone(key))
-            .or_insert_with(|| Origin::new(number));
+            .or_insert_with(|| Origin::new(number, self.max_idle));
         origin.last_checkout = number;
         let route = RouteKey(partition, home.id());
         let fell_back = origin.fell_back(&route);
-        origin.prune(self.max_idle);
+        origin.prune();
         // A place can have come free since somebody had to dial for want of one.
         // Whoever can have it neither waits for that dial nor shares its failure.
         if let Some(reservation) = origin.reserve(&route) {
@@ -395,9 +388,9 @@ impl Pool {
         guard: Option<Guard>,
         mut origins: MutexGuard<'_, Origins>,
     ) -> Result<Checkout<'a>> {
-        let origin = known(&mut origins, key);
+        let origin = origins.get_mut(key).ok_or_else(Error::invariant)?;
         let fell_back = origin.fell_back(&route);
-        origin.prune(self.max_idle);
+        origin.prune();
         if let Some(reservation) = origin.reserve(&route) {
             return Ok(Checkout::Reused(reservation));
         }
@@ -451,6 +444,50 @@ mod tests {
     }
     fn deadline() -> Cutoff {
         Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(1))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_limit_retires_excess_without_another_checkout() {
+        use tokio::io::AsyncReadExt;
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+
+        let cfg = Config {
+            idle_pool: Some(IdlePool {
+                timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+                max_per_host: NonZeroUsize::new(1).unwrap(),
+            }),
+            ..Config::default()
+        };
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let mut connections = Vec::new();
+        for path in ["/a", "/b"] {
+            let route = Path(path.into());
+            let Checkout::Dial(ticket) = pool.checkout(&a, route, &home, &end).await.unwrap()
+            else {
+                panic!()
+            };
+            let (io, peer) = tokio::io::duplex(4096);
+            let transport = Transport::origin(io.compat(), Protocol::Http1);
+            let held = ticket
+                .connected(transport, &settings(&cfg), end.clock())
+                .unwrap();
+            connections.push((held, peer));
+        }
+        let (first, mut one) = connections.remove(0);
+        let (second, mut two) = connections.remove(0);
+        tokio::task::yield_now().await;
+        drop(first);
+        drop(second);
+        tokio::task::yield_now().await;
+        let mut buf = [0];
+        assert!(poll_once(one.read(&mut buf)).await.is_none());
+        assert_eq!(
+            poll_once(two.read(&mut buf)).await.transpose().unwrap(),
+            Some(0)
+        );
     }
 
     #[tokio::test]

@@ -69,6 +69,10 @@ mod pipe {
         /// Places that are not free: what admission counts, which also bounds
         /// the bodies callers hold on to.
         used: usize,
+        /// One permit held exactly while idle, shared across all routes of
+        /// the origin. The last caller can retire an excess connection
+        /// without taking the pool lock or waiting for another checkout.
+        idle_room: Option<Arc<AtomicUsize>>,
         max: usize,
         /// Close outside the lock when callers waiting for a shared dial
         /// can try this connection again.
@@ -92,7 +96,22 @@ mod pipe {
         fn settle(&mut self, place: &Place, to: Stage) -> Stage {
             let mut stage = place.stage.lock().unwrap_or_else(PoisonError::into_inner);
             let from = std::mem::replace(&mut *stage, to);
-            self.used -= usize::from(from != Stage::Free && to == Stage::Free);
+            if from != Stage::Free && to == Stage::Free {
+                if from == Stage::Admitted
+                    && let Some(reason) = self.abandoned
+                {
+                    self.drain(reason);
+                }
+                self.used -= 1;
+                if self.idle()
+                    && let Some(room) = &self.idle_room
+                    && room
+                        .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                        .is_err()
+                {
+                    self.state = ConnState::Draining(Retirement::PoolDropped);
+                }
+            }
             self.leases -= usize::from(from.on_wire() && !to.on_wire());
             from
         }
@@ -110,6 +129,17 @@ mod pipe {
                 ConnState::SingleUse(_) | ConnState::Draining(_) => self.leases == 0,
                 ConnState::Closed(_) => true,
             }
+        }
+        fn leave_idle(&self) {
+            if self.idle()
+                && let Some(room) = &self.idle_room
+            {
+                room.fetch_add(1, SeqCst);
+            }
+        }
+        fn drain(&mut self, reason: Retirement) {
+            self.leave_idle();
+            self.state.drain(reason);
         }
         fn idle(&self) -> bool {
             self.state == ConnState::Open && self.used == 0
@@ -245,7 +275,7 @@ mod pipe {
             self.lock().leaving()
         }
         pub(super) fn drain(&self, reason: Retirement) {
-            self.lock().state.drain(reason);
+            self.lock().drain(reason);
         }
         fn last_word(&self) -> Arc<LastWord> {
             self.last_word.upgrade().unwrap_or_default()
@@ -260,7 +290,7 @@ mod pipe {
                 displaced = self.last_word().set(refusal);
                 shared.settling = settle;
             }
-            shared.state.drain(Retirement::Failure);
+            shared.drain(Retirement::Failure);
             drop(shared);
             drop(displaced);
         }
@@ -301,7 +331,7 @@ mod pipe {
             if !end.passed(now) {
                 return Expiry::At(end);
             }
-            shared.state.drain(Retirement::IdleTimeout);
+            shared.drain(Retirement::IdleTimeout);
             Expiry::Expired
         }
         /// Something the first time only.
@@ -314,6 +344,7 @@ mod pipe {
             };
             let admitted = shared.state.admits();
             let settling = std::mem::take(&mut shared.settling);
+            shared.leave_idle();
             shared.state = ConnState::Closed(reason);
             let word = self.last_word();
             // What first closed the connection to new requests is what they are
@@ -450,13 +481,14 @@ mod pipe {
                         // Whoever gets the place next must not reach the peer
                         // before the pump has ended this exchange.
                         pipe.cancel.store(true, SeqCst);
-                        if let Some(reason) = shared.abandoned {
-                            shared.state.drain(reason);
-                        }
                         shared.reap = true;
                     }
                     Stage::Read => {
+                        let retiring = shared.leaving();
                         Capacity::notify_room(shared);
+                        if retiring {
+                            cap.wake.wake();
+                        }
                         return;
                     }
                     Stage::Free => return,
@@ -511,6 +543,11 @@ mod pipe {
         pub fn leaving(&self) -> bool {
             self.cap.leaving()
         }
+        /// Installed at checkin while the initial reservation is held.
+        pub fn share_idle_room(&self, room: Arc<AtomicUsize>) {
+            self.cap.lock().idle_room = Some(room);
+        }
+        #[cfg(test)]
         pub fn idle(&self) -> bool {
             self.cap.lock().idle()
         }
@@ -540,6 +577,7 @@ mod pipe {
             None
         }
         fn place(&self, shared: &mut Shared) -> Reservation {
+            shared.leave_idle();
             shared.used += 1;
             shared.leases += 1;
             shared.made = shared.made.wrapping_add(1);
@@ -2201,6 +2239,33 @@ mod tests {
             assert!(call.pipe.finished());
             seen.retired
         }
+    }
+
+    #[test]
+    fn idle_room_follows_reuse_retirement_and_the_last_reader() {
+        use std::sync::atomic::AtomicUsize;
+
+        let room = Arc::new(AtomicUsize::new(1));
+        let (mut w, first) = wired(h1);
+        w.entry.share_idle_room(Arc::clone(&room));
+        drop(first);
+        assert_eq!(room.load(SeqCst), 0);
+        let next = w.entry.reserve().unwrap();
+        assert_eq!(room.load(SeqCst), 1);
+        let mut call = w.sent(next, Body::empty());
+        w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        let (_, reader) = call.answer().unwrap();
+        let (other, held, _line) = Entry::open(1, None, None);
+        other.share_idle_room(Arc::clone(&room));
+        drop(held);
+        assert!(other.idle());
+        let woken = Arc::new(Woken::default());
+        w.entry.capacity().wake.register(&Arc::clone(&woken).into());
+        drop(reader);
+        assert!(w.entry.leaving() && woken.0.load(SeqCst));
+        assert_eq!(room.load(SeqCst), 0);
+        drop(other);
+        assert_eq!(room.load(SeqCst), 1);
     }
 
     #[test]
