@@ -491,20 +491,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
         let clock = self.cfg.transport.clocks.monotonic;
-        // Input can win even when the timer is ready. At the next wait,
-        // shrink immediately if due. Even a zero Tokio timeout can wait
-        // for the next millisecond and lose to yet another empty line.
-        let release = async {
-            if !shrink_at.passed(clock()) {
-                within(clock, shrink_at, std::future::pending::<()>()).await;
-            }
-        };
-        let input = tokio::select! {
-            biased;
-            input = self.input(b, d) => Some(input),
-            _ = release => None,
-        };
-        if let Some(input) = input {
+        // Empty lines can stay ready while the connection remains idle.
+        // Check retention before each poll, including the first.
+        if let Some(input) = within(clock, shrink_at, self.input(b, d)).await {
             return self.settle(input);
         }
         shrink();
@@ -1834,4 +1823,41 @@ fn a_stop_hides_no_deadline_but_that_of_a_wait() {
         let failed = over().failure(phase, true).unwrap();
         assert_eq!(failed.phase, Some(Phase::Connection));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn idle_buffers_expire_even_with_empty_lines_ready() {
+    let info = ContextInfo::default();
+    let place = Held::admit(Arc::default(), info.id, Instant::now);
+    let (_sender, stop) = watch::channel(false);
+    let mut socket = Socket {
+        stream: Some(tokio::io::join(&b"\r\n"[..], tokio::io::sink())),
+        cfg: Config::default(),
+        total: Deadline::NEVER,
+        stop,
+        place: &place,
+        can_upgrade: false,
+        shared: None,
+        head: true,
+        inlet: Inlet::default(),
+        whose: info.whose(),
+        phase: &mut Phase::Head,
+        ended: &mut None,
+    };
+    let mut shrunk = false;
+    let mut buf = [0; 2];
+    let n = socket
+        .idle_read(
+            &mut buf,
+            Deadline::NEVER,
+            Deadline::at(Instant::now()),
+            &mut || {
+                shrunk = true;
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(&buf[..n], b"\r\n");
+    assert!(shrunk);
 }
