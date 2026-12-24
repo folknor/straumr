@@ -201,11 +201,17 @@ for every target: settings of two sources are never combined.
   - In GNOME, a port of `0` disables a slot even if a host is still stored,
     and an unset or disabled HTTPS slot inherits the entire HTTP slot
     (including its credentials or unreadable state). In MATE, port `0` uses the
-    scheme's default port and HTTPS does not inherit HTTP. FTP inherits HTTP in
-    neither.
+    scheme's default port and HTTPS does not inherit HTTP.
+  - The SOCKS proxy fills the fallback slot. In GNOME, if it is unset or
+    disabled, the fallback slot inherits the entire HTTP slot in the same way,
+    so the HTTP proxy is used for all protocols, including FTP without a proxy
+    of its own. Only `use-same-proxy` set to `false` (GNOME's default is `true`)
+    turns that off; HTTPS inherits HTTP regardless. A SOCKS proxy that cannot be
+    read is not replaced by the HTTP proxy, and fails the targets it covers. In
+    MATE, the key is not read and the fallback slot does not inherit HTTP.
   - When `use-authentication` is `true` on the HTTP slot, `authentication-user`
-    and `authentication-password` are attached to the HTTP proxy (and inherited
-    by HTTPS in GNOME).
+    and `authentication-password` are attached to the HTTP proxy and go with it
+    to the slots that inherit it.
   - `ignore-hosts` (`Dialect::GSettings`) treats bare names as exact matches;
     `*.example.com` and `.example.com` include the apex.
 - **KDE** (`[Proxy Settings]` in `kioslaverc`):

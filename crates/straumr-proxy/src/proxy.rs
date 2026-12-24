@@ -366,6 +366,11 @@ impl ProxySlot {
 }
 
 /// Manual proxies by destination scheme.
+///
+/// Where a system uses one proxy, with its login, for more than one of these,
+/// each slot has its own copy when the settings are read. A change to one slot
+/// then changes no other. A destination whose own slot is unset uses whatever
+/// `fallback` holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManualProxies {
     /// HTTP and WebSocket destinations.

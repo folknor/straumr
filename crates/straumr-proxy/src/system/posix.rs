@@ -123,11 +123,20 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
                     )),
                 );
             }
-            // GNOME inherits the whole HTTP endpoint when HTTPS has
-            // none, including its login or the fact that it was unreadable.
-            // FTP without one goes to the fallback.
-            if origin == Origin::Gnome && s.proxies.https.is_unset() {
-                s.proxies.https.clone_from(&s.proxies.http);
+            // GNOME inherits the whole HTTP endpoint when HTTPS has none,
+            // including its login or the fact that it was unreadable. Unless
+            // the user turned that off, so do all other protocols when there
+            // is no SOCKS proxy. FTP without its own is one of them. GLib also
+            // takes the HTTP proxy when it cannot read the SOCKS one, which
+            // would send the traffic to a proxy it was not meant for.
+            if origin == Origin::Gnome {
+                if s.proxies.https.is_unset() {
+                    s.proxies.https.clone_from(&s.proxies.http);
+                }
+                // On by default, so also where the key is not listed.
+                if s.proxies.fallback.is_unset() && raw(schema, "use-same-proxy") != "false" {
+                    s.proxies.fallback.clone_from(&s.proxies.http);
+                }
             }
             let ignored = strings(raw(schema, "ignore-hosts"));
             s.bypass = Bypass::from_entries(
@@ -806,6 +815,75 @@ mod tests {
         let own = settings("3128", "3129");
         assert!(!own.proxies.https.expect_proxy().has_credentials());
         assert_eq!(own.proxies.https.expect_proxy().host(), "q");
+        for s in [off, inherited, own, settings("bad", "0")] {
+            assert!(s.proxies.fallback.is_unset());
+        }
+    }
+
+    #[test]
+    fn a_gnome_http_proxy_is_used_for_all_protocols() {
+        const HTTP: &str = "http host 'p'|http port 1|http use-authentication true|\
+                            http authentication-user 'u'";
+        let read = |same: &str, slots: &str| {
+            let mut text = format!("{SCHEMA} mode 'manual'\n{SCHEMA} ignore-hosts ['near.x']\n");
+            if !same.is_empty() {
+                text += &format!("{SCHEMA} use-same-proxy {same}\n");
+            }
+            for line in slots.split('|') {
+                text += &format!("{SCHEMA}.{line}\n");
+            }
+            gnome(&text).unwrap()
+        };
+        for (same, slots, imap, ftp) in [
+            ("true", HTTP, "http://p:1", "http://p:1"),
+            ("", HTTP, "http://p:1", "http://p:1"),
+            ("false", HTTP, "direct", "direct"),
+            // Off, or not there.
+            ("true", "http host 'p'|http port 0", "direct", "direct"),
+            ("true", "https host 'p'|https port 1", "direct", "direct"),
+            // What cannot be read is not taken for unset, in either slot.
+            ("true", "http host 'p'|http port bad", "refused", "refused"),
+            ("false", "http host 'p'|http port bad", "direct", "direct"),
+            (
+                "true",
+                "http host 'p'|http port 1|socks host 's'|socks port bad",
+                "refused",
+                "refused",
+            ),
+            (
+                "true",
+                "http host 'p'|http port 1|socks host 's'|socks port 2",
+                "socks5h://s:2",
+                "socks5h://s:2",
+            ),
+            (
+                "true",
+                "http host 'p'|http port 1|socks host 's'|socks port 0",
+                "http://p:1",
+                "http://p:1",
+            ),
+            (
+                "true",
+                "http host 'p'|http port 1|ftp host 'f'|ftp port 2",
+                "http://p:1",
+                "http://f:2",
+            ),
+        ] {
+            let s = read(same, slots);
+            let found = [via(&s, "imap://mail.x:143"), via(&s, "ftp://a.x/")];
+            assert_eq!(found, [imap, ftp], "{same:?} {slots}");
+            assert_eq!(via(&s, "imap://near.x:143"), "direct");
+        }
+        let s = read("true", HTTP);
+        assert!(s.proxies.fallback.expect_proxy().has_credentials());
+        // Nothing says what the key means there.
+        let schema = "org.mate.system.proxy";
+        let text = format!(
+            "{schema} mode 'manual'\n{schema} use-same-proxy true\n\
+             {schema}.http host 'p'\n{schema}.http port 1\n"
+        );
+        let mate = gsettings(&parse_gsettings(&text), schema, Origin::Mate).unwrap();
+        assert_eq!(via(&mate, "imap://mail.x:143"), "direct");
     }
 
     #[test]
@@ -814,6 +892,7 @@ mod tests {
             "org.gnome.system.proxy mode 'manual'
 org.gnome.system.proxy ignore-hosts ['localhost', '*.internal', '10.0.0.0/8', '::1']
 org.gnome.system.proxy autoconfig-url 'http://stale/p.pac'
+org.gnome.system.proxy use-same-proxy true
 org.gnome.system.proxy.http host 'proxy.corp'
 org.gnome.system.proxy.http port 3128
 org.gnome.system.proxy.http use-authentication true
@@ -835,7 +914,7 @@ org.gnome.system.proxy.socks port 0
         );
         assert!(!format!("{s:?}").contains("s3cret"));
         assert_eq!(s.proxies.https.expect_proxy().port(), 3129);
-        assert!(s.proxies.fallback.is_unset());
+        assert_eq!(s.proxies.fallback, s.proxies.http);
         assert!(direct(&s, "http://a.internal/") && direct(&s, "http://10.9.9.9/"));
         assert!(!direct(&s, "http://a.x/"));
 
@@ -937,10 +1016,10 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         };
         assert_eq!(gnome("p", "3128", ""), ["http://p:3128", "direct"]);
         assert_eq!(gnome("ftp://p", "21", ""), ["refused", "direct"]);
-        // HTTPS inherits the HTTP proxy, and FTP does not. Neither does it
-        // borrow the login.
+        // HTTPS always inherits the HTTP proxy, and FTP only as one of all the
+        // protocols. A proxy of its own does not borrow the login.
         let http = format!(
-            "{SCHEMA}.http host 'q'\n{SCHEMA}.http port 1\n\
+            "{SCHEMA} use-same-proxy false\n{SCHEMA}.http host 'q'\n{SCHEMA}.http port 1\n\
              {SCHEMA}.http use-authentication true\n{SCHEMA}.http authentication-user 'u'\n"
         );
         assert_eq!(gnome("p", "0", &http), ["direct", "http://q:1"]);
