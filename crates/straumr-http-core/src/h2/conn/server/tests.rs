@@ -580,7 +580,7 @@ fn test_content_length_must_match_the_body() {
             },
             Ev::Reset {
                 stream: 1,
-                cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+                cause: ResetCause::Local(StreamError::BodyLength),
                 unprocessed: false
             }
         ]
@@ -595,7 +595,7 @@ fn test_content_length_must_match_the_body() {
     let evs = run(&mut conn, &c.take());
     assert!(evs.contains(&Ev::Reset {
         stream: 3,
-        cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+        cause: ResetCause::Local(StreamError::BodyLength),
         unprocessed: false
     }));
 }
@@ -621,7 +621,9 @@ fn test_trailers() {
     let evs = run(&mut conn, &c.take());
     assert!(evs.contains(&Ev::Reset {
         stream: 3,
-        cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+        cause: ResetCause::Local(StreamError::Fields(Rejection::Malformed(
+            Malformed::TrailersWithoutEnd
+        ))),
         unprocessed: false
     }));
 }
@@ -947,7 +949,7 @@ fn test_peer_initial_window_change_applies_to_open_streams() {
     assert!(
         evs.contains(&Ev::Reset {
             stream: 1,
-            cause: ResetCause::Local(ErrorCode::FLOW_CONTROL_ERROR),
+            cause: ResetCause::Local(StreamError::FlowControl),
             unprocessed: false
         }),
         "{evs:?}"
@@ -1716,7 +1718,7 @@ fn connect_data_requires_a_successful_response() {
                 run(&mut conn, &c.data(1, b"pending", true).take()),
                 [Ev::Reset {
                     stream: 1,
-                    cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+                    cause: ResetCause::Local(StreamError::BodyLength),
                     unprocessed: false,
                 }]
             );
@@ -2354,7 +2356,7 @@ fn a_bad_priority_on_an_idle_stream_ends_the_connection() {
             run(&mut conn, &wire),
             [Ev::Reset {
                 stream: 7,
-                cause: ResetCause::Local(code),
+                cause: ResetCause::Local(StreamError::Frame(want)),
                 unprocessed: false
             }]
         );
@@ -2943,4 +2945,35 @@ fn an_early_response_closes_only_the_send_window() {
             end: true,
         }]
     );
+}
+
+#[test]
+fn oversized_trailers_keep_the_limit_in_the_reset() {
+    let (mut conn, mut reader) = open(Config::new().max_header_list_size(256));
+    let mut c = Client::bare();
+    c.post(1, &[])
+        .headers(1, &[(b"x-big", &[b'a'; 300])], true)
+        .get(3, "/next");
+    let events = run(&mut conn, &c.take());
+    let [
+        Ev::Request { stream: 1, .. },
+        Ev::Reset {
+            stream: 1,
+            cause,
+            unprocessed: false,
+        },
+        Ev::Request { stream: 3, .. },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    let source = core::error::Error::source(cause).unwrap();
+    assert_eq!(
+        source.source().unwrap().downcast_ref::<Rejection>(),
+        Some(&Rejection::HeadersTooLarge)
+    );
+    assert!(reader.read(&mut conn).contains(&Out::Rst {
+        stream: 1,
+        code: ErrorCode::PROTOCOL_ERROR
+    }));
 }

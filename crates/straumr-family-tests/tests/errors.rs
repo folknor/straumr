@@ -36,6 +36,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_http_core::h2::conn::Malformed>();
     error::<straumr_http_core::h2::conn::Rejection>();
     error::<straumr_http_core::h2::conn::ResetCause>();
+    error::<straumr_http_core::h2::conn::StreamError>();
     error::<straumr_http_core::h2::conn::SendError>();
 
     error::<Error>();

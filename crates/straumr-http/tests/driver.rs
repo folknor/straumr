@@ -3366,3 +3366,21 @@ fn driver_a_body_that_cannot_be_read_says_where() {
     );
     t.join().unwrap();
 }
+
+#[test]
+fn driver_h2_stream_error_keeps_the_frame_error() {
+    let error = h2_result(frame(8, 0, 1, &[0; 4])).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+    assert!(!error.unprocessed());
+    let reset = std::error::Error::source(&error).unwrap();
+    assert!(reset.is::<h2::conn::ResetCause>());
+    let mut cause = reset.source();
+    while let Some(error) = cause {
+        if let Some(frame) = error.downcast_ref::<h2::FrameError>() {
+            assert_eq!(*frame, h2::FrameError::ZeroIncrement);
+            return;
+        }
+        cause = error.source();
+    }
+    panic!("lost the reason for the reset");
+}

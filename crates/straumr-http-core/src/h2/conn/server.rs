@@ -102,7 +102,7 @@ impl Connection<Server> {
                 stream,
                 reason: Rejection::TooManyStreams,
             });
-            self.reset_for_peer(stream, ErrorCode::REFUSED_STREAM, false)?;
+            self.send_reset(stream, ErrorCode::REFUSED_STREAM, None)?;
             return Ok(Step::Nothing);
         }
         self.record_work();
@@ -144,7 +144,7 @@ impl Connection<Server> {
             self.completed = completed;
             if !end_stream {
                 // Ask the client to stop sending the body (RFC 9113 8.1).
-                self.reset_for_peer(stream, ErrorCode::NO_ERROR, false)?;
+                self.send_reset(stream, ErrorCode::NO_ERROR, None)?;
             } else {
                 self.charge_reset()?;
             }
@@ -165,7 +165,7 @@ impl Connection<Server> {
                     stream,
                     reason: Rejection::Malformed(reason),
                 });
-                self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, false)?;
+                self.send_reset(stream, ErrorCode::PROTOCOL_ERROR, None)?;
                 return Ok(Step::Nothing);
             }
         };
@@ -208,20 +208,22 @@ impl Connection<Server> {
             return Ok(Step::Nothing);
         };
         if s.peer_ended {
-            self.reset_for_peer(stream, ErrorCode::STREAM_CLOSED, true)?;
+            self.reset_for_peer(stream, StreamError::StreamClosed)?;
             return Ok(Step::Nothing);
         }
         let problem = if !end_stream {
-            Some(Malformed::TrailersWithoutEnd)
+            Some(Rejection::Malformed(Malformed::TrailersWithoutEnd))
         } else if self.list.is_oversized() {
-            Some(Malformed::FieldValue)
+            Some(Rejection::HeadersTooLarge)
         } else if s.data_length(true).is_some_and(|cl| cl != s.received) {
-            Some(Malformed::ContentLength)
+            Some(Rejection::Malformed(Malformed::ContentLength))
         } else {
-            fields::check_trailers(&self.list).err()
+            fields::check_trailers(&self.list)
+                .err()
+                .map(Rejection::Malformed)
         };
-        if problem.is_some() {
-            self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
+        if let Some(reason) = problem {
+            self.reset_for_peer(stream, StreamError::Fields(reason))?;
             return Ok(Step::Nothing);
         }
         self.end_peer(stream);

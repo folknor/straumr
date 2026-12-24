@@ -872,7 +872,7 @@ fn rejected(reason: Malformed) -> Vec<C> {
         },
         C::Reset {
             stream: 1,
-            cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+            cause: ResetCause::Local(StreamError::Fields(Rejection::Malformed(reason))),
             unprocessed: false,
         },
     ]
@@ -939,14 +939,20 @@ fn test_response_body_rules() {
         c.feed(&wire);
         drain_client(c)
     };
-    let reset = |code| C::Reset {
-        stream: 1,
-        cause: ResetCause::Local(code),
-        unprocessed: false,
+    let reset = |error: StreamError| {
+        assert_eq!(error.code(), ErrorCode::PROTOCOL_ERROR);
+        C::Reset {
+            stream: 1,
+            cause: ResetCause::Local(error),
+            unprocessed: false,
+        }
     };
     // DATA before the response head.
     let mut c = client_with_stream("GET");
-    assert_eq!(data(&mut c, b"x", true), [reset(ErrorCode::PROTOCOL_ERROR)]);
+    assert_eq!(
+        data(&mut c, b"x", true),
+        [reset(StreamError::DataBeforeResponse)]
+    );
     // A 204 cannot carry content, with or without a declared length.
     let mut c = client_with_stream("GET");
     headers(
@@ -956,7 +962,7 @@ fn test_response_body_rules() {
         &[(b":status", b"204")],
         false,
     );
-    assert_eq!(data(&mut c, b"x", true), [reset(ErrorCode::PROTOCOL_ERROR)]);
+    assert_eq!(data(&mut c, b"x", true), [reset(StreamError::BodyLength)]);
     for (method, status) in [("GET", b"204"), ("GET", b"304"), ("HEAD", b"200")] {
         let mut c = client_with_stream(method);
         let got = headers(
@@ -967,7 +973,7 @@ fn test_response_body_rules() {
             false,
         );
         assert!(matches!(got.as_slice(), [C::Response { end: false, .. }]));
-        assert_eq!(data(&mut c, b"x", true), [reset(ErrorCode::PROTOCOL_ERROR)]);
+        assert_eq!(data(&mut c, b"x", true), [reset(StreamError::BodyLength)]);
     }
     // Tunnel DATA is independent of any Content-Length on a 2xx.
     let mut c = client_with_stream("CONNECT");
@@ -1007,10 +1013,7 @@ fn test_response_body_rules() {
         &[(b":status", b"200"), (b"content-length", b"2")],
         false,
     );
-    assert_eq!(
-        data(&mut c, b"abc", true),
-        [reset(ErrorCode::PROTOCOL_ERROR)]
-    );
+    assert_eq!(data(&mut c, b"abc", true), [reset(StreamError::BodyLength)]);
     // A HEAD response's content-length promises nothing on the wire.
     let mut c = client_with_stream("HEAD");
     let mut enc = Encoder::new(4096);
@@ -1982,7 +1985,9 @@ fn tunnels_end_with_data_and_never_trailers() {
     assert!(matches!(
         drain_client(&mut c).last(),
         Some(C::Reset {
-            cause: ResetCause::Local(ErrorCode::PROTOCOL_ERROR),
+            cause: ResetCause::Local(StreamError::Fields(Rejection::Malformed(
+                Malformed::TunnelHeaders
+            ))),
             ..
         })
     ));
@@ -2012,7 +2017,7 @@ fn headers_after_the_end_of_a_tunnel_are_on_a_closed_stream() {
         events,
         [C::Reset {
             stream: 1,
-            cause: ResetCause::Local(ErrorCode::STREAM_CLOSED),
+            cause: ResetCause::Local(StreamError::StreamClosed),
             unprocessed: false
         }]
     );

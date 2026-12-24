@@ -43,12 +43,12 @@ impl Connection<Client> {
             return Err(ConnErrorKind::StreamClosed { stream });
         };
         if s.peer_ended {
-            self.reset_for_peer(stream, ErrorCode::STREAM_CLOSED, true)?;
+            self.reset_for_peer(stream, StreamError::StreamClosed)?;
             return Ok(Step::Nothing);
         }
         let reject = |this: &mut Self, reason: Rejection| -> Result<Step, Fail> {
             this.events.push_back(Queued::Rejected { stream, reason });
-            this.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
+            this.reset_for_peer(stream, StreamError::Fields(reason))?;
             Ok(Step::Nothing)
         };
         if self.list.is_oversized() {

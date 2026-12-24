@@ -89,7 +89,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind, redact::Hidden};
-pub use error::{ConnError, ConnErrorKind, Malformed, Rejection, Violation};
+pub use error::{ConnError, ConnErrorKind, Malformed, Rejection, StreamError, Violation};
 use fields::ResponseFraming;
 pub use fields::{Scheme, StatusField};
 use outgoing::Section;
@@ -409,8 +409,8 @@ pub enum Probe {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetCause {
-    /// This connection found the peer at fault and sent this code.
-    Local(ErrorCode),
+    /// This connection found the peer at fault and sent [`StreamError::code`].
+    Local(StreamError),
     /// The peer sent `RST_STREAM` with this code.
     Peer(ErrorCode),
     /// Client: the peer sent `GOAWAY`, and the stream is above the last one
@@ -427,7 +427,11 @@ pub enum ResetCause {
 impl core::fmt::Display for ResetCause {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Local(code) => write!(f, "the stream was reset for the peer's fault ({code})"),
+            Self::Local(error) => write!(
+                f,
+                "the stream was reset for the peer's fault ({})",
+                error.code()
+            ),
             Self::Peer(code) => write!(f, "the peer reset the stream ({code})"),
             Self::GoAway { code, last_stream } => write!(
                 f,
@@ -438,7 +442,14 @@ impl core::fmt::Display for ResetCause {
     }
 }
 
-impl core::error::Error for ResetCause {}
+impl core::error::Error for ResetCause {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Local(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// What [`Connection::poll`] reports. `Debug` shows the length of the data and
 /// of every field's value, and not what is in them.
@@ -1636,11 +1647,16 @@ impl<R: Role> Connection<R> {
     }
 
     /// Resets a stream for the peer's error, charging the reset budget.
-    fn reset_for_peer(
+    fn reset_for_peer(&mut self, stream: StreamId, error: StreamError) -> Result<(), Fail> {
+        self.send_reset(stream, error.code(), Some(error))
+    }
+
+    /// A request rejected before delivery already has its own event.
+    fn send_reset(
         &mut self,
         stream: StreamId,
         code: ErrorCode,
-        announce: bool,
+        cause: Option<StreamError>,
     ) -> Result<(), Fail> {
         self.answer(&Frame::RstStream { stream, code })?;
         // A stream refused at its head has all of its window left.
@@ -1648,10 +1664,10 @@ impl<R: Role> Connection<R> {
         if let Some(s) = self.streams.remove(&stream.value()) {
             window = s.recv_window;
             self.release_connection(s.held);
-            if announce {
+            if let Some(error) = cause {
                 self.events.push_back(Queued::Reset {
                     stream,
-                    cause: ResetCause::Local(code),
+                    cause: ResetCause::Local(error),
                     unprocessed: false,
                 });
             }
@@ -1722,7 +1738,7 @@ impl<R: Role> Connection<R> {
                     self.charge_control()?;
                     return Ok(Some(Step::Nothing));
                 }
-                self.reset_for_peer(stream, error.code(), true)?;
+                self.reset_for_peer(stream, StreamError::Frame(error))?;
                 return Ok(Some(Step::Nothing));
             }
             Err(e) => return Err(ConnErrorKind::Frame(e)),
@@ -1806,13 +1822,13 @@ impl<R: Role> Connection<R> {
                 };
                 if s.peer_ended {
                     self.release_connection(u32::try_from(flow).unwrap_or(0));
-                    self.reset_for_peer(stream, ErrorCode::STREAM_CLOSED, true)?;
+                    self.reset_for_peer(stream, StreamError::StreamClosed)?;
                     return Ok(Step::Nothing);
                 }
                 // DATA before the final response head is malformed.
                 if R::CLIENT && s.response.is_none() {
                     self.release_connection(u32::try_from(flow).unwrap_or(0));
-                    self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
+                    self.reset_for_peer(stream, StreamError::DataBeforeResponse)?;
                     return Ok(Step::Nothing);
                 }
                 s.recv_window -= flow;
@@ -1827,7 +1843,7 @@ impl<R: Role> Connection<R> {
                 };
                 if !length_ok {
                     self.release_connection(u32::try_from(flow).unwrap_or(0));
-                    self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
+                    self.reset_for_peer(stream, StreamError::BodyLength)?;
                     return Ok(Step::Nothing);
                 }
                 let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
@@ -2124,7 +2140,7 @@ impl<R: Role> Connection<R> {
                 };
                 s.send_window += inc;
                 if s.send_window > i64::from(MAX_WINDOW) {
-                    self.reset_for_peer(stream, ErrorCode::FLOW_CONTROL_ERROR, true)?;
+                    self.reset_for_peer(stream, StreamError::FlowControl)?;
                     return Ok(Step::Nothing);
                 }
                 if room && self.send_window > 0 && s.take_writable() {
@@ -2179,7 +2195,10 @@ impl<R: Role> Connection<R> {
                     reason: Rejection::Malformed(Malformed::TunnelHeaders),
                 });
             }
-            self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
+            self.reset_for_peer(
+                stream,
+                StreamError::Fields(Rejection::Malformed(Malformed::TunnelHeaders)),
+            )?;
             return Ok(Step::Nothing);
         }
         R::headers(self, stream, end_stream)

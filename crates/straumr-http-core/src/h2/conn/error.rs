@@ -238,7 +238,8 @@ pub enum Rejection {
     /// `PROTOCOL_ERROR`.
     Malformed(Malformed),
     /// The section was over this side's `SETTINGS_MAX_HEADER_LIST_SIZE`. A
-    /// server answers `431`. A client resets the stream with `PROTOCOL_ERROR`.
+    /// server answers a request head with `431`. For request trailers and on
+    /// a client the stream is reset with `PROTOCOL_ERROR`.
     HeadersTooLarge,
     /// Server: over `SETTINGS_MAX_CONCURRENT_STREAMS`, reset with
     /// `REFUSED_STREAM`.
@@ -356,6 +357,62 @@ impl core::error::Error for Malformed {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Http(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Why this side reset an open stream for a fault of its peer.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamError {
+    /// A frame refused by the frame layer.
+    Frame(FrameError),
+    /// A head or trailers that broke a rule or exceeded a limit.
+    Fields(Rejection),
+    /// DATA before the final response.
+    DataBeforeResponse,
+    /// The body did not fit the framing of the message.
+    BodyLength,
+    /// DATA or HEADERS after the peer ended its side.
+    StreamClosed,
+    /// A window update would overflow the stream window.
+    FlowControl,
+}
+
+impl StreamError {
+    /// The code sent in RST_STREAM.
+    #[must_use]
+    pub const fn code(self) -> ErrorCode {
+        match self {
+            Self::Frame(error) => error.code(),
+            Self::Fields(_) | Self::DataBeforeResponse | Self::BodyLength => {
+                ErrorCode::PROTOCOL_ERROR
+            }
+            Self::StreamClosed => ErrorCode::STREAM_CLOSED,
+            Self::FlowControl => ErrorCode::FLOW_CONTROL_ERROR,
+        }
+    }
+}
+
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Frame(_) => "the peer sent an invalid frame on the stream",
+            Self::Fields(_) => "a field section was refused",
+            Self::DataBeforeResponse => "DATA arrived before the final response",
+            Self::BodyLength => "the body length does not fit the message framing",
+            Self::StreamClosed => "the peer sent more after ending the stream",
+            Self::FlowControl => "a window update overflowed the stream window",
+        })
+    }
+}
+
+impl core::error::Error for StreamError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Frame(error) => Some(error),
+            Self::Fields(error) => Some(error),
             _ => None,
         }
     }

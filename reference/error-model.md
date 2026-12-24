@@ -245,6 +245,11 @@ stream has ended, so it alone tells, and the work on the request, which learns o
 too, keeps silent. What the protocol calls the client's fault is an `Http2Error`: of a request
 the application never saw, of one that it has, or of the whole connection.
 
+When the HTTP/2 engine resets an open stream for a peer fault, `ResetCause::Local`
+keeps the `StreamError` that decided the wire code. A frame error or a rejected field
+section stays in its source chain. This includes request trailers, which can fail
+after the application has the request.
+
 ## `Debug`
 
 `Debug` ends up in the panic messages of people who never saw the URL in it. It prints a
