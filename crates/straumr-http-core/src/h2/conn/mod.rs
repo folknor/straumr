@@ -85,7 +85,7 @@ mod response;
 pub use response::ResponseHead;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind, redact::Hidden};
@@ -716,7 +716,7 @@ struct Stream<S> {
     unreleased: u32,
     send_window: i64,
     wants_write: bool,
-    /// Where in all the bytes ever written this side's `END_STREAM` ends.
+    /// End offset of the latest local field section or DATA, including 1xx.
     ended_at: u64,
 }
 
@@ -880,7 +880,7 @@ pub struct Connection<R: Role> {
     /// The bytes that have left `out`, over the life of the connection.
     consumed: u64,
     /// Where each answer still in `out` ends, counted like `consumed`.
-    unread_answers: VecDeque<u64>,
+    unread_answers: BTreeSet<u64>,
     decoder: Decoder,
     encoder: Encoder,
     list: HeaderList,
@@ -1012,7 +1012,7 @@ impl<R: Role> Connection<R> {
             pending_consume: 0,
             out: Vec::new(),
             consumed: 0,
-            unread_answers: VecDeque::new(),
+            unread_answers: BTreeSet::new(),
             // Both directions start at 4096. Even an increased limit
             // takes effect only on SETTINGS ACK (RFC 9113 section 4.3.1).
             decoder: Decoder::new(4096),
@@ -1182,10 +1182,10 @@ impl<R: Role> Connection<R> {
         let consumed = self.consumed;
         while self
             .unread_answers
-            .front()
+            .first()
             .is_some_and(|&at| at <= consumed)
         {
-            let _ = self.unread_answers.pop_front();
+            let _ = self.unread_answers.pop_first();
         }
         self.closing.retain(|c| c.at > consumed);
     }
@@ -1500,12 +1500,16 @@ impl<R: Role> Connection<R> {
     /// against the unread-answer budget.
     fn answer(&mut self, f: &Frame<'_>) -> Result<(), Fail> {
         self.write_frame(f);
-        self.count_answer()
+        self.count_answer(self.written())
     }
 
-    /// Counts what the output holds now as an answer that waits to be read.
-    fn count_answer(&mut self) -> Result<(), Fail> {
-        self.unread_answers.push_back(self.written());
+    /// Resets can charge earlier responses in any order. Each answer ends
+    /// at a distinct frame boundary, and may already have left the output.
+    fn count_answer(&mut self, at: u64) -> Result<(), Fail> {
+        if at <= self.consumed {
+            return Ok(());
+        }
+        let _ = self.unread_answers.insert(at);
         if self.unread_answers.len() > self.config.max_unread_answers as usize {
             return Err(ConnErrorKind::OutputBacklog);
         }
@@ -1850,9 +1854,7 @@ impl<R: Role> Connection<R> {
                             }
                             // Part of the response may still wait in the
                             // output, where no slot stands for it any more.
-                            if s.response.is_some() && !self.out.is_empty() {
-                                self.count_answer()?;
-                            }
+                            self.count_answer(s.ended_at)?;
                         }
                         self.events.push_back(Queued::Reset {
                             stream,
@@ -1869,8 +1871,8 @@ impl<R: Role> Connection<R> {
                         // answer, or this would be the way to pile them up.
                         let id = stream.value();
                         if let Some(at) = self.closing.iter().position(|c| c.id == id) {
-                            let _ = self.closing.swap_remove(at);
-                            self.count_answer()?;
+                            let closing = self.closing.swap_remove(at);
+                            self.count_answer(closing.at)?;
                         }
                         self.charge_control()?;
                     }
@@ -2107,12 +2109,17 @@ impl<R: Role> Connection<R> {
         self.close_if_done(stream);
     }
 
-    /// This side ended the stream, with the last frame in the output.
-    fn end_local(&mut self, stream: StreamId) {
+    fn mark_stream_output(&mut self, stream: StreamId) {
         let at = self.written();
         if let Some(s) = self.streams.get_mut(&stream.value()) {
-            s.local_ended = true;
             s.ended_at = at;
+        }
+    }
+
+    /// This side ended the stream, with the last frame in the output.
+    fn end_local(&mut self, stream: StreamId) {
+        if let Some(s) = self.streams.get_mut(&stream.value()) {
+            s.local_ended = true;
         }
         if !R::CLIENT {
             self.completed = self.completed.saturating_add(1);
@@ -2239,6 +2246,7 @@ impl<R: Role> Connection<R> {
         block.clear();
         section.encode(&mut self.encoder, &mut block);
         self.write_block(stream, &block, end_stream);
+        self.mark_stream_output(stream);
         self.outbound = block;
         end_stream
     }
@@ -2341,6 +2349,9 @@ impl<R: Role> Connection<R> {
                     padding: None,
                 });
             }
+        }
+        if n > 0 || end {
+            self.mark_stream_output(stream);
         }
         if end {
             self.end_local(stream);

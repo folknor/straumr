@@ -2667,3 +2667,52 @@ fn writable_accounts_for_other_streams_between_polls() {
     reader.read(&mut conn);
     assert_eq!(run(&mut conn, &[]), [Ev::Writable(3)]);
 }
+
+#[test]
+fn reset_responses_count_only_until_their_own_last_byte_is_written() {
+    for end in [true, false] {
+        let (mut conn, _) = open(Config::new().max_unread_answers(2));
+        let mut c = Client::bare();
+        run(&mut conn, &c.get(1, "/").take());
+        assert_eq!(
+            conn.send_headers(sid(1), crate::status::OK, &[], false),
+            Ok(ResponsePlan::Body)
+        );
+        conn.consume_output(conn.output().len());
+        assert_eq!(conn.send_data(sid(1), b"body", end), Ok(4));
+        let response = conn.output().len();
+        let ping = c
+            .frame(&Frame::Ping {
+                ack: false,
+                payload: [3; 8],
+            })
+            .take();
+        assert!(run(&mut conn, &ping).is_empty());
+        c.frame(&Frame::RstStream {
+            stream: sid(1),
+            code: ErrorCode::CANCEL,
+        });
+        run(&mut conn, &c.take());
+        conn.consume_output(response - 1);
+        assert_eq!(conn.unread_answers.len(), 2);
+        conn.consume_output(1);
+        assert!(run(&mut conn, &ping).is_empty());
+    }
+}
+
+#[test]
+fn a_reset_counts_unread_informational_responses() {
+    let (mut conn, _) = open(Config::new().max_unread_answers(1));
+    let mut c = Client::bare();
+    run(&mut conn, &c.get(1, "/").take());
+    assert_eq!(
+        conn.send_headers(sid(1), crate::status::EARLY_HINTS, &[], false),
+        Ok(ResponsePlan::Interim)
+    );
+    c.frame(&Frame::RstStream {
+        stream: sid(1),
+        code: ErrorCode::CANCEL,
+    });
+    run(&mut conn, &c.take());
+    assert_eq!(conn.unread_answers.len(), 1);
+}
