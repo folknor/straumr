@@ -119,6 +119,15 @@ features = [
 ]
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
+# Where there is no engine for proxy scripts, which "all" cannot show.
+[[check]]
+name = "proxy-without-pac"
+packages = ["straumr-proxy"]
+features = ["straumr-proxy/http-connector"]
+lib_tests = true
+only = ["without_an_engine", "engine_is_missing", "depend_on_the_path", "pooled_by_path"]
+env = { STRAUMR_NATIVE_BUILD = "1" }
+
 # Exercise dispatch and record round trips under both runtime masks on the host.
 [[check]]
 name = "tls-portable-cpu"

@@ -225,6 +225,18 @@ impl Resolver {
         Allowance::new(Arc::clone(&self.0.clock), self.0.timeout)
     }
 
+    /// False if all paths of this URL's origin get the same routes. Only a PAC
+    /// script can tell them apart, so this asks whether one could be shown the
+    /// path. The answer never changes for a resolver: settings that are read
+    /// again can gain a script, and count as having one.
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn path_dependent(&self, url: &url::Url) -> bool {
+        Engine::AVAILABLE
+            && !matches!(self.0.kind, Kind::Fixed(_) | Kind::Table(_))
+            && Target::from_url(url)
+                .is_ok_and(|target| target.shows_path() && self.0.may_ask_script(&target))
+    }
+
     async fn select(&self, target: &Target, runner: &Runner) -> Result<Vec<Route>> {
         let inner = &*self.0;
         let mut time = self.allowance();
@@ -233,11 +245,7 @@ impl Resolver {
             Kind::Table(table) => table.proxies.routes(&table.bypass, target, |slot| {
                 Error::InvalidEnvironment(variable(slot))
             })?,
-            Kind::Pac(source) => match inner
-                .engine
-                .evaluate(source, target, runner, &mut time)
-                .await?
-            {
+            Kind::Pac(source) => match inner.ask(source, target, runner, &mut time).await? {
                 Pac::Routes(routes) => routes,
                 Pac::Unreachable => return Err(source.failure(crate::PacFailureCause::Unreachable)),
             },
@@ -336,6 +344,29 @@ impl Resolver {
     }
 }
 impl Inner {
+    /// False if no engine is ever asked to run a script for this target.
+    fn may_ask_script(&self, target: &Target) -> bool {
+        match &self.kind {
+            Kind::Fixed(_) | Kind::Table(_) => false,
+            Kind::Pac(_) => true,
+            Kind::System(system) => {
+                !system.bypass.matches(target)
+                    && system.given.as_ref().is_none_or(SystemSettings::uses_pac)
+            }
+        }
+    }
+    /// The only way to a script, so that every lookup that asks one checks what
+    /// connections are pooled by.
+    async fn ask(
+        &self,
+        source: &Source,
+        target: &Target,
+        runner: &Runner,
+        time: &mut Allowance,
+    ) -> Result<Pac> {
+        debug_assert!(self.may_ask_script(target), "{target:?}");
+        self.engine.evaluate(source, target, runner, time).await
+    }
     async fn system(
         &self,
         mut s: SystemSettings,
@@ -347,11 +378,7 @@ impl Inner {
         if s.auto_detect {
             // Without an engine there is no discovery, which is the same as
             // finding nothing.
-            match self
-                .engine
-                .evaluate(&Source::Detect, target, runner, time)
-                .await
-            {
+            match self.ask(&Source::Detect, target, runner, time).await {
                 Ok(Pac::Routes(routes)) => return Ok(routes),
                 Ok(Pac::Unreachable) | Err(Error::MissingEngine) => {
                     straumr_diagnostics::report!(
@@ -367,7 +394,7 @@ impl Inner {
                 PacSource::Text(script) => Source::Text(script),
                 PacSource::Unreadable => return Err(Error::InvalidSystemSettings(s.origin)),
             };
-            match self.engine.evaluate(&source, target, runner, time).await? {
+            match self.ask(&source, target, runner, time).await? {
                 Pac::Routes(routes) => return Ok(routes),
                 Pac::Unreachable if failure == PacFailure::Error => {
                     return Err(source.failure(crate::PacFailureCause::Unreachable));
@@ -952,6 +979,85 @@ mod tests {
             assert_eq!(show(resolver.lookup_async(&target).await), "http://p:1");
         });
         assert!(entered.try_recv().is_err(), "the settings were read again");
+    }
+
+    /// What is said of the engine holds when it is asked.
+    #[cfg(feature = "http-connector")]
+    #[test]
+    fn an_engine_is_missing_only_where_there_is_none() {
+        let target = Target::parse("http://a.x/").unwrap();
+        let routes = Resolver::pac_url("file:///no/such.pac").lookup(&target);
+        let missing = matches!(routes, Err(Error::MissingEngine));
+        assert_eq!(missing, !Engine::AVAILABLE);
+    }
+
+    /// Paths are told apart only where a script could be asked about them.
+    #[cfg(feature = "http-connector")]
+    #[test]
+    fn only_a_script_makes_the_route_depend_on_the_path() {
+        let build = |change: &dyn Fn(ResolverBuilder) -> ResolverBuilder| {
+            change(Resolver::builder().environment([("NO_PROXY", "near.x")])).build()
+        };
+        let given = |change: &dyn Fn(&mut SystemSettings)| {
+            let mut s = SystemSettings::new(Origin::Application);
+            s.proxies.http = ProxySlot::from(Proxy::parse("p").unwrap());
+            change(&mut s);
+            build(&|b| b.settings(s.clone()))
+        };
+        let explicit = ProxyConfig {
+            all: "p:1".into(),
+            ..ProxyConfig::default()
+        };
+        // Whether a script can be asked, and whether `NO_PROXY` and loopback
+        // come before it.
+        for (case, resolver, script, bypass) in [
+            ("direct", Resolver::direct(), false, false),
+            (
+                "explicit",
+                Resolver::explicit(&explicit).unwrap(),
+                false,
+                false,
+            ),
+            ("no system", build(&|b| b.system(false)), false, false),
+            (
+                "variables",
+                Resolver::builder()
+                    .environment([("HTTP_PROXY", "p:1")])
+                    .build(),
+                false,
+                false,
+            ),
+            ("manual", given(&|_| ()), false, false),
+            ("system", build(&|b| b), true, true),
+            // Whatever it says now, it can name a script the next time.
+            (
+                "reader",
+                build(&|b| b.settings_reader(|_| Ok(None))),
+                true,
+                true,
+            ),
+            ("discovery", given(&|s| s.auto_detect = true), true, true),
+            (
+                "named",
+                given(&|s| s.pac = Some(PacSource::Location("http://w/p".into()))),
+                true,
+                true,
+            ),
+            ("url", Resolver::pac_url("http://w/p"), true, false),
+            ("text", Resolver::pac_script(""), true, false),
+        ] {
+            let ask = |url| resolver.path_dependent(&url::Url::parse(url).unwrap());
+            let script = script && Engine::AVAILABLE;
+            // A script is shown the path of these two.
+            assert_eq!(ask("HTTP://far.x/a"), script, "{case}");
+            assert_eq!(ask("ws://far.x/a"), script, "{case}");
+            for url in ["http://near.x/a", "http://localhost/a", "http://[::1]/a"] {
+                assert_eq!(ask(url), script && !bypass, "{case} {url}");
+            }
+            for url in ["https://far.x/a", "wss://far.x/a", "imap://far.x:143/a"] {
+                assert!(!ask(url), "{case} {url}");
+            }
+        }
     }
 
     #[test]

@@ -1203,6 +1203,93 @@ fn pac_path_changes_do_not_reuse_direct_connections() {
     assert_eq!(log.lock().unwrap().len(), 1);
 }
 
+/// The same where the system names the script. Each path has a proxy of its own,
+/// so none can be right without the script.
+#[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
+#[test]
+fn a_script_of_the_system_is_asked_for_each_path() {
+    use straumr_proxy::{Origin, PacSource, SystemSettings};
+    let (origin, _) = http_origin();
+    let ((one, one_log), (other, other_log)) = (proxy(Rules::default()), proxy(Rules::default()));
+    let script = format!(
+        "function FindProxyForURL(url,host) {{ return url.endsWith('/one') ? 'PROXY {one}' : 'PROXY {other}'; }}"
+    );
+    // The origin is on loopback, which no script is asked about otherwise.
+    let resolver = Resolver::builder()
+        .environment([("NO_PROXY", "<-loopback>")])
+        .settings_reader(move |_| {
+            let mut s = SystemSettings::new(Origin::Application);
+            s.pac = Some(PacSource::Text(script.clone()));
+            Ok(Some(s))
+        })
+        .build();
+    let c = client(ProxyConnector::new(resolver));
+    let tunnels = || [&one_log, &other_log].map(|log| log.lock().unwrap().len());
+    // The last two are on the connections of the first two.
+    for (path, expected) in [
+        ("one", [1, 0]),
+        ("other", [1, 1]),
+        ("one", [1, 1]),
+        ("other", [1, 1]),
+    ] {
+        let r = c
+            .send(Request::get(&format!("http://{origin}/{path}")).unwrap())
+            .unwrap();
+        assert_eq!(r.text().unwrap(), "origin");
+        assert_eq!(tunnels(), expected, "{path}");
+    }
+}
+
+/// Without a script the route is that of the origin, and a connection can be used
+/// again for another path.
+#[test]
+fn one_connection_serves_every_path_without_a_script() {
+    use std::io::Write;
+    use straumr_http::Redirect;
+    let (proxy, _) = proxy(Rules::default());
+    let builder = || Resolver::builder().environment([("", ""); 0]);
+    for (case, resolver) in [
+        ("direct", Resolver::direct()),
+        ("explicit", explicit(&format!("http://{proxy}"))),
+        ("no system", builder().system(false).build()),
+        // No script of the system is asked about loopback.
+        ("bypassed", builder().settings_reader(|_| Ok(None)).build()),
+    ] {
+        // The heads of each connection.
+        let log: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let heads = Arc::clone(&log);
+        let origin = serve(move |mut s| {
+            let index = {
+                let mut heads = heads.lock().unwrap();
+                heads.push(Vec::new());
+                heads.len() - 1
+            };
+            loop {
+                let head = String::from_utf8(head(&mut s)).unwrap();
+                let Some(path) = head.split(' ').nth(1).map(str::to_owned) else {
+                    return;
+                };
+                let reply = match &*path {
+                    "/moved" => "302 Found\r\nLocation: /there",
+                    _ => "200 OK",
+                };
+                heads.lock().unwrap()[index].push(path);
+                write!(s, "HTTP/1.1 {reply}\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+        });
+        let c = client(ProxyConnector::new(resolver));
+        for path in ["a", "b", "moved"] {
+            let mut request = Request::get(&format!("http://{origin}/{path}")).unwrap();
+            request.redirects = Some(Redirect::Follow(std::num::NonZeroUsize::MIN));
+            let response = c.send(request).unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(response.text().unwrap(), "");
+        }
+        let expected = [["/a", "/b", "/moved", "/there"]];
+        assert_eq!(*log.lock().unwrap(), expected, "{case}");
+    }
+}
+
 #[test]
 #[ignore = "requires public Internet and trusted roots"]
 fn public_https_through_local_tunnels() {

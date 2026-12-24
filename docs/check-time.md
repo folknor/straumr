@@ -15,6 +15,10 @@ or a slow test in a library's unit tests.
   `[member_check]` builds the library and binaries of every member with its
   defaults and without its tests. Both are slow only after a change of
   dependencies. The gate checks the host target.
+- **What a missing feature does has its own filtered sweep.** The sweep with
+  every feature cannot run a test of a build without one. `proxy-without-pac`
+  runs the few about proxy scripts without an engine.
+- **CPU levels.**
   The TLS unit tests run their known answers at every CPU capability level
   themselves, once per distinct dispatch. Two filtered lanes check that the
   process-wide mask reaches the detector.

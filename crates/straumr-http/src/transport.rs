@@ -216,7 +216,12 @@ pub type ConnectUntil<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Sen
 /// host even if the physical address is overridden. Proxy setup, including
 /// any CONNECT negotiation, finishes before returning.
 pub trait Connector: Send + Sync {
-    /// Separate origin pool entries when a route can depend on the path.
+    /// Whether the path of a request can affect its route. If so, a connection
+    /// is used again only for the path it was opened for. Otherwise it can be
+    /// used again for any path of the origin, and the connector is not asked
+    /// about those. The client asks this before it looks for a pooled
+    /// connection, so the answer has to be the same for all URLs of an origin
+    /// and each time. A connector around another one passes the question on.
     fn path_dependent(&self, _url: &Url) -> bool {
         false
     }

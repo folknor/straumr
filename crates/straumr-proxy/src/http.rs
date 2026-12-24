@@ -1,6 +1,6 @@
 //! Routing and authentication for the HTTP client.
 use crate::{
-    ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TargetScheme, TimeLimit,
+    ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TimeLimit,
     connector::Plan,
     forward::{Forward, Forwarded, Mode},
     network::Means,
@@ -190,10 +190,7 @@ impl ForwardExchange for Prepared {
 }
 impl Connector for HttpConnector {
     fn path_dependent(&self, url: &url::Url) -> bool {
-        matches!(
-            TargetScheme::parse(url.scheme()),
-            Ok(TargetScheme::Web(straumr_http_core::WebScheme::Http))
-        )
+        self.routes.resolver().path_dependent(url)
     }
     fn connect(&self, target: straumr_http::Target) -> Connect {
         let this = self.clone();
@@ -308,34 +305,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_plain_http_uses_path_dependent_pooling() {
-        let connector = HttpConnector::default();
-        for (url, scheme) in [
-            (
-                "HTTP://host/path",
-                TargetScheme::Web(straumr_http_core::WebScheme::Http),
-            ),
-            (
-                "https://host/path",
-                TargetScheme::Web(straumr_http_core::WebScheme::Https),
-            ),
-            (
-                "ws://host/path",
-                TargetScheme::Web(straumr_http_core::WebScheme::Ws),
-            ),
-            (
-                "wss://host/path",
-                TargetScheme::Web(straumr_http_core::WebScheme::Wss),
-            ),
-            ("imap://host:143/path", TargetScheme::Other("imap".into())),
-        ] {
-            let url = url::Url::parse(url).unwrap();
-            assert_eq!(Target::from_url(&url).unwrap().scheme(), &scheme);
-            assert_eq!(
-                connector.path_dependent(&url),
-                scheme == TargetScheme::Web(straumr_http_core::WebScheme::Http)
-            );
-        }
+    fn only_plain_http_is_pooled_by_path() {
+        let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::pac_script("")));
+        let ask = |url: &str| connector.path_dependent(&url.parse().unwrap());
+        assert_eq!(ask("HTTP://host/path"), crate::pac::Engine::AVAILABLE);
+        assert!(!ask("https://host/path"));
+        let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::direct()));
+        assert!(!connector.path_dependent(&"http://host/path".parse().unwrap()));
     }
 
     #[test]

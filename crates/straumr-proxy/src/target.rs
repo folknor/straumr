@@ -149,13 +149,24 @@ impl Target {
         };
         self.shown_as(scheme, transport.default_port())
     }
+    /// Whether a PAC script sees more of the URL than its origin.
+    #[cfg(any(
+        test,
+        windows,
+        target_os = "macos",
+        feature = "pac",
+        feature = "http-connector"
+    ))]
+    pub(crate) fn shows_path(&self) -> bool {
+        matches!(self.scheme, TargetScheme::Web(web)
+            if web.transport() == straumr_http_core::Transport::Plain)
+    }
     #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
     fn shown_as(&self, scheme: &str, default_port: u16) -> String {
-        let path = match self.scheme {
-            TargetScheme::Web(web) if web.transport() == straumr_http_core::Transport::Plain => {
-                self.path.as_str()
-            }
-            _ => "/",
+        let path = if self.shows_path() {
+            self.path.as_str()
+        } else {
+            "/"
         };
         if self.port == default_port {
             format!("{scheme}://{}{path}", self.host)

@@ -357,11 +357,31 @@ origins, HTTP/2, address overrides, SOCKS proxies, connection-bound
 authentication (`Negotiate` / `NTLM`), and custom `CONNECT` headers
 (`Proxy::with_header`) still use tunnels. `Proxy::with_header` rejects framing,
 hop-by-hop, `Host`, and `Expect` fields; a single `Proxy-Authorization` header
-overrides built-in logins for both `CONNECT` and forwarding. Plain `http://`
-connections are pooled by path in `straumr-http` because PAC scripts can choose
-different routes per path. Call `HttpConnector::refusals_as_responses()` to
-receive a forwarded `407` as an HTTP response instead of an error (the login is
-still judged and `on_failure` is still called).
+overrides built-in logins for both `CONNECT` and forwarding. Call
+`HttpConnector::refusals_as_responses()` to receive a forwarded `407` as an HTTP
+response instead of an error (the login is still judged and `on_failure` is
+still called).
+
+### Pooled connections
+
+`straumr-http` looks up a route when it opens a connection, not when it reuses
+one. A new connection uses the settings and scripts the resolver has cached,
+under its refresh policy; an open one keeps the route it was opened on, also
+after the system settings change.
+
+A connection can be reused for any path of its origin, unless a PAC script could
+tell the paths apart. Only plain `http://` URLs show a script their path. Their
+connections are reused only for the same path if the resolver:
+
+- was made with `Resolver::pac_url` or `Resolver::pac_script`, or
+- follows the system, and the target is not bypassed by `NO_PROXY` or as
+  loopback. The settings can name a script the next time they are read, so this
+  holds even while they name none. Settings given with
+  `ResolverBuilder::settings` do not change, and count only if they have a
+  script or `auto_detect`.
+
+Without an engine to run scripts (no `pac` feature on systems other than Windows
+and macOS), connections are never kept apart by path.
 
 ### Failover between routes
 

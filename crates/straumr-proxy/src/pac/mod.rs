@@ -126,6 +126,12 @@ pub(crate) struct Engine {
     scripts: script::Cache,
 }
 impl Engine {
+    /// Without one, [`Self::evaluate`] is [`Error::MissingEngine`] for every
+    /// source and target. The engines of the system do not take a script given
+    /// as text, which needs the `pac` feature there too.
+    #[cfg(feature = "http-connector")]
+    pub const AVAILABLE: bool = cfg!(any(windows, target_os = "macos", feature = "pac"));
+
     pub fn new(
         timeout: Duration,
         auto_logon: bool,
