@@ -360,6 +360,8 @@ struct Conn<'a> {
     served: bool,
     /// Since when a field block is on its way.
     head: Option<Instant>,
+    /// The idle slot has been marked busy receiving a head.
+    resumed: bool,
     shrunk: bool,
     /// How long to wait for a client that has nothing under way to say that it has
     /// read everything.
@@ -423,6 +425,7 @@ impl<'a> Conn<'a> {
             idle: Some(since),
             served: false,
             head: None,
+            resumed: false,
             shrunk: false,
             farewell: None,
             last: None,
@@ -594,6 +597,14 @@ impl<'a> Conn<'a> {
             let taken = self.engine.feed(&input[fed..]);
             fed += taken;
             while let Some(event) = self.engine.poll()? {
+                // One read can finish a field block and begin another.
+                // The latter gets its own time even if we never slept.
+                if matches!(
+                    &event,
+                    Event::Request { .. } | Event::Trailers { .. } | Event::Rejected { .. }
+                ) {
+                    self.head = None;
+                }
                 match event {
                     Event::Request {
                         stream,
@@ -669,6 +680,7 @@ impl<'a> Conn<'a> {
                 return;
             }
             self.idle = None;
+            self.resumed = false;
             link.wire().phase(Phase::Handler);
         }
         self.farewell = None;
@@ -1037,14 +1049,14 @@ impl<'a> Conn<'a> {
         let mut kept = true;
         if !busy && self.idle.is_none() {
             self.idle = Some(now);
-            self.head = None;
             link.wire().phase(Phase::Head);
             kept = link.wire().idle(now);
         }
         let begun = self.engine.receiving_head();
         if let Some(since) = self.idle.filter(|_| self.served)
-            && begun != self.head.is_some()
+            && begun != self.resumed
         {
+            self.resumed = begun;
             if begun {
                 link.wire().resume();
             } else {

@@ -496,6 +496,10 @@ impl<S: Stream> Runs for Socket<S> {
     }
 }
 struct Memory<'a>(&'a [u8], Vec<u8>, Phase);
+#[cfg(test)]
+pub(super) fn memory_link() -> impl h2::Link {
+    Memory(&[], Vec::new(), Phase::Setup)
+}
 impl Runs for Memory<'_> {}
 impl Wire for Memory<'_> {
     fn multiplexes(&self) -> bool {

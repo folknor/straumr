@@ -284,3 +284,59 @@ fn short_reads_return_shared_credit_without_another_poll() {
     let taken: usize = bodies.iter().map(|body| body.0.look().taken).sum();
     assert_eq!(taken, 65_535);
 }
+
+#[test]
+fn a_partial_head_has_its_own_deadline_across_other_replies() {
+    let app = App::default();
+    let info = ContextInfo::default();
+    let threads = Threads::shared();
+    let cfg = Config {
+        idle_buffer_timeout: Duration::MAX,
+        ..Config::default()
+    };
+    let since = Instant::now();
+    let mut conn = Conn::new(Start {
+        app: &app,
+        cfg,
+        http2: Http2::default(),
+        info: &info,
+        whose: Whose::default(),
+        threads: &threads,
+        input: Vec::new(),
+        since,
+    });
+    let mut link = crate::web::drive::memory_link();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let parts = RequestParts {
+        method: Method::GET,
+        scheme: Scheme::Http,
+        authority: Authority::parse("example.com").unwrap(),
+        path: OriginForm::parse("/"),
+        fields: &[],
+        marks: RequestMarks::default(),
+    };
+    client.send_request(&parts, true).unwrap();
+    let mut begin_next = |conn: &mut Conn<'_>| {
+        client.send_request(&parts, true).unwrap();
+        let n = client.output().len() - 1;
+        conn.input.extend_from_slice(&client.output()[..n]);
+        client.consume_output(n);
+    };
+    begin_next(&mut conn);
+    conn.digest(&mut link).unwrap();
+    let deadline = |start| Some(Deadline::after(start, cfg.exchange.head_timeouts.head));
+    assert_eq!(conn.heads(&mut link, since), deadline(since));
+
+    // Finish the first reply while the second head is still incomplete.
+    assert!(conn.hear(&Context::from_waker(Waker::noop())));
+    assert!(conn.fill());
+    conn.written = conn.said();
+    conn.engine.consume_output(conn.engine.output().len());
+    let later = since + Duration::from_secs(1);
+    assert_eq!(conn.heads(&mut link, later), deadline(since));
+
+    // In one read finish the second head and begin the third.
+    begin_next(&mut conn);
+    conn.digest(&mut link).unwrap();
+    assert_eq!(conn.heads(&mut link, later), deadline(later));
+}
