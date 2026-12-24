@@ -25,9 +25,12 @@ enum Src {
 /// An HPACK decoder: one per connection, fed every field block the peer
 /// sends, in order.
 ///
-/// `max_size` is the `SETTINGS_HEADER_TABLE_SIZE` this side advertised: the
-/// largest dynamic table the peer's encoder may ask for. The table starts
-/// at that size, as RFC 7541 says.
+/// `max_size` is the largest dynamic table the peer's encoder may ask for,
+/// and the size the table starts at. Both ends have to start at the same one,
+/// or their tables differ: in HTTP/2 that is 4096, whatever this side
+/// advertises. Another `SETTINGS_HEADER_TABLE_SIZE` goes to
+/// [`set_max_size`](Self::set_max_size) once the peer has acknowledged it
+/// (RFC 9113 section 4.3.1).
 ///
 /// # Examples
 ///
@@ -67,8 +70,8 @@ impl core::fmt::Debug for Decoder {
 }
 
 impl Decoder {
-    /// A decoder whose peer may use a dynamic table of up to `max_size`
-    /// bytes.
+    /// A decoder whose peer starts with a dynamic table of `max_size` bytes,
+    /// and may use no larger one.
     #[must_use]
     pub fn new(max_size: usize) -> Self {
         Self {
@@ -220,6 +223,15 @@ impl Decoder {
         Ok(())
     }
 
+    /// Lets go of the scratch space, which only a block in progress uses, if
+    /// it has room for more than `retained_bytes`. The table stays.
+    pub(crate) fn shrink_idle_above(&mut self, retained_bytes: usize) {
+        self.scratch.clear();
+        if self.scratch.capacity() > retained_bytes {
+            self.scratch.shrink_to_fit();
+        }
+    }
+
     /// Reads a string literal (section 5.2), returning its full decoded length.
     fn string(
         &mut self,
@@ -280,6 +292,21 @@ mod tests {
         assert_eq!(decoder.table_size(), 34);
         assert!(decoder.scratch.capacity() <= 128);
         list.set_budget(34);
+        decoder.decode(b"\xbe", &mut list).unwrap();
+        assert_eq!(list.get("a"), Some(&b"a"[..]));
+    }
+
+    #[test]
+    fn a_quiet_decoder_lets_go_of_its_scratch_and_keeps_the_table() {
+        let mut decoder = Decoder::new(4096);
+        let mut list = HeaderList::new(4096);
+        // a: a, both Huffman-coded and indexed.
+        decoder.decode(b"\x40\x81\x1f\x81\x1f", &mut list).unwrap();
+        assert!(decoder.scratch.capacity() > 0);
+        decoder.shrink_idle_above(usize::MAX);
+        assert!(decoder.scratch.capacity() > 0);
+        decoder.shrink_idle_above(0);
+        assert_eq!(decoder.scratch.capacity(), 0);
         decoder.decode(b"\xbe", &mut list).unwrap();
         assert_eq!(list.get("a"), Some(&b"a"[..]));
     }

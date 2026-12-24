@@ -36,6 +36,10 @@ impl Connection<Client> {
                     stream,
                 }));
             }
+            if self.maybe_forgotten(id) {
+                self.charge_control()?;
+                return Ok(Step::Nothing);
+            }
             return Err(ConnErrorKind::StreamClosed { stream });
         };
         if s.peer_ended {

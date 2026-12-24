@@ -136,9 +136,9 @@ pub enum ConnErrorKind {
         /// The stream.
         stream: StreamId,
     },
-    /// Budget: streams reset (by the peer, or by this side for the peer's
-    /// errors) outnumber the responses completed (CVE-2023-44487 and the
-    /// resets a peer provokes with bad frames).
+    /// Budget: streams reset (by this side for the peer's errors, and on a
+    /// server also by the client) outnumber the responses completed
+    /// (CVE-2023-44487 and the resets a peer provokes with bad frames).
     RapidReset,
     /// Budget: more `CONTINUATION` frames in one field block than allowed.
     ContinuationFlood,
@@ -148,7 +148,8 @@ pub enum ConnErrorKind {
     /// similar frames outnumber the useful work done.
     ControlFlood,
     /// Budget: answers to the peer's frames (`PING` and `SETTINGS`
-    /// acknowledgments, resets) piled up unread in the output.
+    /// acknowledgments, resets, window updates, and responses to requests it
+    /// has reset) piled up unread in the output.
     OutputBacklog,
     /// The application closed the connection with this code.
     Closed {

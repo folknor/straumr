@@ -115,8 +115,22 @@ impl ResponseHead {
     ///
     /// # Errors
     ///
-    /// See [`ServerConn::send_headers`]; nothing is written.
+    /// See [`ServerConn::send_headers`]; nothing is written. A `2xx` is
+    /// [`SendError::Status`] if the request on the stream is a `CONNECT`, also
+    /// where [`new`](Self::new) was told otherwise: the head of an extended
+    /// `CONNECT` says `GET`, and the client would take the response for its
+    /// tunnel.
     pub fn send(&self, conn: &mut ServerConn, stream: StreamId) -> Result<ResponsePlan, SendError> {
+        let opens_tunnel = conn.streams.get(&stream.value()).is_some_and(|s| {
+            s.response.is_none()
+                && matches!(
+                    response_kind(s.method, self.status),
+                    ResponseKind::HandOff(_)
+                )
+        });
+        if opens_tunnel {
+            return Err(SendError::Status);
+        }
         let fields = self.fields.iter();
         let fields: Vec<HeaderField<'_>> = fields
             .map(|(name, value)| HeaderField::new(name.as_bytes(), value))
@@ -196,6 +210,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The head of an extended `CONNECT` reads as a `GET`. An ordinary
+    /// response made for that `GET` must not open the tunnel.
+    #[test]
+    fn a_response_to_the_get_of_an_extended_connect_opens_no_tunnel() {
+        use super::super::{Config, Event};
+        use crate::h2::frame::{self, Frame};
+        use crate::h2::hpack::Encoder;
+
+        let stream = StreamId::new(1).unwrap();
+        let mut block = Vec::new();
+        Encoder::new(0).encode(
+            [
+                HeaderField::new(b":method", b"CONNECT"),
+                HeaderField::new(b":protocol", b"websocket"),
+                HeaderField::new(b":scheme", b"https"),
+                HeaderField::new(b":authority", b"a.example"),
+                HeaderField::new(b":path", b"/"),
+            ],
+            &mut block,
+        );
+        let mut wire = frame::PREFACE.to_vec();
+        frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+        let request = Frame::Headers {
+            stream,
+            end_stream: false,
+            end_headers: true,
+            priority: None,
+            fragment: &block,
+            padding: None,
+        };
+        frame::encode(&request, 16_384, &mut wire).unwrap();
+        let mut conn = ServerConn::new(Config::new().connect_protocol(true));
+        assert_eq!(conn.feed(&wire), wire.len());
+        let mut method = None;
+        while let Some(event) = conn.poll().unwrap() {
+            if let Event::Request { head, .. } = event {
+                method = Some(head.view().method());
+            }
+        }
+        let method = method.unwrap();
+        assert_eq!(method, Method::GET);
+
+        let before = conn.output().to_vec();
+        for response in [
+            Response::new(FinalStatus::NO_CONTENT),
+            Response::new(FinalStatus::OK),
+            Response::new(FinalStatus::OK).chunked(),
+            Response::text(FinalStatus::OK, "page"),
+        ] {
+            let head = ResponseHead::new(&method, &response, &date()).unwrap();
+            assert_eq!(head.send(&mut conn, stream), Err(SendError::Status));
+            assert_eq!(conn.output(), before);
+        }
+        let refusal = Response::text(FinalStatus::new(403).unwrap(), "no");
+        let head = ResponseHead::new(&method, &refusal, &date()).unwrap();
+        assert_eq!(head.send(&mut conn, stream), Ok(ResponsePlan::Body));
     }
 
     #[test]

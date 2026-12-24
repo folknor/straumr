@@ -1710,7 +1710,7 @@ fn connect_data_requires_a_successful_response() {
             let events = run(&mut conn, &c.headers(1, fields, false).take());
             assert!(matches!(events.as_slice(), [Ev::Request { .. }]));
             if let Some(status) = status {
-                let _ = conn.send_headers(sid(1), status, &[], false).unwrap();
+                assert!(conn.send_headers(sid(1), status, &[], false).is_ok());
             }
             assert_eq!(
                 run(&mut conn, &c.data(1, b"pending", true).take()),
@@ -2534,6 +2534,148 @@ fn bytes_that_are_let_go_of_leave_the_window_of_their_stream_alone() {
     assert_eq!(reader.read(&mut conn).len(), 1);
 }
 
+/// `DATA` needs no control frame to grow the output: each half window gets an
+/// update, whether the client reads it or not.
+#[test]
+fn test_attack_data_without_reading() {
+    let config = Config::new()
+        .stream_window(65_535)
+        .connection_window(65_535)
+        .auto_release(true)
+        .max_unread_answers(10);
+    let upload = |reads: bool| {
+        let (mut conn, _) = open(config);
+        let mut c = Client::bare();
+        run(&mut conn, &c.post(1, &[]).take());
+        let wire = c.data(1, &[0; 16_384], false).take();
+        for _ in 0..100 {
+            if let Some(Ev::Error(e)) = run(&mut conn, &wire).last() {
+                return Err((*e, conn.output().len()));
+            }
+            if reads {
+                conn.consume_output(conn.output().len());
+            }
+        }
+        Ok(())
+    };
+    assert_eq!(upload(true), Ok(()));
+    let (error, out) = upload(false).unwrap_err();
+    assert_eq!(error, ConnErrorKind::OutputBacklog);
+    // At most 12 updates of 13 bytes, and the GOAWAY.
+    assert!(out <= 12 * 13 + 17, "{out}");
+}
+
+/// The client has not read the final `GOAWAY` yet, and its upload can be in
+/// more frames than there is credit for.
+#[test]
+fn data_on_its_way_beyond_the_final_goaway_is_no_flood() {
+    let (mut conn, _) = open(Config::new().connection_window(65_535));
+    let mut c = Client::bare();
+    run(&mut conn, &c.get(1, "/").take());
+    conn.shutdown();
+    c.frame(&Frame::Ping {
+        ack: true,
+        payload: SHUTDOWN_PING,
+    });
+    run(&mut conn, &c.post(3, &[]).take());
+    let wire = c.data(3, b"x", false).take().repeat(2000);
+    assert!(run(&mut conn, &wire).is_empty());
+    for _ in 0..3 {
+        c.data(3, &[0; 16_384], false);
+    }
+    let left = vec![0u8; 65_535 - 2000 - 3 * 16_384];
+    assert!(run(&mut conn, &c.data(3, &left, false).take()).is_empty());
+    assert_eq!(conn.excluded_window, 0);
+    // Past that window it has read the GOAWAY, or is at fault.
+    let wire = c.data(3, b"x", false).take().repeat(1001);
+    assert_eq!(
+        run(&mut conn, &wire),
+        [Ev::Error(ConnErrorKind::ControlFlood)]
+    );
+}
+
+/// Three uploads that nobody reads hold most of the connection window. The
+/// fourth is read, and needs what it gives back.
+#[test]
+fn freed_credit_is_announced_while_other_streams_hold_the_window() {
+    let (mut conn, mut reader) = open(Config::new());
+    let mut c = Client::bare();
+    let block = [0; 16_384];
+    for id in [1, 3, 5] {
+        c.post(id, &[]);
+        for _ in 0..16 {
+            c.data(id, &block, false);
+        }
+    }
+    run(&mut conn, &c.take());
+    assert!(reader.read(&mut conn).is_empty());
+    run(&mut conn, &c.post(7, &[]).take());
+    for _ in 0..8 {
+        run(&mut conn, &c.data(7, &block, false).take());
+        conn.release(sid(7), block.len());
+    }
+    assert!(reader.read(&mut conn).contains(&Out::Window {
+        stream: 0,
+        inc: 131_072
+    }));
+}
+
+/// Also if it was released before the client ran out.
+#[test]
+fn freed_credit_is_announced_to_a_stream_that_has_none_left() {
+    let update = |inc| [Out::Window { stream: 1, inc }];
+    for early in [false, true] {
+        let (mut conn, mut reader) = open(Config::new().stream_window(65_535));
+        let mut c = Client::bare();
+        run(&mut conn, &c.post(1, &[]).take());
+        for size in [16_384, 16_384, 16_384, 16_383] {
+            assert!(reader.read(&mut conn).is_empty());
+            run(&mut conn, &c.data(1, &vec![0; size], false).take());
+            if early && conn.streams[&1].unreleased == 0 && size == 16_384 {
+                conn.release(sid(1), 10_000);
+            }
+        }
+        if early {
+            // The last frame itself brings it.
+            assert_eq!(reader.read(&mut conn), update(10_000));
+        } else {
+            assert!(reader.read(&mut conn).is_empty());
+            conn.release(sid(1), 0);
+            assert!(reader.read(&mut conn).is_empty());
+            conn.release(sid(1), 20_000);
+            assert_eq!(reader.read(&mut conn), update(20_000));
+        }
+    }
+}
+
+/// There is nothing to reset, and the stream does not count as one that was.
+#[test]
+fn a_stream_error_on_a_closed_stream_resets_nothing() {
+    let (mut conn, mut reader) = open(Config::new());
+    let mut c = Client::bare();
+    run(&mut conn, &c.get(1, "/").take());
+    assert_eq!(
+        conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
+    reader.read(&mut conn);
+    let zero_update = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    assert!(run(&mut conn, &zero_update).is_empty());
+    assert!(conn.output().is_empty());
+    assert_eq!(
+        run(&mut conn, &c.data(1, b"x", false).take()),
+        [Ev::Error(ConnErrorKind::StreamClosed { stream: sid(1) })]
+    );
+}
+
+#[test]
+fn a_closed_connection_has_no_send_window() {
+    let (mut conn, _) = open(Config::new());
+    assert_eq!(conn.connection_send_window(), 65_535);
+    conn.close(ErrorCode::NO_ERROR);
+    assert_eq!(conn.connection_send_window(), 0);
+}
+
 /// Wherever the input stops, nothing of it is lost.
 #[test]
 fn a_quiet_connection_lets_go_of_its_buffers() {
@@ -2547,8 +2689,13 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     }
     assert_eq!(events.len(), 2);
     assert_eq!(
-        [conn.input.capacity(), conn.synth.capacity()],
-        [0, 0],
+        [
+            conn.input.capacity(),
+            conn.synth.capacity(),
+            conn.slots.capacity(),
+            conn.list.len(),
+        ],
+        [0; 4],
         "nothing is left in them"
     );
     let sent = conn.send_headers(sid(1), crate::status::OK, &[], true);
@@ -2612,6 +2759,28 @@ fn a_field_block_that_has_begun_is_told() {
     });
     run(&mut conn, &ping.take()[..10]);
     assert!(!conn.receiving_head());
+}
+
+/// Trailers for a stream that was reset cause no event, and can end in the same
+/// read in which the next request begins.
+#[test]
+fn a_field_block_without_an_event_is_told_from_the_next() {
+    let (mut conn, _) = open(Config::new());
+    let mut c = Client::bare();
+    run(&mut conn, &c.post(1, &[]).take());
+    assert_eq!(conn.field_blocks(), 1);
+    conn.reset(sid(1), ErrorCode::CANCEL);
+    let late = c.headers(1, &[(b"x-sum", b"1")], true).take();
+    let next = c.get(3, "/").take();
+    let (begun, rest) = late.split_at(late.len() - 1);
+    assert!(run(&mut conn, begun).is_empty());
+    assert!(conn.receiving_head());
+    assert_eq!(conn.field_blocks(), 1);
+    assert!(run(&mut conn, &[rest, &next[..12]].concat()).is_empty());
+    assert!(conn.receiving_head());
+    assert_eq!(conn.field_blocks(), 2);
+    assert_eq!(run(&mut conn, &next[12..]).len(), 1);
+    assert_eq!(conn.field_blocks(), 3);
 }
 
 /// A server that has nothing left to serve can still ask if the client has read

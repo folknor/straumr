@@ -1855,6 +1855,100 @@ fn connect_payload_waits_for_success() {
     }
 }
 
+/// The `2xx` that makes it a tunnel can already be on its way, and the server
+/// would reset the stream for `HEADERS` on that.
+#[test]
+fn a_pending_connect_takes_no_trailers() {
+    let (mut c, mut s) = pair(Config::new());
+    let id = c.send_request(&tunnel_request(), false).unwrap();
+    pump(&mut c, &mut s);
+    assert_eq!(c.send_trailers(id, &[]), Err(SendError::OutOfOrder));
+    assert!(c.output().is_empty());
+    // It can still give up its side with DATA.
+    assert_eq!(c.send_data(id, b"", true), Ok(0));
+}
+
+/// The server's limit counts here, not the client's own.
+#[test]
+fn many_streams_given_up_at_once_are_all_remembered() {
+    let mut c = client_with_stream("GET");
+    let mut ids = vec![1];
+    for _ in 1..300 {
+        ids.push(c.send_request(&get("/"), true).unwrap().value());
+    }
+    for &id in &ids {
+        c.reset(sid(id), ErrorCode::CANCEL);
+    }
+    let mut wire = vec![];
+    for &id in &ids {
+        wire.extend(data(id, true));
+    }
+    assert!(ids.iter().all(|&id| c.recently_reset(id)));
+    assert_eq!(c.feed(&wire), wire.len());
+    let events = drain_client(&mut c);
+    assert!(events.is_empty(), "{events:?}");
+}
+
+fn data(stream: u32, end_stream: bool) -> Vec<u8> {
+    let mut wire = vec![];
+    let frame = Frame::Data {
+        stream: sid(stream),
+        end_stream,
+        data: b"late",
+        padding: None,
+    };
+    frame::encode(&frame, 16_384, &mut wire).unwrap();
+    wire
+}
+
+/// One after the other, so that the client never has many open.
+#[test]
+fn late_frames_on_a_forgotten_stream_do_not_end_the_connection() {
+    let mut c = client_with_stream("GET");
+    c.reset(sid(1), ErrorCode::CANCEL);
+    for _ in 0..300 {
+        let stream = c.send_request(&get("/"), true).unwrap();
+        c.reset(stream, ErrorCode::CANCEL);
+    }
+    assert!(!c.recently_reset(1) && !c.recently_reset(3));
+    c.feed(&data(1, false));
+    let events = drain_client(&mut c);
+    assert!(events.is_empty(), "{events:?}");
+    let mut enc = Encoder::new(4096);
+    let ok = [(&b":status"[..], &b"200"[..])];
+    let events = headers(&mut c, &mut enc, 3, &ok, false);
+    assert!(events.is_empty(), "{events:?}");
+
+    let stream = c.send_request(&get("/"), true).unwrap().value();
+    let response = C::Response {
+        stream,
+        status: 200,
+        end: true,
+    };
+    assert_eq!(headers(&mut c, &mut enc, stream, &ok, true), [response]);
+}
+
+/// A server that had begun to answer a stream that its `GOAWAY` leaves out.
+#[test]
+fn late_data_on_a_stream_left_out_spares_the_others() {
+    let mut c = client_with_stream("GET");
+    c.send_request(&get("/"), true).unwrap();
+    let mut enc = Encoder::new(4096);
+    let ok = [(&b":status"[..], &b"200"[..])];
+    headers(&mut c, &mut enc, 3, &ok, false);
+    c.feed(&goaway(1, ErrorCode::NO_ERROR));
+    assert_eq!(drain_client(&mut c).len(), 2);
+    c.feed(&data(3, true));
+    let events = drain_client(&mut c);
+    assert!(events.is_empty(), "{events:?}");
+    let response = C::Response {
+        stream: 1,
+        status: 200,
+        end: true,
+    };
+    assert_eq!(headers(&mut c, &mut enc, 1, &ok, true), [response]);
+}
+
 #[test]
 fn tunnels_end_with_data_and_never_trailers() {
     let (mut c, mut s) = pair(Config::new());

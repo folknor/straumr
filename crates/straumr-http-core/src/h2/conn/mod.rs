@@ -292,8 +292,9 @@ impl Config {
     /// resets exceed `floor` and also exceed
     /// `ratio` times the responses completed: those a server sent, its own
     /// `431`s apart, and those a client received. Both roles count resets
-    /// sent for peer errors. Only the server also counts incoming resets,
-    /// before the response completes. A browser that cancels a
+    /// sent for peer errors, but for a client's `CANCEL` over
+    /// [`max_interim`](Self::max_interim). Only the server also counts
+    /// incoming resets, before the response completes. A browser that cancels a
     /// navigation now and then stays far below; a rapid-reset client
     /// crosses it after `floor` streams. Cost: two counters.
     #[must_use]
@@ -308,7 +309,9 @@ impl Config {
     /// without `END_STREAM`, frames of unknown type, and frames for closed
     /// streams, plus all window updates. `DATA` that was on its way when this
     /// side reset its stream is not counted: the window that stream still had
-    /// is its bound. Burst credit is capped at the largest
+    /// is its bound. Neither is `DATA` that was on its way when a server's
+    /// final `GOAWAY` left its stream out, up to the connection window of that
+    /// moment. Burst credit is capped at the largest
     /// of 1000, floor and ratio, replenished by work. The connection ends
     /// on credit exhaustion or once control frames exceed `floor` and also
     /// `ratio` times the request or final response heads and `DATA` frames
@@ -321,11 +324,12 @@ impl Config {
         self
     }
 
-    /// Answers (`PING` and `SETTINGS` acknowledgments, resets, and responses
-    /// to requests the peer has since reset) that may wait in the output
-    /// unread (default 1000). A peer that sends `PING` and never reads would
-    /// otherwise grow the output without bound. An answer counts until
-    /// [`consume_output`](Connection::consume_output) has passed it.
+    /// Answers (`PING` and `SETTINGS` acknowledgments, resets, window updates
+    /// for the `DATA` received, and responses to requests the peer has since
+    /// reset) that may wait in the output
+    /// unread (default 1000). A peer that sends `PING` or `DATA` and never
+    /// reads would otherwise grow the output without bound. An answer counts
+    /// until [`consume_output`](Connection::consume_output) has passed it.
     #[must_use]
     pub const fn max_unread_answers(mut self, n: u32) -> Self {
         self.max_unread_answers = n;
@@ -378,6 +382,14 @@ const fn clamp(n: u32, lo: u32, hi: u32) -> u32 {
     } else {
         n
     }
+}
+
+/// Whether a `WINDOW_UPDATE` for `unreleased` bytes goes out: once they are half
+/// the window, or as much as the peer has `left`. The application can hold on to
+/// more than the other half, and the peer, once it has nothing left, sends
+/// nothing that would lead to an update later.
+fn credit_is_due(unreleased: u32, window: u32, left: i64) -> bool {
+    unreleased > 0 && (unreleased >= window / 2 || i64::from(unreleased) >= left)
 }
 
 /// What became of a [`ping`](Connection::ping).
@@ -649,11 +661,14 @@ pub enum SendError {
     /// No open stream with this identifier (never opened, reset, or done).
     UnknownStream,
     /// The response head was already sent or is still due, or the stream
-    /// is a tunnel and cannot carry trailers.
+    /// is a tunnel, or a client's `CONNECT` that may yet become one, and cannot
+    /// carry trailers.
     OutOfOrder,
     /// The local sending side already ended.
     Ended,
-    /// A status outside `100..=599`, or `101` (HTTP/2 has no upgrade).
+    /// A status outside `100..=599`, or `101` (HTTP/2 has no upgrade), or a
+    /// `2xx` from [`ResponseHead::send`] to a `CONNECT`, whose tunnel only
+    /// [`send_headers`](ServerConn::send_headers) opens.
     Status,
     /// A field name or value HTTP/2 cannot carry.
     Field(Malformed),
@@ -722,7 +737,8 @@ struct Stream<S> {
     ended_at: u64,
 }
 
-/// A stream this side reset lately, whose late frames are ignored.
+/// A stream this side reset lately, or the peer's `GOAWAY` left out, whose late
+/// frames are ignored.
 #[derive(Debug)]
 struct Late {
     id: u32,
@@ -895,6 +911,15 @@ pub struct Connection<R: Role> {
     limits: Limits,
     streams: BTreeMap<u32, Stream<R::StreamState>>,
     recent_resets: VecDeque<Late>,
+    /// How many of them are kept.
+    late_cap: usize,
+    /// The highest stream that had to make room for another one there.
+    forgotten: u32,
+    /// Server: the `DATA` that can still be on its way for streams beyond the
+    /// final `GOAWAY`: what the connection window was when that went out.
+    excluded_window: i64,
+    /// The field blocks received whole, whatever became of them.
+    field_blocks: u64,
     /// Server: these streams still count towards the cap.
     closing: Vec<Closing>,
     last_peer_stream: u32,
@@ -1037,6 +1062,12 @@ impl<R: Role> Connection<R> {
                 .with_max_body(crate::BodyLimit(u64::MAX)),
             streams: BTreeMap::new(),
             recent_resets: VecDeque::new(),
+            late_cap: (config.max_concurrent_streams as usize)
+                .saturating_mul(2)
+                .max(256),
+            forgotten: 0,
+            excluded_window: 0,
+            field_blocks: 0,
             closing: Vec::new(),
             last_peer_stream: 0,
             peer: SettingValues::default(),
@@ -1224,8 +1255,10 @@ impl<R: Role> Connection<R> {
     }
 
     /// Lets go of every buffer that holds nothing and has room for more than
-    /// `retained_bytes`, for a connection that is quiet. The HPACK tables stay:
-    /// the peer mirrors them.
+    /// `retained_bytes`, for a connection that is quiet. The decoded field
+    /// section goes if its limit
+    /// ([`max_header_list_size`](Config::max_header_list_size)) is over that.
+    /// The HPACK tables stay: the peer mirrors them.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) {
         self.apply_consume();
         if self.start >= self.input.len() {
@@ -1237,6 +1270,15 @@ impl<R: Role> Connection<R> {
         }
         self.outbound.clear();
         self.synth.clear();
+        self.slots.clear();
+        if self.slots.capacity() * size_of::<FieldSpan>() > retained_bytes {
+            self.slots.shrink_to_fit();
+        }
+        let section = self.config.max_header_list_size as usize;
+        if section > retained_bytes {
+            self.list = HeaderList::new(section);
+        }
+        self.decoder.shrink_idle_above(retained_bytes);
         for buffer in [
             &mut self.input,
             &mut self.out,
@@ -1512,10 +1554,23 @@ impl<R: Role> Connection<R> {
             return Ok(());
         }
         let _ = self.unread_answers.insert(at);
+        self.check_backlog()
+    }
+
+    fn check_backlog(&self) -> Result<(), Fail> {
         if self.unread_answers.len() > self.config.max_unread_answers as usize {
             return Err(ConnErrorKind::OutputBacklog);
         }
         Ok(())
+    }
+
+    /// A window update answers `DATA`, so it counts as well. The application
+    /// can release the bytes at any time, so the next `DATA` or the next answer
+    /// finds a full budget. A peer that sends only what its windows allow has
+    /// read the updates before it gets there.
+    fn write_window_update(&mut self, stream: StreamId, increment: u32) {
+        self.write_frame(&Frame::WindowUpdate { stream, increment });
+        let _ = self.unread_answers.insert(self.written());
     }
 
     fn record_work(&mut self) {
@@ -1557,13 +1612,23 @@ impl<R: Role> Connection<R> {
         if self.recently_reset(id) {
             return;
         }
-        let cap = (self.config.max_concurrent_streams as usize)
-            .saturating_mul(2)
-            .max(256);
-        if self.recent_resets.len() >= cap {
-            let _ = self.recent_resets.pop_front();
+        // A client has as many streams as the server allows, which can be more
+        // than its own cap, and can give them all up at once.
+        let open = self.streams.len().saturating_add(1);
+        self.late_cap = self.late_cap.max(open.saturating_mul(2));
+        if self.recent_resets.len() >= self.late_cap
+            && let Some(late) = self.recent_resets.pop_front()
+        {
+            self.forgotten = self.forgotten.max(late.id);
         }
         self.recent_resets.push_back(Late { id, window });
+    }
+
+    /// Client: whether this side may have reset stream `id`, which is closed,
+    /// and forgotten that. It can open and give up any number of streams while
+    /// the server's frames for them are on their way.
+    fn maybe_forgotten(&self, id: u32) -> bool {
+        R::CLIENT && id <= self.forgotten
     }
 
     fn recently_reset(&self, id: u32) -> bool {
@@ -1651,6 +1716,12 @@ impl<R: Role> Connection<R> {
                         ConnErrorKind::Frame(error)
                     });
                 }
+                if !self.streams.contains_key(&stream.value()) {
+                    // Closed: there is nothing left to reset. Such a frame
+                    // costs no more than any other for a closed stream.
+                    self.charge_control()?;
+                    return Ok(Some(Step::Nothing));
+                }
                 self.reset_for_peer(stream, error.code(), true)?;
                 return Ok(Some(Step::Nothing));
             }
@@ -1692,6 +1763,7 @@ impl<R: Role> Connection<R> {
                 if self.recv_window < 0 {
                     return Err(ConnErrorKind::FlowControl);
                 }
+                self.check_backlog()?;
                 let pad = u32::try_from(flow)
                     .unwrap_or(0)
                     .saturating_sub(u32::try_from(data.len()).unwrap_or(u32::MAX));
@@ -1699,7 +1771,13 @@ impl<R: Role> Connection<R> {
                     // Not open: the whole frame goes back to the window.
                     self.release_connection(u32::try_from(flow).unwrap_or(0));
                     if self.excluded(stream) {
-                        self.charge_control()?;
+                        // As for a stream that was reset, below: the client
+                        // has yet to read the final GOAWAY.
+                        if flow > 0 && flow <= self.excluded_window {
+                            self.excluded_window -= flow;
+                        } else {
+                            self.charge_control()?;
+                        }
                         return Ok(Step::Nothing);
                     }
                     let mut resets = self.recent_resets.iter_mut();
@@ -1719,6 +1797,10 @@ impl<R: Role> Connection<R> {
                             kind: frame::FrameType::DATA,
                             stream,
                         }));
+                    }
+                    if self.maybe_forgotten(stream.value()) {
+                        self.charge_control()?;
+                        return Ok(Step::Nothing);
                     }
                     return Err(ConnErrorKind::StreamClosed { stream });
                 };
@@ -1750,11 +1832,11 @@ impl<R: Role> Connection<R> {
                 }
                 let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
                 s.held = s.held.saturating_add(data_len);
-                // Padding is never handed out, so it goes back at once.
-                if pad > 0 {
-                    self.stream_released(stream, pad);
-                    self.release_connection(pad);
-                }
+                // Padding is never handed out, so it goes back at once. Even
+                // without any, this frame may have used up what the peer had
+                // left, so that it needs the credit released before.
+                self.stream_released(stream, pad);
+                self.release_connection(pad);
                 if data.is_empty() && !end_stream {
                     self.charge_control()?;
                     return Ok(Step::Nothing);
@@ -1811,7 +1893,7 @@ impl<R: Role> Connection<R> {
                 let Some(b) = self.collecting.as_mut() else {
                     return Err(ConnErrorKind::Protocol(Violation::UnexpectedContinuation));
                 };
-                b.continuations += 1;
+                b.continuations = b.continuations.saturating_add(1);
                 if b.continuations > self.config.max_continuations {
                     return Err(ConnErrorKind::ContinuationFlood);
                 }
@@ -1890,7 +1972,7 @@ impl<R: Role> Connection<R> {
                         .set_max_size(self.config.header_table_size as usize);
                     return Ok(Step::Nothing);
                 }
-                self.settings_seen += 1;
+                self.settings_seen = self.settings_seen.saturating_add(1);
                 if self.settings_seen > 1 {
                     self.charge_control()?;
                 }
@@ -1965,6 +2047,7 @@ impl<R: Role> Connection<R> {
                     {
                         *ping_acked = true;
                         let last = self.last_peer_stream;
+                        self.excluded_window = self.recv_window;
                         self.state = State::Draining {
                             last,
                             ping_acked: true,
@@ -2002,6 +2085,8 @@ impl<R: Role> Connection<R> {
                         .collect();
                     for id in left_out {
                         if let Some(s) = self.streams.remove(&id) {
+                            // A server that had begun to answer it may go on.
+                            self.remember_reset(id, s.recv_window);
                             self.release_connection(s.held);
                             self.events.push_back(Queued::Reset {
                                 stream: StreamId::masked(id),
@@ -2067,6 +2152,7 @@ impl<R: Role> Connection<R> {
 
     /// A complete field block: a new request, or trailers.
     fn field_block(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
+        self.field_blocks = self.field_blocks.wrapping_add(1);
         // Decode first, whatever happens to the stream: the HPACK table must
         // stay in step with the peer's.
         self.list
@@ -2152,39 +2238,43 @@ impl<R: Role> Connection<R> {
         }
     }
 
+    /// Bytes of the connection's window given back. See [`credit_is_due`].
     fn release_connection(&mut self, n: u32) {
         self.unreleased = self.unreleased.saturating_add(n);
-        if self.unreleased >= self.config.connection_window / 2 && self.state != State::Closed {
+        if credit_is_due(
+            self.unreleased,
+            self.config.connection_window,
+            self.recv_window,
+        ) && self.state != State::Closed
+        {
             let inc = core::mem::take(&mut self.unreleased);
             self.recv_window += i64::from(inc);
-            self.write_frame(&Frame::WindowUpdate {
-                stream: StreamId::ZERO,
-                increment: inc,
-            });
+            self.write_window_update(StreamId::ZERO, inc);
         }
     }
 
-    /// Bytes of a stream's window given back; a stream `WINDOW_UPDATE` goes
-    /// out once half the window has been, while the peer is still sending.
+    /// Bytes of a stream's window given back, while the peer is still
+    /// sending. See [`credit_is_due`].
     fn stream_released(&mut self, stream: StreamId, n: u32) {
-        let half = self.config.stream_window / 2;
+        let window = self.config.stream_window;
         let Some(s) = self.streams.get_mut(&stream.value()) else {
             return;
         };
         s.unreleased = s.unreleased.saturating_add(n);
-        if s.unreleased >= half && !s.peer_ended && self.state != State::Closed {
+        if credit_is_due(s.unreleased, window, s.recv_window)
+            && !s.peer_ended
+            && self.state != State::Closed
+        {
             let inc = core::mem::take(&mut s.unreleased);
             s.recv_window += i64::from(inc);
-            self.write_frame(&Frame::WindowUpdate {
-                stream,
-                increment: inc,
-            });
+            self.write_window_update(stream, inc);
         }
     }
 
     /// Gives `n` bytes handed out in [`Event::Data`] back
-    /// to the peer's windows: the application has dealt with them. Window
-    /// updates go out once half a window is released. More than the stream
+    /// to the peer's windows: the application has dealt with them. A window
+    /// update goes out once half a window is released, or as much as the peer
+    /// has left of it. More than the stream
     /// holds is capped; a stream that has ended already gave its bytes back.
     pub fn release(&mut self, stream: StreamId, n: usize) {
         let Some(s) = self.streams.get_mut(&stream.value()) else {
@@ -2222,16 +2312,21 @@ impl<R: Role> Connection<R> {
         usize::try_from(window.unwrap_or(0)).unwrap_or(0)
     }
 
-    /// How many body bytes the peer takes now on all streams together.
+    /// How many body bytes the peer takes now on all streams together. Zero
+    /// once the connection is closed.
     #[must_use]
     pub fn connection_send_window(&self) -> usize {
+        if self.state == State::Closed {
+            return 0;
+        }
         usize::try_from(self.send_window).unwrap_or(0)
     }
 
     /// Whether the peer has begun a field block and owes the rest of it. Ask
     /// once [`poll`](Self::poll) has nothing more. A driver that bounds the time
     /// for a request head needs this, since a block can stop anywhere, and no
-    /// event tells of it.
+    /// event tells of it. [`field_blocks`](Self::field_blocks) says which one it
+    /// is.
     #[must_use]
     pub fn receiving_head(&self) -> bool {
         const TYPE: usize = 3;
@@ -2241,6 +2336,16 @@ impl<R: Role> Connection<R> {
                     .input
                     .get(self.start + self.pending_consume + TYPE)
                     .is_some_and(|&kind| kind == frame::FrameType::HEADERS.value()))
+    }
+
+    /// How many field blocks the peer has sent whole. While
+    /// [`receiving_head`](Self::receiving_head) is true, this number stands for
+    /// the block that is still incomplete: if it has changed, that one has
+    /// ended and another has begun. Some blocks cause no event, such as one on a
+    /// stream this side has reset, so events alone do not tell.
+    #[must_use]
+    pub const fn field_blocks(&self) -> u64 {
+        self.field_blocks
     }
 
     /// Encodes and writes a field section, the one way any goes out.
@@ -2365,7 +2470,8 @@ impl<R: Role> Connection<R> {
     }
 
     /// Ends this side of a stream with trailers. A tunnel can only end
-    /// with DATA. Names are lowercased, and
+    /// with DATA, and so can a client's `CONNECT` that has no final response:
+    /// the one that makes it a tunnel can be on its way. Names are lowercased, and
     /// [`HeaderField::sensitive`] forces never-indexed HPACK encoding.
     ///
     /// # Errors
@@ -2389,7 +2495,8 @@ impl<R: Role> Connection<R> {
         if s.local_ended {
             return Err(SendError::Ended);
         }
-        if s.response == Some(ResponseFraming::Tunnel) {
+        let pending = R::CLIENT && s.method == Kind::Connect && s.response.is_none();
+        if pending || s.response == Some(ResponseFraming::Tunnel) {
             return Err(SendError::OutOfOrder);
         }
         if s.data_length(R::CLIENT).is_some_and(|len| len != s.sent) {
