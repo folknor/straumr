@@ -160,6 +160,7 @@ debug = true
 [[textlint]]
 name = "docs-cite-no-line-numbers"
 pattern = '\b[\w/.-]+\.rs:\d+'
+require_live_paths = true
 paths = ["README.md", "AGENTS.md", "docs/**/*.md", "reference/**/*.md", "crates/*/README.md"]
 message = "source line numbers drift; cite the file and the symbol instead"
 
@@ -170,6 +171,7 @@ message = "source line numbers drift; cite the file and the symbol instead"
 [[textlint]]
 name = "durable-text-never-cites-notes"
 pattern = '\bnotes/[\w.*-]'
+require_live_paths = true
 paths = ["README.md", "AGENTS.md", "docs/**/*.md", "reference/**/*.md", "crates/**/*.rs", "crates/**/*.md", "crates/**/Cargo.toml", "Cargo.toml", "deny.toml", "scripts/**/*.py"]
 message = "notes/ is transient; carry the context inline or cite docs/ or reference/"
 
@@ -178,6 +180,7 @@ message = "notes/ is transient; carry the context inline or cite docs/ or refere
 [[textlint]]
 name = "build-scripts-set-no-rustc-env"
 pattern = 'cargo::?rustc-env'
+require_live_paths = true
 paths = ["**/build.rs"]
 message = "a build script's rustc-env recompiles the whole package graph when it changes; read the value at run time instead"
 
@@ -194,6 +197,7 @@ stage = "pre-test"
 [[textlint]]
 name = "no-constant-cfg-predicates"
 pattern = '\b(?:all|any)\(\s*\)'
+require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
 message = "simplify empty cfg predicates and their enclosing conditions"
 
@@ -202,6 +206,7 @@ message = "simplify empty cfg predicates and their enclosing conditions"
 [[textlint]]
 name = "tls-kernel-report-owner"
 pattern = 'eprintln!\(\s*"[^"]*\b(?:RUNNING|SKIPPED)\b'
+require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/cpu.rs"]
 message = "report kernel coverage with crate::cpu::report_kernel"
@@ -211,6 +216,7 @@ message = "report kernel coverage with crate::cpu::report_kernel"
 [[textlint]]
 name = "tls-cpu-probe-owner"
 pattern = '\bis_(?:x86|aarch64)_feature_detected\b'
+require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/cpu.rs"]
 region = "code"
@@ -222,6 +228,7 @@ message = "take the kernel's token from crate::cpu"
 [[textlint]]
 name = "tls-attributed-kernels-are-safe"
 pattern = '#\[target_feature\([^\]]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?unsafe\s+fn|allow\([^)]*unused_unsafe'
+require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
 region = "code"
 multiline = true
@@ -234,6 +241,7 @@ message = "make the kernel a safe fn and keep unsafe to the memory access"
 name = "tls-token-kernels-import-no-intrinsics"
 pattern = '\b(?:core|std)\s*::\s*arch\b'
 except = ['^use core::arch::x86_64::(?:__m\w+|\{(?:__m\w+(?:, )?)+\});$']
+require_live_paths = true
 paths = ["crates/straumr-tls/src/cipher/aes/x86_wide.rs", "crates/straumr-tls/src/cipher/gcm/fused_x86.rs", "crates/straumr-tls/src/cipher/ghash/clmul_x86.rs", "crates/straumr-tls/src/cipher/wide_x86.rs"]
 region = "code"
 message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
@@ -243,6 +251,7 @@ message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
 [[textlint]]
 name = "ct-barrier-owner"
 pattern = '"/\* \{0\} \*/"'
+require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/ct/barrier.rs"]
 message = "use crate::ct::barrier::{opaque, mask_from_bit}"
@@ -252,7 +261,9 @@ message = "use crate::ct::barrier::{opaque, mask_from_bit}"
 [[textlint]]
 name = "tls-limits-owner"
 pattern = '^(?:pub(?:\([a-z]+\))? )?const (?:MAX|MIN)_'
-paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/tls/codec/handshake.rs", "crates/straumr-tls/src/tls/codec/handshake12.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+require_live_paths = true
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection/**/*.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/tls/codec/handshake.rs", "crates/straumr-tls/src/tls/codec/handshake12.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+exclude = ["crates/straumr-tls/src/tls/connection/opening_tests.rs", "crates/straumr-tls/src/tls/connection/signer_tests.rs"]
 message = "declare peer-facing bounds in crates/straumr-tls/src/tls/limits.rs"
 
 # The record-size limits are derived from the 2^14 plaintext fragment cap in
@@ -260,6 +271,7 @@ message = "declare peer-facing bounds in crates/straumr-tls/src/tls/limits.rs"
 [[textlint]]
 name = "tls-record-size-owner"
 pattern = '\b1 << 14\b|\b0x4000\b'
+require_live_paths = true
 paths = ["crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
 exclude = ["crates/straumr-tls/src/tls/codec/record.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/tls/pki/**/*.rs", "crates/straumr-tls/src/tls/crypto/**/*.rs"]
 message = "name the record-size constant from crates/straumr-tls/src/tls/codec/record.rs"
@@ -269,7 +281,8 @@ message = "name the record-size constant from crates/straumr-tls/src/tls/codec/r
 [[textlint]]
 name = "tls-codepoint-owner"
 pattern = '\b(?:ExtensionType|CipherSuite|SignatureScheme|NamedGroup)\(0x[0-9A-Fa-f]+\)'
-paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+require_live_paths = true
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection/**/*.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "add the codepoint to the codec's u16_id! table and use its name"
@@ -280,6 +293,7 @@ message = "add the codepoint to the codec's u16_id! table and use its name"
 [[textlint]]
 name = "tls-engine-no-expect-set"
 pattern = '\.expect\("[^"]*\bset\b[^"]*"\)'
+require_live_paths = true
 paths = ["crates/straumr-tls/src/tls/conn/**/*.rs"]
 region = "code"
 test_code = "skip"
@@ -290,6 +304,7 @@ message = "keep state derived together in one type and fail with an Error, not a
 [[textlint]]
 name = "tls-no-allow-dead-code"
 pattern = '\ballow\(\s*dead_code\b'
+require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
 message = "use a per-item, cfg-scoped expect(dead_code, reason = ...)"
 
@@ -520,6 +535,7 @@ when = "off"
 [[textlint]]
 name = "test-scratch-outside-build-dir"
 pattern = 'CARGO_TARGET_TMPDIR|\.\./\.\./target'
+require_live_paths = true
 paths = ["crates/**/*.rs"]
 message = "use the test support Scratch directory for test output"
 
@@ -530,6 +546,7 @@ message = "use the test support Scratch directory for test output"
 [[textlint]]
 name = "no-kernel-timeouts"
 pattern = '(?:\bdrop\([^;]*)?\.set_(?:read|write)_timeout\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*(?:\.\s*[a-z_]+|\?|\)\s*;)[^\n]*'
+require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 region = "code"
 multiline = true
@@ -539,12 +556,14 @@ message = "use straumr_test_support::Peer in tests and straumr_time::TimedSocket
 [[textlint]]
 name = "test-peer-resolution"
 pattern = 'Command::new\("(openssl|curl|node|ssh|ssh-keygen|sshd|sftp-server|gzip|zstd)"\)'
+require_live_paths = true
 paths = ["crates/*/tests/**/*.rs"]
 message = "resolve host programs through straumr_test_support"
 
 [[textlint]]
 name = "test-environment-owners"
 pattern = '"STRAUMR_[A-Z_]+"'
+require_live_paths = true
 paths = ["crates/**/*.rs"]
 exclude = ["crates/straumr-test-support/src/lib.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-ws/tests/support/test_env.rs"]
 message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
@@ -552,6 +571,7 @@ message = "declare the variable in its test environment owner and document it in
 [[textlint]]
 name = "diagnostic-facade-owner"
 pattern = '\b(?:log|tracing)::(?:trace|debug|info|warn|error|log|event)!\s*\(|\b(?:use|extern crate)\s+(?:log|tracing)\b'
+require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-diagnostics/src/lib.rs"]
 message = "route library diagnostics through straumr-diagnostics"
@@ -559,6 +579,7 @@ message = "route library diagnostics through straumr-diagnostics"
 [[textlint]]
 name = "sftp-temporary-name-entropy"
 pattern = '\bRandomState\b'
+require_live_paths = true
 paths = ["crates/straumr-sftp/src/**/*.rs"]
 message = "use the session's fallible entropy source for temporary upload names"
 
