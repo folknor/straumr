@@ -35,7 +35,9 @@ fn entries(list: &str) -> impl Iterator<Item = (String, &str)> {
 }
 
 /// The proxy is `host:port` for every scheme, or entries such as
-/// `http=a:80;socks=b:1080`, where socks means version 4.
+/// `http=a:80;socks=b:1080`, where socks means version 4. WinINet takes the
+/// server of `ftp=` for an HTTP proxy too, unless `ftp://` before it says that
+/// it is a gateway that speaks FTP. Such a gateway cannot be used.
 pub(crate) fn settings(options: InternetOptions) -> SystemSettings {
     let mut s = SystemSettings::new(Origin::Windows);
     s.auto_detect = options.auto_detect;
@@ -54,6 +56,7 @@ pub(crate) fn settings(options: InternetOptions) -> SystemSettings {
             "" => (&mut s.proxies.fallback, Scheme::Http),
             "http" => (&mut s.proxies.http, Scheme::Http),
             "https" => (&mut s.proxies.https, Scheme::Http),
+            "ftp" => (&mut s.proxies.ftp, Scheme::Http),
             "socks" => (&mut s.proxies.fallback, Scheme::Socks4),
             _ => continue,
         };
@@ -147,6 +150,43 @@ mod tests {
         }
     }
 
+    /// An FTP entry counts for FTP alone, and a gateway that speaks FTP is not
+    /// passed over for the next proxy.
+    #[test]
+    fn a_proxy_for_ftp() {
+        const FTP: &str = "ftp://a.x/";
+        for (list, ftp, other) in [
+            ("ftp=c:21", "http://c:21", "direct"),
+            ("FTP=c;socks=d", "http://c:80", "socks4://d:1080"),
+            ("one:81;ftp=https://c", "https://c:443", "http://one:81"),
+            ("ftp=;socks=d", "socks4://d:1080", "socks4://d:1080"),
+            ("one:81", "http://one:81", "http://one:81"),
+        ] {
+            let s = read(list, "");
+            assert_eq!(via(&s, FTP), ftp, "{list}");
+            for url in ["http://a.x/", "https://a.x/", "imap://a.x:143"] {
+                assert_eq!(via(&s, url), other, "{list} {url}");
+            }
+        }
+        for list in [
+            "ftp=ftp://c:21;socks=d",
+            "ftp=c:80;ftp=ftp://c:21;socks=d",
+            "ftp=c:80,ftp://c:21;socks=d",
+            "ftp=,;socks=d",
+        ] {
+            let s = read(list, "*.local");
+            assert!(
+                matches!(
+                    s.manual(&Target::parse(FTP).unwrap()),
+                    Err(crate::Error::InvalidSystemSettings(Origin::Windows))
+                ),
+                "{list}"
+            );
+            assert_eq!(via(&s, "ftp://a.local/"), "direct");
+            assert_eq!(via(&s, "https://a.x/"), "socks4://d:1080");
+        }
+    }
+
     #[test]
     fn malformed_specific_proxy_blocks_fallback_for_its_targets() {
         let s = read("http=a:bad;socks=d:1080", "");
@@ -192,7 +232,7 @@ mod tests {
         );
         let s = read("proxy:80=x", "");
         assert!(s.manual(&Target::parse("http://a.x/").unwrap()).is_err());
-        // Protocols of no concern here, known and unknown.
+        // Protocols that say nothing of this target, known and unknown.
         for other in ["ftp=u:p@c:21", "gopher=c:70", "news=c:119"] {
             assert_eq!(via(&read(other, ""), "http://a.x/"), "direct", "{other}");
         }
@@ -217,7 +257,7 @@ mod tests {
             "https://b:443"
         );
         assert_eq!(via(&read("http=a:80", ""), "https://a.x/"), "direct");
-        assert!(!settings(InternetOptions::default()).configured());
+        assert!(!settings(InternetOptions::default()).covers_more_than_ftp());
         let s = settings(InternetOptions {
             auto_detect: true,
             pac_url: Some("http://pac.corp/p.pac".into()),

@@ -2,5 +2,6 @@
 ProxyType=4
 httpProxy=OfficeHttp
 httpsProxy=OfficeTls
+ftpProxy=FTP_PROXY
 socksProxy=OfficeSocks
 NoProxyFor=OfficeLocal

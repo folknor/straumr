@@ -26,13 +26,22 @@ Malformed proxy settings fail closed for the targets they cover instead of
 silently going direct. Call `Resolver::invalid_environment_variables()` at
 startup to detect invalid environment variables before making connections.
 
-Target schemes map to three manual slots:
+Target schemes map to four manual slots:
 
 - `http` and `ws` use the HTTP slot.
 - `https` and `wss` use the HTTPS slot.
-- Every other scheme (including `ftp`, `imap`, and custom schemes), and any
-  unset HTTP or HTTPS slot, uses the fallback slot (`ALL_PROXY` or the system
-  fallback list). There is no separate FTP slot.
+- `ftp` uses the FTP slot, which only system settings fill. The variable
+  `FTP_PROXY` is not read by itself, and `ProxyConfig` has no field for FTP.
+- Every other scheme (including `ftps`, `imap`, and custom schemes), and any
+  unset HTTP, HTTPS, or FTP slot, uses the fallback slot (`ALL_PROXY` or the
+  system fallback list).
+
+A server in an FTP field without a scheme is read as an HTTP proxy, which has
+to accept `CONNECT` to FTP ports. `ftp://` before it names a gateway that speaks
+FTP and expects a login such as `user@host`. Such a gateway makes no tunnel, so
+it leaves the FTP slot unreadable: FTP targets that select it fail with
+`Error::InvalidSystemSettings` and use neither the fallback nor a direct
+connection.
 
 To bypass environment and system discovery completely, construct a fixed
 resolver with `Resolver::explicit(&ProxyConfig)`, `Resolver::pac_url`,
@@ -138,14 +147,13 @@ assignment without `@` may also separate multiple servers with `,`. Each server
 in the selected list becomes a route in order, with no `Route::Direct`
 appended:
 
-- `http=` and `https=` each have their own list (both default to `http://`
-  unless a scheme such as `https://` is written).
+- `http=`, `https=`, and `ftp=` each have their own list (all default to
+  `http://` unless a scheme such as `https://` is written).
 - Bare servers (defaulting to `http://`) and `socks=` (defaulting to
   `socks4://`) share the fallback list.
 - For example, `http=a;http=b;c;d` uses `a` then `b` for `http`/`ws`, and `c`
   then `d` for `https`/`wss` and other targets.
-- `ftp=`, `gopher=`, and other unrecognized protocol assignments without `@`
-  are ignored; FTP targets use the fallback list.
+- `gopher=` and unrecognized protocol assignments without `@` are ignored.
 - One unreadable server marks its entire slot unreadable.
 
 `ProxyOverride` (`Dialect::WinInet`) separates entries with `;` or whitespace.
@@ -159,7 +167,7 @@ Read by running `scutil --proxy`. Only top-level values and arrays are read;
 per-interface nested dictionaries (`__SCOPED__`) are ignored.
 
 - Manual slots read `HTTPEnable`/`HTTPProxy`/`HTTPPort`,
-  `HTTPSEnable`/`HTTPSProxy`/`HTTPSPort`, and
+  `HTTPSEnable`/`HTTPSProxy`/`HTTPSPort`, `FTPEnable`/`FTPProxy`/`FTPPort`, and
   `SOCKSEnable`/`SOCKSProxy`/`SOCKSPort` (fallback, defaulting to `socks5h`).
 - Bypass reads `ExceptionsList`, plus `<local>` when `ExcludeSimpleHostnames`
   is non-zero (`Dialect::MacOs`: bare names are exact, `*.example.com` and
@@ -181,7 +189,10 @@ case-insensitive) picks which desktop to consult before NetworkManager:
 - If `XDG_CURRENT_DESKTOP` is unset or empty, GNOME, MATE, KDE, and
   NetworkManager are checked in that order.
 
-The first source with a configured proxy wins.
+The first source with a PAC script, discovery, or an HTTP, HTTPS, or fallback
+proxy wins. If there is none, the first with an FTP proxy does, so a proxy for
+FTP alone takes no other target from the sources after it. The winner decides
+for every target: settings of two sources are never combined.
 
 - **GNOME and MATE** (`gsettings list-recursively org.gnome.system.proxy` or
   `org.mate.system.proxy`):
@@ -190,7 +201,8 @@ The first source with a configured proxy wins.
   - In GNOME, a port of `0` disables a slot even if a host is still stored,
     and an unset or disabled HTTPS slot inherits the entire HTTP slot
     (including its credentials or unreadable state). In MATE, port `0` uses the
-    scheme's default port and HTTPS does not inherit HTTP.
+    scheme's default port and HTTPS does not inherit HTTP. FTP inherits HTTP in
+    neither.
   - When `use-authentication` is `true` on the HTTP slot, `authentication-user`
     and `authentication-password` are attached to the HTTP proxy (and inherited
     by HTTPS in GNOME).
@@ -208,14 +220,17 @@ The first source with a configured proxy wins.
     `Error::SystemRead`).
   - `ProxyType`: `0` (none), `1` (manual), `2` (PAC URL in
     `Proxy Config Script`), `3` (WPAD), `4` (environment-variable indirection).
-  - In manual mode (`1`), `httpProxy`, `httpsProxy`, and `socksProxy` accept a
-    port after whitespace (`http://host 3128`). `NoProxyFor` uses `Dialect::Kde`
+  - In manual mode (`1`), `httpProxy`, `httpsProxy`, `ftpProxy`, and
+    `socksProxy` accept a port after whitespace (`http://host 3128`). Settings
+    pages before August 2026 put `ftp://` before a host entered for FTP without
+    a scheme. That still names a gateway, which fails FTP targets; for an HTTP
+    proxy, enter it with `http://`. `NoProxyFor` uses `Dialect::Kde`
     (bare names cover subdomains). `ReversedException` inverts the bypass list
     when set to anything other than empty, `false`, `no`, `off`, or `0`; in
     reversed mode, any unparseable bypass entry forces every host to use the
     proxy.
-  - In system/environment mode (`4`), `httpProxy`, `httpsProxy`, `socksProxy`,
-    and `NoProxyFor` name environment variables (case-sensitive, looked up in
+  - In system/environment mode (`4`), `httpProxy`, `httpsProxy`, `ftpProxy`,
+    `socksProxy`, and `NoProxyFor` name environment variables (case-sensitive, looked up in
     the resolver's environment snapshot at construction). Standard proxy
     variables still take precedence over KDE. An empty field names no variable;
     a missing, empty, non-UTF-8, or unparseable named proxy variable fails the

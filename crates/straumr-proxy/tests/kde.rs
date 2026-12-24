@@ -13,6 +13,9 @@ fn discovery_kde_named_variables() {
             ("XDG_CONFIG_HOME", dir),
             ("OfficeHttp", "office:8123"),
             ("OfficeTls", "https://secure"),
+            // Only the settings name it. It does not decide by itself, which
+            // would keep them from being read.
+            ("FTP_PROXY", "files:8021"),
             ("OfficeSocks", "gateway:1081"),
             ("OfficeLocal", "local.example,other.example"),
             ("NO_PROXY", "extra.example"),
@@ -22,6 +25,7 @@ fn discovery_kde_named_variables() {
     for (url, proxy) in [
         ("ws://a.example/", "office:8123"),
         ("wss://a.example/", "https://secure"),
+        ("ftp://a.example/", "files:8021"),
         ("imap://a.example:143", "socks5h://gateway:1081"),
     ] {
         assert_eq!(lookup(url), [Route::Proxy(Proxy::parse(proxy).unwrap())]);
@@ -29,6 +33,7 @@ fn discovery_kde_named_variables() {
     for url in [
         "http://local.example/",
         "https://other.example/",
+        "ftp://local.example/",
         "http://extra.example/",
     ] {
         assert_eq!(lookup(url), [Route::Direct]);
@@ -43,7 +48,11 @@ fn discovery_kde_named_variables() {
             ("OfficeSocks", "gateway"),
         ])
         .build();
-    for url in ["http://a.example/", "https://a.example/"] {
+    for url in [
+        "http://a.example/",
+        "https://a.example/",
+        "ftp://a.example/",
+    ] {
         assert!(matches!(
             broken.lookup(&Target::parse(url).unwrap()),
             Err(Error::InvalidSystemSettings(Origin::Kde))

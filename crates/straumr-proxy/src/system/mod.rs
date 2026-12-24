@@ -151,9 +151,16 @@ impl SystemSettings {
     pub fn uses_pac(&self) -> bool {
         self.auto_detect || self.pac.is_some()
     }
+    /// Whether anything is set for targets other than FTP.
     #[cfg(any(all(unix, not(target_os = "macos")), test))]
-    pub(crate) fn configured(&self) -> bool {
-        self.uses_pac() || !self.proxies.is_empty()
+    pub(crate) fn covers_more_than_ftp(&self) -> bool {
+        let ManualProxies {
+            http,
+            https,
+            ftp: _,
+            fallback,
+        } = &self.proxies;
+        self.uses_pac() || [http, https, fallback].iter().any(|slot| !slot.is_unset())
     }
     /// The answer of the manual proxies.
     pub fn manual(&self, target: &Target) -> Result<Vec<Route>> {
@@ -186,7 +193,11 @@ impl SystemSettings {
         vocabulary: Vocabulary,
     ) {
         let scheme = match slot {
-            RouteSlot::Http => "http",
+            // What stands in a field for FTP without a scheme is taken for an
+            // HTTP proxy, as browsers did. `ftp://` before it names a gateway
+            // that speaks FTP. That is no proxy scheme here, so the slot
+            // becomes unreadable.
+            RouteSlot::Http | RouteSlot::Ftp => "http",
             RouteSlot::Https => "https",
             RouteSlot::Fallback => "socks",
         };

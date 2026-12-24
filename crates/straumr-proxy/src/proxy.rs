@@ -372,6 +372,10 @@ pub struct ManualProxies {
     pub http: ProxySlot,
     /// HTTPS and secure WebSocket destinations.
     pub https: ProxySlot,
+    /// `ftp` destinations, which `ftps` is not. These are proxies that make a
+    /// tunnel, as in the other slots. A gateway that speaks FTP itself makes
+    /// none, and one in the system's settings leaves this slot unreadable.
+    pub ftp: ProxySlot,
     /// All other destinations and any unset scheme above.
     pub fallback: ProxySlot,
 }
@@ -381,6 +385,7 @@ impl ManualProxies {
         match slot {
             RouteSlot::Http => &self.http,
             RouteSlot::Https => &self.https,
+            RouteSlot::Ftp => &self.ftp,
             RouteSlot::Fallback => &self.fallback,
         }
     }
@@ -389,6 +394,7 @@ impl ManualProxies {
         match slot {
             RouteSlot::Http => self.http = value,
             RouteSlot::Https => self.https = value,
+            RouteSlot::Ftp => self.ftp = value,
             RouteSlot::Fallback => self.fallback = value,
         }
     }
@@ -430,6 +436,7 @@ mod tests {
         let mut table = ManualProxies {
             http: ProxySlot::Unreadable,
             https: ProxySlot::from(proxy("secure")),
+            ftp: ProxySlot::from(proxy("files")),
             fallback: ProxySlot::from(proxy("fallback")),
         };
         let resolve = |table: &ManualProxies, scheme: &str, host: &str| {
@@ -444,6 +451,8 @@ mod tests {
             ("ws", None),
             ("https", Some("secure")),
             ("wss", Some("secure")),
+            ("FTP", Some("files")),
+            ("ftps", Some("fallback")),
             ("imap", Some("fallback")),
         ] {
             let result = resolve(&table, scheme, "a.test");
@@ -457,8 +466,12 @@ mod tests {
                 [Route::Direct]
             );
         }
+        table.ftp = ProxySlot::Unreadable;
+        assert!(resolve(&table, "ftp", "a.test").is_err());
+        assert!(resolve(&table, "imap", "a.test").is_ok());
         table.http = ProxySlot::default();
-        for scheme in ["http", "ws"] {
+        table.ftp = ProxySlot::default();
+        for scheme in ["http", "ws", "ftp"] {
             assert_eq!(
                 resolve(&table, scheme, "a.test").unwrap(),
                 [Route::Proxy(proxy("fallback"))]

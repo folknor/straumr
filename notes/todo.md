@@ -133,7 +133,6 @@ code of their own, which is not listed here.
 
 ### In `bz`
 
-- straumr#16: proxies for FTP alone in desktop settings, which would be a new feature.
 - straumr#25: the post-quantum profiles.
 
 ## Only if somebody needs it

@@ -94,6 +94,7 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             for (key, slot) in [
                 ("http", RouteSlot::Http),
                 ("https", RouteSlot::Https),
+                ("ftp", RouteSlot::Ftp),
                 ("socks", RouteSlot::Fallback),
             ] {
                 let child = format!("{schema}.{key}");
@@ -124,6 +125,7 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             }
             // GNOME inherits the whole HTTP endpoint when HTTPS has
             // none, including its login or the fact that it was unreadable.
+            // FTP without one goes to the fallback.
             if origin == Origin::Gnome && s.proxies.https.is_unset() {
                 s.proxies.https.clone_from(&s.proxies.http);
             }
@@ -218,6 +220,10 @@ fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
             for (name, key) in [
                 ("httpproxy", RouteSlot::Http),
                 ("httpsproxy", RouteSlot::Https),
+                // The settings page before August 2026 put `ftp://` before a
+                // host without a scheme. KIO took that for a gateway that
+                // speaks FTP, so it is not read as an HTTP proxy here.
+                ("ftpproxy", RouteSlot::Ftp),
                 ("socksproxy", RouteSlot::Fallback),
             ] {
                 let value = get(name);
@@ -237,7 +243,7 @@ fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
             }
             let exceptions = get("noproxyfor");
             if indirect {
-                if !s.configured() {
+                if s.proxies.is_empty() {
                     return None;
                 }
                 // Only manual proxies can have a reversed list: the settings
@@ -467,6 +473,10 @@ type Reader<'a> = &'a dyn Fn() -> Result<Option<SystemSettings>>;
 /// The settings of the running desktop. Those of another desktop are often
 /// left over and never consulted. With no desktop named, the first one that
 /// configures a proxy wins.
+///
+/// A proxy for FTP alone wins only if nothing else is configured anywhere.
+/// Otherwise it would keep the proxies and scripts of the sources after it from
+/// every other target.
 fn choose(
     desktop: &str,
     gnome: Reader<'_>,
@@ -484,14 +494,15 @@ fn choose(
     } else {
         &[gnome, network]
     };
-    let mut first = None;
+    let (mut ftp, mut first) = (None, None);
     for read in readers {
         match read()? {
-            Some(s) if s.configured() => return Ok(Some(s)),
+            Some(s) if s.covers_more_than_ftp() => return Ok(Some(s)),
+            Some(s) if !s.proxies.is_empty() => ftp = ftp.or(Some(s)),
             s => first = first.or(s),
         }
     }
-    Ok(first)
+    Ok(ftp.or(first))
 }
 
 #[cfg(test)]
@@ -615,7 +626,7 @@ mod tests {
             (network_manager("other\n\n\n"), Origin::NetworkManager),
         ] {
             let settings = settings.unwrap();
-            assert!(settings.configured(), "{origin:?}");
+            assert!(settings.covers_more_than_ftp(), "{origin:?}");
             assert!(matches!(
                 settings.manual(&target),
                 Err(crate::Error::InvalidSystemSettings(of)) if of == origin
@@ -784,7 +795,7 @@ mod tests {
             .unwrap()
         };
         let off = settings("0", "0");
-        assert!(!off.configured());
+        assert!(off.proxies.is_empty());
         let inherited = settings("3128", "0");
         assert!(inherited.proxies.http.expect_proxy().has_credentials());
         assert_eq!(inherited.proxies.https, inherited.proxies.http);
@@ -852,7 +863,7 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         assert!(!s.auto_detect);
         assert_eq!(s.pac, Some(PacSource::Location("http://p/x".into())));
         let s = gnome("org.gnome.system.proxy mode 'none'").unwrap();
-        assert!(!s.configured());
+        assert!(!s.covers_more_than_ftp() && s.proxies.is_empty());
         assert!(gnome("").is_none());
         assert!(strings("@as []").is_empty());
     }
@@ -876,7 +887,7 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         let mode = |body: &str| kde(&format!("[Proxy Settings]\n{body}"));
         assert!(mode("ProxyType=4").is_none());
         assert!(mode("ProxyType=3").unwrap().auto_detect);
-        assert!(!mode("ProxyType=0").unwrap().configured());
+        assert!(!mode("ProxyType=0").unwrap().covers_more_than_ftp());
         let pac = mode("ProxyType=2\nProxy Config Script=http://p/x.pac").unwrap();
         assert_eq!(pac.pac, Some(PacSource::Location("http://p/x.pac".into())));
         assert_eq!(
@@ -902,6 +913,79 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         let target = Target::parse("https://a.x/").unwrap();
         assert!(broken.manual(&target).is_err());
     }
+
+    fn via(s: &SystemSettings, url: &str) -> String {
+        match s.manual(&Target::parse(url).unwrap()).as_deref() {
+            Ok([Route::Direct]) => "direct".into(),
+            Ok([Route::Proxy(proxy)]) => proxy.to_string(),
+            Err(crate::Error::InvalidSystemSettings(_)) => "refused".into(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_gnome_proxy_for_ftp() {
+        let read = |origin, schema: &str, host: &str, port: &str, rest: &str| {
+            let text = format!(
+                "{schema} mode 'manual'\n{schema}.ftp host '{host}'\n{schema}.ftp port {port}\n{rest}"
+            );
+            gsettings(&parse_gsettings(&text), schema, origin).unwrap()
+        };
+        let gnome = |host: &str, port: &str, rest: &str| {
+            let s = read(Origin::Gnome, SCHEMA, host, port, rest);
+            [via(&s, "ftp://a.x/"), via(&s, "https://a.x/")]
+        };
+        assert_eq!(gnome("p", "3128", ""), ["http://p:3128", "direct"]);
+        assert_eq!(gnome("ftp://p", "21", ""), ["refused", "direct"]);
+        // HTTPS inherits the HTTP proxy, and FTP does not. Neither does it
+        // borrow the login.
+        let http = format!(
+            "{SCHEMA}.http host 'q'\n{SCHEMA}.http port 1\n\
+             {SCHEMA}.http use-authentication true\n{SCHEMA}.http authentication-user 'u'\n"
+        );
+        assert_eq!(gnome("p", "0", &http), ["direct", "http://q:1"]);
+        let s = read(Origin::Gnome, SCHEMA, "p", "2", &http);
+        assert!(s.proxies.http.expect_proxy().has_credentials());
+        assert!(!s.proxies.ftp.expect_proxy().has_credentials());
+        let socks = format!("{SCHEMA}.socks host 's'\n{SCHEMA}.socks port 3\n");
+        assert_eq!(gnome("p", "0", &socks), ["socks5h://s:3", "socks5h://s:3"]);
+        let mate = read(Origin::Mate, "org.mate.system.proxy", "p", "0", "");
+        assert_eq!(via(&mate, "ftp://a.x/"), "http://p:80");
+    }
+
+    #[test]
+    fn a_kde_proxy_for_ftp() {
+        let manual = |value: &str| {
+            let s = kde(&format!(
+                "[Proxy Settings]\nProxyType=1\nftpProxy={value}\nsocksProxy=socks://s 3\n\
+                 NoProxyFor=near.x"
+            ))
+            .unwrap();
+            assert_eq!(via(&s, "https://a.x/"), "socks5h://s:3");
+            assert_eq!(via(&s, "ftp://near.x/"), "direct");
+            via(&s, "ftp://a.x/")
+        };
+        assert_eq!(manual("p 3128"), "http://p:3128");
+        assert_eq!(manual("http://p 3128"), "http://p:3128");
+        assert_eq!(manual("socks://p 3128"), "socks5h://p:3128");
+        assert_eq!(manual("ftp://p 3128"), "refused");
+        assert_eq!(manual(""), "socks5h://s:3");
+
+        // The usual name of the variable, which is not read by itself.
+        let vars = |value: &str| {
+            KdeEnvironment::from([("FTP_PROXY".into(), Zeroizing::new(value.into()))])
+        };
+        let named = |value: &str| {
+            let text = "[Proxy Settings]\nProxyType=4\nftpProxy=FTP_PROXY";
+            let s = merged(&[text], &vars(value)).expect("a proxy is named");
+            assert_eq!(via(&s, "https://a.x/"), "direct");
+            via(&s, "ftp://a.x/")
+        };
+        assert_eq!(named("p:3128"), "http://p:3128");
+        assert_eq!(named("ftp://p:21"), "refused");
+        assert_eq!(named(""), "refused");
+    }
+
     #[test]
     fn manual_endpoint_validation_agrees_across_readers() {
         let target = Target::parse("http://website.example/").unwrap();
@@ -995,5 +1079,42 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         assert_eq!(pick("", false, true, false), Origin::Kde);
         assert_eq!(pick("KDE", false, false, true), Origin::NetworkManager);
         assert_eq!(pick("MATE", true, true, false), Origin::Mate);
+    }
+
+    /// It takes no other target from the sources after it, and is not lost
+    /// where these have nothing.
+    #[test]
+    fn a_proxy_for_ftp_alone_waits_for_the_other_sources() {
+        let empty = |origin| move || Ok(Some(SystemSettings::new(origin)));
+        let ftp = |origin, slot: crate::ProxySlot| {
+            move || {
+                let mut s = SystemSettings::new(origin);
+                s.proxies.ftp = slot.clone();
+                Ok(Some(s))
+            }
+        };
+        let script = || {
+            let mut s = SystemSettings::new(Origin::NetworkManager);
+            s.auto_detect = true;
+            Ok(Some(s))
+        };
+        let none = || Ok(None);
+        let fails = || Err(crate::Error::MissingEngine);
+        let (gnome, mate) = (empty(Origin::Gnome), empty(Origin::Mate));
+        let usable = crate::ProxySlot::from(crate::Proxy::parse("p").unwrap());
+        for slot in [usable, crate::ProxySlot::Unreadable] {
+            let of = |found: Result<Option<SystemSettings>>| found.unwrap().unwrap().origin;
+            let kde = ftp(Origin::Kde, slot.clone());
+            for desktop in ["", "KDE"] {
+                let pick = |network: Reader<'_>| choose(desktop, &gnome, &mate, &kde, network);
+                assert_eq!(of(pick(&none)), Origin::Kde);
+                assert_eq!(of(pick(&script)), Origin::NetworkManager);
+                // What cannot be read may cover the other targets.
+                assert!(pick(&fails).is_err());
+            }
+            // The first of two.
+            let gnome = ftp(Origin::Gnome, slot);
+            assert_eq!(of(choose("", &gnome, &mate, &kde, &none)), Origin::Gnome);
+        }
     }
 }

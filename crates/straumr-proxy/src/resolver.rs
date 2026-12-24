@@ -80,13 +80,17 @@ struct Table {
     bypass: Bypass,
 }
 
+/// Those with a variable of their own. `FTP_PROXY` is none of them, though the
+/// settings of KDE can name it. A variable listed here keeps the settings of
+/// the system from being read, so one for FTP would take the system's proxies
+/// from every other target.
 const SLOTS: [RouteSlot; 3] = [RouteSlot::Http, RouteSlot::Https, RouteSlot::Fallback];
 
 fn variable(slot: RouteSlot) -> ProxyVariable {
     match slot {
         RouteSlot::Http => ProxyVariable::Http,
         RouteSlot::Https => ProxyVariable::Https,
-        RouteSlot::Fallback => ProxyVariable::All,
+        RouteSlot::Ftp | RouteSlot::Fallback => ProxyVariable::All,
     }
 }
 

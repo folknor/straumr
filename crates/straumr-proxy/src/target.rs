@@ -10,6 +10,7 @@ use url::{Host, Url};
 pub(crate) enum RouteSlot {
     Http,
     Https,
+    Ftp,
     Fallback,
 }
 
@@ -51,6 +52,9 @@ impl TargetScheme {
                 straumr_http_core::Transport::Plain => RouteSlot::Http,
                 straumr_http_core::Transport::Tls => RouteSlot::Https,
             },
+            // In lower case, as `parse` leaves it. No system has a field for
+            // `ftps`.
+            Self::Other(scheme) if scheme == "ftp" => RouteSlot::Ftp,
             Self::Other(_) => RouteSlot::Fallback,
         }
     }

@@ -52,6 +52,7 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
     for (name, key) in [
         ("HTTP", RouteSlot::Http),
         ("HTTPS", RouteSlot::Https),
+        ("FTP", RouteSlot::Ftp),
         ("SOCKS", RouteSlot::Fallback),
     ] {
         s.set_at(
@@ -157,7 +158,25 @@ mod tests {
         assert!(settings("").is_none());
         assert!(settings("No proxy configuration available\n").is_none());
         let off = settings("<dictionary> {\n  HTTPEnable : 0\n}\n").unwrap();
-        assert!(!off.configured());
+        assert!(!off.covers_more_than_ftp());
+        // `FTPPassive` in the dump above is not about proxies.
+        assert!(s.proxies.ftp.is_unset());
+        let ftp = |on: u8, host: &str| {
+            let text = format!(
+                "<dictionary> {{\n  FTPEnable : {on}\n  FTPPort : 8021\n  FTPProxy : {host}\n  \
+                 SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : socks.corp\n}}\n"
+            );
+            settings(&text).unwrap()
+        };
+        let target = Target::parse("ftp://a.x/").unwrap();
+        for (settings, expected) in [
+            (ftp(1, "files.corp"), "http://files.corp:8021"),
+            (ftp(0, "files.corp"), "socks5h://socks.corp:1080"),
+        ] {
+            let proxy = Route::Proxy(crate::Proxy::parse(expected).unwrap());
+            assert_eq!(settings.manual(&target).unwrap(), [proxy]);
+        }
+        assert!(ftp(1, "ftp://files.corp").manual(&target).is_err());
         // An unreadable slot fails closed only for targets that select it.
         let lost = settings("<dictionary> {\n  HTTPSEnable : 1\n}\n").unwrap();
         assert!(
@@ -171,7 +190,7 @@ mod tests {
         // The resolver handles an enabled script with a missing URL.
         let lost = settings("<dictionary> {\n  ProxyAutoConfigEnable : 1\n}\n").unwrap();
         assert_eq!(lost.pac, Some(PacSource::Unreadable));
-        assert!(lost.configured());
+        assert!(lost.covers_more_than_ftp());
         // What discovery found is not a script that somebody named.
         let found = settings(
             "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  \
