@@ -363,6 +363,11 @@ impl Mail {
         if inner.over {
             return Poll::Ready(Err(BodyError::Unavailable));
         }
+        // Body checked before entering the feed. Under the same lock as
+        // stir, either we see the failure or stir will see our reader.
+        if let Some(error) = self.state.failure() {
+            return Poll::Ready(Err(error.clone()));
+        }
         let n = out.len().min(inner.data.len() - inner.at);
         if n > 0 {
             out[..n].copy_from_slice(&inner.data[inner.at..inner.at + n]);

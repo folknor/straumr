@@ -184,3 +184,27 @@ fn an_exchange_in_memory_speaks_what_the_input_does() {
     assert_eq!(statuses, [(streams[0], 200), (streams[1], 404)]);
     assert_eq!(body, b"example.com");
 }
+
+/// A connection can reject the upload between Body's open check and the
+/// feed registering its reader. The wake has already happened in that case.
+#[test]
+fn a_failed_upload_cannot_park_a_new_reader() {
+    let clock = Instant::now;
+    let state = Arc::new(UploadState::duplex(
+        BodyFraming::Chunked,
+        Deadline::NEVER,
+        clock,
+    ));
+    let mail = Mail::new(1, Arc::default(), state, clock, Duration::MAX);
+    let mut body = Incoming(Arc::clone(&mail));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(mail.state.open(true).unwrap());
+    let error = BodyError::Malformed(PeerError::BodyTooLarge);
+    let _told = mail.state.fail(error);
+    mail.stir();
+    assert!(matches!(
+        body.poll_feed(&mut cx, &mut [0], false),
+        Poll::Ready(Err(BodyError::Malformed(PeerError::BodyTooLarge)))
+    ));
+    assert!(!mail.look().wanted);
+}
