@@ -725,3 +725,73 @@ fn h2_head_budget_ends_when_the_peer_finishes_sending() {
         assert_eq!(conn.heads(&mut link, since), Some(Deadline::NEVER));
     }
 }
+
+/// Writes are accepted into a transport buffer but have not reached the socket.
+struct Buffered<L>(L);
+impl<L: Link> Link for Buffered<L> {
+    type Wire = L::Wire;
+    fn wire(&mut self) -> &mut Self::Wire {
+        self.0.wire()
+    }
+    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(data.len()))
+    }
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
+        self.0.poll_wait(cx, end)
+    }
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.poll_stop(cx)
+    }
+    fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.poll_evicted(cx)
+    }
+    fn release(&mut self) {
+        self.0.release();
+    }
+}
+
+#[test]
+fn h2_reply_remains_busy_until_flushed() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cx = Context::from_waker(Waker::noop());
+    for oversized in [false, true] {
+        let mut cfg = Config::default();
+        cfg.transport.write_timeout = Duration::ZERO;
+        let mut conn = conn(&app, cfg, &info, &threads, Instant::now());
+        if oversized {
+            conn.engine =
+                ServerConn::new(crate::h2::conn::Config::default().max_header_list_size(64));
+        }
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        client.send_request(&parts(Method::GET), true).unwrap();
+        conn.input = client.output().to_vec();
+        let mut link = Buffered(crate::web::drive::memory_link());
+        conn.digest(&mut link).unwrap();
+        while conn.hear(&cx) {
+            conn.fill();
+        }
+        assert!(conn.owed > 0);
+        assert_eq!(conn.phase(), Phase::Response);
+        conn.write(&mut link, &mut cx).unwrap();
+        assert!(conn.engine.output().is_empty());
+        assert!(!conn.flushed);
+        conn.heads(&mut link, Instant::now()).unwrap();
+        assert!(conn.idle.is_none());
+        let Turn::Over(Over {
+            result: Err(failed),
+            ..
+        }) = conn.settle(&mut link, &mut cx)
+        else {
+            panic!("expected a write timeout");
+        };
+        assert_eq!(failed.phase, Some(Phase::Response));
+        assert_eq!(failed.cause, crate::FailureCause::Timeout);
+    }
+}

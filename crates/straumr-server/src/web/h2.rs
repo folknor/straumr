@@ -348,6 +348,8 @@ struct Conn<'a> {
     drained: u64,
     heard: u64,
     flushed: bool,
+    /// A write accepted reply bytes that the transport may still hold.
+    buffered_reply: bool,
     stall: Stall,
     /// The last stream served of each urgency.
     turns: [u32; 8],
@@ -420,6 +422,7 @@ impl<'a> Conn<'a> {
             drained: 0,
             heard: 0,
             flushed: true,
+            buffered_reply: false,
             stall: Stall::default(),
             turns: [0; 8],
             round: 0,
@@ -651,6 +654,8 @@ impl<'a> Conn<'a> {
                         if matches!(reason, Rejection::HeadersTooLarge) {
                             // The engine queued a 431 without going through fill.
                             self.owed = self.said();
+                            let _kept = self.busy(link, Phase::Response);
+                            self.served = true;
                         }
                         let refused = Http2Error::Request(reason);
                         self.whose.failure(Phase::Head, refused.into());
@@ -676,6 +681,19 @@ impl<'a> Conn<'a> {
         Ok(())
     }
 
+    /// Occupy the slot for a reply, including one the engine makes itself.
+    fn busy<L: Link>(&mut self, link: &mut L, phase: Phase) -> bool {
+        if self.idle.is_some() {
+            if !link.wire().head(false) {
+                return false;
+            }
+            self.idle = None;
+            self.resumed = false;
+            link.wire().phase(phase);
+        }
+        true
+    }
+
     fn request<L: Link>(
         &mut self,
         link: &mut L,
@@ -690,16 +708,11 @@ impl<'a> Conn<'a> {
             self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
             return;
         }
-        if self.idle.is_some() {
-            if !link.wire().head(false) {
-                // The server stops, or somebody else has the place. The next turn
-                // hears which.
-                self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
-                return;
-            }
-            self.idle = None;
-            self.resumed = false;
-            link.wire().phase(Phase::Handler);
+        if !self.busy(link, Phase::Handler) {
+            // The server stops, or somebody else has the place. The next turn
+            // hears which.
+            self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
+            return;
         }
         self.farewell = None;
         self.served = true;
@@ -925,6 +938,7 @@ impl<'a> Conn<'a> {
                 Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(n)) => {
                     self.engine.consume_output(n);
+                    self.buffered_reply |= self.written < self.owed;
                     self.written += n as u64;
                     self.stall.moved(n);
                     self.flushed = false;
@@ -943,7 +957,10 @@ impl<'a> Conn<'a> {
             && let Poll::Ready(done) = link.poll_flush(cx)
         {
             match done {
-                Ok(()) => self.flushed = true,
+                Ok(()) => {
+                    self.flushed = true;
+                    self.buffered_reply = false;
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }
@@ -1004,6 +1021,9 @@ impl<'a> Conn<'a> {
         }
 
         let open = self.streams.values().any(|stream| stream.open);
+        if !open && self.reply_pending() {
+            link.wire().phase(Phase::Response);
+        }
         if self.eof && !open {
             // It says nothing more either, so the system delivers what is left.
             self.finish(Ok(()));
@@ -1034,6 +1054,9 @@ impl<'a> Conn<'a> {
             }
         }
         self.wait(link, cx, end)
+    }
+    fn reply_pending(&self) -> bool {
+        self.written < self.owed || self.buffered_reply
     }
     /// Where the output ends, in all that this side ever says.
     fn said(&self) -> u64 {
@@ -1071,7 +1094,7 @@ impl<'a> Conn<'a> {
         let busy = !self.streams.is_empty()
             || self.engine.open_streams() > 0
             // What a client has asked for and does not take is not its idleness.
-            || self.written < self.owed;
+            || self.reply_pending();
         let mut kept = true;
         if !busy && self.idle.is_none() {
             self.idle = Some(now);
@@ -1202,7 +1225,12 @@ impl<'a> Conn<'a> {
     fn phase(&self) -> Phase {
         let open = self.streams.values().filter(|stream| stream.open);
         let phases = open.map(|stream| stream.mail.phase());
-        phases.fold(Phase::Head, |all, one| match (all, one) {
+        let pending = if self.reply_pending() {
+            Phase::Response
+        } else {
+            Phase::Head
+        };
+        phases.fold(pending, |all, one| match (all, one) {
             (Phase::Handler, _) | (_, Phase::Handler) => Phase::Handler,
             _ => one,
         })
@@ -1236,7 +1264,7 @@ impl<'a> Conn<'a> {
     }
     /// The socket has failed, or the client has taken nothing for too long.
     fn cut_off<L: Link>(&mut self, link: &mut L, failed: Failed) -> Over {
-        let phase = if self.last.is_some() {
+        let phase = if self.last.is_some() && !self.reply_pending() {
             Phase::Linger
         } else {
             self.phase()
