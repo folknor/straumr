@@ -2716,3 +2716,35 @@ fn a_reset_counts_unread_informational_responses() {
     run(&mut conn, &c.take());
     assert_eq!(conn.unread_answers.len(), 1);
 }
+
+#[test]
+fn reset_ratio_counts_completed_responses() {
+    let (mut conn, _) = open(Config::new().reset_budget(0, 1));
+    let mut c = Client::bare();
+    c.get(1, "/").frame(&Frame::RstStream {
+        stream: sid(1),
+        code: ErrorCode::CANCEL,
+    });
+    assert_eq!(
+        run(&mut conn, &c.take()).last(),
+        Some(&Ev::Error(ConnErrorKind::RapidReset))
+    );
+}
+
+#[test]
+fn control_ratio_counts_actual_work() {
+    let (mut conn, _) = open(Config::new().control_budget(0, 1));
+    let mut c = Client::bare();
+    run(&mut conn, &c.get(1, "/").take());
+    let ping = c
+        .frame(&Frame::Ping {
+            ack: false,
+            payload: [1; 8],
+        })
+        .take();
+    assert!(run(&mut conn, &ping).is_empty());
+    assert_eq!(
+        run(&mut conn, &ping),
+        [Ev::Error(ConnErrorKind::ControlFlood)]
+    );
+}

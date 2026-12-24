@@ -289,10 +289,11 @@ impl Config {
     }
 
     /// The reset budget (default 200 and 4): the connection ends once
-    /// streams reset (by the peer before their response completed, or by
-    /// this side for the peer's errors) exceed `floor` and also exceed
+    /// resets exceed `floor` and also exceed
     /// `ratio` times the responses completed: those a server sent, its own
-    /// `431`s apart, and those a client received. A browser that cancels a
+    /// `431`s apart, and those a client received. Both roles count resets
+    /// sent for peer errors. Only the server also counts incoming resets,
+    /// before the response completes. A browser that cancels a
     /// navigation now and then stays far below; a rapid-reset client
     /// crosses it after `floor` streams. Cost: two counters.
     #[must_use]
@@ -310,7 +311,8 @@ impl Config {
     /// is its bound. Burst credit is capped at the largest
     /// of 1000, floor and ratio, replenished by work. The connection ends
     /// on credit exhaustion or once control frames exceed `floor` and also
-    /// `ratio` times the requests and `DATA` frames received and the `DATA`
+    /// `ratio` times the request or final response heads and `DATA` frames
+    /// received and the `DATA`
     /// frames sent (a peer's late `WINDOW_UPDATE`s answer those).
     #[must_use]
     pub const fn control_budget(mut self, floor: u32, ratio: u32) -> Self {
@@ -1533,8 +1535,7 @@ impl<R: Role> Connection<R> {
             .checked_sub(1)
             .ok_or(ConnErrorKind::ControlFlood)?;
         self.control = self.control.saturating_add(1);
-        let allowed =
-            u64::from(self.config.control_ratio).saturating_mul(self.work.saturating_add(1));
+        let allowed = u64::from(self.config.control_ratio).saturating_mul(self.work);
         if self.control > u64::from(self.config.control_floor) && self.control > allowed {
             return Err(ConnErrorKind::ControlFlood);
         }
@@ -1543,7 +1544,7 @@ impl<R: Role> Connection<R> {
 
     fn charge_reset(&mut self) -> Result<(), Fail> {
         self.resets = self.resets.saturating_add(1);
-        let allowed = u64::from(self.config.reset_ratio) * (u64::from(self.completed) + 1);
+        let allowed = u64::from(self.config.reset_ratio) * u64::from(self.completed);
         if self.resets > self.config.reset_floor && u64::from(self.resets) > allowed {
             return Err(ConnErrorKind::RapidReset);
         }
