@@ -356,32 +356,40 @@ fn app(plan: Plan, shared: &Arc<Shared>) -> App {
     });
     let all = Arc::clone(shared);
     match plan.state {
-        State::Async => app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
-            all.request(req.info.id);
-            let all = Arc::clone(&all);
-            async move {
-                // Before it counts as waiting, so that no release is missed.
-                let mut release = all.release.subscribe();
+        State::Async => {
+            app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
+                all.request(req.info.id);
+                let all = Arc::clone(&all);
+                async move {
+                    // Before it counts as waiting, so that no release is missed.
+                    let mut release = all.release.subscribe();
+                    let mut inside = Inside::enter(&all);
+                    inside.good = release.wait_for(|released| *released).await.is_ok();
+                    done()
+                }
+            });
+        }
+        State::Sync => {
+            app.blocking_route(Method::GET, "/wait", BodyLimit(0), move |req| {
+                all.request(req.info.id);
                 let mut inside = Inside::enter(&all);
-                inside.good = release.wait_for(|released| *released).await.is_ok();
+                inside.good = req.info.wait_stop(DAY);
                 done()
-            }
-        }),
-        State::Sync => app.blocking_route(Method::GET, "/wait", BodyLimit(0), move |req| {
-            all.request(req.info.id);
-            let mut inside = Inside::enter(&all);
-            inside.good = req.info.wait_stop(DAY);
-            done()
-        }),
-        State::Stalled => app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
-            all.request(req.info.id);
-            let reply = Source::counted(&all).reply();
-            async { reply }
-        }),
-        State::Session => app.blocking_route(Method::GET, "/session", BodyLimit(0), move |req| {
-            all.request(req.info.id);
-            session(&all)
-        }),
+            });
+        }
+        State::Stalled => {
+            app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
+                all.request(req.info.id);
+                let reply = Source::counted(&all).reply();
+                async { reply }
+            });
+        }
+        State::Session => {
+            app.blocking_route(Method::GET, "/session", BodyLimit(0), move |req| {
+                all.request(req.info.id);
+                session(&all)
+            });
+        }
         State::Idle | State::Watched => {}
     }
     app

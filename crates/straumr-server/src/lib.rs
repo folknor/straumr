@@ -97,6 +97,7 @@ const _: () = {
     error::<HandoffRefused>();
     error::<ListenerError>();
     error::<blocking::BufferedFinalRequired>();
+    error::<router::MountError>();
     error::<router::RouteError>();
     assert::<ListenerEvent>();
     assert::<EventSink>();
@@ -106,6 +107,7 @@ const _: () = {
         assert::<web::Place>();
         error::<Http2Error>();
         error::<web::NoPlace>();
+        error::<web::NoValue>();
         error::<web::NoWorker>();
         error::<web::forwarded::WalkError>();
     }

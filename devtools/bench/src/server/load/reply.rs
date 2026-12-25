@@ -76,10 +76,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let (at, limit) = (Method::GET, BodyLimit(0));
     let seen = Arc::clone(&tally);
     match handler.as_str() {
-        "ready" => app.route(at, "/", limit, move |_| {
-            seen.handled.add();
-            std::future::ready(kind.reply(content))
-        }),
+        "ready" => {
+            app.route(at, "/", limit, move |_| {
+                seen.handled.add();
+                std::future::ready(kind.reply(content))
+            });
+        }
         "wait" => {
             let helper = helper.clone();
             app.route(at, "/", limit, move |_| {

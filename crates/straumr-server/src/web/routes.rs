@@ -1,0 +1,260 @@
+//! Sets of routes, and the layers of a set and of a single route.
+use super::{Next, Reply, Request, SyncNext, Task, sync};
+use crate::{
+    BodyLimit, Method,
+    router::{MountError, RouteError, Router},
+};
+use std::sync::Arc;
+
+pub(super) type Handler =
+    Arc<dyn Fn(Request, sync::Leave, &sync::Offload) -> Task<Reply> + Send + Sync>;
+pub(super) type Layer = Arc<dyn Fn(Request, Next) -> Task<Reply> + Send + Sync>;
+
+/// Layers in the order they run. Requests share the list.
+#[derive(Clone, Default)]
+pub(super) struct Layers(Arc<Vec<Layer>>);
+impl Layers {
+    pub fn push(&mut self, layer: Layer) {
+        Arc::make_mut(&mut self.0).push(layer);
+    }
+    fn add<F>(&mut self, layer: impl Fn(Request, Next) -> F + Send + Sync + 'static)
+    where
+        F: Future<Output: Into<Reply>> + Send + 'static,
+    {
+        self.push(Arc::new(move |req, next| {
+            let layer = layer(req, next);
+            Box::pin(async move { layer.await.into() })
+        }));
+    }
+    /// Run these after the `outer` ones.
+    fn put_behind(&mut self, outer: &Self) {
+        if self.0.is_empty() {
+            self.clone_from(outer);
+        } else if !outer.0.is_empty() {
+            self.0 = Arc::new(outer.0.iter().chain(&*self.0).cloned().collect());
+        }
+    }
+}
+
+/// What is left of the layers of one request: those of the app, and then those
+/// of the route, if one was found.
+pub(super) struct Chain {
+    layers: Layers,
+    at: usize,
+    route: Option<Layers>,
+}
+impl Chain {
+    pub fn new(app: Layers, route: Option<Layers>) -> Self {
+        Self {
+            layers: app,
+            at: 0,
+            route,
+        }
+    }
+    pub fn next(&mut self) -> Option<Layer> {
+        loop {
+            if let Some(layer) = self.layers.0.get(self.at) {
+                self.at += 1;
+                return Some(Arc::clone(layer));
+            }
+            self.layers = self.route.take()?;
+            self.at = 0;
+        }
+    }
+}
+
+/// A route that was just registered, to give it layers of its own. They run
+/// after those of the app and of every set that the route is in, the first
+/// registered first. The same path with another method is another route.
+///
+/// ```
+/// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Reply, Request, SyncNext, headers}};
+///
+/// fn key(key: &'static str) -> impl Fn(Request, SyncNext) -> Reply {
+///     move |req, next| {
+///         if headers::bearer(&req.head.view()) != Some(key) {
+///             return Response::new(FinalStatus::UNAUTHORIZED).into();
+///         }
+///         next.run(req)
+///     }
+/// }
+/// let mut app = App::default();
+/// app.blocking_route(Method::GET, "/news", BodyLimit(0), |_| Response::new(FinalStatus::OK))
+///     .sync_layer(key("read"));
+/// app.blocking_route(Method::POST, "/news", BodyLimit(1024), |_| Response::new(FinalStatus::OK))
+///     .sync_layer(key("admin"));
+/// ```
+pub struct Route {
+    pub(super) limit: BodyLimit,
+    pub(super) layers: Layers,
+    pub(super) handler: Handler,
+}
+impl Route {
+    pub(super) fn new(limit: BodyLimit, handler: Handler) -> Self {
+        Self {
+            limit,
+            layers: Layers::default(),
+            handler,
+        }
+    }
+    /// Add a layer around this route alone, see [`App::layer`](super::App::layer).
+    pub fn layer<F>(
+        &mut self,
+        layer: impl Fn(Request, Next) -> F + Send + Sync + 'static,
+    ) -> &mut Self
+    where
+        F: Future<Output: Into<Reply>> + Send + 'static,
+    {
+        self.layers.add(layer);
+        self
+    }
+    /// The same with a plain function, see
+    /// [`App::sync_layer`](super::App::sync_layer).
+    pub fn sync_layer<R: Into<Reply>>(
+        &mut self,
+        layer: impl Fn(Request, SyncNext) -> R + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.layers.push(sync::layer(layer));
+        self
+    }
+}
+
+/// Routes that belong together, with layers around all of them. A module of an
+/// application makes its own and returns it, and whoever puts the application
+/// together adds it with [`App::mount`](super::App::mount), or to another set
+/// with [`mount`](Self::mount).
+///
+/// A layer covers every route of the set it is registered on, those of sets
+/// mounted in it included, whether they were there before it or came later. A
+/// request goes through the layers of the app, then through those of each set
+/// from the outermost to the innermost, then through those of the
+/// [`Route`], and in each of these the first registered runs first. So a check
+/// of the service that calls comes before that of a tenant if it is further out,
+/// or registered before it in the same place, and a rate limit ahead of the
+/// authentication counts those that fail it.
+///
+/// None of these layers sees a request that matches no route: an unknown path is
+/// answered with 404 and a known one without this method with 405 and `allow`, by
+/// the app and its own layers alone. Anybody can learn from that which paths there
+/// are. Only the route that matches decides which layers run, and not the
+/// prefix it was mounted at: another set can have routes below the same one, and
+/// those have the layers of that set. See [`Router`] for which route matches.
+///
+/// ```
+/// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Request, Routes, headers}};
+///
+/// /// All behind one key.
+/// fn attachments() -> Routes {
+///     let mut routes = Routes::default();
+///     routes.sync_layer(|req, next| {
+///         if headers::bearer(&req.head.view()) != Some("secret") {
+///             return Response::new(FinalStatus::UNAUTHORIZED).into();
+///         }
+///         next.run(req)
+///     });
+///     // At the prefix itself.
+///     routes.blocking_route(Method::GET, "/", BodyLimit(0), |req| {
+///         Response::text(FinalStatus::OK, req.param("id").unwrap().as_str())
+///     });
+///     routes.blocking_route(Method::GET, "/:name", BodyLimit(0), |_| {
+///         Response::new(FinalStatus::NO_CONTENT)
+///     });
+///     routes
+/// }
+/// let mut app = App::default();
+/// app.blocking_route(Method::GET, "/health", BodyLimit(0), |_| Response::new(FinalStatus::OK));
+/// app.mount("/consignments/:id/attachments", attachments());
+///
+/// for (path, key, status) in [
+///     ("/health", "", 200),
+///     ("/consignments/7/attachments", "", 401),
+///     ("/consignments/7/attachments", "Bearer secret", 200),
+///     ("/consignments/7/attachments/x", "Bearer secret", 204),
+///     ("/consignments/7", "", 404),
+/// ] {
+///     let request = Request::build(Method::GET, path)
+///         .header("host", "localhost")
+///         .header("authorization", key)
+///         .body("")?;
+///     assert_eq!(app.call_blocking(request).response().status(), status);
+/// }
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Default)]
+pub struct Routes {
+    pub(super) table: Router<Route>,
+    pub(super) layers: Layers,
+}
+impl Routes {
+    /// Add a layer around every route of this set, see
+    /// [`App::layer`](super::App::layer).
+    pub fn layer<F>(&mut self, layer: impl Fn(Request, Next) -> F + Send + Sync + 'static)
+    where
+        F: Future<Output: Into<Reply>> + Send + 'static,
+    {
+        self.layers.add(layer);
+    }
+    /// The same with a plain function, see
+    /// [`App::sync_layer`](super::App::sync_layer).
+    pub fn sync_layer<R: Into<Reply>>(
+        &mut self,
+        layer: impl Fn(Request, SyncNext) -> R + Send + Sync + 'static,
+    ) {
+        self.layers.push(sync::layer(layer));
+    }
+    /// See [`App::route`](super::App::route).
+    ///
+    /// # Panics
+    /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
+    #[track_caller]
+    pub fn route<F>(
+        &mut self,
+        method: Method,
+        path: &str,
+        limit: BodyLimit,
+        handler: impl Fn(Request) -> F + Send + Sync + 'static,
+    ) -> &mut Route
+    where
+        F: Future<Output: Into<Reply>> + Send + 'static,
+    {
+        match self.try_route(method, path, limit, handler) {
+            Ok(route) => route,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    /// Like [`route`](Self::route), returning the registration error on failure.
+    pub fn try_route<F>(
+        &mut self,
+        method: Method,
+        path: &str,
+        limit: BodyLimit,
+        handler: impl Fn(Request) -> F + Send + Sync + 'static,
+    ) -> Result<&mut Route, RouteError>
+    where
+        F: Future<Output: Into<Reply>> + Send + 'static,
+    {
+        let handler = Arc::new(move |req, _, _: &sync::Offload| -> Task<Reply> {
+            let handler = handler(req);
+            Box::pin(async move { handler.await.into() })
+        });
+        self.table
+            .try_insert(method, path, Route::new(limit, handler))
+    }
+    /// See [`App::mount`](super::App::mount).
+    ///
+    /// # Panics
+    /// Panics where [`try_mount`](Self::try_mount) fails.
+    #[track_caller]
+    pub fn mount(&mut self, prefix: &str, routes: Self) {
+        if let Err(error) = self.try_mount(prefix, routes) {
+            panic!("{error}");
+        }
+    }
+    /// See [`App::try_mount`](super::App::try_mount).
+    pub fn try_mount(&mut self, prefix: &str, mut routes: Self) -> Result<(), MountError> {
+        for route in routes.table.values_mut() {
+            route.layers.put_behind(&routes.layers);
+        }
+        self.table.try_mount(prefix, routes.table)
+    }
+}

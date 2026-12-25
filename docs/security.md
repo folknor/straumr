@@ -85,7 +85,13 @@ limits.
 - **HTTP server (`straumr-server`):** listeners share `Admission` limits (256
   concurrent connections, 16 queued, 10 s handshake timeout, 5 s admission
   timeout, 2 s head grace, 30 s drain timeout by default), and routes declare a
-  `BodyLimit`. CORS is off by default (`permissive_cors` is opt-in).
+  `BodyLimit`. The layers of a set of routes or of a single route run only for a
+  request that matches one of these. An unknown path is answered with 404 and a
+  known one without the method with 405, ahead of any check in such a layer, so a client
+  without credentials can find out which paths there are. A check that is to come
+  before that belongs in `App::layer`.
+  CORS is off by default (`permissive_cors` is opt-in). No layer sees a preflight that
+  it answers.
   Compression is too. Once an app has turned it on with `App::compress`, the
   length of a reply can give away a secret that is in it beside input an
   attacker chooses (BREACH), so such a route has to say

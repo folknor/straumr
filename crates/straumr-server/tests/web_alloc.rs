@@ -208,6 +208,56 @@ mod drive {
         );
     }
 
+    /// Neither a list for each request nor the layers of others.
+    #[test]
+    fn a_route_pays_for_its_own_layers_alone() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use straumr_server::{FinalStatus, Method, web::Routes};
+        let ran = Arc::new(AtomicUsize::new(0));
+        let run = |app_wide: usize, own: usize, others: usize| {
+            let handler = |_| async { Response::new(FinalStatus::OK) };
+            let mut app = App::default();
+            for _ in 0..app_wide {
+                let ran = Arc::clone(&ran);
+                app.layer(move |req, next| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    next.run(req)
+                });
+            }
+            for (path, layers) in [("/", own), ("/other", others)] {
+                let mut set = Routes::default();
+                for _ in 0..layers {
+                    let ran = Arc::clone(&ran);
+                    set.layer(move |req, next| {
+                        ran.fetch_add(1, Ordering::Relaxed);
+                        next.run(req)
+                    });
+                }
+                set.route(Method::GET, "/", BodyLimit(0), handler);
+                app.mount(path, set);
+            }
+            let input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(10);
+            let (out, m) = measure(|| block_on(app.exchange(&input, Config::default())));
+            let out = String::from_utf8(out.unwrap()).unwrap();
+            assert_eq!(out.matches("HTTP/1.1 200").count(), 10);
+            assert_eq!(ran.swap(0, Ordering::Relaxed), 10 * (app_wide + own));
+            m.allocations
+        };
+        // The first one also pays for what the thread keeps.
+        run(0, 0, 0);
+        let bare = run(0, 0, 0);
+        assert_eq!(run(0, 0, 8), bare);
+        // The task of each and nothing else, wherever it is registered.
+        let one = run(0, 1, 0) - bare;
+        assert_eq!(one % 10, 0);
+        for (app_wide, own) in [(1, 0), (8, 0), (0, 8), (3, 4)] {
+            assert_eq!(run(app_wide, own, 0) - bare, (app_wide + own) * one);
+        }
+    }
+
     /// The chunks of an upload that arrive together cost nothing each.
     #[test]
     fn chunks_that_arrive_together_are_joined() {

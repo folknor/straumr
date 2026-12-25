@@ -141,6 +141,64 @@ fn main() -> io::Result<()> {
   something reflected from the request. For another encoder there are
   `Reply::filter_body` and `web::coding::ranked`.
 
+### Routes of a module, and layers for some of them
+
+`App::layer` covers every request, except for the preflights that `permissive_cors`
+answers. `Routes` are a set of routes with
+layers of its own, which a module makes and `App::mount` adds below a prefix. Sets
+can be mounted in sets, and `route` and its kin return the `Route`, for a layer around
+that one alone:
+
+```rust
+use straumr_server::{BodyLimit, FinalStatus, Method, Response};
+use straumr_server::web::{App, NoValue, Request, Routes, headers};
+
+struct Tenant(String);
+
+fn orders() -> Routes {
+    let mut routes = Routes::default();
+    routes.sync_layer(|mut req, next| {
+        let tenant = headers::bearer(&req.head.view()).map(|t| Tenant(t.to_owned()));
+        let Some(tenant) = tenant else {
+            return Response::new(FinalStatus::UNAUTHORIZED).into();
+        };
+        req.values.insert(tenant);
+        next.run(req)
+    });
+    // The root of the set is the prefix itself: /customers/7/orders.
+    routes.blocking_route(Method::GET, "/", BodyLimit(0), |req| {
+        let tenant = req.value::<Tenant>()?;
+        let customer = req.param("customer").unwrap();
+        Ok::<_, NoValue>(Response::text(
+            FinalStatus::OK,
+            &format!("{} {}", tenant.0, customer.as_str()),
+        ))
+    });
+    routes
+}
+
+# fn main() -> std::io::Result<()> {
+let mut app = App::default();
+app.blocking_route(Method::GET, "/health", BodyLimit(0), |_| Response::new(FinalStatus::OK));
+app.mount("/customers/:customer/orders", orders());
+
+let request = Request::build(Method::GET, "/customers/7/orders").header("host", "localhost");
+assert_eq!(app.call_blocking(request.body("")?).response().status(), 401);
+# Ok(())
+# }
+```
+
+- **Order:** the layers of the app run first, then those of the sets from the outermost
+  to the innermost, then those of the route. In each of these the first registered
+  runs first, and it covers routes registered before and after it. (In axum the last
+  one added runs first.)
+- **Requests without a route:** an unknown path gets 404 and a known one without this
+  method 405 with `allow`. The layers of the app see both, and those of sets and
+  routes see neither, so they do not hide which paths there are.
+- **Values:** `Request::values` holds one value of each type for the layers and the
+  handler to come, `Reply::with_value` one for the layers around the reply. A missing
+  one is the error `NoValue`, which becomes a 500 with `?`.
+
 ### Without a connection
 
 A test or a tool asks the app in the same process. `Request::build` refuses

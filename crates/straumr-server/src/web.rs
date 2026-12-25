@@ -13,7 +13,9 @@
 //! with the `tokio` feature, or over a stream of your own with
 //! [`serve_connection`]. Write handlers as async closures with
 //! [`App::route`], or as plain ones with [`App::blocking_route`]. Both kinds
-//! work on every server.
+//! work on every server. [`Routes`] are the part of an application that a module
+//! makes, with layers of its own, and [`Values`] go from a layer to a handler and
+//! back.
 //!
 //! ```
 //! use straumr_server::{BodyLimit, Response, web::{App, Config}};
@@ -49,6 +51,7 @@ mod filter;
 pub mod forwarded;
 mod params;
 mod reply;
+mod routes;
 pub use crate::Peer;
 use app::Task;
 pub use app::{App, Next};
@@ -60,6 +63,7 @@ pub use filter::BodyFilter;
 pub use params::{Params, RawPath};
 use reply::{Producer, Reader, ReplyBody, Source, SyncReader, Upgrade};
 pub use reply::{Reply, Trailers};
+pub use routes::{Route, Routes};
 pub mod blocking;
 pub(crate) mod drive;
 mod h2;
@@ -69,9 +73,11 @@ mod local;
 pub(crate) mod outbox;
 pub(crate) mod park;
 mod sync;
+mod values;
 pub use crate::blocking::StopToken;
 pub use drive::{Config, OnDisconnect, Upgraded, serve_connection};
 pub use sync::{NoWorker, SyncNext, Threads};
+pub use values::{NoValue, Values};
 #[cfg(any(feature = "compression", feature = "files"))]
 pub mod coding;
 #[cfg(feature = "compression")]
@@ -133,6 +139,9 @@ pub struct Request {
     pub body: Body,
     pub info: ContextInfo,
     pub params: Params,
+    /// What the layers so far have attached for those after them and for the handler,
+    /// see [`value`](Self::value). A layer that makes another request moves them over.
+    pub values: Values,
     route_unknown_expectations: bool,
     /// Where offloaded work runs: the serving driver's, or one set by the
     /// caller. None means those of the chain of layers it is given to, or the
@@ -161,6 +170,7 @@ impl Request {
             body: Body::from(data),
             info: ContextInfo::default(),
             params: Params::default(),
+            values: Values::new(),
             route_unknown_expectations: false,
             threads: None,
             whose: None,
@@ -179,6 +189,11 @@ impl Request {
 
     pub fn param(&self, key: &str) -> Option<RawPath<'_>> {
         self.params.get(key)
+    }
+    /// The value of this type that a layer has attached to
+    /// [`values`](Self::values). With `?` a missing one becomes a 500.
+    pub fn value<T: std::any::Any + Send>(&self) -> Result<&T, NoValue> {
+        self.values.get()
     }
     /// Read the query as a `T`. The error does not say what the parser said,
     /// which may quote the client. To see it, parse the query of

@@ -382,12 +382,13 @@ impl Reply {
             // It stands in for this reply, and varies by all that this one does.
             Some(ContentCoding::Br) | None => {
                 let refusal = crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE);
-                return self
+                let refusal = self
                     .response
                     .header_fields()
                     .filter(|(name, _)| name.eq_ignore_ascii_case(b"vary"))
-                    .fold(refusal, |refusal, (_, value)| refusal.header("vary", value))
-                    .into();
+                    .fold(refusal, |refusal, (_, value)| refusal.header("vary", value));
+                self.replace(refusal);
+                return self;
             }
         };
         let coding = match setup {

@@ -1,13 +1,20 @@
-use super::{Params, Reply, Request, Threads, cors, sync};
-use crate::{BodyLimit, Response, events::Whose, router::Router};
+use super::{
+    Params, Reply, Request, Route, Routes, Threads, cors,
+    routes::{Chain, Handler, Layers},
+    sync,
+};
+use crate::{BodyLimit, Response};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-type Handler = Arc<dyn Fn(Request, sync::Leave, Whose) -> Task<Reply> + Send + Sync>;
-type Layer = Arc<dyn Fn(Request, Next) -> Task<Reply> + Send + Sync>;
-/// The remainder of the middleware chain. The first registered layer runs first.
+/// The remainder of the middleware chain: the layers of the app, those of each set
+/// that the route is in from the outermost to the innermost, those of the route, and
+/// its handler. In each of these the first registered layer runs first.
+///
+/// It keeps layers that have run alive as well: what one of the app has captured until
+/// the last of the app has run, and what one of a set or the route has until this is gone.
 pub struct Next {
-    layers: std::vec::IntoIter<Layer>,
+    layers: Chain,
     handler: Handler,
     /// Of the route that was found, for every body on its way there.
     limit: Option<BodyLimit>,
@@ -42,7 +49,7 @@ impl Next {
             // handler is out of reach.
             req.body.refuse();
             let refused = Arc::downgrade(&upload);
-            self.handler = Arc::new(move |_, _, _| {
+            self.handler = Arc::new(move |_, _, _: &sync::Offload| {
                 let refused = std::sync::Weak::clone(&refused);
                 Box::pin(async move { Reply::too_large(refused) })
             });
@@ -58,10 +65,10 @@ impl Next {
                 let offload = self.offload.clone();
                 (layer(req, self), offload)
             }
-            None => (
-                (self.handler)(req, self.leave, self.offload.whose.clone()),
-                self.offload,
-            ),
+            None => {
+                let task = (self.handler)(req, self.leave, &self.offload);
+                (task, self.offload)
+            }
         };
         async move {
             let mut reply = task.await;
@@ -75,14 +82,12 @@ impl Next {
         }
     }
 }
-pub(super) struct RouteEntry {
-    pub(super) limit: BodyLimit,
-    pub(super) handler: Handler,
-}
+/// An application: [`Routes`], with the settings and layers for all of its requests.
+/// A server or [`call`](Self::call) runs it.
 #[derive(Default)]
 pub struct App {
-    pub(super) routes: Router<RouteEntry>,
-    pub(super) layers: Vec<Layer>,
+    /// Its layers are those of the app, which see the misses as well.
+    pub(super) routes: Routes,
     cors: bool,
     #[cfg(feature = "tokio")]
     pub(super) needs_tokio_time: bool,
@@ -99,21 +104,44 @@ impl App {
     /// cannot be sent. An app called by another one has them on the replies it
     /// returns, unless a header was invalid. What the server puts in place of one
     /// that cannot be sent goes by the app that is served.
+    ///
+    /// No layer sees a preflight that is answered here, not even one of the app.
     pub fn permissive_cors(&mut self) {
         self.cors = true;
     }
+    /// Add a layer around everything that this app answers, except for a preflight of
+    /// [`permissive_cors`](Self::permissive_cors), whatever was registered
+    /// before it. It passes the request on with [`Next::run`], or answers itself. The
+    /// first one registered runs first, which is the outermost.
+    ///
+    /// The layers of the app also see the requests that no route gets: those with an
+    /// unknown path (404), without a route for their method (405), with a
+    /// `content-encoding` (415) or an unknown expectation (417). So this is the place for a
+    /// log, for metrics, or for a check that is to come before all of these answers. For
+    /// some of the routes alone there are [`Routes::layer`] and [`Route::layer`], which
+    /// see none of them.
+    ///
+    /// ```
+    /// use straumr_server::web::App;
+    ///
+    /// let mut app = App::default();
+    /// app.layer(|req, next| async move {
+    ///     let method = req.head.view().method_str().to_owned();
+    ///     let reply = next.run(req).await;
+    ///     println!("{method} {}", reply.response().status());
+    ///     reply
+    /// });
+    /// ```
     pub fn layer<F>(&mut self, layer: impl Fn(Request, Next) -> F + Send + Sync + 'static)
     where
         F: Future<Output: Into<Reply>> + Send + 'static,
     {
-        self.layers.push(Arc::new(move |req, next| {
-            let layer = layer(req, next);
-            Box::pin(async move { layer.await.into() })
-        }));
+        self.routes.layer(layer);
     }
     /// Register a method and raw path with optional :param and final *rest.
     /// Capture shared state in the closure. A duplicate route shape is a
-    /// configuration error.
+    /// configuration error. [`Router`](crate::router::Router) says which route
+    /// a request gets. The one that this returns takes layers of its own.
     ///
     /// Neither the handler nor a layer on the way to it gets more than `limit`
     /// decoded bytes of a body. That holds for one that a layer has put in the
@@ -144,12 +172,11 @@ impl App {
         path: &str,
         limit: BodyLimit,
         handler: impl Fn(Request) -> F + Send + Sync + 'static,
-    ) where
+    ) -> &mut Route
+    where
         F: Future<Output: Into<Reply>> + Send + 'static,
     {
-        if let Err(error) = self.try_route(method, path, limit, handler) {
-            panic!("{error}");
-        }
+        self.routes.route(method, path, limit, handler)
     }
 
     /// Like [`route`](Self::route), returning the registration error on failure.
@@ -159,21 +186,33 @@ impl App {
         path: &str,
         limit: BodyLimit,
         handler: impl Fn(Request) -> F + Send + Sync + 'static,
-    ) -> Result<(), crate::router::RouteError>
+    ) -> Result<&mut Route, crate::router::RouteError>
     where
         F: Future<Output: Into<Reply>> + Send + 'static,
     {
-        self.routes.try_insert(
-            method,
-            path,
-            RouteEntry {
-                limit,
-                handler: Arc::new(move |req, _, _| {
-                    let handler = handler(req);
-                    Box::pin(async move { handler.await.into() })
-                }),
-            },
-        )
+        self.routes.try_route(method, path, limit, handler)
+    }
+    /// Add a set of routes below `prefix`, a path that can have `:name` captures, which
+    /// the handlers and layers of the set read as their own. The route `/` of the set
+    /// is then the prefix itself, without a slash at the end, and any other has its path
+    /// behind the prefix. The prefix `/` adds the routes as they are.
+    ///
+    /// # Panics
+    /// Panics where [`try_mount`](Self::try_mount) fails.
+    #[track_caller]
+    pub fn mount(&mut self, prefix: &str, routes: Routes) {
+        self.routes.mount(prefix, routes);
+    }
+    /// Like [`mount`](Self::mount), returning the error on failure: for a prefix that
+    /// is no path, ends with a slash or has a `*rest`, and for a route that is
+    /// here already or has a capture of the same name as the prefix. Nothing
+    /// was added then.
+    pub fn try_mount(
+        &mut self,
+        prefix: &str,
+        routes: Routes,
+    ) -> Result<(), crate::router::MountError> {
+        self.routes.try_mount(prefix, routes)
     }
     /// Invoke the same application stack without HTTP serialization.
     ///
@@ -189,6 +228,10 @@ impl App {
     /// Called from a handler of another app, this still counts against
     /// [`max_workers`](Self::max_workers) here. A synchronous one can lend its
     /// own thread instead, with [`call_blocking`](Self::call_blocking).
+    ///
+    /// The [`values`](Request::values) of a request go along, while its captures are
+    /// replaced by those of the route here, or taken away if there is none. So whoever
+    /// passes a request on to another app vouches for what is attached to it.
     pub fn call(&self, req: Request) -> impl Future<Output = Reply> + Send {
         self.serve(req, sync::Leave::default())
     }
@@ -213,24 +256,24 @@ impl App {
                 Err(task) => task.await,
             };
         }
-        let (handler, limit): (Handler, _) =
+        let (handler, limit, layers): (Handler, _, _) =
             match refusal.map_or_else(|| self.dispatch(&mut req), |r| Err(Box::new(r))) {
-                Ok((handler, limit)) => (handler, Some(limit)),
+                Ok((handler, limit, layers)) => (handler, Some(limit), Some(layers)),
                 Err(response) => {
                     // A nested call may still carry the outer route's captures.
                     req.params = Params::default();
                     // Logging and request taps also see misses. No layer may
                     // demand an upload we refused at its head.
                     req.body.refuse();
-                    let miss = move |_, _, _| -> Task<Reply> {
+                    let miss = move |_, _, _: &sync::Offload| -> Task<Reply> {
                         let response = (*response).clone();
                         Box::pin(async move { response.into() })
                     };
-                    (Arc::new(miss), None)
+                    (Arc::new(miss), None, None)
                 }
             };
         let next = Next {
-            layers: self.layers.clone().into_iter(),
+            layers: Chain::new(self.routes.layers.clone(), layers),
             handler,
             limit,
             leave,
@@ -262,16 +305,20 @@ impl App {
         }
         reply
     }
-    fn dispatch(&self, req: &mut Request) -> Result<(Handler, BodyLimit), Box<Response>> {
+    fn dispatch(&self, req: &mut Request) -> Result<(Handler, BodyLimit, Layers), Box<Response>> {
         let head = req.head.view();
         if head.header("content-encoding").is_some() {
             return Err(Box::new(Response::new(
                 crate::FinalStatus::UNSUPPORTED_MEDIA_TYPE,
             )));
         }
-        let matched = self.routes.resolve(&head).map_err(Box::new)?;
-        let RouteEntry { limit, handler } = matched.value;
+        let matched = self.routes.table.resolve(&head).map_err(Box::new)?;
+        let Route {
+            limit,
+            layers,
+            handler,
+        } = matched.value;
         req.params = Params::from_captures(matched.params);
-        Ok((std::sync::Arc::clone(handler), *limit))
+        Ok((Arc::clone(handler), *limit, layers.clone()))
     }
 }

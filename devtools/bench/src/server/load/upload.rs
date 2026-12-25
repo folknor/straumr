@@ -110,27 +110,35 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let (at, limit) = (Method::POST, BodyLimit(2 * MAX_SIZE));
     let seen = Arc::clone(&tally);
     match route.as_str() {
-        "read" => app.route(at, "/", limit, move |req| {
-            seen.handled.add();
-            read(req)
-        }),
-        "read-sync" => app.sync_route(at, "/", limit, &parallel, move |req| {
-            let _inside = seen.placed.enter();
-            seen.handled.add();
-            let reply = read_sync(req);
-            hold();
-            reply
-        }),
-        "collected" => app.collected_route(at, "/", limit, &parallel, move |_, body| {
-            let _inside = seen.placed.enter();
-            seen.handled.add();
-            hold();
-            count(body.len())
-        }),
-        _ => app.route(at, "/", limit, move |req| {
-            seen.handled.add();
-            form(req)
-        }),
+        "read" => {
+            app.route(at, "/", limit, move |req| {
+                seen.handled.add();
+                read(req)
+            });
+        }
+        "read-sync" => {
+            app.sync_route(at, "/", limit, &parallel, move |req| {
+                let _inside = seen.placed.enter();
+                seen.handled.add();
+                let reply = read_sync(req);
+                hold();
+                reply
+            });
+        }
+        "collected" => {
+            app.collected_route(at, "/", limit, &parallel, move |_, body| {
+                let _inside = seen.placed.enter();
+                seen.handled.add();
+                hold();
+                count(body.len())
+            });
+        }
+        _ => {
+            app.route(at, "/", limit, move |req| {
+                seen.handled.add();
+                form(req)
+            });
+        }
     }
 
     let shape = Shape::post(size(bytes)?, framing == "sized", route == "multipart");

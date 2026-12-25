@@ -2,10 +2,12 @@
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker, and what is nested in one stays there.
 use super::{
-    App, Body, Concurrency, ContextInfo, Next, NoPlace, Reader, Reply, Request, Task, Whose,
+    App, Body, Concurrency, ContextInfo, Next, NoPlace, Reader, Reply, Request, Route, Routes,
+    Task, Whose,
     concurrency::{Held, Stake},
     drive::BLOCK,
     filter::{self, BodySink, Chain},
+    routes::Layer,
 };
 use crate::{
     BodyLimit, Phase, Response,
@@ -44,8 +46,8 @@ use std::{
 /// on a connection for one.
 pub(crate) struct Workers {
     used: AtomicUsize,
-    // Routes and layers capture this Arc at registration, before max_workers
-    // may be set. Relaxed suffices for the scalar. Only used tracks permits.
+    // Work that outlives its call holds this Arc, also while max_workers sets it.
+    // Relaxed suffices for the scalar. Only used tracks permits.
     limit: AtomicUsize,
 }
 impl Default for Workers {
@@ -683,6 +685,135 @@ impl SyncNext {
     }
 }
 
+/// A synchronous layer runs under the workers of the app that serves the request, as
+/// the synchronous routes below do.
+pub(super) fn layer<R: Into<Reply>>(
+    layer: impl Fn(Request, SyncNext) -> R + Send + Sync + 'static,
+) -> Layer {
+    let layer = Arc::new(layer);
+    Arc::new(move |req, next| {
+        let layer = Arc::clone(&layer);
+        let (leave, whose) = (next.leave, next.offload.whose.clone());
+        let workers = Arc::clone(&next.offload.workers);
+        Box::pin(workers.run(req, leave, whose, move |req| {
+            layer(req, SyncNext(next)).into()
+        }))
+    })
+}
+impl Routes {
+    /// See [`App::blocking_route`].
+    ///
+    /// # Panics
+    /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
+    #[track_caller]
+    pub fn blocking_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        handler: impl Fn(Request) -> R + Send + Sync + 'static,
+    ) -> &mut Route {
+        let handler = Arc::new(handler);
+        self.synchronous(method, path, limit, move |workers, req, leave, whose| {
+            let handler = Arc::clone(&handler);
+            workers.run(req, leave, whose, move |req| handler(req).into())
+        })
+    }
+    /// See [`App::sync_route`].
+    ///
+    /// # Panics
+    /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
+    #[track_caller]
+    pub fn sync_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        parallel: &Concurrency,
+        handler: impl Fn(Request) -> R + Send + Sync + 'static,
+    ) -> &mut Route {
+        let (parallel, handler) = (parallel.clone(), Arc::new(handler));
+        self.synchronous(
+            method,
+            path,
+            limit,
+            move |workers, mut req, leave, whose| {
+                let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
+                async move {
+                    let held = match admitted_with(&parallel, &mut req.body, &whose).await {
+                        Ok(held) => held,
+                        Err(busy) => return busy.into(),
+                    };
+                    let job = move |req| {
+                        let _held = held;
+                        handler(req).into()
+                    };
+                    workers.run(req, leave, whose, job).await
+                }
+            },
+        )
+    }
+    /// See [`App::collected_route`].
+    ///
+    /// # Panics
+    /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
+    #[track_caller]
+    pub fn collected_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        parallel: &Concurrency,
+        handler: impl Fn(Request, Vec<u8>) -> R + Send + Sync + 'static,
+    ) -> &mut Route {
+        let (parallel, handler) = (parallel.clone(), Arc::new(handler));
+        self.synchronous(
+            method,
+            path,
+            limit,
+            move |workers, mut req, leave, whose| {
+                let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
+                async move {
+                    let Some(seat) = parallel.seat() else {
+                        return unavailable();
+                    };
+                    let data = match req.body.receive(leave.holds()).await {
+                        Ok(data) => data,
+                        Err(error) => return error.into(),
+                    };
+                    let held = match admitted(&parallel, Stake::Whole(seat), &whose).await {
+                        Ok(held) => held,
+                        Err(busy) => return busy.into(),
+                    };
+                    let job = move |req| {
+                        let _held = held;
+                        handler(req, data).into()
+                    };
+                    workers.run(req, leave, whose, job).await
+                }
+            },
+        )
+    }
+    #[track_caller]
+    fn synchronous<F: Future<Output = Reply> + Send + 'static>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        call: impl Fn(Arc<Workers>, Request, Leave, Whose) -> F + Send + Sync + 'static,
+    ) -> &mut Route {
+        let handler = Arc::new(move |req, leave, offload: &Offload| -> Task<Reply> {
+            let workers = Arc::clone(&offload.workers);
+            Box::pin(call(workers, req, leave, offload.whose.clone()))
+        });
+        let route = Route::new(limit, handler);
+        match self.table.try_insert(method, path, route) {
+            Ok(route) => route,
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 impl App {
     /// A route with a plain, blocking handler. It returns a [`Response`], a
     /// [`Reply`], or a [`Result`] of either with an [`io::Error`] or a
@@ -714,30 +845,8 @@ impl App {
         path: &str,
         limit: BodyLimit,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
-    ) {
-        let handler = Arc::new(handler);
-        self.synchronous(method, path, limit, move |workers, req, leave, whose| {
-            let handler = Arc::clone(&handler);
-            workers.run(req, leave, whose, move |req| handler(req).into())
-        });
-    }
-    #[track_caller]
-    fn synchronous<F: Future<Output = Reply> + Send + 'static>(
-        &mut self,
-        method: crate::Method,
-        path: &str,
-        limit: BodyLimit,
-        call: impl Fn(Arc<Workers>, Request, Leave, Whose) -> F + Send + Sync + 'static,
-    ) {
-        let workers = Arc::clone(&self.workers);
-        let handler = move |req, leave, whose| -> Task<Reply> {
-            Box::pin(call(Arc::clone(&workers), req, leave, whose))
-        };
-        let handler = Arc::new(handler);
-        let entry = super::app::RouteEntry { limit, handler };
-        if let Err(error) = self.routes.try_insert(method, path, entry) {
-            panic!("{error}");
-        }
+    ) -> &mut Route {
+        self.routes.blocking_route(method, path, limit, handler)
     }
     /// A [`blocking_route`](Self::blocking_route) under a [`Concurrency`] limit,
     /// on any driver. Routes given the same one share its places. A call that
@@ -774,27 +883,9 @@ impl App {
         limit: BodyLimit,
         parallel: &Concurrency,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
-    ) {
-        let (parallel, handler) = (parallel.clone(), Arc::new(handler));
-        self.synchronous(
-            method,
-            path,
-            limit,
-            move |workers, mut req, leave, whose| {
-                let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
-                async move {
-                    let held = match admitted_with(&parallel, &mut req.body, &whose).await {
-                        Ok(held) => held,
-                        Err(busy) => return busy.into(),
-                    };
-                    let job = move |req| {
-                        let _held = held;
-                        handler(req).into()
-                    };
-                    workers.run(req, leave, whose, job).await
-                }
-            },
-        );
+    ) -> &mut Route {
+        self.routes
+            .sync_route(method, path, limit, parallel, handler)
     }
     /// A [`sync_route`](Self::sync_route) whose upload is received before the
     /// call waits for its place, so no client holds one by being slow. The
@@ -838,37 +929,12 @@ impl App {
         limit: BodyLimit,
         parallel: &Concurrency,
         handler: impl Fn(Request, Vec<u8>) -> R + Send + Sync + 'static,
-    ) {
-        let (parallel, handler) = (parallel.clone(), Arc::new(handler));
-        self.synchronous(
-            method,
-            path,
-            limit,
-            move |workers, mut req, leave, whose| {
-                let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
-                async move {
-                    let Some(seat) = parallel.seat() else {
-                        return unavailable();
-                    };
-                    let data = match req.body.receive(leave.holds()).await {
-                        Ok(data) => data,
-                        Err(error) => return error.into(),
-                    };
-                    let held = match admitted(&parallel, Stake::Whole(seat), &whose).await {
-                        Ok(held) => held,
-                        Err(busy) => return busy.into(),
-                    };
-                    let job = move |req| {
-                        let _held = held;
-                        handler(req, data).into()
-                    };
-                    workers.run(req, leave, whose, job).await
-                }
-            },
-        );
+    ) -> &mut Route {
+        self.routes
+            .collected_route(method, path, limit, parallel, handler)
     }
-    /// A layer written as a plain function. Call [`SyncNext::run`] for the
-    /// reply of the remaining chain, or return early without it.
+    /// A [`layer`](Self::layer) written as a plain function. Call [`SyncNext::run`] for
+    /// the reply of the remaining chain, or return early without it.
     ///
     /// ```
     /// use straumr_server::{Response, web::{App, headers}};
@@ -891,15 +957,7 @@ impl App {
         &mut self,
         layer: impl Fn(Request, SyncNext) -> R + Send + Sync + 'static,
     ) {
-        let workers = std::sync::Arc::<_>::clone(&self.workers);
-        let layer = Arc::new(layer);
-        self.layers.push(Arc::new(move |req, next| {
-            let (workers, layer) = (Arc::clone(&workers), Arc::clone(&layer));
-            let (leave, whose) = (next.leave, next.offload.whose.clone());
-            Box::pin(workers.run(req, leave, whose, move |req| {
-                layer(req, SyncNext(next)).into()
-            }))
-        }));
+        self.routes.sync_layer(layer);
     }
     /// Maximum concurrent offloaded synchronous handlers, layers and body
     /// sources for this app. On HTTP/2 all of them are. For HTTP/1.1 the

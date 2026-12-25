@@ -1,5 +1,5 @@
 use super::{
-    Threads, Upgraded, blocking,
+    NoValue, Threads, Upgraded, Values, blocking,
     chunks::Chunks,
     filter::{Awaited, BodyFilter, BodyReader, Chain, Destination, Filtered, Work, broken_off},
     sse, sync,
@@ -407,6 +407,8 @@ pub struct Reply {
     /// Boxed, since only a synchronous body has one.
     pub(super) offload: Option<Box<sync::Offload>>,
     pub(super) trailers: Option<Pending>,
+    /// Boxed, since few replies have any.
+    values: Option<Box<Values>>,
     /// Filters were put around a response that says nothing of a body. The
     /// length they announce does not tell what `GET` would be sent either.
     undeclared: bool,
@@ -460,6 +462,7 @@ impl Reply {
             trouble: None,
             offload: None,
             trailers: None,
+            values: None,
             undeclared: false,
         }
     }
@@ -571,6 +574,45 @@ impl Reply {
     pub fn timed_out(&self) -> bool {
         self.trouble.as_ref().is_some_and(|t| t.timed_out)
     }
+    /// Attach a value for the layers around this reply, in place of one of the same
+    /// type. The client never sees it.
+    ///
+    /// It tells of what was decided here and not of what is sent: it stays if the
+    /// answer to a failed upload or a 406 of [`App::compress`](super::App::compress)
+    /// takes the place of the response. A layer that makes another reply moves the
+    /// [`values_mut`](Self::values_mut) over.
+    ///
+    /// ```
+    /// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Reply}};
+    ///
+    /// struct Delta;
+    ///
+    /// let mut app = App::default();
+    /// app.sync_layer(|req, next| {
+    ///     let reply = next.run(req);
+    ///     let _delta = reply.value::<Delta>().is_ok();
+    ///     reply
+    /// });
+    /// app.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
+    ///     Reply::from(Response::new(FinalStatus::OK)).with_value(Delta)
+    /// });
+    /// ```
+    #[must_use]
+    pub fn with_value<T: Any + Send>(mut self, value: T) -> Self {
+        self.values_mut().insert(value);
+        self
+    }
+    /// The value of this type that the handler or an inner layer has attached.
+    pub fn value<T: Any + Send>(&self) -> Result<&T, NoValue> {
+        match &self.values {
+            Some(values) => values.get(),
+            None => Err(NoValue::of::<T>()),
+        }
+    }
+    /// All values that are attached.
+    pub fn values_mut(&mut self) -> &mut Values {
+        self.values.get_or_insert_default()
+    }
     /// How the upload of the request failed that the layer has passed on, as
     /// far as was known when the reply came. The
     /// application's own answer stands if it is a buffered error, and any other
@@ -627,10 +669,7 @@ impl Reply {
             kept = false;
         }
         if !kept {
-            self.response = Response::new(status);
-            self.body = ReplyBody::Buffered;
-            self.offload = None;
-            self.undeclared = false;
+            self.replace(Response::new(status));
             self.trouble().replaced = Some(Arc::downgrade(&upload));
         }
         self.trailers = None;
@@ -638,6 +677,15 @@ impl Reply {
         let response = std::mem::replace(&mut self.response, crate::invalid_response());
         self.response = response.close();
         self
+    }
+    /// Send this buffered response in its place. What is known of the request, its
+    /// trouble and the values, stays.
+    pub(super) fn replace(&mut self, response: Response) {
+        self.response = response;
+        self.body = ReplyBody::Buffered;
+        self.offload = None;
+        self.trailers = None;
+        self.undeclared = false;
     }
     pub(super) fn body(head: Response, len: Option<u64>, source: Source) -> Self {
         if head.status() == 101 {
