@@ -222,7 +222,11 @@ on, and answers that arrived before the end of the session count. What
 became of a call that was dropped is told by `take_dropped_changes`. An entry
 that can still get its answer stays there after that, and `close` fails with `Unsettled` as long as something is
 recorded that somebody has to know: a change not known to be made, an atomic upload that was
-neither published nor undone, or entries that were let go. The data of an upload has no
+neither published nor undone, or entries that were let go. The close of a file that was
+dropped while open for writing has an entry too, since a server may store the last of the
+data only then. It goes once the server has accepted the close: nobody asked for an answer,
+and the ordinary case must neither push out other entries nor make `close` fail. A file
+that is still held when `close` makes up its account is not in it. The data of an upload has no
 entry, since its checkpoint is the account, and neither have the temporary files of an atomic
 one, which `interrupted_upload` tells of. What is said of an atomic upload that is still to
 be cleaned up is provisional, and a refused rename can still turn out to be unknown.

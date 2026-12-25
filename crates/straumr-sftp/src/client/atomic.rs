@@ -129,7 +129,7 @@ impl<T: Transport> Client<T> {
         self.ask_step(AtomicStep::Remove, change, calls::remove(&path))
             .await?;
         self.set_phase(Phase::Removing);
-        self.settle_change().await
+        self.settle_changes().await
     }
 
     pub(crate) async fn upload_atomic<S: Source>(

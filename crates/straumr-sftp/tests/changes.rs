@@ -185,6 +185,17 @@ fn only(dropped: DroppedChanges) -> DroppedChange {
     change
 }
 
+/// Checks that these are `count` closes of files that were dropped too late for
+/// the server to be asked.
+fn assert_unsent_closes(dropped: DroppedChanges, count: usize) {
+    assert_eq!((dropped.uploads.len(), dropped.forgotten), (0, 0));
+    assert_eq!(dropped.changes.len(), count, "{:?}", dropped.changes);
+    for change in dropped.changes {
+        assert_eq!(change.change, Mutation::CloseFile { path: remote("/a") });
+        assert_eq!(change.outcome, Outcome::NotSent);
+    }
+}
+
 async fn stat(sftp: &mut Sftp) -> Result<()> {
     sftp.stat(remote("/s")).await.map(drop)
 }
@@ -223,6 +234,13 @@ fn a_change_says_what_is_known_when_the_session_ends_under_it() {
                     (act, result) => panic!("{op} {act:?}: {result:?}"),
                 }
                 assert!(matches!(stat(&mut sftp).await, Err(Error::Disconnected)));
+                // `perform` drops its file, and one that it opened.
+                let files = match (op, act) {
+                    (Op::Close, _) => 0,
+                    (Op::Open, Act::AnswerAndBreak) => 2,
+                    _ => 1,
+                };
+                assert_unsent_closes(sftp.take_dropped_changes(), files);
                 assert_eq!(sftp.take_dropped_changes(), DroppedChanges::default());
             }
         });
@@ -249,7 +267,8 @@ fn a_change_that_begins_too_late_leaves_no_trace() {
                 "{op}: {result:?}"
             );
             assert_eq!(stage.requests(), before);
-            assert_eq!(sftp.take_dropped_changes(), DroppedChanges::default());
+            let files = usize::from(op != Op::Close);
+            assert_unsent_closes(sftp.take_dropped_changes(), files);
         });
     }
 }
@@ -262,13 +281,26 @@ fn a_dropped_change_is_told_and_blamed_on_no_other_call() {
                 let (mut sftp, stage) = staged(act).await;
                 let file = open_for_writing(&mut sftp).await;
                 drop_at_request(&stage, perform(&mut sftp, op, file)).await;
-                let first = only(sftp.take_dropped_changes());
+                // The file went with the call, and its close is still to come.
+                let mut dropped = sftp.take_dropped_changes();
+                if op != Op::Close {
+                    let close = dropped.changes.pop().unwrap();
+                    assert_eq!(close.change, Mutation::CloseFile { path: remote("/a") });
+                    assert_eq!(close.outcome, Outcome::Unknown);
+                }
+                let first = only(dropped);
                 assert_eq!(first.change.operation(), op);
                 assert_eq!(first.outcome, Outcome::Unknown);
 
                 stage.go.notify_one();
                 let next = stat(&mut sftp).await;
-                let then = only(sftp.take_dropped_changes());
+                let mut dropped = sftp.take_dropped_changes();
+                if op != Op::Close && matches!(act, Act::HangUp) {
+                    let close = dropped.changes.pop().unwrap();
+                    assert_eq!(close.change.operation(), Op::Close);
+                    assert_eq!(close.outcome, Outcome::NotSent);
+                }
+                let then = only(dropped);
                 assert_eq!(then.id, first.id);
                 match act {
                     Act::Answer => assert_eq!(then.outcome, Outcome::Done),
@@ -469,11 +501,158 @@ fn an_outcome_survives_until_its_call_has_returned() {
                 outcomes.as_slice(),
                 [
                     (Op::Open, Outcome::Done),
-                    (Op::Close, Outcome::Refused { .. })
+                    (Op::Close, Outcome::Refused { .. }),
+                    // Of the other file.
+                    (Op::Close, Outcome::Unknown)
                 ]
             ),
             "{outcomes:?}"
         );
+    });
+}
+
+async fn open_named(sftp: &mut Sftp, path: &str) -> RemoteFile {
+    let none = Attrs::default();
+    let file = sftp.open(remote(path), OpenOptions::write(), &none).await;
+    file.unwrap()
+}
+
+/// Every file has its path for a handle, and `close` answers for it.
+async fn closing(mut close: impl FnMut(u32, &[u8]) -> Option<Vec<u8>> + Send + 'static) -> Sftp {
+    scripted_async(&[], move |r| {
+        let reply = match r.kind {
+            OPEN => Some(handle(r.id, r.field().0)),
+            CLOSE => close(r.id, r.field().0),
+            kind => Some(done(kind, r.id)),
+        };
+        async move { reply }
+    })
+    .await
+}
+
+fn closes(dropped: &DroppedChanges) -> Vec<(String, Outcome)> {
+    assert_eq!((dropped.uploads.len(), dropped.forgotten), (0, 0));
+    let told = |change: &DroppedChange| {
+        assert_eq!(change.change.operation(), Op::Close);
+        (change.change.path().to_string(), change.outcome.clone())
+    };
+    dropped.changes.iter().map(told).collect()
+}
+
+/// The closes go out together, so the answer to one is known while the server
+/// still owes that to another, and stays known if the call that waits for both
+/// is dropped or the session ends.
+#[test]
+fn closes_of_dropped_files_are_told_one_by_one() {
+    run(async {
+        for last in ["/fine", "/end"] {
+            let mut sftp = closing(|id, name| match name {
+                b"/late" => Some(Vec::new()),
+                b"/refused" => Some(status(id, StatusCode::Failure.as_raw())),
+                b"/end" => None,
+                _ => Some(status(id, 0)),
+            })
+            .await;
+            let mut files = Vec::new();
+            for path in ["/late", "/refused", last] {
+                files.push(open_named(&mut sftp, path).await);
+            }
+            drop(files);
+            let waiting = tokio::time::timeout(Duration::from_millis(50), stat(&mut sftp));
+            let ends = last == "/end";
+            match waiting.await {
+                Ok(result) => {
+                    assert!(
+                        ends && matches!(result, Err(Error::Closed(_))),
+                        "{result:?}"
+                    );
+                }
+                Err(_) => assert!(!ends, "the session has not ended"),
+            }
+            let mut known = closes(&sftp.take_dropped_changes());
+            if ends {
+                assert_eq!(known.pop(), Some((last.to_owned(), Outcome::Unknown)));
+            }
+            let [(late, Outcome::Unknown), (refused, Outcome::Refused { .. })] = &known[..] else {
+                panic!("{known:?}");
+            };
+            assert_eq!((late.as_str(), refused.as_str()), ("/late", "/refused"));
+            // Told once, but for one that can still get its answer.
+            let again = closes(&sftp.take_dropped_changes());
+            let open = [("/late".to_owned(), Outcome::Unknown)];
+            assert_eq!(again, if ends { &[][..] } else { &open[..] });
+        }
+    });
+}
+
+#[test]
+fn many_files_that_close_well_hide_no_refusal_and_are_no_failure() {
+    run(async {
+        for refuses in [true, false] {
+            let mut sftp = closing(move |id, name| {
+                let refused = refuses && name == b"/3";
+                let code = if refused {
+                    StatusCode::Failure
+                } else {
+                    StatusCode::Ok
+                };
+                Some(status(id, code.as_raw()))
+            })
+            .await;
+            let mut files = Vec::new();
+            for n in 0..2500 {
+                files.push(open_named(&mut sftp, &format!("/{n}")).await);
+            }
+            drop(files);
+            match sftp.close().await {
+                Ok(()) => assert!(!refuses),
+                Err(Error::Unsettled { dropped, source }) => {
+                    assert!(refuses && source.is_none(), "{source:?}");
+                    let known = closes(&dropped);
+                    assert!(
+                        matches!(&known[..], [(path, Outcome::Refused { .. })] if path == "/3"),
+                        "{known:?}"
+                    );
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    });
+}
+
+/// The other file is dropped after the close of the first was asked for, and its
+/// refusal is neither blamed on that nor lost with it.
+#[test]
+fn a_file_dropped_while_another_is_closed_is_told_by_itself() {
+    run(async {
+        for refused in ["/one", "/two"] {
+            let mut sftp = closing(move |id, name| {
+                let code = if name == refused.as_bytes() {
+                    StatusCode::Failure
+                } else {
+                    StatusCode::Ok
+                };
+                Some(status(id, code.as_raw()))
+            })
+            .await;
+            let one = open_named(&mut sftp, "/one").await;
+            let two = open_named(&mut sftp, "/two").await;
+            let closing = sftp.close_file(one);
+            drop(two);
+            let result = closing.await;
+            let known = closes(&sftp.take_dropped_changes());
+            if refused == "/one" {
+                assert_eq!(result.unwrap_err().status(), Some(StatusCode::Failure));
+                assert_eq!(known, []);
+            } else {
+                result.unwrap();
+                assert!(
+                    matches!(&known[..], [(path, Outcome::Refused { .. })] if path == "/two"),
+                    "{known:?}"
+                );
+            }
+            sftp.close().await.unwrap();
+        }
     });
 }
 

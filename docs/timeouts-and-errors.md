@@ -447,7 +447,10 @@ that retrying is safe.
   `DownloadCheckpoint` / `UploadCheckpoint` to resume transfers. On Tokio,
   dropping a future does not cancel an in-flight request: call
   `take_dropped_changes()` to inspect outcomes (`close()` returns
-  `Error::Unsettled` if dropped changes were not settled).
+  `Error::Unsettled` if dropped changes were not settled). A `RemoteFile` that
+  was open for writing and is dropped, rather than passed to `close_file`, is
+  closed by the next operation, and a refusal of that close is reported in the
+  same two places, with its path. It can mean that data was not stored.
 - **`straumr-proxy`:** `ProxyConnector` fails over to the next route only when a
   proxy never sent a byte (unreachable, dial failure, or silent before
   answering). Refused credentials are remembered until `clear_refusals()` so

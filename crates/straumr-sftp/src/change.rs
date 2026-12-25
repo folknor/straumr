@@ -5,12 +5,16 @@
 //! dropped at any await leaves it behind. Two kinds of change have no entry of
 //! interest here: the data of an upload, whose checkpoint is the account of it,
 //! and the steps of an atomic upload, which keeps its own.
+//!
+//! The close of a file that was dropped has an entry too, though no call asked
+//! for it. That goes as soon as there is nothing to tell: dropping files is
+//! ordinary, and those closed well must not crowd out what somebody waits for.
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::error::Op;
+use crate::error::{Op, Result};
 use crate::limits::MOST_KEPT;
 use crate::model::{Attrs, Handle, Mode, OpenOptions};
 use crate::proto::{Status, StatusCode};
@@ -176,7 +180,8 @@ impl fmt::Display for Mutation {
     }
 }
 
-/// What became of a change whose call was dropped.
+/// What became of a change whose call was dropped, or of the close of a file that
+/// was dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Outcome {
@@ -209,7 +214,7 @@ pub struct DroppedChange {
     /// Tells apart changes of one session that look the same. A later one has a
     /// higher number.
     pub id: u64,
-    /// What was asked for.
+    /// What was asked for. Dropping a file asks for [`Mutation::CloseFile`].
     pub change: Mutation,
     /// What became of it.
     pub outcome: Outcome,
@@ -281,9 +286,31 @@ pub(crate) enum Step {
     Remove,
 }
 
+/// A file that was dropped without `close_file`.
+#[derive(Debug)]
+pub(crate) struct DroppedFile {
+    pub(crate) handle: Handle,
+    pub(crate) path: RemotePath,
+    /// Whether it was open for writing.
+    pub(crate) writes: bool,
+}
+
+/// Where the files of a session go when they are dropped, on any thread.
+pub(crate) type DroppedFiles = Mutex<Vec<DroppedFile>>;
+
+/// Who asked for a change, and so whether anybody is told of it.
+#[derive(Debug, Clone, Copy)]
+enum Asker {
+    /// A call. If it is dropped and the change is `listed`, its end is told.
+    Call { listed: bool },
+    /// The drop of a file. If it was open for writing its close is told of,
+    /// until the server has accepted it.
+    DroppedFile { writes: bool },
+}
+
 #[derive(Debug)]
 pub(crate) enum State {
-    /// An explicit close that waits for its turn.
+    /// A close that waits for its turn.
     Queued(Handle),
     Waiting(Ticket<Answer>),
     Final(Fate),
@@ -293,8 +320,7 @@ pub(crate) enum State {
 pub(crate) struct Entry {
     id: u64,
     pub(crate) change: Mutation,
-    /// Whether anybody is told if the call is dropped.
-    pub(crate) listed: bool,
+    asker: Asker,
     pub(crate) step: Option<Step>,
     pub(crate) cell: Option<CreationCell>,
     pub(crate) state: State,
@@ -329,8 +355,22 @@ impl Entry {
         self.state = State::Final(fate);
     }
 
+    /// Whether `take_dropped_changes` tells of it, once its call is gone.
+    pub(crate) fn is_listed(&self) -> bool {
+        match self.asker {
+            Asker::Call { listed } => listed,
+            Asker::DroppedFile { writes } => {
+                writes && !matches!(self.state, State::Final(Fate::Done))
+            }
+        }
+    }
+
+    fn is_of_dropped_file(&self) -> bool {
+        matches!(self.asker, Asker::DroppedFile { .. })
+    }
+
     /// The next part of a write is asked for.
-    pub(crate) fn write_on(&mut self, upto: u64, ticket: Ticket<Answer>) {
+    fn write_on(&mut self, upto: u64, ticket: Ticket<Answer>) {
         if let Mutation::Write { submitted, .. } = &mut self.change {
             *submitted = upto;
         }
@@ -383,6 +423,9 @@ pub(crate) struct Changes {
     next: u64,
     /// Entries from here on belong to the running call.
     mark: u64,
+    /// All entries before this one are final.
+    settled: u64,
+    /// By number, in ascending order.
     entries: VecDeque<Entry>,
     uploads: VecDeque<(u64, InterruptedUpload)>,
     forgotten: u64,
@@ -398,7 +441,9 @@ impl Changes {
     /// The running call returns, and its caller learns the rest from that.
     pub(crate) fn delivered(&mut self) {
         let mark = self.mark;
-        self.entries.retain(|entry| entry.id < mark);
+        // A file can be dropped while a call runs that has nothing to do with it.
+        self.entries
+            .retain(|entry| entry.id < mark || entry.is_of_dropped_file());
         self.uploads.retain(|(id, _)| *id < mark);
     }
 
@@ -406,7 +451,7 @@ impl Changes {
     /// which still reads its own entries.
     fn sweep(&mut self) {
         self.entries
-            .retain(|entry| entry.listed || !entry.is_final());
+            .retain(|entry| entry.is_listed() || !entry.is_final());
         let ended = self.entries.iter().filter(|entry| entry.is_final()).count();
         for _ in MOST_KEPT..ended {
             let done = |entry: &Entry| entry.is_final() && entry.outcome() == Outcome::Done;
@@ -434,7 +479,7 @@ impl Changes {
         let changes = self
             .entries
             .iter()
-            .filter(|entry| entry.listed)
+            .filter(|entry| entry.is_listed())
             .map(Entry::told)
             .collect();
         self.entries.retain(|entry| !entry.is_final());
@@ -462,7 +507,7 @@ impl Changes {
         self.entries.push_back(Entry {
             id,
             change,
-            listed,
+            asker: Asker::Call { listed },
             step,
             cell,
             state,
@@ -470,36 +515,127 @@ impl Changes {
         id
     }
 
+    /// The close of a dropped file waits for its turn, or never gets one if the
+    /// session has ended.
+    pub(crate) fn file_dropped(&mut self, file: DroppedFile, usable: bool) {
+        let DroppedFile {
+            handle,
+            path,
+            writes,
+        } = file;
+        let state = if usable {
+            State::Queued(handle)
+        } else if writes {
+            State::Final(Fate::NotSent)
+        } else {
+            return;
+        };
+        let id = self.number();
+        self.entries.push_back(Entry {
+            id,
+            change: Mutation::CloseFile { path },
+            asker: Asker::DroppedFile { writes },
+            step: None,
+            cell: None,
+            state,
+        });
+    }
+
     pub(crate) fn upload_ended(&mut self, id: u64, upload: InterruptedUpload) {
         self.uploads.push_back((id, upload));
     }
 
-    pub(crate) fn get(&self, id: u64) -> Option<&Entry> {
-        self.entries.iter().find(|entry| entry.id == id)
-    }
-
-    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut Entry> {
-        self.entries.iter_mut().find(|entry| entry.id == id)
-    }
-
-    /// The one that waits for the server. Every call settles it before it asks
-    /// for a change of its own, so there is never another.
-    pub(crate) fn waiting(&mut self) -> Option<(Ticket<Answer>, &mut Entry)> {
+    fn position(&self, id: u64) -> Option<usize> {
         self.entries
-            .iter_mut()
-            .rev()
-            .find_map(|entry| match entry.state {
-                State::Waiting(ticket) => Some((ticket, entry)),
+            .binary_search_by_key(&id, |entry| entry.id)
+            .ok()
+    }
+
+    pub(crate) fn get(&self, id: u64) -> Option<&Entry> {
+        self.entries.get(self.position(id)?)
+    }
+
+    /// The change `id` has ended.
+    pub(crate) fn conclude(&mut self, id: u64, fate: Fate) {
+        let Some(at) = self.position(id) else { return };
+        let entry = &mut self.entries[at];
+        entry.conclude(fate);
+        if entry.is_of_dropped_file() && !entry.is_listed() {
+            self.entries.remove(at);
+        }
+    }
+
+    /// The next part of the write `id` is asked for.
+    pub(crate) fn write_on(&mut self, id: u64, upto: u64, ticket: Ticket<Answer>) {
+        if let Some(at) = self.position(id) {
+            self.entries[at].write_on(upto, ticket);
+            self.settled = self.settled.min(id);
+        }
+    }
+
+    /// The close `id` was sent, if it was still waiting for its turn.
+    pub(crate) fn send_one(
+        &mut self,
+        id: u64,
+        send: impl FnOnce(&Handle) -> Result<Ticket<Answer>>,
+    ) -> Result<()> {
+        if let Some(at) = self.position(id)
+            && let State::Queued(handle) = &self.entries[at].state
+        {
+            let ticket = send(handle)?;
+            self.entries[at].state = State::Waiting(ticket);
+        }
+        Ok(())
+    }
+
+    /// Where the first entry is that is not final. What has ended stays until it
+    /// is asked for, and is not looked through again each time.
+    fn first_open(&mut self) -> usize {
+        let settled = self.settled;
+        let mut at = self.entries.partition_point(|entry| entry.id < settled);
+        while self.entries.get(at).is_some_and(Entry::is_final) {
+            at += 1;
+        }
+        self.settled = self.entries.get(at).map_or(self.next, |entry| entry.id);
+        at
+    }
+
+    /// Those that wait for the server. Every call settles them before it asks
+    /// for a change of its own, so there is only ever more than one when closes
+    /// are made up for.
+    pub(crate) fn waiting(&mut self) -> impl Iterator<Item = (u64, Ticket<Answer>)> {
+        let at = self.first_open();
+        self.entries
+            .range(at..)
+            .filter_map(|entry| match entry.state {
+                State::Waiting(ticket) => Some((entry.id, ticket)),
                 _ => None,
             })
     }
 
-    /// The oldest close that waits for its turn, among those before `end`.
-    pub(crate) fn queued(&self, end: u64) -> Option<(u64, Handle)> {
-        self.entries.iter().find_map(|entry| match &entry.state {
-            State::Queued(handle) if entry.id < end => Some((entry.id, handle.clone())),
-            _ => None,
-        })
+    /// Send closes that wait for their turn, at most `most` and the oldest first:
+    /// those of dropped files, and those that calls before `end` asked for.
+    /// Returns how many.
+    pub(crate) fn send_queued(
+        &mut self,
+        end: u64,
+        most: usize,
+        mut send: impl FnMut(&Handle) -> Result<Ticket<Answer>>,
+    ) -> Result<usize> {
+        let at = self.first_open();
+        let mut sent = 0;
+        for entry in self.entries.range_mut(at..) {
+            if sent == most {
+                break;
+            }
+            if let State::Queued(handle) = &entry.state
+                && (entry.id < end || entry.is_of_dropped_file())
+            {
+                entry.state = State::Waiting(send(handle)?);
+                sent += 1;
+            }
+        }
+        Ok(sent)
     }
 
     /// Nothing more will be sent.
@@ -509,6 +645,9 @@ impl Changes {
                 entry.conclude(Fate::NotSent);
             }
         }
+        // Of a file that was only read there is nothing to tell.
+        self.entries
+            .retain(|entry| entry.is_listed() || !entry.is_of_dropped_file());
     }
 }
 
@@ -627,7 +766,7 @@ mod tests {
             let mut entry = Entry {
                 id: 0,
                 change,
-                listed: true,
+                asker: Asker::Call { listed: true },
                 step: None,
                 cell: None,
                 state: State::Final(Fate::Unknown),

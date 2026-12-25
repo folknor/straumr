@@ -96,7 +96,9 @@ go on in it.
 With `tokio`, dropping a future does not cancel an in-flight request. The next
 operation waits for the reply first, `take_dropped_changes` reports what became
 of dropped mutations, and `close` returns `Error::Unsettled` if any dropped
-change failed or was left unanswered. After dropping or timing out a
+change failed or was left unanswered. With either driver that includes the close
+of a `RemoteFile` that was open for writing and was dropped instead of passed to
+`close_file`. After dropping or timing out a
 `download_file`, await `tokio::local_file_at_rest` before touching the local
 file directly.
 

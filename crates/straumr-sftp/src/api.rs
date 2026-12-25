@@ -64,11 +64,18 @@ macro_rules! shared_methods {
         /// again as well, and says until then only what is known so far: see
         /// [`InterruptedUpload`](crate::InterruptedUpload).
         ///
+        /// Dropping a [`RemoteFile`](crate::RemoteFile) that was open for writing
+        /// asks for its close, which is here as
+        /// [`Mutation::CloseFile`](crate::Mutation::CloseFile) until the server has
+        /// accepted it. It is then gone rather than [`Outcome::Done`]: a number that
+        /// was here before and is not any more, with nothing forgotten, was closed.
+        ///
         /// The data of a dropped `upload_with` is not here, but in its
         /// checkpoint. An exclusive file that a dropped upload made is known to
         /// the checkpoint as well.
         ///
         /// [`Outcome::Unknown`]: $crate::Outcome::Unknown
+        /// [`Outcome::Done`]: $crate::Outcome::Done
         pub fn take_dropped_changes(&mut self) -> $crate::DroppedChanges {
             self.client.take_dropped_changes()
         }

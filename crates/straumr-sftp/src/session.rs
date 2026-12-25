@@ -404,6 +404,11 @@ impl Session {
         self.pending.len()
     }
 
+    /// Whether a reply is here that nobody has taken.
+    pub(crate) fn has_replies(&self) -> bool {
+        !self.replies.is_empty()
+    }
+
     /// Messages received so far. A driver can tell progress by it.
     pub fn completed(&self) -> u64 {
         self.completed

@@ -1006,6 +1006,42 @@ fn a_dropped_file_is_closed_before_the_next_operation() {
     sftp.remove_file(remote("/a")).unwrap();
 }
 
+/// Some servers store the last of the data only at the close, and report a full
+/// disk there. A file opened only to read has nothing to lose.
+#[test]
+fn a_refused_close_of_a_dropped_file_is_told_if_it_was_open_for_writing() {
+    use straumr_sftp::{Mutation, OpenOptions, Outcome};
+    for options in [
+        OpenOptions::read(),
+        OpenOptions::write(),
+        OpenOptions::read_write(),
+        OpenOptions::write().append(),
+    ] {
+        let mut sftp = answering(quick(), &[], |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                CLOSE => status(r.id, StatusCode::Failure.as_raw()),
+                kind => panic!("request {kind}"),
+            })
+        });
+        let file = sftp.open(remote("/a"), options, &Attrs::default()).unwrap();
+        drop(file);
+        match sftp.close() {
+            Ok(()) => assert_eq!(options, OpenOptions::read()),
+            Err(Error::Unsettled { dropped, source }) => {
+                assert_ne!(options, OpenOptions::read());
+                assert!(source.is_none(), "{source:?}");
+                let [change] = &dropped.changes[..] else {
+                    panic!("{dropped:?}");
+                };
+                assert_eq!(change.change, Mutation::CloseFile { path: remote("/a") });
+                assert!(matches!(change.outcome, Outcome::Refused { .. }));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 #[test]
 fn a_file_from_another_session_is_refused() {
     let server = || answering(quick(), &[], file(pattern(10), 10));

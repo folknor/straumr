@@ -6,7 +6,7 @@ use std::time::Duration;
 use straumr_time::Clock;
 
 use crate::RemotePath;
-use crate::change::{Creation, CreationCell};
+use crate::change::{Creation, CreationCell, DroppedFile, DroppedFiles};
 use crate::error::{Error, Result, Setting, SettingFault};
 use crate::limits::{DEFAULT_CHUNK, DEFAULT_MAX_ENTRIES, DEFAULT_WINDOW, MAX_TIMEOUT};
 use crate::model::{Attrs, Handle, Mode, OpenOptions, RemoteName};
@@ -507,14 +507,18 @@ pub struct DirEntry {
 
 /// An open remote file. It belongs to the session that opened it.
 ///
-/// Use `close_file` to receive the server's close status. Dropping the file
-/// schedules a best-effort close on the owning session's next operation, and
-/// nobody learns how that ends.
+/// Use `close_file` to receive the server's close status. A file that is dropped
+/// is closed by the next operation of its session that asks the server something,
+/// or by the session's `close`. If it was open for writing and the server refuses
+/// to close it, or the session ends before, `take_dropped_changes` tells of it,
+/// or else `close` fails with [`Error::Unsettled`]: some servers store the last of
+/// the data only then. A file that is still held when the session closes is not
+/// in that account.
 #[derive(Debug)]
 #[must_use = "dropping this file schedules it for cleanup"]
 pub struct RemoteFile {
     pub(crate) handle: Handle,
-    pub(crate) dropped_files: Option<std::sync::Weak<std::sync::Mutex<Vec<Handle>>>>,
+    pub(crate) dropped_files: Option<std::sync::Weak<DroppedFiles>>,
     pub(crate) path: RemotePath,
     pub(crate) options: OpenOptions,
 }
@@ -529,7 +533,11 @@ impl Drop for RemoteFile {
             queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(self.handle.clone());
+                .push(DroppedFile {
+                    handle: self.handle.clone(),
+                    path: self.path.clone(),
+                    writes: self.options.writes(),
+                });
         }
     }
 }

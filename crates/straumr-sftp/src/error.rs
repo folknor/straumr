@@ -861,9 +861,9 @@ pub enum Error {
         /// What the rest failed on.
         source: Box<Error>,
     },
-    /// The session was closed, and calls had been dropped before whose changes
-    /// nobody has asked about, not all of them known to be made. See
-    /// `Sftp::take_dropped_changes`.
+    /// The session was closed, and calls, or files open for writing, had been
+    /// dropped before. Nobody has asked what became of their changes, and not all
+    /// of those are known to be made. See `Sftp::take_dropped_changes`.
     Unsettled {
         /// All that nobody has asked about.
         dropped: DroppedChanges,

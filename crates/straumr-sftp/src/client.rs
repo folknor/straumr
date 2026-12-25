@@ -24,12 +24,12 @@ use std::time::{Duration, Instant};
 use straumr_time::Deadline;
 
 use crate::change::{
-    Changes, CreationCell, DroppedChanges, Fate, Mutation, State, Step as AtomicStep,
+    Changes, CreationCell, DroppedChanges, DroppedFiles, Fate, Mutation, State, Step as AtomicStep,
 };
 use crate::error::{
     Capability, Change, Error, Failure, Fault, Limit, LocalOp, Op, Res, Result, Timeout, Violation,
 };
-use crate::limits::{CLOSE_RESERVE, OVERHEAD, UNSTATED_LIMIT};
+use crate::limits::{MAX_OUTSTANDING, OVERHEAD, UNSTATED_LIMIT};
 use crate::login::Verdict;
 use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, StatVfs};
 use crate::process::ProcessFailure;
@@ -50,10 +50,10 @@ pub(crate) struct Client<T> {
     pub(crate) transport: T,
     options: SessionOptions,
     limits: Limits,
-    dropped_files: Arc<Mutex<Vec<Handle>>>,
+    dropped_files: Arc<DroppedFiles>,
     /// Handles opened by an operation for its own use.
     transient: Vec<Handle>,
-    /// The changes asked for, those of dropped calls included.
+    /// The changes asked for, those of dropped calls and files included.
     changes: Changes,
     atomic: Option<Atomic>,
     interrupted: Option<InterruptedUpload>,
@@ -209,6 +209,8 @@ impl<T: Transport> Client<T> {
 
     /// A public call begins.
     pub(crate) fn begin(&mut self) {
+        // First, so that they are closed before what this call asks for.
+        self.adopt_dropped_files();
         self.changes.begin();
         // It can have ended since the last call.
         self.notice_end();
@@ -233,6 +235,7 @@ impl<T: Transport> Client<T> {
 
     pub(crate) fn take_dropped_changes(&mut self) -> DroppedChanges {
         self.apply();
+        self.adopt_dropped_files();
         let mut dropped = self.changes.take();
         if let Some(atomic) = &self.atomic {
             dropped.uploads.push(atomic.record());
@@ -403,9 +406,12 @@ impl<T: Transport> Client<T> {
         self.apply();
         self.transport.stop_output(&mut self.session);
         self.session.end();
-        if let Some((ticket, _)) = self.changes.waiting() {
+        loop {
+            let Some((id, ticket)) = self.changes.waiting().next() else {
+                break;
+            };
             let sent = self.session.was_sent(ticket);
-            self.conclude(if sent { Fate::Unknown } else { Fate::NotSent });
+            self.conclude(id, if sent { Fate::Unknown } else { Fate::NotSent });
         }
         self.changes.end_queued();
         self.leave_temporary();
@@ -442,37 +448,53 @@ impl<T: Transport> Client<T> {
 
     // Changes.
 
-    /// Take in the reply to the change that waits, if it is here. Nothing else
-    /// takes that reply.
+    /// Take in the replies to changes that wait, as far as they are here, in
+    /// whatever order they came. Nothing else takes those replies.
     fn apply(&mut self) {
-        let Some((ticket, _)) = self.changes.waiting() else {
-            return;
-        };
-        let Some(reply) = self.session.take_reply(ticket) else {
-            return;
-        };
-        let fate = match reply {
-            Ok(answer) => {
-                if let Answer::Handle(handle) = answer {
-                    // Whoever wants it takes it from there. Without anybody it
-                    // is closed.
-                    self.transient.push(handle);
+        while self.session.has_replies() {
+            let session = &mut self.session;
+            let answered = self
+                .changes
+                .waiting()
+                .find_map(|(id, ticket)| Some((id, session.take_reply(ticket)?)));
+            let Some((id, reply)) = answered else {
+                return;
+            };
+            let fate = match reply {
+                Ok(answer) => {
+                    if let Answer::Handle(handle) = answer {
+                        // Whoever wants it takes it from there. Without anybody it
+                        // is closed.
+                        self.transient.push(handle);
+                    }
+                    Fate::Done
                 }
-                Fate::Done
-            }
-            Err(status) => status.into(),
-        };
-        self.conclude(fate);
+                Err(status) => status.into(),
+            };
+            self.conclude(id, fate);
+        }
     }
 
-    /// The change that waits has ended.
-    fn conclude(&mut self, fate: Fate) {
-        let step = self.changes.waiting().and_then(|(_, entry)| entry.step);
+    /// A change that waited has ended.
+    fn conclude(&mut self, id: u64, fate: Fate) {
+        let step = self.changes.get(id).and_then(|entry| entry.step);
         if let Some(step) = step {
             self.move_on(step, &fate);
         }
-        if let Some((_, entry)) = self.changes.waiting() {
-            entry.conclude(fate);
+        self.changes.conclude(id, fate);
+    }
+
+    /// Enter the closes of files that were dropped since this was last done.
+    fn adopt_dropped_files(&mut self) {
+        let dropped = std::mem::take(
+            &mut *self
+                .dropped_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let usable = self.is_usable();
+        for file in dropped {
+            self.changes.file_dropped(file, usable);
         }
     }
 
@@ -502,7 +524,7 @@ impl<T: Transport> Client<T> {
             match &entry.state {
                 State::Final(Fate::Done) => return Ok(Ok(())),
                 State::Final(fate @ Fate::Refused(..)) => return Ok(Err(fate.clone())),
-                State::Final(Fate::Unknown) if entry.listed => {
+                State::Final(Fate::Unknown) if entry.is_listed() => {
                     let change = entry.change.clone();
                     let fault = match fault {
                         Some(fault) => fault,
@@ -693,7 +715,8 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    /// As [`Client::settle`], without the explicit closes from `end` on.
+    /// As [`Client::settle`], without the closes that calls from `end` on asked
+    /// for.
     ///
     /// This can itself be dropped and started again: the state is updated in
     /// the same poll that takes a reply.
@@ -701,32 +724,27 @@ impl<T: Transport> Client<T> {
         if !self.is_usable() {
             return Err(self.ended().await);
         }
-        self.settle_change().await?;
+        // Before `release`, which gives up on every request without an answer.
+        self.settle_changes().await?;
         if let Err(error) = self.release() {
             return Err(self.fail(error).await);
         }
         self.remove_temporary().await?;
+        while self.session.outstanding() > 0 {
+            self.step().await?;
+        }
+        // Together, or each file would cost a round trip. A round starts with no
+        // request open, so as many fit as a session takes.
         loop {
-            while self.session.outstanding() > 0 {
-                self.step().await?;
-            }
-            {
-                let mut dropped = self
-                    .dropped_files
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for _ in 0..CLOSE_RESERVE {
-                    let Some(handle) = dropped.pop() else { break };
-                    self.session.close_abandoned(&handle)?;
-                }
-            }
-            if self.session.outstanding() == 0 {
+            self.adopt_dropped_files();
+            let session = &mut self.session;
+            let sent = self.changes.send_queued(end, MAX_OUTSTANDING, |handle| {
+                session.request(calls::close(handle).erase())
+            })?;
+            if sent == 0 {
                 break;
             }
-        }
-        while let Some((id, handle)) = self.changes.queued(end) {
-            self.admit_close(id, &handle).await?;
-            self.settle_change().await?;
+            self.settle_changes().await?;
         }
         // All is answered, but nothing can be asked any more.
         self.notice_end();
@@ -736,24 +754,15 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    /// Wait until the change that a dropped call asked for has its answer.
-    async fn settle_change(&mut self) -> Res<()> {
+    /// Wait until every change that was asked for has its answer.
+    async fn settle_changes(&mut self) -> Res<()> {
         loop {
             self.apply();
-            if self.changes.waiting().is_none() {
+            if self.changes.waiting().next().is_none() {
                 return Ok(());
             }
             self.step().await?;
         }
-    }
-
-    /// Queue an explicit close whose turn has come.
-    async fn admit_close(&mut self, id: u64, handle: &Handle) -> Res<()> {
-        let ticket = self.admit(calls::close(handle).erase()).await?;
-        if let Some(entry) = self.changes.get_mut(id) {
-            entry.state = State::Waiting(ticket);
-        }
-        Ok(())
     }
 
     /// Abandon all requests and close all transient handles.
@@ -1143,10 +1152,10 @@ impl<T: Transport> Client<T> {
             .await?;
         self.check_deadline().await?;
         let id = id?;
-        // It is the only one left, since all before it are settled.
-        if let Some((id, handle)) = self.changes.queued(u64::MAX) {
-            self.admit_close(id, &handle).await?;
-        }
+        // Others can be queued behind it by now, of files dropped meanwhile.
+        let session = &mut self.session;
+        self.changes
+            .send_one(id, |handle| session.request(calls::close(handle).erase()))?;
         self.accepted(id).await
     }
 
@@ -1228,9 +1237,7 @@ impl<T: Transport> Client<T> {
         let submitted = confirmed + chunk.len() as u64;
         let id = if let Some(id) = *entry {
             let ticket = self.admit(request.erase()).await?;
-            if let Some(entry) = self.changes.get_mut(id) {
-                entry.write_on(submitted, ticket);
-            }
+            self.changes.write_on(id, submitted, ticket);
             id
         } else {
             let change = Mutation::Write {
