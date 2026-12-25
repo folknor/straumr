@@ -10,7 +10,7 @@ use straumr_time::over;
 use crate::{
     close::CloseCode,
     conn::{Connection, Drain, GiveUp, Polled, State},
-    error::{Error, WsError},
+    error::{Error, WsError, is_timeout},
     keepalive::Millis,
     message::Message,
     tuning::SEARCH_READ,
@@ -96,6 +96,18 @@ pub(crate) enum ReadFeedback {
     Yielded,
     #[cfg(any(feature = "tokio", test))]
     Skipped,
+}
+
+impl ReadFeedback {
+    /// What a read of a blocking stream came to.
+    pub(crate) fn of(read: io::Result<usize>) -> Self {
+        match read {
+            Ok(0) => Self::Eof,
+            Ok(n) => Self::Bytes(n),
+            Err(e) if is_timeout(&e) => Self::Timeout(e),
+            Err(e) => Self::Failed(e),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -204,6 +216,8 @@ pub(crate) struct Driver {
     /// The stream was lost after the last delivery, with work left for `finish`,
     /// which still has to tell.
     cut_short: Option<Arc<io::Error>>,
+    /// The first failure of the closing handshake, kept while [`end`](Self::end) goes on.
+    failed: Option<Error>,
 }
 
 impl Driver {
@@ -223,6 +237,7 @@ impl Driver {
             expired: false,
             finished: false,
             cut_short: None,
+            failed: None,
         }
     }
 
@@ -797,6 +812,74 @@ impl Driver {
         self.finished = ended.is_ok();
         Ok(ended)
     }
+
+    /// `finish` for a blocking stream that can be ended, and then that end, in the order
+    /// of a pollable one: a server ends its output first and waits for the peer to do the
+    /// same, a client the other way round. Whatever the handshake failed with is told at
+    /// last. A timeout of the stream comes back at once, and another call goes on.
+    pub(crate) fn end(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+        loop {
+            match self.finish(now, turn)? {
+                Ok(()) => break,
+                // Still open: the Close itself was refused, and asking again changes nothing.
+                Err(e) if e.is_timeout() || self.conn.is_open() => return Ok(Err(e)),
+                // It ended the connection, or the output, so this comes to an end. What was
+                // queued before a failure of the peer's still goes out.
+                Err(e) => {
+                    self.failed.get_or_insert(e);
+                }
+            }
+        }
+        if !self.conn.transport_broken()
+            && self.can_shut_down()
+            && let Err(e) = self.goodbye(now, turn)?
+        {
+            if e.is_timeout() {
+                return Ok(Err(e));
+            }
+            // It cannot be said any more, and nobody waits for an answer to it.
+            self.shut = true;
+            self.read_done = true;
+            self.failed.get_or_insert(e);
+        }
+        // After a failed write nothing is on its way that a reset could still cost.
+        if !self.read_done && self.abandoned.is_none() && !self.watch(now) {
+            if let Some(ReadFeedback::Timeout(e)) = turn.read.take() {
+                return Ok(Err(e.into()));
+            }
+            return Err(Request::Read {
+                max: None,
+                discard: true,
+            });
+        }
+        Ok(self.failed.take().map_or(Ok(()), Err))
+    }
+
+    /// Ends the output of a blocking stream. At the deadline there is one attempt that
+    /// does not wait.
+    fn goodbye(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+        use io::ErrorKind::{Interrupted, WouldBlock};
+        let Some(Poll::Ready(said)) = turn.shutdown.take() else {
+            return Err(Request::Shutdown);
+        };
+        match said {
+            Err(e) if matches!(e.kind(), Interrupted | WouldBlock) => {
+                if self.watch(now) {
+                    Ok(Err(WsError::CloseTimeout.into()))
+                } else if e.kind() == Interrupted || turn.cut {
+                    Err(Request::Shutdown)
+                } else {
+                    Ok(Err(e.into()))
+                }
+            }
+            Err(e) if !self.gone => Ok(Err(over(e).into())),
+            // A TLS stream repeats the end it found to whoever closes it.
+            _ => {
+                self.shut = true;
+                Ok(Ok(()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1356,6 +1439,162 @@ mod tests {
             d.finish(now, t).unwrap().unwrap();
             d.finish(now, t).unwrap().unwrap();
         }
+    }
+
+    fn refused(kind: io::ErrorKind) -> Option<Poll<io::Result<()>>> {
+        Some(Poll::Ready(Err(kind.into())))
+    }
+
+    /// The timeouts of the stream come first, wherever they strike, and the violation is
+    /// told once: behind them, or by the read before.
+    #[test]
+    fn the_end_keeps_the_first_failure_across_timeouts() {
+        for read_first in [false, true] {
+            end_with_timeouts(read_first);
+        }
+    }
+
+    fn end_with_timeouts(read_first: bool) {
+        let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+        if read_first {
+            // Its Close finds no room, and is still to be sent.
+            let t = &mut Attempts::blocking();
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
+            blocked(&mut d, NOW, t, false, false);
+            assert!(matches!(
+                receive(&mut d, NOW, t),
+                Ok(Err(Error::Protocol(WsError::UnmaskedFrame)))
+            ));
+        }
+        let t = &mut Attempts::blocking();
+        assert!(matches!(d.end(NOW, t), Err(Request::Write)));
+        blocked(&mut d, NOW, t, false, false);
+        assert!(d.end(NOW, t).unwrap().unwrap_err().is_timeout());
+
+        let t = &mut Attempts::blocking();
+        assert!(matches!(d.end(NOW, t), Err(Request::Write)));
+        d.wrote(NOW, t, Ok(4));
+        assert!(matches!(d.end(NOW, t), Err(Request::Flush)));
+        d.flushed(NOW, t, Ok(()));
+        assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
+        t.shutdown = refused(io::ErrorKind::WouldBlock);
+        assert!(d.end(NOW, t).unwrap().unwrap_err().is_timeout());
+
+        let t = &mut Attempts::blocking();
+        assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
+        t.shutdown = Some(Poll::Ready(Ok(())));
+        assert!(matches!(
+            d.end(NOW, t),
+            Err(Request::Read { discard: true, .. })
+        ));
+        let silence = || ReadFeedback::Timeout(io::ErrorKind::WouldBlock.into());
+        d.read(NOW, t, false, silence());
+        assert!(d.end(NOW, t).unwrap().unwrap_err().is_timeout());
+
+        let t = &mut Attempts::blocking();
+        for feedback in [ReadFeedback::Bytes(9), ReadFeedback::Eof] {
+            assert!(matches!(
+                d.end(NOW, t),
+                Err(Request::Read { discard: true, .. })
+            ));
+            d.read(NOW, t, false, feedback);
+        }
+        if !read_first {
+            assert!(matches!(
+                d.end(NOW, t),
+                Ok(Err(Error::Protocol(WsError::UnmaskedFrame)))
+            ));
+        }
+        assert!(matches!(d.end(NOW, t), Ok(Ok(()))));
+    }
+
+    /// A client that waits for the server to end the stream.
+    fn waiting_client() -> (Driver, Attempts) {
+        let mut d = Driver::new(Connection::try_client().unwrap(), &[0x88, 0]);
+        let mut t = Attempts::blocking();
+        assert!(matches!(d.end(NOW, &mut t), Err(Request::Write)));
+        let n = d.conn.output().len();
+        d.wrote(NOW, &mut t, Ok(n));
+        assert!(matches!(d.end(NOW, &mut t), Err(Request::Flush)));
+        d.flushed(NOW, &mut t, Ok(()));
+        assert!(matches!(
+            d.end(NOW, &mut t),
+            Err(Request::Read { discard: true, .. })
+        ));
+        (d, t)
+    }
+
+    #[test]
+    fn a_client_says_goodbye_behind_the_server_and_not_into_a_reset() {
+        use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+        // With and without the goodbye of the server, whose lack excuses that ours fails.
+        let (mut d, mut t) = waiting_client();
+        d.read(NOW, &mut t, false, ReadFeedback::Eof);
+        assert!(matches!(d.end(NOW, &mut t), Err(Request::Shutdown)));
+        t.shutdown = Some(Poll::Ready(Ok(())));
+        d.end(NOW, &mut t).unwrap().unwrap();
+
+        let (mut d, mut t) = waiting_client();
+        d.read(
+            NOW,
+            &mut t,
+            false,
+            ReadFeedback::Failed(UnexpectedEof.into()),
+        );
+        assert!(matches!(d.end(NOW, &mut t), Err(Request::Shutdown)));
+        t.shutdown = refused(BrokenPipe);
+        d.end(NOW, &mut t).unwrap().unwrap();
+
+        let (mut d, mut t) = waiting_client();
+        d.read(
+            NOW,
+            &mut t,
+            false,
+            ReadFeedback::Failed(ConnectionReset.into()),
+        );
+        assert!(matches!(
+            d.end(NOW, &mut t),
+            Ok(Err(Error::Io(e))) if e.kind() == ConnectionReset
+        ));
+        d.end(NOW, &mut t).unwrap().unwrap();
+    }
+
+    /// The server never ends the stream, which is no error if ours can still be ended.
+    #[test]
+    fn at_the_deadline_the_goodbye_has_one_attempt() {
+        use io::ErrorKind::{Interrupted, WouldBlock};
+        for refusal in [None, Some(WouldBlock), Some(Interrupted)] {
+            let (mut d, mut t) = waiting_client();
+            let due = ReadFeedback::Due(WouldBlock.into());
+            d.read(LATE, &mut t, false, due);
+            assert!(matches!(d.end(LATE, &mut t), Err(Request::Shutdown)));
+            t.cut = refusal.is_some();
+            t.shutdown = refusal.map_or(Some(Poll::Ready(Ok(()))), refused);
+            let ended = d.end(LATE, &mut t).unwrap();
+            if refusal.is_some() {
+                assert!(matches!(ended, Err(Error::Protocol(WsError::CloseTimeout))));
+            } else {
+                ended.unwrap();
+            }
+            d.end(LATE, &mut t).unwrap().unwrap();
+        }
+        // Before it, a wait that only the bound has cut goes on.
+        let mut d = Driver::new(Connection::server(), CLOSE);
+        let t = &mut Attempts::blocking();
+        assert!(matches!(d.end(NOW, t), Err(Request::Write)));
+        d.wrote(NOW, t, Ok(4));
+        assert!(matches!(d.end(NOW, t), Err(Request::Flush)));
+        d.flushed(NOW, t, Ok(()));
+        for refusal in [WouldBlock, Interrupted] {
+            assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
+            t.cut = refusal == WouldBlock;
+            t.shutdown = refused(refusal);
+        }
+        assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
+        // One that fails for good is not made again, and nobody is waited for.
+        t.shutdown = refused(io::ErrorKind::BrokenPipe);
+        assert!(matches!(d.end(NOW, t), Ok(Err(Error::Io(_)))));
+        d.end(NOW, t).unwrap().unwrap();
     }
 
     const LIMIT: Duration = Duration::from_secs(2);

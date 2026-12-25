@@ -276,7 +276,23 @@ impl Reader {
         self.input = WipedVec::default();
         self.pos = 0;
         self.filled = 0;
-        self.lent = None;
+        if matches!(self.lent, Some(Lent::Input(..))) {
+            self.lent = None;
+        }
+    }
+
+    /// Frees an input buffer over `retain` that was used and is read to its end. Not
+    /// within a message: that would undo the growth of the buffer at every read of a large
+    /// one. Nor one that is still unused, since the caller may have written into it and be
+    /// about to say so.
+    fn settle_input(&mut self, retain: usize) {
+        if self.filled > 0
+            && self.pos == self.filled
+            && !self.in_message()
+            && self.input.capacity() > retain
+        {
+            self.release_input();
+        }
     }
 
     fn release_message(&mut self) {
@@ -453,7 +469,11 @@ impl Connection {
         if !self.writer.phase.accepts_input() {
             return 0;
         }
+        if bytes.is_empty() {
+            return 0;
+        }
         let mut taken = 0;
+        self.reader.settle_input(self.limits().retain());
         let cap = self.limits().input_buffer();
         let window = self.reader.input.len().max(INPUT_MIN.min(cap));
         while !bytes.is_empty() {
@@ -545,7 +565,9 @@ impl Connection {
         if !self.writer.phase.accepts_input() {
             return &mut [];
         }
-        self.reader.spare(self.writer.queue.limits.input_buffer())
+        let limits = &self.writer.queue.limits;
+        self.reader.settle_input(limits.retain());
+        self.reader.spare(limits.input_buffer())
     }
 
     /// Records that `n` bytes were written into [`read_buf`](Self::read_buf).
@@ -680,10 +702,10 @@ fn poll_inner<'r>(
             reader.msg.clear();
         }
     }
+    reader.settle_input(limits.retain());
     if reader.pos == reader.filled {
         // Nothing buffered: start the next read at the front, so the buffer
-        // never needs compacting. (The input buffer is bounded by its own
-        // limit and kept for the next read; `release_memory` frees it.)
+        // never needs compacting.
         reader.pos = 0;
         reader.filled = 0;
     }
@@ -1007,7 +1029,8 @@ impl Connection {
     /// geometrically up to the message limit for use on later calls.
     ///
     /// Returns `None`, changing nothing, when the last poll returned no data
-    /// message, or when input was fed since. If the copy cannot allocate,
+    /// message, or when input was fed since. [`read_buf`](Self::read_buf) can
+    /// end the loan as well, so take the message before it. If the copy cannot allocate,
     /// this returns `None` and the next poll reports [`WsError::AllocationFailed`].
     ///
     /// # Examples

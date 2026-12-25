@@ -29,7 +29,7 @@ straumr-ws = { version = "0.0.1", features = ["dial", "webpki-roots"] }
 
 ```rust,no_run
 use std::time::Duration;
-use straumr_ws::{ClientHandshake, CloseCode, Dialer, Message, blocking};
+use straumr_ws::{ClientHandshake, Dialer, Message, blocking};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // For everything from the lookup to the server's answer.
@@ -47,12 +47,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{text}");
                 break;
             }
-            Message::Close(_) => return Ok(()),
+            Message::Close(_) => break,
             _ => {}
         }
     }
-    ws.close(CloseCode::NORMAL, "")?;
-    ws.finish()?;
+    // The closing handshake, and then the end of TLS and of the socket.
+    ws.shutdown()?;
     Ok(())
 }
 ```
@@ -85,12 +85,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         thread::spawn(move || -> Result<(), straumr_ws::Error> {
             // It has 10 seconds. `accept_until` takes any other deadline.
             let (mut ws, _request) = blocking::accept_with(stream, &policy)?;
-            loop {
-                let message = ws.read()?;
+            while let Ok(message) = ws.read() {
                 if message.is_data() {
                     ws.send(&message)?;
                 }
             }
+            ws.shutdown()
         });
     }
     Ok(())

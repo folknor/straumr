@@ -610,6 +610,94 @@ fn receive_promotes_full_reads_only_and_keeps_partial_control() {
     assert_eq!(conn.read_buf().len(), 2 * window);
 }
 
+/// Whatever the next call is, a window over `retain` goes once it is read to its end, and
+/// what the last event lent goes with it only if it was in there.
+#[test]
+fn a_drained_input_window_follows_retain() {
+    let message = masked(2, true, &[7; 50_000]);
+    for retain in [0, 4096, 60_000] {
+        let limits = Limits::new().with_retain(retain);
+        let used = || {
+            let mut conn = Connection::server().with_limits(limits);
+            conn.feed_all(&message);
+            assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
+            assert!(conn.memory_in_use() > retain, "it is lent");
+            conn
+        };
+        let mut conn = used();
+        assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+        assert_eq!(conn.memory_in_use(), 0);
+        let mut conn = used();
+        assert_eq!(conn.read_buf().len(), 4096);
+        assert_eq!(conn.detach_message(&mut Vec::new()), None);
+        let mut conn = used();
+        assert_eq!(conn.feed(&masked(9, true, b"")), 6);
+        assert_eq!(conn.memory_in_use(), 4096);
+        assert!(matches!(conn.poll(), Ok(Event::Ping(b""))));
+        let mut conn = used();
+        let mut into = Vec::new();
+        assert_eq!(conn.detach_message(&mut into), Some(MessageKind::Binary));
+        assert_eq!(into, [7; 50_000]);
+    }
+    // One that is not over it stays, and so does no input past the limit of the buffer.
+    let mut conn = Connection::server();
+    conn.feed_all(&message);
+    while !matches!(conn.poll(), Ok(Event::NeedInput)) {}
+    assert_eq!(conn.memory_in_use(), 64 << 10);
+    conn.feed_all(&masked(2, true, &vec![7; 1 << 20]));
+    while !matches!(conn.poll(), Ok(Event::NeedInput)) {}
+    assert_eq!(conn.memory_in_use(), 0);
+
+    // A reassembled message is not in there.
+    let mut conn = Connection::server().with_limits(Limits::new().with_retain(0));
+    conn.feed_all(&[masked(1, false, b"a"), masked(0, true, b"b")].concat());
+    assert!(matches!(conn.poll(), Ok(Event::Text("ab"))));
+    let _ = conn.read_buf();
+    let mut into = Vec::new();
+    assert_eq!(conn.detach_message(&mut into), Some(MessageKind::Text));
+    assert_eq!(into, b"ab");
+}
+
+/// The caller has written into the window and not said so yet.
+#[test]
+fn an_uncommitted_input_window_is_never_freed() {
+    let ping = masked(9, true, b"hi");
+    for poll in [false, true] {
+        let mut conn = Connection::server().with_limits(Limits::new().with_retain(0));
+        for _ in 0..2 {
+            conn.read_buf()[..ping.len()].copy_from_slice(&ping);
+            if poll {
+                assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+            } else {
+                assert_eq!(conn.read_buf().len(), 4096);
+            }
+            conn.commit(ping.len());
+            assert!(matches!(conn.poll(), Ok(Event::Ping(b"hi"))));
+        }
+    }
+}
+
+/// Without this the window of a large message would begin anew at every read of it.
+#[test]
+fn an_input_window_grows_within_a_message_whatever_retain_is() {
+    let mut conn = Connection::server().with_limits(Limits::new().with_retain(0));
+    // It ends with the window, between two fragments.
+    let first = masked(2, false, &[1; 4096 - 8]);
+    conn.read_buf().copy_from_slice(&first);
+    conn.commit(first.len());
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert_eq!(conn.read_buf().len(), 8192);
+    assert_eq!(conn.feed(&masked(9, true, b"hi")), 8);
+    assert!(matches!(conn.poll(), Ok(Event::Ping(b"hi"))));
+    conn.advance_output(usize::MAX);
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert_eq!(conn.read_buf().len(), 8192);
+    assert_eq!(conn.feed(&masked(0, true, b"")), 6);
+    assert!(matches!(conn.poll(), Ok(Event::Binary(data)) if data.len() == 4088));
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert_eq!(conn.memory_in_use(), 0);
+}
+
 #[test]
 fn receive_large_frames_use_bounded_intermediate_storage() {
     let mut conn = Connection::server();

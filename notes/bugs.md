@@ -120,7 +120,7 @@ Bench: PARTLY - `brokkr bench x509-parse --case all` (wall, or allocations with 
   removes `find_trusted_log`'s hash on every lookup and the key parse on every signature.
 - The rustdoc of `verify_signature` says RFC 6962 asks for ECDSA on P-256 or RSA of at least 2048 bits. The code reads the
   key with `RsaPolicy::DEFAULT`, which begins at 1024, and does not look at the curve. A comment that states a rule beside
-  code that does not have it. Move: `signature_registry::DEFAULT_MIN_RSA_BITS`, which `rsa/jose.rs` already uses for the same purpose.
+  code that does not have it. Move: `signature_registry::DEFAULT_MIN_RSA_BITS`, which `jose.rs` already uses for the same purpose.
 - `now_ms: u64` is milliseconds, everything else in this module takes `&Time`. Whoever passes seconds gets `FutureTimestamp`
   for every SCT, which at least fails closed. Move: `&Time`.
 - `verify_one` and `verify_standalone_sct` are one function written twice; they differ in which of two methods makes the signed data.
@@ -242,5 +242,20 @@ No `GOAWAY` is wanted at these ends: the client takes no streams, and one withou
 Move: at an end without a failure, close the transport with a bound on the time, as `farewell` does, without holding up
 whoever waits for the connection slot. Enforce: a test with a TLS peer that lets a pooled connection expire and asserts that
 it received `close_notify`.
+
+Bench: N/A
+
+## BUG-074 - A multipart form is refused whole for a `filename*` beside `filename`
+
+*Met while accounting; paths relative to `crates/straumr-server/src/web/`.*
+
+`headers` in `multipart.rs` takes `name` and `filename` in `Content-Disposition` and answers any other parameter with
+`BodyError::Content`, a 400 for the whole form. RFC 7578 section 4.2 says that a sender must not use `filename*` in
+`multipart/form-data`, so the refusal is within the standard. Some clients send it all the same beside `filename`; .NET's
+`HttpClient` is said to do so for every file, which was not checked. From reading, not run.
+
+Move: decide. Either pass over parameters that are not known, keeping the refusal of a second `name` or `filename` and
+never taking the name from `filename*`, or keep the refusal and say so in the module's documentation. Enforce: a test with
+both parameters.
 
 Bench: N/A

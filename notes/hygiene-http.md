@@ -417,9 +417,9 @@ They are in
 (`worker_idle_timeout`, `poll_retry`, `session_output`, `listener`). Half of the defaults
 are named constants at the top of `lib.rs`, the others are literals inside `Default`
 impls. `docs/timeouts-and-errors.md` is the closest to a list, and `README.md` calls it
-"every timeout and its default". Fact: that is not so. Missing are `worker_idle_timeout`,
-`poll_retry`, `Admission::accept_retry` as a row (it is only an aside),
-`accept_poll_interval`, `disconnect_poll_interval` and `linger_bytes`.
+"every timeout and its default". Fact: that is not so. Missing are at least
+`App::request_timeout` and the read timeout of the blocking web server's upgraded
+`Stream`; `linger_bytes`, a byte count, is not there either.
 
 Besides these there are internal polling and pause intervals that only a reader of the code
 finds: `time::retry` 1 ms, `stub` 50 ms, `endpoint::SAMPLE` 100 ms, `PACE` 10 ms,
@@ -435,11 +435,8 @@ crate. Enforce: exactly as `tls-limits-owner` does, a textlint that forbids
 The README says that `docs/timeouts-and-errors.md` has "every timeout and its default".
 Its server table lacks:
 
-- `Server::worker_idle_timeout` (10 s), on both web servers.
-- `blocking::Server::poll_retry` (25 ms).
 - `App::request_timeout`, the only budget on a handler, on Tokio.
-- The read timeout of a `blocking::Stream` (`READ_TIMEOUT`, a day).
-- The values of `Admission::accept_retry` (25 ms) and `accept_poll_interval` (5 ms).
+- The read timeout of a `blocking::Stream` (a day by default).
 
 The settings themselves are in six places: `TransportConfig`, `ExchangeConfig`,
 `Admission`, `web::Config`, the public fields of two `Server` types, and methods on `App`
@@ -585,8 +582,8 @@ drain, cut. `reject` is the same function twice, with the two counters in
 
   The project has a sans-IO rule for protocols, and this is the same case: an
   `AdmissionCore` with "what happened" in, "what to do" out, and two thin drivers. That is
-  a real rewrite, and the one that would pay most in this scope: findings HTTP-072, HTTP-073, HTTP-077, BUG-041
-  and HTTP-085 each have to be fixed twice without it. Enforced by structure.
+  a real rewrite, and the one that would pay most in this scope: finding HTTP-077 has to be
+  fixed twice without it, as had other findings of the two loops. Enforced by structure.
 
 Bench: PARTLY - `brokkr bench server-connect --driver blocking,tokio,tokio-multi`, also with `--mode queue --clients 256 --places 32` and with `--mode evict`: wall, latency_p99_us, evictions and spare_evictions, which one shared core must not make worse. Missed: rejected peers, more than one listener, and connections cut at the drain.
 
@@ -675,8 +672,9 @@ beside `rejected`. Give `Reply` an accessor like `timed_out()` for it.
 
 Enforcement: yes, by type. Make `unavailable()` take the reason and the `Whose`, and
 make it the only constructor of a 503 in the crate. A textlint on
-`SERVICE_UNAVAILABLE` in `src/web/**`, with one owner file, keeps it so. Four sites
-spell it today: finding HTTP-104.
+`SERVICE_UNAVAILABLE` in `src/web/**`, with one owner file, keeps it so. The status is
+spelled once, as `NO_CAPACITY` in `src/failure.rs`, so the lint would have to cover that
+name too.
 
 Bench: PARTLY - `brokkr bench server-bodies --route collected`: refused_503 beside server_events shows refusals by a full Concurrency queue without an event for each. A new kind of event fails the run until the instrument allows it (it takes ListenerEvent::Failure alone). Missed: max_workers, collected bodies over the limit, a queue timeout and refused streams.
 
@@ -991,16 +989,12 @@ peer that sends whole empty fragments is stopped by the message timeout alone, a
 
 Bench: PARTLY - `brokkr bench ws-messages --content ping --size 8 --driver tokio,tokio-split`: us_per_message, what a budget for control frames would add. Missed: a flood without waiting and empty fragments (--frame is 125 or more); access to the counters is API.
 
-## HTTP-153 - An upgraded WebSocket route finds out at run time whose state it has
+## HTTP-153 - A WebSocket URL that was found valid can still fail on its way to a connector
 
 *From `ws`; paths relative to `crates/`.*
 
-- `Upgrade::recover` in `straumr-ws/src/upgrade.rs` takes a `Box<dyn Any + Send>` from the HTTP server and downcasts it.
-  If a route mixes up its states, the error says "expected WebSocket server connection" and nothing of what came. A
-  constructor of `Reply` in straumr-server that ties the response, the state and the callback together before the type
-  is erased would make the mistake impossible.
-- `WsUrl::connector_url` goes through a URL to get an `OriginHost`, and can fail after the WebSocket URL was found
-  valid. A constructor of `OriginHost` in straumr-http from scheme, host and port would not.
+`WsUrl::connector_url` goes through a URL to get an `OriginHost`, and can fail after the WebSocket URL was found
+valid. A constructor of `OriginHost` in straumr-http from scheme, host and port would not.
 
 Bench: N/A
 

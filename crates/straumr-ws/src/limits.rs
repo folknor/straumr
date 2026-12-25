@@ -38,7 +38,7 @@ impl std::error::Error for InvalidLimit {}
 /// | input buffer ([`input_buffer`](Self::input_buffer)) | 64 KiB | 256 B to 1 MiB |
 /// | Tokio send-ahead ([`send_ahead`](Self::send_ahead)) | 64 KiB | any |
 /// | post-deadline Close search ([`close_search`](Self::close_search)) | 1 MiB | any |
-/// | capacity kept per buffer after use ([`retain`](Self::retain)) | 64 KiB | any |
+/// | capacity kept after use, for each of input, reassembly and output ([`retain`](Self::retain)) | 64 KiB | any |
 ///
 /// Frame and input-buffer setters return [`InvalidLimit`] outside the bounds
 /// above. A message cap can be smaller than one control-frame payload.
@@ -290,6 +290,10 @@ impl Limits {
     /// [`read_buf`](crate::Connection::read_buf). [`feed_all`](crate::Connection::feed_all)
     /// holds a larger read until consumed.
     ///
+    /// The buffer begins at 4 KiB and grows up to this while reads fill it. One that
+    /// has grown past [`retain`](Self::with_retain) begins anew after each message that
+    /// leaves nothing unread, so raise that too for a larger buffer that is to last.
+    ///
     /// # Errors
     ///
     /// Returns [`InvalidLimit`] outside 256 bytes through 1 MiB.
@@ -372,10 +376,18 @@ impl Limits {
         self.close_search
     }
 
-    /// Sets the capacity each buffer keeps after use. A buffer that grew
-    /// past it (a large message, a burst of output) is shrunk back once it
-    /// holds nothing pending, so an idle connection does not keep its
-    /// largest burst. `0` frees each buffer as soon as it empties.
+    /// Sets the capacity that the input buffer, the reassembly buffer and the
+    /// output buffer each keep after use. One that grew past it (a large
+    /// message, a burst of output) is freed once it holds nothing pending, so
+    /// an idle connection does not keep its largest burst. `0` frees each of
+    /// them whenever it empties.
+    ///
+    /// For the output that is as soon as all of it was
+    /// [written](crate::Connection::advance_output). What held a message goes with the next
+    /// [`poll`](crate::Connection::poll), since the event borrows it, so poll until
+    /// [`NeedInput`](crate::Event::NeedInput). The input buffer is kept between the reads of
+    /// one message. A client's batch of masking keys, 1 KiB, is none of these:
+    /// [`release_memory`](crate::Connection::release_memory) frees it.
     ///
     /// # Examples
     ///
@@ -388,7 +400,7 @@ impl Limits {
         self
     }
 
-    /// The capacity kept per buffer after use.
+    /// The capacity that each buffer keeps after use, see [`with_retain`](Self::with_retain).
     ///
     /// # Examples
     ///

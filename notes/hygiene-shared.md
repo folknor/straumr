@@ -898,15 +898,15 @@ Bench: N/A
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 *Labels of PEM, and five scanners for its markers.*
 
-`"PRIVATE KEY"` is spelled in `ec/boxed.rs`, `ec/x25519.rs`, `rsa/codec.rs`, `x509/privkey.rs` (with the full header line again beside it),
-and `straumr-server/src/tls.rs`; `"ENCRYPTED PRIVATE KEY"` in `pbes2.rs` and `privkey.rs`; `"EC PRIVATE KEY"`, `"RSA PRIVATE KEY"`
+`"PRIVATE KEY"` is spelled in `ec/boxed.rs`, `ec/x25519.rs`, `rsa/codec.rs`, `keys/private.rs` (with the full header line again beside it),
+and `straumr-server/src/tls.rs`; `"ENCRYPTED PRIVATE KEY"` in `pbes2.rs` and `keys/private.rs`; `"EC PRIVATE KEY"`, `"RSA PRIVATE KEY"`
 and `"CERTIFICATE"` in both crates.
 
 Worse is the finding of blocks, since `pem_decode` handles one block of one label:
 
 - `der::pem_decode`: the marker anywhere, also in the middle of a line; a second one of the same label is an error;
 - `AnyPrivateKey::from_pkcs8_pem`: `contains` of two full headers;
-- `rsa/jose.rs::from_pem`: the text has to *start* with the RSA header, so a comment before a PKCS#1 key makes it look for PKCS#8;
+- `jose.rs::from_pem`: the text has to *start* with the RSA header, so a comment before a PKCS#1 key makes it look for PKCS#8;
 - `roots.rs::add_file`: only a header at the start of a line, "a marker embedded in a broken header or a comment cannot start a
   new trust anchor";
 - `straumr-server::tls::Identity::from_pem`: splits the chain at `END` lines and the key at `-----BEGIN `.
@@ -938,15 +938,15 @@ Enforce: a textlint on `-----BEGIN ` outside `der/pem.rs`.
 *PEM labels are literals at every use.*
 
 `"PRIVATE KEY"` is spelled in `rsa/codec.rs` (three times), `ec/boxed.rs` (twice),
-`ec/x25519.rs` (twice) and `x509/privkey.rs`. `"RSA PRIVATE KEY"` is in
+`ec/x25519.rs` (twice) and `keys/private.rs`. `"RSA PRIVATE KEY"` is in
 `rsa/codec.rs` three times, `"EC PRIVATE KEY"` in `ec/boxed.rs` twice.
 `"ENCRYPTED PRIVATE KEY"` is a constant in `der/pkcs8/pbes2.rs` and a literal in
-`x509/privkey.rs`. Some labels are constants already (`PUBLIC_LABEL` in
-`rsa/codec.rs`, `SPKI_LABEL` in `x509/pubkey.rs`).
+`keys/private.rs`. Some labels are constants already (`PUBLIC_LABEL` in
+`rsa/codec.rs`, `SPKI_LABEL` in `keys/public.rs`).
 
 The rule for recognising a document has already diverged:
 
-- `Ps256Signer::from_pem` (`rsa/jose.rs`) decides with
+- `Ps256Signer::from_pem` (`jose.rs`) decides with
   `trim_start().starts_with("-----BEGIN RSA PRIVATE KEY-----")`.
 - `AnyPrivateKey::from_pkcs8_pem` uses `contains`.
 - `pem_decode` uses `find`, so it allows text before the first boundary.

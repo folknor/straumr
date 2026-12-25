@@ -12,5 +12,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ws.get_mut().set_write_timeout(Some(TIMEOUT));
     ws.send_text("hello")?;
     println!("{}", ws.read()?.as_text().ok_or("expected a text echo")?);
+    ws.shutdown()?;
     Ok(())
 }

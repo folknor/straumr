@@ -686,7 +686,7 @@ impl AsyncWrite for Says {
 
 pub(crate) mod blocking {
     use super::*;
-    use crate::blocking::WebSocket;
+    use crate::blocking::{Punctual, Sealed, WebSocket};
     use std::{
         sync::{Mutex, PoisonError},
         task::{Wake, Waker, ready},
@@ -919,9 +919,9 @@ pub(crate) mod blocking {
         }
 
         /// Ends the stream: a TLS close, then that of the socket, within the
-        /// write timeout. For after [`WebSocket::finish`]. When that timeout
-        /// passes the close may have begun: nothing more can be written, and
-        /// another call goes on with it.
+        /// write timeout. [`WebSocket::shutdown`] does this in its place, and waits
+        /// for the peer too. When that timeout passes the close may have begun:
+        /// nothing more can be written, and another call goes on with it.
         ///
         /// # Errors
         ///
@@ -1038,6 +1038,20 @@ pub(crate) mod blocking {
             }
             alarm.poll(cx).map(|()| None)
         }))
+    }
+
+    impl Punctual for Stream {}
+    impl Sealed for Stream {
+        /// That of the socket too, which cannot be reached by itself.
+        fn say_goodbye(&mut self) -> io::Result<()> {
+            self.shutdown()
+        }
+        fn shut_output(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+            io::Read::read(self, chunk)
+        }
     }
 
     impl io::Read for Stream {

@@ -16,7 +16,7 @@
 //!             ws.send(&message)?; // echo
 //!         }
 //!     }
-//!     Ok(())
+//!     ws.shutdown()
 //! });
 //!
 //! let stream = TimedSocket::new(TcpStream::connect(addr)?)?;
@@ -27,6 +27,8 @@
 //! // The peer's answer, then the end of the closing handshake.
 //! assert_eq!(ws.read()?, Message::Close(Some(straumr_ws::OwnedCloseFrame {code: CloseCode::NORMAL, reason: String::new()})));
 //! assert!(matches!(ws.read(), Err(Error::Closed)));
+//! // The end of the stream. By itself this does all of the above as well.
+//! ws.shutdown()?;
 //! server.join().expect("server thread")?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -43,8 +45,8 @@
 //! deadline of its own ends a call when it wants to. To go on:
 //!
 //! - after [`read`](WebSocket::read), [`read_into`](WebSocket::read_into),
-//!   [`flush`](WebSocket::flush) or [`finish`](WebSocket::finish), call the
-//!   same again;
+//!   [`flush`](WebSocket::flush), [`finish`](WebSocket::finish) or
+//!   [`shutdown`](WebSocket::shutdown), call the same again;
 //! - after [`send`](WebSocket::send), [`send_text`](WebSocket::send_text),
 //!   [`send_binary`](WebSocket::send_binary), [`ping`](WebSocket::ping) or
 //!   [`close`](WebSocket::close), call [`flush`](WebSocket::flush). The message
@@ -103,9 +105,15 @@
 //!
 //! ## The end
 //!
+//! [`shutdown`](WebSocket::shutdown) ends the connection and its stream. To drop the stream alone
+//! says no `close_notify` over TLS, and input that nobody has read can make the system
+//! answer with a reset, which can cost the peer the last frames. A stream that is not
+//! [`Punctual`] has only [`finish`](WebSocket::finish), and its owner has to end it.
+//!
 //! One deadline, the close timeout of the keepalive, runs from the first of
 //! this end's Close, the peer's, and a failure. Past it nothing more is handed
-//! to the stream, though a TLS stream may still send what it took before;
+//! to the stream, though a TLS stream may still send what it took before, and `shutdown` tries
+//! once to end the output if all of it was taken;
 //! [`read`](WebSocket::read) drops messages and looks only for the peer's
 //! Close, within [`Limits::close_search`](crate::Limits::close_search). A stream that cannot be
 //! interrupted, see [Timers](self#timers), can go on waiting past it.
@@ -145,7 +153,7 @@ use crate::{
     close::CloseCode,
     conn::{Connection, Polled},
     ending::{Attempts, Driver, ReadFeedback, Request, Step},
-    error::{Error, WsError, is_timeout},
+    error::{Error, WsError},
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
     opening::{self, OpeningIo, RefusingIo, Unopened},
@@ -235,9 +243,10 @@ impl<S: Punctual> RefusingIo for By<'_, S> {
     }
 }
 
-/// The streams that can be held to a deadline: a [`TimedSocket`], and a blocking `TlsStream`
-/// over one. A server needs one to [`accept`], and to end a connection that it has refused.
-/// A client needs one for [`connect_until`]. Nobody else can implement this, since a stream
+/// The streams that can be held to a deadline: a [`TimedSocket`], a blocking `TlsStream`
+/// over one, and the stream that `dial` returns. A server needs one to [`accept`], and to end
+/// a connection that it has refused. A client needs one for [`connect_until`], and both for
+/// [`WebSocket::shutdown`]. Nobody else can implement this, since a stream
 /// that waits on in spite of the deadline would go unnoticed.
 ///
 /// For any other stream there are [`Acceptor`](crate::Acceptor) and
@@ -246,7 +255,8 @@ impl<S: Punctual> RefusingIo for By<'_, S> {
     message = "nothing holds `{Self}` to a deadline",
     note = "put the socket into a `TimedSocket`, and any TLS over that"
 )]
-pub trait Punctual: Read + Write + sealed::Sealed {}
+pub trait Punctual: Read + Write + Sealed {}
+pub(crate) use sealed::Sealed;
 mod sealed {
     use super::{Read, Socket, TimedSocket, TlsStream, io};
 
@@ -264,7 +274,11 @@ mod sealed {
             Ok(())
         }
         fn shut_output(&self) -> io::Result<()> {
-            self.shutdown(std::net::Shutdown::Write)
+            match self.shutdown(std::net::Shutdown::Write) {
+                // The peer has closed or reset it already.
+                Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+                shut => shut,
+            }
         }
         fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
             self.read(chunk)
@@ -630,7 +644,19 @@ impl<S: Read + Write> WebSocket<S> {
     fn pump<T>(
         &mut self,
         turn: &mut Attempts,
+        step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Step<T>,
+    ) -> Result<T, Error> {
+        self.pump_to_the_end(turn, step, |_| {
+            unreachable!("only `shutdown` ends the stream")
+        })
+    }
+
+    /// As `pump`, with a way to end the output of the stream.
+    fn pump_to_the_end<T>(
+        &mut self,
+        turn: &mut Attempts,
         mut step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Step<T>,
+        mut end_output: impl FnMut(&mut S) -> io::Result<()>,
     ) -> Result<T, Error> {
         let mut calls = Operations::default();
         loop {
@@ -658,8 +684,23 @@ impl<S: Read + Write> WebSocket<S> {
                     self.driver
                         .read(self.elapsed(), turn, max.is_some(), result);
                 }
-                Err(Request::Shutdown | Request::Read { discard: true, .. }) => {
-                    unreachable!("caller owns blocking teardown")
+                Err(Request::Read { discard: true, .. }) => {
+                    let bound = self.bound(&mut calls, turn, now, false);
+                    let mut chunk = [0; crate::tuning::STACK_READ];
+                    let read = calls.read.within(bound, || self.stream.read(&mut chunk));
+                    let result = self.unless_due(&mut calls, ReadFeedback::of(read));
+                    self.driver.read(self.elapsed(), turn, false, result);
+                }
+                Err(Request::Shutdown) => {
+                    let bound = self.bound(&mut calls, turn, now, false);
+                    let bound = bound.map(|bound| Bound {
+                        last_look: true,
+                        ..bound
+                    });
+                    let result = calls.write.within(bound, || end_output(&mut self.stream));
+                    turn.cut = result.as_ref().is_err_and(|e| calls.write.cut(e));
+                    calls.early = turn.cut && self.too_early(&calls);
+                    turn.shutdown = Some(Poll::Ready(result));
                 }
                 Err(Request::Wait(at)) => {
                     unreachable!("blocking I/O returned without a result before {at:?}")
@@ -742,18 +783,13 @@ impl<S: Read + Write> WebSocket<S> {
             return ReadFeedback::Bytes(0);
         }
         let size = max.map_or(buf.len(), |limit| limit.min(buf.len()));
-        match self.stream.read(&mut buf[..size]) {
-            Ok(0) => ReadFeedback::Eof,
-            Ok(n) => {
-                self.driver.conn.commit(n);
-                ReadFeedback::Bytes(n)
-            }
-            Err(e) if is_timeout(&e) => {
-                self.driver.conn.release_buffers();
-                ReadFeedback::Timeout(e)
-            }
-            Err(e) => ReadFeedback::Failed(e),
+        let read = ReadFeedback::of(self.stream.read(&mut buf[..size]));
+        match read {
+            ReadFeedback::Bytes(n) => self.driver.conn.commit(n),
+            ReadFeedback::Timeout(_) => self.driver.conn.release_buffers(),
+            _ => {}
         }
+        read
     }
 
     /// Reads while the output goes on as soon as there is room, until something is
@@ -1045,8 +1081,9 @@ impl<S: Read + Write> WebSocket<S> {
 
     /// Completes the closing handshake, starting it with
     /// [`CloseCode::NORMAL`] if nobody has: reads and drops messages until the
-    /// peer's Close. Then drop the stream, or shut it down: this type cannot,
-    /// having only `Read + Write`.
+    /// peer's Close. The stream is still there after that. For a [`Punctual`] one there is
+    /// [`shutdown`](Self::shutdown), which does this and then ends the stream. Any other has only
+    /// `Read + Write`, so its owner has to: over TLS with a `close_notify`.
     ///
     /// It lasts for the close timeout at most
     /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`](crate::Keepalive::DEFAULT_CLOSE_TIMEOUT) by default),
@@ -1075,8 +1112,8 @@ impl<S: Read + Write> WebSocket<S> {
     /// ws.finish()?;
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
-    // Read + Write has no transport close operation. Keep the stream
-    // available for retrying TLS shutdown or selecting a TCP half-close.
+    // Read + Write has no transport close operation, and not every stream that a
+    // WebSocket runs over can be a `Punctual` one.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.pump(&mut Attempts::blocking(), Driver::finish)
     }
@@ -1096,6 +1133,64 @@ impl<S: Read + Write> WebSocket<S> {
     /// See [`send_text`](Self::send_text).
     pub fn flush(&mut self) -> Result<(), Error> {
         self.pump(&mut Attempts::explicit_flush(), Driver::drain)
+    }
+}
+
+impl<S: Punctual> WebSocket<S> {
+    /// Ends the connection and its stream: completes the closing handshake as
+    /// [`finish`](Self::finish) does, ends the output, over TLS with a `close_notify`, and drops
+    /// what still comes until the peer has ended its own output or the time is over. A client lets
+    /// the server end first, as RFC 6455 section 7.1.1 has it. Drop the WebSocket after it. Input
+    /// that comes only then can still be answered with a reset.
+    ///
+    /// All of it has the close timeout
+    /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`](crate::Keepalive::DEFAULT_CLOSE_TIMEOUT) by default).
+    /// A peer that has answered the Close and then does not end the stream takes that long, and is
+    /// no error. Neither is one that ends it without a `close_notify` behind its Close. If the stream has a
+    /// timeout of its own, call this again after each [`Error::is_timeout`]. Any other error is
+    /// the end, and is told once, with the output ended if it could be.
+    ///
+    /// It can follow [`close`](Self::close), [`finish`](Self::finish), and a
+    /// [`read`](Self::read) that has given the peer's Close or an error. What `finish` says of a
+    /// peer that waits for room itself is true here too.
+    ///
+    /// # Errors
+    ///
+    /// As [`finish`](Self::finish), and [`Error::Io`] or
+    /// [`WsError::CloseTimeout`] if the output could not be ended.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::{TcpListener, TcpStream};
+    /// use straumr_ws::blocking::{self, TimedSocket};
+    ///
+    /// # let listener = TcpListener::bind("127.0.0.1:0")?;
+    /// # let addr = listener.local_addr()?.to_string();
+    /// # let server = std::thread::spawn(move || {
+    /// #     let mut ws = blocking::accept(TimedSocket::new(listener.accept().unwrap().0).unwrap()).unwrap();
+    /// #     assert_eq!(ws.read().unwrap(), straumr_ws::Message::text("last words"));
+    /// #     ws.shutdown().unwrap();
+    /// # });
+    /// let mut ws = blocking::connect(TimedSocket::new(TcpStream::connect(&addr)?)?, &addr, "/")?;
+    /// ws.send_text("last words")?;
+    /// ws.shutdown()?;
+    /// # server.join().unwrap();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn shutdown(&mut self) -> Result<(), Error> {
+        self.pump_to_the_end(&mut Attempts::blocking(), Driver::end, |stream| {
+            let said = stream.say_goodbye();
+            // It is said again, which the socket has to be open for.
+            if matches!(&said, Err(e) if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )) {
+                return said;
+            }
+            // Also behind a goodbye that failed: the peer is to hear of the end at least.
+            said.and(stream.shut_output())
+        })
     }
 }
 
@@ -1179,6 +1274,7 @@ impl<S> WebSocket<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::is_timeout;
 
     /// The time runs out behind the last read, where no later one notices.
     #[test]

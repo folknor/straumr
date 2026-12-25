@@ -40,9 +40,10 @@ limits.
 ### The rest of the stack
 
 - **`straumr-http-core` and `straumr-http`:** sans-IO HTTP/1.1 and HTTP/2
-  engines and a pooled client. Requests are never retried automatically.
-  `straumr-http` does not read proxy settings on its own (pair with
-  `straumr-proxy` when proxies are needed).
+  engines and a pooled client. A request is made again by the client only if
+  `Config::replay` or `Request::replay` asks for it, and then once at most, as is
+  each redirect that it follows. `straumr-http` does not read proxy settings on
+  its own (pair with `straumr-proxy` when proxies are needed).
 - **`straumr-server`:** HTTP/1.1 server and optional web layer, whose servers
   speak HTTP/2 as well. The web layer supports neither server push nor extended
   `CONNECT`. The HTTP/2 server engine of `straumr-http-core`, used by itself,
@@ -89,7 +90,9 @@ limits.
   request that matches one of these. An unknown path is answered with 404 and a
   known one without the method with 405, ahead of any check in such a layer, so a client
   without credentials can find out which paths there are. A check that is to come
-  before that belongs in `App::layer`.
+  before that belongs in `App::layer`. With `App::rewrite_path` the routes, all layers
+  and the handler go by the new path alone. An app that is called by another one rewrites
+  it again, after the checks of the first.
   CORS is off by default (`permissive_cors` is opt-in). No layer sees a preflight that
   it answers.
   Compression is too. Once an app has turned it on with `App::compress`, the
@@ -118,7 +121,8 @@ limits.
   config file, unknown host keys refused, and `SSH_ASKPASS_REQUIRE=force` so
   `ssh` never prompts the terminal). `SshConfig::environment` replaces the
   process environment for program lookup and inheritance. Trust its `PATH`
-  as well as the executable. In isolated mode `ssh` inherits only the variables\n  in `ISOLATED_ENVIRONMENT`, `SSH_AUTH_SOCK` with
+  as well as the executable. In isolated mode `ssh` inherits only the variables
+  in `ISOLATED_ENVIRONMENT`, `SSH_AUTH_SOCK` with
   `Auth::Default`, and those that `SshConfig::inherit_env` names. Name only
   variables you trust: some make `ssh` load code or run programs. `Secret`
   wipes its allocation with volatile writes on drop. `RemoteName::as_local`

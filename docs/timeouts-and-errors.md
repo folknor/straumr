@@ -132,7 +132,7 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 | `try_with_send_frame` | 1 MiB | Outgoing data fragment |
 | `with_max_output` | 32 MiB | Pending output before control headroom |
 | `try_with_input_buffer` | 64 KiB | Input buffer (256 B to 1 MiB) |
-| `with_retain` | 64 KiB | Capacity kept per reusable buffer |
+| `with_retain` | 64 KiB | Capacity that the input, reassembly and output buffers each keep after use |
 | `with_send_ahead` | 64 KiB | Tokio queued message allowance |
 | `with_close_search` | 1 MiB | Late Close search, charging at least 1 KiB per read |
 
@@ -170,7 +170,8 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
 | `ResolverBuilder::refresh` | 60 s | How long to cache a successful read of system proxy settings. |
 | `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. A read that failed for want of a reader or a thread is tried again at once. |
-| `PacTuning` (`straumr-proxy/pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s, `script_ttl` 300 s, `failure_ttl` 30 s | Timeouts and cache lifetimes for the portable PAC engine; any field may be `Duration::MAX`. |
+| `PacScriptTuning` (`straumr-proxy/pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s | Name lookups and the quarantine of one script on the portable PAC engine, for a `PacScript` and as `PacTuning::script`; any field may be `Duration::MAX`. |
+| `PacTuning` (`straumr-proxy/pac` feature) | `script_ttl` 300 s, `failure_ttl` 30 s | How long a resolver keeps a script on that engine, and a failure to load one; both may be `Duration::MAX`. |
 
 ### `straumr-sftp`
 
@@ -209,6 +210,7 @@ top of `idle_timeout`. Calling it again replaces the previous deadline; passing
 | `connector` | direct |
 | `resolver` | system resolver |
 | `redirects` | manual |
+| `replay` | never |
 | `scheme_policy` | any HTTP or HTTPS origin |
 | `wire_limit` | 2 GiB |
 | `decode` | enabled |
@@ -333,8 +335,9 @@ fn report(error: &dyn std::error::Error) -> String {
   error.
 - **Branch on types and accessors, not strings.**
   - `straumr-http`: `error.kind()`, `origin()`, `connect_stage()`, `stream()`,
-    `tls()`, `peer_goaway()`. The last has the latest HTTP/2 `GOAWAY` known when
-    the request was done with its connection, whatever the failure looked like.
+    `tls()`, `peer_goaway()`, `lost_attempts()`. `peer_goaway()` has the latest HTTP/2
+    `GOAWAY` known when the request was done with its connection, whatever the failure
+    looked like.
     With `?` an `io::Error` becomes the client's own error again only if its
     payload is one that a `Response` gave as a reader. Any other is
     `ErrorKind::Io` with the original as its source.
@@ -461,8 +464,9 @@ How each crate separates its own time limits from a broken connection:
 
 ## Telling whether a request may be sent again
 
-No crate retries application requests automatically, and no error kind implies
-that retrying is safe.
+No crate makes an application request again unless you ask for it, and no error kind
+implies that doing so is safe. `Replay::StaleConnection` of `straumr-http` is the one
+setting that asks.
 
 - **`straumr-http`:** Check `error.unprocessed()`. It is `true` only when it is
   certain nobody acted on the HTTP request (it could not be built, no byte of
@@ -473,8 +477,25 @@ that retrying is safe.
   `NotSent`. `unprocessed()` covers only the HTTP request, not a proxy
   `CONNECT`/login before it or reads already taken from a streaming request
   body.
+
+  A server can close an idle connection just as a request starts on it. Set
+  `Config::replay` or `Request::replay` to `Replay::StaleConnection`, and the client makes
+  such a request again, once, on a connection that came into the pool after that one was
+  lost, and within the same total timeout. Each redirect that is followed can be made again
+  too. It does so only if the connection came from the pool, nothing had come that is known
+  to belong to an answer to this request, the body is one of bytes, and the method is
+  idempotent or `unprocessed()` holds. The first attempt may have been acted on: a repeated
+  `DELETE` can be answered 404 for what it did itself. `lost_attempts()`, on the response and on the error, has the failure that the
+  client went on behind, and that one's own `unprocessed()` says whether the server can have
+  acted on it.
+
+  If you repeat requests yourself, do not take `ErrorKind::Truncated` with
+  `connection_reused() == Some(true)` for a request that nobody had looked at. The server can
+  have sent a part of its answer's head by then, and no error tells that apart. A request that
+  was given a pooled connection and never began on it has `connection_reused() == None`, with
+  `ErrorKind::ConnectionClosed`.
 - **`straumr-ws`:** On the blocking driver, after `is_timeout()` on `read`,
-  `read_into`, `flush`, or `finish`, call the same method again. After
+  `read_into`, `flush`, `finish`, or `shutdown`, call the same method again. After
   `is_timeout()` on `send`, `send_text`, `send_binary`, `ping`, or `close`, the
   message was already accepted: call `flush()`, not `send` again (which can send
   a second message) or `close` again (which returns `Error::Closed`). On Tokio,
@@ -541,6 +562,9 @@ Some events say what no error does:
 - `HttpConnectionRetired` has the `reason` that first kept a connection from taking more
   requests, the kind of `failure` it ended with if there was one, and the `code` of the
   peer's last `GOAWAY`.
+- `HttpReplay`: the client is about to make a request again under `Replay::StaleConnection`.
+  `failure` is the kind of failure of the first attempt. The response, or the error if the
+  second attempt fails too, has that failure in `lost_attempts()`.
 - `HttpLookupQueued`: a host lookup waits because as many as `limits.dns` permits are
   under way.
 - `ProxyLoginExhausted`: a login can make no further answer for its proxy, which has not

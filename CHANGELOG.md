@@ -35,6 +35,18 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-sftp**: Use `RemoteName::new` to check a file name from your application
   before passing it to `RemotePath::join`. Invalid names return `Error::InvalidPath`.
 
+- **straumr-http**: `Config::replay` and `Request::replay` take `Replay::StaleConnection`, with
+  which the client makes a request again, once, if the pooled connection that it was given turns
+  out to be gone. The request has to be idempotent or certainly unprocessed, its body one of
+  bytes, and nothing of an answer may have come. The second attempt goes to a connection opened
+  after the first was lost and shares its total timeout. `Response::lost_attempts` and
+  `Error::lost_attempts` have what the client went on behind, and straumr-diagnostics has the
+  event `HttpReplay`. The default stays `Replay::Never`.
+- **straumr-http**: `get`, `post`, `request` and so on, on `Client` and `BlockingClient`, start a
+  `RequestBuilder`. Its steps do not fail, and `send` or `build` returns the first mistake, as an
+  error for which `unprocessed()` is true. `Request::headers` adds a whole `HeaderMap`.
+- **straumr-http**: **Breaking change**: `Multipart::text` and `Multipart::part` return the form
+  and no `Result`. `Request::multipart` returns the first mistake. Remove the `?` behind them.
 - **straumr-tls**: A root that Mozilla trusts only for some names, today that of the
   Turkish government for names below `.tr`, is limited to those when it is loaded from a bundle,
   compiled in or installed. It was trusted for every name. `RootCertStore::add_der` and
@@ -57,6 +69,10 @@ breaking: raise the requirements on all straumr crates together.
   `AnyPrivateKey::cert_signer`. `AnyPublicKey`, `AnyPrivateKey`, `PssParams`, `PssRestriction`
   and `CurveId` are no longer `#[non_exhaustive]`, so a `match` can and should name every kind.
   No key is judged differently.
+- **straumr-tls**: **Breaking changes**: the identifiers of algorithms, kinds of key, curves and
+  digests are in `algorithm_oid` in place of `x509::oid`, under the same names, and so are those
+  of encrypted keys. The identifiers of names, extensions, policies and revocation stay in
+  `x509::oid`. The trait `EntropySource` is in `rng` in place of `tls`.
 - **straumr-server**: **Breaking change**: the source of an `IdentityError` over a PKCS#8 key is a
   `straumr_tls::keys::PrivateKeyError`. It was an `x509::Error` with the same causes.
 - **straumr-tls**: A peer's bad key share is always answered with `illegal_parameter`, and
@@ -86,9 +102,30 @@ breaking: raise the requirements on all straumr crates together.
   `Multipart::new(request, limits)` and answers another type than `multipart/form-data` with 415
   in place of 400. `Multipart::next` gives a `Part`, with its name, file name and type,
   in place of an `Event`. `Part::data` gives its pieces, and a part that is dropped is passed over.
+- **straumr-server** and **straumr-http-core**: `App::rewrite_path` has requests go by another
+  path than the one that was sent, before the routes and all layers and without a redirect.
+  `app.rewrite_path(|path| path.trim_end_matches('/').into())` makes `/news/` the same as
+  `/news`. Added `OwnedRequestHead::set_path`.
+- **straumr-server**: `Body::watch` shows a `BodyWatch` the bytes of a request body as they are
+  read, for a layer that counts or hashes them. It is told of a good end, and dropped without that if
+  the body breaks off.
+- **straumr-server**: `Reply::takeover_tokio` says for each route who takes an upgraded
+  connection on Tokio, on every listener: Unix sockets, `Local` and the mixed `Server::serve` refused
+  all upgrades. The closure gets a `runtime::Stream`, whose `downcast` gives the stream itself, and is
+  dropped with all it holds if the upgrade does not come about. **Breaking changes**: the servers
+  of `web::runtime` have no upgrade callback. Remove the last argument of `Server::tcp_with`,
+  use `Server::tls` for `tls_with`, and return `takeover_tokio` in place of `Reply::upgrade`.
+  That one is for `serve_connection` alone, which returns the state beside the `Upgraded`, as a
+  `web::Handoff`, and not in it.
 - **straumr-server** and **straumr-http-core**: A handler can return a bare `FinalStatus` or
   `RefusalStatus`, also as the error of a `Result`. Both turn into a `Reply` and a `Response`.
   `Reply` is below 128 bytes, so clippy accepts `Result<(), Reply>`.
+- **straumr-http-core** and **straumr-server**: A buffered body can be shared by many responses,
+  with no copy of the whole for each. `Response::body` and `Request::body` take `Into<Bytes>`: pass a clone or a
+  `slice` of a `Bytes`, which both crates export and `Bytes::from_owner` makes of an `Arc<[u8]>`.
+  **Breaking changes**: they took `Into<Cow<'static, [u8]>>`. Put `as_slice()` behind a
+  reference to an array, such as that of `include_bytes!`, and pass the slice or the vector that is
+  in a `Cow`. `Response::take_body` returns `Option<Bytes>`.
 - **straumr-http**, **straumr-proxy** and **straumr-ws**: `Config::resolver`,
   `ClientLimits::dns` and `ClientLimits::attempt_delay` now also hold with an
   `HttpConnector`, which ignored them: for direct routes, for the name of the proxy, and
@@ -130,6 +167,32 @@ breaking: raise the requirements on all straumr crates together.
   an entry as the host of a proxy URL is read, so an international name, `[::1]` and
   `127.1` now match, and refuses one that is no host, such as `proxy.example:8080`. These
   never matched, and Basic was sent in place of NTLM or Negotiate.
+- **straumr-proxy** and **straumr-http**: An `Error::PacLookup` tells what became of the script: the
+  HTTP status, the error of the request with its TLS error, what the system said of a file, why
+  `nmcli` gave no lease, and at which address a search ended, as
+  `PacDiscovery::Wpad(Some(WpadCandidate::Guess { index }))`. A certificate that was refused behind
+  a redirect was reported as a bad redirect. `Error::tls` gives the TLS error as that of the new
+  `TlsPeer::PacServer`. Added `straumr_http::Error::without_origin`. **Breaking changes**: the
+  `cause` is an `Arc<PacFailureCause>`, and `PacFailureCause`, `WpadFailure` and `PacFetchFailure`
+  are neither `Copy` nor `PartialEq`. `PacFetchFailure::Failed` is `Http`, `Refused` is `Status`,
+  `FileUnreadable` is `File`, and a timeout of the request is in the error that `Http` has.
+  `WpadFailure` has `Lease` and `Domain` alone, with the reason inside. `SettingsFileFailure` is
+  `FileFailure`, and tells `Open` from `Read`.
+- **straumr-proxy**: `ResolverBuilder::helper_environment` gives `gsettings` and `nmcli` the variables
+  you pass and none of the application's, also to find the programs by. Only the locale is still
+  set for them. Without it they go on to inherit the
+  environment of the application whenever one starts.
+- **straumr-proxy**: **Breaking change**: `PacScript::with_runtime` and `with_date_sources` take a
+  `PacScriptTuning`, without the cache lifetimes that only a resolver has. It is
+  `PacTuning::script`, so set `tuning.script.dns_timeout` in place of `tuning.dns_timeout`.
+- **straumr-ws**: Added `blocking::WebSocket::shutdown`, which ends the stream too: the closing
+  handshake, a `close_notify` over TLS, the end of the socket's output, and a wait for the peer's,
+  all within the close timeout. Without it a client that dropped its WebSocket said no
+  `close_notify`, and unread input could cost the peer the last frames. It takes a `Punctual`
+  stream, which that of `blocking::dial` now is as well.
+- **straumr-ws**: `Limits::with_retain` holds for the input buffer too, which kept up to
+  `input_buffer`, or the whole of a larger `feed_all`, until the next read or a release. One
+  over `retain` is freed after each message that leaves nothing unread.
 - **straumr-ws**: The keepalive of an open connection can be changed: `set_keepalive` on the
   WebSocket of both drivers, on both halves of a split one, and on `Connection`. It counts from
   that call, also for a receive that waits. **Breaking change**: it replaces `with_keepalive` of
@@ -439,7 +502,7 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-tls**: Added `CrlStore::retain` for a refresh that retires old lists. An identical
   CRL counts once, also if it is stapled. `Certificate::subject_key_identifier` reads the
   extension, `BoxedRsaPrivateKey::num_primes` tells a key of more than two primes, whose
-  `primes` are not all of them, and `x509::oid` has the identifiers of CRLs and encrypted keys.
+  `primes` are not all of them, and `x509::oid` has the identifiers of CRLs.
 - **straumr-tls**: A ClientHello may take 64 KiB with its handshake header, for every server
   and for `peek_client_hello` and `ClientHelloPeeker`. One that declares more is refused with
   `Error::Decode` as soon as its header is there. A server for one version took more, and

@@ -213,8 +213,7 @@ fn works_blocking(url: &str, dialer: &Dialer) {
         ws.get_mut().set_read_timeout(Some(LIMIT));
         ws.send_text(&large).unwrap();
         assert_eq!(ws.read().unwrap(), Message::text(large.as_str()));
-        ws.finish().unwrap();
-        ws.into_inner().shutdown().unwrap();
+        ws.shutdown().unwrap();
     }
 }
 
@@ -617,6 +616,40 @@ fn test_an_upgrade_cut_off_over_tls_keeps_its_owner() {
         assert!(matches!(e, DialError::Io(_)), "{e:?}");
         assert_eq!(e.tls(), Some((TlsPeer::Origin, &TlsError::Truncated)));
     });
+}
+
+/// The WebSocket is still there when the server hears of the end, so it is no drop.
+#[test]
+fn test_a_dialled_shutdown_ends_the_stream() {
+    let (config, policy) = identity(&[b"http/1.1"]);
+    for secure in [false, true] {
+        let (told, heard) = mpsc::channel();
+        let config = config.clone();
+        let addr = serve(move |s| {
+            let s = s.into_timed();
+            let ended = if secure {
+                let tls = TlsStream::new(s, Connection::server(&config)).unwrap();
+                let mut tls = echo_on(tls).unwrap();
+                tls.close().unwrap();
+                tls.get_ref().shutdown(Shutdown::Write).unwrap();
+                // Without the goodbye of the client this is an error.
+                let ended = tls.read(&mut [0]);
+                ended.and_then(|n| Ok(n + tls.get_mut().read(&mut [0])?))
+            } else {
+                let mut s = echo_on(s).unwrap();
+                s.shutdown(Shutdown::Write).unwrap();
+                s.read(&mut [0])
+            };
+            told.send(ended.map_err(|e| e.kind())).unwrap();
+        });
+        let scheme = if secure { "wss" } else { "ws" };
+        let url = format!("{scheme}://localhost:{}/", addr.port());
+        let dialer = Dialer::new().with_tls(policy.clone()).with_address(addr);
+        let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
+        ws.shutdown().unwrap();
+        assert_eq!(heard.recv_timeout(LIMIT).unwrap(), Ok(0));
+        drop(ws);
+    }
 }
 
 /// Many servers just close the socket. Once both Closes were exchanged, that cuts

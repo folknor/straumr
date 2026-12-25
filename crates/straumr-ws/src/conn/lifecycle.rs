@@ -156,6 +156,17 @@ impl Connection {
         self.output_moved();
     }
 
+    /// Whether the transport itself has failed, in either direction.
+    pub(crate) fn transport_broken(&self) -> bool {
+        matches!(
+            self.writer.phase,
+            Phase::Closed {
+                transport: TransportEnd::Broken,
+                ..
+            }
+        )
+    }
+
     /// Expiry alone can end the transport wait only *after* the parser
     /// finished. A driver may still find a buffered Close at the deadline.
     pub(crate) fn expire_transport(&mut self, unflushed: bool) {

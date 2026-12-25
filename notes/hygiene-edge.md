@@ -65,7 +65,7 @@ Bench: N/A
 - The first step and the doubling of the login backoff: `Duration::from_secs(1 <<
   doubts.min(63))` in `Permit::drop` (`logins.rs`). `LOGIN_BACKOFF` in `tuning.rs` is
   its maximum only.
-- `PacTuning::default()` has its five numbers inline, below the constants.
+- `PacTuning::default()` and `PacScriptTuning::default()` have their numbers inline, below the constants.
 - `Meter::POLL`, `FIRST`, `WIDEST` in `bypass.rs`; 300 in `parse_entry`.
 
 And `tuning.rs` holds things that are no tunables: `wall_now`, `answer`, `NoAnswer`.
@@ -80,19 +80,8 @@ running into one is a public error (`ReaderCapacity`, `WorkerCapacity`,
 
 Enforce: a text rule like `tls-limits-owner` (`^(?:pub(?:\([a-z]+\))? )?const [A-Z_]+:
 (usize|u32|u64|Duration)` outside `tuning.rs`, with exceptions for wire constants), and
-the table test of SHR-031 for completeness.
-
-Bench: N/A
-
-## EDGE-008 - Standalone PAC scripts accept resolver cache lifetimes
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`PacScript::with_runtime` in `pac/script.rs` takes a `PacTuning`. Its
-`script_ttl` and `failure_ttl` govern the resolver cache in `pac/script/cache.rs`.
-A standalone caller holds the script itself and gets load errors directly.
-Give standalone scripts only the DNS timeout, DNS cache lifetime and quarantine
-duration that they use.
+for completeness the test that compares the guide's tables with the compiled settings
+(`crates/straumr-family-tests/tests/settings.rs`).
 
 Bench: N/A
 
@@ -163,33 +152,16 @@ Bench: N/A
 
 Bench: N/A
 
-## EDGE-018 - Preserve terminal PAC and WPAD evidence in the public error chain
-
-In `crates/straumr-proxy/src/error.rs`, the unit variants of `PacFetchFailure`
-and `WpadFailure` cannot carry even a status. Change them together with
-`pac/script/cache/fetch.rs`, `pac/wpad.rs`, the cached causes and `Error::tls`.
-Keep the HTTP status, TLS, content coding or body cause, the file operation and
-I/O error, the lease helper failure and which domain file failed and why.
-Identify a terminal lease or guess by kind and ordinal without retaining URLs,
-paths or hostnames. Share non-copy causes across callers under rules 6 and 7
-of `reference/error-model.md`.
-
-Keep absence distinct from failure. A guessed 404, 410 or 421 can lead to a
-parent candidate. A named 404 and a guessed 403 must still stop the search.
-
-Bench: N/A
-
 ## EDGE-019 - Some failures of a proxy reader still lose their cause
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
 A settings program keeps the errors of its output and of the wait, and macOS that of a worker which could not start. Still
-without: `NativePacFailure::CfNetworkThread`, `ScriptFailure::WorkerStart`, and `WpadFailure`, which calls such a failure
-`Lease` or `Domain` in places.
+without: `NativePacFailure::CfNetworkThread` and `ScriptFailure::WorkerStart`, which are `Copy`.
 
-There are several enums with "deadline, stopped, no thread, capacity, unreadable" and a set of sentences for each.
-`Unanswered` and `Unread` in `aside.rs` are the common core. If they were public (`ReadFailure`), each source would add its
-own part, and the closures that map them would go. Enforce: the type.
+Files of every kind share `FileFailure`, with one conversion from `Unanswered` and `Unread` in `aside.rs`.
+`SettingsProgramFailure` and `MacOsSettingsFailure` still repeat "deadline, stopped, no thread, capacity" with a set of
+sentences each, and map the two themselves. Enforce: the type.
 
 Bench: N/A
 
@@ -218,42 +190,6 @@ then the pains in `strings()` are for nothing, or it holds for all. Enforce: a
 the platform readers.
 
 Bench: N/A
-
-## EDGE-027 - Give the resolver an explicit helper environment policy
-
-In `crates/straumr-proxy/src/resolver.rs`, a resolver can select a desktop
-at construction and then reach another session when `system/process.rs`
-starts a helper at refresh. Standalone `SystemSettings::read` samples afresh
-by design. Keep live inheritance available and allow a caller to pin the
-application environment for desktop helpers and WPAD lease queries. Define
-executable lookup without PATH, clear inheritance for a pinned environment
-and apply the existing locale overrides last. The discovery snapshot filters
-variables and can come from `ResolverBuilder::environment`. Never use those
-inputs to select executables or automatically retain every application secret.
-
-Bench: N/A
-
-## EDGE-028 - Remove the unused test variant of SettingsHelper
-
-In `crates/straumr-proxy/src/error.rs` delete `SettingsHelper::Test` and
-its Display arm together with the corresponding match arm in
-`system/process.rs`. Shell tests now supply the executable privately and
-desktop tests supply raw process outcomes through `posix::read_with`.
-
-Bench: N/A
-
-## EDGE-031 - Bind PAC worker access to admission
-
-In `crates/straumr-proxy/src/work.rs` and `pac/script.rs`, make the turn
-claim carry the worker so evaluation cannot be called without admission.
-The private slot now acquires only by try_lock, but a caller skipping the
-turn could still take an idle slot and make an admitted call hit the
-contention invariant. Preserve the pool rule that neither a place nor the
-turn is held while waiting for the other, including cancellation after a
-job starts.
-
-Bench: PARTLY - `brokkr bench proxy-pac --work evaluate --script small`
-measures the cost per evaluation for one caller, without contention.
 
 ## EDGE-032 - Whether an entry is in use is read from reference counts
 
