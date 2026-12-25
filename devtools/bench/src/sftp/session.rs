@@ -171,17 +171,17 @@ fn next_request(from: &mut PipeReader, into: &mut Vec<u8>) -> io::Result<bool> {
     Ok(true)
 }
 
-fn take_u32(bytes: &[u8]) -> io::Result<(u32, &[u8])> {
+pub(super) fn take_u32(bytes: &[u8]) -> io::Result<(u32, &[u8])> {
     let (head, rest) = bytes.split_first_chunk::<4>().ok_or_else(short)?;
     Ok((u32::from_be_bytes(*head), rest))
 }
 
-fn short() -> io::Error {
+pub(super) fn short() -> io::Error {
     io::Error::other("a request ends early")
 }
 
 /// A message of `kind` with its length prefix.
-fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+pub(super) fn message(kind: u8, body: &[u8]) -> Vec<u8> {
     let length = u32::try_from(body.len() + 1).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(body.len() + 5);
     out.extend_from_slice(&length.to_be_bytes());
@@ -191,7 +191,7 @@ fn message(kind: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// A STATUS with `code` and empty text.
-fn status(id: u32, code: u32) -> Vec<u8> {
+pub(super) fn status(id: u32, code: u32) -> Vec<u8> {
     let mut body = Vec::with_capacity(16);
     body.extend_from_slice(&id.to_be_bytes());
     body.extend_from_slice(&code.to_be_bytes());

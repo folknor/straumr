@@ -37,7 +37,7 @@ function validate(params)
     end
 end
 
-function bench(params)
+function bench(params, keys)
     local gib = params.gib
     local args
     if params.arm == "decoder" then
@@ -65,7 +65,7 @@ function bench(params)
             "planned_bodies_joined", "planned_bytes_joined",
         }
     end
-    local child = result.parse(r, required)
+    local child = result.parse(r, required, keys)
     if child.bytes == 0 then fail("the child decoded nothing") end
     if params.arm == "decoder" then
         if child.planned_bodies_in_place + child.planned_bodies_joined ~= child.messages then

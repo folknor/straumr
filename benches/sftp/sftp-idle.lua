@@ -1,5 +1,5 @@
--- sftp-idle measures wake-ups on idle blocking SFTP sessions over the
--- installed sftp-server. A stderr worker that checked its pipe every
+-- sftp-idle measures wake-ups on idle SFTP sessions over the installed
+-- sftp-server. A stderr worker that checked its pipe every
 -- 50 ms used to wake about 20 times a second per session. On Unix it
 -- now waits in poll for stderr or a stop signal. Read the counts from
 -- one observation window. Its duration is fixed.
@@ -22,7 +22,13 @@
 -- may have been for that. Compare idle wins only with a stop-to-join run
 -- of the same revision beside them.
 --
+-- --driver tokio does both with the Tokio driver, all sessions on one runtime
+-- on one thread. A task takes the place of each stderr worker: read
+-- stderr_tasks and stderr_tasks_left. All tasks of the runtime are counted,
+-- so one that is left can also be waiting for a process.
+--
 --   brokkr bench sftp-idle --sessions 16 --seconds 60
+--   brokkr bench sftp-idle --driver tokio
 --   brokkr bench sftp-idle --case stop-to-join
 
 local result = require("result")
@@ -53,9 +59,12 @@ function preflight(params)
     end
 end
 
-function bench(params)
+function bench(params, keys)
+    -- What reads the stderr of a session, by driver.
+    local reader = params.driver == "tokio" and "stderr_tasks" or "stderr_threads"
     local args = {
         case = params.case,
+        driver = params.driver or "blocking",
         sessions = params.sessions,
         ["sftp-server"] = params.sftp_server,
     }
@@ -63,19 +72,19 @@ function bench(params)
     if params.case == "idle" then
         args.seconds = params.seconds or "60"
         required = { "window_ms", "sessions", "live_sessions", "observation_s",
-            "stderr_threads" }
+            reader }
     else
         args.hold = params.hold or "20"
         required = { "window_ms", "sessions", "close_ms", "workers_gone_ms",
-            "stderr_threads", "stderr_threads_left", "holders_alive" }
+            reader, reader .. "_left", "holders_alive" }
     end
     local r = binary_with(result.options(), "sftp-idle", args):ok()
-    local child = result.parse(r, required)
+    local child = result.parse(r, required, keys)
     if child.live_sessions ~= nil and child.live_sessions ~= child.sessions then
         fail("sessions ended during the window")
     end
-    if child.stderr_threads ~= child.sessions then
-        fail("expected one stderr worker per session")
+    if child[reader] ~= child.sessions then
+        fail("expected one stderr worker or task per session")
     end
     record.child = child
 end

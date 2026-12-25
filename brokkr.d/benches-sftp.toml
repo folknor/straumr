@@ -1,9 +1,27 @@
-# -- sftp: the decoder and idle sessions
+# -- sftp: the decoder, transfers, requests about files, and sessions
 #
-# sftp-decode is ranked on the measured child's wall over a fixed number of
-# bytes. sftp-idle is an idle bench (brokkr.d/benches.toml): its window is a
-# fixed observation time or a stop it waits out, it runs one iteration, and
-# its record is the result.
+# All but two are ranked on the measured child's wall over fixed work.
+# sftp-idle and sftp-close are idle benches (brokkr.d/benches.toml): the
+# window is a fixed observation time or a wait that somebody else ends, they
+# run one iteration, and the record is the result.
+#
+# What --driver, --transport, --clock and --rtt say is the same in every bench
+# that has them:
+#   driver     blocking, or tokio on one runtime on one thread
+#   transport  io: a server thread in the instrument that keeps no data and
+#              counts and checks what it is asked for; process: the installed
+#              OpenSSH sftp-server, with files in the iteration directory.
+#              Both are over pipes, without ssh
+#   clock      own: the driver's own time, for the blocking driver a condition
+#              variable with a timeout. tokio, for the blocking driver: a
+#              runtime on another thread is SessionOptions::clock, so that the
+#              waits arm timers of it, which timers_armed counts
+#   rtt        with io: the server's replies leave this many milliseconds
+#              after their request came. It shows how many round trips there
+#              are and what overlaps, not what they cost the CPU, and the
+#              amount of work has to be given with it
+# An unset amount of work depends on none of these, so runs that differ in one
+# of them did the same.
 
 [bench.sftp-decode]
 script_file = "../benches/sftp/sftp-decode.lua"
@@ -31,12 +49,151 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 iterations = 1
-description = "Idle blocking SFTP sessions: stderr worker wake-ups and CPU, or how long their workers take to stop"
+description = "Idle SFTP sessions: wake-ups and CPU, or how long what reads their stderr takes to stop"
 version = 1
 date = 2026-12-21
 changelog = [{ version = 1, date = 2026-12-21, note = "First version" }]
 params.case = { choices = ["idle", "stop-to-join"], default = "idle", help = "idle: hold sessions open and observe; stop-to-join: close sessions whose stderr a descendant holds" }
+# Without a default, so that runs from before it was there still pair.
+params.driver = { choices = ["blocking", "tokio"], help = "which driver of the crate (default blocking)" }
 params.sessions = { integer = "u32", min = 1, max = 256, default = "16", help = "sessions held open" }
 params.seconds = { integer = "u32", min = 1, max = 3600, help = "idle case: observation seconds (default 60)" }
 params.hold = { integer = "u32", min = 1, max = 600, help = "stop-to-join case: seconds the descendant holds stderr, and the longest the window waits (default 20)" }
+params.sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }
+
+[bench.sftp-transfer]
+script_file = "../benches/sftp/sftp-transfer.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "SFTP uploads and downloads of large files, by driver, server, chunk size and window"
+version = 1
+date = 2026-12-25
+changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+params.direction = { choices = ["upload", "download"], default = "upload", help = "which way the data goes" }
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
+params.transport = { choices = ["io", "process"], default = "io", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
+params.chunk = { integer = "u32", min = 1, max = 255, default = "32", help = "KiB for each read or write request" }
+params.window = { integer = "u32", min = 1, max = 512, default = "64", help = "requests in flight for a transfer" }
+params.publish = { choices = ["plain", "atomic"], help = "upload from memory: write the file itself, or a temporary one that is renamed (default plain)" }
+params.target = { choices = ["new", "existing"], help = "where a file is written here (upload to a process, download to a file): remove it before each transfer, or replace it (default new)" }
+params.local = { choices = ["memory", "file"], default = "memory", help = "the local side: a stream from or to memory, or upload_file and download_file" }
+params.file_mib = { integer = "u32", min = 1, max = 4096, default = "64", help = "MiB in each file, one after another under one name" }
+params.gib = { integer = "u32", min = 1, help = "GiB in all (default 128)" }
+params.clock = { choices = ["own", "tokio"], default = "own", help = "own: the driver's time; tokio, blocking driver only: a runtime on another thread keeps the time" }
+params.rtt = { integer = "u32", min = 1, max = 1000, help = "io transport: milliseconds from request to reply; needs --gib" }
+params.sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }
+
+[bench.sftp-files]
+script_file = "../benches/sftp/sftp-files.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "SFTP uploads and downloads of many small files, one after another"
+version = 1
+date = 2026-12-25
+changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+params.direction = { choices = ["upload", "download"], default = "upload", help = "which way the data goes" }
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
+params.transport = { choices = ["io", "process"], default = "process", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
+params.chunk = { integer = "u32", min = 1, max = 255, default = "32", help = "KiB for each read or write request" }
+params.window = { integer = "u32", min = 1, max = 512, default = "64", help = "requests in flight for a transfer" }
+params.publish = { choices = ["plain", "atomic"], help = "upload from memory: write the file itself, or a temporary one that is renamed (default plain)" }
+params.target = { choices = ["new", "existing"], help = "where a file is written here (upload to a process, download to a file): remove it before each transfer, or replace it (default new)" }
+params.local = { choices = ["file", "memory"], default = "file", help = "the local side: upload_file and download_file, or a stream from or to memory" }
+params.size = { integer = "u32", min = 1, max = 1048576, default = "4096", help = "bytes in each file" }
+params.files = { integer = "u32", min = 1, help = "transfers in all, under 256 names in turn (default 500000)" }
+params.clock = { choices = ["own", "tokio"], default = "own", help = "own: the driver's time; tokio, blocking driver only: a runtime on another thread keeps the time" }
+params.rtt = { integer = "u32", min = 1, max = 1000, help = "io transport: milliseconds from request to reply; needs --files" }
+params.sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }
+
+[bench.sftp-ops]
+script_file = "../benches/sftp/sftp-ops.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "SFTP requests of one round trip each: stat, chmod or rename"
+version = 1
+date = 2026-12-25
+changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+params.op = { choices = ["stat", "chmod", "rename"], default = "stat", help = "stat asks; chmod and rename are changes, which the session accounts for" }
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
+params.transport = { choices = ["io", "process"], default = "io", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
+params.count = { integer = "u32", min = 1, help = "how many (default 5000000)" }
+params.clock = { choices = ["own", "tokio"], default = "own", help = "own: the driver's time; tokio, blocking driver only: a runtime on another thread keeps the time" }
+params.rtt = { integer = "u32", min = 1, max = 1000, help = "io transport: milliseconds from request to reply; needs --count" }
+params.sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }
+
+[bench.sftp-list]
+script_file = "../benches/sftp/sftp-list.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "SFTP listings of a directory with many entries"
+version = 1
+date = 2026-12-25
+changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
+params.transport = { choices = ["io", "process"], default = "io", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
+params.entries = { integer = "u32", min = 1, max = 1000000, default = "10000", help = "files in the directory" }
+params.lists = { integer = "u32", min = 1, help = "how many listings (default 5000)" }
+params.clock = { choices = ["own", "tokio"], default = "own", help = "own: the driver's time; tokio, blocking driver only: a runtime on another thread keeps the time" }
+params.rtt = { integer = "u32", min = 1, max = 1000, help = "io transport: milliseconds from request to reply; needs --lists" }
+params.sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }
+
+[bench.sftp-release]
+script_file = "../benches/sftp/sftp-release.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Letting go of remote files that were open for writing: closed one by one, or dropped"
+version = 1
+date = 2026-12-25
+changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+params.how = { choices = ["close", "drop"], default = "drop", help = "close_file for each, or drop them and leave the closes to the next call" }
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
+params.transport = { choices = ["io", "process"], default = "io", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
+params.held = { integer = "u32", min = 1, max = 512, default = "64", help = "files open at once, all let go together" }
+params.batches = { integer = "u32", min = 1, help = "how many times (default 40000)" }
+params.clock = { choices = ["own", "tokio"], default = "own", help = "own: the driver's time; tokio, blocking driver only: a runtime on another thread keeps the time" }
+params.rtt = { integer = "u32", min = 1, max = 1000, help = "io transport: milliseconds from request to reply; needs --batches" }
+params.sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }
+
+[bench.sftp-session]
+script_file = "../benches/sftp/sftp-session.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "SFTP sessions that open and close, one after another or many at once, beside others"
+version = 1
+date = 2026-12-25
+changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
+params.transport = { choices = ["io", "process"], default = "process", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
+params.sessions = { integer = "u32", min = 1, help = "sessions in all, a multiple of concurrency (default 20480)" }
+params.concurrency = { integer = "u32", min = 1, max = 256, default = "1", help = "how many go through this at once" }
+params.beside = { integer = "u32", min = 1, max = 256, help = "process transport: sessions that are there the whole time (default none)" }
+params.beside_as = { choices = ["idle", "closing"], help = "the sessions beside are open and unused, or wait in close for processes that stay (default closing)" }
+params.clock = { choices = ["own", "tokio"], default = "own", help = "own: the driver's time; tokio, blocking driver only: a runtime on another thread keeps the time" }
+params.sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }
+
+[bench.sftp-close]
+script_file = "../benches/sftp/sftp-close.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+iterations = 1
+description = "Closing SFTP sessions whose server ignores the end of its input, with the default options"
+version = 1
+date = 2026-12-25
+changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
+params.sessions = { integer = "u32", min = 1, max = 256, default = "16", help = "sessions closed at once" }
 params.sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }

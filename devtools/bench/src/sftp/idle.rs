@@ -18,21 +18,25 @@
 //! that cannot be stopped while stderr is open shows as a window as long as
 //! the hold and `stderr_threads_left` above zero, so a change that strands
 //! the worker cannot pass for one that saves wake-ups.
+//!
+//! `--driver tokio` does the same with sessions of the Tokio driver, on one
+//! runtime on the thread of the instrument. What reads stderr there is a task
+//! for each session, reported as `stderr_tasks`, and for `stop-to-join` the
+//! runtime's tasks are counted until none is left, `stderr_tasks_left`. Such a
+//! task can also be one that waits for a process to end.
 
 use std::io::{ErrorKind, Read as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use straumr_sftp::{SessionOptions, SessionTimeout, Sftp};
+use ::tokio::runtime::Handle;
+use straumr_sftp::{SessionOptions, SessionTimeout, Sftp, tokio};
 
+use super::open::{Driver, Holders, WORKER, runtime, say, sftp_server};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, threads_named};
-
-/// The blocking driver's name for the stderr worker, which afterwards waits for a
-/// process that ends late.
-const WORKER: &str = "straumr-stderr";
 
 /// Runs `sftp-idle`.
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
@@ -40,20 +44,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err("sftp-idle requires Linux thread counters in /proc".to_owned());
     }
     let case = args.choice("case", &["idle", "stop-to-join"])?;
-    // The installed OpenSSH sftp-server, found where the repository's own
-    // tests find it, unless the bench names one.
-    let server = match args.optional("sftp-server") {
-        Some(path) => std::path::PathBuf::from(path),
-        None => {
-            if !straumr_test_support::has_peer("sftp-server") {
-                return Err(
-                    "no sftp-server found; install OpenSSH's sftp-server or pass --sftp-server"
-                        .to_owned(),
-                );
-            }
-            straumr_test_support::require_path("sftp-server")
-        }
-    };
+    let driver = Driver::take(args, report)?;
+    let server = sftp_server(args)?;
     let sessions = args.u64("sessions")?;
     if sessions == 0 {
         return Err("--sessions must be at least 1".to_owned());
@@ -62,10 +54,20 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("sessions", sessions);
     if case == "idle" {
         let seconds = args.u64("seconds")?;
-        idle(&server, sessions, seconds, report, markers)
+        match driver {
+            Driver::Blocking => idle(&server, sessions, seconds, report, markers),
+            Driver::Tokio => {
+                runtime()?.block_on(tokio_idle(&server, sessions, seconds, report, markers))
+            }
+        }
     } else {
         let hold = args.u64("hold")?;
-        stop_to_join(&server, sessions, hold, report, markers)
+        match driver {
+            Driver::Blocking => stop_to_join(&server, sessions, hold, report, markers),
+            Driver::Tokio => {
+                runtime()?.block_on(tokio_stop(&server, sessions, hold, report, markers))
+            }
+        }
     }
 }
 
@@ -86,11 +88,11 @@ fn options(seconds: u64) -> Result<SessionOptions, Failure> {
 fn open(
     count: u64,
     options: &SessionOptions,
-    command: impl Fn() -> Command,
+    command: impl Fn() -> Result<Command, Failure>,
 ) -> Result<Vec<Sftp>, Failure> {
     let mut sessions = Vec::new();
     for n in 0..count {
-        let sftp = Sftp::from_command(command(), options.clone())
+        let sftp = Sftp::from_command(command()?, options.clone())
             .map_err(|e| format!("session {n}: {e}"))?;
         sessions.push(sftp);
     }
@@ -112,7 +114,7 @@ fn idle(
 ) -> Outcome {
     let mut phases = Phases::start(markers);
     let options = options(seconds)?;
-    let sessions = open(count, &options, || Command::new(server))?;
+    let sessions = open(count, &options, || Ok(Command::new(server)))?;
 
     phases.open_window();
     thread::sleep(Duration::from_secs(seconds));
@@ -146,54 +148,47 @@ fn stop_to_join(
 ) -> Outcome {
     let mut phases = Phases::start(markers);
     let options = options(hold)?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let address = listener.local_addr().map_err(|e| e.to_string())?;
-    // Each descendant inherits only stderr from the session. Closing the
-    // control sockets releases all holders even on failure or instrument exit.
-    let shell = straumr_test_support::require_path("sh");
-    let command = || {
-        let mut command = Command::new(&shell);
-        command
-            .arg("-c")
-            .arg(
-                r#""$2" stderr-holder --address "$3" --hold "$4" </dev/null >/dev/null & exec "$1""#,
-            )
-            .env_remove("BROKKR_MARKER_FIFO")
-            .arg("sftp-idle-holder")
-            .arg(server)
-            .arg(&exe)
-            .arg(address.to_string())
-            .arg(hold.to_string());
-        command
-    };
+    let mut holders = Holders::listen(count)?;
+    let address = holders.address.clone();
+    let command = || held_command(server, &address, hold);
     let sessions = open(count, &options, command)?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let start = Instant::now();
-    let mut holders = Vec::new();
-    while holders.len() as u64 != count {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(true).map_err(|e| e.to_string())?;
-                holders.push(stream);
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                if start.elapsed() >= Duration::from_secs(2) {
-                    return Err(format!(
-                        "{} holders started for {count} sessions",
-                        holders.len()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(e) => return Err(format!("waiting for stderr holder: {e}")),
-        }
+    while !holders.complete()? {
+        started_late(start, &holders.here, count)?;
+        thread::sleep(Duration::from_millis(1));
     }
-    drop(listener);
     measure(sessions, &holders, hold, report, &mut phases)?;
     drop(holders);
     phases.finish(report);
     Ok(())
+}
+
+/// Starts `server` beside a descendant that inherits only stderr from the
+/// session. Closing the control sockets releases all holders even on failure or
+/// instrument exit.
+fn held_command(server: &Path, address: &str, hold: u64) -> Result<Command, Failure> {
+    let exe = std::env::current_exe().map_err(say)?;
+    let mut command = Command::new(straumr_test_support::require_path("sh"));
+    command
+        .arg("-c")
+        .arg(r#""$2" stderr-holder --address "$3" --hold "$4" </dev/null >/dev/null & exec "$1""#)
+        .env_remove("BROKKR_MARKER_FIFO")
+        .arg("sftp-idle-holder")
+        .arg(server)
+        .arg(exe)
+        .arg(address)
+        .arg(hold.to_string());
+    Ok(command)
+}
+
+fn started_late(start: Instant, holders: &[TcpStream], count: u64) -> Outcome {
+    if start.elapsed() < Duration::from_secs(2) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} holders started for {count} sessions",
+        holders.len()
+    ))
 }
 
 /// In the server's descendant, keep stderr open until teardown or the hold limit.
@@ -213,7 +208,7 @@ pub(super) fn holder(args: &mut Args) -> Outcome {
 
 fn measure(
     sessions: Vec<Sftp>,
-    holders: &[TcpStream],
+    holders: &Holders,
     hold: u64,
     report: &mut Report,
     phases: &mut Phases<'_>,
@@ -244,22 +239,116 @@ fn measure(
     let joined = opened.elapsed();
     phases.close_window();
 
-    // No data travels over these sockets. WouldBlock means the writer
-    // still holds its end open, EOF or an error means it has gone.
-    let alive = holders
-        .iter()
-        .filter(|socket| {
-            socket
-                .peek(&mut [0])
-                .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
-        })
-        .count();
     report.put("hold_s", hold);
     report.put("close_ms", crate::common::millis(closed));
     report.put("workers_gone_ms", crate::common::millis(joined));
     report.put("stderr_threads_left", left);
     // Below the session count, some holder ended before the window did, and
     // the window may have waited for that rather than for a stop.
-    report.put("holders_alive", alive);
+    report.put("holders_alive", holders.alive()?);
+    failure.map_or(Ok(()), Err)
+}
+
+/// Tasks of the current runtime. What the instrument itself awaits is none.
+fn tasks() -> u64 {
+    Handle::current().metrics().num_alive_tasks() as u64
+}
+
+/// As [`open`], with a stderr task each.
+async fn tokio_open(
+    count: u64,
+    options: &SessionOptions,
+    command: impl Fn() -> Result<Command, Failure>,
+) -> Result<Vec<tokio::Sftp>, Failure> {
+    let mut sessions = Vec::new();
+    for n in 0..count {
+        let sftp = tokio::Sftp::from_command(command()?, options.clone());
+        sessions.push(sftp.await.map_err(|e| format!("session {n}: {e}"))?);
+    }
+    let found = tasks();
+    if found != count {
+        return Err(format!("expected {count} stderr tasks, found {found}"));
+    }
+    Ok(sessions)
+}
+
+async fn tokio_idle(
+    server: &Path,
+    count: u64,
+    seconds: u64,
+    report: &mut Report,
+    markers: &Markers,
+) -> Outcome {
+    let mut phases = Phases::start(markers);
+    let options = options(seconds)?;
+    let sessions = tokio_open(count, &options, || Ok(Command::new(server))).await?;
+
+    phases.open_window();
+    ::tokio::time::sleep(Duration::from_secs(seconds)).await;
+    let window = phases.close_window();
+
+    let live = sessions.iter().filter(|s| s.is_usable()).count() as u64;
+    report.put("observation_s", format!("{:.3}", window.as_secs_f64()));
+    report.put("live_sessions", live);
+    report.put("stderr_tasks", tasks());
+    if live != count {
+        return Err(format!(
+            "{} of {count} sessions ended during the window",
+            count - live
+        ));
+    }
+    for (n, sftp) in sessions.into_iter().enumerate() {
+        sftp.close()
+            .await
+            .map_err(|e| format!("closing session {n}: {e}"))?;
+    }
+    phases.finish(report);
+    Ok(())
+}
+
+async fn tokio_stop(
+    server: &Path,
+    count: u64,
+    hold: u64,
+    report: &mut Report,
+    markers: &Markers,
+) -> Outcome {
+    let mut phases = Phases::start(markers);
+    let options = options(hold)?;
+    let mut holders = Holders::listen(count)?;
+    let address = holders.address.clone();
+    let command = || held_command(server, &address, hold);
+    let sessions = tokio_open(count, &options, command).await?;
+    let start = Instant::now();
+    while !holders.complete()? {
+        started_late(start, &holders.here, count)?;
+        ::tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    report.put("stderr_tasks", tasks());
+
+    phases.open_window();
+    let opened = Instant::now();
+    let mut failure = None;
+    for (n, sftp) in sessions.into_iter().enumerate() {
+        if let Err(e) = sftp.close().await {
+            failure.get_or_insert(format!("closing session {n}: {e}"));
+        }
+    }
+    let closed = opened.elapsed();
+    let mut left = tasks();
+    while left > 0 && opened.elapsed() < Duration::from_secs(hold) {
+        ::tokio::time::sleep(Duration::from_millis(1)).await;
+        left = tasks();
+    }
+    let joined = opened.elapsed();
+    phases.close_window();
+
+    report.put("hold_s", hold);
+    report.put("close_ms", crate::common::millis(closed));
+    report.put("workers_gone_ms", crate::common::millis(joined));
+    report.put("stderr_tasks_left", left);
+    report.put("holders_alive", holders.alive()?);
+    drop(holders);
+    phases.finish(report);
     failure.map_or(Ok(()), Err)
 }
