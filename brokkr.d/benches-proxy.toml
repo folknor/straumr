@@ -1,1 +1,120 @@
 # -- proxy: connections through a proxy, settings and scripts
+#
+# Every one of these runs in namespaces of its own, in which there is loopback and
+# nothing else: no other network, no resolver of this machine, no desktop bus. That
+# takes Linux with unprivileged user namespaces, and unshare(1), mount(8) and ip(8). A
+# run where one is missing fails and says which. The few milliseconds that it takes are
+# in the wall and in no phase.
+#
+# proxy-http and proxy-pac build with the feature `pac` of straumr-bench, which brings
+# the engine for PAC scripts. It is slow to build, so no other bench has it.
+# What each measures and how to read it is in its script's header comment.
+
+[bench.proxy-http]
+script_file = "../benches/proxy/proxy-http.lua"
+target = "straumr-bench"
+profile = "release"
+features = ["pac"]
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Sequential requests through HttpConnector by route, by what chooses it and by paths on one origin"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.route = { choices = ["direct", "connect", "forward", "socks4", "socks5"], default = "connect", help = "direct: no proxy; connect: a CONNECT tunnel; forward: absolute form; socks4, socks5: a tunnel through that" }
+params.resolver = { choices = ["fixed", "explicit", "script"], default = "explicit", help = "fixed: Resolver::routes; explicit: a ProxyConfig; script: a PAC script given as text, for which connections are kept by path" }
+params.paths = { integer = "u32", min = 1, max = 4096, default = "64", help = "different paths, asked for in rotation. Up to 8 fit the idle connections that a client keeps for a host" }
+params.reuse = { choices = ["yes", "no"], default = "yes", help = "no: the peer closes every connection with its answer, so each request opens one" }
+params.requests = { integer = "u64", min = 2, default = "200000", help = "requests in the window, at least twice --paths" }
+
+[bench.proxy-down]
+script_file = "../benches/proxy/proxy-down.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "A silent proxy before a live one under the caller's deadline: the first request and those after it"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.silence = { choices = ["connect", "reply"], default = "connect", help = "connect: nobody answers the connection request; reply: the proxy never answers the CONNECT" }
+params.deadline-ms = { integer = "u32", min = 100, max = 8900, default = "5000", help = "the client's connect_timeout, which the two proxies share" }
+params.following = { integer = "u32", min = 1, max = 100000, default = "5", help = "requests after the first. Each can take half the deadline if the silent proxy is not remembered" }
+
+[bench.proxy-settings]
+script_file = "../benches/proxy/proxy-settings.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Reading a desktop's proxy settings through made-up gsettings and nmcli, with their starts counted"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.answer = { choices = ["gnome", "first", "last", "none", "idle"], default = "last", help = "who has the settings: gnome: gsettings; first, last: that profile of NetworkManager; none: no profile; idle: no profile is active" }
+params.profiles = { integer = "u32", min = 1, max = 256, default = "8", help = "active profiles; gnome and idle take 1 only" }
+params.linger-ms = { integer = "u32", min = 0, max = 600, default = "0", help = "how long a helper stays after it has closed its output" }
+params.reads = { integer = "u64", min = 1, default = "1000", help = "readings in the window" }
+
+[data.fixtures.pac.small]
+file = "benches/proxy/small.pac"
+
+[data.fixtures.pac.large]
+file = "benches/proxy/large.pac"
+
+[bench.proxy-pac]
+script_file = "../benches/proxy/proxy-pac.lua"
+target = "straumr-bench"
+profile = "release"
+features = ["pac"]
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Loading a PAC script or asking a loaded one, with the memory that it takes"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.work = { choices = ["load", "evaluate"], default = "evaluate", help = "load: load the script and drop it again; evaluate: ask one loaded script" }
+params.script = { from = "data.fixtures.pac", default = "small", help = "small: a dozen lines of rules; large: a table of 2600 domains and 300 patterns" }
+params.count = { integer = "u64", min = 1, help = "loads or questions in the window; without it a number for the work and the script that takes some seconds" }
+
+[bench.proxy-tunnel]
+script_file = "../benches/proxy/proxy-tunnel.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Bytes through one open tunnel, against the same stream without straumr-proxy around it"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.path = { choices = ["socket", "direct", "connect", "memory", "memory-tunnel"], default = "memory-tunnel", help = "socket: TCP without straumr-proxy; direct, connect: a tunnel over TCP; memory: a stream that takes and gives at once; memory-tunnel: a tunnel over that" }
+params.api = { choices = ["async", "blocking", "tokio"], default = "async", help = "async: the futures-io traits; blocking: BlockingTunnel, TCP only; tokio: tokio's traits" }
+params.direction = { choices = ["down", "up"], default = "down", help = "down: reads; up: writes" }
+params.chunk = { integer = "u32", min = 1, max = 1048576, default = "1024", help = "bytes offered to a call" }
+params.chunks = { integer = "u64", min = 1, help = "chunks in the window; without it a number for the path and the chunk that takes some seconds" }
+
+[bench.proxy-open]
+script_file = "../benches/proxy/proxy-open.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Opens that wait for a name server or a silent address, by a client with a setting against that"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.setting = { choices = ["resolver", "dns", "delay"], default = "resolver", help = "what the client has set: resolver: Config::resolver; dns: ClientLimits::dns, with 64 opens at once; delay: ClientLimits::attempt_delay" }
+params.connector = { choices = ["http", "direct", "connect"], default = "direct", help = "http: straumr-http's own, the reference; direct: HttpConnector with a direct route; connect: the same through a proxy, whose name it then is" }
+params.rounds = { integer = "u32", min = 1, max = 5000, default = "50", help = "rounds in the window: one open each, or 64 at once for dns" }

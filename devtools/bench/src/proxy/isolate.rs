@@ -1,0 +1,142 @@
+//! No proxy workload can reach a network, a name server or the settings of
+//! this machine: each runs in namespaces of its own.
+//!
+//! The measured process writes two files into its scratch directory and becomes
+//! `unshare`, which becomes a shell that prepares the namespaces, which becomes
+//! this binary again with the same arguments and `--inside`. It is the same
+//! process throughout, so the wall and the sidecar are about it. The wall
+//! includes these few milliseconds, no phase does, and the markers are early by
+//! as much.
+//!
+//! Inside there is loopback and nothing else, and an empty `/run`: no resolver
+//! daemon, no D-Bus. Names are asked of 127.0.0.1 alone, where nobody answers
+//! unless the workload has a name server. The home directory is the scratch one.
+//!
+//! Unprivileged user namespaces have to be allowed. Where they are not,
+//! `unshare` says so and the run fails.
+
+use crate::common::{Args, Failure, Outcome};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use straumr_test_support::{require_path, require_peer};
+
+const RESOLV: &str = "nameserver 127.0.0.1\noptions timeout:5 attempts:1\n";
+const NSSWITCH: &str = "hosts: dns\n";
+
+/// `$1` scratch, `$2` the file behind `/etc/resolv.conf`, `$3` the only
+/// directory of the later `PATH` or nothing, `$4` this binary.
+const SETUP: &str = r#"
+set -eu
+scratch=$1 target=$2 path=$3 exe=$4
+shift 4
+mount -t tmpfs tmpfs /run
+if [ -d /var/run ] && ! [ /var/run -ef /run ]; then mount -t tmpfs tmpfs /var/run; fi
+case $target in
+/run/* | /var/run/*) mkdir -p "${target%/*}"; cp "$scratch/resolv.conf" "$target" ;;
+*) mount --bind "$scratch/resolv.conf" "$target" ;;
+esac
+mount --bind "$scratch/nsswitch.conf" /etc/nsswitch.conf
+ip link set lo up
+export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home" XDG_CONFIG_DIRS="$scratch/home"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$scratch/no-bus"
+unset XDG_RUNTIME_DIR
+if [ -n "$path" ]; then export PATH="$path"; fi
+exec "$exe" "$@"
+"#;
+
+fn namespaces() -> Result<String, Failure> {
+    let id = |name: &str| {
+        let link = Path::new("/proc/self/ns").join(name);
+        std::fs::read_link(&link)
+            .map(|id| id.display().to_string())
+            .map_err(|e| format!("{}: {e}", link.display()))
+    };
+    Ok(format!("{}+{}", id("net")?, id("mnt")?))
+}
+
+fn read(path: &str) -> Result<String, Failure> {
+    std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The scratch directory, once inside. The first call does not return: the
+/// process starts over. `helpers` names a directory below the scratch one that
+/// is then the whole `PATH`.
+pub fn enter(args: &mut Args, helpers: Option<&str>) -> Result<PathBuf, Failure> {
+    let scratch = args.path("scratch")?;
+    match args.optional("inside") {
+        Some(outside) => check(&outside).map(|()| scratch),
+        None => Err(leave(&scratch, helpers)?),
+    }
+}
+
+/// Becomes the isolated process. What it returns is why it could not.
+fn leave(scratch: &Path, helpers: Option<&str>) -> Result<Failure, Failure> {
+    if !scratch.is_absolute() || scratch.starts_with("/run") || scratch.starts_with("/var/run") {
+        return Err("--scratch must be absolute and not below /run".to_owned());
+    }
+    let write = |name: &str, text: &str| {
+        std::fs::write(scratch.join(name), text).map_err(|e| format!("{name}: {e}"))
+    };
+    write("resolv.conf", RESOLV)?;
+    write("nsswitch.conf", NSSWITCH)?;
+    let make = |name: &str| {
+        std::fs::create_dir(scratch.join(name)).map_err(|e| format!("creating {name}: {e}"))
+    };
+    make("home")?;
+    if let Some(name) = helpers {
+        make(name)?;
+    }
+    let target =
+        std::fs::canonicalize("/etc/resolv.conf").map_err(|e| format!("/etc/resolv.conf: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
+    let error = require_peer("unshare")
+        .args(["--user", "--map-root-user", "--net", "--mount"])
+        .arg(require_path("sh"))
+        .args(["-c", SETUP, "sh"])
+        .arg(scratch)
+        .arg(target)
+        .arg(helpers.map(|name| scratch.join(name)).unwrap_or_default())
+        .arg(exe)
+        .args(std::env::args_os().skip(1))
+        .arg("--inside")
+        .arg(namespaces()?)
+        .exec();
+    Ok(format!("cannot start unshare: {error}"))
+}
+
+/// That the setup did what it is there for.
+fn check(outside: &str) -> Outcome {
+    let inside = namespaces()?;
+    let same = outside
+        .split('+')
+        .zip(inside.split('+'))
+        .any(|(a, b)| a == b);
+    if same || outside.split('+').count() != 2 {
+        return Err("the namespaces are those of the caller".to_owned());
+    }
+    let devices = read("/proc/net/dev")?;
+    let names: Vec<_> = devices
+        .lines()
+        .skip(2)
+        .filter_map(|line| line.split(':').next())
+        .map(str::trim)
+        .collect();
+    if names != ["lo"] {
+        return Err(format!("there is more network than loopback: {names:?}"));
+    }
+    let mounts = read("/proc/self/mounts")?;
+    let run = mounts
+        .lines()
+        .rfind(|line| line.split_whitespace().nth(1) == Some("/run"));
+    if !run.is_some_and(|line| line.starts_with("tmpfs /run tmpfs")) {
+        return Err("/run is not covered".to_owned());
+    }
+    // Older systems have it apart from `/run`. A cache daemon there would ask for us.
+    if Path::new("/var/run/nscd").exists() {
+        return Err("/var/run is not covered".to_owned());
+    }
+    if read("/etc/resolv.conf")? != RESOLV || read("/etc/nsswitch.conf")? != NSSWITCH {
+        return Err("the name server of this machine is still in use".to_owned());
+    }
+    Ok(())
+}
