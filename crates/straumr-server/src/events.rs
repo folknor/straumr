@@ -5,6 +5,8 @@
 //! owes a report. Everybody else knows it weakly, so that a receiver hears the
 //! end once the server is done and nothing is left to report, whatever requests
 //! the application has kept.
+#[cfg(feature = "web")]
+use crate::exchange::UploadState;
 use crate::{
     BodyError, Peer, Phase,
     failure::{Failed, FailureCause, Shown},
@@ -214,6 +216,9 @@ pub(crate) struct Whose {
     /// connection wants to know what goes on for it.
     #[cfg(feature = "web")]
     pub busy: Option<Arc<AtomicUsize>>,
+    /// That of the request, for what becomes of its upload and its reply.
+    #[cfg(feature = "web")]
+    pub exchange: Option<Arc<UploadState>>,
 }
 impl Whose {
     pub fn failure(&self, phase: Phase, failed: Failed) {
@@ -229,6 +234,23 @@ impl Whose {
     /// An upload that failed and was answered.
     pub fn upload_failure(&self, error: &BodyError) {
         self.failure(Phase::Body, error.clone().into());
+    }
+    /// Report how the upload of the request has failed, if it has and nobody did so
+    /// before. Whoever may be the last to know calls this: the handler need not
+    /// come back.
+    #[cfg(feature = "web")]
+    pub fn upload_over(&self) {
+        if let Some(error) = self.exchange.as_ref().and_then(|e| e.untold()) {
+            self.upload_failure(error);
+        }
+    }
+    /// See [`UploadState::break_off`].
+    #[cfg(feature = "web")]
+    pub fn break_off(&self, failed: Failed) -> Failed {
+        match &self.exchange {
+            Some(exchange) => exchange.break_off(failed),
+            None => failed,
+        }
     }
     pub fn panicked(&self, phase: Phase) {
         self.events.upgrade().emit(ListenerEvent::Panicked {

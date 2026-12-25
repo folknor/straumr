@@ -263,6 +263,7 @@ impl Drop for Running<'_> {
 /// A request, from its head until neither its stream nor its work is left.
 struct Stream<'a> {
     mail: Arc<Mail>,
+    whose: Whose,
     waker: Waker,
     work: Option<Running<'a>>,
     /// The connection has let go of it, or its client has, before its work was
@@ -308,6 +309,8 @@ impl Stream<'_> {
     fn shut(&mut self) {
         self.close();
         self.mail.over();
+        // The upload cannot fail any more, and the work may never come back.
+        self.whose.upload_over();
     }
     fn close(&mut self) {
         self.open = false;
@@ -333,6 +336,8 @@ impl Stream<'_> {
         // that it has called.
         self.cut |= self.work.is_some();
         if self.complete && !ends && self.work.is_some() {
+            self.mail.state.end(lost);
+            self.whose.upload_over();
             self.close();
             self.mail.leave(room, lost);
             return;
@@ -352,6 +357,7 @@ impl Drop for Stream<'_> {
         self.work = None;
         // Now that nobody leaves another waker there.
         self.mail.over();
+        self.whose.upload_over();
     }
 }
 
@@ -793,12 +799,19 @@ impl<'a> Conn<'a> {
             clock,
             cfg.upload_timeout,
         );
+        let busy = Arc::default();
+        let whose = Whose {
+            busy: Some(Arc::clone(&busy)),
+            exchange: Some(Arc::clone(&state)),
+            ..self.whose.clone()
+        };
         let mut known = Stream {
+            whose: whose.clone(),
             waker: Waker::from(Arc::new(Caller(Arc::clone(&mail)))),
             mail: Arc::clone(&mail),
             work: None,
             cut: false,
-            busy: Arc::default(),
+            busy,
             open: true,
             complete,
             received: 0,
@@ -822,10 +835,6 @@ impl<'a> Conn<'a> {
             req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
             req.info = self.info.clone();
             req.threads = Some(self.threads.clone());
-            let whose = Whose {
-                busy: Some(Arc::clone(&known.busy)),
-                ..self.whose.clone()
-            };
             req.whose = Some(whose.clone());
             known.work = Some(self.start(req, mail, whose));
         }
@@ -866,6 +875,8 @@ impl<'a> Conn<'a> {
     }
     /// The engine of HTTP/1.1 refuses such a head itself.
     fn too_large(&self, stream: &mut Stream<'_>, method: &Method) {
+        // Whatever comes of it all the same is no second failure.
+        stream.mail.state.close();
         let error = PeerError::BodyTooLarge;
         self.whose
             .failure(Phase::Head, HeadFailure::Parse(error).failed());
@@ -984,6 +995,8 @@ impl<'a> Conn<'a> {
             Err(refused) => {
                 if let Some(error) = refused {
                     let failed = Failed::internal(io::Error::other(error));
+                    let failed = stream.whose.break_off(failed);
+                    stream.whose.upload_over();
                     self.whose.failure(Phase::Response, failed);
                     stream.halt();
                 }

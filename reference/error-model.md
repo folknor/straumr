@@ -266,6 +266,21 @@ up, that is recorded before, and without a reason it was an abort. The guard tha
 first passes this on (`Cut`), as an error of its own with the same `Cancelled`. So does an HTTP/2
 connection whose time is up, to work that had lost its stream before.
 
+A worker that writes the body of a reply finds out that its reader has gone, and gets the
+error that ended the exchange as well. That is told before the reader is dropped, and
+settled with that: a worker whose reader the application had dropped before has lost nothing
+with the connection, and gets a bare `BrokenPipe`, which says that nobody reads and nothing
+of the client. So does one behind a panic, which is none of the connection's ends. If this
+side breaks a reply off, because its source was silent or had another length, only the
+workers that write for the same request by then get the error. If there are none left, the
+listener gets the original and no copy of it.
+
+A failed upload is reported once, by whoever is the first to know that the handler has
+returned or will not: the driver behind a reply, the guard over a handler that was dropped or has
+panicked, or the end of the HTTP/2 stream. This comes before the panic or the end, unless a
+connection and the work on its request find out at the same time. An upload that the client cut short by leaving is not
+told beside a connection or stream that has ended over just that.
+
 Nobody is dropped only because the server ends while it is parked. After the cut
 `web::blocking::Server` runs each parked connection a last time, so it finds the end
 itself and reports by the usual way: the first failure of its output or the error of its session

@@ -264,6 +264,13 @@ holds over HTTP/1.1 too, also for synchronous code that outlives its connection.
 `BodyError::Unavailable` means that the reply or the work on the request was over first, or
 that the request was refused at its head.
 
+If the connection or the request ends under synchronous code that writes a reply, as in
+`Reply::writer`, the first flush that finds nobody to take it, or a write once a block is full,
+gives the error that ended it:
+`Cancelled::ConnectionDeadline` for `connection_timeout`, for one, and not that the client has
+left. A bare `ErrorKind::BrokenPipe` from a worker means that nobody reads the reply any more
+and that no such error is the reason, for example because a layer has dropped its reader.
+
 An HTTP/2 upload that had arrived in full has not failed when its stream or its
 connection ends. If `on_disconnect` lets the handler go on, it can read the rest until the
 work on its request is done. Of the uploads of requests that a client has cancelled, the server
@@ -451,6 +458,11 @@ server.serve()?;
 # Ok(())
 # }
 ```
+
+A request body that failed by a timeout or a limit is a `Failure` in `Phase::Body`, also if its
+handler panics or is dropped after that. The panic or the end of the connection is an event of
+its own. A client that leaves in the middle of its upload, and takes the request along with that,
+is one event.
 
 Every `ListenerEvent` emitted by `straumr-server` (`Rejected`, `AcceptRetry`,
 `Failure`, `Panicked`, `LingerLimit`) is also reported in redacted form to

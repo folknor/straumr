@@ -5,7 +5,7 @@ use super::{
     sse, sync,
 };
 use crate::{
-    BodyError, Cancelled, FailureCause, Method, OutgoingBody, Response,
+    BodyError, FailureCause, Method, OutgoingBody, Response,
     exchange::UploadState,
     failure::{Failed, Kept},
 };
@@ -206,7 +206,8 @@ impl Streamed {
                 }
             }),
             Source::Push(producer) => sync::check(admitted, move |alive| {
-                run_empty(producer, alive).map_err(|failed| failed.error)
+                let alive = || alive().map_err(Failed::application);
+                run_empty(producer, &alive).map_err(|failed| failed.error)
             }),
             Source::Async(_) | Source::Held(_) => unreachable!("nothing to offload"),
         });
@@ -230,10 +231,10 @@ fn pour(mut reader: impl io::Read, out: &mut Destination<'_>) -> io::Result<()> 
 /// counts, whatever the producer makes of it.
 pub(super) fn run_empty(
     producer: Producer,
-    alive: &dyn Fn() -> Result<(), Cancelled>,
+    alive: &dyn Fn() -> Result<(), Failed>,
 ) -> Result<(), Failed> {
     struct Nothing<'a> {
-        alive: &'a dyn Fn() -> Result<(), Cancelled>,
+        alive: &'a dyn Fn() -> Result<(), Failed>,
         failed: Option<(FailureCause, Kept)>,
         /// Set while it is asked, since the producer may catch a panic.
         broken: bool,
@@ -264,7 +265,7 @@ pub(super) fn run_empty(
             Ok(0)
         }
         fn flush(&mut self) -> io::Result<()> {
-            self.check(|sink| Ok((sink.alive)()?))
+            self.check(|sink| (sink.alive)())
         }
     }
     let mut sink = Nothing {
@@ -717,8 +718,12 @@ impl Reply {
     /// On [`blocking::Server`] with HTTP/1 it runs on the connection's thread,
     /// compressed or not. On HTTP/2 and on the Tokio HTTP/1 driver it gets a
     /// worker of its own. Either way it
-    /// learns from a failing write that the
-    /// peer has left, so write a heartbeat during quiet periods. That only
+    /// learns from a failing write or flush that nobody takes the rest, so write a
+    /// heartbeat during quiet periods. If the connection or the request has
+    /// ended, the error says why: the client may have left, or a time of this
+    /// server's be up, which is a [`Cancelled`](crate::Cancelled). A worker whose
+    /// reader was dropped by the application gets a bare
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). The heartbeat only
     /// helps if a [`BodyFilter`] around it lets something of it through. A
     /// thread of its own takes a worker: with every
     /// one of [`App::max_workers`](super::App::max_workers) busy, or no thread

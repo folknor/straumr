@@ -993,6 +993,283 @@ fn whoever_reads_a_body_hears_of_an_abort() {
     drop(client);
 }
 
+/// A producer on a worker, or on the connection's own thread, gets the error that
+/// has ended its connection or its stream, and not that the client has left if it
+/// has not.
+#[test]
+fn whoever_writes_a_reply_hears_what_has_ended_it() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        /// Declared empty, so it runs ahead of the head.
+        Empty,
+        Written,
+        /// Read and passed on by a layer.
+        Layer,
+    }
+    everywhere(|at| {
+        for (end, http2, way) in [Ends::Left, Ends::Slow, Ends::Time, Ends::Drain]
+            .into_iter()
+            .flat_map(|end| [(end, false), (end, true)])
+            .flat_map(|(end, http2)| {
+                [Way::Empty, Way::Written, Way::Layer].map(|way| (end, http2, way))
+            })
+        {
+            // It writes nothing that a client could fail to take.
+            if end == Ends::Slow && way == Way::Empty {
+                continue;
+            }
+            let begun = Arc::<AtomicUsize>::default();
+            let (tx, told) = mpsc::channel();
+            let mut app = app();
+            if way == Way::Layer {
+                app.layer(|req, next| async move {
+                    match next.run(req).await.into_reader() {
+                        Ok(reader) => Reply::stream(ok(), None, reader),
+                        Err(error) => error.into(),
+                    }
+                });
+            }
+            let begins = Arc::clone(&begun);
+            app.route(Method::GET, "/write", BodyLimit(0), move |_| {
+                let (tx, begins) = (tx.clone(), Arc::clone(&begins));
+                let length = (way == Way::Empty).then_some(0);
+                let reply = Reply::writer(ok(), length, move |out| {
+                    begins.fetch_add(1, Ordering::SeqCst);
+                    let block = vec![7; if end == Ends::Slow { 1 << 16 } else { 1 }];
+                    let error = loop {
+                        let wrote = if way == Way::Empty {
+                            Ok(())
+                        } else {
+                            out.write_all(&block)
+                        };
+                        if let Err(error) = wrote.and_then(|()| out.flush()) {
+                            break error;
+                        }
+                        if end != Ends::Slow {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    };
+                    tx.send(error).unwrap();
+                    // Whatever it makes of that.
+                    Err(io::Error::other("the producer's own"))
+                });
+                async { reply }
+            });
+            let server = start_with(at, app, ending(end));
+            let mut stream = None;
+            let mut client = None;
+            if http2 {
+                client = Some(server.client_with(conn::Config::default().auto_release(false)));
+                let client = client.as_mut().unwrap();
+                let get = client.get("/write");
+                reaches(&begun, 1);
+                if end == Ends::Left {
+                    client.conn.reset(get, ErrorCode::CANCEL);
+                    client.flush().unwrap();
+                }
+            } else {
+                let mut one = server.stream(&[b"http/1.1"]);
+                one.write_all(b"GET /write HTTP/1.1\r\nHost: a\r\n\r\n")
+                    .unwrap();
+                one.flush().unwrap();
+                reaches(&begun, 1);
+                stream = (end != Ends::Left).then_some(one);
+            }
+            // On its own thread and ahead of the head it cannot find out.
+            let blind = at.0 == Kind::Threads && !http2 && way == Way::Empty && end == Ends::Left;
+            if end == Ends::Drain || blind {
+                (server.stop)();
+            }
+            let at = format!("{at:?} {end:?} http2={http2} {way:?}");
+            if blind {
+                continue;
+            }
+            let error = told.recv_timeout(TIME).expect(&at);
+            let reason = payload::<Cancelled>(&error);
+            let same = match end {
+                Ends::Time => reason == Some(Cancelled::ConnectionDeadline),
+                Ends::Drain => reason == Some(Cancelled::DrainExpired),
+                Ends::Slow => error.kind() == io::ErrorKind::TimedOut && reason.is_none(),
+                Ends::Left if http2 => payload(&error) == Some(ResetCause::Peer(ErrorCode::CANCEL)),
+                // By a look at the client, or by a write.
+                _ => {
+                    matches!(reason, Some(Cancelled::PeerDisconnected(_)))
+                        || error.raw_os_error().is_some()
+                }
+            };
+            assert!(same, "{at}: {error:?}");
+            drop((stream, client));
+            let events = server.finish();
+            let mut causes = failures(&events);
+            // The client has gone without a goodbye.
+            causes.retain(|(phase, _)| *phase != Phase::Head);
+            let [(_, cause)] = causes[..] else {
+                panic!("{at}: {events:?}");
+            };
+            let same = match end {
+                Ends::Time | Ends::Drain => Some(cause) == reason.map(FailureCause::Cancelled),
+                Ends::Slow => cause == FailureCause::Timeout,
+                _ => matches!(
+                    cause,
+                    FailureCause::Transport
+                        | FailureCause::Cancelled(Cancelled::PeerDisconnected(_))
+                ),
+            };
+            assert!(same, "{at}: {events:?}");
+        }
+    });
+}
+
+/// Nobody has waited for longer than `silence`, and the rest of an HTTP/2
+/// connection goes on.
+#[test]
+fn a_producer_that_was_silent_for_too_long_hears_that() {
+    everywhere(|at| {
+        for http2 in [false, true] {
+            // There it has the thread of the connection, and may take its time.
+            if at.0 == Kind::Threads && !http2 {
+                continue;
+            }
+            let (tx, told) = mpsc::channel();
+            let mut app = app();
+            app.route(Method::GET, "/quiet", BodyLimit(0), move |_| {
+                let tx = tx.clone();
+                let reply = Reply::writer(ok(), None, move |out| {
+                    out.write_all(b"x")?;
+                    out.flush()?;
+                    thread::sleep(MOMENT * 3);
+                    let error = out.write_all(b"y").and_then(|()| out.flush());
+                    tx.send(error.unwrap_err()).unwrap();
+                    Ok(())
+                });
+                async { reply }
+            });
+            let server = start_with(at, app, |setup| setup.config.silence = MOMENT);
+            if http2 {
+                let mut client = server.client();
+                let get = client.get("/quiet");
+                assert!(client.wait(get).reset.is_some());
+            } else {
+                let mut stream = server.stream(&[b"http/1.1"]);
+                stream
+                    .write_all(b"GET /quiet HTTP/1.1\r\nHost: a\r\n\r\n")
+                    .unwrap();
+                stream.flush().unwrap();
+                let _cut_off = stream.read_to_end(&mut Vec::new());
+            }
+            let error = told.recv_timeout(TIME).unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(error.get_ref().is_some(), "{at:?} {error:?}");
+            let mut causes = failures(&server.finish());
+            // The client has gone without a goodbye.
+            causes.retain(|(phase, _)| *phase != Phase::Head);
+            let silent = (Phase::Response, FailureCause::Application);
+            assert_eq!(causes, [silent], "{at:?} {http2}");
+        }
+    });
+}
+
+/// The upload has failed before that, and is told of first.
+#[test]
+fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fate {
+        Panics,
+        Dropped,
+        /// It outlives its stream, and nobody waits for it.
+        Goes,
+        Time,
+    }
+    everywhere(|at| {
+        for (fate, http2, late) in [Fate::Panics, Fate::Dropped, Fate::Goes, Fate::Time]
+            .into_iter()
+            .flat_map(|fate| [(fate, false), (fate, true)])
+            .flat_map(|(fate, http2)| [(fate, http2, false), (fate, http2, true)])
+        {
+            if fate == Fate::Goes && !http2 {
+                continue;
+            }
+            let begun = Arc::<AtomicUsize>::default();
+            let count = Arc::clone(&begun);
+            let mut app = app();
+            app.route(Method::POST, "/lose", BodyLimit(4), move |req| {
+                let count = Arc::clone(&count);
+                async move {
+                    assert!(req.body.collect(BodyLimit(4)).await.is_err());
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert!(fate != Fate::Panics, "on purpose");
+                    std::future::pending::<Response>().await
+                }
+            });
+            let server = start_with(at, app, |setup| {
+                if late {
+                    setup.config.upload_timeout = MOMENT;
+                }
+                if fate == Fate::Time {
+                    setup.config.transport.connection_timeout = Some(MOMENT * 3);
+                }
+                if fate == Fate::Goes {
+                    setup.config.on_disconnect = OnDisconnect::Ignore;
+                    setup.admission.drain_timeout = MOMENT;
+                    setup.left = 1;
+                }
+            });
+            let part: &[u8] = if late { b"par" } else { b"parts" };
+            let mut kept: Option<Box<dyn std::any::Any>>;
+            if http2 {
+                let mut client = server.client();
+                let post = client.post("/lose");
+                client.send(post, part, false);
+                reaches(&begun, 1);
+                if matches!(fate, Fate::Dropped | Fate::Goes) {
+                    client.conn.reset(post, ErrorCode::CANCEL);
+                    client.flush().unwrap();
+                }
+                kept = Some(Box::new(client));
+            } else {
+                let mut stream = server.stream(&[b"http/1.1"]);
+                let head = "POST /lose HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+                stream.write_all(head.as_bytes()).unwrap();
+                write!(stream, "{}\r\n", part.len()).unwrap();
+                stream.write_all(part).unwrap();
+                stream.flush().unwrap();
+                reaches(&begun, 1);
+                kept = (fate != Fate::Dropped).then(|| Box::new(stream) as _);
+            }
+            let at = format!("{at:?} {fate:?} http2={http2} late={late}");
+            let first = server.event();
+            let cause = if late {
+                FailureCause::Timeout
+            } else {
+                FailureCause::Limit
+            };
+            assert_eq!(failures(&[first]), [(Phase::Body, cause)], "{at}");
+            let second = server.event();
+            let left = matches!(
+                second,
+                ListenerEvent::Failure {
+                    cause: FailureCause::Cancelled(Cancelled::PeerDisconnected(_)),
+                    ..
+                }
+            );
+            let same = match fate {
+                Fate::Panics => matches!(second, ListenerEvent::Panicked { .. }),
+                Fate::Dropped | Fate::Goes => left,
+                Fate::Time => {
+                    let over = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
+                    failures(std::slice::from_ref(&second)) == [(Phase::Connection, over)]
+                }
+            };
+            assert!(same, "{at}: {second:?}");
+            kept.take();
+            let mut events = failures(&server.finish());
+            // The client has gone without a goodbye.
+            events.retain(|(phase, _)| *phase != Phase::Head);
+            assert!(events.is_empty(), "{at}: {events:?}");
+        }
+    });
+}
+
 /// The client takes none of the reply, while the body is still read beside it.
 #[test]
 fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {

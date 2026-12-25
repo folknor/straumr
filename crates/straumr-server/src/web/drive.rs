@@ -67,7 +67,7 @@ pub enum OnDisconnect {
     Ignore,
     /// Drop the source of a streamed reply while it has nothing to send. An
     /// asynchronous source is dropped soon after. A synchronous one on a worker
-    /// finds that nobody reads it. On [`blocking::Server`](super::blocking::Server)
+    /// is told so once it flushes or has filled a block. On [`blocking::Server`](super::blocking::Server)
     /// it has the thread of the connection, and finds out by writing.
     EndReply,
     /// Also drop the future of a handler, and of the layers around it, while it
@@ -771,7 +771,10 @@ impl Upload {
         let Some(interim) = self.state.interim(&mut self.pump, c) else {
             return Ok(false);
         };
-        let interim = interim.map_err(|e| Failed::internal(e).at(Phase::Continue))?;
+        let interim = interim.map_err(|e| {
+            let failed = Failed::internal(e).at(Phase::Continue);
+            self.state.break_off(failed)
+        })?;
         let sent = w.write(&interim, d).await;
         sent.map_err(|e| self.state.lose_wire(Phase::Continue, e))?;
         Ok(true)
@@ -779,7 +782,8 @@ impl Upload {
     /// A driver that is dropped while it gets what the handler has asked for was
     /// at the body, or at the interim response while it sent that. After each of
     /// those waits the phase is the handler's again. An error that ends the
-    /// exchange carries its own.
+    /// exchange carries its own, and is told before the `task` goes, which may hold
+    /// a reader of a reply.
     async fn run(
         mut self,
         w: &mut impl Wire,
@@ -814,14 +818,14 @@ impl Upload {
                 // found out ahead of the reader is not held against the
                 // request then.
                 if self.state.closed() {
-                    return self.attend(w, c, false, task).await;
+                    return self.attend(w, c, false, task.as_mut()).await;
                 }
                 if let Some(result) = terminal.take() {
                     match result {
                         Ok(()) => drop(self.send.try_send(Ok(Vec::new()))),
                         Err(error) => self.fail(error),
                     }
-                    return self.attend(w, c, true, task).await;
+                    return self.attend(w, c, true, task.as_mut()).await;
                 }
                 let start = (cfg.transport.clocks.monotonic)();
                 match self.pump.poll(c, start) {
@@ -853,7 +857,7 @@ impl Upload {
                         let sent = self.interim(w, c, d).await;
                         w.phase(Phase::Handler);
                         if !sent? {
-                            return self.attend(w, c, false, task).await;
+                            return self.attend(w, c, false, task.as_mut()).await;
                         }
                     }
                     Ok(UploadStep::Read(d, limit)) => {
@@ -889,20 +893,20 @@ impl Upload {
                             Waited::Reply(done) => {
                                 return Ok(done.unwrap_or_else(|panic| resume_unwind(panic)));
                             }
-                            Waited::Closed => return self.attend(w, c, false, task).await,
+                            Waited::Closed => return self.attend(w, c, false, task.as_mut()).await,
                             Waited::Received(Ok(())) => {
                                 let now = (cfg.transport.clocks.monotonic)();
                                 self.pump.waited(now.saturating_duration_since(start));
                             }
                             Waited::Received(Err(e)) => {
                                 if e.cause == FailureCause::Internal {
-                                    return Err(e.at(Phase::Body));
+                                    return Err(self.state.break_off(e.at(Phase::Body)));
                                 }
                                 if !crate::exchange::phase_timeout(&e.error) {
                                     return Err(self.state.lose_wire(Phase::Body, e.error));
                                 }
                                 self.fail(BodyError::Timeout(limit));
-                                return self.attend(w, c, false, task).await;
+                                return self.attend(w, c, false, task.as_mut()).await;
                             }
                         }
                     }
@@ -910,7 +914,7 @@ impl Upload {
             }
             let packet = std::mem::take(&mut self.spare);
             if self.send.try_send(Ok(packet)).is_err() {
-                return self.attend(w, c, terminal.is_some(), task).await;
+                return self.attend(w, c, terminal.is_some(), task.as_mut()).await;
             }
         }
     }
@@ -1067,7 +1071,7 @@ pub(super) async fn expect_eof(
         && let Source::Push(producer) = source
     {
         let producer = std::mem::replace(producer, Box::new(|_| Ok(())));
-        return reply::run_empty(producer, &|| w.alive());
+        return reply::run_empty(producer, &|| Ok(w.alive()?));
     }
     let extra = pull(w, source, held, &mut [0]).await?;
     let length = BodyLength::new(0).consume(extra);
@@ -1098,7 +1102,7 @@ impl Unsent {
         let response = match self {
             Self::Gone(failed) => return Err(failed),
             Self::Refused(failed) => {
-                whose.failure(Phase::Response, failed);
+                whose.failure(Phase::Response, whose.break_off(failed));
                 crate::invalid_response()
             }
             Self::Busy => crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE),
@@ -1195,7 +1199,7 @@ async fn commit(
 }
 
 /// Report what went wrong before the reply was there.
-pub(super) fn tell(whose: &Whose, reply: &mut Reply, upload: Option<&BodyError>) {
+pub(super) fn tell(whose: &Whose, reply: &mut Reply) {
     // A handler that passes a failed upload on is reported for both: it
     // may as well have failed on something else after that.
     let (error, spoiled) = match reply.trouble.take() {
@@ -1205,28 +1209,50 @@ pub(super) fn tell(whose: &Whose, reply: &mut Reply, upload: Option<&BodyError>)
     if let Some(error) = error {
         whose.failure(Phase::Handler, Failed::handler(error));
     }
-    if let Some(e) = upload {
-        whose.upload_failure(e);
-    }
+    whose.upload_over();
     if let Some(error) = spoiled {
         whose.failure(Phase::Response, Failed::application(error));
     }
 }
 
-/// Settles the upload however its exchange ends, also when the connection's
-/// task is dropped while the handler still waits. Whoever has the body on
-/// another thread hears why then.
-struct Settle {
-    state: Arc<UploadState>,
-    /// None once the exchange has come to its own end.
+/// Settles the upload however the wait for the handler ends, also when the
+/// connection's task is dropped or the handler panics. Whoever has the body on
+/// another thread hears why then, and so does a worker that writes the reply. A
+/// failed upload is reported here if the handler did not come back.
+///
+/// Once more for the time of the answer, when the upload is settled. Drop it
+/// before whatever may hold a reader of the reply.
+struct Settle<'a> {
+    state: &'a UploadState,
+    whose: &'a Whose,
+    /// None once this has come to its own end.
     cut: Option<Cut>,
+    /// There is a reply, which is told of together with the upload.
+    replied: bool,
 }
-impl Drop for Settle {
+impl<'a> Settle<'a> {
+    fn new(state: &'a UploadState, whose: &'a Whose, cut: Cut) -> Self {
+        Self {
+            state,
+            whose,
+            cut: Some(cut),
+            replied: false,
+        }
+    }
+    fn done(mut self, replied: bool) {
+        self.cut = None;
+        self.replied = replied;
+    }
+}
+impl Drop for Settle<'_> {
     fn drop(&mut self) {
         if let Some(lost) = self.cut.as_ref().and_then(Cut::lost) {
             self.state.lose(lost);
         }
         self.state.close();
+        if !self.replied {
+            self.whose.upload_over();
+        }
     }
 }
 
@@ -1261,12 +1287,13 @@ fn with_head<'a>(out: &mut Vec<u8>, body: &'a [u8]) -> &'a [u8] {
 }
 
 /// Send a reply. `unread` says that part of the request was not read, which
-/// rules out a handoff.
+/// rules out a handoff. The source of the body stays in the reply, so that the
+/// caller can say why this has failed before its reader goes.
 async fn answer(
     w: &mut impl Wire,
     c: &mut ServerConn,
     site: &Site<'_>,
-    mut reply: Reply,
+    reply: &mut Reply,
     unread: bool,
     bufs: &mut Out,
 ) -> Result<Option<Upgrade>, Failed> {
@@ -1284,7 +1311,7 @@ async fn answer(
     let clocks = cfg.transport.clocks;
     let out = &mut bufs.wire;
     let sent = if taken {
-        commit(w, c, site, &mut reply, out).await
+        commit(w, c, site, reply, out).await
     } else {
         let refused = crate::HandoffRefused.into();
         Err(Unsent::Refused(Failed::application(refused)))
@@ -1297,7 +1324,7 @@ async fn answer(
             let last = w.stopping() || lost(w);
             let response = if last { response.close() } else { response };
             let (plan, response) = instead(c, response, &date, out)?;
-            reply = Reply::from(response);
+            *reply = Reply::from(response);
             (plan, None)
         }
     };
@@ -1311,8 +1338,9 @@ async fn answer(
     send(w, cfg, out).await?;
     match plan {
         BodyPlan::None => {
-            if let ReplyBody::Upgrade(upgrade) = reply.body
-                && c.is_upgraded()
+            if c.is_upgraded()
+                && let ReplyBody::Upgrade(upgrade) =
+                    std::mem::replace(&mut reply.body, ReplyBody::Buffered)
             {
                 return Ok(Some(upgrade));
             }
@@ -1323,7 +1351,7 @@ async fn answer(
             }
         }
         BodyPlan::Stream(token) => {
-            let ReplyBody::Stream(mut body) = reply.body else {
+            let ReplyBody::Stream(body) = &mut reply.body else {
                 unreachable!("only streamed replies declare a stream")
             };
             if let Some(admitted) = admitted.take() {
@@ -1583,8 +1611,8 @@ pub(crate) async fn drive(
                 let mut unread = false;
                 if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
                     unread = true;
-                    let reply = app.decorate(response.into());
-                    answer(w, &mut c, &site, reply, unread, &mut bufs).await?;
+                    let mut reply = app.decorate(response.into());
+                    answer(w, &mut c, &site, &mut reply, unread, &mut bufs).await?;
                 }
                 close(w, unread).await?;
                 return Ok(None);
@@ -1595,7 +1623,6 @@ pub(crate) async fn drive(
         req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
         req.info = info.clone();
         req.threads = Some(threads.clone());
-        req.whose = Some(whose.clone());
         let framing = req.head.view().framing();
         let method = req.head.view().method();
         let state = Arc::new(UploadState::wire(
@@ -1603,30 +1630,44 @@ pub(crate) async fn drive(
             cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX)),
             now,
         ));
+        let whose = Whose {
+            exchange: Some(Arc::clone(&state)),
+            ..whose.clone()
+        };
+        req.whose = Some(whose.clone());
+        let site = Site {
+            whose: &whose,
+            ..site
+        };
+        let cut = w.cut();
+        // Each guard is dropped before the work of the application, whose end would
+        // tell a reader that there is no more, and not why.
         let mut reply = if framing == crate::BodyFraming::None {
-            let leave = w.leave();
-            w.handle(|_| Some(0), app.serve(req, leave)).await?
+            let mut work = std::pin::pin!(app.serve(req, w.leave()));
+            let settle = Settle::new(&state, &whose, cut);
+            let reply = w.handle(|_| Some(0), work.as_mut()).await;
+            let reply = reply.map_err(|failed| state.lose_wire(Phase::Handler, failed.error));
+            settle.done(reply.is_ok());
+            reply?
         } else {
-            let cut = Some(w.cut());
             let mut exchange =
                 std::pin::pin!(w.exchange(&mut c, app, cfg, req, Arc::clone(&state)));
-            // Dropped before the exchange, whose end would tell the reader that
-            // there is no more, and not why.
-            let mut settle = Settle {
-                state: Arc::clone(&state),
-                cut,
-            };
+            let settle = Settle::new(&state, &whose, cut);
             let reply = exchange.as_mut().await;
-            settle.cut = None;
+            settle.done(reply.is_ok());
             reply?
         };
-        tell(&whose, &mut reply, state.failure());
+        tell(&whose, &mut reply);
         reply.answers(&method);
         // What was dropped behind the request was not read either.
         let unread = !state.finished() || lost(w);
         Exchange::before_reply(&mut c, unread, w.stopping());
-        let sent = answer(w, &mut c, &site, reply, unread, &mut bufs);
-        let state = Box::pin(sent).await?;
+        let settle = Settle::new(&state, &whose, w.cut());
+        let sent = answer(w, &mut c, &site, &mut reply, unread, &mut bufs);
+        let sent = Box::pin(sent).await;
+        settle.done(true);
+        let state = sent.map_err(|failed| whose.break_off(failed))?;
+        drop(reply);
         // answer retains a handoff only when the wire supports it and the
         // HTTP engine accepted the switching response.
         debug_assert_eq!(c.is_upgraded(), state.is_some());

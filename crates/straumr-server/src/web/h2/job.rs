@@ -40,6 +40,7 @@ impl<A: Deref<Target = App>> Job<A> {
         let failed = match done {
             Ok(done) => done,
             Err(payload) => {
+                whose.upload_over();
                 whose.panicked(mail.phase());
                 sync::contained(|| drop(payload));
                 Err(None)
@@ -72,15 +73,13 @@ impl<A: Deref<Target = App>> Job<A> {
         let mut reply = app.serve(req, sync::Leave::default()).await;
         // The loss of the client is told by the connection.
         let state = Arc::clone(&mail.state);
-        let failure = upload_failure(&state);
         if let Some(trouble) = &mut reply.trouble
             && learned(trouble.error.as_ref(), &state, &mail)
         {
             trouble.error = None;
         }
-        drive::tell(&whose, &mut reply, failure);
+        drive::tell(&whose, &mut reply);
         reply.answers(&method);
-        let told = failure.is_some();
         let sent = if mail.is_over() {
             Ok(())
         } else {
@@ -89,25 +88,19 @@ impl<A: Deref<Target = App>> Job<A> {
                 mail: &mail,
                 cfg: &cfg,
             };
-            answer(&mut page, &app, &whose, &method, reply).await
+            match answer(&mut page, &app, &whose, &method, &mut reply).await {
+                // Nobody wants it, and why that is has been said, also to a worker
+                // that writes it. This is asked once: what is told to a worker is
+                // reported, whatever becomes of the stream since.
+                Err(_) if mail.is_over() => Ok(()),
+                sent => sent.map_err(|failed| whose.break_off(failed)),
+            }
         };
-        // The body goes on beside the reply, and can fail as long.
-        if !told && let Some(error) = upload_failure(&state) {
-            whose.upload_failure(error);
-        }
-        match sent {
-            Ok(()) => Ok(()),
-            // Nobody wants it, and why that is has been said.
-            Err(_) if mail.is_over() => Ok(()),
-            Err(failed) => Err(Some(failed)),
-        }
-    }
-}
-
-fn upload_failure(state: &UploadState) -> Option<&BodyError> {
-    match state.first_failure()? {
-        UploadFailure::Body(error) => Some(error),
-        UploadFailure::Connection(_) => None,
+        drop(reply);
+        // The body goes on beside the reply, and can fail as long. The stream
+        // looks once more when it ends.
+        whose.upload_over();
+        sent.map_err(Some)
     }
 }
 
@@ -134,6 +127,7 @@ impl Page<'_> {
         sent.map_err(|Over| gone().into())
     }
 }
+/// Never told to anybody: only the connection knows why the stream is over.
 fn gone() -> Cancelled {
     Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset)
 }
@@ -175,12 +169,14 @@ impl Runs for Page<'_> {
     }
 }
 
+/// The source of the body stays in the reply, so that the caller can say why this
+/// has failed before its reader goes.
 async fn answer(
     page: &mut Page<'_>,
     app: &App,
     whose: &Whose,
     method: &Method,
-    mut reply: Reply,
+    reply: &mut Reply,
 ) -> Result<(), Failed> {
     let clocks = page.cfg.transport.clocks;
     let head = |reply: &Reply| ResponseHead::new(method, &reply.response, &clocks.date());
@@ -190,10 +186,10 @@ async fn answer(
     let ready = if switches || matches!(reply.body, ReplyBody::Upgrade(_)) {
         Err(Unsent::Refused(Failed::application(HandoffRefused.into())))
     } else {
-        match head(&reply) {
+        match head(reply) {
             Err(error) => Err(Unsent::Refused(Failed::application(usage(error)))),
             Ok(head) if head.takes_body() => {
-                let furnished = drive::furnish(page, whose, &mut reply).await;
+                let furnished = drive::furnish(page, whose, reply).await;
                 furnished.map(|admitted| (head, admitted))
             }
             Ok(head) => Ok((head, None)),
@@ -202,8 +198,8 @@ async fn answer(
     let (head, admitted) = match ready {
         Ok(ready) => ready,
         Err(unsent) => {
-            reply = unsent.stand_in(app, whose)?.into();
-            let head = head(&reply).map_err(|error| Failed::internal(usage(error)))?;
+            *reply = unsent.stand_in(app, whose)?.into();
+            let head = head(reply).map_err(|error| Failed::internal(usage(error)))?;
             (head, None)
         }
     };
@@ -217,7 +213,7 @@ async fn answer(
             })
             .await;
     }
-    let ReplyBody::Stream(mut body) = reply.body else {
+    let ReplyBody::Stream(body) = &mut reply.body else {
         let bytes = reply.response.take_body().unwrap_or_default();
         return buffered(page, head, &bytes, trailers).await;
     };
@@ -341,10 +337,9 @@ mod tests {
             )));
             assert!(state.lost());
             if failed_first {
-                assert!(matches!(upload_failure(&state), Some(BodyError::TooLarge)));
-            } else {
-                assert!(upload_failure(&state).is_none());
+                assert!(matches!(state.untold(), Some(BodyError::TooLarge)));
             }
+            assert!(state.untold().is_none());
         }
     }
 
@@ -356,7 +351,7 @@ mod tests {
             let n = count.fetch_add(1, Ordering::Relaxed);
             Poll::Ready((n == 0).then_some(Ok(b"first")))
         });
-        let reply = Reply::chunks(Response::new(FinalStatus::OK), None, pieces)
+        let mut reply = Reply::chunks(Response::new(FinalStatus::OK), None, pieces)
             .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) });
         let clock = std::time::Instant::now;
         let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, clock);
@@ -374,7 +369,7 @@ mod tests {
         let app = App::default();
         let whose = Whose::default();
         let method = Method::GET;
-        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &method, reply));
+        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &method, &mut reply));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(send.as_mut().poll(&mut cx).is_pending());
         assert!(mail.collect().unwrap().head.is_some());
@@ -398,7 +393,7 @@ mod tests {
         let polls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&polls);
         let response = Response::new(FinalStatus::OK).body(vec![1_u8; BLOCK + 1]);
-        let reply = Reply::from(response).trailers(async move {
+        let mut reply = Reply::from(response).trailers(async move {
             count.fetch_add(1, Ordering::Relaxed);
             Ok(Trailers::new().field("grpc-status", "0"))
         });
@@ -418,7 +413,7 @@ mod tests {
         let app = App::default();
         let whose = Whose::default();
         let method = Method::GET;
-        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &method, reply));
+        let mut send = std::pin::pin!(answer(&mut page, &app, &whose, &method, &mut reply));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(send.as_mut().poll(&mut cx).is_pending());
         let first = mail.collect().unwrap();

@@ -1,4 +1,6 @@
 //! Per-request decisions shared by the server drivers.
+#[cfg(feature = "web")]
+use crate::failure::Kept;
 use crate::{
     BodyError, ExchangeConfig, RequestHead, ServerEvent, UploadLimit, failure::Failed,
     time::Deadline,
@@ -7,11 +9,14 @@ use crate::{
     BodyFraming, BodyLimit, BodyPlan, HttpDate, Method, PeerError, PreparedResponse, Progress,
     Response, ServerConn,
 };
-#[cfg(feature = "web")]
-use std::task::{Context, Poll, Waker};
 use std::{
     io,
     time::{Duration, Instant},
+};
+#[cfg(feature = "web")]
+use std::{
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    task::{Context, Poll, Waker},
 };
 
 /// A connection cancellation must escape the exchange, and so must a
@@ -386,7 +391,8 @@ impl HeadFailure {
 }
 
 /// What the application did with the body of one request, shared by the body
-/// it holds and the driver that feeds it.
+/// it holds and the driver that feeds it. Also what has ended the exchange, for
+/// the workers that make its [reply](Reading).
 ///
 /// The parser runs ahead of the application by whatever happened to arrive
 /// together, so its own progress must not decide whether a connection can be
@@ -401,6 +407,61 @@ pub(crate) struct UploadState {
     total: Option<(Deadline, fn() -> Instant)>,
     /// The peer can go on sending it while the answer is under way.
     duplex: bool,
+    /// The first loss of the connection or stream, whatever the upload was at.
+    loss: OnceLock<Kept>,
+    /// The workers that write for a reader of the reply. One that is done is gone.
+    workers: Mutex<Vec<Weak<Fate>>>,
+}
+/// What a worker is told once its reader has gone: why, or None if whoever had
+/// that did not want the rest.
+#[cfg(feature = "web")]
+type Fate = OnceLock<Option<Kept>>;
+/// The worker's side of a [`Reading`]. Let go of it before the outcome of the work
+/// is told: an error is only shared with those that still have one.
+#[cfg(feature = "web")]
+#[derive(Default)]
+pub(crate) struct Writing(Arc<Fate>);
+#[cfg(feature = "web")]
+impl Writing {
+    /// The error of a write once nobody reads any more. Without a reason that says
+    /// nothing of the client.
+    pub fn error(&self) -> io::Error {
+        match self.0.get() {
+            Some(Some(end)) => end.told(),
+            _ => io::ErrorKind::BrokenPipe.into(),
+        }
+    }
+}
+/// Held by whoever reads what a worker writes for a reply, and dropped before the
+/// channels between the two. The reason is settled then: what ends the exchange
+/// later has not ended this.
+#[cfg(feature = "web")]
+pub(crate) struct Reading {
+    /// None if no server drives this.
+    exchange: Option<Arc<UploadState>>,
+    fate: Weak<Fate>,
+}
+#[cfg(feature = "web")]
+impl Reading {
+    pub fn new(exchange: Option<Arc<UploadState>>) -> (Self, Writing) {
+        let writing = Writing::default();
+        let fate = Arc::downgrade(&writing.0);
+        if let Some(exchange) = &exchange {
+            let mut workers = exchange.workers();
+            workers.retain(|fate| fate.strong_count() > 0);
+            workers.push(Weak::clone(&fate));
+        }
+        (Self { exchange, fate }, writing)
+    }
+}
+#[cfg(feature = "web")]
+impl Drop for Reading {
+    fn drop(&mut self) {
+        if let Some(fate) = self.fate.upgrade() {
+            let loss = self.exchange.as_ref().and_then(|e| e.loss.get().cloned());
+            let _first = fate.set(loss);
+        }
+    }
 }
 /// Record who reports the first failure together with the error. Losing the
 /// connection later cannot change whose failure the reader saw.
@@ -441,6 +502,8 @@ struct UploadFlow {
     /// The connection is lost, so no answer goes out, whatever is made of the
     /// failure.
     lost: bool,
+    /// Whoever reports a failure of the upload has done so.
+    told: bool,
     /// One per side to avoid allocating a channel per upload just for
     /// closure. Clone, drop and wake outside the lock since all three can
     /// run the executor's code.
@@ -492,7 +555,56 @@ impl UploadState {
     pub fn fail(&self, failure: BodyError) -> BodyError {
         self.record(UploadFailure::Body(failure))
     }
+    /// The failure of the upload itself, for whoever is the first to ask. That one
+    /// reports it. An upload that the client has cut short by leaving is none
+    /// once it is told that the exchange has ended over that.
+    pub fn untold(&self) -> Option<&BodyError> {
+        let mut flow = self.flow();
+        let UploadFailure::Body(error) = self.first_failure()? else {
+            return None;
+        };
+        let short = matches!(error, BodyError::Malformed(PeerError::UnexpectedEof));
+        let left = self.loss.get().is_some_and(Kept::is_departure);
+        if short && left {
+            return None;
+        }
+        (!std::mem::replace(&mut flow.told, true)).then_some(error)
+    }
+    fn workers(&self) -> std::sync::MutexGuard<'_, Vec<Weak<Fate>>> {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The exchange has lost its client, also if no upload fails with that. Tell
+    /// this before a reader of the reply is dropped.
+    pub fn end(&self, loss: &BodyError) {
+        let kept = || match loss {
+            BodyError::Io(error) => Kept::shared(Arc::clone(error)),
+            other => Kept::new(other.clone().into()),
+        };
+        self.loss.get_or_init(kept);
+    }
+    /// This side breaks the reply off, over an error that it reports. Tell this
+    /// before a reader of the reply is dropped. The workers of this exchange get the
+    /// same error once their readers go. If there are none it stays as it is, and nobody else has any of it: the
+    /// request may get another reply, or its body be read on.
+    pub fn break_off(&self, failed: Failed) -> Failed {
+        let fates: Vec<_> = std::mem::take(&mut *self.workers())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|fate| fate.get().is_none())
+            .collect();
+        if fates.is_empty() || self.loss.get().is_some() {
+            return failed;
+        }
+        failed.kept(|kept| {
+            for fate in &fates {
+                let _first = fate.set(Some(kept.clone()));
+            }
+        })
+    }
     fn record(&self, failure: UploadFailure) -> BodyError {
+        if let UploadFailure::Connection(loss) = &failure {
+            self.end(loss);
+        }
         let mut flow = self.flow();
         flow.lost |= matches!(failure, UploadFailure::Connection(_));
         // Whoever has all of the body has lost nothing with the connection.
@@ -797,6 +909,70 @@ mod tests {
                 Some(BodyError::Timeout(UploadLimit::Total))
             ));
         }
+    }
+
+    /// What ended it when its reader went is what a worker is told, and nothing
+    /// that came later or was not about it.
+    #[test]
+    fn a_worker_hears_why_its_own_reader_has_gone() {
+        use crate::Cancelled;
+        #[derive(Debug)]
+        struct Own;
+        let state = || {
+            Arc::new(UploadState::wire(
+                BodyFraming::None,
+                Deadline::NEVER,
+                Instant::now,
+            ))
+        };
+        let lost = || BodyError::Io(Arc::new(Cancelled::DrainExpired.into()));
+        let own = || Failed::application(io::Error::other(Own));
+        let bare = |writing: &Writing| {
+            let error = writing.error();
+            error.kind() == io::ErrorKind::BrokenPipe && error.get_ref().is_none()
+        };
+        impl std::fmt::Display for Own {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("test")
+            }
+        }
+        impl std::error::Error for Own {}
+
+        // The application has dropped the first reader.
+        let one = state();
+        let (dropped, first) = Reading::new(Some(Arc::clone(&one)));
+        let (held, second) = Reading::new(Some(Arc::clone(&one)));
+        drop(dropped);
+        one.lose(lost());
+        drop(held);
+        assert!(bare(&first));
+        let reason = |writing: &Writing| crate::time::cancelled(&writing.error());
+        assert_eq!(reason(&second), Some(Cancelled::DrainExpired));
+        // The upload had not failed with that, and a late worker hears it too.
+        assert!(one.failure().is_none());
+        let (late, third) = Reading::new(Some(Arc::clone(&one)));
+        drop(late);
+        assert_eq!(reason(&third), Some(Cancelled::DrainExpired));
+
+        // Nobody else has the error, so it is the original.
+        let two = state();
+        let (done, writing) = Reading::new(Some(Arc::clone(&two)));
+        drop(writing);
+        let failed = two.break_off(own());
+        assert!(failed.error.get_ref().unwrap().is::<Own>());
+        drop(done);
+        // A reply that is refused has nothing to do with the one after it.
+        let (refused, first) = Reading::new(Some(Arc::clone(&two)));
+        let failed = two.break_off(own());
+        assert!(failed.error.get_ref().unwrap().is::<Kept>());
+        let (between, third) = Reading::new(Some(Arc::clone(&two)));
+        drop(between);
+        assert!(bare(&third));
+        let (next, second) = Reading::new(Some(Arc::clone(&two)));
+        two.lose(lost());
+        drop((refused, next));
+        assert!(first.error().get_ref().unwrap().is::<Kept>());
+        assert_eq!(reason(&second), Some(Cancelled::DrainExpired));
     }
 
     /// It is lost all the same for whoever sends the reply.

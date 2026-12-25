@@ -479,8 +479,13 @@ impl Failed {
     /// get the same error.
     #[cfg(feature = "web")]
     pub fn shared(self, tell: impl FnOnce(&BodyError)) -> Self {
+        self.kept(|kept| tell(&BodyError::Io(kept.share())))
+    }
+    /// The same for anybody else.
+    #[cfg(feature = "web")]
+    pub fn kept(self, tell: impl FnOnce(&Kept)) -> Self {
         let kept = Kept::new(self.error);
-        tell(&BodyError::Io(kept.share()));
+        tell(&kept);
         Self {
             error: kept.into_error(),
             ..self
@@ -614,6 +619,15 @@ pub(crate) struct Kept(Arc<io::Error>);
 impl Kept {
     pub fn new(error: io::Error) -> Self {
         Self(Arc::new(error))
+    }
+    pub fn shared(error: Arc<io::Error>) -> Self {
+        Self(error)
+    }
+    /// Whether the end of the client's input was taken for its departure. A reset or
+    /// a write that has failed is something else that happened.
+    pub fn is_departure(&self) -> bool {
+        let gone = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted);
+        crate::time::cancelled(&self.0) == Some(gone)
     }
     pub fn share(&self) -> Arc<io::Error> {
         Arc::clone(&self.0)

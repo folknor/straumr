@@ -200,19 +200,22 @@ impl Running {
     }
     /// The one failure so far is that the client has left.
     fn left(&self, phase: Phase, end: End) {
-        let ListenerEvent::Failure {
-            phase: seen, cause, ..
-        } = self.events.recv_timeout(LONG).unwrap()
-        else {
-            panic!("no failure");
-        };
-        let kind = match end {
-            End::Reset => ErrorKind::ConnectionReset,
-            _ => ErrorKind::ConnectionAborted,
-        };
-        let left = FailureCause::Cancelled(Cancelled::PeerDisconnected(kind));
-        assert_eq!((seen, cause), (phase, left), "{end:?}");
+        has_left(&self.events.recv_timeout(LONG).unwrap(), phase, end);
     }
+}
+fn has_left(event: &ListenerEvent, phase: Phase, end: End) {
+    let ListenerEvent::Failure {
+        phase: seen, cause, ..
+    } = event
+    else {
+        panic!("no failure");
+    };
+    let kind = match end {
+        End::Reset => ErrorKind::ConnectionReset,
+        _ => ErrorKind::ConnectionAborted,
+    };
+    let left = FailureCause::Cancelled(Cancelled::PeerDisconnected(kind));
+    assert_eq!((*seen, *cause), (phase, left), "{end:?}");
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -443,9 +446,22 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
             entered.recv_timeout(LONG).unwrap();
             let _peer = end.leave(peer, driver);
             wait(&mut dropped, &format!("{driver:?} {does:?} {end:?}"));
-            if does != Does::SpinsAfterRead {
-                server.left(Phase::Handler, end);
+            if does == Does::SpinsAfterRead {
+                continue;
             }
+            let mut event = server.events.recv_timeout(LONG).unwrap();
+            // That it was too long is another matter than the client's leaving, if
+            // somebody has found out before that.
+            if does == Does::FailsElsewhere
+                && let ListenerEvent::Failure {
+                    phase: Phase::Body,
+                    cause: FailureCause::Limit,
+                    ..
+                } = event
+            {
+                event = server.events.recv_timeout(LONG).unwrap();
+            }
+            has_left(&event, Phase::Handler, end);
         }
     }
 }

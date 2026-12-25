@@ -7,7 +7,11 @@ use super::{
     filter::{self, BodySink, Chain},
 };
 use crate::{
-    BodyLimit, Cancelled, Phase, Response, events::Owing, failure::Failed, time::Deadline,
+    BodyLimit, Phase, Response,
+    events::Owing,
+    exchange::{Reading, Writing},
+    failure::Failed,
+    time::Deadline,
 };
 use futures_lite::{AsyncRead, Stream as _, future::block_on, io::Cursor};
 use std::{
@@ -533,6 +537,8 @@ pub(super) fn terminal(error: io::Error) -> io::Error {
 }
 /// The outcome of a body's producer, read as the end of the body.
 struct Checked {
+    /// First, see there. None inside of a pipe, which has its own.
+    _reading: Option<Reading>,
     outcome: Pin<Box<async_channel::Receiver<Checking>>>,
     /// It ended well, and does so again for whoever asks. A failure is told
     /// once and never turns into an end.
@@ -540,8 +546,9 @@ struct Checked {
 }
 type Checking = Result<io::Result<()>, Panicked>;
 impl Checked {
-    fn new(outcome: async_channel::Receiver<Checking>) -> Self {
+    fn new(reading: Option<Reading>, outcome: async_channel::Receiver<Checking>) -> Self {
         Self {
+            _reading: reading,
             outcome: Box::pin(outcome),
             ended: false,
         }
@@ -568,10 +575,10 @@ impl AsyncRead for Checked {
 }
 /// Run a body that should turn out empty on its worker, and return a reader
 /// that ends once it has. The job is given a way to ask whether that reader
-/// still wants to know.
+/// still wants to know, whose error says why not.
 pub(super) fn check(
     admitted: Admitted,
-    job: impl FnOnce(&dyn Fn() -> Result<(), Cancelled>) -> io::Result<()> + Send + 'static,
+    job: impl FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<()> + Send + 'static,
 ) -> Reader {
     let Admitted {
         thread,
@@ -581,13 +588,14 @@ pub(super) fn check(
     } = admitted;
     let (tx, rx) = async_channel::bounded(1);
     let asked = tx.clone();
+    let (reading, writing) = Reading::new(whose.exchange.clone());
     let owing = whose.owing();
     let work = move || {
         let job = move |(): &mut ()| {
+            let writing = writing;
             job(&|| {
                 if asked.is_closed() {
-                    let gone = io::ErrorKind::BrokenPipe;
-                    return Err(Cancelled::PeerDisconnected(gone));
+                    return Err(writing.error());
                 }
                 Ok(())
             })
@@ -595,7 +603,7 @@ pub(super) fn check(
         perform(tx, permit, owing, Phase::Response, (), job);
     };
     thread.run(Box::new(move || ambient.run(work)));
-    Reader::plain(Checked::new(rx))
+    Reader::plain(Checked::new(Some(reading), rx))
 }
 
 /// A worker keeps its permit until the call returns, even if nobody waits.
@@ -920,6 +928,8 @@ struct PipeWriter {
     joins: bool,
     /// What is still to come of a body whose length is known.
     left: Option<u64>,
+    /// Why the reader has gone, once it has.
+    writing: Writing,
 }
 impl PipeWriter {
     /// Whether all of `buf` could go into the block that waits. The piece that
@@ -940,13 +950,13 @@ impl PipeWriter {
     }
     /// Wait until the last block has been taken, and make `buf` the next.
     fn publish(&mut self) -> io::Result<()> {
-        let gone = |_| io::Error::from(io::ErrorKind::BrokenPipe);
-        self.free.recv_blocking().map_err(gone)?;
+        let free = self.free.recv_blocking();
+        free.map_err(|_| self.writing.error())?;
         std::mem::swap(&mut *lock(&self.block), &mut self.buf);
         // The message that there is room outlives the reader that sent it.
         self.ready.try_send(()).map_err(|refused| {
             debug_assert!(refused.is_closed(), "two blocks under way");
-            io::ErrorKind::BrokenPipe.into()
+            self.writing.error()
         })
     }
 }
@@ -984,13 +994,15 @@ impl Write for PipeWriter {
 impl BodySink for PipeWriter {
     fn alive(&mut self) -> io::Result<()> {
         if self.ready.is_closed() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(self.writing.error());
         }
         Ok(())
     }
 }
 /// Reads the blocks of a [`PipeWriter`], and then how its producer ended.
 struct Piped {
+    /// First, see there.
+    _reading: Reading,
     block: Arc<Mutex<Vec<u8>>>,
     ready: Pin<Box<async_channel::Receiver<()>>>,
     free: async_channel::Sender<()>,
@@ -1026,7 +1038,12 @@ impl AsyncRead for Piped {
     }
 }
 /// The two ends of a pipe for a body of `length`, if that is known.
-fn ends(joins: bool, length: Option<u64>, end: Checked) -> (PipeWriter, Piped) {
+fn ends(
+    joins: bool,
+    length: Option<u64>,
+    (reading, writing): (Reading, Writing),
+    end: async_channel::Receiver<Checking>,
+) -> (PipeWriter, Piped) {
     let block = Arc::<Mutex<_>>::default();
     let (ready_tx, ready_rx) = async_channel::bounded(1);
     let (free_tx, free_rx) = async_channel::bounded(1);
@@ -1038,13 +1055,15 @@ fn ends(joins: bool, length: Option<u64>, end: Checked) -> (PipeWriter, Piped) {
         buf: Vec::new(),
         joins,
         left: length,
+        writing,
     };
     let reader = Piped {
+        _reading: reading,
         block,
         ready: Box::pin(ready_rx),
         free: free_tx,
         current: Cursor::new(Vec::new()),
-        end,
+        end: Checked::new(None, end),
     };
     (writer, reader)
 }
@@ -1063,10 +1082,11 @@ pub(super) fn pipe(
         whose,
         ambient,
     } = admitted;
+    let two = Reading::new(whose.exchange.clone());
     let owing = whose.owing();
     let joins = matches!(source, filter::Work::Read(_));
     let (ended, end) = async_channel::bounded(1);
-    let (out, reader) = ends(joins, length, Checked::new(end));
+    let (out, reader) = ends(joins, length, two, end);
     let job = move || {
         // The outcome is there before the writer goes, so whoever has read
         // the last block finds it.
@@ -1076,7 +1096,12 @@ pub(super) fn pipe(
             owing,
             Phase::Response,
             out,
-            move |out: &mut PipeWriter| source.run(chain, out).and_then(|()| out.flush()),
+            move |out: &mut PipeWriter| {
+                let done = source.run(chain, out).and_then(|()| out.flush());
+                // An error of its own is nobody else's then.
+                out.writing = Writing::default();
+                done
+            },
         );
     };
     thread.run(Box::new(move || ambient.run(job)));
@@ -1094,7 +1119,7 @@ mod pipe_tests {
     /// The ends of a pipe that nobody runs a job for.
     fn bare(joins: bool, length: Option<u64>) -> (PipeWriter, Piped) {
         let (_, end) = async_channel::bounded(1);
-        ends(joins, length, Checked::new(end))
+        ends(joins, length, Reading::new(None), end)
     }
     fn next(reader: &mut Piped) -> Vec<u8> {
         let mut out = vec![0; 2 * BLOCK];
@@ -1173,7 +1198,7 @@ mod pipe_tests {
     fn a_worker_that_is_done_waits_for_nobody() {
         for case in 0..3 {
             let (tx, end) = async_channel::bounded(1);
-            let (out, mut reader) = ends(false, None, Checked::new(end));
+            let (out, mut reader) = ends(false, None, Reading::new(None), end);
             let permit = Arc::new(Workers::new(1)).permit().unwrap();
             let worker = std::thread::spawn(move || {
                 let owing = Whose::default().owing();

@@ -1109,6 +1109,8 @@ impl Listen {
             events: self.events.sink.weak(),
             #[cfg(feature = "web")]
             busy: None,
+            #[cfg(feature = "web")]
+            exchange: None,
         };
         let slot = Slot {
             whose: whose.clone(),

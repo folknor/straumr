@@ -1119,7 +1119,9 @@ impl Wire for Direct<'_> {
         req.body = Body::new(Box::new(borrowed), Arc::clone(&state));
         let watched = cfg.on_disconnect == OnDisconnect::EndRequest;
         let peer = watched.then_some(Watched::Lent(&lease.0));
-        let reply = attend(self.cell, &life, peer, app.serve(req, self.leave())).await;
+        // It goes after the reason is told, and may hold a reader of a reply.
+        let mut work = std::pin::pin!(app.serve(req, self.leave()));
+        let reply = attend(self.cell, &life, peer, work.as_mut()).await;
         // What a look has found says so already.
         let reply = reply.map_err(|failed| match failed.phase {
             Some(_) => failed,
