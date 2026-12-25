@@ -2,7 +2,7 @@
 use super::*;
 use straumr_http_core::h2::{
     ErrorCode,
-    conn::{self, Event, ResetCause},
+    conn::{self, Event, PeerGoAway, ResetCause},
     frame::{DEFAULT_MAX_FRAME_SIZE, FrameHeader, FrameType, HEADER_LEN, flags},
     hpack::HeaderField,
 };
@@ -65,6 +65,9 @@ pub(super) struct H2Engine {
     /// Set while a probe is unanswered, even one that is given forever.
     ping_end: Option<Deadline>,
     probe_bytes: usize,
+    /// The last `GOAWAY` was one that no peer may send. The core has it in place
+    /// of the one before.
+    raised: bool,
 }
 
 impl H2Engine {
@@ -93,6 +96,7 @@ impl H2Engine {
             ping_interval: cfg.ping_interval,
             ping_end: None,
             probe_bytes: 0,
+            raised: false,
         }
     }
 }
@@ -119,18 +123,17 @@ impl Engine for H2Engine {
     }
     fn feed(&mut self, bytes: &[u8], _: bool, now: Instant) -> Result<usize> {
         if bytes.is_empty() {
-            // A GOAWAY resets only what it leaves out. The others learn of its
-            // code here.
-            return Err(match self.conn.peer_goaway() {
-                Some(why) => Error::with_plain_source(ErrorKind::Truncated, why),
-                None => Error::new(ErrorKind::Truncated),
-            });
+            return Err(Error::new(ErrorKind::Truncated));
         }
         self.quiet = now;
         self.conn.set_time(now);
         let n = self.conn.feed(bytes);
         self.incoming.advance(&bytes[..n]);
         Ok(n)
+    }
+
+    fn goaway(&self) -> Option<PeerGoAway> {
+        self.conn.peer_goaway().filter(|_| !self.raised)
     }
 
     fn receiving(&self) -> Option<StreamId> {
@@ -246,6 +249,10 @@ impl Engine for H2Engine {
             let kind = match e.kind() {
                 conn::ConnErrorKind::HeaderBlockTooLarge => {
                     ErrorKind::Limit(LimitKind::ResponseHeaderList)
+                }
+                conn::ConnErrorKind::Protocol(conn::Violation::GoAwayRaised) => {
+                    self.raised = true;
+                    ErrorKind::Protocol
                 }
                 _ => ErrorKind::Protocol,
             };

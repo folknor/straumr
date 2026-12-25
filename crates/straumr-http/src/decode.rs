@@ -404,7 +404,7 @@ mod tests {
             let mut body = reader(&mut map(&[coding]), Box::new(source));
             let end = block_on(body.read_to_end(&mut out));
             assert!(out.is_empty());
-            end.map_err(|e| Error::from(e).kind())
+            end.map_err(|e| Error::from_body(e).kind())
         };
         let truncated = Err(ErrorKind::Truncated);
         let broken = Err(ErrorKind::Decode);

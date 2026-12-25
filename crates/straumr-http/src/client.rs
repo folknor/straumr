@@ -593,7 +593,7 @@ impl Reading {
         }
         let max = self.budget.probe().min(out.len());
         let read = match Pin::new(&mut self.reader).poll_read(cx, &mut out[..max]) {
-            Poll::Ready(read) => read.map_err(Error::from),
+            Poll::Ready(read) => read.map_err(Error::from_body),
             Poll::Pending if self.total.poll(cx).is_ready() => return late(),
             Poll::Pending => return Poll::Pending,
         };
@@ -610,8 +610,9 @@ impl Reading {
 
 /// Read the body with the methods here or as a reader. A failure that a read
 /// reports is final: every later read gives the same one, and never a clean end.
-/// A reader's `io::Error` has the [`Error`] as its payload, which `?` gets back,
-/// and is never `TimedOut`, since reading on would not help.
+/// A reader's `io::Error` has the [`Error`] as its payload, which `?` gets back.
+/// It does not get back one from an `io::Error` that you make of an [`Error`]
+/// yourself. The `io::Error` is never `TimedOut`, since reading on would not help.
 pub struct Response {
     hop: Hop,
     pub status: StatusCode,
@@ -720,7 +721,7 @@ impl AsyncRead for Response {
                 })
             }
         };
-        Poll::Ready(read.map_err(io::Error::from))
+        Poll::Ready(read.map_err(Error::into_read))
     }
 }
 

@@ -2050,7 +2050,11 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
             Ok(())
         }
     }
-    for foreign in [&refused, &unbuilt] {
+    // One that was answered is no better: it is still about another request.
+    let answered = h2_result(frame(1, 4, 1, b"\x88")).unwrap_err();
+    assert_eq!(answered.kind(), ErrorKind::Truncated);
+    assert!(!answered.unprocessed());
+    for foreign in [&refused, &unbuilt, &answered] {
         let (url, t) = server(|mut s| {
             head(&mut s);
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
@@ -2062,6 +2066,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
             .unwrap_err()
             .into();
         assert_eq!((error.kind(), error.dispatch()), (ErrorKind::Io, None));
+        assert!(error.origin().is_none() && error.stream().is_none());
         assert!(!error.unprocessed());
         t.join().unwrap();
     }
@@ -3414,8 +3419,46 @@ fn driver_h2_truncation_keeps_the_code_of_the_goaway() {
         let error = h2_result(data).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Truncated);
         assert!(!error.unprocessed());
-        let why = std::error::Error::source(&error)
-            .map(|why| why.downcast_ref::<h2::conn::PeerGoAway>().unwrap().code);
-        assert_eq!(why, code);
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(error.peer_goaway().map(|goaway| goaway.code), code);
+        if let Some(code) = code {
+            assert!(error.to_string().contains(&code.to_string()), "{error}");
+        }
+    }
+}
+
+/// The close reaches the client as a reset. The code is there beside what the system
+/// said, whether or not the response had begun.
+#[test]
+fn driver_h2_a_reset_keeps_the_code_of_the_goaway() {
+    let head = frame(1, 4, 1, b"\x88");
+    for begun in [false, true] {
+        let mut data = if begun { head.clone() } else { Vec::new() };
+        data.extend(frame(7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 11]));
+        data.extend(frame(6, 0, 0, &[7; 8]));
+        let (url, t) = h2_peer(move |s| {
+            s.write_all(&data).unwrap();
+            // The answer to the ping: the client has read what came before it, which
+            // a reset would discard on some systems.
+            while read_frame(s) != (6, vec![7; 8]) {}
+            // The next one stays unread, so that the close is a reset.
+            s.write_all(&frame(6, 0, 0, &[8; 8])).unwrap();
+            assert_eq!(s.peek(&mut [0]).unwrap(), 1);
+        });
+        let error = BlockingClient::new(Config {
+            protocol: Protocol::Http2,
+            ..setup()
+        })
+        .send(Request::get(&url).unwrap())
+        .and_then(BlockingResponse::bytes)
+        .unwrap_err();
+        t.join().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Transport);
+        let source = std::error::Error::source(&error).unwrap();
+        let source = source.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::ConnectionReset);
+        let goaway = error.peer_goaway().unwrap();
+        assert_eq!(goaway.code, h2::ErrorCode::ENHANCE_YOUR_CALM);
+        assert!(!error.unprocessed());
     }
 }

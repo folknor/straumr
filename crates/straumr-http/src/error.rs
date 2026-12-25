@@ -1,6 +1,6 @@
 use crate::{SocksReply, StatusCode, shown::Known, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
-use straumr_http_core::h2::{self, frame::StreamId};
+use straumr_http_core::h2::{self, conn::PeerGoAway, frame::StreamId};
 use straumr_time::Deadline;
 use straumr_tls::tls;
 
@@ -161,16 +161,15 @@ pub enum ErrorKind {
     /// The connection that the request was given stopped taking requests
     /// before this one began on it. The source says why if it failed.
     ConnectionClosed,
-    /// The connection broke.
+    /// The connection broke. An HTTP/2 server can have said before why it goes
+    /// away: see [`Error::peer_goaway`].
     Transport,
     /// The peer broke the rules of HTTP. The source says how, also when this side
     /// reset the stream for it.
     Protocol,
     /// The connection ended before the answer did, or before it began. Over TLS
-    /// that is an end without the `close_notify` as well. If an HTTP/2 server had
-    /// sent a `GOAWAY` that did not leave the stream out, and then closed the
-    /// connection in order, the source is that
-    /// [`PeerGoAway`](straumr_http_core::h2::conn::PeerGoAway).
+    /// that is an end without the `close_notify` as well. An HTTP/2 server can have
+    /// said why it goes away: see [`Error::peer_goaway`].
     Truncated,
     /// The reader of the request's body failed, and its error is the source, or
     /// it did not have the declared length, which is a
@@ -194,8 +193,8 @@ pub enum ErrorKind {
     Reset(h2::ErrorCode),
     /// The peer sent a `GOAWAY` with this code that left the stream out.
     GoAway(h2::ErrorCode),
-    /// An [`io::Error`] from outside the client, made into this type by `?`. It is
-    /// the source.
+    /// An [`io::Error`] made into this type by `?`, whose payload is none that a
+    /// [`Response`](crate::Response) gave as a reader. It is the source.
     Io,
 }
 
@@ -247,6 +246,7 @@ pub(crate) struct Evidence {
     pub unprocessed: bool,
     pub reused: Option<bool>,
     pub redirected: bool,
+    pub goaway: Option<PeerGoAway>,
 }
 
 /// Why a request could not be made. Only what makes one gives this. It becomes an
@@ -328,6 +328,9 @@ pub struct Error {
     /// timeout.
     limit: Option<Spent>,
     evidence: Option<Evidence>,
+    /// A response gives it as a reader, in an `io::Error`. Only [`Self::into_read`]
+    /// says so, and only of the copy that is the payload there.
+    read: bool,
 }
 impl Error {
     /// An error that belongs to no request, until the client reports it as the
@@ -342,6 +345,7 @@ impl Error {
             connect_stage: None,
             limit: None,
             evidence: None,
+            read: false,
         }
     }
 
@@ -671,6 +675,21 @@ impl Error {
         self.evidence?.reused
     }
 
+    /// The last `GOAWAY` that is known to have come on the HTTP/2 connection of the
+    /// request before the request was over there: its code, and the highest stream
+    /// that the peer may have acted on. A request that was still waiting to begin has
+    /// it as well.
+    ///
+    /// A server that ends a connection for an error usually says so in this way and
+    /// closes, and [`Self::source`](std::error::Error::source) has only what the
+    /// close looked like from here. But it is a fact of the connection and not a
+    /// verdict: the failure need not have come of it, and one with
+    /// [`NO_ERROR`](h2::ErrorCode::NO_ERROR) announces an ordinary end. `None` also
+    /// means that it is not known. After a redirect it is about the last request.
+    pub fn peer_goaway(&self) -> Option<PeerGoAway> {
+        self.evidence?.goaway
+    }
+
     /// Whether an earlier hop already returned a redirect that was followed.
     pub fn redirected(&self) -> bool {
         self.evidence.is_some_and(|known| known.redirected)
@@ -811,6 +830,19 @@ impl fmt::Display for Error {
                 Some(stage),
             ) => write!(f, ", {stage}"),
             _ => Ok(()),
+        }?;
+        // Where the kind says that the connection ended, which can have come of it.
+        match (self.kind, self.peer_goaway()) {
+            (
+                ErrorKind::ConnectionClosed
+                | ErrorKind::Transport
+                | ErrorKind::Truncated
+                | ErrorKind::OriginTls
+                | ErrorKind::ProxyTls
+                | ErrorKind::PingTimeout,
+                Some(PeerGoAway { code, .. }),
+            ) => write!(f, "; the peer sent GOAWAY ({code}) on the connection"),
+            _ => Ok(()),
         }
     }
 }
@@ -820,16 +852,17 @@ impl StdError for Error {
     }
 }
 
-/// For the readers here, with this error as the payload. `From` in the other
-/// direction gets it back.
+/// With this error as the payload. `From` in the other direction does not get it back:
+/// it does so only with a payload that a [`Response`](crate::Response) gave as a reader.
 ///
 /// A failure of the client is final, so none is `TimedOut`, `WouldBlock` or
 /// `Interrupted`, which tell a reader to go on: a timeout is
 /// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted). Ask
 /// [`Error::is_timeout`] for it.
 impl From<Error> for io::Error {
-    fn from(error: Error) -> Self {
+    fn from(mut error: Error) -> Self {
         use io::ErrorKind as Io;
+        error.read = false;
         let below = || {
             let source = error.source.as_ref()?.error()?;
             let dial = source.downcast_ref::<DialError>().and_then(DialError::io);
@@ -867,22 +900,53 @@ impl From<Error> for io::Error {
     }
 }
 
-/// Gives back the client's own error if that is the payload, as it is when a
-/// [`Response`](crate::Response) fails as a reader. Anything else came from outside
-/// the client, such as from where a response was copied to, and says nothing about a
-/// request: [`ErrorKind::Io`], with the `io::Error` as its source.
+impl Error {
+    /// The failure of a response as a reader, which `?` gets back from this.
+    pub(crate) fn into_read(self) -> io::Error {
+        let mut error = io::Error::from(self);
+        let payload = error.get_mut().and_then(|e| e.downcast_mut::<Self>());
+        if let Some(error) = payload {
+            error.read = true;
+        }
+        error
+    }
+
+    /// What the reader below a response gave, whose errors are all of the client's
+    /// own making and about this very exchange.
+    pub(crate) fn from_body(error: io::Error) -> Self {
+        Self::recover(error, |_| true)
+    }
+
+    fn recover(error: io::Error, ours: impl FnOnce(&Self) -> bool) -> Self {
+        let payload = error.get_ref().and_then(|e| e.downcast_ref::<Self>());
+        match payload.filter(|error| ours(error)) {
+            Some(own) => Self {
+                read: false,
+                ..own.clone()
+            },
+            None => Self::with_source(ErrorKind::Io, error),
+        }
+    }
+}
+
+/// Gives back the error of a [`Response`](crate::Response) that failed as a reader,
+/// from the `io::Error` that it gave. Anything else says nothing about the request that
+/// was answered: it becomes [`ErrorKind::Io`], with the `io::Error` as its source.
 ///
-/// An [`Error`] that is [`unprocessed`](Error::unprocessed) becomes `Io` too, and stays
-/// in the source. No response gives one, since its request was answered. So it is about
-/// another request, perhaps one of the writer that the response was copied to, and must
-/// not say of the answered one that nobody acted on it.
+/// So does an `io::Error` that somebody else made of an [`Error`], perhaps the writer
+/// that a response was copied to, of the failure of a request of its own. That includes
+/// one made of what [`Response::chunk`](crate::Response::chunk) or
+/// [`Response::bytes_stream`](crate::Response::bytes_stream) gave.
+///
+/// It cannot tell two responses apart. If the writer reads another one and passes on
+/// what that gave, or puts its payload into an `io::Error` of its own, the error is
+/// about the request of that other one, which its [`origin`](Error::origin) names. To
+/// know for certain which side failed, read with
+/// [`Response::chunk_into`](crate::Response::chunk_into), which gives an [`Error`], and
+/// write what it read yourself.
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
-        e.get_ref()
-            .and_then(|e| e.downcast_ref::<Self>())
-            .filter(|error| !error.unprocessed())
-            .cloned()
-            .unwrap_or_else(|| Self::with_source(ErrorKind::Io, e))
+        Self::recover(e, |error| error.read)
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -904,34 +968,63 @@ mod tests {
             assert_eq!(error.connection_reused(), None);
             assert!(!error.unprocessed() && !error.redirected());
         }
-        let through_io = |dispatch, unprocessed| {
+        let known = |dispatch, unprocessed| {
             let known = Evidence {
                 dispatch,
                 unprocessed,
                 reused: Some(true),
                 redirected: false,
+                goaway: None,
             };
             let origin = Arc::new(url::Origin::new_opaque());
-            let error = Error::new(ErrorKind::PingTimeout).of(&origin, None, known);
-            Error::from(io::Error::from(error))
+            Error::new(ErrorKind::PingTimeout).of(&origin, None, known)
         };
         // An early answer can end a request of which nothing had gone.
         for dispatch in [Dispatch::NotSent, Dispatch::MaybeSent, Dispatch::Sent] {
-            let ours = through_io(dispatch, false);
+            let ours = Error::from(known(dispatch, false).into_read());
             assert_eq!(ours.kind(), ErrorKind::PingTimeout);
             assert_eq!(ours.dispatch(), Some(dispatch));
+            // What a response gave is not that any more once somebody has made
+            // another `io::Error` of it.
+            for unprocessed in [false, true] {
+                let error = Error::from(known(dispatch, unprocessed).into_read());
+                let other = Error::from(io::Error::from(error));
+                assert_eq!(other.kind(), ErrorKind::Io);
+                assert_eq!(other.dispatch(), None);
+                assert!(!other.unprocessed() && other.origin().is_none());
+                let io = other.source().unwrap().downcast_ref::<io::Error>().unwrap();
+                let kept = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+                assert_eq!(kept.kind(), ErrorKind::PingTimeout);
+                assert_eq!(kept.dispatch(), Some(dispatch));
+                assert_eq!(kept.unprocessed(), unprocessed);
+            }
         }
-        // No response gives this, so it is about another request.
-        for dispatch in [Dispatch::NotSent, Dispatch::Sent] {
-            let other = through_io(dispatch, true);
-            assert_eq!(other.kind(), ErrorKind::Io);
-            assert_eq!(other.dispatch(), None);
-            assert!(!other.unprocessed() && other.origin().is_none());
-            let io = other.source().unwrap().downcast_ref::<io::Error>().unwrap();
-            let kept = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
-            assert_eq!(kept.kind(), ErrorKind::PingTimeout);
-            assert_eq!(kept.dispatch(), Some(dispatch));
-            assert!(kept.unprocessed());
+    }
+
+    /// Only what ended a connection is said with it, and it is no part of a cause.
+    #[test]
+    fn a_goaway_is_told_beside_the_cause() {
+        use straumr_http_core::h2::conn::ClientConn;
+        let mut conn = ClientConn::new(h2::conn::Config::new());
+        conn.feed(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        conn.feed(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 11]);
+        while conn.poll().unwrap().is_some() {}
+        let goaway = conn.peer_goaway();
+        let origin = Arc::new(url::Origin::new_opaque());
+        for (kind, said) in [(ErrorKind::Transport, true), (ErrorKind::Decode, false)] {
+            let known = Evidence {
+                dispatch: Dispatch::Sent,
+                unprocessed: false,
+                reused: None,
+                redirected: false,
+                goaway,
+            };
+            let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+            let error = Error::with_source(kind, reset).of(&origin, None, known);
+            let code = error.peer_goaway().map(|goaway| goaway.code);
+            assert_eq!(code, Some(h2::ErrorCode::ENHANCE_YOUR_CALM));
+            assert_eq!(error.to_string().contains("ENHANCE_YOUR_CALM"), said);
+            assert!(error.source().unwrap().is::<io::Error>());
         }
     }
 
@@ -1241,7 +1334,7 @@ mod tests {
                 Some(below) => Error::with_source(kind, io::Error::from(below)),
                 None => Error::new(kind),
             };
-            let error = io::Error::from(error);
+            let error = error.into_read();
             assert_eq!(error.kind(), expected);
             assert_eq!(Error::from(error).kind(), kind);
         }

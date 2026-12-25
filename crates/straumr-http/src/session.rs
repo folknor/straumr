@@ -16,7 +16,7 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_diagnostics::HttpRetirement as Retirement;
-use straumr_http_core::h2::frame::StreamId;
+use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 
 mod home;
 mod http1;
@@ -87,6 +87,10 @@ mod pipe {
         /// The connection failed before any request began on it, and the pump
         /// still looks whether the peer said why. Requests wait for that.
         settling: bool,
+        /// The last `GOAWAY` of the peer. An exchange has it from here when it is
+        /// done with the wire, which every one is by [`Self::settle`], whether it
+        /// ended, was refused or was given up.
+        goaway: Option<PeerGoAway>,
     }
     impl Shared {
         fn available(&self) -> bool {
@@ -112,7 +116,10 @@ mod pipe {
                     self.state = ConnState::Draining(Retirement::PoolDropped);
                 }
             }
-            self.leases -= usize::from(from.on_wire() && !to.on_wire());
+            if from.on_wire() && !to.on_wire() {
+                self.leases -= 1;
+                place.pipe.progress.over(self.goaway);
+            }
             from
         }
         /// Settled here and not when the pump gets to answer it, so that a
@@ -195,9 +202,25 @@ mod pipe {
         fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
             self.shared.lock().unwrap_or_else(PoisonError::into_inner)
         }
+        #[cfg(test)]
         pub(super) fn set_max(&self, max: usize) {
+            self.update(max, None, None);
+        }
+        /// What the engine knows now. In one step with the retirement that comes of
+        /// it, so that a request refused for a `GOAWAY` learns of that. Without a
+        /// `goaway` an earlier one stays.
+        pub(super) fn update(
+            &self,
+            max: usize,
+            goaway: Option<PeerGoAway>,
+            retire: Option<Retirement>,
+        ) {
             let mut shared = self.lock();
             shared.max = max;
+            shared.goaway = goaway.or(shared.goaway);
+            if let Some(reason) = retire {
+                shared.drain(reason);
+            }
             Self::notify_room(shared);
         }
         fn notify_room(mut shared: std::sync::MutexGuard<'_, Shared>) {
@@ -504,7 +527,7 @@ mod pipe {
                 last_word: Arc::downgrade(&last_word),
                 ..Capacity::default()
             });
-            cap.set_max(limit);
+            cap.update(limit, None, None);
             cap.lock().abandoned = abandoned;
             let entry = Entry { cap };
             let line = Line {
@@ -775,6 +798,8 @@ mod pipe {
         answered: bool,
         /// The peer gave its word that it did nothing with the request.
         refused: bool,
+        /// The last `GOAWAY` on the connection when this was done with the wire.
+        goaway: Option<PeerGoAway>,
     }
     #[derive(Clone, Copy)]
     struct Begun {
@@ -813,6 +838,10 @@ mod pipe {
         pub(super) fn is_answered(&self) -> bool {
             self.lock().answered
         }
+        /// The exchange is done with the wire. What comes there later is not about it.
+        fn over(&self, goaway: Option<PeerGoAway>) {
+            self.lock().goaway = goaway;
+        }
         pub(super) fn refused(&self) {
             self.lock().refused = true;
         }
@@ -848,6 +877,7 @@ mod pipe {
                     && (record.refused || own == Dispatch::NotSent),
                 reused: record.begun.map(|begun| begun.reused),
                 redirected,
+                goaway: record.goaway,
             };
             (record.begun.and_then(|begun| begun.stream), evidence)
         }
@@ -1278,6 +1308,10 @@ trait Engine: Send + 'static {
     fn stop_upload(&mut self) {}
     fn release(&mut self, _key: Self::Key, _n: usize) {}
     fn feed(&mut self, bytes: &[u8], idle: bool, now: Instant) -> Result<usize>;
+    /// The last `GOAWAY` of the peer, if the engine still has it.
+    fn goaway(&self) -> Option<PeerGoAway> {
+        None
+    }
     /// An exchange whose input is still too short to produce an event.
     fn receiving(&self) -> Option<Self::Key> {
         None
@@ -1379,7 +1413,11 @@ impl<E: Engine> Session<E> {
         Error::with_source(ErrorKind::ConnectionClosed, error.clone())
     }
     fn update_capacity(&self) {
-        self.cap.set_max(self.wire.limit());
+        self.refresh(None);
+    }
+    fn refresh(&self, retire: Option<Retirement>) {
+        let wire = &self.wire;
+        self.cap.update(wire.limit(), wire.goaway(), retire);
     }
     /// Take one request from the queue. Returns whether anything was done.
     fn take(&mut self, now: Instant) -> bool {
@@ -1507,7 +1545,7 @@ impl<E: Engine> Session<E> {
             let (key, event) = match self.wire.poll(active.is_empty(), &mut seen)? {
                 Step::NeedInput => break,
                 Step::Retire(reason) => {
-                    self.cap.drain(reason);
+                    self.refresh(Some(reason));
                     continue;
                 }
                 Step::Control => {
@@ -2062,6 +2100,8 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     .await;
     // It can be from a hook of a forward proxy.
     bin.keep(result.clone());
+    // The last frames can have ended in a failure.
+    s.update_capacity();
     let (reason, ending) = match &result {
         Ok(()) => (Retirement::PoolDropped, None),
         Err(error) => {
@@ -2658,7 +2698,10 @@ mod tests {
             assert_eq!(call.pipe.progress.dispatch(), Dispatch::Sent);
             let (body, end) = read(reader);
             assert_eq!(body.len(), n);
-            assert_eq!(Error::from(end.unwrap_err()).kind(), ErrorKind::Protocol);
+            assert_eq!(
+                Error::from_body(end.unwrap_err()).kind(),
+                ErrorKind::Protocol
+            );
             assert!(w.entry.reserve().is_none());
             let retired = w
                 .entry
@@ -3275,7 +3318,7 @@ mod tests {
         use futures_lite::AsyncReadExt;
         let mut out = vec![0; n];
         futures_lite::future::block_on(reader.read_exact(&mut out))
-            .map_err(Error::from)
+            .map_err(Error::from_body)
             .map(|()| out)
     }
 
@@ -3827,7 +3870,7 @@ mod tests {
         ]);
         p.run();
         let (_, reader) = first.answer().unwrap();
-        let error = Error::from(read(reader).1.unwrap_err());
+        let error = Error::from_body(read(reader).1.unwrap_err());
         assert_eq!(error.kind(), ErrorKind::UploadCutShort);
         let cause = std::error::Error::source(&error).unwrap();
         let cause = cause.downcast_ref::<Error>().unwrap();
@@ -4201,6 +4244,109 @@ mod tests {
         }
     }
 
+    /// Whatever ends an exchange, it learns of the last `GOAWAY` that counts, and one
+    /// that is over learns of none that comes later.
+    #[test]
+    fn every_end_has_the_last_goaway_before_it() {
+        let goaway = |last, code| [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, last, 0, 0, 0, code];
+        let known = |call: &Call| evidence(call).goaway.map(|goaway| goaway.code.value());
+        type Parts = Vec<Vec<u8>>;
+        let one = |frames: &[&[u8]]| vec![frames.concat()];
+        for (input, breaks, wait, kind, code) in [
+            // The write fails first, and what lies ready is read after it.
+            (
+                vec![],
+                Some(one(&[&SETTINGS, &goaway(1, 11)])),
+                0,
+                ErrorKind::Transport,
+                11,
+            ),
+            (
+                one(&[&SETTINGS, &goaway(1, 11)]),
+                None,
+                HEAD,
+                ErrorKind::HeadTimeout,
+                11,
+            ),
+            // The later of two in one read, though a fault comes right behind it.
+            (
+                one(&[
+                    &SETTINGS,
+                    &goaway(3, 0),
+                    &goaway(1, 2),
+                    &[0, 0, 1, 6, 0, 0, 0, 0, 0, 0],
+                ]),
+                None,
+                0,
+                ErrorKind::Protocol,
+                2,
+            ),
+            // One that takes back what the first gave away does not count.
+            (
+                one(&[&SETTINGS, &goaway(1, 11), &goaway(3, 0)]),
+                None,
+                0,
+                ErrorKind::Protocol,
+                11,
+            ),
+            (
+                one(&[&SETTINGS, &goaway(0, 11)]),
+                None,
+                0,
+                ErrorKind::GoAway(straumr_http_core::h2::ErrorCode::ENHANCE_YOUR_CALM),
+                11,
+            ),
+        ]
+            as [(Parts, Option<Parts>, u64, ErrorKind, u32); 5]
+        {
+            let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+            p.script.0.lock().unwrap().breaks = breaks;
+            p.run();
+            for part in input {
+                p.push(&part);
+            }
+            p.run();
+            p.pass(wait);
+            p.run();
+            assert_eq!(call.refusal(), kind);
+            assert_eq!(known(&call), Some(code), "{kind:?}");
+        }
+
+        // Two that wait, and one of them is given up between two of them.
+        let (w, first) = wired(h2);
+        w.entry.capacity().set_max(3);
+        let [second, third] = [(); 2].map(|()| w.entry.reserve().unwrap());
+        let [early, late] = [&second, &third].map(Reservation::progress);
+        let mut p = pump_of(w);
+        let mut call = queued(first, Deadline::NEVER, Body::empty());
+        p.push(&SETTINGS);
+        p.run();
+        let code = |progress: &Progress| {
+            let (_, evidence) = Progress::evidence(Some(progress), &[]);
+            evidence.goaway.map(|goaway| goaway.code.value())
+        };
+        p.push(&goaway(3, 0));
+        p.run();
+        assert_eq!(code(&early), None, "not over yet");
+        drop(second);
+        p.push(&goaway(1, 11));
+        p.run();
+        assert_eq!(told_late(third).kind(), ErrorKind::ConnectionClosed);
+        assert_eq!((code(&early), code(&late)), (Some(0), Some(11)));
+        // The answer is whole, and its reader is let go of behind another one.
+        p.push(&H2_HEAD);
+        p.push(&[0, 0, 0, 0, 1, 0, 0, 0, 1]);
+        p.run();
+        let answer = call.answer().unwrap();
+        p.push(&goaway(1, 2));
+        p.run();
+        drop(answer);
+        assert_eq!(known(&call), Some(11));
+        // A redirect that led to no connection has none of the one before.
+        let earlier = [Arc::clone(&call.pipe.progress)];
+        assert_eq!(Progress::evidence(None, &earlier).1.goaway, None);
+    }
+
     /// The runtime can go away with the pump, or something of the caller's panic
     /// in it.
     #[test]
@@ -4319,7 +4465,7 @@ mod tests {
                 assert_eq!(head.status.as_u16(), 200);
                 let (body, end) = read(reader);
                 assert_eq!(body, b"ok");
-                let error = Error::from(end.unwrap_err());
+                let error = Error::from_body(end.unwrap_err());
                 assert_eq!(error.kind(), ErrorKind::UploadCutShort);
                 assert!(source(&error).is_none());
                 assert!(!p.output().contains(&b'~'));
@@ -4376,7 +4522,7 @@ mod tests {
             }
             p.run();
             let (_, reader) = call.answer().unwrap();
-            let error = Error::from(read(reader).1.unwrap_err());
+            let error = Error::from_body(read(reader).1.unwrap_err());
             assert_eq!(error.kind(), ErrorKind::UploadCutShort);
             let cause = source(&error).map(Error::kind);
             assert_eq!(cause, caused.then_some(ErrorKind::OriginTls));
@@ -4446,7 +4592,7 @@ mod tests {
         }
         p.run();
         let (_, reader) = call.answer().unwrap();
-        let error = Error::from(read(reader).1.unwrap_err());
+        let error = Error::from_body(read(reader).1.unwrap_err());
         assert_eq!(error.kind(), ErrorKind::Transport);
     }
 
