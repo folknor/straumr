@@ -7,6 +7,11 @@ include = [
     "brokkr.d/benches-pki.toml",
     "brokkr.d/benches-http.toml",
     "brokkr.d/benches-sftp.toml",
+    "brokkr.d/benches-server.toml",
+    "brokkr.d/benches-http-client.toml",
+    "brokkr.d/benches-ws.toml",
+    "brokkr.d/benches-proxy.toml",
+    "brokkr.d/benches-tls.toml",
 ]
 
 # The full sweep: every crate with every feature on, the shape the gate ran

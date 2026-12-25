@@ -3,10 +3,11 @@
 //! its CPU time while nothing happens, and a broadcast to all of them. The
 //! clients run in a process of their own, started by this one.
 
-use crate::common::{Args, Markers, Outcome, Phases, Report, millis};
+use crate::common::{
+    Args, Markers, Outcome, Phases, Report, cpu_ticks as cpu, millis, resident_kib as resident,
+};
 use std::{
     error::Error,
-    fs,
     net::{Ipv4Addr, SocketAddr},
     process::{Command, Stdio},
     sync::{
@@ -59,26 +60,6 @@ fn measure(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
     } else {
         runtime.block_on(server(count, report, markers))
     }
-}
-
-/// Resident memory in KiB.
-fn resident() -> Result<usize> {
-    let status = fs::read_to_string("/proc/self/status")?;
-    let line = status.lines().find(|l| l.starts_with("VmRSS:"));
-    let value = line.and_then(|l| l.split_whitespace().nth(1));
-    Ok(value.ok_or("no VmRSS")?.parse()?)
-}
-
-/// CPU time of this process in clock ticks (the duration depends on the host).
-fn cpu() -> Result<u64> {
-    let stat = fs::read_to_string("/proc/self/stat")?;
-    let fields: Vec<&str> = stat
-        .rsplit(')')
-        .next()
-        .ok_or("no stat")?
-        .split_whitespace()
-        .collect();
-    Ok(fields[11].parse::<u64>()? + fields[12].parse::<u64>()?)
 }
 
 async fn serve(

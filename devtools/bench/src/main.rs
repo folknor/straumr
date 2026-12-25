@@ -16,8 +16,12 @@ mod common;
 mod crypto;
 mod fixtures;
 mod http;
+mod http_client;
 mod pki;
+mod proxy;
+mod server;
 mod sftp;
+mod tls_stream;
 mod ws;
 
 use common::{Args, Markers, Outcome, Report};
@@ -30,6 +34,10 @@ const FAMILIES: &[Family] = &[
     crypto::run,
     pki::run,
     http::run,
+    http_client::run,
+    server::run,
+    proxy::run,
+    tls_stream::run,
     ws::run,
     sftp::run,
     fixtures::run,

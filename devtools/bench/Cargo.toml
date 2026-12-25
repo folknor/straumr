@@ -16,14 +16,15 @@ name = "straumr-bench"
 path = "src/main.rs"
 
 [dependencies]
-straumr-tls = { workspace = true, features = ["webpki-roots"] }
-straumr-http = { workspace = true, features = ["blocking", "high-level-client"] }
+straumr-tls = { workspace = true, features = ["webpki-roots", "native-roots", "tokio", "futures-io"] }
+straumr-http = { workspace = true, features = ["blocking", "high-level-client", "tokio"] }
 straumr-http-core = { workspace = true, features = ["client"] }
-straumr-server = { workspace = true, features = ["stub", "web", "tokio", "compression"] }
-straumr-sftp.workspace = true
-straumr-ws = { workspace = true, features = ["tokio"] }
+straumr-server = { workspace = true, features = ["stub", "web", "tokio", "compression", "tls", "multipart", "files"] }
+straumr-proxy = { workspace = true, features = ["http-connector", "tokio"] }
+straumr-sftp = { workspace = true, features = ["tokio"] }
+straumr-ws = { workspace = true, features = ["tokio", "dial"] }
 # Runs the server's Tokio driver.
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "rt", "time", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "rt", "time", "sync", "io-util"] }
 # Finds the installed peers the SFTP workloads run (sftp-server).
 straumr-test-support.workspace = true
 

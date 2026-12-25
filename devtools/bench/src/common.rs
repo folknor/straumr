@@ -245,3 +245,23 @@ fn count_threads(matches: impl Fn(&str) -> bool) -> Result<u64, Failure> {
 pub fn read_fixture(path: &std::path::Path) -> Result<Vec<u8>, Failure> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
+
+/// Resident memory of this process in KiB.
+pub fn resident_kib() -> Result<usize, Failure> {
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"));
+    let value = line.and_then(|l| l.split_whitespace().nth(1));
+    let value = value.ok_or("no VmRSS")?;
+    value.parse().map_err(|e| format!("VmRSS {value:?}: {e}"))
+}
+
+/// CPU time of this process in clock ticks (the duration depends on the host).
+pub fn cpu_ticks() -> Result<u64, Failure> {
+    let stat = std::fs::read_to_string("/proc/self/stat").map_err(|e| e.to_string())?;
+    let fields = stat.rsplit(')').next().ok_or("no stat")?;
+    let ticks = |field| -> Result<u64, Failure> {
+        let text = fields.split_whitespace().nth(field).ok_or("a short stat")?;
+        text.parse().map_err(|e| format!("stat {text:?}: {e}"))
+    };
+    Ok(ticks(11)? + ticks(12)?)
+}

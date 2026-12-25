@@ -1479,6 +1479,7 @@ version = "0.0.0"
 dependencies = [
  "straumr-http",
  "straumr-http-core",
+ "straumr-proxy",
  "straumr-server",
  "straumr-sftp",
  "straumr-test-support",
