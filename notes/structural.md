@@ -38,16 +38,18 @@ only notes such a qualifier, and `CaRole::check_critical_extensions` refuses the
 fault elsewhere in the certificate, but `Certificate::parse_der` would then accept it, so every reader of
 decoded certificates has to be gone through first. From reading, not run.
 
-## STR-907 - `SystemTrust` takes an extra root on Windows and macOS that `RootCertStore` refuses
-
-`parse_extra` in `straumr-tls/src/system/mod.rs` decodes the certificate and checks only that it names itself as its
-issuer. Where the roots go into a `RootCertStore`, `add_parsed` (`tls/pki/store.rs`) then refuses a key whose key usage
-forbids it, and a critical extension that is not known for an anchor (`StoreError::UnsupportedCritical`).
-`Extra::parse`, which the platform verifiers of Windows and macOS use, does neither, so `with_extra_roots` takes there
-without a word what it refuses elsewhere. Whether the system then refuses such a root by itself was not checked. It takes
-a caller who installs such a root. Move: one check of an anchor for both. From reading, not run.
-
 ## HTTP
+
+## STR-911 - The pooled HTTP client does not tell the HTTP/2 engine how many requests it opens
+
+`H2Engine::new` in `straumr-http/src/session/http2.rs` leaves `max_concurrent_streams` of the engine's `Config` at 100,
+while `limits.h2_streams` can be set higher. A client sends no such setting, but the default bursts of the control and
+reset budgets, the default of `max_unread_answers` and the number of given-up streams that the engine remembers follow
+it, and its documentation asks a client to set it to the requests it will have open if they are more than 100. It takes
+`h2_streams` well over 100 and a server that allows as many. Then more than 1000 control frames with no request and no
+body data between them end the connection with `ControlFlood`, and once more than 256 requests have been given up,
+late frames of those no longer remembered count against that budget. The default of `h2_streams` is not affected. Move:
+pass it on to the engine. From reading, not run.
 
 ## SFTP
 
@@ -91,25 +93,6 @@ A reader on another thread then gets `BodyError::Unavailable`, which says that t
 was refused at its head. The blocking server records `BodyError::Invariant` for the same thing (`Upload::astray` in
 `web/blocking.rs`). It takes a bug of ours elsewhere. Move: record `BodyError::Invariant` there too, and keep the
 listener's cause `Internal`, which `lose_wire` would not. From reading, not reproduced.
-
-## STR-909 - A synchronous reply's producer is always told that the client has left
-
-In `straumr-server/src/web/sync.rs` the liveness check of a producer without a body gives
-`Cancelled::PeerDisconnected(BrokenPipe)`, and `PipeWriter` a bare `BrokenPipe`, whenever the reading side is gone. That
-is so too if this server ended the connection, by `connection_timeout`, `drain_timeout`, an abort or a write timeout,
-over HTTP/1.1 and HTTP/2. Whoever reads a request body is told why in these cases, and rule 7 of
-`reference/error-model.md` wants the cause to reach the caller here too. The listener's event is right. It takes a
-`Reply::writer`, or a synchronous producer on a worker, that looks at its error after such an end. Move: give the
-producer the error that ended the connection, as the readers of a body get it. From reading, not reproduced.
-
-## STR-910 - A failed upload goes unreported if the handler does not come back
-
-A body that fails by a timeout or a limit is reported as a `ListenerEvent::Failure` in `Phase::Body` only once the
-handler has returned: `drive::tell`, called after the exchange in `straumr-server/src/web/drive.rs`, and `Job::work` in
-`web/h2/job.rs`, which asks again after the reply. If the handler panics, or is dropped because the client leaves, the
-stream is reset or the connection ends, nobody reports the body's failure. The panic or the end of the connection is
-still reported, but not that the upload had failed before it. Move: report it from whoever outlives the handler, once.
-From reading, not reproduced.
 
 ## Channels, locks and wakes
 

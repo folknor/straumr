@@ -180,15 +180,38 @@ fn hpack(data: &[u8]) {
     }
 }
 
-/// Feeds `data` in pieces of the sizes its own bytes choose, releasing every
-/// body byte, until the connection fails or the input ends.
-fn drive<R: conn::Role>(c: &mut conn::Connection<R>, data: &[u8]) {
-    let mut rest = data;
-    while !rest.is_empty() {
-        let size = 1 + usize::from(rest[0]) * 7;
-        let piece = &rest[1..rest.len().min(1 + size)];
-        rest = &rest[(1 + piece.len()).min(rest.len())..];
-        let mut piece = piece;
+use straumr_http_core::h2::{ErrorCode, frame::StreamId};
+
+// Keep control bytes off the wire so a mutation can change the application's
+// timing without corrupting a frame. Zero drains everything.
+fn application<R: conn::Role>(c: &mut conn::Connection<R>, action: u8, stream: StreamId) {
+    if action & 0x40 != 0 {
+        c.reset(stream, ErrorCode::CANCEL);
+    }
+    if action & 0x80 != 0 {
+        c.shutdown();
+    }
+    let available = c.output().len();
+    let take = match action & 63 {
+        0 => available,
+        n => available.min(usize::from(n - 1)),
+    };
+    c.consume_output(take);
+}
+
+fn pieces(mut rest: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    std::iter::from_fn(move || {
+        let [size, action, tail @ ..] = rest else {
+            return None;
+        };
+        let (piece, next) = tail.split_at(tail.len().min(1 + usize::from(*size) * 7));
+        rest = next;
+        Some((*action, piece))
+    })
+}
+
+fn drive(c: &mut ClientConn, data: &[u8]) {
+    for (action, mut piece) in pieces(data) {
         while !piece.is_empty() {
             let n = c.feed(piece);
             piece = &piece[n..];
@@ -203,8 +226,8 @@ fn drive<R: conn::Role>(c: &mut conn::Connection<R>, data: &[u8]) {
                     Err(_) => return,
                 }
             }
-            let out = c.output().len();
-            c.consume_output(out);
+            let id = if action & 32 == 0 { 1 } else { 3 };
+            application(c, action, StreamId::new(id).unwrap());
             if n == 0 {
                 return;
             }
@@ -229,59 +252,64 @@ fn h2_client(data: &[u8]) {
 }
 
 fn h2_server(data: &[u8]) {
-    let mut wire = straumr_http_core::h2::frame::PREFACE.to_vec();
-    wire.extend_from_slice(data);
     let mut s = ServerConn::new(conn::Config::new().connect_protocol(true));
-    let mut rest = &wire[..];
-    while !rest.is_empty() {
-        let n = s.feed(rest);
-        rest = &rest[n..];
-        loop {
-            match s.poll() {
-                Ok(Some(Event::Request {
-                    stream,
-                    head,
-                    fields,
-                    ..
-                })) => {
-                    // The section lent is the one the head was made from:
-                    // pseudo-fields first, then the head's fields, besides
-                    // those the rendering makes itself.
-                    let rendered =
-                        |name: &[u8]| matches!(name, b"host" | b"cookie" | b"transfer-encoding");
-                    let lent = fields
-                        .iter()
-                        .skip_while(|f| f.name.starts_with(b":"))
-                        .map(|f| (f.name, f.value))
-                        .filter(|f| !rendered(f.0));
-                    let view = head.view();
-                    let read = view
-                        .headers()
-                        .map(|(name, value)| (name.as_bytes(), value))
-                        .filter(|f| !rendered(f.0));
-                    assert!(lent.eq(read));
-                    let plan = s.send_headers(stream, straumr_http_core::status::OK, &[], false);
-                    let sent = s.send_data(stream, b"hello", true);
-                    if plan == Ok(conn::ResponsePlan::Ended) {
-                        assert!(matches!(
-                            sent,
-                            Err(conn::SendError::Ended | conn::SendError::UnknownStream)
-                        ));
+    let preface = straumr_http_core::h2::frame::PREFACE;
+    assert_eq!(s.feed(preface), preface.len());
+    let mut stream_to_reset = StreamId::new(1).unwrap();
+    for (action, mut piece) in pieces(data) {
+        while !piece.is_empty() {
+            let n = s.feed(piece);
+            piece = &piece[n..];
+            loop {
+                match s.poll() {
+                    Ok(Some(Event::Request {
+                        stream,
+                        head,
+                        fields,
+                        ..
+                    })) => {
+                        stream_to_reset = stream;
+                        // The section lent is the one the head was made from:
+                        // pseudo-fields first, then the head's fields, besides
+                        // those the rendering makes itself.
+                        let rendered = |name: &[u8]| {
+                            matches!(name, b"host" | b"cookie" | b"transfer-encoding")
+                        };
+                        let lent = fields
+                            .iter()
+                            .skip_while(|f| f.name.starts_with(b":"))
+                            .map(|f| (f.name, f.value))
+                            .filter(|f| !rendered(f.0));
+                        let view = head.view();
+                        let read = view
+                            .headers()
+                            .map(|(name, value)| (name.as_bytes(), value))
+                            .filter(|f| !rendered(f.0));
+                        assert!(lent.eq(read));
+                        let plan =
+                            s.send_headers(stream, straumr_http_core::status::OK, &[], false);
+                        let sent = s.send_data(stream, b"hello", true);
+                        if plan == Ok(conn::ResponsePlan::Ended) {
+                            assert!(matches!(
+                                sent,
+                                Err(conn::SendError::Ended | conn::SendError::UnknownStream)
+                            ));
+                        }
                     }
+                    Ok(Some(Event::Data { stream, data, .. })) => {
+                        let n = data.len();
+                        stream_to_reset = stream;
+                        s.release(stream, n);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return,
                 }
-                Ok(Some(Event::Data { stream, data, .. })) => {
-                    let n = data.len();
-                    s.release(stream, n);
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(_) => return,
             }
-        }
-        let out = s.output().len();
-        s.consume_output(out);
-        if n == 0 {
-            return;
+            application(&mut s, action, stream_to_reset);
+            if n == 0 {
+                return;
+            }
         }
     }
 }

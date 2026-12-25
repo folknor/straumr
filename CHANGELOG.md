@@ -53,6 +53,15 @@ breaking: raise the requirements on all straumr crates together.
   `BodyError::Io` with the `Cancelled` that says so, on the Tokio server as well. It was
   `BodyError::Unavailable`. An upload that a handler has read to its end no longer counts as
   failed if the connection is lost after that.
+- **straumr-server**: A synchronous reply such as `Reply::writer` that runs on a worker, and
+  finds that nobody takes the rest since its connection or request has ended, gets the error
+  that ended it, such as `Cancelled::ConnectionDeadline`. It was always `BrokenPipe`, or
+  `Cancelled::PeerDisconnected` for a body declared empty.
+- **straumr-server**: A request body that has failed is reported as a
+  `ListenerEvent::Failure` in `Phase::Body` also if its handler panics or is dropped
+  after that.
+- **straumr-server**: `web::serve_connection` names `Phase::Connection` also if
+  `connection_timeout` ends a request without a body. It was `Phase::Handler`.
 - **straumr-server**: On `web::blocking::Server`, a panic of the listener, or one of its
   clock on the thread that watches parked connections, no longer leaves that thread
   behind or takes parked connections along. A parked session that the end of the server
@@ -62,9 +71,10 @@ breaking: raise the requirements on all straumr crates together.
   for the requests under way, on `web::blocking::Server` and `web::runtime::Local::serve`
   as well.
 - **straumr-http**: `IdlePool::max_per_host` closes the excess as soon as connections
-  become idle, and a connection past `IdlePool::timeout` is never used again. An HTTP/2
-  connection whose server takes no more output stops taking requests after
-  `idle_timeout` or `head_timeout`. Those that wait on it fail as unprocessed.
+  become idle, except while a request waits that could use one, and a connection past
+  `IdlePool::timeout` is never used again. An HTTP/2 connection whose server takes no
+  more output stops taking requests after `idle_timeout` or `head_timeout`. Those that
+  wait on it fail as unprocessed.
 - **straumr-http-core**: HTTP/2 announces freed window credit as soon as the peer runs
   out, so bodies that nobody reads no longer stop other uploads. Cancelling many
   requests at once no longer ends the connection, and neither does a client that reads a
@@ -77,6 +87,13 @@ breaking: raise the requirements on all straumr crates together.
   **Breaking change**: `h2::conn::ResetCause::Local` carries a `StreamError` with the
   reason instead of the wire code, which `StreamError::code` gives. Added
   `Connection::peer_goaway`, which gives the last GOAWAY of the peer as a `PeerGoAway`.
+- **straumr-http-core**: Neither version of HTTP reports a received field that may not be
+  sent in trailers. HTTP/2 now drops one such as `date` or `set-cookie` instead of
+  resetting the message, so straumr-http keeps a response that was complete. Fields that
+  make any HTTP/2 message malformed are still refused.
+  HTTP/1.1 no longer reports any of them, `authorization` and `cookie` included.
+  **Breaking change**: `is_trailer_forbidden`, `is_h1_managed_field` and
+  `is_standard_hop_by_hop` of `fields` take the name as bytes.
 - **straumr-http**: `Error::peer_goaway` has the last GOAWAY known when a failed request was
   done with its connection, whether the server closed that in order or not. `Display`
   names its code for the kinds that say that the connection ended. **Breaking change**:
@@ -107,11 +124,24 @@ breaking: raise the requirements on all straumr crates together.
   that. What it then reports is not passed off as an error of the transport by
   `transport_error`. An entropy source that fails while a `HandshakeSigner` draws from it is
   reported as `TlsEntropyUnavailable`, like one that fails the engine.
+- **straumr-tls**: On Windows and macOS too, `SystemTrust::with_extra_roots` refuses a root
+  that `RootCertStore::add_der` refuses: one with a critical extension that
+  `straumr-tls` does not recognize on a trust anchor, such as `certificatePolicies`, or an
+  ML-DSA root with a key usage that such a key cannot have. For the latter there is
+  `StoreError::ForbiddenKeyUsage`, in place of `Certificate` with `Malformed`.
 - **straumr-tls**: `TlsConnector::agent` now honours ureq's proxy configuration,
   including proxies from the environment, with CONNECT and SOCKS support.
 - **straumr-server** and **straumr-time**: On macOS, a peer closing before socket
   options are set no longer causes setup to fail in the servers, the stub's reset
   path or the constructors of `Socket` and `TimedSocket`.
+- **straumr-sftp**: If the server refuses an atomic upload's rename and then reports
+  the temporary file missing, the upload now fails with `CommitUnknown` and reports
+  `Publication::Unknown`. If you drop the upload, the verdict is provisional until
+  the next exchange with the server. `close()` reports the error too.
+- **straumr-sftp**: On Tokio, a failed start now requests that any process already
+  running be killed. On Windows, waiting for it to exit could deadlock an executor
+  that polls inside `wake`. Both drivers now arrange to kill and reap the process
+  before notifying the observer on abort.
 
 ## 0.0.1 - 2026-12-23
 
