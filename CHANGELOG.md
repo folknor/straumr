@@ -6,6 +6,9 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-sftp**: Use `RemoteName::new` to check a file name from your application
+  before passing it to `RemotePath::join`. Invalid names return `Error::InvalidPath`.
+
 - **straumr-tls**: A root that Mozilla trusts only for some names, today that of the
   Turkish government for names below `.tr`, is limited to those when it is loaded from a bundle,
   compiled in or installed. It was trusted for every name. `RootCertStore::add_der` and
@@ -16,6 +19,9 @@ breaking: raise the requirements on all straumr crates together.
   or `TlsPolicy::with_roots`. `SystemTrust` now always asks the platform. On a
   `ClientConfigBuilder`, `roots` does not take back an earlier opt-out of verification, as
   `system_trust` does.
+- **straumr-tls**: **Breaking change**: replaced `AnyPublicKey::verify` with
+  `signature_registry::verify` and `AnyPublicKey::signature_algorithm` with
+  `signature_registry::resolve`. The key is their first argument, and they answer as before.
 - **straumr-tls**: A peer's bad key share is always answered with `illegal_parameter`, and
   one that is empty with `decode_error`. In TLS 1.2 a point off the curve, and in both versions
   an X25519 key of the wrong length, was `decode_error`.
@@ -47,10 +53,55 @@ breaking: raise the requirements on all straumr crates together.
   `Dial::options` replaces `Dial::keepalive`.
 - **straumr-http**: A load of the configured roots that takes longer than the connect
   timeout is finished and kept. It began again with every request, and none succeeded.
+- **straumr-http**: Requests that wait for a place on an HTTP/2 connection get one in the
+  order in which they came. On a current-thread Tokio runtime a caller that sent again at
+  once took its old place back each time, and others waited until their timeout.
+- **straumr-http** and **straumr-http-core**: The HTTP/2 client tells the server why it ends a
+  connection over an error, such as a violation of the protocol or a `PING` without an answer.
+  The `GOAWAY` was made and never sent. Nothing goes out any more of the requests that had not
+  begun to. Added `h2::conn::Connection::close_with`, which takes debug data.
+- **straumr-proxy**: `HttpConnector::shared_system` is one call for the proxy settings and
+  the trust of the machine, with the `system-trust` feature. `shared` trusts the compiled-in
+  roots and `shared_without_roots` nobody. All three, and `shared` and `shared_system` of
+  `ProxyConnector`, give clones of one connector for the process, so a refused proxy password
+  is not sent again by the next client or reconnect. Added `ProxyConnector::with_tls`, for
+  proxies and origins at once, and `HttpConnector::proxies`. **Breaking change**:
+  `ProxyConnector` and `HttpConnector` have no `Default`. Use `shared`, or make one with
+  `ProxyConnector::new(Resolver::default())` and give out clones of it.
 - **straumr-proxy**: **Breaking change**: `LoginPolicy::new` returns a `Result`. It reads
   an entry as the host of a proxy URL is read, so an international name, `[::1]` and
   `127.1` now match, and refuses one that is no host, such as `proxy.example:8080`. These
   never matched, and Basic was sent in place of NTLM or Negotiate.
+- **straumr-ws**: The keepalive of an open connection can be changed: `set_keepalive` on the
+  WebSocket of both drivers, on both halves of a split one, and on `Connection`. It counts from
+  that call, also for a receive that waits. **Breaking change**: it replaces `with_keepalive` of
+  `blocking::WebSocket`.
+- **straumr-ws**: Added a write timeout, off unless set: `with_write_timeout` on `AcceptPolicy`,
+  `ClientHandshake` and `Connection`. A peer that takes no output for that long ends the
+  connection with `WsError::WriteTimeout`, whether a send, a Pong or a Close waits. It needs no
+  timeout around each send, which can leave a message queued. Without a driver, report
+  with `Connection::output_blocked` and `output_flushed`.
+- **straumr-ws**: On the blocking driver the pings and the idle, message, close and write timeouts
+  run while a call waits. They needed a read timeout on the stream and a loop. That holds over a
+  `TimedSocket`, also under a blocking `TlsStream`, and the stream of `blocking::dial`. A bare
+  `TcpStream` still needs its own timeouts.
+- **straumr-ws**: **Breaking change**: `accept`, `accept_with`, `connect` and `connect_with` give up
+  after 10 seconds (`OPENING_TIMEOUT`). They waited for a silent peer for ever. Use `accept_until`
+  or `connect_until` for any other time. On the blocking driver those now take a `TlsStream` over
+  a `TimedSocket` too, and the 10 seconds cannot interrupt a bare `TcpStream`.
+- **straumr-time**: Added `Operation` and `Bound`, with which a driver has a blocking call return for
+  its own timers. A transport takes part with `Waits::until`, `nothing_by` and `no_room_by`.
+  **Breaking changes**: `Waits::no_input` takes that `Until`, and `Exchanged::NotNow` has the error.
+- **straumr-server**: Routes can have middleware of their own and be put together from
+  parts. `web::Routes` is a set of routes with layers around them all, which `App::mount`
+  or another set adds, below a prefix that can have captures. `route` and its kin return the
+  `Route`, for a layer around it alone. An unknown path or a wrong method runs only the
+  layers of the app. Layers attach typed values to `Request::values` for the handler, and a
+  handler does with `Reply::with_value` for the layers. A missing one is a `NoValue`, which
+  becomes a 500. For the router alone there are `Router::mount` and `MountError`.
+  **Breaking change**: `App::route`, `try_route`, `blocking_route`, `sync_route` and
+  `collected_route` return a `&mut Route`, and `Router::insert` and `try_insert` the value.
+  End a function or closure that returned the `()` of one with a semicolon.
 - **straumr-server**: Both the blocking and Tokio web servers now speak HTTP/2. By
   default they offer it over TLS 1.3. With `tls::Acceptor::with_config` the ALPN list has
   to name `h2` and `http/1.1`: an empty list offers HTTP/1.1 alone. Set

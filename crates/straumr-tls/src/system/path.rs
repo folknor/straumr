@@ -3,7 +3,7 @@
 //! that all of it is tested on any host.
 use super::{PlatformError, PlatformOperation, staples};
 use crate::der::Reader;
-use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation};
+use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation, resolve};
 use crate::tls::pki::is_p256;
 use crate::tls::{
     CertificateError, CertificateReason, Error, IssuerPolicy, PeerCertificates, VerifierError,
@@ -83,7 +83,7 @@ fn refused_signature(
 ) -> Option<CertificateReason> {
     let judged = || {
         let algorithm = algorithm?;
-        let entry = key.signature_algorithm(&algorithm)?;
+        let entry = resolve(key, &algorithm)?;
         if let AnyPublicKey::RsaPss(_, restriction) = key
             && !algorithm
                 .pss_params()
@@ -230,6 +230,32 @@ mod tests {
             assert_eq!(judged(&child, &certs[0]), unknown);
         }
         assert_eq!(judged(&[0x30, 0], &certs[0]), unknown);
+    }
+
+    /// A key for PSS alone needs parameters to compare with its own here, and the SHAKE
+    /// identifiers have none. The verifier of this crate takes them under such a key.
+    #[test]
+    fn shake_signatures_count_under_a_plain_rsa_key_alone() {
+        use crate::signature_registry::AlgorithmId;
+        use crate::x509::PssRestriction;
+        let policy = SignaturePolicy::modern()
+            .permit(AlgorithmId::PssShake128)
+            .permit(AlgorithmId::PssShake256);
+        let key = crate::test_util::rsa_test_key_a().public_key();
+        let plain = AnyPublicKey::Rsa(key.clone());
+        let pss = AnyPublicKey::RsaPss(key, PssRestriction::Unrestricted);
+        for shake in [oid::ID_RSASSA_PSS_SHAKE128, oid::ID_RSASSA_PSS_SHAKE256] {
+            let algorithm = SignatureAlgorithmIdentifier::from_oid(shake);
+            assert_eq!(policy.check_chain_signature(&pss, &algorithm), Ok(()));
+            assert_eq!(
+                refused_signature(Some(algorithm.clone()), &plain, &policy),
+                None
+            );
+            assert_eq!(
+                refused_signature(Some(algorithm), &pss, &policy),
+                Some(CertificateReason::UnsupportedAlgorithm)
+            );
+        }
     }
 
     #[test]

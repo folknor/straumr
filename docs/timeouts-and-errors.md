@@ -91,11 +91,13 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `Dialer::with_timeout` (`dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
+| `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. On the blocking driver it cannot interrupt every stream, such as a bare `TcpStream`: see below. `accept_until` and `connect_until` take any other time. |
 | `Dialer::with_tcp_keepalive` (`dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
 | `Dialer::with_attempt_delay` (`dial` feature) | 250 ms | As `limits.attempt_delay` of `straumr-http`. |
 | `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
 | `Keepalive::with_close_timeout` | 5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`) | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
+| `with_write_timeout` on `AcceptPolicy`, `ClientHandshake` or `Connection` | off | Output, or a flush, for which the stream has no room and has taken nothing meanwhile: `WsError::WriteTimeout`, and nothing more is sent. It covers the Pongs and Pings that a receive writes. Over TLS it can last up to twice as long. |
 | `Keepalive::with_message_timeout` | 60 s (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`) | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). Raise it along with `Limits::with_max_message`. |
 
 The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
@@ -115,18 +117,25 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 `Dialer` also accepts `with_address`, `with_resolver`, `with_dns_pool`, `with_clock`,
 `with_entropy`, `with_connector` and `with_tls`.
 
-`Dialer::with_timeout` covers only the opening handshake; for raw blocking
-streams, `blocking::accept_until` and `blocking::connect_until` take an opening
-`Instant` deadline. After opening:
+`Dialer::with_timeout` covers only the opening handshake. On the blocking driver
+`accept_until` and `connect_until` take an `Instant`, and a `TimedSocket` or a blocking
+`TlsStream` over one. After opening:
 
-- On the **blocking driver**, per-call waits come from the underlying stream's
-  read and write timeouts (set on `TimedSocket` or on the stream returned by
-  `blocking::dial`). `Keepalive` timers run around each `read` call, not while a
-  read is blocked: give the stream both a read timeout and a write timeout, loop
-  on `read`, and follow the [idle timeout rule](https://docs.rs/straumr-ws/latest/straumr_ws/struct.Keepalive.html#method.with_idle_timeout).
+- `set_keepalive` replaces the `Keepalive` of an open connection, in both drivers. On
+  Tokio both halves have it after `split`, and a receive that waits goes by the new one at
+  once. Everything counts from that call. The write timeout is not part of it.
+- On the **blocking driver**, the timers run while a call waits, with no timeout set on the
+  stream, if the stream takes part: a `TimedSocket`, also under a blocking `TlsStream`, the
+  stream that `blocking::dial` returns, and any transport that asks its
+  `straumr_time::Waits` how long it may wait. The read and write timeouts of such a stream
+  are for a call that is to return before that. Over any other stream, such as a bare
+  `TcpStream` or an upgraded one of `straumr-server`, nothing can interrupt a call: the
+  timers, the write timeout and the limit of the opening are looked at between calls. Give
+  it a read timeout and a write timeout, and loop on `read`.
 - On the **Tokio driver**, there is no background task: `recv` drives automatic
   Pongs, Close echoes, and `Keepalive` timers. Split the socket (`split`) so a
-  slow send does not stall `recv`.
+  slow send does not stall `recv`. The write timeout is judged by whichever half
+  finds no room.
 
 ### `straumr-proxy`
 
@@ -263,6 +272,9 @@ Wrap the socket in `straumr_time::TimedSocket` (enable `straumr-time` with
 - When the OS itself reports that the connection timed out and died,
   `TimedSocket` turns it into `ConnectionAborted` (via `straumr_time::over`), so
   callers do not mistake a dead socket for a recoverable timeout.
+- A driver with timers of its own, such as that of `straumr-ws`, can have a call return in
+  time for them, through a `TlsStream` too (`straumr_time::Operation`). The caller's
+  timeout is still there once.
 - It participates in `straumr_time::without_waiting` and `exchange`, allowing a
   blocking `TlsStream` to check for input when writes have no room and a
   blocking `straumr-ws` `read()` to wait for incoming bytes and send-buffer room
@@ -342,6 +354,12 @@ reads gets the error that ended the request.
 
 ### The end of an HTTP/2 connection
 
+When the client ends a connection because the server broke the protocol, went over a limit
+of the whole connection or did not answer a `PING` in time, it sends a `GOAWAY` with the
+reason. The requests have their errors before that. It then waits at most a second for the
+server to close as well, and the connection counts towards `ClientLimits::connections` until
+then. A request that was told `Dispatch::NotSent` is not sent any more.
+
 Before the server closes an HTTP/2 connection that has nothing under way, it makes
 sure that the client has read its last reply. Unless an earlier answer says so
 already, it asks with a `PING` and waits for the answer. While the client can
@@ -396,11 +414,11 @@ How each crate separates its own time limits from a broken connection:
   response body reader never returns `io::ErrorKind::TimedOut`.
 - **`straumr-ws`:** `error.is_timeout()` is `true` for a recoverable blocking
   stream timeout (`WouldBlock` or `TimedOut`, leaving the open connection
-  intact) and for an opening timeout (`accept_until` / `connect_until`). A dead
+  intact) and for an opening timeout. A dead
   socket whose timeout ended the stream is `Error::Io` with
-  `ConnectionAborted` (`is_timeout() == false`). Keepalive, close, and message
+  `ConnectionAborted` (`is_timeout() == false`). Keepalive, close, message and write
   expiries are terminal `Error::Protocol(WsError::IdleTimeout | CloseTimeout |
-  MessageTimeout)`. Dial timeouts are `DialError::Timeout { stage, source }`.
+  MessageTimeout | WriteTimeout)`. Dial timeouts are `DialError::Timeout { stage, source }`.
 - **`straumr-server`:** `FailureCause::Timeout` marks a timeout;
   `FailureCause::Transport` and `FailureCause::Cancelled(Cancelled::PeerDisconnected(_))`
   mark a lost client; `Cancelled::ConnectionDeadline` marks `connection_timeout`.
@@ -438,7 +456,9 @@ that retrying is safe.
   message was already accepted: call `flush()`, not `send` again (which can send
   a second message) or `close` again (which returns `Error::Closed`). On Tokio,
   `feed` either queued the message or left the connection untouched, while a
-  dropped `send` may have queued it already.
+  dropped `send` may have queued it already. So do not put a timeout around `send`:
+  `with_write_timeout` ends the connection instead, and leaves nothing in doubt but what the
+  peer has read.
 - **`straumr-sftp`:** If the session ends after a mutating request was sent and
   before its reply arrived, the error is `Error::Unconfirmed` (or
   `Error::CommitUnknown` if the rename in `upload_atomic` was in flight).

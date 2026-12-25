@@ -357,7 +357,7 @@ impl Certificate {
         self.check_signature_algid_consistent()?;
         let parts = self.parts()?;
         let alg = crate::x509::SignatureAlgorithmIdentifier::from_der(parts.sig_algid)?;
-        issuer.verify(&alg, parts.tbs, parts.signature)
+        crate::signature_registry::verify(issuer, &alg, parts.tbs, parts.signature)
     }
 
     /// [`verify_signature_with`](Self::verify_signature_with) behind a
@@ -1976,7 +1976,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             assert_eq!(leaf.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
             leaf.check_signature_algid_consistent().unwrap();
             leaf.verify_signature_with(&ca_rsa).unwrap();
-            let algo = ca_rsa.signature_algorithm(&alg).unwrap();
+            let algo = crate::signature_registry::resolve(&ca_rsa, &alg).unwrap();
             assert_eq!(algo.id(), id);
             assert!(policy.permits(crate::signature_registry::Use::Chain, algo, &ca_rsa));
             // The PSS forms of the issuer key: unrestricted and pinned to
@@ -2213,7 +2213,10 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             assert_eq!(cert.signature_algorithm().unwrap(), want);
             cert.check_signature_algid_consistent().unwrap();
             cert.verify_signature_with(key).unwrap();
-            assert_eq!(key.signature_algorithm(&want).unwrap().id(), id);
+            assert_eq!(
+                crate::signature_registry::resolve(key, &want).unwrap().id(),
+                id
+            );
             let mut der = cert.to_der().to_vec();
             let i = der.len() / 2;
             der[i] ^= 0x01;
@@ -2374,10 +2377,13 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         assert_eq!(fields.constraints.eku, eku);
         assert_eq!(fields.critical, cert.critical_extension_oids().unwrap());
         assert!(fields.self_issued);
-        parsed
-            .key
-            .verify(&fields.algorithm, fields.tbs, fields.signature)
-            .unwrap();
+        crate::signature_registry::verify(
+            &parsed.key,
+            &fields.algorithm,
+            fields.tbs,
+            fields.signature,
+        )
+        .unwrap();
         // Self-signature still verifies under the embedded key.
         let pk = cert.subject_public_key().unwrap();
         cert.verify_signature_with(&pk).unwrap();

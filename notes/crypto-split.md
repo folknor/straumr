@@ -155,15 +155,7 @@ touches manifests and callers in nearly every crate, so it needs the tree for it
 
 ### Slice 1: evidence, and the registry resolves signatures
 
-- **First, before any edit:** note under "Handoff" the commit that is the baseline (**A**), with a clean tree, and the names of all tests of
-  `straumr-tls` at that commit, in counts for each module and lane.
-- **Covers:** `AnyPublicKey::verify` and `AnyPublicKey::signature_algorithm` become functions of
-  `signature_registry`, with all callers.
-- **Paths:** `x509/pubkey.rs`, `signature_registry/`, callers in `x509`, `tls`, `system`, `devtools/`.
-- **Not:** redesign the registry. It answers some pairs that cannot fit, and leaves the refusal to
-  the verification. Keep that and pin it with tests, PSS and wrong kinds of key included.
-- **Done when:** `AnyPublicKey` names nothing of the registry, comments included, and the new
-  tests pass on the old answers.
+Done, see "Handoff".
 
 ### Slice 2: the module `keys`
 
@@ -320,4 +312,57 @@ For the owner alone: publishing, and whether slice 9 runs.
 
 ## Handoff
 
-Nothing yet.
+### Slice 1
+
+**A is `5d254ba`**, with a clean tree. `brokkr check` passed on it: 5232 tests, 18 ignored. The tests of
+`straumr-tls` that ran there are in `crypto-split-tests-A.txt` beside this file, one to a line: lane,
+package, binary, name. `crypto-split-tests.py` makes the same list, and the counts below, from the
+log of any later full `brokkr check --timings`. It refuses a log whose tests in `all` differ from
+the last timings. It counts every other lane named `tls-` or `crypto-` as the library of
+`straumr-tls`, which slices 6 and 7 may have to change, and leaves the lines out of doctests, so the
+six of the README look alike.
+
+| Lane `all`, by module | Tests |
+|---|---|
+| `bignum` 88, `cipher` 68, `cpu` 7, `ct` 24, `der` 52, `ec` 102, `hash` 43, `kdf` 13, `mldsa` 16, `mlkem` 36, `rng` 37, `rsa` 112, `zeroize` 9, `wycheproof` 58 | 665 |
+| `signature_registry` 31, `ident` 1, `roots` 27, `system` 29, `connector` 8, `stream` 76 | 172 |
+| `x509`: `cert` 69, `crl` 26, `csr` 17, `extension` 18, `mldsa_tests` 6, `name` 18, `ocsp` 42, `privkey` 10, `profile_tests` 1, `pubkey` 7, `sct` 9, `serial` 1, `sigalg` 4, `signer` 1, `time` 15 | 244 |
+| `tls`: `codec` 44, `config` 1, `conn` 244, `connection` 180, `crypto` 55, `error` 4, `groups` 3, `identity` 4, `keylog` 8, `limits` 1, `peek` 10, `pki` 170, `plan` 7, `policy` 11, `refusal` 5, `shown` 3, `signer` 5 | 755 |
+| Integration: `alloc` 1, `diagnostics` 1, `drivers` 18, `openssl` 17, `pki` 5, `system` 4, `ureq_projects` 28 | 74 |
+| **All** | **1910** |
+
+Lane `doctests` has 24. `tls-portable-cpu` and `tls-sandybridge-cpu` have the same two each,
+`cpu_profile_tier` and `tls_gcm_dispatch`. Not in the list, since no lane runs them, are these 15
+with `#[ignore]` in the sources, of which a run of the crate counts 14: `gen_ed25519_base_table`, `gen_p256_gen_table`, `generate_p384_table`,
+`rfc7748_iterated_million`, `signing_trace`, `all_coefficients`, `decoder_mutations`,
+`native_bundle`, and in `tests/` `public_https`, `public_versions`, `compare_limbo`,
+`pki_public_hosts`, `survey_of_p256_issuers`, `survey_of_key_exchange` and `system_public_hosts`.
+All of this is Linux on x86-64. What only other platforms compile is not in it.
+
+**Commit:** one, the one that adds this section.
+
+**Contracts:** `AnyPublicKey::signature_algorithm(&alg)` is `signature_registry::resolve(&key, &alg)`, and
+`AnyPublicKey::verify(&alg, msg, sig)` is `signature_registry::verify(&key, &alg, msg, sig)`, both in
+`signature_registry/resolve.rs`. The answers are the same. The old documentation implied that an entry
+accepts the pair it was found for. Some refuse the key, and the new documentation says so.
+
+**Tests:** these are new, and each passed on the old methods before anything moved:
+
+- `signature_registry::resolve::tests::every_key_and_identifier_has_its_answer`
+- `signature_registry::resolve::tests::a_policy_judges_the_pair_that_was_resolved`
+- `tls::pki::verify::tests::a_key_of_another_kind_is_refused_by_the_verification`
+- `system::path::tests::shake_signatures_count_under_a_plain_rsa_key_alone`
+
+`rsa_pss_key_dispatches_only_to_matching_pss_entries` and `ec_spki_roundtrip_and_verify` moved from
+`x509::pubkey::tests` to `signature_registry::resolve::tests`. Their calls changed, and the first takes the
+public key from the fixture and no longer rebuilds it. For the lower side there is a new `x509::pubkey::tests::ec_spki_roundtrip`. That makes 1915 in `all`.
+
+**Checks:** `brokkr check -p straumr-tls -p straumr-fuzz` passed on the finished code, with 1944 tests. The full
+gate passed before the commit, on a tree that also held finished work on other crates. No bench was run.
+
+**Left for others:**
+
+- Slice 2: `resolve` ends its match on the digest in `(_, HashId::..)`, which today stands for a permitted
+  PSS key, ECDSA and X25519. With the enums closed, write those out. `signature_registry/ec.rs` and `rsa.rs` say
+  that `x509::pubkey` parses the SPKI.
+- Slice 6: `x509/pubkey.rs` names the registry in no test either.

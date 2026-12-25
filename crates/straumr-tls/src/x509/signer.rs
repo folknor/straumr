@@ -230,10 +230,8 @@ mod tests {
                 SignatureAlgorithmIdentifier::from_der(&signer.algorithm_identifier()).unwrap();
             assert_eq!(alg.oid(), oid);
             let signature = signer.sign(b"certificate").unwrap();
-            signer
-                .public_key()
-                .verify(&alg, b"certificate", &signature)
-                .unwrap();
+            let public = signer.public_key();
+            crate::signature_registry::verify(&public, &alg, b"certificate", &signature).unwrap();
         }
     }
 }

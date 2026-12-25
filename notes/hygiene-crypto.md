@@ -245,7 +245,7 @@ Everything else is a separate match that has to be edited with it:
 | RSA signing preference | `RSA_SCHEMES`, `tls/crypto/sign.rs` |
 | PSS scheme to digest | `rsa_pss_digest`, `tls/crypto/sign.rs` |
 | digest to the pair of PSS schemes | `tls12_names` |
-| digest and key form to PSS entry | `AnyPublicKey::signature_algorithm`, `x509/pubkey.rs` |
+| digest and key form to PSS entry | `resolve`, `signature_registry/resolve.rs` |
 | any-curve entry to its pairs | `operations` |
 | pair to curve | `curve` |
 | which key makes it | `operation` |

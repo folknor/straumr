@@ -30,7 +30,7 @@ use super::{
     CrlStore, IssuerPolicy,
     search::{ChainPurpose, CheckTime, Verifier},
 };
-use crate::signature_registry::{SignaturePolicy, Use};
+use crate::signature_registry::{self, SignaturePolicy, Use};
 use crate::tls::config::NameCheck;
 use crate::tls::conn::peer::{Trust, verify_client};
 use crate::tls::{CertificateError, Error, ReferenceName};
@@ -71,11 +71,10 @@ pub(crate) fn verification_time(
 
 /// Verifies the signature on `cert` under `issuer_key`, gating on `policy`.
 ///
-/// Resolves the certificate's `signatureAlgorithm` OID to the registry entry
-/// the issuer key dispatches to ([`AnyPublicKey::signature_algorithm`] - the
-/// entry a PSS-restricted key routes to depends on its restriction, not the
-/// OID alone). Policy refusal and a failed signature have distinct verdicts,
-/// and so do an algorithm and an issuer key that the policy refuses.
+/// Both take the entry that the certificate's `signatureAlgorithm` resolves to
+/// under the issuer key ([`signature_registry::resolve`]). Policy refusal and a
+/// failed signature have distinct verdicts, and so do an algorithm and an issuer
+/// key that the policy refuses.
 pub(super) fn verify_cert_against_issuer(
     cert: &CertFields<'_>,
     issuer_key: &AnyPublicKey,
@@ -84,8 +83,7 @@ pub(super) fn verify_cert_against_issuer(
     policy
         .check_chain_signature(issuer_key, &cert.algorithm)
         .map_err(SignatureFault::Refused)?;
-    issuer_key
-        .verify(&cert.algorithm, cert.tbs, cert.signature)
+    signature_registry::verify(issuer_key, &cert.algorithm, cert.tbs, cert.signature)
         .map_err(|_| SignatureFault::Invalid)
 }
 
@@ -313,6 +311,68 @@ mod tests {
         .map(|path| path.leaf_key)
         .unwrap();
         assert!(matches!(leaf_key, AnyPublicKey::Rsa(_)));
+    }
+
+    /// A policy can have a use for both the algorithm of a signature and a key of
+    /// another kind. That the key did not make the signature is then found by verifying,
+    /// and whoever asked the policy first tells the two refusals apart.
+    #[test]
+    fn a_key_of_another_kind_is_refused_by_the_verification() {
+        use crate::signature_registry::SignatureRefusal;
+        use crate::x509::ocsp::OcspCheckError;
+        use crate::x509::{CertSigner, CrlBuilder, OcspResponseBuilder};
+        let rsa = rsa_test_key_a();
+        let signer = CertSigner::Rsa(&rsa);
+        let name = DistinguishedName::common_name("namesake");
+        let cert = Certificate::self_signed(&rsa, &name, &validity(), 1, true).unwrap();
+        let other = AnyPublicKey::Ecdsa(crate::test_util::p384_key(b"namesake").public_key());
+        let x25519 = crate::ec::X25519PublicKey::from_bytes([9; 32]);
+        let modern = SignaturePolicy::modern();
+
+        let fields = Certificate::decode_checked(cert.to_der()).unwrap().fields;
+        let judged = |key: &AnyPublicKey, policy| verify_cert_against_issuer(&fields, key, policy);
+        assert_eq!(judged(&signer.public_key(), &modern), Ok(()));
+        assert_eq!(judged(&other, &modern), Err(SignatureFault::Invalid));
+        for (key, policy, refusal) in [
+            (
+                &AnyPublicKey::X25519(x25519),
+                &modern,
+                SignatureRefusal::DisallowedKey,
+            ),
+            (
+                &other,
+                &SignaturePolicy::private(),
+                SignatureRefusal::DisallowedAlgorithm,
+            ),
+        ] {
+            assert_eq!(judged(key, policy), Err(SignatureFault::Refused(refusal)));
+        }
+
+        let unsupported = Err(crate::x509::Error::UnsupportedAlgorithm);
+        assert_eq!(cert.verify_signature_with(&other), unsupported);
+        assert_eq!(
+            cert.verify_signature_with_policy(&other, &modern),
+            unsupported
+        );
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let crl = CrlBuilder::new(&name, now.clone(), Time::utc(2099, 1, 1, 0, 0, 0))
+            .unwrap()
+            .sign(&signer)
+            .unwrap();
+        assert_eq!(crl.verify_signature_with(&other), unsupported);
+        let response = OcspResponseBuilder::good(&cert, &cert, now, None)
+            .unwrap()
+            .sign(&signer)
+            .unwrap();
+        assert_eq!(response.verify_signature_with(&other), unsupported);
+        assert_eq!(
+            response.verify_signature_with_policy(&other, &modern),
+            Err(OcspCheckError::InvalidSignature)
+        );
+        assert_eq!(
+            response.verify_signature_with_policy(&other, &SignaturePolicy::private()),
+            Err(OcspCheckError::SignaturePolicy)
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! SEQUENCE inside the signature's `AlgorithmIdentifier`, and a verifier
 //! that reads only the OID verifies under whatever profile it assumed. The
 //! [`SignatureAlgorithmIdentifier`] carries those parameters so dispatch
-//! ([`AnyPublicKey::signature_algorithm`](super::AnyPublicKey::signature_algorithm))
+//! ([`signature_registry::resolve`](crate::signature_registry::resolve()))
 //! can pick the registry entry for the *signature's* digest and hand its
 //! salt length to the verifier.
 
@@ -38,7 +38,7 @@ pub enum SignatureParams {
 /// [`CertificateRevocationList::signature_algorithm`],
 /// [`OcspResponse::signature_algorithm`],
 /// [`CertificationRequest::signature_algorithm`]) and consumed by
-/// [`AnyPublicKey::verify`] / [`AnyPublicKey::signature_algorithm`]. Callers
+/// [`signature_registry::verify`] / [`signature_registry::resolve`]. Callers
 /// that hold a bare OID for an algorithm without parameters use
 /// [`from_oid`](Self::from_oid); an `id-RSASSA-PSS` identifier always needs
 /// its parameters ([`rsa_pss`](Self::rsa_pss)) - RFC 4055 §3.1 requires
@@ -49,8 +49,8 @@ pub enum SignatureParams {
 /// [`CertificateRevocationList::signature_algorithm`]: super::CertificateRevocationList::signature_algorithm
 /// [`OcspResponse::signature_algorithm`]: super::OcspResponse::signature_algorithm
 /// [`CertificationRequest::signature_algorithm`]: super::CertificationRequest::signature_algorithm
-/// [`AnyPublicKey::verify`]: super::AnyPublicKey::verify
-/// [`AnyPublicKey::signature_algorithm`]: super::AnyPublicKey::signature_algorithm
+/// [`signature_registry::verify`]: crate::signature_registry::verify()
+/// [`signature_registry::resolve`]: crate::signature_registry::resolve()
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignatureAlgorithmIdentifier {
     oid: Vec<u64>,

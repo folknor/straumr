@@ -11,6 +11,9 @@
 //!
 //! Lookups scan the static slice linearly.
 //!
+//! The identifier of an X.509 signature does not always name an entry by itself.
+//! [`resolve()`] finds it for the identifier and the key, and [`verify`] verifies with it.
+//!
 //! What a TLS `SignatureScheme` stands for depends on the version, and is answered in
 //! one place, [`find_by_tls_scheme`], for what is offered and what is checked alike.
 //!
@@ -38,6 +41,8 @@
 mod ec;
 pub(crate) use ec::ecdsa_scheme;
 mod mldsa;
+mod resolve;
+pub use resolve::{resolve, verify};
 mod rsa;
 
 use crate::ec::CurveId;
@@ -143,9 +148,8 @@ registry! {
     rsa::PssRsaeSha512 => "rsa-pss-rsae-sha512",
     // RSA-PSS with a PSS-key-restricted SPKI (`id-RSASSA-PSS`), one entry
     // per SHA-2 digest. None carries an X.509 OID: `id-RSASSA-PSS` does not
-    // name a digest by itself, so `AnyPublicKey::signature_algorithm` routes
-    // an `id-RSASSA-PSS` signature to the entry for the digest its
-    // `RSASSA-PSS-params` name.
+    // name a digest by itself, so `resolve` takes an `id-RSASSA-PSS` signature
+    // to the entry for the digest its `RSASSA-PSS-params` name.
     rsa::PssPssSha256 => "rsa-pss-pss-sha256",
     rsa::PssPssSha384 => "rsa-pss-pss-sha384",
     rsa::PssPssSha512 => "rsa-pss-pss-sha512",
@@ -444,9 +448,7 @@ impl SignaturePolicy {
         key: &AnyPublicKey,
         algorithm: &crate::x509::SignatureAlgorithmIdentifier,
     ) -> Result<(), SignatureRefusal> {
-        let algo = key
-            .signature_algorithm(algorithm)
-            .ok_or(SignatureRefusal::UnsupportedAlgorithm)?;
+        let algo = resolve(key, algorithm).ok_or(SignatureRefusal::UnsupportedAlgorithm)?;
         match operation(Use::Chain, algo.id(), key) {
             // Whether the key is at fault, or this signature of a good one.
             Some(operation) => match self.check(Use::Chain, operation, key) {
@@ -1189,8 +1191,7 @@ mod tests {
             cert.verify_signature_with(&subject)
                 .unwrap_or_else(|e| panic!("{id}: {e:?}"));
             let alg = cert.signature_algorithm().unwrap();
-            let algo = subject
-                .signature_algorithm(&alg)
+            let algo = resolve(&subject, &alg)
                 .unwrap_or_else(|| panic!("{id}: signature algorithm not in registry"));
             assert_eq!(algo.id(), *id);
             // Every OID but `id-RSASSA-PSS` (whose digest lives in the

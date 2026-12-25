@@ -333,7 +333,7 @@ impl Sct {
             return false;
         };
         let sig_alg = super::SignatureAlgorithmIdentifier::from_oid(sig_alg_oid);
-        key.verify(&sig_alg, signed_data, &self.signature).is_ok()
+        crate::signature_registry::verify(&key, &sig_alg, signed_data, &self.signature).is_ok()
     }
 }
 

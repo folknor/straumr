@@ -210,9 +210,8 @@ rsa_pkcs1_entry!(
 
 // The PSS-RSAE entries are PSS signatures by a key certified as
 // `rsaEncryption`: the TLS schemes `rsa_pss_rsae_*` (RFC 8446 §4.2.3), and
-// X.509 signatures of `id-RSASSA-PSS`, which
-// `AnyPublicKey::signature_algorithm` routes by the key. They deliberately
-// carry NO X.509 OIDs: that one names no digest, while the PKCS#1
+// X.509 signatures of `id-RSASSA-PSS`, which `resolve` tells apart by the
+// key. They deliberately carry NO X.509 OIDs: that one names no digest, while the PKCS#1
 // `sha*WithRSAEncryption` OIDs identify PKCS#1 v1.5 signatures and belong
 // to the `Pkcs1Sha*` entries above. Listing the PKCS#1 OIDs here too (as an
 // earlier revision did) made `find_by_oid` correct only by slice ordering.
@@ -245,8 +244,8 @@ rsa_pss_entry!(
 // In X.509 they verify `id-RSASSA-PSS` signatures, whose digest, MGF and
 // salt length live inside the `RSASSA-PSS-params` of the signature's
 // AlgorithmIdentifier (RFC 4055 §3.1) - so no entry carries the OID:
-// `AnyPublicKey::signature_algorithm` resolves the params to the entry for
-// their message digest and the form of the key and passes them to `verify_with_params`, which
+// `signature_registry::resolve` takes the params to the entry for their message
+// digest and the form of the key, and `verify` hands them to `verify_with_params`, which
 // verifies with the signature's MGF1 digest (any SHA-2, equal to the
 // message digest or not) and salt length. A key whose
 // own RSASSA-PSS-params restrict it to another digest or MGF1 digest, or to
@@ -260,7 +259,7 @@ rsa_pss_entry!(
 rsa_pss_entry!(
     /// RSA-PSS with SHA-256 (MGF1-SHA-256) under `id-RSASSA-PSS`: X.509
     /// signatures whose parameters name SHA-256, reached through
-    /// `AnyPublicKey::signature_algorithm` (no OID of its own), and the
+    /// `signature_registry::resolve` (no OID of its own), and the
     /// TLS scheme `rsa_pss_pss_sha256` (`0x0809`).
     PssPssSha256,
     Sha256,
@@ -322,7 +321,7 @@ rsa_pss_shake_entry!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signature_registry::{find_by_id, find_by_oid};
+    use crate::signature_registry::{find_by_id, find_by_oid, resolve, verify};
     use crate::test_util::rsa_test_key_a;
     use crate::x509::{AnyPublicKey, SignatureAlgorithmIdentifier};
 
@@ -475,9 +474,9 @@ mod tests {
                 .unwrap();
 
             // Through the X.509 dispatch: the identifier must be the bare
-            // OID (RFC 8702 §3.1), and an `AnyPublicKey` routes it to this
-            // entry - for an `rsaEncryption` key and an unrestricted PSS
-            // key, never for a restricted one.
+            // OID (RFC 8702 §3.1), and it resolves to this entry - for an
+            // `rsaEncryption` key and an unrestricted PSS key, never for a
+            // restricted one.
             use crate::der::{encode_null, encode_sequence, oid_tlv};
             let algid =
                 SignatureAlgorithmIdentifier::from_der(&encode_sequence(&oid_tlv(o))).unwrap();
@@ -492,17 +491,16 @@ mod tests {
             );
             for pk in [&rsae_spki, &unrestricted] {
                 assert_eq!(
-                    pk.signature_algorithm(&algid)
-                        .map(crate::signature_registry::SignatureAlgorithm::id),
+                    resolve(pk, &algid).map(crate::signature_registry::SignatureAlgorithm::id),
                     Some(id)
                 );
-                pk.verify(&algid, b"hi", sig).unwrap();
-                assert!(pk.verify(&algid, b"hi", other).is_err());
+                verify(pk, &algid, b"hi", sig).unwrap();
+                assert!(verify(pk, &algid, b"hi", other).is_err());
             }
             let pk = &restricted;
-            assert!(pk.signature_algorithm(&algid).is_none());
+            assert!(resolve(pk, &algid).is_none());
             assert_eq!(
-                pk.verify(&algid, b"hi", sig).err(),
+                verify(pk, &algid, b"hi", sig).err(),
                 Some(Error::UnsupportedAlgorithm)
             );
         }
@@ -839,7 +837,7 @@ mod tests {
             )
             .is_err()
         );
-        // The parameter set round-trips through `AnyPublicKey`.
+        // The same through the identifier.
         let any = r;
         let alg = SignatureAlgorithmIdentifier::rsa_pss(PssParams {
             hash: HashId::Sha512,
@@ -848,19 +846,18 @@ mod tests {
             trailer_field: 1,
         });
         assert_eq!(
-            any.signature_algorithm(&alg).unwrap().id(),
+            resolve(&any, &alg).unwrap().id(),
             crate::signature_registry::AlgorithmId::PssPssSha512
         );
-        any.verify(&alg, b"hi", &sig).unwrap();
-        assert!(any.verify(&alg, b"hi", &plain).is_err());
+        verify(&any, &alg, b"hi", &sig).unwrap();
+        assert!(verify(&any, &alg, b"hi", &plain).is_err());
     }
 
     /// The SHA-384 / SHA-512 PSS-PSS entries mirror the SHA-256 one: an
     /// unrestricted key or a key restricted to exactly their profile
     /// verifies, a key restricted to another digest does not, and a
     /// signature over the other digest never verifies. The key's
-    /// restriction and the signature's parameters route to them via
-    /// `AnyPublicKey::signature_algorithm`.
+    /// restriction and the signature's parameters resolve to them.
     #[test]
     fn pss_pss_sha384_and_sha512_follow_the_key_restriction() {
         let key = rsa_test_key_a();
@@ -894,19 +891,19 @@ mod tests {
                 .verify(&r384, b"hi", &sig384)
                 .is_err()
         );
-        // The key's own dispatch picks the entry for the signature's digest,
-        // gated by its restriction.
+        // The entry is the one for the signature's digest, if the key's
+        // restriction permits it.
         let any = r384;
         let alg384 = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(HashId::Sha384));
         let alg512 = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(HashId::Sha512));
         assert_eq!(
-            any.signature_algorithm(&alg384).unwrap().id(),
+            resolve(&any, &alg384).unwrap().id(),
             crate::signature_registry::AlgorithmId::PssPssSha384
         );
-        assert!(any.signature_algorithm(&alg512).is_none());
-        any.verify(&alg384, b"hi", &sig384).unwrap();
-        assert!(any.verify(&alg512, b"hi", &sig512).is_err());
-        assert!(any.verify(&alg384, b"hi", &sig512).is_err());
+        assert!(resolve(&any, &alg512).is_none());
+        verify(&any, &alg384, b"hi", &sig384).unwrap();
+        assert!(verify(&any, &alg512, b"hi", &sig512).is_err());
+        assert!(verify(&any, &alg384, b"hi", &sig512).is_err());
     }
 
     /// RFC 4055 §1.2: an `id-RSASSA-PSS` SPKI is a *restricted* key - "the

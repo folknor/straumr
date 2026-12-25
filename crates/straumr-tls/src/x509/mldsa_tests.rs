@@ -6,7 +6,7 @@ use crate::der::{
 };
 use crate::mldsa::{ParameterSet, PrivateKey};
 use crate::rng::{CryptoRng, HmacDrbg, RngCore, RngError};
-use crate::signature_registry::{AlgorithmId, SignaturePolicy, Use, find_by_id, find_by_oid};
+use crate::signature_registry::{self, AlgorithmId, SignaturePolicy, Use, find_by_id, find_by_oid};
 use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore, StoreError};
 use ocsp::OcspCheckError;
 
@@ -107,7 +107,10 @@ fn registry_checks_the_set_even_without_policy() {
                 entry.verify(&public, b"message", &sig).is_ok(),
                 set == other
             );
-            assert_eq!(public.signature_algorithm(&alg).is_some(), set == other);
+            assert_eq!(
+                signature_registry::resolve(&public, &alg).is_some(),
+                set == other
+            );
             assert_eq!(policy.permits(Use::Chain, entry, &public), set == other);
             assert!(entry.verify(&public, b"changed", &sig).is_err());
             assert!(

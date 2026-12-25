@@ -82,7 +82,7 @@ use crate::der::{
 };
 use crate::hash::{sha1, sha256, sha384, sha512};
 use crate::rng::{CryptoRng, RngCore};
-use crate::signature_registry::SignaturePolicy;
+use crate::signature_registry::{self, SignaturePolicy};
 
 const PEM_LABEL: &str = "OCSP RESPONSE";
 
@@ -532,7 +532,7 @@ impl OcspResponse {
     pub fn verify_signature_with(&self, key: &AnyPublicKey) -> Result<(), Error> {
         let p = self.basic_parts()?;
         let alg = SignatureAlgorithmIdentifier::from_der(p.sig_algid)?;
-        key.verify(&alg, p.tbs, p.signature)
+        signature_registry::verify(key, &alg, p.tbs, p.signature)
     }
 
     /// Verify the response signature under the given key and signature policy.
@@ -547,7 +547,7 @@ impl OcspResponse {
         policy
             .check_chain_signature(key, &alg)
             .map_err(|_| OcspCheckError::SignaturePolicy)?;
-        key.verify(&alg, p.tbs, p.signature)
+        signature_registry::verify(key, &alg, p.tbs, p.signature)
             .map_err(|_| OcspCheckError::InvalidSignature)
     }
 

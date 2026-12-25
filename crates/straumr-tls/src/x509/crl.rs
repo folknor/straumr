@@ -596,7 +596,8 @@ impl CertificateRevocationList {
     pub fn verify_signature_with(&self, issuer_key: &AnyPublicKey) -> Result<(), Error> {
         self.check_signature_algid_consistent()?;
         let parts = self.parts()?;
-        issuer_key.verify(
+        crate::signature_registry::verify(
+            issuer_key,
             self.0.algorithm.as_ref().map_err(|e| *e)?,
             parts.tbs,
             parts.signature,

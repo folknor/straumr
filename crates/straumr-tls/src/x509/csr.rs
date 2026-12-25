@@ -314,7 +314,7 @@ impl CertificationRequest {
         let parts = self.parts()?;
         let key = self.public_key()?;
         let alg = super::SignatureAlgorithmIdentifier::from_der(parts.sig_algid)?;
-        key.verify(&alg, parts.cri, parts.signature)
+        crate::signature_registry::verify(&key, &alg, parts.cri, parts.signature)
     }
 }
 
