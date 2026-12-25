@@ -4,11 +4,11 @@ use crate::{
     Error, SettingsHelper, SettingsProgramFailure, WpadFailure,
     aside::{Unanswered, Unread, aside, read_within},
     system::process::run_unless,
-    tuning::{FILE_BYTES, FILE_READERS},
+    tuning::{FILE_BYTES, LOCAL_FILE_READERS},
 };
 use std::io;
 
-static HOST_READS: async_lock::Semaphore = async_lock::Semaphore::new(FILE_READERS);
+static HOST_READS: async_lock::Semaphore = async_lock::Semaphore::new(LOCAL_FILE_READERS);
 
 /// Whether the search must stop at `domain`. Anyone could register
 /// `wpad.co.uk` and serve every machine under it a PAC script, so the search

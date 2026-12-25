@@ -94,7 +94,7 @@
 //! this end's Close, the peer's, and a failure. Past it nothing more is handed
 //! to the stream, though a TLS stream may still send what it took before;
 //! [`read`](WebSocket::read) drops messages and looks only for the peer's
-//! Close, in at most 1024 reads and 1 MiB. The deadline is looked at between
+//! Close, within [`Limits::close_search`](crate::Limits::close_search). The deadline is looked at between
 //! calls to the stream: one that is already waiting ends by the stream's own
 //! timeout.
 //!
@@ -835,7 +835,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// peer's Close. Then drop the stream, or shut it down: this type cannot,
     /// having only `Read + Write`.
     ///
-    /// The close timeout ([`Keepalive`](crate::Keepalive), 5 s by default) is
+    /// The close timeout ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`](crate::Keepalive::DEFAULT_CLOSE_TIMEOUT) by default) is
     /// checked around reads, so it needs a read timeout on the stream, and a
     /// call again after each [`Error::is_timeout`]. The first error ends it.
     ///

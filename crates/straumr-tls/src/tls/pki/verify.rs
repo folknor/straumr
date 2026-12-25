@@ -1104,7 +1104,7 @@ mod tests {
         // `root_exts` varies per case; everything below the root is fixed:
         // root -> intermediate -> leaf, plus a leaf issued directly by the root.
         let build = |root_exts: &[Extension]| {
-            let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"anchor-constraints", b"n", &[]);
+            let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"anchor-constraints", b"n", &[]);
             let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
             let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
             let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1252,7 +1252,7 @@ mod tests {
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"non-ca-anchor", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"non-ca-anchor", b"n", &[]);
         let pinned_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let other_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pinned_signer = CertSigner::Ecdsa(&pinned_key);
@@ -1646,7 +1646,7 @@ mod tests {
             extension::{key_usage, subject_alt_name},
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"v3-no-bc-anchor", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"v3-no-bc-anchor", b"n", &[]);
         let pinned_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let other_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pinned_signer = CertSigner::Ecdsa(&pinned_key);
@@ -1740,7 +1740,7 @@ mod tests {
             extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"eku-chain", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"eku-chain", b"n", &[]);
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1940,7 +1940,7 @@ mod tests {
             CertSigner,
             cert::{build_tbs_raw, legacy_extensions},
         };
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"compressed", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"compressed", b"n", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("compressed.example");
@@ -2001,7 +2001,7 @@ mod tests {
             extension::{basic_constraints, key_usage},
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"distrust-root", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"distrust-root", b"n", &[]);
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -2147,7 +2147,7 @@ mod tests {
         let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
         let int_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
         let mut rng =
-            crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"pss-rsae-chain", b"n", &[]);
+            crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"pss-rsae-chain", b"n", &[]);
         let leaf_key =
             crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng)
                 .unwrap();
@@ -2253,7 +2253,8 @@ mod tests {
 
         let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
         let int_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"pss-ca-chain", b"n", &[]);
+        let mut rng =
+            crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"pss-ca-chain", b"n", &[]);
         let leaf_key =
             crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng)
                 .unwrap();

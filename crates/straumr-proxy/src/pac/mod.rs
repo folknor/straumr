@@ -119,7 +119,9 @@ impl Source {
 
 pub(crate) struct Engine {
     #[cfg(windows)]
-    session: Option<crate::system::winhttp::Session>,
+    session: std::sync::OnceLock<crate::system::winhttp::Session>,
+    #[cfg(windows)]
+    timeout: Duration,
     #[cfg(windows)]
     auto_logon: bool,
     #[cfg(all(feature = "pac", not(target_os = "macos")))]
@@ -143,7 +145,9 @@ impl Engine {
         let _ = (clock, tuning);
         Self {
             #[cfg(windows)]
-            session: crate::system::winhttp::Session::new(timeout),
+            session: std::sync::OnceLock::new(),
+            #[cfg(windows)]
+            timeout,
             #[cfg(windows)]
             auto_logon,
             #[cfg(all(feature = "pac", not(target_os = "macos")))]
@@ -179,10 +183,16 @@ impl Engine {
             };
             let (this, target) = (Arc::clone(self), target.clone());
             let ask = move |budget: &straumr_http::Cutoff| {
-                this.session
-                    .as_ref()
-                    .ok_or(Error::NativePac(crate::NativePacFailure::WinHttpStart))
-                    .and_then(|s| s.evaluate(url.as_deref(), &target, this.auto_logon, budget))
+                let session = match this.session.get() {
+                    Some(session) => session,
+                    None => {
+                        // Only success is kept. Of several first callers one
+                        // session wins, and the others are closed here.
+                        let opened = crate::system::winhttp::Session::new(this.timeout)?;
+                        this.session.get_or_init(|| opened)
+                    }
+                };
+                session.evaluate(url.as_deref(), &target, this.auto_logon, budget)
             };
             return runner
                 .claim()

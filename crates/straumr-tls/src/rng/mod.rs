@@ -48,8 +48,23 @@ pub(crate) use hmac_drbg::rfc6979;
 pub enum RngError {
     /// A system call or device operation returned an OS error.
     Os(i32),
+    /// Linux getrandom failed.
+    Getrandom(i32),
+    /// The WebAssembly embedder returned a nonzero status.
+    Host(i32),
+    /// An entropy device operation failed.
+    Device {
+        /// Operation and device name.
+        operation: &'static str,
+        /// Native error number when supplied by the OS.
+        errno: Option<i32>,
+        /// Portable classification, including unexpected EOF.
+        kind: std::io::ErrorKind,
+    },
     /// The entropy provider failed without a more specific diagnostic.
     Unavailable,
+    /// Instantiation or reseeding received no entropy.
+    EmptyEntropy,
     /// The deterministic generator must be reseeded before it can generate more bytes.
     ReseedRequired,
     /// Rejection sampling exhausted its retry limit.
@@ -90,14 +105,39 @@ impl core::fmt::Display for Unwritten {
 impl core::fmt::Display for RngError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Os(code) => write!(f, "OS entropy failed (error {code})"),
+            Self::Os(code) => {
+                let error = std::io::Error::from_raw_os_error(*code);
+                let source = if cfg!(target_vendor = "apple") {
+                    "getentropy"
+                } else {
+                    "OS entropy"
+                };
+                write!(f, "{source} failed: {error}")
+            }
+            Self::Getrandom(code) => {
+                let error = std::io::Error::from_raw_os_error(*code);
+                write!(f, "getrandom failed: {error}")
+            }
+            Self::Host(status) => write!(f, "WebAssembly entropy host returned status {status}"),
+            Self::Device {
+                operation,
+                errno,
+                kind,
+            } => {
+                let error = errno.map_or_else(
+                    || std::io::Error::from(*kind),
+                    std::io::Error::from_raw_os_error,
+                );
+                write!(f, "{operation} failed: {error}")
+            }
             Self::Unavailable => f.write_str("entropy source unavailable"),
+            Self::EmptyEntropy => f.write_str("HMAC-DRBG requires non-empty entropy"),
             Self::ReseedRequired => f.write_str("random generator requires reseeding"),
             Self::RetryLimitExceeded => f.write_str("random sampling retry limit exceeded"),
             Self::HostUnwritten(sign) => {
                 write!(f, "the host did not fill the entropy buffer: {sign}")
             }
-            Self::InvalidReadCount => f.write_str("OS entropy returned an invalid byte count"),
+            Self::InvalidReadCount => f.write_str("getrandom returned an invalid byte count"),
             Self::ProcessPrngFailed => f.write_str("Windows ProcessPrng failed"),
         }
     }
@@ -148,21 +188,12 @@ impl<R: CryptoRng + ?Sized> CryptoRng for &mut R {}
 /// infallible key constructors and private operations, and a missing OS
 /// source must degrade to the still constant-time key-derived blinder
 /// rather than abort an operation.
-#[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
-    // A failing OS source reports `false` like a missing one: the callers
-    // (RSA blinding salts) degrade to their key-derived fallback rather
-    // than panic inside an infallible key operation.
-    OsRng.try_fill_bytes(dest).is_ok()
+    platform::fill(dest)
 }
 
-/// No OS CSPRNG on this target (neither unix, windows nor the wasm host
-/// backend, e.g. `wasm32-wasip1`): the caller keeps its deterministic
-/// fallback. See the `cfg`-enabled sibling for the contract.
-#[cfg(not(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown"))))]
-pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
-    let _ = dest;
-    false
+pub(crate) fn platform_source() -> Option<std::sync::Arc<dyn crate::tls::EntropySource>> {
+    platform::source()
 }
 
 /// Operating-system entropy source.
@@ -227,19 +258,24 @@ impl RngCore for OsRng {
                 Ok(()) => return Ok(()),
                 Err(linux_getrandom::Error::NotImplemented) => {} // fall through
                 Err(linux_getrandom::Error::Other(e)) => {
-                    return Err(RngError::Os(e));
+                    return Err(RngError::Getrandom(e));
                 }
                 Err(linux_getrandom::Error::BadCount) => {
                     return Err(RngError::InvalidReadCount);
                 }
             }
 
-            urandom_fill(dest).map_err(|error| {
-                error
-                    .raw_os_error()
-                    .map_or(RngError::Unavailable, RngError::Os)
-            })
+            urandom_fill(dest)
         }
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn device_error(operation: &'static str) -> impl FnOnce(std::io::Error) -> RngError {
+    move |error| RngError::Device {
+        operation,
+        errno: error.raw_os_error(),
+        kind: error.kind(),
     }
 }
 
@@ -247,7 +283,7 @@ impl RngCore for OsRng {
 /// its generator, a byte is read from the device `random` first, which does.
 /// Bytes from before that can be the same on every boot of an image.
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn open_seeded(random: &str, urandom: &str) -> std::io::Result<std::fs::File> {
+fn open_seeded(random: &str, urandom: &str) -> Result<std::fs::File, RngError> {
     use std::io::Read;
 
     // The byte is discarded. An old kernel counts what it hands out here, so
@@ -257,15 +293,18 @@ fn open_seeded(random: &str, urandom: &str) -> std::io::Result<std::fs::File> {
         target_os = "android",
         target_os = "netbsd"
     )) {
-        std::fs::File::open(random)?.read_exact(&mut [0])?;
+        std::fs::File::open(random)
+            .map_err(device_error("open /dev/random"))?
+            .read_exact(&mut [0])
+            .map_err(device_error("read /dev/random"))?;
     }
     // File::open sets close-on-exec with the target's own flags.
     // Even within Linux the O_CLOEXEC bit differs on SPARC.
-    std::fs::File::open(urandom)
+    std::fs::File::open(urandom).map_err(device_error("open /dev/urandom"))
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn urandom_fill(dest: &mut [u8]) -> std::io::Result<()> {
+fn urandom_fill(dest: &mut [u8]) -> Result<(), RngError> {
     use std::io::Read;
 
     let file = match URANDOM.get() {
@@ -278,7 +317,9 @@ fn urandom_fill(dest: &mut [u8]) -> std::io::Result<()> {
         }
     };
     let mut reader: &std::fs::File = file;
-    reader.read_exact(dest)
+    reader
+        .read_exact(dest)
+        .map_err(device_error("read /dev/urandom"))
 }
 
 #[cfg(unix)]
@@ -376,9 +417,23 @@ mod tests {
         opened.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [0]);
         let error = open_seeded("/dev/null", "/dev/zero").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(matches!(
+            error,
+            RngError::Device {
+                operation: "read /dev/random",
+                kind: std::io::ErrorKind::UnexpectedEof,
+                ..
+            }
+        ));
         let error = open_seeded("/dev/straumr-no-such-device", "/dev/zero").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(matches!(
+            error,
+            RngError::Device {
+                operation: "open /dev/random",
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            }
+        ));
     }
 
     // Open via the fallback even on Linux hosts with getrandom support.
@@ -407,6 +462,57 @@ mod tests {
         assert!(
             flags & FD_CLOEXEC != 0,
             "/dev/urandom fd missing FD_CLOEXEC (got flags = {flags:#x})"
+        );
+    }
+}
+
+#[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
+mod platform {
+    use super::{OsRng, RngCore, RngError};
+    use crate::tls::EntropySource;
+    use std::sync::Arc;
+
+    pub(super) fn source() -> Option<Arc<dyn EntropySource>> {
+        Some(Arc::new(OsRng))
+    }
+
+    pub(super) fn fill(dest: &mut [u8]) -> bool {
+        OsRng.try_fill_bytes(dest).is_ok()
+    }
+
+    impl EntropySource for OsRng {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+            OsRng.try_fill_bytes(dest)
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown"))))]
+mod platform {
+    pub(super) fn source() -> Option<std::sync::Arc<dyn crate::tls::EntropySource>> {
+        None
+    }
+
+    pub(super) fn fill(_: &mut [u8]) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod diagnostics {
+    use super::RngError;
+    use alloc::string::ToString;
+
+    #[test]
+    fn host_status_is_distinct_from_errno() {
+        assert_eq!(
+            RngError::Host(1).to_string(),
+            "WebAssembly entropy host returned status 1"
+        );
+        let error = std::io::Error::from_raw_os_error(1);
+        assert_eq!(
+            RngError::Getrandom(1).to_string(),
+            alloc::format!("getrandom failed: {error}")
         );
     }
 }

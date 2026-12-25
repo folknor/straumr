@@ -222,11 +222,11 @@ fn get(path: &str) -> RequestParts<'_> {
 fn test_client_preface_refuses_push() {
     let c = ClientConn::new(Config::new());
     let out = c.output();
-    assert!(out.starts_with(PREFACE));
+    assert!(out.starts_with(crate::H2_PREFACE));
     let Decoded::Frame {
         frame: Frame::Settings(s),
         ..
-    } = frame::decode(&out[PREFACE.len()..], 1 << 24).unwrap()
+    } = frame::decode(&out[crate::H2_PREFACE.len()..], 1 << 24).unwrap()
     else {
         panic!()
     };
@@ -1202,7 +1202,7 @@ fn test_client_never_sends_the_connect_protocol_setting() {
     let Decoded::Frame {
         frame: Frame::Settings(s),
         ..
-    } = frame::decode(&out[PREFACE.len()..], 1 << 24).unwrap()
+    } = frame::decode(&out[crate::H2_PREFACE.len()..], 1 << 24).unwrap()
     else {
         panic!()
     };

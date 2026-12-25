@@ -605,7 +605,7 @@ impl LimitKind {
     pub const fn bounds(self) -> (usize, usize) {
         match self {
             // The preface of HTTP/2 has 24 bytes, and has to be recognized.
-            Self::HeadBytes => (24, 2 * HARD_CAP),
+            Self::HeadBytes => (crate::H2_PREFACE.len(), 2 * HARD_CAP),
             Self::StartLine => (16, HARD_CAP),
             Self::HeaderBytes => (2, HARD_CAP),
             Self::Headers => (0, 65_536),

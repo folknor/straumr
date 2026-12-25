@@ -228,8 +228,7 @@ impl RecordCrypter {
         let fragment_len = content.len() + 1 + AEAD_TAG_LEN; // inner + type byte + tag
         let mut header = [0u8; 5];
         header[0] = ContentType::ApplicationData.as_u8();
-        header[1] = 0x03;
-        header[2] = 0x03;
+        header[1..3].copy_from_slice(&crate::tls::ProtocolVersion::TLSv1_2.as_u16().to_be_bytes());
         header[3..5].copy_from_slice(
             &u16::try_from(fragment_len)
                 .map_err(|_| Error::RecordOverflow)?

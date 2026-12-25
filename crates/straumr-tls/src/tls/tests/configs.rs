@@ -22,7 +22,7 @@ fn ecdsa(curve: CurveId) -> Identity {
 }
 
 fn ecdsa_from(seed: &[u8], curve: CurveId) -> Identity {
-    let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(seed, b"n", &[]);
+    let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(seed, b"n", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
     let leaf = self_signed(&CertSigner::Ecdsa(&key), &validity());
     Identity::new(vec![leaf], SigningKey::Ecdsa(key)).unwrap()

@@ -64,7 +64,7 @@ impl Encoder {
     #[must_use]
     pub fn new(limit: usize) -> Self {
         let limit = limit.min(int::MAX_TABLE_SIZE as usize);
-        let peer_max = 4096;
+        let peer_max = crate::h2::frame::INITIAL_HEADER_TABLE_SIZE as usize;
         let size = limit.min(peer_max);
         Self {
             table: Table::new(size),

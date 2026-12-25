@@ -53,6 +53,9 @@ use straumr_http_core::{
 use straumr_http_core::{BodyToken, OutgoingBody};
 pub use straumr_time::{Deadline, NonZeroDuration};
 
+#[cfg(not(any(unix, windows)))]
+compile_error!("straumr-server requires Unix or Windows sockets");
+
 pub mod blocking;
 mod events;
 mod exchange;
@@ -92,6 +95,7 @@ const _: () = {
     error::<ContentError>();
     error::<HandoffRefused>();
     error::<blocking::BufferedFinalRequired>();
+    error::<router::RouteError>();
     assert::<ListenerEvent>();
     assert::<EventSink>();
     #[cfg(feature = "web")]
@@ -259,8 +263,6 @@ pub struct Admission {
     pub head_grace: Duration,
     /// Backoff after a recoverable accept failure.
     pub accept_retry: Duration,
-    /// Time between accept attempts on drivers without a readiness poller.
-    pub accept_poll_interval: NonZeroDuration,
     /// Time for admitted exchanges to finish after the listener stops.
     pub drain_timeout: Duration,
 }
@@ -273,7 +275,6 @@ impl Default for Admission {
             handshake_timeout: Duration::from_secs(10),
             head_grace: Duration::from_secs(2),
             accept_retry: ACCEPT_RETRY,
-            accept_poll_interval: NonZeroDuration::new(Duration::from_millis(5)).unwrap(),
             drain_timeout: Duration::from_secs(30),
         }
     }

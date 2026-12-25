@@ -23,25 +23,29 @@ use crate::h2::error::FrameError;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SettingId(u16);
 
-impl SettingId {
-    /// `SETTINGS_HEADER_TABLE_SIZE`: the largest HPACK dynamic table the
-    /// sender's decoder keeps.
-    pub const HEADER_TABLE_SIZE: Self = Self(0x1);
-    /// `SETTINGS_ENABLE_PUSH`: 0 or 1.
-    pub const ENABLE_PUSH: Self = Self(0x2);
-    /// `SETTINGS_MAX_CONCURRENT_STREAMS`.
-    pub const MAX_CONCURRENT_STREAMS: Self = Self(0x3);
-    /// `SETTINGS_INITIAL_WINDOW_SIZE`: at most 2^31 - 1.
-    pub const INITIAL_WINDOW_SIZE: Self = Self(0x4);
-    /// `SETTINGS_MAX_FRAME_SIZE`: 2^14 to 2^24 - 1.
-    pub const MAX_FRAME_SIZE: Self = Self(0x5);
-    /// `SETTINGS_MAX_HEADER_LIST_SIZE`: advisory.
-    pub const MAX_HEADER_LIST_SIZE: Self = Self(0x6);
-    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441): 0 or 1.
-    pub const ENABLE_CONNECT_PROTOCOL: Self = Self(0x8);
-    /// `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218): 0 or 1.
-    pub const NO_RFC7540_PRIORITIES: Self = Self(0x9);
+codepoints! {
+    SettingId {
+        /// `SETTINGS_HEADER_TABLE_SIZE`: the largest HPACK dynamic table the
+        /// sender's decoder keeps.
+        HEADER_TABLE_SIZE = 0x1,
+        /// `SETTINGS_ENABLE_PUSH`: 0 or 1.
+        ENABLE_PUSH = 0x2,
+        /// `SETTINGS_MAX_CONCURRENT_STREAMS`.
+        MAX_CONCURRENT_STREAMS = 0x3,
+        /// `SETTINGS_INITIAL_WINDOW_SIZE`: at most 2^31 - 1.
+        INITIAL_WINDOW_SIZE = 0x4,
+        /// `SETTINGS_MAX_FRAME_SIZE`: 2^14 to 2^24 - 1.
+        MAX_FRAME_SIZE = 0x5,
+        /// `SETTINGS_MAX_HEADER_LIST_SIZE`: advisory.
+        MAX_HEADER_LIST_SIZE = 0x6,
+        /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441): 0 or 1.
+        ENABLE_CONNECT_PROTOCOL = 0x8,
+        /// `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218): 0 or 1.
+        NO_RFC7540_PRIORITIES = 0x9,
+    }
+}
 
+impl SettingId {
     /// The identifier with this value.
     #[must_use]
     pub const fn new(value: u16) -> Self {
@@ -85,23 +89,15 @@ impl SettingId {
         if ok {
             Ok(())
         } else {
-            Err(FrameError::SettingValue { id: self.0, value })
+            Err(FrameError::SettingValue { id: self, value })
         }
     }
 }
 
 impl fmt::Debug for SettingId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match *self {
-            Self::HEADER_TABLE_SIZE => "HEADER_TABLE_SIZE",
-            Self::ENABLE_PUSH => "ENABLE_PUSH",
-            Self::MAX_CONCURRENT_STREAMS => "MAX_CONCURRENT_STREAMS",
-            Self::INITIAL_WINDOW_SIZE => "INITIAL_WINDOW_SIZE",
-            Self::MAX_FRAME_SIZE => "MAX_FRAME_SIZE",
-            Self::MAX_HEADER_LIST_SIZE => "MAX_HEADER_LIST_SIZE",
-            Self::ENABLE_CONNECT_PROTOCOL => "ENABLE_CONNECT_PROTOCOL",
-            Self::NO_RFC7540_PRIORITIES => "NO_RFC7540_PRIORITIES",
-            _ => return write!(f, "SettingId({:#x})", self.0),
+        let Some(name) = self.name() else {
+            return write!(f, "SettingId({:#x})", self.0);
         };
         f.write_str(name)
     }
@@ -333,10 +329,10 @@ pub struct SettingValues {
 impl Default for SettingValues {
     fn default() -> Self {
         Self {
-            header_table_size: 4096,
+            header_table_size: super::INITIAL_HEADER_TABLE_SIZE,
             enable_push: true,
             max_concurrent_streams: None,
-            initial_window_size: 65_535,
+            initial_window_size: super::INITIAL_WINDOW_SIZE,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             max_header_list_size: None,
             enable_connect_protocol: false,

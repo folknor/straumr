@@ -232,6 +232,7 @@ impl core::fmt::Display for CounterOverflow {
 
 impl core::error::Error for CounterOverflow {}
 
+#[cfg(test)]
 #[test]
 #[ignore = "release CPU measurement"]
 fn cpu_seals() {

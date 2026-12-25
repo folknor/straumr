@@ -42,8 +42,8 @@ fn rsa_client_certificates_under_mtls() {
         let mut roots = RootCertStore::new();
         roots.add_der(server_cert_der).unwrap();
         let cc = EngineIdentity::with_rsa(alloc::vec![client_cert_der], boxed.clone());
-        let mut crng = HmacDrbg::<Sha256>::new(b"mtls-rsa-client-rng", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::new(b"mtls-rsa-server-rng", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"mtls-rsa-client-rng", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::fixed(b"mtls-rsa-server-rng", b"nonce", &[]);
         let mut client = ClientConnection::new_with_offer(
             client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
             loopback(),
@@ -104,8 +104,8 @@ fn mtls_required_round_trip() {
     roots.add_der(server_cert_der).unwrap();
     let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"mtls-client-rng", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"mtls-server-rng", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"mtls-client-rng", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"mtls-server-rng", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
         loopback(),
@@ -186,8 +186,8 @@ fn mtls_rejects_untrusted_client() {
     roots.add_der(server_cert_der).unwrap();
     let cc = EngineIdentity::with_ecdsa(alloc::vec![untrusted_der], untrusted_key);
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"mtls-bad-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"mtls-bad-server", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"mtls-bad-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"mtls-bad-server", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
         loopback(),
@@ -239,8 +239,8 @@ fn mtls_optional_no_cert() {
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"mtls-opt-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"mtls-opt-server", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"mtls-opt-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"mtls-opt-server", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
         loopback(),
@@ -297,8 +297,8 @@ fn tls12_mtls_required_roundtrip() {
     let client_cfg =
         client_config12(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"mtls12-client-rng", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"mtls12-server-rng", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"mtls12-client-rng", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"mtls12-server-rng", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_cfg,
         loopback(),
@@ -371,8 +371,8 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
     let cc = EngineIdentity::with_rsa(alloc::vec![client_cert_der], boxed);
     let client_cfg =
         client_config12(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
-    let mut crng = HmacDrbg::<Sha256>::new(b"pkcs1-cv-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"pkcs1-cv-s", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"pkcs1-cv-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"pkcs1-cv-s", b"nonce", &[]);
     let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     pump12_with(&mut client, &mut server, |_, _| {}).unwrap();
@@ -418,8 +418,8 @@ fn tls12_mtls_optional_with_cert() {
         .configure(|opts| opts.verification_time = Some(fixture_time()));
 
     let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
-    let mut crng = HmacDrbg::<Sha256>::new(b"mtls12-opt-c-rng", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"mtls12-opt-s-rng", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"mtls12-opt-c-rng", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"mtls12-opt-s-rng", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
         loopback(),
@@ -448,8 +448,8 @@ fn tls12_mtls_optional_without_cert() {
         opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, false));
     });
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"mtls12-empty-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"mtls12-empty-s", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"mtls12-empty-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"mtls12-empty-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots), // no client_cert
         loopback(),
@@ -476,8 +476,8 @@ fn tls12_mtls_required_no_cert_rejected() {
     let server_config = server_config
         .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true)));
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"mtls12-req-no-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"mtls12-req-no-s", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"mtls12-req-no-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"mtls12-req-no-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
         loopback(),
@@ -540,8 +540,8 @@ fn a_client_whose_own_key_fails_shows_no_certificate() {
     let mut asked = RootCertStore::new();
     asked.add_der(leaf.to_der().to_vec()).unwrap();
     let asked = crate::tls::ClientAuth::new(asked, true);
-    let mut crng = HmacDrbg::<Sha256>::new(b"broken-client", b"nonce", &[]);
-    let srng = || HmacDrbg::<Sha256>::new(b"broken-server", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"broken-client", b"nonce", &[]);
+    let srng = || HmacDrbg::<Sha256>::fixed(b"broken-server", b"nonce", &[]);
     let trusting = |der| {
         let mut roots = RootCertStore::new();
         roots.add_der(der).unwrap();
@@ -611,8 +611,8 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
         alloc::vec![client_cert_der],
         alloc::vec![crate::tls::codec::SignatureScheme::ECDSA_SECP384R1_SHA384],
     );
-    let mut crng = HmacDrbg::<Sha256>::new(b"cv-scheme-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"cv-scheme-s", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"cv-scheme-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"cv-scheme-s", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
         loopback(),
@@ -707,8 +707,8 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         // server is given its Certificate, which leaves it at
         // `WaitClientCertVerify`.
         let cc = EngineIdentity::with_external(alloc::vec![client_cert_der], alloc::vec![honest]);
-        let mut crng = HmacDrbg::<Sha256>::new(b"pss-family-c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::new(b"pss-family-s", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"pss-family-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::fixed(b"pss-family-s", b"nonce", &[]);
         let mut client = ClientConnection::new_with_offer(
             client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
             loopback(),

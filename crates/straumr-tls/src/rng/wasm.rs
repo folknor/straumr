@@ -10,7 +10,7 @@
 //!   filled the whole buffer and any other value when it could not; the
 //!   glue should catch its own exceptions and return nonzero rather than
 //!   throw, since a throw traps the module. A nonzero status is
-//!   [`RngError::Os`](super::RngError::Os) carrying that value. If the
+//!   [`RngError::Host`](super::RngError::Host) carrying that value. If the
 //!   import is absent the module fails to instantiate.
 //!
 //!   Host requests are 32..=65536 bytes. Each includes a 16-byte guard
@@ -78,7 +78,7 @@ mod backend {
             unsafe { random_get(chunk.as_mut_ptr(), chunk.len()) }
         })
         .map_err(|error| match error {
-            FillError::Host(status) => super::super::RngError::Os(status),
+            FillError::Host(status) => super::super::RngError::Host(status),
             FillError::Unwritten(sign) => super::super::RngError::HostUnwritten(sign),
         })
     }

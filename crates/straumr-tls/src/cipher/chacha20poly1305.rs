@@ -15,14 +15,18 @@
 use super::chacha20::ChaCha20;
 #[cfg(target_arch = "x86_64")]
 use super::chacha20::{Interleave, simd512::xor_pass};
-use super::poly1305::Poly1305;
 #[cfg(target_arch = "x86_64")]
 use super::poly1305::ifma::Stitch;
+use super::poly1305::{Backend, Poly1305};
 use super::{AeadError, AeadTag, Nonce96, TagMismatch};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{self, Avx512Ifma};
 use crate::ct::ConstantTimeEq;
 use crate::zeroize::Zeroizing;
+
+/// One 16-block ChaCha batch feeds eight 128-byte MAC groups.
+#[cfg(target_arch = "x86_64")]
+const PASS_BYTES: usize = 16 * 64;
 
 /// Per-message Poly1305 key. In production only the AEAD key derivation
 /// constructs it.
@@ -48,6 +52,7 @@ impl OneTimeKey {
 #[derive(Clone)]
 pub struct ChaCha20Poly1305 {
     cipher: ChaCha20,
+    backend: Backend,
 }
 
 /// Feeds `len` worth of zero padding to round `mac` up to a 16-byte boundary.
@@ -63,6 +68,7 @@ impl ChaCha20Poly1305 {
     pub fn new(key: &Zeroizing<[u8; 32]>) -> Self {
         ChaCha20Poly1305 {
             cipher: ChaCha20::new(key),
+            backend: Backend::detect(),
         }
     }
 
@@ -83,8 +89,8 @@ impl ChaCha20Poly1305 {
     }
 
     /// A Poly1305 state for `otk` that has absorbed the padded `aad`.
-    fn mac_with_aad(otk: OneTimeKey, aad: &[u8]) -> Poly1305 {
-        let mut mac = Poly1305::new(otk);
+    fn mac_with_aad(&self, otk: OneTimeKey, aad: &[u8]) -> Poly1305 {
+        let mut mac = Poly1305::with_backend(otk, self.backend);
         mac.update(aad);
         pad16(&mut mac, aad.len());
         mac
@@ -107,10 +113,10 @@ impl ChaCha20Poly1305 {
     /// against the counter limit.
     #[cfg(target_arch = "x86_64")]
     fn stitched(&self, mac: &mut Poly1305, nonce: &[u8; 12], buf: &mut [u8], open: bool) -> usize {
-        let Some(isa) = Avx512Ifma::get() else {
+        let Some(isa) = self.backend.ifma else {
             return 0;
         };
-        let (passes, _) = buf.as_chunks_mut::<1024>();
+        let (passes, _) = buf.as_chunks_mut::<PASS_BYTES>();
         if passes.is_empty() || !mac.is_block_aligned() {
             return 0;
         }
@@ -158,7 +164,7 @@ impl ChaCha20Poly1305 {
     }
 
     fn encrypt_inner(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
-        let mut mac = Self::mac_with_aad(self.poly_key(nonce), aad);
+        let mut mac = self.mac_with_aad(self.poly_key(nonce), aad);
         #[cfg(target_arch = "x86_64")]
         let done = self.stitched(&mut mac, nonce, buffer, false);
         #[cfg(not(target_arch = "x86_64"))]
@@ -196,7 +202,7 @@ impl ChaCha20Poly1305 {
         buffer: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), TagMismatch> {
-        let mut mac = Self::mac_with_aad(self.poly_key(nonce), aad);
+        let mut mac = self.mac_with_aad(self.poly_key(nonce), aad);
         // The stitched loop decrypts its prefix while authenticating it. A
         // rollback armed on exactly that prefix as soon as the loop returns
         // re-encrypts it on a mismatch or an unwind, so the caller only ever
@@ -226,7 +232,7 @@ impl ChaCha20Poly1305 {
 #[cfg(target_arch = "x86_64")]
 struct AbsorbBetweenRounds<'a, 'st> {
     stitch: &'a mut Stitch<'st>,
-    source: &'a [u8; 1024],
+    source: &'a [u8; PASS_BYTES],
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -267,7 +273,7 @@ cpu::entry! { Avx512Ifma =>
         cipher: &ChaCha20,
         mac: &mut Poly1305,
         nonce: &[u8; 12],
-        passes: &mut [[u8; 1024]],
+        passes: &mut [[u8; PASS_BYTES]],
         open: bool,
     ) => stitched_body;
 }
@@ -279,7 +285,7 @@ fn stitched_body(
     cipher: &ChaCha20,
     mac: &mut Poly1305,
     nonce: &[u8; 12],
-    passes: &mut [[u8; 1024]],
+    passes: &mut [[u8; PASS_BYTES]],
     open: bool,
 ) {
     let mut stitch = mac.stitch(isa);

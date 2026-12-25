@@ -268,12 +268,7 @@ impl CrlBuilder {
     /// non-critical as the RFC mandates. Call it with the issuer's persisted
     /// counter; calling again replaces the earlier value.
     pub fn crl_number(&mut self, number: u64) -> &mut Self {
-        // Unsigned big-endian magnitude without leading zero octets (the DER
-        // INTEGER encoder adds the sign pad when the top bit is set); zero
-        // is the single octet 0x00.
-        let be = number.to_be_bytes();
-        let start = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
-        self.crl_number = Some(be[start..].to_vec());
+        self.crl_number = Some(number.to_be_bytes().to_vec());
         self
     }
 
@@ -505,8 +500,7 @@ impl CertificateRevocationList {
 
     /// Splits the outer CRL into its three top-level parts.
     fn parts(&self) -> Result<CrlParts<'_>, Error> {
-        let mut outer = Reader::new(&self.0.der);
-        let mut crl = outer.read_sequence()?;
+        let mut crl = Reader::only_sequence(&self.0.der)?;
         let tbs = crl.read_element()?;
         let sig_algid = crl.read_element()?;
         let signature = crl.read_bit_string()?;

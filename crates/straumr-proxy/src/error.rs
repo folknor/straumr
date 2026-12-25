@@ -514,7 +514,7 @@ reasons! {
 pub enum NativePacFailure {
     /// WinHTTP reported this error code.
     WinHttp(u32),
-    WinHttpStart,
+    WinHttpStart(u32),
     /// The wait for WinHTTP's callback ran out of time.
     WinHttpWait,
     WinHttpCallbackLost,
@@ -551,7 +551,7 @@ impl fmt::Display for NativePacFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WinHttp(code) => write!(f, "WinHTTP could not run the script (code {code})"),
-            Self::WinHttpStart => f.write_str("WinHTTP did not start"),
+            Self::WinHttpStart(code) => write!(f, "WinHTTP did not start (code {code})"),
             Self::WinHttpWait => f.write_str("WinHTTP evaluation timed out"),
             Self::WinHttpCallbackLost => f.write_str("WinHTTP evaluation callback disconnected"),
             Self::NoCfNetworkAnswer => f.write_str("no answer from CFNetwork"),

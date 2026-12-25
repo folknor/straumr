@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn pss_rsae_entries_require_rsa_encryption_spki() {
         let key = rsa_test_key_a();
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-rsae-form", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"reg-rsae-form", b"n", &[]);
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -440,7 +440,7 @@ mod tests {
     fn pss_shake_entries_verify_via_registry() {
         use crate::hash::{Shake128, Shake256};
         let key = rsa_test_key_a();
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-pss-shake", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"reg-pss-shake", b"n", &[]);
         let sig128 = PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -527,7 +527,7 @@ mod tests {
         // parameters when the key is `id-RSASSA-PSS`).
         let key = rsa_test_key_a();
         let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-pss-pss", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"reg-pss-pss", b"n", &[]);
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -580,7 +580,7 @@ mod tests {
     fn pss_pss_sha256_validates_rsassa_pss_params() {
         use crate::der::encode_sequence;
         let key = rsa_test_key_a();
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-pss-params", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"reg-pss-params", b"n", &[]);
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn pss_verify_with_params_uses_the_signature_salt_length() {
         let key = rsa_test_key_a();
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-pss-salt", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"reg-pss-salt", b"n", &[]);
         let sig32 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn pss_verify_with_params_honours_the_mgf1_digest() {
         let key = rsa_test_key_a();
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-pss-mgf", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"reg-pss-mgf", b"n", &[]);
         let plain = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -876,7 +876,7 @@ mod tests {
     #[test]
     fn pss_pss_sha384_and_sha512_follow_the_key_restriction() {
         let key = rsa_test_key_a();
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-pss-384-512", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"reg-pss-384-512", b"n", &[]);
         let sig384 = PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();

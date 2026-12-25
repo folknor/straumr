@@ -9,8 +9,8 @@ fn close_notify_sets_received_flag() {
     let (server_config, cert_der) = p384_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::new(b"loopback-cn-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"loopback-cn-server", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"loopback-cn-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"loopback-cn-server", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
         loopback(),
@@ -51,8 +51,8 @@ fn close_notify_sets_received_flag_12() {
     let (server_config, cert_der) = ecdsa_server12();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::new(b"loopback12-cn-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"loopback12-cn-server", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"loopback12-cn-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"loopback12-cn-server", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
         loopback(),
@@ -92,8 +92,8 @@ fn tls12_send_after_own_close_notify_is_refused() {
     let (server_config, cert_der) = rsa_server12();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::new(b"close12-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"close12-s", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"close12-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"close12-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
         loopback(),
@@ -326,7 +326,7 @@ fn tls12_client_closes_on_fatal_alert() {
     use crate::tls::conn::ClientConnection12;
     use crate::tls::{AlertDescription, ContentType, ProtocolVersion};
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"alert12-c", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"alert12-c", b"nonce", &[]);
     let mut client =
         ClientConnection12::new(client_config12(RootCertStore::new()), loopback(), &mut crng)
             .unwrap();
@@ -382,7 +382,7 @@ fn tls12_server_closes_on_fatal_alert() {
     let der = cert.to_der().to_vec();
     let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let server_config = ServerConfig12::with_rsa(alloc::vec![der], boxed);
-    let srng = HmacDrbg::<Sha256>::new(b"alert12-s", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"alert12-s", b"nonce", &[]);
     let mut server = ServerConnection12::new(server_config, srng);
 
     let mut rec = Vec::new();
@@ -405,7 +405,7 @@ fn tls12_server_closes_on_fatal_alert() {
     ));
 
     // A ClientHello arriving afterwards must not start a handshake.
-    let mut crng = HmacDrbg::<Sha256>::new(b"alert12-c2", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"alert12-c2", b"nonce", &[]);
     let mut client = crate::tls::conn::ClientConnection12::new(
         crate::tls::conn::ClientConfig12::trusting(RootCertStore::new()),
         loopback(),
@@ -428,8 +428,8 @@ fn tls12_no_flight_follows_an_early_close_notify() {
         });
         let mut roots = RootCertStore::new();
         roots.add_der(der).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::new(b"early-close-c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::new(b"early-close-s", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"early-close-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::fixed(b"early-close-s", b"nonce", &[]);
         let client = ClientConnection12::new(client_config12(roots), loopback(), &mut crng);
         (client.unwrap(), ServerConnection12::new(config, srng))
     };

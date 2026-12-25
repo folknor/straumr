@@ -83,8 +83,11 @@ impl TlsConnector {
     /// let config = ClientConfig::builder(ClientPolicy::public())
     ///     .roots(RootCertStore::mozilla())
     ///     .build()?;
-    /// let agent = TlsConnector::new(&config)?
-    ///     .agent(ureq::Agent::config_builder().build());
+    /// // Bound the handshake too. By default ureq has no global deadline.
+    /// let settings = ureq::Agent::config_builder()
+    ///     .timeout_global(Some(std::time::Duration::from_secs(10)))
+    ///     .build();
+    /// let agent = TlsConnector::new(&config)?.agent(settings);
     /// # }
     /// # Ok::<(), straumr_tls::tls::ConfigError>(())
     /// ```
@@ -341,7 +344,7 @@ impl Transport for Secure {
         let s = self
             .stream
             .get_mut()
-            .map_err(|_| io::Error::other("TLS stream lock poisoned"))?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.get_mut().0.set_timeout(timeout);
         s.write_all(
             self.buffers
@@ -358,16 +361,17 @@ impl Transport for Secure {
         let s = self
             .stream
             .get_mut()
-            .map_err(|_| io::Error::other("TLS stream lock poisoned"))?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.get_mut().0.set_timeout(timeout);
         let n = s.read(self.buffers.input_append_buf()).map_err(reported)?;
         self.buffers.input_appended(n);
         Ok(n > 0)
     }
     fn is_open(&mut self) -> bool {
-        let Ok(s) = self.stream.get_mut() else {
-            return false;
-        };
+        let s = self
+            .stream
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // ureq probes the socket and checks its HTTP buffer. Account for
         // read-ahead between those two, including the transport under TLS.
         if !self.buffers.input().is_empty() || !s.reusable_client() {

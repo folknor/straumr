@@ -105,7 +105,7 @@ pub(crate) mod test_util {
 
     /// The P-384 test key `label` names: the same key for the same label.
     pub(crate) fn p384_key(label: &[u8]) -> crate::ec::BoxedEcdsaPrivateKey {
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(label, b"p384", &[]);
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(label, b"p384", &[]);
         crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P384, &mut rng).unwrap()
     }
 

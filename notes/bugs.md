@@ -48,25 +48,6 @@ by `quiet`.
 
 Enforceable: by a test that sends `MAX_CONSECUTIVE_KEY_UPDATES + 1` split updates of each kind.
 
-## BUG-002 - TLS 1.2 connections keep the whole handshake transcript for life
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Transcript::seal` drops the buffered handshake once no hash is needed. Its only callers are
-`conn/client.rs` and `conn/server.rs`, both TLS 1.3. Neither `on_server_finished`
-(`conn/client12.rs`) nor `on_client_finished` (`conn/server12.rs`) seals, so each established
-TLS 1.2 connection holds every handshake byte: both hellos, both certificate chains, a stapled OCSP
-response. That is some kilobytes at best and can be far over 100 KiB, for as long as an idle
-pooled connection lives. It does not grow, since post-handshake messages do not reach it, but
-nothing structural says so: a TLS 1.2 handler that updated the transcript after `Connected` would
-grow it without a bound, which is just what `seal` prevents in 1.3.
-
-Move: seal in both. Better, make it impossible to forget: hold the transcript in the state that
-needs it, so that reaching `Connected` consumes it (finding TLS-075).
-
-Enforceable: `transcript_len_for_test` exists for 1.3 only. The same test over all four engines, or
-the type.
-
 ## BUG-003 - The same bad key share gets different answers, because the check is written twice
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -173,18 +154,6 @@ the platform and one that reads files. The built-in half is then just a `RootCer
 
 Enforce: by the split, which leaves nothing to ignore. Otherwise by a Windows unit test.
 
-## BUG-007 - Running out of signature checks is reported as a bad signature
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`OcspResponse::check_with_issuer` in `revocation.rs` counts down from
-`VERIFY_LIMITS.signatures` and answers `OcspCheckError::InvalidSignature` at zero. The path
-search goes to some length to keep the two apart ("Running out of it is told as such: it says
-nothing about the response"). The public entry points `check_for_cert*` say the opposite of
-what happened.
-
-Enforce: give `OcspCheckError` a limit variant. The type of `charge` then decides.
-
 ## BUG-008 - The allowance for signatures is not shared where a platform decides
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -259,21 +228,6 @@ The error is `Error::Der(der::Error::Malformed)`, "the X.509 structure is not va
 open to anybody without registration, so private CAs are where it will turn up. It fails closed. Move: the rewrite in TLS-001. Enforce: by
 the type, and a test with a 128-bit arc in each position.
 
-## BUG-013 - Counts beyond `u32` are "malformed", by three implementations of one conversion
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`der::unsigned_u32` converts an INTEGER body and separates "not DER" from "larger than we take", "so the caller can report a
-policy limit separately". `pubkey.rs` and `pbes2.rs` use it. `cert/parse.rs` has two more by hand:
-
-- `parse_ca_status` for the path length;
-- `read_skipcerts` for `policyConstraints` and `inhibitAnyPolicy`, with some thirty lines of its own sign and padding rules.
-
-Both give `Error::Malformed` for a value that does not fit, although the type is `INTEGER (0..MAX)` and the certificate is
-sound. No path is that long, so such a value means "no limit in practice" and could be clamped to `u32::MAX`; or it is
-`LimitExceeded`, which needs a new `ParseLimit`. Either way: one function. Enforce: `pub(crate)` helper only; no lint would
-recognise a fourth fold.
-
 ## BUG-015 - Certificate Transparency: one new entry fails the list, and a wrong setting is blamed on the certificate
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -346,16 +300,6 @@ zero to mean absent, `phi_n_minus_1: Option`, and `crt: Option`.
   also for a key with three or more, and nothing public tells that there are others.
   A caller who rebuilds a key from the accessors gets one that cannot sign. The doc
   does not mention it. `num_primes` exists for tests only.
-
-## BUG-019 - A FIFO in place of the key log hangs the caller
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`file_keylog` opens the path for appending and only then looks whether it is a regular file. Opening a FIFO for
-writing blocks until somebody reads, so if one is at that path, planted or by mistake, the call never returns, and
-the check behind it never runs. Opening a device can have effects of its own. The threat is one that this function
-says it defends against (something planted ahead of time). `web/files.rs` in straumr-server opens with `NONBLOCK`
-for this. Move: the same flag, from `rustix` with TLS-098, then the check on the handle. Test: `mkfifo` in the scratch directory. From reading, not run.
 
 ## BUG-020 - A contained panic leaves again when its payload is dropped
 
@@ -641,16 +585,6 @@ Move: `HttpConnector` could derive its limit from the time that it is given less
 constants. Enforce: a test in the family crate that dials a silent proxy with a 5 s
 client and asserts the order of the next attempt.
 
-## BUG-039 - A WinHTTP session that fails once fails for good
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Engine::new` opens the session when a resolver is **built**, also for
-`Resolver::direct()`, `routes` and `explicit`, which never ask a script. If that fails
-(low resources at start), `session` stays `None` and each PAC lookup of that resolver is
-`WinHttpStart` for its whole life. Move: `OnceLock` with retry, at the first script. A
-code from `GetLastError` belongs into the error (EDGE-019).
-
 ## BUG-040 - One `nmcli` for each active connection, inside three seconds
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -726,35 +660,6 @@ the queue as it is when the head comes, and 100 heads can pass it together.
 Direction: count the collecting requests, or their bytes, against the `Concurrency` that
 is already there (a place in the queue before the upload), and correct the sentence.
 Until then `docs/security.md` should have the product.
-
-## BUG-045 - Raising the WebSocket message limit leaves the frame limit where it was
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-The client in the rustdoc of `src/lib.rs` dials Chrome's devtools and sets
-`Limits::new().with_max_message(1 << 30)`. The frame limit stays at 16 MiB, so a message of 20 MiB in one
-frame fails with `FrameTooLarge` and close code 1009. The rustdoc of `Limits` says itself why this
-matters: "The frame and message defaults are equal because most peers send a message as one frame,
-whatever its size". The rustdoc of `ClientHandshake::with_limits` raises the message limit alone as well.
-`examples/autobahn.rs` raises both.
-
-Two setters for what is one wish to nearly every caller, and the wrong half is silent until the first large
-message. Move: let `with_max_message` raise the frame limit with it unless `with_max_frame` was called, or
-hold the frame limit as `Option<u64>` that means "whatever the message may be". Then the pair cannot
-contradict by omission. Enforced by: the type, plus a test that `with_max_message(n)` takes one frame of
-`n` bytes.
-
-The same shape on the way out: `max_output` (32 MiB) has to exceed the largest message sent, and nothing
-says so before `OutputFull` on that message. `with_max_output(0)` makes a connection that can only close.
-
-## BUG-048 - `require_protocol` without protocols refuses every client
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`AcceptPolicy::new().require_protocol()` builds, and every request then gets `ProtocolRequired`, whose text
-is "none of the server's subprotocols was offered" and blames the client. This is a contradiction in the
-settings that can be seen before the first client. Move: one call that takes the list and whether it is
-required (`with_required_protocols(&[..])`), refusing an empty one. Enforced by: the signature.
 
 ## BUG-050 - The random source fails, and the caller is told that it forgot a nonce
 
@@ -849,27 +754,6 @@ absolute program paths, and a textlint against `"/usr/` and `"/bin/` in
 `crates/*/src/**` outside it. A unit test under `cfg(windows)` that the default is absolute
 (`Path::is_absolute` is false for `\usr\bin\ssh`).
 
-## BUG-057 - The user names that `ssh` refuses are copied, and the copy is out of date
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`check_user` refuses ``'`";&<>|(){}$``, a leading `-` and a trailing backslash, and says "The
-characters refused here are those `ssh` refuses too". `valid_ruser` in OpenSSH's
-`readconf.c` now also refuses a backslash anywhere, `*`, `?`, `[`, `]`, and white space
-followed by `-`. The names differ in what matters: `DOMAIN\alice`, which the unit test
-`users_cannot_carry_options_or_shell_syntax` lists as good, passes `validate` and then
-every connect ends in `Error::Connect` with ssh's sentence about invalid characters.
-
-This is a copy that must exist: old versions refuse less, and what they let through is the
-reason for the check. But nothing keeps the two in step.
-
-Move: refuse the union, except the backslash in the middle, which older versions take and
-which is the usual form of a domain login. For that one say in the rustdoc from which
-version on `ssh` refuses it. Drop the claim that the lists are the same.
-Enforce: a test in `tests/openssh.rs` that runs the installed `ssh -G -l NAME` for every
-ASCII character in three positions and fails when `ssh` refuses one that `check_user` lets
-through and that is not in a short list of known ones.
-
 ## BUG-058 - Dropping a file that was opened for writing loses its failed close, and `close` says that all is well
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -893,75 +777,6 @@ they are.
 Enforce: by the type of the queue. `Session::close_abandoned` would then be called for
 transient handles only. A test beside `a_dropped_file_is_closed_before_the_next_operation`,
 whose file is opened for reading.
-
-## BUG-059 - A download from a server without `fstat` fails when all of it has arrived
-
-*Read from the code, not run; paths relative to `crates/straumr-sftp/src/`.*
-
-`compare` in `transfer/download.rs` asks for the attributes once more at the end, and passes every failure on.
-A server that has no `fstat` at all has never stated a size or a time, so there is nothing to compare with,
-and a fresh download without `allow_changes` fails all the same once its data is there.
-
-A server that did answer once and fails later is another case: there the change cannot be ruled out, and the
-error with its checkpoint is right. `a_download_that_cannot_be_checked_keeps_its_checkpoint` in
-`tests/changes.rs` pins that. Taking the failure as "cannot tell" for both breaks it.
-
-Move: forgive the failed `fstat` only if neither a size nor a time was ever learned.
-Enforce: a test row for a fresh download, beside the one for uploads in `tests/hostile.rs`.
-
-## BUG-060 - A local path that is no regular file: checked for a key, not for an upload
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`readable` in `ssh.rs` refuses anything but a regular file, with the reason: "Opening
-something like a named pipe could block". `open_source` and `open_target` in `local.rs`
-open whatever is there. For a named pipe `File::open` waits for the other end. In the
-blocking driver that is inside a poll, so neither the idle timeout nor `set_deadline` ends
-it, and `upload_file` hangs for ever. A pipe that does open fails at the seek to offset 0,
-with an error that names a seek the caller never asked for. `open_target` on
-`/dev/null` fails at `set_len`.
-
-Move: one `open_regular` for both files, with a refusal that names what is wrong. If pipes
-are to be allowed, then skip the seek and the length at offset 0 and say in the rustdoc
-that the open can wait for ever.
-Enforce: `File::open` and `OpenOptions` in one place of the crate, by
-`disallowed_methods` in a `clippy.toml` of the crate, as straumr-proxy has one.
-
-## BUG-061 - A contract test that passes for the wrong reason
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed by reading.** `benches/tests/pki.lua`, "rsa-public-key 4096 binds its key and checks the
-bits": the fake child prints `count=600000` and `modulus_bits=2048`, and the test asserts only
-that the run failed. The default count for 4096 bits is 1750000 (`DEFAULT_COUNT` in
-`rsa-public-key.lua`), so the run fails on the count, before the bits are looked at. Remove the check
-of the bits from the script and the test still passes.
-
-Fix: the right count, and assert the reason. All other refusal tests in the four files were read with this in mind; the ones that
-assert no reason (`digest`, `mlkem`, `tls-handshake`, `tls-key-exchange`, `http-send` short run, `http-reply`,
-`http-compress`) do reach the check they mean, but only because their fixtures are right today.
-
-Enforceable: partly. A helper `refuses(spec, "reason")` in place of a bare
-`assert(r.outcome == "failed")`, and a textlint that forbids the bare form in `benches/tests/`. The test
-files also each define their own `block`, `flag` or `flags`; test files have no `require`, which may force that.
-
-## BUG-062 - Half of all fuzz seeds are the other half
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed.** `fuzz` in the engine makes its generator with `Rng(seed | 1)`. xorshift
-needs a state that is not zero, and this gives one, but seeds 2n and 2n+1 are then the same run. A person
-who tries seeds 1, 2, 3, 4 gets three runs and not four, 0 and 1 being equal as well.
-
-Beside it: the default seed is always 1, and `run_all.py` passes it explicitly. As
-long as the corpus has not changed, a second run with the defaults repeats the first one. "Corpora are kept ... so short
-runs add up" holds only while each run finds something. The seed is not in the message of a
-failure either, nor is the result of a seed reproducible: the corpus is read in the order of `read_dir`,
-which is up to the file system.
-
-Fix: mix the seed (splitmix64, then guard against zero), take a fresh one by default and print it, sort the
-corpus by file name. Enforceable: a unit test that seeds 0 to 100 give 101 different first words. The engine has no
-test at all today.
 
 ## BUG-063 - A fuzz run ends "passed" whether or not it has read its corpus
 

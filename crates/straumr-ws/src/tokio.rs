@@ -63,8 +63,8 @@
 //! One deadline, the close timeout of the keepalive, runs from the first of
 //! this end's Close, the peer's, and a failure. Past it nothing more is handed
 //! to the stream, though a TLS stream may still send what it took before;
-//! receiving drops messages and looks only for the peer's Close, in at most
-//! 1024 reads and 1 MiB by default. If shutdown could flush abandoned
+//! receiving drops messages and looks only for the peer's Close, within
+//! [`Limits::close_search`](crate::Limits::close_search). If shutdown could flush abandoned
 //! bytes, drop the stream to tear it down. Otherwise the driver can still
 //! try shutdown at expiry.
 //!
@@ -85,7 +85,7 @@
 //! ## Memory
 //!
 //! A connection waiting for input holds no buffers. One that is sending holds
-//! at most 64 KiB of queued messages, or one message when that is larger: a
+//! up to [`Limits::send_ahead`](crate::Limits::send_ahead) bytes of queued messages, or one message when that is larger: a
 //! [`feed`](WebSocket::feed) that does not fit waits. A Pong waits behind what
 //! is queued.
 //!
@@ -1306,7 +1306,8 @@ macro_rules! receiving {
             /// until the peer's Close, and then until the peer closes the
             /// stream, so that nothing this end wrote is lost to a reset. All
             /// of it within the close timeout of the
-            /// [`Keepalive`](crate::Keepalive), 5 s by default. It waits for
+            /// [`Keepalive`](crate::Keepalive), by default
+            /// [`DEFAULT_CLOSE_TIMEOUT`](crate::Keepalive::DEFAULT_CLOSE_TIMEOUT). It waits for
             /// the peer as long as that and no longer: a stream the peer never
             /// closes is no error, and neither is one that ends without the
             /// close_notify of TLS (an `UnexpectedEof`), since nothing was to

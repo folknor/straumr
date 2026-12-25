@@ -182,6 +182,56 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-sftp**: Resuming an upload on a server without `fstat` fails with
   `Error::Unsupported` also if the server answers with a plain failure. On Windows
   `SshConfig::validate` passes over empty entries of `PATH`, as starting `ssh` does.
+- **straumr-tls**: **Breaking changes**: `HmacDrbg::new` and `reseed` return a `Result`, with
+  `RngError::EmptyEntropy` where they panicked. A failure of the system's entropy says what
+  failed: `RngError::Getrandom`, `Device` with the operation, and `Host` for the status of a
+  WebAssembly host. `Os` is left for `getentropy` on Apple systems.
+  `mlkem::EncapsKeyCheckError` is now `KeyValidationError`, since it is about either key. Use
+  the `BYTES` of the ML-KEM-768 types in place of `mlkem::ENCAPS_KEY_BYTES`,
+  `DECAPS_KEY_BYTES` and `CIPHERTEXT_BYTES`. `Debug` of post-quantum public keys and
+  ciphertexts shows a short digest in place of every byte.
+- **straumr-tls**: OCSP nonces follow RFC 9654: `OcspRequestBuilder` takes 32 to 128 bytes and
+  `random_nonce` draws 32, and `OcspResponseBuilder` takes up to 128. A response whose check
+  runs out of signature verifications gives the new `OcspCheckError::SignatureLimit`, not
+  `InvalidSignature`. Certificates whose `pathLenConstraint` or policy constraints count
+  beyond 32 bits are accepted, as no path is that long.
+- **straumr-tls**: `file_keylog` no longer creates a probe file beside an existing key log: it
+  compares the owner with the effective user. It refuses a named pipe at once instead of
+  waiting for a reader. A key log that cannot be written is reported once until a line gets
+  through. TLS 1.2 connections let go of the handshake's bytes once it is done.
+- **straumr-http-core**: **Breaking changes**: removed `h2::frame::PREFACE`, which is
+  `H2_PREFACE`. `h2::FrameError::SettingValue` has a `SettingId`. Added `SettingId::name`,
+  `h2::frame::INITIAL_WINDOW_SIZE` and `INITIAL_HEADER_TABLE_SIZE`,
+  `fields::CONTINUE_EXPECTATION` and `is_continue`, and `grammar::hex_value`.
+- **straumr-server**: `Router::try_insert` and `App::try_route` return a `RouteError` that
+  names the method, the pattern and what is wrong. The methods that panic say the same, and
+  where they were called. **Breaking changes**: a pattern that repeats a capture name, such as
+  `/:id/:id`, is refused. Removed `Admission::accept_poll_interval`, which did nothing on
+  Unix and Windows. The crate no longer compiles for any other target.
+- **straumr-server**: While a listener stops, a handshake that fails for a reason of its own,
+  such as a wrong ALPN list, is reported. Only those cut short by the stop are not. If the
+  socket is found closed while the blocking server reads an upload, the connection ends as
+  with a reset, and the handler does not run.
+- **straumr-ws**: `Limits::with_max_message` raises the frame limit along with it unless
+  `with_max_frame` is called. **Breaking changes**: call
+  `AcceptPolicy::with_required_protocols` in place of `with_protocols` and
+  `require_protocol`. It refuses an empty list, and both refuse repeated names.
+  `AcceptPolicy::keepalive` returns a `&Keepalive`. A client that offers more than 64
+  subprotocols, or whose request exceeds 16 KiB, gets a `ConfigError` before it dials, the
+  latter as `RequestTooLarge`. The default timeouts have names,
+  `Keepalive::DEFAULT_CLOSE_TIMEOUT` and `DEFAULT_MESSAGE_TIMEOUT`, as have
+  `Limits::DEFAULT_SEND_AHEAD` and `DEFAULT_CLOSE_SEARCH`.
+- **straumr-proxy**: **Breaking changes**: `ResolverBuilder::pac_timeout` is now
+  `lookup_timeout`, since it bounds reads of the settings too. `NativePacFailure::WinHttpStart`
+  carries the error code. On Windows the WinHTTP session is opened with the first script, and
+  again if that failed. The location of a script is trimmed wherever it comes from, and a
+  blank one counts as none. More reads that hang can be left behind before others are refused.
+- **straumr-sftp**: Named local files have to be regular files. A named pipe is refused at
+  once, where it could block for ever, in the blocking driver beyond any timeout.
+  `SshConfig::user` also refuses `*`, `?`, `[`, `]` and a space before a dash, as newer `ssh`
+  does. **Breaking changes**: `Error::InvalidPath` holds a `PathFault` and `Error::Internal` an
+  `InternalFault` in place of text. A temporary name that hits its own target is
+  `Error::TemporaryNameCollision`. `Capability` is exported at the root of the crate only.
 
 ## 0.0.1 - 2026-12-23
 

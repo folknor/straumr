@@ -107,8 +107,9 @@ file directly.
 positive and at most one day. `set_deadline` bounds all subsequent work on a
 session.
 
-Connection failures are classified from `ssh` stderr as `Error::HostKey`,
-`Error::Authentication`, `Error::TimedOut`, or `Error::Connect`. Use these
+The client recognizes `Error::HostKey` and `Error::Authentication` from `ssh`
+stderr. Unclassified connection failures give `Error::Connect`. The session
+clock reports `Error::TimedOut`. Use these
 categories for messages, not for security decisions. Invalid settings fail before spawning with `Error::InvalidConfig` without echoing
 setting values. The first session-ending error is returned once; subsequent
 calls return `Error::Disconnected`.

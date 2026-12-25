@@ -21,7 +21,7 @@ fn validity() -> Validity {
 }
 
 fn rng() -> HmacDrbg<crate::hash::Sha256> {
-    HmacDrbg::new(b"RFC 9881", b"keys", &[])
+    HmacDrbg::fixed(b"RFC 9881", b"keys", &[])
 }
 
 #[test]

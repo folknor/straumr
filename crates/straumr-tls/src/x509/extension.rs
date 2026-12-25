@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use super::{GeneralNameForm, Name, oid};
 use crate::der::{
-    Reader, encode_boolean, encode_context, encode_integer, encode_octet_string, encode_sequence,
+    encode_boolean, encode_context, encode_integer, encode_octet_string, encode_sequence,
     encode_tlv, oid_tlv, tag,
 };
 use crate::hash::{Digest, Sha1};
@@ -472,18 +472,15 @@ pub fn policy_constraints(
     // requireExplicitPolicy [0] IMPLICIT SkipCerts - IMPLICIT INTEGER, so the
     // INTEGER body is carried under the primitive context tag 0x80.
     if let Some(n) = require_explicit {
-        let int = encode_integer(&n.to_be_bytes());
-        // Strip the INTEGER tag+len, keep the content, re-tag as [0] primitive.
-        body.extend_from_slice(&encode_tlv(
+        body.extend_from_slice(&crate::der::encode_unsigned(
             tag::context_primitive(0),
-            integer_content(&int),
+            &n.to_be_bytes(),
         ));
     }
     if let Some(n) = inhibit_mapping {
-        let int = encode_integer(&n.to_be_bytes());
-        body.extend_from_slice(&encode_tlv(
+        body.extend_from_slice(&crate::der::encode_unsigned(
             tag::context_primitive(1),
-            integer_content(&int),
+            &n.to_be_bytes(),
         ));
     }
     Extension {
@@ -501,19 +498,6 @@ pub fn inhibit_any_policy(skip_certs: u32) -> Extension {
         critical: true,
         value: encode_integer(&skip_certs.to_be_bytes()),
     }
-}
-
-/// Returns the content octets of a DER INTEGER TLV produced by
-/// [`encode_integer`] (strips the tag + length prefix). Parses the length
-/// through the crate's DER reader rather than assuming a short-form length
-/// octet: although `encode_integer` of a `u32` magnitude never needs the long
-/// form today, hardcoding the `02 LL` offset would silently corrupt the output
-/// the moment a longer value flowed through here.
-fn integer_content(int_tlv: &[u8]) -> &[u8] {
-    // The input is always well-formed DER from `encode_integer`, so this parse
-    // cannot fail; fall back to an empty slice rather than panic if it ever
-    // somehow does.
-    Reader::new(int_tlv).read_integer_bytes().unwrap_or(&[])
 }
 
 /// `cRLDistributionPoints` (RFC 5280 §4.2.1.13). Non-critical.

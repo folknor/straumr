@@ -643,6 +643,28 @@ fn encode_aes256_gcm_algid(nonce: &[u8; 12]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+fn envelope(kdf_params: Vec<u8>, cipher_algid: Vec<u8>, ciphertext: &[u8]) -> Vec<u8> {
+    let kdf = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
+    let params = encode_sequence(&[kdf, cipher_algid].concat());
+    let algorithm = encode_sequence(&[oid_tlv(OID_PBES2), params].concat());
+    encode_sequence(&[algorithm, encode_octet_string(ciphertext)].concat())
+}
+
+#[cfg(test)]
+pub(crate) fn weak_iteration_envelope() -> Vec<u8> {
+    let prf = encode_sequence(&[oid_tlv(OID_HMAC_WITH_SHA256), crate::der::encode_null()].concat());
+    let params = encode_sequence(
+        &[
+            encode_octet_string(&[7; 16]),
+            encode_integer(&999u32.to_be_bytes()),
+            prf,
+        ]
+        .concat(),
+    );
+    envelope(params, encode_aes256_cbc_algid(&[0; 16]), &[0; 16])
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::hash::Sha256;
@@ -650,7 +672,7 @@ mod tests {
 
     /// Test RNG seeded deterministically so failures reproduce.
     fn test_rng(seed: &[u8]) -> HmacDrbg<Sha256> {
-        HmacDrbg::<Sha256>::new(seed, b"pbes2-test", &[])
+        HmacDrbg::<Sha256>::fixed(seed, b"pbes2-test", &[])
     }
 
     /// Fake PKCS#8 payload - `decrypt` doesn't actually parse the
@@ -901,13 +923,8 @@ mod tests {
                 ]
                 .concat(),
             );
-            let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
-            let iv = encode_octet_string(&[0u8; 16]);
-            let cipher_algid = encode_sequence(&[oid_tlv(OID_AES256_CBC_PAD), iv].concat());
-            let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
-            let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
-            // One AES block of zeros is no ciphertext of anything.
-            encode_sequence(&[outer_algid, encode_octet_string(&[0u8; 16])].concat())
+            let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+            envelope(kdf_params, cipher_algid, &[0; 16])
         };
         assert_eq!(
             decrypt(&build(1_000), b"x").map(|_| ()),
@@ -959,14 +976,8 @@ mod tests {
                 ]
                 .concat(),
             );
-            let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
-            let iv = [0u8; 16];
-            let cipher_algid =
-                encode_sequence(&[oid_tlv(OID_AES256_CBC_PAD), encode_octet_string(&iv)].concat());
-            let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
-            let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
-            let ct = alloc::vec![0u8; 16];
-            encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat())
+            let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+            envelope(kdf_params, cipher_algid, &[0; 16])
         };
         assert_eq!(
             decrypt(&build(&[]), b"x").map(|_| ()),
@@ -1011,14 +1022,8 @@ mod tests {
             ]
             .concat(),
         );
-        let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
-        let iv = [0u8; 16];
-        let cipher_algid =
-            encode_sequence(&[oid_tlv(OID_AES256_CBC_PAD), encode_octet_string(&iv)].concat());
-        let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
-        let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
-        let ct = alloc::vec![0u8; 16];
-        let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
+        let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+        let blob = envelope(kdf_params, cipher_algid, &[0; 16]);
         assert!(matches!(
             decrypt(&blob, b"x").map(|_| ()),
             Err(Error::IterationsOutOfRange {
@@ -1041,12 +1046,8 @@ mod tests {
             ]
             .concat(),
         );
-        let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
-        let cipher_algid =
-            encode_sequence(&[oid_tlv(OID_AES256_CBC_PAD), encode_octet_string(&iv)].concat());
-        let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
-        let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
-        let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
+        let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+        let blob = envelope(kdf_params, cipher_algid, &[0; 16]);
         assert!(matches!(
             decrypt(&blob, b"x").map(|_| ()),
             Err(Error::IterationsOutOfRange { .. })
@@ -1074,7 +1075,6 @@ mod tests {
                 ]
                 .concat(),
             );
-            let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
             let nonce = [0u8; 12];
             let mut gcm_params = encode_octet_string(&nonce);
             if let Some(icv) = icvlen {
@@ -1082,11 +1082,7 @@ mod tests {
             }
             let cipher_algid =
                 encode_sequence(&[oid_tlv(OID_AES256_GCM), encode_sequence(&gcm_params)].concat());
-            let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
-            let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
-            // 16 bytes of bogus ciphertext ‖ tag: enough to reach the AEAD.
-            let ct = alloc::vec![0u8; 32];
-            encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat())
+            envelope(kdf_params, cipher_algid, &[0; 32])
         };
         assert_eq!(
             decrypt(&build(None), b"x").map(|_| ()),
@@ -1122,14 +1118,8 @@ mod tests {
             ]
             .concat(),
         );
-        let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
-        let iv = [0u8; 16];
-        let cipher_algid =
-            encode_sequence(&[oid_tlv(OID_AES256_CBC_PAD), encode_octet_string(&iv)].concat());
-        let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
-        let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
-        let ct = alloc::vec![0u8; 16];
-        let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
+        let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+        let blob = envelope(kdf_params, cipher_algid, &[0; 16]);
         assert_eq!(
             decrypt(&blob, b"x").map(|_| ()),
             Err(Error::UnsupportedAlgorithm)
@@ -1165,14 +1155,10 @@ mod tests {
             ]
             .concat(),
         );
-        let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
         let iv = [0u8; 16];
         let cipher_algid =
             encode_sequence(&[oid_tlv(aes128_cbc), encode_octet_string(&iv)].concat());
-        let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
-        let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
-        let ct = alloc::vec![0u8; 16];
-        let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
+        let blob = envelope(kdf_params, cipher_algid, &[0; 16]);
         assert_eq!(
             decrypt(&blob, b"x").map(|_| ()),
             Err(Error::UnsupportedAlgorithm)
@@ -1291,14 +1277,8 @@ mod tests {
             ]
             .concat(),
         );
-        let kdf_algid = encode_sequence(&[oid_tlv(OID_PBKDF2), kdf_params].concat());
-        let iv = [0u8; 16];
-        let cipher_algid =
-            encode_sequence(&[oid_tlv(OID_AES256_CBC_PAD), encode_octet_string(&iv)].concat());
-        let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
-        let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
-        let ct = alloc::vec![0u8; 16];
-        let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
+        let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+        let blob = envelope(kdf_params, cipher_algid, &[0; 16]);
         assert_eq!(decrypt(&blob, b"x").map(|_| ()), Err(Error::BadEncoding));
     }
 

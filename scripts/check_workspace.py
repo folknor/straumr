@@ -10,7 +10,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 # The gate's sweep over everything, and its shape for the foreign targets.
-FULL_SWEEPS = ("all", "windows-all", "macos-all")
+FULL_SWEEPS = ("all", "doctests", "windows-all", "macos-all")
 # Every published crate alone, with all its features. brokkr gives each crate those of
 # the listed features that it has.
 ALONE_SWEEP = "alone"
@@ -27,9 +27,6 @@ def main():
     paths = {path / "Cargo.toml" for pattern in workspace["members"]
              for path in ROOT.glob(pattern) if path not in excluded}
     config = read(ROOT / "brokkr.toml")
-    sweeps = [entry for entry in config["check"] + config["lint_sweep"]
-              if entry["name"] in (*FULL_SWEEPS, ALONE_SWEEP)]
-
     packages = set()
     published = set()
     features = set()
@@ -79,6 +76,9 @@ def main():
                 if (entry.startswith("dep:") or "/" in entry) and dependency in development - normal:
                     errors.append(f"{name}/{feature}: uses dev-only dependency {dependency}")
 
+    sweeps = [entry for entry in config["check"] + config["lint_sweep"]
+              if entry["name"] in (*FULL_SWEEPS, ALONE_SWEEP)
+              or set(entry.get("packages", [])) == packages]
     for name in sorted({*FULL_SWEEPS, ALONE_SWEEP} - {sweep["name"] for sweep in sweeps}):
         errors.append(f"{name} sweep: missing")
     for sweep in sweeps:

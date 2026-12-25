@@ -356,7 +356,7 @@ mod tests {
         us[6] = hex32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800");
         us[7] = hex32("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157");
         us[8] = BASE_POINT;
-        let mut rng = HmacDrbg::<Sha256>::new(b"x25519-ifma-differential", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"x25519-ifma-differential", b"nonce", &[]);
         for u in &mut us[9..] {
             rng.try_fill_bytes(u).unwrap();
         }
@@ -619,7 +619,7 @@ mod tests {
 
     #[test]
     fn generated_keys_agree() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"x25519", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"x25519", b"nonce", &[]);
         let a = X25519PrivateKey::try_generate(&mut rng).unwrap();
         let b = X25519PrivateKey::try_generate(&mut rng).unwrap();
         assert_eq!(

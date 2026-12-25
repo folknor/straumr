@@ -93,7 +93,7 @@ fn gsettings(values: &Values) -> Option<SystemSettings> {
         "none" => {}
         "auto" => {
             let url = text(SCHEMA, "autoconfig-url");
-            s.pac = (!url.trim().is_empty()).then(|| PacSource::Location(url.trim().into()));
+            s.pac = PacSource::location(&url);
             s.auto_detect = s.pac.is_none();
         }
         "manual" => {
@@ -281,11 +281,7 @@ fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
         }
         "2" => {
             let url = get("proxy config script");
-            s.pac = Some(if url.is_empty() {
-                PacSource::Unreadable
-            } else {
-                PacSource::Location(url.into())
-            });
+            s.pac = Some(PacSource::location(url).unwrap_or(PacSource::Unreadable));
         }
         "3" => s.auto_detect = true,
         _ => return Some(SystemSettings::unreadable(Origin::Kde)),
@@ -312,7 +308,7 @@ fn network_manager(output: &str) -> Option<SystemSettings> {
     // Only two explicitly empty fields request discovery. Let the
     // engine decide whether a configured script defines the entry point.
     s.pac = match lines.next().and_then(unescape) {
-        Some(url) => Some(PacSource::Location(url)),
+        Some(url) => Some(PacSource::location(&url).unwrap_or(PacSource::Unreadable)),
         None => match lines.next() {
             Some(script) => unescape(script).map(PacSource::Text),
             None => Some(PacSource::Unreadable),
@@ -379,7 +375,8 @@ impl DesktopEnvironment {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-static KDE_READS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::FILE_READERS);
+static KDE_READS: async_lock::Semaphore =
+    async_lock::Semaphore::new(crate::tuning::LOCAL_FILE_READERS);
 
 /// Every `kioslaverc` in these directories. They are read on a thread that may be
 /// left behind, since nothing interrupts the read of a file whose server is gone.
@@ -569,7 +566,7 @@ mod tests {
                     scratch.path().as_os_str().to_owned(),
                 ),
             ] as [(std::ffi::OsString, std::ffi::OsString); 3])
-            .pac_timeout(Duration::from_millis(50))
+            .lookup_timeout(Duration::from_millis(50))
             .build();
         let Err(Error::SystemRead(why)) = resolver.lookup(&Target::parse("http://a.x/").unwrap())
         else {
@@ -1082,6 +1079,9 @@ org.gnome.system.proxy.http authentication-password 's3cret'
     fn discovery_configured_script_is_never_replaced_by_wpad() {
         let s = network_manager("auto\n\nthrow 1;\n").unwrap();
         assert_eq!(s.pac, Some(PacSource::Text("throw 1;".into())));
+        assert!(!s.auto_detect);
+        let s = network_manager("auto\n  http\\://p/x  \n\n").unwrap();
+        assert_eq!(s.pac, Some(PacSource::Location("http://p/x".into())));
         assert!(!s.auto_detect);
         let s = network_manager("auto\n").unwrap();
         assert_eq!(s.pac, Some(PacSource::Unreadable));

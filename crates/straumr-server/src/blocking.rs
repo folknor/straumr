@@ -340,13 +340,11 @@ impl Driver {
                         self.io.remaining()?;
                         // A phase deadline can still get a final response.
                         let error = e.error;
+                        // A system timeout may have killed the socket. EOF
+                        // alone still permits a response on the write half.
+                        let kind = crate::time::said(&error).kind();
                         if !crate::exchange::phase_timeout(&error)
-                            && matches!(
-                                error.kind(),
-                                io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::ConnectionAborted
-                                    | io::ErrorKind::TimedOut
-                            )
+                            && (crate::failure::is_gone(kind) || kind == io::ErrorKind::TimedOut)
                         {
                             return Err(Failed::new(crate::FailureCause::wire(&error), error));
                         }

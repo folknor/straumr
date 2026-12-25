@@ -254,7 +254,7 @@ fn h2_client(data: &[u8]) {
 
 fn h2_server(data: &[u8]) {
     let mut s = ServerConn::new(conn::Config::new().connect_protocol(true));
-    let preface = straumr_http_core::h2::frame::PREFACE;
+    let preface = straumr_http_core::H2_PREFACE;
     assert_eq!(s.feed(preface), preface.len());
     let mut stream_to_reset = StreamId::new(1).unwrap();
     for (action, mut piece) in pieces(data) {

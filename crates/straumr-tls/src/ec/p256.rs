@@ -1073,7 +1073,7 @@ mod tests {
             check(k);
         }
 
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-comb-differential", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-comb-differential", b"nonce", &[]);
         for _ in 0..32 {
             check(&random_fe(&mut rng));
         }
@@ -1089,7 +1089,7 @@ mod tests {
         let curve = P256::new();
         let n = P256::order();
 
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-vartime-differential", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-vartime-differential", b"nonce", &[]);
 
         // A "random" public point Q = t·G.
         let t = random_fe(&mut rng).reduce(&n);
@@ -1230,7 +1230,7 @@ mod tests {
         let curve = P256::new();
         let n = P256::order();
         let g = curve.generator();
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-ladder-reference", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-ladder-reference", b"nonce", &[]);
         let mut rand_fe = || random_fe(&mut rng);
         let (qx, qy) = curve
             .to_affine(&curve.mul_generator(&rand_fe().reduce(&n)))
@@ -1285,7 +1285,7 @@ mod tests {
         let curve = P256::new();
         let n = P256::order();
         let g = curve.generator();
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-final-window", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-final-window", b"nonce", &[]);
         let t = random_fe(&mut rng).reduce(&n);
         let (qx, qy) = curve.to_affine(&curve.mul_generator(&t)).unwrap();
         let q = curve.lift_affine(&qx, &qy);
@@ -1334,7 +1334,7 @@ mod tests {
         use crate::rng::HmacDrbg;
         let n = P256::order();
         let fq = P256::order_modulus();
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-odd-recoding-w", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-odd-recoding-w", b"nonce", &[]);
         let mut scalars = recoding_edge_scalars().to_vec();
         for _ in 0..32 {
             scalars.push(random_fe(&mut rng));
@@ -1372,7 +1372,7 @@ mod tests {
         use crate::hash::Sha256;
         use crate::rng::HmacDrbg;
         let n = P256::order();
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-odd-recoding", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-odd-recoding", b"nonce", &[]);
         let check = |k: &Fe| {
             let odd = OddScalar::new(k);
             let reduced = k.reduce_once(&n);
@@ -1564,7 +1564,7 @@ mod tests {
 
         let curve = P256::new();
         let n = P256::order();
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-microbench", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-microbench", b"nonce", &[]);
         let mut rand_fe = || random_fe(&mut rng).reduce(&n);
         let k1 = rand_fe();
         let k2 = rand_fe();
@@ -1591,7 +1591,7 @@ mod tests {
             black_box(curve.mul_double_vartime(black_box(&k1), black_box(&k2), black_box(&qa)));
         });
 
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-microbench-keys", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-microbench-keys", b"nonce", &[]);
         let sk = BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap();
         let pk = sk.public_key();
         let msg = b"hello world, this is a benchmark message of modest length";

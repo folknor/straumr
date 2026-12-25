@@ -131,7 +131,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
         }
     }
 
-    let mut kg = HmacDrbg::<Sha256>::new(b"rng-inject-leaf", b"nonce", &[]);
+    let mut kg = HmacDrbg::<Sha256>::fixed(b"rng-inject-leaf", b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
     let name = DistinguishedName::common_name("rng.example");
     let validity = Validity::new(
@@ -148,7 +148,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
     )
     .unwrap();
 
-    let mut drbg = HmacDrbg::<Sha256>::new(b"entropy-source", b"nonce", &[]);
+    let mut drbg = HmacDrbg::<Sha256>::fixed(b"entropy-source", b"nonce", &[]);
     let source = Arc::new(DrbgSource(std::sync::Mutex::new(drbg.clone())));
     let mut server_random = [0; 32];
     drbg.try_fill_bytes(&mut server_random).unwrap();

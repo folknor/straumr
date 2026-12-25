@@ -134,6 +134,18 @@ pub const fn is_tchar(b: u8) -> bool {
     has(b, TCHAR)
 }
 
+/// The value of a `HEXDIG` in either case, as in a `pct-encoded` triple or a
+/// chunk size. `None` for any other byte.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_http_core::grammar::hex_value;
+///
+/// assert_eq!(hex_value(b'f'), Some(15));
+/// assert_eq!(hex_value(b'F'), Some(15));
+/// assert_eq!(hex_value(b'g'), None);
+/// ```
 #[inline]
 #[must_use]
 pub const fn hex_value(b: u8) -> Option<u8> {

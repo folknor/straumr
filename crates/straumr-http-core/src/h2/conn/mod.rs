@@ -34,7 +34,7 @@
 //! use straumr_http_core::h2::hpack::{Encoder, HeaderField};
 //!
 //! // What a client sends: the preface, its SETTINGS, and one request.
-//! let mut wire = frame::PREFACE.to_vec();
+//! let mut wire = straumr_http_core::H2_PREFACE.to_vec();
 //! frame::settings_frame(&[], 16_384, &mut wire)?;
 //! let mut block = Vec::new();
 //! Encoder::new(4096).encode(
@@ -101,9 +101,7 @@ use outgoing::Section;
 pub use priority::PriorityParams;
 
 use crate::h2::error::{ErrorCode, FrameError};
-use crate::h2::frame::{
-    self, Decoded, Frame, MAX_WINDOW, PREFACE, SettingId, SettingValues, StreamId,
-};
+use crate::h2::frame::{self, Decoded, Frame, MAX_WINDOW, SettingId, SettingValues, StreamId};
 use crate::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList, MAX_TABLE_SIZE};
 
 /// The connection's limits and budgets. Every value has a secure default;
@@ -155,12 +153,12 @@ impl Config {
             stream_window: 256 * 1024,
             connection_window: 1024 * 1024,
             max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
-            header_table_size: 4096,
+            header_table_size: frame::INITIAL_HEADER_TABLE_SIZE,
             max_header_list_size: 16 * 1024,
             max_interim: crate::Limits::new().max_interim(),
             max_header_block: 64 * 1024,
             max_continuations: 32,
-            encoder_table_size: 4096,
+            encoder_table_size: frame::INITIAL_HEADER_TABLE_SIZE,
             reset_burst: None,
             reset_rate: 4,
             control_burst: None,
@@ -223,7 +221,7 @@ impl Config {
     /// what the application buffers, up to this per stream.
     #[must_use]
     pub const fn stream_window(mut self, n: u32) -> Self {
-        self.stream_window = clamp(n, 65_535, MAX_WINDOW);
+        self.stream_window = clamp(n, frame::INITIAL_WINDOW_SIZE, MAX_WINDOW);
         self
     }
 
@@ -232,7 +230,7 @@ impl Config {
     /// released.
     #[must_use]
     pub const fn connection_window(mut self, n: u32) -> Self {
-        self.connection_window = clamp(n, 65_535, MAX_WINDOW);
+        self.connection_window = clamp(n, frame::INITIAL_WINDOW_SIZE, MAX_WINDOW);
         self
     }
 
@@ -1173,7 +1171,7 @@ impl<R: Role> Connection<R> {
             unread_answers: BTreeSet::new(),
             // Both directions start at 4096. Even an increased limit
             // takes effect only on SETTINGS ACK (RFC 9113 section 4.3.1).
-            decoder: Decoder::new(4096),
+            decoder: Decoder::new(frame::INITIAL_HEADER_TABLE_SIZE as usize),
             encoder: Encoder::new(config.encoder_table_size as usize),
             list: HeaderList::new(config.max_header_list_size as usize),
             block: Vec::new(),
@@ -1203,9 +1201,9 @@ impl<R: Role> Connection<R> {
             last_peer_stream: 0,
             peer: SettingValues::default(),
             settings_unacked: 0,
-            recv_window: 65_535,
+            recv_window: i64::from(frame::INITIAL_WINDOW_SIZE),
             unreleased: 0,
-            send_window: 65_535,
+            send_window: i64::from(frame::INITIAL_WINDOW_SIZE),
             ledger: Ledger::new(&config),
             peer_goaway: None,
             probe: None,
@@ -1230,7 +1228,7 @@ impl<R: Role> Connection<R> {
         let mut params = Vec::with_capacity(7);
         if R::CLIENT {
             // The client speaks first, and refuses server push.
-            self.out.extend_from_slice(PREFACE);
+            self.out.extend_from_slice(crate::H2_PREFACE);
             params.push((SettingId::ENABLE_PUSH, 0));
         } else {
             params.push((SettingId::MAX_CONCURRENT_STREAMS, c.max_concurrent_streams));
@@ -1240,23 +1238,23 @@ impl<R: Role> Connection<R> {
         }
         params.push((SettingId::MAX_HEADER_LIST_SIZE, c.max_header_list_size));
         params.push((SettingId::NO_RFC7540_PRIORITIES, 1));
-        if c.stream_window != 65_535 {
+        if c.stream_window != frame::INITIAL_WINDOW_SIZE {
             params.push((SettingId::INITIAL_WINDOW_SIZE, c.stream_window));
         }
         if c.max_frame_size != frame::DEFAULT_MAX_FRAME_SIZE {
             params.push((SettingId::MAX_FRAME_SIZE, c.max_frame_size));
         }
-        if c.header_table_size != 4096 {
+        if c.header_table_size != frame::INITIAL_HEADER_TABLE_SIZE {
             params.push((SettingId::HEADER_TABLE_SIZE, c.header_table_size));
         }
         // Every value was checked by the setters.
         let _settings_frame_result =
             frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out);
         self.settings_unacked += 1;
-        if c.connection_window > 65_535 {
+        if c.connection_window > frame::INITIAL_WINDOW_SIZE {
             self.write_frame(&Frame::WindowUpdate {
                 stream: StreamId::ZERO,
-                increment: c.connection_window - 65_535,
+                increment: c.connection_window - frame::INITIAL_WINDOW_SIZE,
             });
             self.recv_window = i64::from(c.connection_window);
         }
@@ -1853,7 +1851,7 @@ impl<R: Role> Connection<R> {
                 None => Ok(None),
                 Some(false) => Err(ConnErrorKind::Preface),
                 Some(true) => {
-                    self.start += PREFACE.len();
+                    self.start += crate::H2_PREFACE.len();
                     self.preface = Preface::FirstSettings;
                     Ok(Some(Step::Nothing))
                 }
@@ -2483,12 +2481,11 @@ impl<R: Role> Connection<R> {
     /// is.
     #[must_use]
     pub fn receiving_head(&self) -> bool {
-        const TYPE: usize = 3;
         self.collecting.is_some()
             || (self.preface != Preface::Magic
                 && self
                     .input
-                    .get(self.start + self.pending_consume + TYPE)
+                    .get(self.start + self.pending_consume + frame::FrameHeader::TYPE_OFFSET)
                     .is_some_and(|&kind| kind == frame::FrameType::HEADERS.value()))
     }
 

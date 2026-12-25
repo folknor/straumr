@@ -912,27 +912,7 @@ pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
     // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is not DER.
     let is_ca = crate::x509::read_default_false_boolean(&mut seq)?;
     let path_len = if !seq.is_empty() {
-        // Strict-DER unsigned INTEGER: no leading sign byte
-        // unnecessarily, no negative encodings, no empty body.
-        // `pathLenConstraint` must fit in u32 - reject ≥ 5 bytes
-        // (after the at-most-one permitted leading 0x00) before
-        // accumulation rather than relying on `checked_shl`,
-        // which doesn't detect value overflow (RFC 5280 §4.2.1.9).
-        let bytes = seq.read_unsigned_integer_bytes()?;
-        // Strip the at-most-one permitted leading 0x00.
-        let mag = if bytes.len() > 1 && bytes[0] == 0x00 {
-            &bytes[1..]
-        } else {
-            bytes
-        };
-        if mag.len() > 4 {
-            return Err(Error::Malformed);
-        }
-        let mut v: u32 = 0;
-        for &b in mag {
-            v = (v << 8) | b as u32;
-        }
-        Some(v)
+        Some(certificate_count(seq.read_tlv(tag::INTEGER)?)?)
     } else {
         None
     };
@@ -1050,12 +1030,12 @@ fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), 
     const CTX0: u8 = tag::context_primitive(0);
     const CTX1: u8 = tag::context_primitive(1);
     let require = if seq.peek_tag() == Some(CTX0) {
-        Some(read_skipcerts(seq.read_tlv(CTX0)?)?)
+        Some(certificate_count(seq.read_tlv(CTX0)?)?)
     } else {
         None
     };
     let inhibit = if seq.peek_tag() == Some(CTX1) {
-        Some(read_skipcerts(seq.read_tlv(CTX1)?)?)
+        Some(certificate_count(seq.read_tlv(CTX1)?)?)
     } else {
         None
     };
@@ -1073,7 +1053,7 @@ fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), 
 fn parse_inhibit_any_policy(value: &[u8]) -> Result<u32, Error> {
     // InhibitAnyPolicy ::= SkipCerts ::= INTEGER (0..MAX).
     let mut r = Reader::new(value);
-    let n = read_skipcerts(r.read_tlv(tag::INTEGER)?)?;
+    let n = certificate_count(r.read_tlv(tag::INTEGER)?)?;
     r.finish()?;
 
     Ok(n)
@@ -1086,11 +1066,7 @@ pub(super) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
     // not for `keyUsage`).
     let mut r = Reader::new(value);
     let raw = r.read_tlv(tag::BIT_STRING)?;
-    if raw.is_empty() {
-        return Err(Error::Malformed);
-    }
-    // X.690 §8.6.2.2: `unused_bits` is in the range 0..=7.
-    if raw[0] > 7 {
+    if !crate::der::is_canonical_bit_string(raw) {
         return Err(Error::Malformed);
     }
     let unused = raw[0];
@@ -1369,50 +1345,21 @@ fn ip_san_name(value: &[u8]) -> Result<SanIp, Error> {
     }
 }
 
-/// Decodes a `SkipCerts ::= INTEGER (0..MAX)` value body (the raw INTEGER
-/// content octets) into a `u32`, applying strict-DER unsigned-integer rules
-/// (no negative encodings, at most one leading `0x00`) and rejecting values
-/// that don't fit in 32 bits. Used by `policyConstraints` and
-/// `inhibitAnyPolicy` (RFC 5280 §4.2.1.11 / §4.2.1.14).
-fn read_skipcerts(body: &[u8]) -> Result<u32, Error> {
-    // `body` is the content octets of the INTEGER (the [0]/[1] IMPLICIT
-    // context tag already stripped for policyConstraints, or the bare INTEGER
-    // body for inhibitAnyPolicy). Strict-DER unsigned-integer rules:
-    //   * non-empty,
-    //   * a leading 0x00 is permitted only when the next byte's high bit is
-    //     set (otherwise it's a non-canonical leading zero),
-    //   * the top bit of the first octet must be clear (SkipCerts is a
-    //     non-negative INTEGER (0..MAX); a set high bit is a negative
-    //     two's-complement encoding).
-    if body.is_empty() {
-        return Err(Error::Malformed);
-    }
-    if body[0] & 0x80 != 0 {
-        // Negative encoding - not allowed for SkipCerts.
-        return Err(Error::Malformed);
-    }
-    let mag: &[u8] = match body {
-        // A leading 0x00 followed by a byte whose high bit is set is the only
-        // legitimate leading-zero (the sign byte); any other leading 0x00 is
-        // non-canonical. (We already rejected body[0] & 0x80, so a lone 0x00
-        // is the canonical encoding of zero and passes through.)
-        [0x00] => body,
-        [0x00, b, ..] if b & 0x80 != 0 => &body[1..],
-        [0x00, ..] => return Err(Error::Malformed),
-        other => other,
-    };
-    if mag.len() > 4 {
-        return Err(Error::Malformed);
-    }
-    let mut v: u32 = 0;
-    for &b in mag {
-        v = (v << 8) | b as u32;
-    }
-    Ok(v)
+// RFC 5280 pathLenConstraint and SkipCerts count certificates without an
+// upper bound. No supported path can exhaust a count larger than u32::MAX.
+fn certificate_count(body: &[u8]) -> Result<u32, Error> {
+    Ok(crate::der::unsigned_u32(body)?.unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn certificate_counts_saturate_only_after_der_validation() {
+        assert_eq!(super::certificate_count(&[1, 0, 0, 0, 0]), Ok(u32::MAX));
+        assert!(super::certificate_count(&[0, 1, 0, 0, 0, 0]).is_err());
+        assert!(super::certificate_count(&[0xff, 0, 0, 0, 0]).is_err());
+    }
+
     use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 
     use super::*;
@@ -1684,7 +1631,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::rng::HmacDrbg;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ec-ca", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ec-ca", b"n", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ec self-signed");
@@ -2084,7 +2031,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             let prepared =
                 Certificate::prepare(alg_id, &ca_name, &leaf_name, &leaf_pub, &validity(), 2, &[])
                     .unwrap();
-            let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-external", b"n", &[]);
+            let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-external", b"n", &[]);
             let sig = match hash {
                 crate::hash::HashId::Sha256 => PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
                     .sign(&ca_key, prepared.tbs(), &mut rng),
@@ -2110,7 +2057,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         use crate::rng::HmacDrbg;
         use crate::x509::PssParams;
         let key = rsa_test_key_a();
-        let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-mismatch", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-mismatch", b"n", &[]);
         let inner = pss_algid(PssParams::for_hash(crate::hash::HashId::Sha256));
         let outer = pss_algid(PssParams::for_hash(crate::hash::HashId::Sha384));
         let cert = assemble_rsa_cert(&inner, &outer, |tbs| {
@@ -2156,7 +2103,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         use crate::x509::{AnyPublicKey, PssParams, PssRestriction};
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-salt", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-salt", b"n", &[]);
         let salt = |salt_len| PssParams {
             hash: crate::hash::HashId::Sha256,
             mgf1_hash: crate::hash::HashId::Sha256,
@@ -2218,7 +2165,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     fn pss_signature_without_params_is_unsupported() {
         use crate::rng::HmacDrbg;
         let key = rsa_test_key_a();
-        let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-noparams", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-noparams", b"n", &[]);
         let bare = encode_sequence(&oid_tlv(oid::ID_RSASSA_PSS));
         let empty = encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), encode_sequence(&[])].concat());
         for algid in [bare, empty] {
@@ -2340,7 +2287,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         use crate::ec::X25519PrivateKey;
         use crate::hash::Sha256;
         use crate::rng::HmacDrbg;
-        let mut rng = HmacDrbg::<Sha256>::new(b"cert-sans-nonrsa", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-sans-nonrsa", b"nonce", &[]);
 
         let ec = AnyPrivateKey::Ecdsa(crate::test_util::p384_key(b"sans"));
         let cert = Certificate::self_signed_with_sans(
@@ -2393,7 +2340,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             KeyUsageBits, basic_constraints, extended_key_usage, key_usage,
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ext-test", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ext-test", b"n", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ext-cert");
@@ -2458,7 +2405,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::x509::SignatureAlgId;
         use crate::x509::extension::{KeyUsageBits, basic_constraints, key_usage};
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"two-phase", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"two-phase", b"n", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let subject = DistinguishedName::common_name("two-phase-ca");
@@ -2511,7 +2458,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::rng::HmacDrbg;
         use crate::x509::extension::Extension;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ku-bad", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ku-bad", b"n", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ku-bad");
@@ -2540,7 +2487,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::rng::HmacDrbg;
         use crate::x509::extension::Extension;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ku-trailing", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ku-trailing", b"n", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ku-trailing");
@@ -3674,7 +3621,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::rng::HmacDrbg;
         use crate::x509::extension::Extension;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"bc-false", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"bc-false", b"n", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("bc-false");
@@ -3735,7 +3682,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         use crate::rng::HmacDrbg;
         use crate::x509::extension::Extension;
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ku-minimal", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ku-minimal", b"n", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let signer = crate::x509::CertSigner::Ecdsa(&key);
         let name = DistinguishedName::common_name("ku-minimal");

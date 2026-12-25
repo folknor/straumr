@@ -300,8 +300,7 @@ impl CertificateRequestPlan {
 
     /// `ClientCertificateType` of TLS 1.2 for the kinds of keys in `schemes`.
     pub(crate) fn certificate_types(&self) -> Vec<u8> {
-        const RSA_SIGN: u8 = 1;
-        const ECDSA_SIGN: u8 = 64;
+        use crate::tls::codec::handshake12::{ECDSA_SIGN, RSA_SIGN};
         let mut types = Vec::new();
         if self.schemes.iter().any(|s| s.is_rsa()) {
             types.push(RSA_SIGN);

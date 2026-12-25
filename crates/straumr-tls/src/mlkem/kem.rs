@@ -1,6 +1,6 @@
 //! FIPS 203 §§6 and 7. Re-encryption calls the same operation as encapsulation.
 
-use super::{EncapsKeyCheckError, Params, indcpa, poly};
+use super::{KeyValidationError, Params, poly};
 use crate::ct::{ConditionallySelectable, ConstantTimeEq};
 use crate::hash::{ExtendableOutput, Shake256, XofReader, sha3_256, sha3_512};
 use crate::{SharedSecret, Zeroizing};
@@ -35,24 +35,24 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         rejection.copy_from_slice(z);
     }
 
-    pub(super) fn check_ek(ek: &[u8]) -> Result<(), EncapsKeyCheckError> {
+    pub(super) fn check_ek(ek: &[u8]) -> Result<(), KeyValidationError> {
         // Only t̂ is a vector of polynomials. The trailing ρ is opaque.
         if ek[..Self::PKE_SECRET_BYTES]
-            .as_chunks::<{ indcpa::POLYBYTES }>()
+            .as_chunks::<{ poly::POLYBYTES }>()
             .0
             .iter()
             .all(poly::is_canonical)
         {
             Ok(())
         } else {
-            Err(EncapsKeyCheckError)
+            Err(KeyValidationError)
         }
     }
 
-    pub(super) fn check_dk(dk: &[u8]) -> Result<(), EncapsKeyCheckError> {
+    pub(super) fn check_dk(dk: &[u8]) -> Result<(), KeyValidationError> {
         let parts = Self::parts(dk);
         if sha3_256(parts.ek) != *parts.hash {
-            return Err(EncapsKeyCheckError);
+            return Err(KeyValidationError);
         }
         // A matching digest alone does not establish canonical coefficients.
         Self::check_ek(parts.ek)

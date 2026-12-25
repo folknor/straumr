@@ -7,7 +7,6 @@ use super::{
     conditional::{self, ByteRange, EntityTag, Plan},
 };
 use crate::{Method, MethodSet, RequestHead, Response};
-#[cfg(any(unix, windows))]
 use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
 use straumr_http_core::ContentCoding;
@@ -128,7 +127,6 @@ pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
     }
 }
 
-#[cfg(any(unix, windows))]
 mod disk {
     use super::*;
     use std::{
@@ -397,5 +395,4 @@ mod disk {
         }
     }
 }
-#[cfg(any(unix, windows))]
 pub use disk::Directory;

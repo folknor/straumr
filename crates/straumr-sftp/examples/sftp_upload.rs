@@ -1,5 +1,4 @@
-use std::fs::File;
-use straumr_sftp::{RemotePath, Sftp, SshConfig};
+use straumr_sftp::{RemotePath, Sftp, SshConfig, UploadCheckpoint, UploadOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -9,9 +8,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let remote = RemotePath::new(remote)?;
     let config = SshConfig::new(host).user(user).known_hosts(known_hosts);
     let mut sftp = Sftp::connect(&config)?;
-    println!(
-        "Uploaded {} bytes",
-        sftp.upload(remote, File::open(local)?)?
-    );
+    let sent = sftp.upload_file(
+        local,
+        remote,
+        &UploadOptions::default(),
+        &mut UploadCheckpoint::default(),
+    )?;
+    println!("Uploaded {sent} bytes");
     Ok(())
 }

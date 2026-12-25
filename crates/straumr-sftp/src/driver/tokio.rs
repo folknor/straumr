@@ -597,7 +597,7 @@ impl Sftp {
         }
     }
 
-    /// Download into a local file, from the start or from `checkpoint`.
+    /// Download into a regular local file, from the start or from `checkpoint`.
     ///
     /// A fresh checkpoint creates or empties the file. Otherwise the file is
     /// cut back to the checkpoint and continued; it must be the one written
@@ -623,7 +623,7 @@ impl Sftp {
         .map_err(|error| error.with_local_path(local))
     }
 
-    /// Upload a local file, from the start or from `checkpoint`.
+    /// Upload a regular local file, from the start or from `checkpoint`.
     pub async fn upload_file(
         &mut self,
         local: impl AsRef<Path>,

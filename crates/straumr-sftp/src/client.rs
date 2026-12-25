@@ -17,9 +17,7 @@
 // fields and the handle even when the configured chunk grows.
 const UNSTATED_LIMIT: u32 = 32 * 1024;
 
-#[path = "atomic.rs"]
 mod atomic;
-#[path = "transfer/mod.rs"]
 mod transfer;
 use atomic::Atomic;
 use std::future::poll_fn;
@@ -502,7 +500,7 @@ impl<T: Transport> Client<T> {
         loop {
             self.apply();
             let Some(entry) = self.changes.get(id) else {
-                return Err(Error::Internal("a change has no entry").into());
+                return Err(Error::Internal(crate::InternalFault::MissingEntry).into());
             };
             match &entry.state {
                 State::Final(Fate::Done) => return Ok(Ok(())),
@@ -549,7 +547,7 @@ impl<T: Transport> Client<T> {
                 path: entry.change.path().clone(),
             }
             .into(),
-            _ => Error::Internal("a refusal without its request").into(),
+            _ => Error::Internal(crate::InternalFault::MissingRequest).into(),
         }
     }
 
@@ -594,7 +592,7 @@ impl<T: Transport> Client<T> {
                 source: source.into(),
             }
             .into()),
-            None => Err(Error::Internal("a wait nobody could stop was stopped").into()),
+            None => Err(Error::Internal(crate::InternalFault::UnexpectedStop).into()),
         }
     }
 
@@ -1408,7 +1406,7 @@ impl<T: Transport> Client<T> {
 }
 
 /// The handle of a file that the server says it has opened is always there.
-const NO_HANDLE: Error = Error::Internal("an opened file has no handle");
+const NO_HANDLE: Error = Error::Internal(crate::InternalFault::MissingHandle);
 
 fn timed_out(limit: Timeout) -> Error {
     Error::TimedOut {

@@ -368,15 +368,6 @@ bounds, which are outside `limits.rs`. The missing ones are those that an operat
 the number. Move: with TLS-012, `ParseLimit` can say it, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
 that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs` reads its notice and generator.
 
-## TLS-013 - The OCSP nonce follows an obsoleted RFC
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-The code cites RFC 8954: 1 to 32 octets, and `random_nonce` draws 16. From memory, RFC 9654 replaced it in 2024: up to 128
-octets, and a client uses at least 32. Not checked against the text here. If so, `random_nonce` makes nonces that a new
-responder may ignore, which `with_nonce` then turns into `NonceMissing`, and the builders refuse what is legal now. Move: check the RFC, then
-one constant for each of the bounds and the default. Enforce: no.
-
 ## TLS-014 - One host list, two ideas of what a name is
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -401,22 +392,17 @@ its only difference, used by both; remove `parse_ipv4`. Enforce: a type for it i
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 
-- Canonical BIT STRING: `der::is_canonical_bit_string`, by hand in `parse_key_usage`, and by hand in
-  `ec/parameters.rs::from_ec_parameters_der` (a verbatim pattern).
-- Stripping leading zeros or the sign octet: `encode_integer`, `Zeroizing::der_integer`, `der::unsigned_magnitude`,
-  `SerialNumber::from_magnitude`, `SerialNumber::without_sign_pad`, `CrlBuilder::crl_number`. The last is not needed at all:
-  `crl_number_extension` passes the result to `encode_integer`, which does it again.
+- Canonical BIT STRING: `der::is_canonical_bit_string`, and by hand in `ec/parameters.rs::from_ec_parameters_der`.
+- Stripping leading zeros or the sign octet: `encode_unsigned`, `Zeroizing::der_integer`, `der::unsigned_magnitude`,
+  `SerialNumber::from_magnitude`, `SerialNumber::without_sign_pad`.
 - An implicit BIT STRING without unused bits (`[0, rest @ ..]`): `der/pkcs8.rs` and `mldsa/encoding.rs`.
-- "One SEQUENCE and nothing after it": a helper `sequence` in `mldsa/encoding.rs`, and some thirty times by hand as
-  `Reader::new`, `read_sequence`, `finish`. Several of the hand-written ones leave the `finish` out, relying on an earlier check:
-  `CertificationRequest::parts`, `CertificateRevocationList::parts`, `basic_response_der`, `basic_parts`, `algid_oid`.
-- `extension::integer_content` encodes an INTEGER, parses it back and falls back to an empty value "rather than panic", which would
-  write a wrong policy. An `encode_unsigned(tag, bytes)` that both `encode_integer` and an implicit tag use needs neither.
+- "One SEQUENCE and nothing after it": `Reader::only_sequence` does it, and most readers still write
+  `Reader::new`, `read_sequence`, `finish` by hand, as does the helper `sequence` in `mldsa/encoding.rs`.
 - `encode_octet_string(..)` and the like are `encode_tlv` with a guessed capacity of four octets of header; `Zeroizing::der_*`
   uses the real maximum.
 
-Move: `Reader::only_sequence(bytes)`, `Reader::read_implicit_bits(tag)`, the helpers above. Enforce: weakly. With
-`only_sequence` in place, a text rule for `read_sequence` on a fresh `Reader` in these folders is possible.
+Move: every such reader onto `Reader::only_sequence`, and a `Reader::read_implicit_bits(tag)`. Enforce: weakly, by a text
+rule for `read_sequence` on a fresh `Reader` in these folders.
 
 ## TLS-017 - `SEQUENCE OF Extension` is written in five places
 
@@ -692,14 +678,6 @@ only their attribute types. Enforce: a test like the one that reads every chain 
 
 `OcspCheckError::Unsuccessful` puts `{status:?}` into its `Display`, so an operator reads a Rust identifier. The other
 enums have sentences.
-
-## TLS-029 - The large envelopes in `pbes2.rs` are built by hand eight times
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-Seven tests build an `EncryptedPrivateKeyInfo` out of the same thirty lines with one value changed, and `privkey.rs` and
-`wycheproof/mac_kdf.rs` have it again with the OIDs as numbers. One `envelope(Parts { .. })` helper under `cfg(test)`. With TLS-010
-it would name the OIDs. Enforce: no.
 
 ## TLS-030 - Smaller findings in the X.509 code
 
@@ -1170,41 +1148,6 @@ length-prefixed body" where `encode_extensions` exists and is private.
 Enforceable: a text rule that `hs_type::` constants are pushed or put into a `vec!` only in `codec/`,
 and `<< 16` nowhere else in the engines.
 
-## TLS-058 - Codepoints live outside the codepoint table
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-*Codepoints that live outside the codepoint table.*
-
-`tls-codepoint-owner` says that wire codepoints are named once in `u16_id!`. What gets past it:
-
-- `ExtensionType(44)` in `process_client_hello` (`conn/server.rs`). This is `COOKIE`, which has a
-  name. The rule looks for hexadecimal only.
-- `TLS_FALLBACK_SCSV: u16` in `conn/client12.rs`, wrapped as `CipherSuite(TLS_FALLBACK_SCSV)` in two
-  engines. Its sibling `EMPTY_RENEGOTIATION_INFO_SCSV` is in the table.
-- `SupportedCipherSuite::offer_name` (`crypto/suite.rs`) lists ten CBC suites by number and name.
-  The table has the same ten as constants, each with `#[expect(dead_code)]`. One value, two spellings,
-  and the one that is used is the one the table does not own. See finding TLS-072.
-- `ClientCertificateType`: `RSA_SIGN`/`ECDSA_SIGN` are constants local to
-  `CertificateRequestPlan::certificate_types` (`plan.rs`), and `1u8`/`64u8` in
-  `suitable_client_cert_scheme` (`conn/client12.rs`). The server's request and the client's reading
-  of one, from two sources.
-- `status_type = 1` (OCSP) four times and `curve_type = 0x03` three times, in the codec.
-- `0x0303` as the legacy version, as a literal or as `[3, 3]`, in `client.rs`, `client12.rs`,
-  `server.rs`, `server12.rs`, `record12.rs`, `aead.rs`, `aead12.rs`, `handshake.rs` and
-  `is_legal_record_version`, beside `ProtocolVersion::TLSv1_2.as_u16()`.
-
-Enforceable: extend the pattern to decimal arguments and to `CipherSuite\([A-Z_:]+\)`, and the paths
-to `tls/crypto` and `plan.rs`. Better: make the tuple field private to the codec, with
-`from_wire(u16)` for decoding. Then no engine can build an unnamed one at all. For `0x0303`, type the
-`legacy_version` of the hellos and the version of a `ParsedRecord` as `ProtocolVersion`.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*The key kinds of a TLS 1.2 certificate request are numbers in two places.*
-
-`plan.rs` has local constants `RSA_SIGN = 1` and `ECDSA_SIGN = 64`. `suitable_client_cert_scheme` in `tls/conn/client12.rs` has `1u8` and
-`64u8`. One writes the list and the other reads it. Move: a `ClientCertificateType` in the codec with
-`SigKind::certificate_type()`. Enforced by: extending `tls-codepoint-owner` once the type exists.
-
 ## TLS-059 - The key log labels are strings at every call
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -1226,20 +1169,6 @@ Enforceable: a text rule for `"(CLIENT|SERVER|EXPORTER)_` outside `keylog.rs` an
   `server12.rs`) and once more in the table of `tls/keylog.rs`. `KeyLog::log` takes any `&str`, so a typo writes a line that
   Wireshark skips without a word. They agree today. An enum `KeyLogLabel` with `as_str` in `keylog.rs`, as the type of the
   parameter, makes a wrong one impossible. [1]
-
-## TLS-060 - The key-derivation strings of TLS 1.2 are repeated where they are reserved
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`check_exporter` (`crypto/prf.rs`) refuses five labels because the handshake uses them. The
-functions that use them spell them again, two of them (`client finished`, `server finished`) in the
-engines and not in `prf.rs`. A new or corrected label does not reach the refusal by itself. The 12
-of `verify_data` is likewise in `prf.rs` as an array length and in both engines as
-`body.len() != 12`, and in both `build_finished`.
-
-Move: a `Label` enum in `prf.rs` that `prf` takes. `RESERVED` is then all its variants, and a label
-that is used and not reserved cannot be written. The length check belongs into
-`prf::verify_finished`, where its 1.3 twin leaves it to the comparison.
 
 ## TLS-062 - Defaults that a forgotten assignment would silently bring back
 
@@ -1589,15 +1518,6 @@ Move: a completed-handshake event with version, suite, group and whether there w
 numeric or fieldless and so within the rules of the diagnostics crate, for both roles, emitted where
 `Connection` first sees completion. `TlsServerSelected12` is then a special case and can go.
 
-## TLS-083 - `Debug` of `Stapled` prints every byte of an OCSP response
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-None found on their way to a log. `Zeroizing` has a `Debug` of its own, `Secret` has none,
-`MasterSecret` derives over `Zeroizing`. One inconsistency: `Debug` of `Stapled` (`conn/peer.rs`)
-prints the length of the CRL but all the bytes of every OCSP response. Not secret, but up to 64 KiB of
-numbers in a log line. Print lengths for both.
-
 ## TLS-084 - Smaller findings in the engines
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -1668,15 +1588,6 @@ which returns before it asks the platform. I did not look for other callers of t
 The event tells operators of something that cannot happen. Move: give `PeerCertificates` of a server a name that
 is not optional where a platform is asked, or keep the error and drop the event. Enforced by: the type, in the first case.
 
-## TLS-087 - A broken key log reports once per secret, without end
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`WriterKeyLog::log` tries again for every line and emits up to two `Warn` events for each (`write_all` and
-`flush`). A TLS 1.3 handshake logs five secrets, so a full disk gives up to ten warnings per connection for as long as the
-process runs, none of which says which sink it is. Move: report the change from working to failing
-(an `AtomicBool`, cleared by the next success). Enforced by: a unit test with a failing writer.
-
 ## TLS-088 - Nothing shows that secrets are being exported
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -1728,18 +1639,6 @@ independent of ureq and public, with a role: straumr-proxy (`ProxyTlsFault`) and
 add `From<tls::Error> for io::Error`, since `Error::of` relies on the stream having made the payload.
 Enforced by: the signature, since a kind can then not be passed.
 
-## TLS-091 - Three error paths in the ureq connector cannot happen
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`Secure` keeps its stream in a `Mutex` for `Sync` alone and only ever calls `get_mut`. A mutex is poisoned by a guard that is
-dropped in a panic, and there are no guards. So "TLS stream lock poisoned" (twice) and the `return false` in `is_open` are
-unreachable, and if one did come up it would be an `Error::Io`, which this module says is the wrong
-type to give ureq. The state after a panic is dealt with by `TlsStream` itself.
-
-Move: `get_mut().unwrap_or_else(PoisonError::into_inner)`, as in the rest of the crate, or a small `Exclusive<T>` wrapper that is `Sync`
-because it only gives `&mut` (that needs `unsafe`, so the first is better here). Enforced by: nothing worth having.
-
 ## TLS-092 - A configuration that trusts nobody builds, and fails at the first peer
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -1790,19 +1689,6 @@ policy cannot be changed after that. Move: if `to_builder` gave access to narrow
 (`narrow(|policy| ..)`, which can only remove), the special setter would go, since a rule for issuers is part of that. Enforced by: not
 having the method.
 
-## TLS-095 - The ureq agent from the README has no time limit at all
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`TlsConnector::agent(Agent::config_builder().build())`, in the README and in the doc of `TlsConnector::new`, leaves every timeout of ureq unset.
-A peer that accepts and says nothing holds the handshake for ever, since `TlsStream::new` has no deadline of its own. The other
-entries of the family have a default for the handshake (http 10 s, server 10 s, ws 30 s, proxy 9 s). The
-example `https_get.rs` sets 10 s, so the author's own habit differs from the documentation. In ureq 3.6.0 `Timeouts::default` is
-`None` for everything but `await_100`.
-
-Move: put `timeout_global` or `timeout_connect` into both examples and say why. A default within `agent()` would change
-what the caller's configuration says, so I would not add one silently. Enforced by: a textlint on `config_builder().build()` in the README.
-
 ## TLS-096 - An empty server name counts as none
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -1821,31 +1707,6 @@ caller that means none not call the method. Enforced by: a unit test, or `server
 both. `ServerConfig` has no way to tell its versions, groups or suites, while the client has `offer()`. So an
 operator cannot print what a server will accept, and `HANDSHAKE.md` can only point at tests. Move: the getters into the macro
 `common_settings!` or one beside it, and a `Terms` for the server like `Offer`. Enforced by: the macro, for the common part.
-
-## TLS-098 - `file_keylog` works around a dependency that the crate now has
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`tls/keylog.rs` explains twice that "the crate has no `libc` dependency", and therefore:
-
-- finds its own user id by making a probe file (`.straumr-tls-keylog-probe-PID-SEQ`) in the caller's directory and
-  reading its owner (`file_creation_uid`, `probe_uid_in`, `finish_probe`, `OwnerUnknown`);
-- has `O_NOFOLLOW` as a table of octal literals per system and architecture, whose own comment says that a wrong entry
-  quietly follows links, and that it was wrong once on arm.
-
-`rustix` is an unconditional dependency on Unix (`tls/signer.rs` polls with it), `straumr-server/src/web/local.rs` asks
-`rustix::process::geteuid()` for the same kind of check, and `straumr-server/src/web/files.rs` uses `OFlags::NOFOLLOW`. Only the features `fs` and `process` are missing in the manifest.
-
-The table has no other justification and can go, together with the `None` for unknown targets. The probe has a second one: on an id-mapped or
-squashing mount the id that shows on files is not the id of the process, and the probe goes through the same mapping. With `geteuid`
-such a mount would refuse an existing file. That fails closed, and the caller can have the file made anew.
-Against it stands a probe that writes an unexpected file into a directory of the caller's, stays behind if the
-process dies in between, triggers whatever watches that directory, and makes an unwritable directory with a
-perfectly good key log an error.
-
-Move: `rustix::fs::OFlags::NOFOLLOW` in any case, and `geteuid` unless the mapped mounts are worth
-the probe, in which case the comment should give that reason and not the missing dependency. Enforced by: a textlint
-for `0o\d{6,}` in `tls/keylog.rs` is not worth it. Deleting the table is enough.
 
 ## TLS-099 - Outside Unix the key log has almost no protection, and only the docs say so
 

@@ -26,11 +26,6 @@ pub(crate) enum Continue {
     Wait,
 }
 
-/// Whether an element of an `Expect` field is the `100-continue` expectation.
-fn is_continue(element: &[u8]) -> bool {
-    element.eq_ignore_ascii_case(b"100-continue")
-}
-
 /// A request for a [`ClientConn`](crate::ClientConn) to send.
 ///
 /// HTTP/1.1 requires a `Host` field; the connection refuses to send a
@@ -263,7 +258,7 @@ impl Request {
             if name.eq_ignore_ascii_case("expect") && !head.expects_continue() {
                 // The server side ignored it, so nobody may act on it now.
                 let mut kept = Vec::new();
-                for element in list_elements(value).filter(|e| !is_continue(e)) {
+                for element in list_elements(value).filter(|e| !crate::fields::is_continue(e)) {
                     if !kept.is_empty() {
                         kept.extend_from_slice(b", ");
                     }
@@ -314,7 +309,7 @@ impl Request {
                     self.has_host |= host;
                     if self.expect_continue == Continue::Absent
                         && name.eq_ignore_ascii_case("expect")
-                        && list_elements(value).any(is_continue)
+                        && list_elements(value).any(crate::fields::is_continue)
                     {
                         self.expect_continue = Continue::Header;
                     }
@@ -410,7 +405,7 @@ impl Request {
     #[must_use]
     pub fn expect_continue(mut self) -> Self {
         if self.expect_continue == Continue::Absent {
-            self = self.header("expect", "100-continue");
+            self = self.header("expect", crate::fields::CONTINUE_EXPECTATION);
         }
         self.expect_continue = Continue::Wait;
         self

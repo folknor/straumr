@@ -55,7 +55,7 @@ pub use crate::tls::codec::SignatureScheme;
 use crate::x509::{AnyPublicKey, Error, PssRestriction, SignatureParams};
 use alloc::vec::Vec;
 
-pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
+const DEFAULT_MIN_RSA_BITS: u32 = 2048;
 
 /// A signature algorithm straumr-tls can verify.
 ///
@@ -666,7 +666,12 @@ mod policy {
         /// Montgomery multiplication is quadratic in the modulus width, so
         /// this bounds what a peer-chosen key costs per verification; the
         /// structural parse ceiling ([`RsaPolicy::max_bits`]) is above it.
-        pub const MAX_RSA_BITS: u32 = 8192;
+        pub const MAX_RSA_BITS: u32 = {
+            const BITS: u32 = 8192;
+            // No key is generated that no policy would admit.
+            assert!(RsaPolicy::GENERATION.max_bits == BITS as usize);
+            BITS
+        };
 
         /// Whether a signature of this entry by this key is acceptable for this
         /// use. A key that makes no such signatures never is. The entry for
@@ -873,7 +878,7 @@ mod tests {
                 .permit(Id::EcdsaP384Sha256)
                 .has_public_chains()
         );
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"pairs", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"pairs", b"n", &[]);
         let [p256, p384] = [CurveId::P256, CurveId::P384].map(|curve| {
             let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             AnyPublicKey::Ecdsa(key.public_key())
@@ -1131,7 +1136,7 @@ mod tests {
         use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 
-        let mut rng = HmacDrbg::<Sha256>::new(b"registry-all-signers", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"registry-all-signers", b"nonce", &[]);
         let name = DistinguishedName::common_name("registry.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),

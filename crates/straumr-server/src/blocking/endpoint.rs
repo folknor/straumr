@@ -308,7 +308,6 @@ pub(crate) enum Source {
 }
 
 impl Source {
-    #[cfg(any(unix, windows))]
     pub(super) fn poll_fd(&self) -> PollFd<'_> {
         match self {
             Self::Tcp(listener, _) => PollFd::new(listener, PollFlags::IN),
@@ -346,12 +345,11 @@ impl Source {
 
 /// A full wake socket is already readable. An interrupted send may
 /// have queued nothing, leaving a poll with no deadline asleep.
-#[cfg(any(unix, windows, feature = "web"))]
 pub(crate) fn send_wakeup(mut send: impl FnMut() -> io::Result<usize>) {
     while matches!(send(), Err(error) if error.kind() == io::ErrorKind::Interrupted) {}
 }
 
-#[cfg(all(test, any(unix, windows, feature = "web")))]
+#[cfg(test)]
 #[test]
 fn web_driver_interrupted_wakeup_is_retried_until_sent_or_full() {
     for last in [Ok(1), Err(io::ErrorKind::WouldBlock.into())] {

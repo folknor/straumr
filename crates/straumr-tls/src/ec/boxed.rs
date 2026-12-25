@@ -767,7 +767,7 @@ mod tests {
     #[test]
     fn sign_prehash_matches_message_signing() {
         use crate::hash::Digest;
-        let mut rng = HmacDrbg::<Sha256>::new(b"prehash-ec", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"prehash-ec", b"n", &[]);
         for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
             let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let msg = b"prehash equivalence";
@@ -861,7 +861,7 @@ mod tests {
     #[test]
     fn ec_private_key_sec1_roundtrip() {
         for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
-            let mut rng = HmacDrbg::<Sha256>::new(b"sec1", b"n", &[]);
+            let mut rng = HmacDrbg::<Sha256>::fixed(b"sec1", b"n", &[]);
             let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
 
             let pem = sk.to_sec1_pem();
@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn from_sec1_compressed_roundtrip() {
         for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
-            let mut rng = HmacDrbg::<Sha256>::new(b"compressed", b"n", &[]);
+            let mut rng = HmacDrbg::<Sha256>::fixed(b"compressed", b"n", &[]);
             let flen = curve.field_len();
             for _ in 0..4 {
                 let pk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng)
@@ -901,7 +901,7 @@ mod tests {
     #[test]
     fn ec_pkcs8_roundtrip() {
         for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
-            let mut rng = HmacDrbg::<Sha256>::new(b"pkcs8", b"n", &[]);
+            let mut rng = HmacDrbg::<Sha256>::fixed(b"pkcs8", b"n", &[]);
             let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             // Unencrypted PKCS#8 PEM round-trip.
             let pem = sk.to_pkcs8_pem();
@@ -992,7 +992,7 @@ mod tests {
             encode_bit_string, encode_context, encode_integer, encode_octet_string,
             encode_sequence, oid_tlv,
         };
-        let mut rng = HmacDrbg::<Sha256>::new(b"pkcs8-strict", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"pkcs8-strict", b"n", &[]);
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let other = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
 
@@ -1104,7 +1104,7 @@ x2dqVh/sT12MnE=\n\
 
     #[test]
     fn ec_encrypted_pkcs8_roundtrip() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"ec-pbes2", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"ec-pbes2", b"nonce", &[]);
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let params = crate::der::pkcs8::pbes2::Pbes2Params {
             kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
@@ -1138,7 +1138,7 @@ x2dqVh/sT12MnE=\n\
     #[test]
     fn ecdh_p256_matches_const_generic() {
         // Boxed P-256 ECDH must agree with the const-generic implementation.
-        let mut rng = HmacDrbg::<Sha256>::new(b"ecdh", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"ecdh", b"n", &[]);
         let a = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let b = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let ab = a.diffie_hellman(&b.public_key()).unwrap();
@@ -1149,7 +1149,7 @@ x2dqVh/sT12MnE=\n\
     #[test]
     fn boxed_signature_r_s_accessors_roundtrip() {
         // Generate a real signature, then deconstruct/reconstruct via r/s.
-        let mut rng = HmacDrbg::<Sha256>::new(b"sig-rs", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"sig-rs", b"n", &[]);
         for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
             let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let sig = sk.sign::<Sha256>(b"hello").unwrap();
@@ -1403,13 +1403,13 @@ x2dqVh/sT12MnE=\n\
             let ek = BoxedEcdhPrivateKey::from_bytes(curve, &b).unwrap();
             assert_eq!(*ek.to_bytes(), *b);
 
-            let mut rng = HmacDrbg::<Sha256>::new(b"to_bytes", b"n", &[]);
+            let mut rng = HmacDrbg::<Sha256>::fixed(b"to_bytes", b"n", &[]);
             let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let b = sk.to_bytes();
             assert_eq!(b.len(), width);
             let back = BoxedEcdsaPrivateKey::from_bytes(curve, &b).unwrap();
             assert_eq!(back.public_key().to_sec1(), sk.public_key().to_sec1());
-            let mut rng = HmacDrbg::<Sha256>::new(b"to_bytes-ecdh", b"n", &[]);
+            let mut rng = HmacDrbg::<Sha256>::fixed(b"to_bytes-ecdh", b"n", &[]);
             let ek = BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
             let b = ek.to_bytes();
             assert_eq!(b.len(), width);
@@ -1422,7 +1422,7 @@ x2dqVh/sT12MnE=\n\
     /// SEC1 encoding.
     #[test]
     fn private_scalar_matches_sec1_octets() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"to_bytes-sec1", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"to_bytes-sec1", b"n", &[]);
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
         let der = sk.to_sec1_der();
         let d = sk.to_bytes();

@@ -697,7 +697,7 @@ mod pac {
             .environment([("", ""); 0])
             .settings(s)
             .pac_failure(failure)
-            .pac_timeout(Duration::from_secs(1))
+            .lookup_timeout(Duration::from_secs(1))
             .build()
     }
     #[test]

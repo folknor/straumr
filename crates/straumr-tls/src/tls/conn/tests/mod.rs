@@ -85,8 +85,8 @@ fn run_with(server: (ServerConfig, Vec<u8>), suites: &[CipherSuite], groups: &[N
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"loopback-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"loopback-server", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"loopback-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"loopback-server", b"nonce", &[]);
 
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
@@ -137,7 +137,7 @@ fn rsa_server12() -> (ServerConfig12, Vec<u8>) {
 
 /// A P-256 ECDSA self-signed server config plus its certificate DER.
 fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
-    let mut rng = HmacDrbg::<Sha256>::new(b"loopback-ec12-key", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"loopback-ec12-key", b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
     let validity = Validity::new(
@@ -169,8 +169,8 @@ fn run_with12(server: (ServerConfig12, Vec<u8>), suites: &[CipherSuite], groups:
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"loopback12-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"loopback12-server", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"loopback12-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"loopback12-server", b"nonce", &[]);
 
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
@@ -185,6 +185,8 @@ fn run_with12(server: (ServerConfig12, Vec<u8>), suites: &[CipherSuite], groups:
 
     assert!(!client.is_handshaking(), "client did not finish");
     assert!(!server.is_handshaking(), "server did not finish");
+    assert_eq!(client.transcript_len_for_test(), 0);
+    assert_eq!(server.transcript_len_for_test(), 0);
 
     // Suite agreement.
     assert_eq!(
@@ -276,8 +278,8 @@ fn drive_ems_handshake() -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha
     let (server_config, cert_der) = rsa_server12();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::new(b"ems-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"ems-s", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"ems-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"ems-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
         loopback(),
@@ -299,8 +301,8 @@ fn connected_pair_with_identity(
 ) -> (ClientConnection, ServerConnection<HmacDrbg<Sha256>>) {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::new(tag, b"c", &[]);
-    let srng = HmacDrbg::<Sha256>::new(tag, b"s", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(tag, b"c", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(tag, b"s", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
         loopback(),
@@ -318,7 +320,7 @@ fn x25519_client(tag: &[u8]) -> ClientConnection {
     let (_server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
-    let mut crng = HmacDrbg::<Sha256>::new(tag, b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(tag, b"nonce", &[]);
     ClientConnection::new_with_offer(
         client_config(roots),
         loopback(),

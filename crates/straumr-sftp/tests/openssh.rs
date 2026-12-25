@@ -28,6 +28,29 @@ use straumr_sftp::{
 
 const HOST: &str = "Sftp.Test.Invalid";
 
+#[test]
+fn accepted_users_work_with_the_installed_ssh() {
+    let ssh = straumr_test_support::require_path("ssh");
+    // NUL cannot be passed through argv.
+    for byte in 1..=127u8 {
+        let c = char::from(byte);
+        for user in [format!("{c}ab"), format!("a{c}b"), format!("ab{c}")] {
+            let config = SshConfig::new(HOST).program(&ssh).user(&user);
+            match config.validate() {
+                Err(Error::InvalidConfig(error)) if error.setting() == Setting::User => continue,
+                Err(error) => panic!("{error}"),
+                Ok(_) if c == '\\' => continue,
+                Ok(_) => {}
+            }
+            let result = Command::new(&ssh)
+                .args(["-G", "-F", "/dev/null", "-l", &user, HOST])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{user:?}: {:?}", result.stderr);
+        }
+    }
+}
+
 /// Whether `sshd` needs a peer with an IP address. Once the user has logged in,
 /// Apple's sets up an audit session with that address and ends the connection if
 /// the system refuses it, as it does the "UNKNOWN" of a pipe.

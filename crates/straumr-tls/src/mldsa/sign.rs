@@ -51,7 +51,7 @@ impl PrivateKey {
         let mut acc = Zeroizing::new(Acc::zero());
         let mut tmp = Zeroizing::new(Poly::zero());
         let mut c = Zeroizing::new(Ntt::zero());
-        let mut bytes = Zeroizing::new([0; 192]);
+        let mut bytes = Zeroizing::new([0; W1_MAX_BYTES]);
         let packed = &mut bytes[..p.w_bytes()];
         let mut commitment = Zeroizing::new([0; 64]);
         let digest = &mut commitment[..p.commitment];
@@ -206,9 +206,9 @@ impl PublicKey {
         h.update(mu);
         let mut entry = Ntt::zero();
         let mut acc = Acc::zero();
-        let mut bytes = [0; 192];
+        let mut bytes = [0; W1_MAX_BYTES];
         let packed = &mut bytes[..p.w_bytes()];
-        for (i, row) in t1.chunks_exact(320).enumerate() {
+        for (i, row) in t1.chunks_exact(T1_BYTES).enumerate() {
             for (j, v) in z.iter().enumerate() {
                 sample::matrix(rho, i, j, &mut entry);
                 acc.add(&entry, v);

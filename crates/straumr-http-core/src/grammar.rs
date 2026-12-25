@@ -8,8 +8,8 @@ mod authority;
 pub use authority::{Authority, Host, HostPort, Loopback, Origin, OriginForm, OwnedAuthority};
 
 mod class;
-pub use class::is_tchar;
-pub(crate) use class::{hex_value, is_qdtext};
+pub(crate) use class::is_qdtext;
+pub use class::{hex_value, is_tchar};
 
 use crate::{error::PeerError, memchr::find_byte};
 use core::net::Ipv6Addr;

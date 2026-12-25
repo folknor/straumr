@@ -250,8 +250,7 @@ impl OriginPolicy {
 ///
 /// let policy = AcceptPolicy::new()
 ///     .with_origins(OriginPolicy::allow(&["https://app.example.com"])?)
-///     .with_protocols(&["v2.rpc", "v1.rpc"])?
-///     .require_protocol()
+///     .with_required_protocols(&["v2.rpc", "v1.rpc"])?
 ///     .with_limits(Limits::new().with_max_message(1 << 20));
 /// assert_eq!(policy.limits().max_message(), 1 << 20);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -263,7 +262,7 @@ pub struct AcceptPolicy {
     protocols: Vec<Subprotocol>,
     require_protocol: bool,
     limits: Limits,
-    keepalive: Option<Keepalive>,
+    keepalive: Keepalive,
     /// Allowed `Host` authorities, validated; empty means any.
     hosts: Vec<Authority<String>>,
     /// Whether the endpoint is reached over TLS, when known.
@@ -495,11 +494,13 @@ impl AcceptPolicy {
     }
 
     /// Sets the subprotocols this server speaks, in its order of
-    /// preference. The first one the client offered is selected.
+    /// preference. The first one the client offered is selected, and a client
+    /// that offers none of them is accepted without one, also after
+    /// [`with_required_protocols`](Self::with_required_protocols).
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidProtocol`] for an entry that is not a token.
+    /// [`ConfigError::InvalidProtocol`] for a repeated entry or a non-token.
     ///
     /// # Examples
     ///
@@ -511,20 +512,29 @@ impl AcceptPolicy {
     /// ```
     pub fn with_protocols(mut self, preference: &[&str]) -> Result<Self, ConfigError> {
         self.protocols = Subprotocol::list(preference)?;
+        self.require_protocol = false;
         Ok(self)
     }
 
-    /// Refuses a client that offers none of this server's subprotocols
+    /// As [`with_protocols`](Self::with_protocols), but refuses a client that
+    /// offers none of these subprotocols
     /// ([`RequestRefusal::ProtocolRequired`]), instead of accepting it with
     /// no subprotocol.
     ///
     /// # Examples
     ///
     /// See [`AcceptPolicy::check`].
-    #[must_use]
-    pub fn require_protocol(mut self) -> Self {
-        self.require_protocol = true;
-        self
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidProtocol`] for an empty list, duplicate or invalid token.
+    pub fn with_required_protocols(self, preference: &[&str]) -> Result<Self, ConfigError> {
+        if preference.is_empty() {
+            return Err(ConfigError::InvalidProtocol);
+        }
+        let mut policy = self.with_protocols(preference)?;
+        policy.require_protocol = true;
+        Ok(policy)
     }
 
     /// Sets the limits of accepted connections.
@@ -547,11 +557,11 @@ impl AcceptPolicy {
     /// use straumr_ws::{AcceptPolicy, Keepalive};
     ///
     /// let k = Keepalive::new().with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap());
-    /// assert_eq!(AcceptPolicy::new().with_keepalive(k).keepalive(), Some(&k));
+    /// assert_eq!(AcceptPolicy::new().with_keepalive(k).keepalive(), &k);
     /// ```
     #[must_use]
     pub fn with_keepalive(mut self, keepalive: Keepalive) -> Self {
-        self.keepalive = Some(keepalive);
+        self.keepalive = keepalive;
         self
     }
 
@@ -638,14 +648,14 @@ impl AcceptPolicy {
         self.endpoint
     }
 
-    /// The keepalive of accepted connections, if set.
+    /// The keepalive of accepted connections.
     ///
     /// # Examples
     ///
     /// See [`with_keepalive`](Self::with_keepalive).
     #[must_use]
-    pub fn keepalive(&self) -> Option<&Keepalive> {
-        self.keepalive.as_ref()
+    pub fn keepalive(&self) -> &Keepalive {
+        &self.keepalive
     }
 
     /// The `Host` allowlist (empty: any).
@@ -712,11 +722,9 @@ impl AcceptPolicy {
     /// ```
     #[must_use]
     pub fn connection(&self) -> Connection {
-        let conn = Connection::server().with_limits(self.limits);
-        match self.keepalive {
-            Some(k) => conn.with_keepalive(k),
-            None => conn,
-        }
+        Connection::server()
+            .with_limits(self.limits)
+            .with_keepalive(self.keepalive)
     }
 
     /// Decides on a validated request without writing anything: for an
@@ -740,7 +748,7 @@ impl AcceptPolicy {
     /// let policy = AcceptPolicy::new().with_protocols(&["v2", "v1"])?;
     /// assert_eq!(policy.check(&h)?.protocol(), Some("v2"));
     ///
-    /// let strict = AcceptPolicy::new().with_protocols(&["v3"])?.require_protocol();
+    /// let strict = AcceptPolicy::new().with_required_protocols(&["v3"])?;
     /// assert_eq!(strict.check(&h), Err(RequestRefusal::ProtocolRequired));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```

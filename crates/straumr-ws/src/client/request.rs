@@ -181,7 +181,7 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidProtocol`] for a non-token or duplicate offer.
+    /// [`ConfigError::InvalidProtocol`] for a non-token, duplicate or excessive offer.
     ///
     /// # Examples
     ///
@@ -193,10 +193,7 @@ impl ClientHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_protocols(mut self, protocols: &[&str]) -> Result<Self, ConfigError> {
-        // RFC 6455 section 4.1 requires unique, case-sensitive offers.
-        // budget: caller: one entry per configured protocol
-        let mut seen = std::collections::HashSet::new();
-        if protocols.iter().any(|token| !seen.insert(*token)) {
+        if protocols.len() > crate::ServerHandshake::MAX_PROTOCOLS {
             return Err(ConfigError::InvalidProtocol);
         }
         self.protocols = Subprotocol::list(protocols)?;
@@ -283,7 +280,9 @@ impl ClientHandshake {
     /// # Errors
     ///
     /// [`ConfigError::MissingNonce`] for a template, or a [`ConfigError`]
-    /// naming the invalid host or request target. Validation finishes before any bytes are written.
+    /// naming the invalid host or request target. [`ConfigError::RequestTooLarge`]
+    /// if the request exceeds [`crate::ServerHandshake::MAX_HEAD`]. On error
+    /// the original contents of the destination are preserved.
     ///
     /// # Examples
     ///
@@ -301,38 +300,45 @@ impl ClientHandshake {
         if !is_target(path) {
             return Err(ConfigError::InvalidTarget);
         }
-        // budget: caller: the target, host and configured headers.
-        out.extend_from_slice(b"GET ");
-        out.extend_from_slice(path.as_bytes());
-        out.extend_from_slice(b" HTTP/1.1\r\nhost: ");
-        out.extend_from_slice(host.as_bytes());
-        out.extend_from_slice(
-            b"\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-key: ",
-        );
-        out.extend_from_slice(key);
-        out.extend_from_slice(b"\r\nsec-websocket-version: 13\r\n");
+        let start = out.len();
+        let mut append = |bytes: &[u8]| {
+            if bytes.len() > crate::ServerHandshake::MAX_HEAD - (out.len() - start) {
+                out.truncate(start);
+                return Err(ConfigError::RequestTooLarge);
+            }
+            // budget: max_head: per request, checked above
+            out.extend_from_slice(bytes);
+            Ok(())
+        };
+        append(b"GET ")?;
+        append(path.as_bytes())?;
+        append(b" HTTP/1.1\r\nhost: ")?;
+        append(host.as_bytes())?;
+        append(b"\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-key: ")?;
+        append(key)?;
+        append(b"\r\nsec-websocket-version: 13\r\n")?;
         if let Some(origin) = &self.origin {
-            out.extend_from_slice(b"origin: ");
-            out.extend_from_slice(origin.0.as_bytes());
-            out.extend_from_slice(b"\r\n");
+            append(b"origin: ")?;
+            append(origin.0.as_bytes())?;
+            append(b"\r\n")?;
         }
         if !self.protocols.is_empty() {
-            out.extend_from_slice(b"sec-websocket-protocol: ");
+            append(b"sec-websocket-protocol: ")?;
             for (i, p) in self.protocols.iter().enumerate() {
                 if i > 0 {
-                    out.extend_from_slice(b", ");
+                    append(b", ")?;
                 }
-                out.extend_from_slice(p.as_str().as_bytes());
+                append(p.as_str().as_bytes())?;
             }
-            out.extend_from_slice(b"\r\n");
+            append(b"\r\n")?;
         }
         for ExtraHeader { name, value } in &self.headers {
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(b": ");
-            out.extend_from_slice(value);
-            out.extend_from_slice(b"\r\n");
+            append(name.as_bytes())?;
+            append(b": ")?;
+            append(value)?;
+            append(b"\r\n")?;
         }
-        out.extend_from_slice(b"\r\n");
+        append(b"\r\n")?;
         Ok(())
     }
 

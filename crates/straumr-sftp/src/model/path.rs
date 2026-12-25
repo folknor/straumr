@@ -26,10 +26,10 @@ impl RemotePath {
     pub fn new(bytes: impl AsRef<[u8]>) -> Result<Self> {
         let bytes = bytes.as_ref();
         if bytes.is_empty() {
-            return Err(Error::InvalidPath("it is empty"));
+            return Err(Error::InvalidPath(crate::PathFault::Empty));
         }
         if bytes.contains(&0) {
-            return Err(Error::InvalidPath("it holds a NUL byte"));
+            return Err(Error::InvalidPath(crate::PathFault::Nul));
         }
         Ok(Self::from_valid(bytes.into()))
     }
@@ -92,14 +92,14 @@ impl RemotePath {
     pub(crate) fn temporary(&self, entropy: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
         let file = self
             .file_name()
-            .ok_or(Error::InvalidPath("it does not name a file"))?;
+            .ok_or(Error::InvalidPath(crate::PathFault::MissingFileName))?;
         let mut random = [0; 16];
         entropy(&mut random)?;
         let tag = format!(".straumr-{:032x}.part", u128::from_be_bytes(random));
         // Entropy that a caller supplies can hit the name itself, and that file
         // is not to be touched before it is replaced.
         if tag.as_bytes() == file {
-            return Err(Error::InvalidPath("it is its own temporary name"));
+            return Err(Error::TemporaryNameCollision);
         }
         let mut bytes = self.as_bytes()[..self.end - file.len()].to_vec();
         bytes.extend_from_slice(tag.as_bytes());

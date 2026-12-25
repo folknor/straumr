@@ -3,6 +3,7 @@
 
 mod common;
 
+use straumr_sftp::Extension;
 use straumr_sftp::proto::StatusCode;
 
 use std::fs;
@@ -317,7 +318,7 @@ fn a_rename_outlives_the_future_that_asked_for_it() {
             let asked = Arc::new(Notify::new());
             let gate = Arc::new(Notify::new());
             let (at_rename, go) = (Arc::clone(&asked), Arc::clone(&gate));
-            let mut sftp = scripted(&[("posix-rename@openssh.com", "1")], move |r| {
+            let mut sftp = scripted(&[(Extension::POSIX_RENAME.name, "1")], move |r| {
                 let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
                 async move {
                     match r.kind {
@@ -1089,72 +1090,6 @@ fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
     });
 }
 
-/// Lets go of whoever is stuck in opening the FIFO, or will be: both ends stay
-/// open in here, which outlives the runtime.
-struct Unblock<'a>(std::path::PathBuf, &'a mut Option<fs::File>);
-
-impl Drop for Unblock<'_> {
-    fn drop(&mut self) {
-        // Opening both ends never blocks.
-        let both = fs::OpenOptions::new().read(true).write(true).open(&self.0);
-        *self.1 = Some(both.unwrap());
-    }
-}
-
-#[test]
-fn the_deadline_ends_the_wait_for_a_local_file_to_open() {
-    let dir = Scratch::new();
-    let path = dir.path("fifo");
-    let made = straumr_test_support::require_peer("mkfifo")
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(made.success());
-    let mut both_ends = None;
-    run(async {
-        let _unblock = Unblock(path.clone(), &mut both_ends);
-        let clock = HandClock::new();
-        let mut sftp = mute(on(&clock)).await;
-        let minute = Duration::from_secs(60);
-        sftp.set_deadline(minute);
-        clock.run_out(minute, || true);
-        let (mut sftp, checkpoint, error) = in_a_task(async move {
-            let mut checkpoint = UploadCheckpoint::default();
-            let options = UploadOptions::default();
-            let error = sftp
-                .upload_file(&path, common::remote("/a"), &options, &mut checkpoint)
-                .await
-                .unwrap_err();
-            (sftp, checkpoint, error)
-        })
-        .await;
-        assert!(
-            matches!(
-                error,
-                Error::TimedOut {
-                    limit: Timeout::Deadline,
-                    ..
-                }
-            ),
-            "{error}"
-        );
-        // The remote file was not touched, and nothing more can be.
-        assert_eq!(checkpoint, UploadCheckpoint::default());
-        let result = in_a_task(async move {
-            sftp.upload_file(
-                "/there/is/no/such/file",
-                common::remote("/a"),
-                &UploadOptions::default(),
-                &mut UploadCheckpoint::default(),
-            )
-            .await
-        })
-        .await;
-        assert!(matches!(result, Err(Error::Disconnected)));
-    });
-    drop(both_ends);
-}
-
 /// A runtime with so many threads for blocking jobs.
 fn with_blocking_threads(count: usize) -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -1300,63 +1235,38 @@ fn a_download_given_up_does_not_make_its_file_later() {
     }
 }
 
-async fn is_busy(path: &std::path::Path) -> bool {
-    let wait = Duration::from_millis(20);
-    tokio::time::timeout(wait, local_file_at_rest(path))
-        .await
-        .is_err()
-}
-
 #[test]
-fn a_file_that_hangs_costs_one_thread_however_often_it_is_tried() {
+fn named_transfers_refuse_a_fifo_without_a_peer() {
     let dir = Scratch::new();
-    let (remote, path) = (dir.remote("remote"), dir.path("fifo"));
+    let path = dir.path("fifo");
     fs::write(dir.path("remote"), "content").unwrap();
     let made = straumr_test_support::require_peer("mkfifo")
         .arg(&path)
         .status()
         .unwrap();
     assert!(made.success());
-    let mut both_ends = None;
-    with_blocking_threads(2).block_on(async {
-        let unblock = Unblock(path.clone(), &mut both_ends);
-        let clock = HandClock::new();
-        let mut sftp = on_hand(&clock).await;
-        let options = DownloadOptions::default();
-        let mut checkpoint = DownloadCheckpoint::default();
-        let mut hanging = connect().await;
-        let mut download =
-            Box::pin(hanging.download_file(&remote, &path, &options, &mut checkpoint));
-        // Without a reader the FIFO does not open.
-        let begun = Instant::now();
-        while !is_busy(&path).await {
-            let polled = std::future::poll_fn(|cx| Poll::Ready(download.as_mut().poll(cx))).await;
-            assert!(polled.is_pending(), "{polled:?}");
-            assert!(begun.elapsed() < Duration::from_secs(20), "never opened");
-            // Let the runtime and the server move.
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        // It is kept: without it a step that has only just begun does nothing.
-        for _ in 0..3 {
-            let mut checkpoint = DownloadCheckpoint::default();
-            let again = sftp.download_file(&remote, &path, &options, &mut checkpoint);
-            drop(stuck(&clock, again, || true).await);
-        }
-        let (upload, mut checkpoint) = (UploadOptions::default(), UploadCheckpoint::default());
-        let up = sftp.upload_file(&path, dir.remote("up"), &upload, &mut checkpoint);
-        drop(stuck(&clock, up, || true).await);
-        // There is a thread left for another file.
-        let mut checkpoint = DownloadCheckpoint::default();
-        let other = sftp.download_file(&remote, dir.path("other"), &options, &mut checkpoint);
-        let other = tokio::time::timeout(Duration::from_secs(20), other).await;
-        assert_eq!(other.expect("no thread left").unwrap(), 7);
-        assert!(is_busy(&path).await);
-
-        drop(download);
-        drop(unblock);
-        local_file_at_rest(&path).await.unwrap();
+    run(async {
+        let mut sftp = connect().await;
+        let upload = sftp
+            .upload_file(
+                &path,
+                dir.remote("up"),
+                &UploadOptions::default(),
+                &mut UploadCheckpoint::default(),
+            )
+            .await;
+        assert!(matches!(upload, Err(Error::LocalFile { .. })));
+        assert!(!dir.path("up").exists());
+        let download = sftp
+            .download_file(
+                dir.remote("remote"),
+                &path,
+                &DownloadOptions::default(),
+                &mut DownloadCheckpoint::default(),
+            )
+            .await;
+        assert!(matches!(download, Err(Error::LocalFile { .. })));
     });
-    drop(both_ends);
 }
 
 /// The step that was dropped still has no thread, and the one that opens the file

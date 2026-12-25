@@ -637,7 +637,7 @@ mod tests {
             (CurveId::P384, oid::ECDSA_WITH_SHA384),
             (CurveId::P521, oid::ECDSA_WITH_SHA512),
         ] {
-            let mut rng = HmacDrbg::<Sha256>::new(b"spki-ec", b"n", &[]);
+            let mut rng = HmacDrbg::<Sha256>::fixed(b"spki-ec", b"n", &[]);
             let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let any = AnyPublicKey::Ecdsa(sk.public_key());
 
@@ -855,7 +855,7 @@ mod tests {
     #[test]
     fn rsa_pss_key_dispatches_only_to_matching_pss_entries() {
         let sk = rsa_test_key_a();
-        let mut rng = HmacDrbg::<Sha256>::new(b"spki-pss-dispatch", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"spki-pss-dispatch", b"n", &[]);
         let pss256 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&sk, b"hi", &mut rng)
             .unwrap();

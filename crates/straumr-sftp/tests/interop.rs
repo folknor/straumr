@@ -15,7 +15,7 @@ use straumr_sftp::{
     Attrs, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp, Times,
     UploadCheckpoint, UploadMode, UploadOptions,
 };
-use straumr_sftp::{Mode, OpenOptions, Owner, PathPair, SymlinkTarget};
+use straumr_sftp::{Extension, Mode, OpenOptions, Owner, PathPair, SymlinkTarget};
 
 fn connect() -> Sftp {
     Sftp::from_command(sftp_server(), quick()).unwrap()
@@ -25,9 +25,15 @@ fn connect() -> Sftp {
 fn the_server_offers_what_we_use() {
     let sftp = connect();
     assert!(sftp.limits().read.is_some_and(|n| n >= 32 * 1024));
-    for name in ["posix-rename", "fsync", "statvfs", "hardlink", "limits"] {
-        let full = format!("{name}@openssh.com");
-        assert!(sftp.extensions().get(full.as_bytes()).is_some(), "{name}");
+    for extension in [
+        Extension::POSIX_RENAME,
+        Extension::FSYNC,
+        Extension::STATVFS,
+        Extension::HARDLINK,
+        Extension::LIMITS,
+    ] {
+        let name = extension.name;
+        assert!(sftp.extensions().get(name.as_bytes()).is_some(), "{name}");
     }
     sftp.close().unwrap();
 }
@@ -414,6 +420,7 @@ fn transfers_resume_after_the_server_is_killed() {
     assert!(fs::read(dir.path("local")).unwrap() == content);
 
     let mut up = UploadCheckpoint::default();
+    #[expect(clippy::disallowed_methods, reason = "a regular file of this test")]
     let source = fs::File::open(dir.path("source")).unwrap();
     let options = UploadOptions::default();
     let error = sftp

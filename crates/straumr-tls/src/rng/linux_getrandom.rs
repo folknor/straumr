@@ -12,7 +12,9 @@
 //!   read-from-`/dev/urandom` VFS traversal per call.
 //!
 //! Architectures supported: x86_64, aarch64, armv7 (EABI, both ARM and Thumb
-//! instruction sets) and riscv64. On any other Linux arch [`try_getrandom`]
+//! instruction sets) and riscv64. The arms of the `cfg_select!` below are the
+//! only list of them. On any other Linux arch [`getrandom_syscall`] answers
+//! `ENOSYS` without a call, as an old kernel does, so [`try_getrandom`]
 //! returns `Err(NotImplemented)` and the caller falls back to `/dev/urandom`.
 //! The 32-bit-pointer ABIs of the 64-bit architectures (x86_64 x32, aarch64
 //! ILP32) are deliberately treated as unsupported: there a `*mut u8`/`usize`
@@ -44,8 +46,9 @@
     clippy::cast_sign_loss,
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
-// The raw syscall `asm!` below needs `unsafe`. Under Miri none of it is
-// compiled: `try_getrandom` is the stub and the caller reads `/dev/urandom`.
+
+const ENOSYS: i32 = 38;
+const EINTR: i32 = 4;
 
 /// Reasons [`try_getrandom`] can fail. The caller (in `super::OsRng`)
 /// distinguishes between `NotImplemented` (definitely fall back to
@@ -59,20 +62,6 @@ pub(super) enum Error {
     NotImplemented,
     /// Any other error (EFAULT, EAGAIN with GRND_NONBLOCK - we don't pass
     /// that flag - etc.). Treated as fatal by the caller.
-    // Constructed only by the real syscall path (supported arches, not
-    // Miri); the stub returns `NotImplemented` alone.
-    #[cfg_attr(
-        any(
-            miri,
-            not(any(
-                all(target_arch = "x86_64", target_pointer_width = "64"),
-                all(target_arch = "aarch64", target_pointer_width = "64"),
-                target_arch = "arm",
-                target_arch = "riscv64"
-            ))
-        ),
-        expect(dead_code, reason = "built only by the real syscall path")
-    )]
     Other(i32),
     /// The syscall reported success but returned an impossible byte count:
     /// 0 for a non-empty request, or more than was asked for. `getrandom(2)`
@@ -80,34 +69,12 @@ pub(super) enum Error {
     /// is treated as a kernel-level failure rather than retried - retrying
     /// a 0 would spin forever on a broken kernel/sandbox shim. Treated as
     /// fatal by the caller.
-    #[cfg_attr(
-        any(
-            miri,
-            not(any(
-                all(target_arch = "x86_64", target_pointer_width = "64"),
-                all(target_arch = "aarch64", target_pointer_width = "64"),
-                target_arch = "arm",
-                target_arch = "riscv64"
-            ))
-        ),
-        expect(dead_code, reason = "built only by the real syscall path")
-    )]
     BadCount,
 }
 
 /// Fills `buf` with kernel CSPRNG bytes via `getrandom(2)`. Loops on short
 /// reads (rare; only for `buf.len() > 256`) and on `EINTR`. Returns
 /// `Err(NotImplemented)` on `ENOSYS` so the caller can fall back.
-#[cfg(all(
-    target_os = "linux",
-    not(miri),
-    any(
-        all(target_arch = "x86_64", target_pointer_width = "64"),
-        all(target_arch = "aarch64", target_pointer_width = "64"),
-        target_arch = "arm",
-        target_arch = "riscv64"
-    )
-))]
 pub(super) fn try_getrandom(buf: &mut [u8]) -> Result<(), Error> {
     fill_with(buf, |ptr, len| {
         // SAFETY: `ptr`/`len` describe the unfilled tail of `buf`, a valid,
@@ -125,23 +92,10 @@ pub(super) fn try_getrandom(buf: &mut [u8]) -> Result<(), Error> {
 /// syscall so the error handling can be unit-tested without a kernel.
 /// `syscall(ptr, len)` must follow the `getrandom(2)` ABI: the number of
 /// bytes written, or `-errno`.
-#[cfg(all(
-    target_os = "linux",
-    not(miri),
-    any(
-        all(target_arch = "x86_64", target_pointer_width = "64"),
-        all(target_arch = "aarch64", target_pointer_width = "64"),
-        target_arch = "arm",
-        target_arch = "riscv64"
-    )
-))]
 fn fill_with(
     buf: &mut [u8],
     mut syscall: impl FnMut(*mut u8, usize) -> isize,
 ) -> Result<(), Error> {
-    const ENOSYS: i32 = 38;
-    const EINTR: i32 = 4;
-
     let mut filled = 0usize;
     while filled < buf.len() {
         let remaining = buf.len() - filled;
@@ -169,144 +123,135 @@ fn fill_with(
     Ok(())
 }
 
-/// Catch-all stub for Linux on unsupported architectures (e.g. mips64,
-/// powerpc64, s390x, and the 32-bit-pointer x32 / aarch64-ILP32 ABIs), and
-/// for **Miri**, which cannot execute the raw syscall
-/// `asm!`. Reports unimplemented so the caller falls back to `/dev/urandom`
-/// (which Miri supports under `-Zmiri-disable-isolation`).
-#[cfg(all(
-    target_os = "linux",
-    any(
-        miri,
-        not(any(
-            all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(target_arch = "aarch64", target_pointer_width = "64"),
-            target_arch = "arm",
-            target_arch = "riscv64"
-        ))
-    )
-))]
-pub(super) fn try_getrandom(_buf: &mut [u8]) -> Result<(), Error> {
-    Err(Error::NotImplemented)
-}
+// Each arm has the call of one architecture, and whether it is one, which the
+// tests ask.
+core::cfg_select! {
+    all(not(miri), target_arch = "x86_64", target_pointer_width = "64") => {
+        #[cfg(test)]
+        const DIRECT: bool = true;
 
-/// x86_64: `syscall` instruction, syscall number 318, args in rdi/rsi/rdx,
-/// return in rax. `syscall` clobbers rcx (return address) and r11 (rflags).
-#[cfg(all(
-    target_os = "linux",
-    not(miri),
-    target_arch = "x86_64",
-    target_pointer_width = "64"
-))]
-unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
-    let ret: isize;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 318isize => ret,
-            in("rdi") buf,
-            in("rsi") len,
-            in("rdx") flags as usize,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack, preserves_flags),
-        );
+        /// x86_64: `syscall` instruction, syscall number 318, args in rdi/rsi/rdx,
+        /// return in rax. `syscall` clobbers rcx (return address) and r11 (rflags).
+        unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
+            let ret: isize;
+            unsafe {
+                core::arch::asm!(
+                    "syscall",
+                    inlateout("rax") 318isize => ret,
+                    in("rdi") buf,
+                    in("rsi") len,
+                    in("rdx") flags as usize,
+                    lateout("rcx") _,
+                    lateout("r11") _,
+                    options(nostack, preserves_flags),
+                );
+            }
+            ret
+        }
     }
-    ret
-}
+    all(not(miri), target_arch = "aarch64", target_pointer_width = "64") => {
+        #[cfg(test)]
+        const DIRECT: bool = true;
 
-/// aarch64: `svc #0` instruction, syscall number 278 (asm-generic), args in
-/// x0/x1/x2, syscall number in x8, return in x0.
-#[cfg(all(
-    target_os = "linux",
-    not(miri),
-    target_arch = "aarch64",
-    target_pointer_width = "64"
-))]
-unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
-    let ret: isize;
-    unsafe {
-        core::arch::asm!(
-            "svc #0",
-            in("x8") 278isize,
-            inlateout("x0") buf as isize => ret,
-            in("x1") len,
-            in("x2") flags as usize,
-            options(nostack, preserves_flags),
-        );
+        /// aarch64: `svc #0` instruction, syscall number 278 (asm-generic), args in
+        /// x0/x1/x2, syscall number in x8, return in x0.
+        unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
+            let ret: isize;
+            unsafe {
+                core::arch::asm!(
+                    "svc #0",
+                    in("x8") 278isize,
+                    inlateout("x0") buf as isize => ret,
+                    in("x1") len,
+                    in("x2") flags as usize,
+                    options(nostack, preserves_flags),
+                );
+            }
+            ret
+        }
     }
-    ret
-}
+    all(not(miri), target_arch = "arm") => {
+        #[cfg(test)]
+        const DIRECT: bool = true;
 
-/// armv7 (32-bit EABI): `svc #0`, syscall number 384, args in r0/r1/r2,
-/// syscall number in r7, return in r0.
-///
-/// `r7` is the ARM/Thumb frame pointer and LLVM reserves it, so it cannot be
-/// named as an `asm!` operand - `in("r7")` is rejected outright with *"the
-/// frame pointer (r7) cannot be used as an operand for inline asm"*. The
-/// portable workaround (the same one `rustix`/`linux-raw-sys` use for this
-/// exact register) is to let the register allocator pick a scratch register,
-/// save `r7` into it, load the syscall number, trap, and restore `r7` - all
-/// within one `asm!` block so nothing observes the clobbered frame pointer.
-#[cfg(all(target_os = "linux", not(miri), target_arch = "arm"))]
-unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
-    let ret: isize;
-    unsafe {
-        core::arch::asm!(
-            "mov {tmp}, r7",
-            "mov r7, {nr}",
-            "svc #0",
-            "mov r7, {tmp}",
-            tmp = out(reg) _,
-            nr = in(reg) 384isize,
-            inlateout("r0") buf as isize => ret,
-            in("r1") len,
-            in("r2") flags as usize,
-            options(nostack, preserves_flags),
-        );
+        /// armv7 (32-bit EABI): `svc #0`, syscall number 384, args in r0/r1/r2,
+        /// syscall number in r7, return in r0.
+        ///
+        /// `r7` is the ARM/Thumb frame pointer and LLVM reserves it, so it cannot be
+        /// named as an `asm!` operand - `in("r7")` is rejected outright with *"the
+        /// frame pointer (r7) cannot be used as an operand for inline asm"*. The
+        /// portable workaround (the same one `rustix`/`linux-raw-sys` use for this
+        /// exact register) is to let the register allocator pick a scratch register,
+        /// save `r7` into it, load the syscall number, trap, and restore `r7` - all
+        /// within one `asm!` block so nothing observes the clobbered frame pointer.
+        unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
+            let ret: isize;
+            unsafe {
+                core::arch::asm!(
+                    "mov {tmp}, r7",
+                    "mov r7, {nr}",
+                    "svc #0",
+                    "mov r7, {tmp}",
+                    tmp = out(reg) _,
+                    nr = in(reg) 384isize,
+                    inlateout("r0") buf as isize => ret,
+                    in("r1") len,
+                    in("r2") flags as usize,
+                    options(nostack, preserves_flags),
+                );
+            }
+            ret
+        }
     }
-    ret
-}
+    all(not(miri), target_arch = "riscv64") => {
+        #[cfg(test)]
+        const DIRECT: bool = true;
 
-/// riscv64: `ecall` instruction, syscall number 278 (asm-generic), args in
-/// a0/a1/a2, syscall number in a7, return in a0.
-#[cfg(all(target_os = "linux", not(miri), target_arch = "riscv64"))]
-unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
-    let ret: isize;
-    unsafe {
-        core::arch::asm!(
-            "ecall",
-            in("a7") 278isize,
-            inlateout("a0") buf as isize => ret,
-            in("a1") len,
-            in("a2") flags as usize,
-            options(nostack, preserves_flags),
-        );
+        /// riscv64: `ecall` instruction, syscall number 278 (asm-generic), args in
+        /// a0/a1/a2, syscall number in a7, return in a0.
+        unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
+            let ret: isize;
+            unsafe {
+                core::arch::asm!(
+                    "ecall",
+                    in("a7") 278isize,
+                    inlateout("a0") buf as isize => ret,
+                    in("a1") len,
+                    in("a2") flags as usize,
+                    options(nostack, preserves_flags),
+                );
+            }
+            ret
+        }
     }
-    ret
+    _ => {
+        #[cfg(test)]
+        const DIRECT: bool = false;
+
+        /// Every other architecture (e.g. mips64, powerpc64, s390x, and the
+        /// 32-bit-pointer x32 / aarch64-ILP32 ABIs), and **Miri**, which cannot
+        /// run `asm!` but can read `/dev/urandom` under
+        /// `-Zmiri-disable-isolation`. The buffer is not touched.
+        unsafe fn getrandom_syscall(_buf: *mut u8, _len: usize, _flags: u32) -> isize {
+            -(ENOSYS as isize)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    // Every test below is gated to the architectures with a raw-syscall path;
-    // on the others (e.g. i686) nothing uses the import.
-    #[allow(unused_imports)]
     use super::*;
 
-    /// On the test runner (any supported Linux arch), `getrandom(2)` should
-    /// succeed and fill the buffer with apparently-random bytes. On an
-    /// unsupported arch the function returns `NotImplemented` and the test
-    /// is a no-op.
-    #[cfg(all(target_os = "linux", not(miri), // exercises the raw syscall asm, which Miri cannot execute
-        any(
-            all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(target_arch = "aarch64", target_pointer_width = "64"),
-            target_arch = "arm",
-            target_arch = "riscv64",
-        )))]
+    /// Where the call is made directly, `getrandom(2)` should succeed and fill
+    /// the buffer with apparently-random bytes. Elsewhere it is reported as
+    /// missing.
     #[test]
     fn fills_a_small_buffer() {
         let mut buf = [0u8; 32];
+        if !DIRECT {
+            assert_eq!(try_getrandom(&mut buf), Err(Error::NotImplemented));
+            return;
+        }
         try_getrandom(&mut buf).expect("getrandom should succeed on a supported Linux arch");
         // Vanishingly unlikely to be all-zero from a 256-bit kernel read.
         assert!(buf.iter().any(|&b| b != 0));
@@ -315,15 +260,11 @@ mod tests {
     /// Exercise the short-read loop with a length over the kernel's
     /// no-short-read bound (256 bytes per current Linux). The function
     /// should still return a fully-filled buffer.
-    #[cfg(all(target_os = "linux", not(miri), // exercises the raw syscall asm, which Miri cannot execute
-        any(
-            all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(target_arch = "aarch64", target_pointer_width = "64"),
-            target_arch = "arm",
-            target_arch = "riscv64",
-        )))]
     #[test]
     fn fills_a_large_buffer() {
+        if !DIRECT {
+            return;
+        }
         // Box the buffer to avoid a 4 KiB stack frame.
         let mut buf: alloc::boxed::Box<[u8; 4096]> = alloc::boxed::Box::new([0u8; 4096]);
         try_getrandom(&mut buf[..]).expect("getrandom should succeed");
@@ -338,16 +279,6 @@ mod tests {
     /// Regression for the retry loop: a syscall that returns 0 for a
     /// non-empty request used to be added to `filled` (no progress) and
     /// retried forever. It must fail closed instead.
-    #[cfg(all(
-        target_os = "linux",
-        not(miri),
-        any(
-            all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(target_arch = "aarch64", target_pointer_width = "64"),
-            target_arch = "arm",
-            target_arch = "riscv64"
-        )
-    ))]
     #[test]
     fn zero_return_fails_closed_instead_of_spinning() {
         let mut buf = [0u8; 32];
@@ -368,16 +299,6 @@ mod tests {
     /// The loop still handles the documented cases: EINTR is retried, short
     /// reads are resumed at the right offset, ENOSYS maps to
     /// `NotImplemented`, and any other errno is `Other`.
-    #[cfg(all(
-        target_os = "linux",
-        not(miri),
-        any(
-            all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(target_arch = "aarch64", target_pointer_width = "64"),
-            target_arch = "arm",
-            target_arch = "riscv64"
-        )
-    ))]
     #[test]
     fn eintr_and_short_reads_are_resumed() {
         let mut buf = [0u8; 10];

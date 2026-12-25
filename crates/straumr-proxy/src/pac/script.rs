@@ -54,7 +54,7 @@ static DNS_LOOKUPS: async_lock::Semaphore = async_lock::Semaphore::new(limits::D
 static SCRIPT_WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(limits::SCRIPT_WORKERS);
 // So does a read of a file that does not end.
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::FILE_READERS);
+static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::SCRIPT_READERS);
 
 #[derive(Clone)]
 struct Runtime {

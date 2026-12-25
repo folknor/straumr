@@ -171,7 +171,7 @@ impl Config {
         let invalid =
             |setting| Error::with_source(ErrorKind::Invalid, InvalidSetting::new(setting));
         let limits = &self.limits;
-        let windows = 65_535..=h2::frame::MAX_WINDOW;
+        let windows = h2::frame::INITIAL_WINDOW_SIZE..=h2::frame::MAX_WINDOW;
         let pings = self
             .ping_interval
             .is_some_and(|interval| straumr_time::limit(interval.get()).is_some());

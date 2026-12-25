@@ -94,12 +94,12 @@ impl ParameterSet {
 
     /// Raw public key size in bytes.
     pub const fn public_key_len(self) -> usize {
-        32 + self.params().k * 320
+        32 + self.params().k * T1_BYTES
     }
     /// Expanded private key size in bytes.
     pub const fn expanded_key_len(self) -> usize {
         let p = self.params();
-        128 + (p.l + p.k) * p.noise_bytes() + p.k * 416
+        128 + (p.l + p.k) * p.noise_bytes() + p.k * T0_BYTES
     }
     /// Exact signature size in bytes.
     pub const fn signature_len(self) -> usize {
@@ -108,18 +108,30 @@ impl ParameterSet {
     }
 }
 
+const T1_BYTES: usize = 320;
+const T0_BYTES: usize = 416;
+const NOISE_ETA2_BYTES: usize = 96;
+const NOISE_ETA4_BYTES: usize = 128;
+const W1_MAX_BYTES: usize = 192;
+const W1_4BIT_BYTES: usize = 128;
+const Z_MAX_BYTES: usize = ParameterSet::MlDsa87.params().z_bytes();
+
 impl Params {
     const fn noise_bytes(self) -> usize {
-        if self.eta == 2 { 96 } else { 128 }
+        if self.eta == 2 {
+            NOISE_ETA2_BYTES
+        } else {
+            NOISE_ETA4_BYTES
+        }
     }
     const fn z_bytes(self) -> usize {
         32 * self.z_bits
     }
     fn w_bytes(self) -> usize {
         if self.gamma2 == (Q - 1) / 88 {
-            192
+            W1_MAX_BYTES
         } else {
-            128
+            W1_4BIT_BYTES
         }
     }
     fn gamma1(self) -> i32 {
@@ -166,11 +178,20 @@ fn hash(parts: &[&[u8]]) -> [u8; 64] {
 }
 
 /// A verification key. Retaining one never retains private key material.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PublicKey {
     set: ParameterSet,
     bytes: Arc<[u8]>,
     tr: [u8; 64],
+}
+
+impl core::fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PublicKey")
+            .field("set", &self.set)
+            .field("tr_prefix", &&self.tr[..8])
+            .finish()
+    }
 }
 
 impl PublicKey {
@@ -323,8 +344,8 @@ impl PrivateKey {
                 let t = canonical(low.0[j] + noise[p.l + i].0[j]);
                 (high.0[j], low.0[j]) = power2round(t);
             }
-            high.pack(&mut pk[32 + i * 320..][..320], None);
-            low.pack(&mut packed_low[i * 416..][..416], Some(4096));
+            high.pack(&mut pk[32 + i * T1_BYTES..][..T1_BYTES], None);
+            low.pack(&mut packed_low[i * T0_BYTES..][..T0_BYTES], Some(4096));
             t0[i].transform(&low);
         }
         let public = PublicKey::from_bytes(set, &pk).expect("exact public key size");

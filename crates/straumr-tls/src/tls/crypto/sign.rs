@@ -342,12 +342,15 @@ pub(crate) fn sign_client_certificate_verify(
     seed: Option<SigningSeed>,
     version: crate::tls::ProtocolVersion,
 ) -> Result<Vec<u8>, Error> {
-    let mut rng = seed.map(|seed| {
-        let mut context = b"TLS client CertificateVerify".to_vec();
-        context.extend_from_slice(&version.as_u16().to_be_bytes());
-        context.extend_from_slice(&scheme.0.to_be_bytes());
-        crate::rng::HmacDrbg::<Sha256>::new(&seed.0[..], &[], &context)
-    });
+    let mut rng = seed
+        .map(|seed| {
+            let mut context = b"TLS client CertificateVerify".to_vec();
+            context.extend_from_slice(&version.as_u16().to_be_bytes());
+            context.extend_from_slice(&scheme.0.to_be_bytes());
+            crate::rng::HmacDrbg::<Sha256>::new(&seed.0[..], &[], &context)
+        })
+        .transpose()
+        .map_err(Error::Entropy)?;
     key.sign(version, scheme, content, rng.as_mut())
 }
 
@@ -415,7 +418,7 @@ mod tests {
             BoxedUint::from_u64(65537),
         );
         let wrong = BoxedRsaPrivateKey::from_components(n, e, BoxedUint::from_u64(12345));
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"wrong", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"wrong", b"n", &[]);
         for (version, scheme) in [
             (TLS13, SignatureScheme::RSA_PSS_RSAE_SHA256),
             (TLS13, SignatureScheme::RSA_PSS_PSS_SHA384),
@@ -445,7 +448,7 @@ mod tests {
         use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::AnyPublicKey;
 
-        let mut rng = HmacDrbg::<Sha256>::new(b"cv-all-keys", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"cv-all-keys", b"nonce", &[]);
         let content = certificate_verify_content(true, &[0x5a; 32]);
 
         let rsa = crate::test_util::rsa_test_key_a();
@@ -605,7 +608,7 @@ mod tests {
         use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::PssRestriction;
 
-        let mut rng = HmacDrbg::<Sha256>::new(b"cv-pss-forms", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"cv-pss-forms", b"nonce", &[]);
         let content = certificate_verify_content(true, &[0x5a; 32]);
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
@@ -765,7 +768,7 @@ mod tests {
         .unwrap()
         .to_der()
         .to_vec();
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"leaf-form-ec", b"nonce", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"leaf-form-ec", b"nonce", &[]);
         let ec = crate::ec::BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let ec_leaf = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&ec),
@@ -1035,7 +1038,7 @@ mod tests {
             identity.schemes(ProtocolVersion::TLSv1_2, &policy),
             [SignatureScheme::RSA_PKCS1_SHA256]
         );
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"small-rsa", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"small-rsa", b"n", &[]);
         sign_rsa_tls12(&small, SignatureScheme::RSA_PKCS1_SHA256, b"x", &mut rng).unwrap();
         assert!(
             sign_rsa_tls12(&small, SignatureScheme::RSA_PSS_RSAE_SHA256, b"x", &mut rng).is_err()
@@ -1081,7 +1084,7 @@ mod tests {
         assert_eq!(choose(&[]), None);
 
         let key = AnyPublicKey::Rsa(rsa.public_key());
-        let mut rng = HmacDrbg::<Sha256>::new(b"tls12-pkcs1", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"tls12-pkcs1", b"nonce", &[]);
         let msg = b"client_random || server_random || ServerECDHParams";
         let policy = SignaturePolicy::modern();
         for scheme in [

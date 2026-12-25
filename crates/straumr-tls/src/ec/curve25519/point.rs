@@ -305,7 +305,7 @@ mod tests {
         out[7] = [0xff; 32];
         out[8] = [0x88; 32]; // every digit −8 or −7
         out[9] = [0x77; 32]; // every digit 7
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(seed, b"nonce", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(seed, b"nonce", &[]);
         for s in &mut out[10..] {
             rng.try_fill_bytes(s).unwrap();
         }
@@ -398,7 +398,7 @@ mod tests {
         check(&[0x80u8; 32]);
         check(&[0x88u8; 32]);
         check(&[0x78u8; 32]);
-        let mut rng = HmacDrbg::<Sha256>::new(b"radix16-signed", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"radix16-signed", b"nonce", &[]);
         for _ in 0..200 {
             let mut s = [0u8; 32];
             rng.try_fill_bytes(&mut s).unwrap();

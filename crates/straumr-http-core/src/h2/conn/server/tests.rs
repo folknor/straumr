@@ -20,7 +20,7 @@ struct Client {
 
 impl Client {
     fn new() -> Self {
-        let mut wire = PREFACE.to_vec();
+        let mut wire = crate::H2_PREFACE.to_vec();
         frame::settings_frame(&[], 16_384, &mut wire).unwrap();
         Self {
             enc: Encoder::new(4096),
@@ -492,7 +492,7 @@ fn test_preface_and_first_frame_rules() {
 
     let mut conn = ServerConn::new(Config::new());
     let mut c = Client::bare();
-    c.wire.extend_from_slice(PREFACE);
+    c.wire.extend_from_slice(crate::H2_PREFACE);
     c.frame(&Frame::Ping {
         ack: false,
         payload: [0; 8],
@@ -3354,7 +3354,7 @@ fn updates_for_a_body_can_all_come_after_it() {
     const BODY: u32 = 4 << 20;
     let mut wire = Client::new();
     wire.wire.clear();
-    wire.wire.extend_from_slice(PREFACE);
+    wire.wire.extend_from_slice(crate::H2_PREFACE);
     frame::settings_frame(
         &[(SettingId::INITIAL_WINDOW_SIZE, BODY)],
         16_384,

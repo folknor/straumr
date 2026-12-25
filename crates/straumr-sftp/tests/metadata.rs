@@ -1,41 +1,9 @@
-//! Crate-scoped checks for wire metadata shared by implementations and fixtures.
+//! Crate-scoped checks for constants with one owner. The names and codes on the
+//! wire are held to theirs by the `sftp-` text rules in `brokkr.toml`.
 
 use std::{fs, path::Path};
 
-#[test]
-fn wire_metadata_has_one_source() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for path in rust_files(&root.join("src")) {
-        if !path.ends_with("proto/extension.rs") {
-            let source = fs::read_to_string(&path).unwrap();
-            assert!(
-                !source.contains("@openssh.com"),
-                "extension spelling in {path:?}"
-            );
-        }
-    }
-
-    // The standalone wire harness deliberately spells out independent vectors.
-    for fixture in [
-        "alloc.rs",
-        "hostile.rs",
-        "openssh.rs",
-        "tokio.rs",
-        "interop.rs",
-        "common/mod.rs",
-    ] {
-        let source = fs::read_to_string(root.join("tests").join(fixture)).unwrap();
-        for argument in source.split(".message(").skip(1) {
-            assert!(
-                !argument
-                    .trim_start()
-                    .starts_with(|c: char| c.is_ascii_digit()),
-                "use proto::kinds in {fixture}"
-            );
-        }
-    }
-}
-
+/// Not a text rule, since the list of names is what `limits.rs` declares.
 #[test]
 fn resource_limit_constants_live_in_limits() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["sftp", "ssh", "sans-io", "tokio"]
 categories = ["network-programming", "filesystem"]
-exclude = ["/tests"]
+exclude = ["/tests", "/clippy.toml"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -37,10 +37,6 @@ tokio = { workspace = true, features = ["rt", "time", "process", "io-util", "mac
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }
-
-[[example]]
-name = "sftp_upload"
-required-features = []
 
 [lints]
 workspace = true

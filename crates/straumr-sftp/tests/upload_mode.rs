@@ -6,6 +6,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use common::{Seen, answering, attrs, handle, quick, remote, status};
+use straumr_sftp::Extension;
 use straumr_sftp::proto::StatusCode;
 use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSETSTAT, FSTAT, OPEN, REMOVE, RENAME, WRITE};
 use straumr_sftp::{
@@ -14,8 +15,8 @@ use straumr_sftp::{
 };
 
 const EXTENSIONS: &[(&str, &str)] = &[
-    ("posix-rename@openssh.com", "1"),
-    ("fsync@openssh.com", "1"),
+    (Extension::POSIX_RENAME.name, "1"),
+    (Extension::FSYNC.name, "1"),
 ];
 
 // With a special bit, which has to get through as well.
@@ -194,7 +195,7 @@ fn each_mode_asks_for_its_permissions_and_no_more() {
             exclusive,
             fsync: true,
         };
-        let finish = ["fsync@openssh.com", "close"];
+        let finish = [Extension::FSYNC.name, "close"];
 
         // A nonexclusive one that got nowhere starts over, and may create again.
         let open = format!("open 0x1a {created}");
@@ -225,7 +226,7 @@ fn each_mode_asks_for_its_permissions_and_no_more() {
         }
 
         let before = [&open, "write", "fstat"];
-        for (exclusive, rename) in [(false, "posix-rename@openssh.com"), (true, "rename")] {
+        for (exclusive, rename) in [(false, Extension::POSIX_RENAME.name), (true, "rename")] {
             let after = [finish[0], finish[1], rename];
             expect(&fresh, &options(exclusive), None, &before, &after);
         }
@@ -333,7 +334,7 @@ fn a_file_that_has_its_mode_can_still_fail_in_the_flush_the_close_or_the_answer(
         }
         assert_eq!(checkpoint.offset(), 1);
         drop(sftp.close());
-        let expected = [&done[..], &["fsync@openssh.com", "close"]].concat();
+        let expected = [&done[..], &[Extension::FSYNC.name, "close"]].concat();
         assert_eq!(server.asked(), expected);
     }
 
@@ -499,6 +500,7 @@ mod openssh {
                 .unwrap_err();
             assert!(matches!(error, Error::Local { .. }), "{error}");
             assert_eq!((checkpoint.offset(), mode_of(&dir, name)), (0, between));
+            #[expect(clippy::disallowed_methods, reason = "a regular file of this test")]
             let file = fs::OpenOptions::new().write(true).open(dir.path(name));
             let result = sftp.upload_with(&path, &b"x"[..], &options, &mut checkpoint);
             if file.is_ok() {
@@ -556,6 +558,7 @@ mod openssh {
                 assert_eq!(mode_of(&dir, &name), between, "{name}");
 
                 // Some users may write to any file.
+                #[expect(clippy::disallowed_methods, reason = "a regular file of this test")]
                 let writable = fs::OpenOptions::new()
                     .write(true)
                     .open(dir.path(&name))

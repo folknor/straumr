@@ -242,6 +242,12 @@ struct BasicParts<'a> {
     certs_inner: Option<&'a [u8]>,
 }
 
+const MIN_RESPONSE_NONCE: usize = 1;
+const MIN_REQUEST_NONCE: usize = 32;
+const MAX_NONCE: usize = 128;
+// Only the requester minimum lies in the mandatory responder acceptance band.
+const RANDOM_NONCE_LEN: usize = MIN_REQUEST_NONCE;
+
 /// Why a response could not establish certificate status. A verified
 /// revoked or unknown status is an [`OcspCertStatus`], not a check error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +258,8 @@ pub enum OcspCheckError {
     /// answer.
     Unsuccessful(OcspResponseStatus),
     SignaturePolicy,
+    /// The signature verification budget ran out.
+    SignatureLimit,
     InvalidSignature,
     /// The response names a signer that is neither the issuer nor among the
     /// certificates it came with.
@@ -286,6 +294,7 @@ impl core::fmt::Display for OcspCheckError {
                 write!(f, "the OCSP responder gave no status ({status:?})")
             }
             Self::SignaturePolicy => f.write_str("OCSP signature outside policy"),
+            Self::SignatureLimit => f.write_str("OCSP signature verification limit exceeded"),
             Self::InvalidSignature => f.write_str("invalid OCSP response signature"),
             Self::ResponderId => {
                 f.write_str("nobody known has the name the OCSP response gives its signer")
@@ -440,8 +449,7 @@ impl OcspResponse {
     /// Returns the inner BasicOCSPResponse DER, or `None` if
     /// `responseStatus` is non-Successful or `responseBytes` is absent.
     fn basic_response_der(&self) -> Result<Option<&[u8]>, Error> {
-        let mut outer = Reader::new(&self.der);
-        let mut seq = outer.read_sequence()?;
+        let mut seq = Reader::only_sequence(&self.der)?;
         let status = seq.read_enumerated()?;
         if status != 0 {
             // Successful (= 0) is the only status that carries responseBytes.
@@ -473,8 +481,7 @@ impl OcspResponse {
     /// verification + certs extraction.
     fn basic_parts(&self) -> Result<BasicParts<'_>, Error> {
         let basic = self.basic_response_der()?.ok_or(Error::Malformed)?;
-        let mut outer = Reader::new(basic);
-        let mut bocsp = outer.read_sequence()?;
+        let mut bocsp = Reader::only_sequence(basic)?;
         let tbs = bocsp.read_element()?;
         // There is no RFC 6960 §4 mandate that the algorithm identifier
         // match anything inside `tbsResponseData` (unlike RFC 5280
@@ -684,7 +691,7 @@ impl OcspResponse {
     /// §4.4.1) carried in `ResponseData.responseExtensions`, if present. The
     /// returned bytes are the inner nonce - the OCTET STRING content nested
     /// inside the extension's `extnValue` OCTET STRING, matching the encoding
-    /// emitted by [`OcspResponseBuilder::nonce`] and by RFC 8954-conformant
+    /// emitted by [`OcspResponseBuilder::nonce`] and by RFC 9654-conformant
     /// CAs (OpenSSL, Let's Encrypt, ...).
     ///
     /// A response with no nonce extension returns `Ok(None)`. Callers that
@@ -709,7 +716,7 @@ impl OcspResponse {
             super::read_default_false_boolean(&mut ext)?;
             let value = ext.read_octet_string()?;
             if id.as_slice() == oid::ID_PKIX_OCSP_NONCE {
-                // RFC 8954 §2.1: the extnValue OCTET STRING wraps an inner
+                // RFC 9654 §2.1: the extnValue OCTET STRING wraps an inner
                 // DER OCTET STRING that holds the actual nonce bytes. Parse
                 // the inner OCTET STRING; reject any other shape so a
                 // responder cannot smuggle arbitrary DER through the nonce
@@ -1165,11 +1172,11 @@ impl OcspResponseBuilder {
 
     /// Echoes the client-supplied `nonce` back to the client via the
     /// `id-pkix-ocsp-nonce` extension in `ResponseData.responseExtensions`
-    /// (RFC 6960 §4.4.1, RFC 8954 §2.1). `nonce` is the raw nonce body - the
+    /// (RFC 6960 §4.4.1, RFC 9654 §2.1). `nonce` is the raw nonce body - the
     /// builder wraps it in the required inner-OCTET-STRING / outer-extnValue
     /// shape.
     ///
-    /// Per RFC 8954 §2.1 the nonce body must be 1-32 octets; anything else is
+    /// Per RFC 9654 §2.1 the nonce body must be 1-128 octets; anything else is
     /// rejected at sign time.
     pub fn nonce(mut self, nonce: &[u8]) -> Self {
         self.nonce = Some(nonce.to_vec());
@@ -1286,9 +1293,9 @@ impl OcspResponseBuilder {
         td.extend_from_slice(&produced_at.to_generalized_time()?);
         td.extend_from_slice(&responses);
         if let Some(nonce_bytes) = &self.nonce {
-            // RFC 8954 §2.1: nonce body is 1-32 octets; the extnValue OCTET
+            // RFC 9654 §2.1: nonce body is 1-128 octets; the extnValue OCTET
             // STRING wraps an inner OCTET STRING that carries the nonce.
-            if nonce_bytes.is_empty() || nonce_bytes.len() > 32 {
+            if !(MIN_RESPONSE_NONCE..=MAX_NONCE).contains(&nonce_bytes.len()) {
                 return Err(Error::Malformed);
             }
             let inner = encode_octet_string(nonce_bytes);
@@ -1428,7 +1435,7 @@ impl OcspRequestBuilder {
     }
 
     /// Embeds `nonce` verbatim as the `id-pkix-ocsp-nonce` extension
-    /// (RFC 6960 §4.4.1, RFC 8954 §2.1). The nonce body must be 1-32 octets;
+    /// (RFC 6960 §4.4.1, RFC 9654 §2.1). The nonce body must be 32-128 octets;
     /// other lengths are rejected at build time.
     ///
     /// The same nonce is later passed to
@@ -1440,10 +1447,10 @@ impl OcspRequestBuilder {
         self
     }
 
-    /// Generates a 16-byte nonce from `rng`. A failed draw returns
+    /// Generates a 32-byte nonce from `rng`. A failed draw returns
     /// [`Error::Entropy`] and discards any partially written bytes.
     pub fn random_nonce<R: RngCore + CryptoRng>(mut self, rng: &mut R) -> Result<Self, Error> {
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; RANDOM_NONCE_LEN];
         rng.try_fill_bytes(&mut buf).map_err(Error::Entropy)?;
         self.nonce = Some(buf.to_vec());
         Ok(self)
@@ -1477,7 +1484,7 @@ impl OcspRequestBuilder {
         let mut tbs = Vec::new();
         tbs.extend_from_slice(&request_list);
         if let Some(nonce_bytes) = &self.nonce {
-            if nonce_bytes.is_empty() || nonce_bytes.len() > 32 {
+            if !(MIN_REQUEST_NONCE..=MAX_NONCE).contains(&nonce_bytes.len()) {
                 return Err(Error::Malformed);
             }
             let inner = encode_octet_string(nonce_bytes);
@@ -2728,7 +2735,7 @@ mod tests {
     #[test]
     fn request_builder_round_trips_nonce() {
         let (issuer, leaf, _) = issuer_and_leaf();
-        let nonce = b"req-nonce-1234567890";
+        let nonce = &[0x42; 128];
         let req = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
             .nonce(nonce)
@@ -2751,7 +2758,7 @@ mod tests {
         let id = parse_oid(ext.read_oid().unwrap()).unwrap();
         assert_eq!(id.as_slice(), oid::ID_PKIX_OCSP_NONCE);
         let value = ext.read_octet_string().unwrap();
-        // RFC 8954 §2.1: extnValue OCTET STRING wraps an inner OCTET STRING.
+        // RFC 9654 §2.1: extnValue OCTET STRING wraps an inner OCTET STRING.
         let mut nr = Reader::new(value);
         let inner = nr.read_octet_string().unwrap();
         assert_eq!(inner, nonce);
@@ -2760,8 +2767,8 @@ mod tests {
     #[test]
     fn request_builder_rejects_oversize_nonce() {
         let (issuer, leaf, _) = issuer_and_leaf();
-        // RFC 8954 §2.1 caps the nonce at 32 octets.
-        let too_long = [0u8; 33];
+        // RFC 9654 §2.1 caps the nonce at 128 octets.
+        let too_long = [0u8; 129];
         let r = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
             .nonce(&too_long)
@@ -2770,11 +2777,11 @@ mod tests {
     }
 
     #[test]
-    fn request_builder_rejects_empty_nonce() {
+    fn request_builder_rejects_short_nonce() {
         let (issuer, leaf, _) = issuer_and_leaf();
         let r = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
-            .nonce(&[])
+            .nonce(&[0; 31])
             .build();
         assert!(matches!(r, Err(Error::Malformed)));
     }
@@ -2783,7 +2790,7 @@ mod tests {
     fn response_builder_rejects_oversize_nonce() {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let signer = CertSigner::Rsa(&issuer_key);
-        let too_long = [0u8; 33];
+        let too_long = [0u8; 129];
         let r = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
             .nonce(&too_long)
@@ -2794,7 +2801,7 @@ mod tests {
     #[test]
     fn random_nonce_is_present_and_correct_length() {
         let (issuer, leaf, _) = issuer_and_leaf();
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"ocsp-nonce", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"ocsp-nonce", b"n", &[]);
         let req = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
             .random_nonce(&mut rng)
@@ -2802,7 +2809,7 @@ mod tests {
             .build()
             .unwrap();
         let n = req.nonce().unwrap();
-        assert_eq!(n.len(), 16);
+        assert_eq!(n.len(), 32);
     }
 
     #[test]

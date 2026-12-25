@@ -12,8 +12,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use common::{attrs, data, handle, quick, remote, scripted_async, scripted_async_with, status};
+use straumr_sftp::Extension;
 use straumr_sftp::proto::StatusCode;
-use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSTAT, MKDIR, OPEN, READ, REMOVE, STAT, WRITE};
+use straumr_sftp::proto::kinds::{
+    ATTRS, CLOSE, EXTENDED, EXTENDED_REPLY, FSTAT, MKDIR, OPEN, READ, REMOVE, STAT, WRITE,
+};
 use straumr_sftp::session::{Session, calls};
 use straumr_sftp::tokio::Sftp;
 use straumr_sftp::{
@@ -25,9 +28,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
 const EXTENSIONS: &[(&str, &str)] = &[
-    ("posix-rename@openssh.com", "1"),
-    ("hardlink@openssh.com", "1"),
-    ("fsync@openssh.com", "1"),
+    (Extension::POSIX_RENAME.name, "1"),
+    (Extension::HARDLINK.name, "1"),
+    (Extension::FSYNC.name, "1"),
 ];
 
 /// A message of no bytes, which ends every session.
@@ -1186,12 +1189,12 @@ fn a_session_that_ends_with_its_first_answer_is_not_connected() {
         tokio::spawn(async move {
             let mut init = [0; 9];
             server.read_exact(&mut init).await.unwrap();
-            let version = common::version(&[("limits@openssh.com", "1")]);
+            let version = common::version(&[(Extension::LIMITS.name, "1")]);
             server.write_all(&version).await.unwrap();
             let mut request = [0; 9];
             server.read_exact(&mut request).await.unwrap();
             let limits = common::fields().u32(0).u64(0).u64(0).u64(0).u64(0);
-            let reply = [limits.message(201), BROKEN.to_vec()].concat();
+            let reply = [limits.message(EXTENDED_REPLY), BROKEN.to_vec()].concat();
             server.write_all(&reply).await.unwrap();
             // The client hangs up.
             drop(server.read_to_end(&mut Vec::new()).await);
@@ -1230,7 +1233,7 @@ fn a_temporary_name_is_never_the_target() {
         let name = format!("/d/.straumr-{}.part", "0".repeat(32));
         let options = UploadOptions::default();
         let upload = sftp.upload_atomic(remote(&name), &b"x"[..], &options);
-        assert!(matches!(upload.await, Err(Error::InvalidPath(_))));
+        assert!(matches!(upload.await, Err(Error::TemporaryNameCollision)));
     });
 }
 
@@ -1876,8 +1879,8 @@ fn a_checkpoint_learns_from_an_incomplete_answer() {
             let only_size = common::fields().u32(r.id).u32(1).u64(3);
             let only_time = common::fields().u32(r.id).u32(8).u32(0).u32(7);
             let answer = match stats {
-                1 => only_size.message(105),
-                2 => only_time.message(105),
+                1 => only_size.message(ATTRS),
+                2 => only_time.message(ATTRS),
                 _ => attrs(r.id, 3, 8),
             };
             async move {

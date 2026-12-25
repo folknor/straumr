@@ -93,8 +93,8 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | `Dialer::with_keepalive` (`dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
 | `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
-| `Keepalive::with_close_timeout` | 5 s | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
-| `Keepalive::with_message_timeout` | 60 s | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). |
+| `Keepalive::with_close_timeout` | 5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`) | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
+| `Keepalive::with_message_timeout` | 60 s (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`) | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). Raise it along with `Limits::with_max_message`. |
 
 `Dialer::with_timeout` covers only the opening handshake; for raw blocking
 streams, `blocking::accept_until` and `blocking::connect_until` take an opening
@@ -118,7 +118,7 @@ streams, `blocking::accept_until` and `blocking::connect_until` take an opening
 | `ProxyConnector::with_down_ttl` | 300 s | How long an unreachable proxy is demoted behind other routes. |
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
-| `ResolverBuilder::pac_timeout` | 3 s | Time to fetch or evaluate a PAC/route lookup. |
+| `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
 | `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. |
 | `PacTuning` (`pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s, `script_ttl` 300 s, `failure_ttl` 30 s | Timeouts and cache lifetimes for the portable PAC engine; any field may be `Duration::MAX`. |
 

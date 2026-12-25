@@ -72,7 +72,7 @@ pub(crate) fn read_record_with_max(
 /// Compatibility range before receiving a TLS 1.2 ServerHello.
 /// ClientHello records have a separate rule in RFC 5246 Appendix E.1.
 pub(crate) fn is_legal_record_version(version: u16) -> bool {
-    matches!(version, 0x0301..=0x0303)
+    (0x0301..=ProtocolVersion::TLSv1_2.as_u16()).contains(&version)
 }
 
 /// Writes a record (header + `fragment`) to `out`.

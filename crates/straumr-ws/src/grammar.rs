@@ -122,11 +122,12 @@ pub(crate) struct Subprotocol(String);
 
 impl Subprotocol {
     pub(crate) fn list(tokens: &[&str]) -> Result<Vec<Self>, ConfigError> {
-        // budget: caller
+        // budget: caller: one entry per configured protocol
+        let mut seen = std::collections::HashSet::new();
         tokens
             .iter()
             .map(|&token| {
-                if !is_token(token.as_bytes()) {
+                if !is_token(token.as_bytes()) || !seen.insert(token) {
                     return Err(ConfigError::InvalidProtocol);
                 }
                 Ok(Self(token.to_owned()))

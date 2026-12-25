@@ -50,7 +50,7 @@ fn tls13_client_cfg() -> ClientConfig {
 /// The builder behind [`tls13_server_cfg`], for tests that add options of
 /// their own.
 fn tls13_server_builder() -> super::super::ServerConfigBuilder {
-    let mut rng = HmacDrbg::<Sha256>::new(b"tls13-conn-test", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"tls13-conn-test", b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
     let validity = Validity::new(
@@ -89,7 +89,7 @@ fn tls13_client_builder() -> super::super::ClientConfigBuilder {
 /// shape of the public profile): `Connection::server` builds the deferred
 /// `ServerSelector` engine. P-256 ECDSA self-signed leaf for `tls.example`.
 fn auto_server_cfg() -> ServerConfig {
-    let mut rng = HmacDrbg::<Sha256>::new(b"tls-auto-test", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"tls-auto-test", b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
     let validity = Validity::new(
@@ -179,7 +179,7 @@ fn auto_client_cfg() -> ClientConfig {
 
 /// A pinned TLS 1.2-only server configuration (ECDSA P-256 leaf for `tls.example`).
 fn tls12_server_cfg() -> ServerConfig {
-    let mut rng = HmacDrbg::<Sha256>::new(b"tls12-server-test", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"tls12-server-test", b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
     let validity = Validity::new(
@@ -212,7 +212,7 @@ fn tls12_server_cfg() -> ServerConfig {
 /// for external-signing tests. `cn` is used as both the subject CN and the
 /// single DNS SAN.
 fn ecdsa_identity(seed: &[u8], cn: &str) -> (BoxedEcdsaPrivateKey, Vec<u8>) {
-    let mut kg = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
+    let mut kg = HmacDrbg::<Sha256>::fixed(seed, b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
     let name = DistinguishedName::common_name(cn);
     let validity = Validity::new(

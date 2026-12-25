@@ -23,36 +23,6 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## TOOL-001 - The package and feature list is spelled four times, and one copy is not checked
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed.** `brokkr.toml` has the same 15 packages and the same features in the
-`[[check]]` entries `all` and `doctests` and in the lint sweeps `windows-all` and `macos-all`.
-The comment above `all` says "The workspace script verifies the inventory against Cargo manifests".
-`FULL_SWEEPS` in `scripts/check_workspace.py` is `("all", "windows-all", "macos-all")`: the
-`doctests` entry is not in it. The four copies are equal today. A new crate or feature
-fails the gate for three of them, and its doctests silently do not run in the fourth. That is
-what the comment on `doctests` promises to prevent ("fails the gate rather than CI").
-
-Fix: add `doctests` to `FULL_SWEEPS`. Better, stop maintaining four literals. brokkr
-has no `all_features` key together with `packages`, which is why the lists exist, so either
-generate the four blocks from the manifests into a file under `brokkr.d/` (the `include` mechanism is
-there already) with the script checking that the file is current, or ask for a named list in brokkr.
-
-Enforceable: yes, one word in the existing script. More generally the script should demand that
-every `[[check]]` or `[[lint_sweep]]` whose `packages` is the full set is in the checked group, so
-that a fifth copy is not forgotten the same way.
-
-*From `foundations`; paths relative to `crates/`.*
-*Lists of packages and features.*
-
-Every sweep in `brokkr.toml` (`all`, `doctests`, `windows-all`, `macos-all`) spells
-all packages and features again. The workspace check compares three of them with
-the manifests; `doctests` is not in `FULL_SWEEPS`, though its comment says "with
-the same build as 'all'". A feature added to three lists and forgotten in the
-fourth passes. One word in `scripts/check_workspace.py`.
-
 ## TOOL-002 - Which crates are members, and which are published, is decided in four ways
 
 *From `tooling`; paths relative to the repository.*
@@ -215,17 +185,6 @@ can share it, as `data.build` is shared.
 
 Enforceable: yes, as said.
 
-## TOOL-008 - The identity params, the build param and the bench preamble are copied six to fifteen times
-
-*From `tooling`; paths relative to the repository.*
-
-In `brokkr.d/benches-crypto.toml` the `root`, `leaf`, `key` and `identity` params are copied over three benches and
-the `build` override over six; every one of the fifteen benches repeats `target`, `profile`, `uses` and
-`rustflags`. The first two groups belong into `[bench_params.tls_identity]` and
-`[bench_params.crypto_build]`. The last cannot be shared, as brokkr has no defaults for benches: a
-duplication forced by the tool. The copies have diverged, see TOOL-013. Enforceable: by the shared set, since brokkr
-refuses two sets that declare one param.
-
 ## TOOL-009 - One list of limits in the bench configuration, another in the instrument
 
 *From `tooling`; paths relative to the repository.*
@@ -286,18 +245,6 @@ contract test. ML-KEM-1024 has existed in the library since then; either measure
 the switch. `--mask` of `ct-eq` is a third: `ct-eq.lua` says it changes nothing.
 
 Enforceable: no. Reading only.
-
-## TOOL-013 - The help of `build` for the crypto benches leaves out a build
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed.** `[data.build]` has `native`, `sandybridge` and `x86-64`, and the shared
-`[bench_params.build]` explains all three. The six crypto benches replace that param to change its default,
-and their copied help names two: "native: compile for this CPU; sandybridge: compile for the Sandy
-Bridge baseline". `benches/crypto/digest.lua` tells the reader to compare with `--build x86-64`, and
-`benches.toml` explains at length that the default build misleads on AMD hosts. So the option
-that matters is missing where one looks for it. The cause is that a bench's param replaces a shared one whole.
-Fix with TOOL-008.
 
 ## TOOL-014 - Nothing lists the checks that run only by hand
 

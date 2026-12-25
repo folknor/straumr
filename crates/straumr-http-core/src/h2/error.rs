@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::h2::frame::{FrameType, StreamId};
+use crate::h2::frame::{FrameType, SettingId, StreamId};
 
 /// An HTTP/2 error code, as carried by `RST_STREAM` and `GOAWAY` (RFC 9113
 /// section 7). Unknown codes are kept as they arrived: RFC 9113 says an
@@ -21,36 +21,40 @@ use crate::h2::frame::{FrameType, StreamId};
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ErrorCode(u32);
 
-impl ErrorCode {
-    /// Graceful shutdown, or no error.
-    pub const NO_ERROR: Self = Self(0x0);
-    /// An unspecific protocol error.
-    pub const PROTOCOL_ERROR: Self = Self(0x1);
-    /// An unexpected internal error.
-    pub const INTERNAL_ERROR: Self = Self(0x2);
-    /// The peer broke the flow-control protocol.
-    pub const FLOW_CONTROL_ERROR: Self = Self(0x3);
-    /// A `SETTINGS` frame was not acknowledged in time.
-    pub const SETTINGS_TIMEOUT: Self = Self(0x4);
-    /// A frame arrived after the stream was half-closed.
-    pub const STREAM_CLOSED: Self = Self(0x5);
-    /// A frame had an invalid size.
-    pub const FRAME_SIZE_ERROR: Self = Self(0x6);
-    /// The stream was refused before any application processing.
-    pub const REFUSED_STREAM: Self = Self(0x7);
-    /// The stream is no longer needed.
-    pub const CANCEL: Self = Self(0x8);
-    /// The field section compression context cannot be kept.
-    pub const COMPRESSION_ERROR: Self = Self(0x9);
-    /// The connection for a `CONNECT` request was reset or closed.
-    pub const CONNECT_ERROR: Self = Self(0xa);
-    /// The peer is generating excessive load.
-    pub const ENHANCE_YOUR_CALM: Self = Self(0xb);
-    /// The transport does not meet the minimum security requirements.
-    pub const INADEQUATE_SECURITY: Self = Self(0xc);
-    /// The peer must use HTTP/1.1 for this request.
-    pub const HTTP_1_1_REQUIRED: Self = Self(0xd);
+codepoints! {
+    ErrorCode {
+        /// Graceful shutdown, or no error.
+        NO_ERROR = 0x0,
+        /// An unspecific protocol error.
+        PROTOCOL_ERROR = 0x1,
+        /// An unexpected internal error.
+        INTERNAL_ERROR = 0x2,
+        /// The peer broke the flow-control protocol.
+        FLOW_CONTROL_ERROR = 0x3,
+        /// A `SETTINGS` frame was not acknowledged in time.
+        SETTINGS_TIMEOUT = 0x4,
+        /// A frame arrived after the stream was half-closed.
+        STREAM_CLOSED = 0x5,
+        /// A frame had an invalid size.
+        FRAME_SIZE_ERROR = 0x6,
+        /// The stream was refused before any application processing.
+        REFUSED_STREAM = 0x7,
+        /// The stream is no longer needed.
+        CANCEL = 0x8,
+        /// The field section compression context cannot be kept.
+        COMPRESSION_ERROR = 0x9,
+        /// The connection for a `CONNECT` request was reset or closed.
+        CONNECT_ERROR = 0xa,
+        /// The peer is generating excessive load.
+        ENHANCE_YOUR_CALM = 0xb,
+        /// The transport does not meet the minimum security requirements.
+        INADEQUATE_SECURITY = 0xc,
+        /// The peer must use HTTP/1.1 for this request.
+        HTTP_1_1_REQUIRED = 0xd,
+    }
+}
 
+impl ErrorCode {
     /// The code with this value.
     #[must_use]
     pub const fn new(value: u32) -> Self {
@@ -61,28 +65,6 @@ impl ErrorCode {
     #[must_use]
     pub const fn value(self) -> u32 {
         self.0
-    }
-
-    /// The code's name in RFC 9113, or `None` for a code it does not define.
-    #[must_use]
-    pub const fn name(self) -> Option<&'static str> {
-        Some(match self.0 {
-            0x0 => "NO_ERROR",
-            0x1 => "PROTOCOL_ERROR",
-            0x2 => "INTERNAL_ERROR",
-            0x3 => "FLOW_CONTROL_ERROR",
-            0x4 => "SETTINGS_TIMEOUT",
-            0x5 => "STREAM_CLOSED",
-            0x6 => "FRAME_SIZE_ERROR",
-            0x7 => "REFUSED_STREAM",
-            0x8 => "CANCEL",
-            0x9 => "COMPRESSION_ERROR",
-            0xa => "CONNECT_ERROR",
-            0xb => "ENHANCE_YOUR_CALM",
-            0xc => "INADEQUATE_SECURITY",
-            0xd => "HTTP_1_1_REQUIRED",
-            _ => return None,
-        })
     }
 }
 
@@ -163,7 +145,7 @@ pub enum FrameError {
     /// A `SETTINGS` parameter with a value outside its range.
     SettingValue {
         /// The parameter's identifier.
-        id: u16,
+        id: SettingId,
         /// The value it carried.
         value: u32,
     },
@@ -212,9 +194,11 @@ impl FrameError {
             Self::TooLarge { .. } | Self::BadLength { .. } => ErrorCode::FRAME_SIZE_ERROR,
             // An initial window over 2^31 - 1 is a flow-control error; every
             // other bad setting is a protocol error (RFC 9113 section 6.5.2).
-            Self::SettingValue { id: 0x4, .. } | Self::IncrementTooLarge { .. } => {
-                ErrorCode::FLOW_CONTROL_ERROR
+            Self::SettingValue {
+                id: SettingId::INITIAL_WINDOW_SIZE,
+                ..
             }
+            | Self::IncrementTooLarge { .. } => ErrorCode::FLOW_CONTROL_ERROR,
             Self::DefinedType { .. }
             | Self::NeedsStream { .. }
             | Self::NeedsConnection { .. }
@@ -245,7 +229,11 @@ impl fmt::Display for FrameError {
                 write!(f, "stream {} depends on itself", stream.value())
             }
             Self::SettingValue { id, value } => {
-                write!(f, "setting {id:#x} with the value {value} is out of range")
+                write!(
+                    f,
+                    "setting {:#x} with the value {value} is out of range",
+                    id.value()
+                )
             }
             Self::InvalidPushStreams { stream, promised } => {
                 let (stream, promised) = (stream.value(), promised.value());
@@ -281,11 +269,14 @@ mod tests {
     #[test]
     fn test_initial_window_setting_is_a_flow_control_error() {
         let e = FrameError::SettingValue {
-            id: 0x4,
+            id: SettingId::INITIAL_WINDOW_SIZE,
             value: 1 << 31,
         };
         assert_eq!(e.code(), ErrorCode::FLOW_CONTROL_ERROR);
-        let e = FrameError::SettingValue { id: 0x2, value: 2 };
+        let e = FrameError::SettingValue {
+            id: SettingId::ENABLE_PUSH,
+            value: 2,
+        };
         assert_eq!(e.code(), ErrorCode::PROTOCOL_ERROR);
     }
 }

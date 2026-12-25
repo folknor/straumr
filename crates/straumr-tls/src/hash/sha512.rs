@@ -249,9 +249,10 @@ enum X86Backend {
 #[inline]
 fn x86_backend(blocks: usize) -> X86Backend {
     use crate::cpu::{Avx, Avx2Bmi, Avx512VlBmi};
+    const AVX2_MIN_BLOCKS: usize = 2;
     if let Some(isa) = Avx512VlBmi::get() {
         X86Backend::Avx512(isa)
-    } else if blocks > 1
+    } else if blocks >= AVX2_MIN_BLOCKS
         && let Some(isa) = Avx2Bmi::get()
     {
         X86Backend::Avx2(isa)

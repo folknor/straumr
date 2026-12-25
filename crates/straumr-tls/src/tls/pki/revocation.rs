@@ -136,9 +136,7 @@ impl OcspResponse {
         let issuer_name = leaf.issuer_der()?;
         let mut left = VERIFY_LIMITS.signatures;
         let mut charge = || {
-            left = left
-                .checked_sub(1)
-                .ok_or(OcspCheckError::InvalidSignature)?;
+            left = left.checked_sub(1).ok_or(OcspCheckError::SignatureLimit)?;
             Ok(())
         };
         let mut signer = Err(OcspCheckError::ResponderId);
@@ -934,7 +932,7 @@ mod ocsp_tests {
         use crate::rng::HmacDrbg;
         let p = pki();
         let policy = SignaturePolicy::modern();
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ocsp-responder", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ocsp-responder", b"n", &[]);
         let responder_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let responder = Certificate::issue_with_extensions(
             &CertSigner::Rsa(&p.root_key),
@@ -1115,7 +1113,7 @@ mod ocsp_tests {
         use crate::x509::{CrlBuilder, Extension};
         let p = pki();
         let policy = SignaturePolicy::modern();
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ocsp-nocheck", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"ocsp-nocheck", b"n", &[]);
         let responder_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_name = DistinguishedName::common_name("Stapling Root");
         let responder = |serial: u64, nocheck: bool| {
@@ -1589,7 +1587,7 @@ mod tests {
             extension::{basic_constraints, extended_key_usage, key_usage},
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"crlsign-ku", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"crlsign-ku", b"n", &[]);
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1706,7 +1704,7 @@ mod tests {
             extension::{basic_constraints, extended_key_usage, key_usage},
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"crlsign-ok", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"crlsign-ok", b"n", &[]);
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1801,7 +1799,7 @@ mod tests {
             extension::{basic_constraints, extended_key_usage, key_usage},
         };
 
-        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"crl-budget", b"n", &[]);
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"crl-budget", b"n", &[]);
         let root_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let junk_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1937,7 +1935,7 @@ mod tests {
         use super::super::search::{IssuerKey, SignatureWork};
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::x509::{CertSigner, CrlBuilder};
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"crl-policy", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"crl-policy", b"n", &[]);
         let mut on = |curve| BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         let (p256, p384, p521) = (on(CurveId::P256), on(CurveId::P384), on(CurveId::P521));
         let rsa = rsa_test_key_a();

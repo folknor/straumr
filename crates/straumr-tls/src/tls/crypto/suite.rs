@@ -163,19 +163,7 @@ impl SupportedCipherSuite {
         if let Some(suite) = Self::from_codepoint(id) {
             return suite.name();
         }
-        match id {
-            0x000A => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
-            0x002F => "TLS_RSA_WITH_AES_128_CBC_SHA",
-            0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
-            0x003C => "TLS_RSA_WITH_AES_128_CBC_SHA256",
-            0x003D => "TLS_RSA_WITH_AES_256_CBC_SHA256",
-            0xC012 => "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
-            0xC013 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
-            0xC014 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
-            0xC027 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
-            0xC028 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256",
-            _ => "UNKNOWN",
-        }
+        CipherSuite(id).legacy_offer_name()
     }
 }
 

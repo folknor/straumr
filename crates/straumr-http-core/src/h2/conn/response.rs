@@ -232,7 +232,7 @@ mod tests {
             ],
             &mut block,
         );
-        let mut wire = frame::PREFACE.to_vec();
+        let mut wire = crate::H2_PREFACE.to_vec();
         frame::settings_frame(&[], 16_384, &mut wire).unwrap();
         let request = Frame::Headers {
             stream,

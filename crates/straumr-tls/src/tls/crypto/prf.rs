@@ -47,12 +47,39 @@ pub(crate) fn p_hash(hash: HashAlg, secret: &[u8], seed: &[u8], out: &mut [u8]) 
     with_suite_hash!(hash, |D| p_hash_impl::<D>(secret, seed, out));
 }
 
+/// Every handshake label also reserves its bytes against exporter use.
+#[derive(Clone, Copy)]
+pub(crate) struct Label(&'static [u8]);
+
+macro_rules! handshake_labels {
+    ($($name:ident = $bytes:literal),+ $(,)?) => {
+        impl Label {
+            $(pub(crate) const $name: Self = Self($bytes);)+
+            const RESERVED: &'static [&'static [u8]] = &[$(Self::$name.0,)+];
+        }
+    };
+}
+
+handshake_labels! {
+    CLIENT_FINISHED = b"client finished",
+    SERVER_FINISHED = b"server finished",
+    MASTER_SECRET = b"master secret",
+    EXTENDED_MASTER_SECRET = b"extended master secret",
+    KEY_EXPANSION = b"key expansion",
+}
+
+pub(crate) type VerifyData = [u8; 12];
+
+fn prf(hash: HashAlg, secret: &[u8], label: Label, seed: &[u8], out: &mut [u8]) {
+    prf_bytes(hash, secret, label.0, seed, out);
+}
+
 /// `PRF(secret, label, seed) = P_hash(secret, label || seed)` (RFC 5246 §5).
 ///
 /// `out.len()` bytes are written; callers size the buffer to what they need
 /// (48 bytes for the master secret, the key-block size for key expansion,
 /// 12 bytes for Finished verify_data).
-pub(crate) fn prf(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) {
+fn prf_bytes(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) {
     // The handshake uses short labels and at most two randoms as the seed.
     // Exporters can also have a caller-supplied label and context.
     let mut combined = alloc::vec::Vec::with_capacity(label.len() + seed.len());
@@ -79,7 +106,7 @@ pub(crate) fn master_secret(
     let mut seed = [0u8; 64];
     seed[..32].copy_from_slice(client_random);
     seed[32..].copy_from_slice(server_random);
-    MasterSecret::derive(|out| prf(hash, premaster, b"master secret", &seed, out))
+    MasterSecret::derive(|out| prf(hash, premaster, Label::MASTER_SECRET, &seed, out))
 }
 
 /// RFC 7627 §4 - Extended Master Secret derivation.
@@ -102,7 +129,7 @@ pub(crate) fn extended_master_secret(
         prf(
             hash,
             premaster,
-            b"extended master secret",
+            Label::EXTENDED_MASTER_SECRET,
             session_hash,
             out,
         );
@@ -130,7 +157,7 @@ pub(crate) fn key_block(
     let mut seed = [0u8; 64];
     seed[..32].copy_from_slice(server_random);
     seed[32..].copy_from_slice(client_random);
-    prf(hash, master, b"key expansion", &seed, out);
+    prf(hash, master, Label::KEY_EXPANSION, &seed, out);
 }
 
 /// Whether an application may export under `label` and `context`, or
@@ -138,14 +165,8 @@ pub(crate) fn key_block(
 /// secrets under labels that RFC 5705 §6 and RFC 7627 reserve for it, and a
 /// context has a `uint16` for its length (RFC 5705 §4).
 pub(crate) fn check_exporter(label: &[u8], context: Option<&[u8]>) -> Result<(), Error> {
-    const RESERVED: [&[u8]; 5] = [
-        b"client finished",
-        b"server finished",
-        b"master secret",
-        b"extended master secret",
-        b"key expansion",
-    ];
-    if RESERVED.contains(&label) || context.is_some_and(|c| c.len() > usize::from(u16::MAX)) {
+    if Label::RESERVED.contains(&label) || context.is_some_and(|c| c.len() > usize::from(u16::MAX))
+    {
         return Err(Error::IllegalParameter);
     }
     Ok(())
@@ -190,7 +211,7 @@ pub(crate) fn tls12_exporter(
         seed.extend_from_slice(&len.to_be_bytes());
         seed.extend_from_slice(c);
     }
-    prf(hash, master, label, &seed, out);
+    prf_bytes(hash, master, label, &seed, out);
 }
 
 /// Computes a TLS 1.2 Finished `verify_data` (RFC 5246 §7.4.9):
@@ -207,10 +228,10 @@ pub(crate) fn tls12_exporter(
 pub(crate) fn finished_verify_data(
     hash: HashAlg,
     master: &[u8; 48],
-    label: &[u8],
+    label: Label,
     transcript_hash: &[u8],
-) -> [u8; 12] {
-    let mut out = [0u8; 12];
+) -> VerifyData {
+    let mut out = VerifyData::default();
     prf(hash, master, label, transcript_hash, &mut out);
     out
 }
@@ -219,9 +240,9 @@ pub(crate) fn finished_verify_data(
 pub(crate) fn verify_finished(
     hash: HashAlg,
     master: &[u8; 48],
-    label: &[u8],
+    label: Label,
     transcript_hash: &[u8],
-    body: &[u8],
+    body: &VerifyData,
 ) -> Result<(), Error> {
     use crate::ct::ConstantTimeEq;
     let expected = finished_verify_data(hash, master, label, transcript_hash);
@@ -303,14 +324,14 @@ mod tests {
         for hash in [HashAlg::Sha256, HashAlg::Sha384] {
             let transcript = hash.hash(b"handshake");
             let th = transcript.as_slice();
-            let body = finished_verify_data(hash, &master, b"client finished", th);
+            let body = finished_verify_data(hash, &master, Label::CLIENT_FINISHED, th);
             assert_eq!(
-                verify_finished(hash, &master, b"client finished", th, &body),
+                verify_finished(hash, &master, Label::CLIENT_FINISHED, th, &body),
                 Ok(())
             );
             for (label, transcript) in [
-                (b"server finished", th),
-                (b"client finished", hash.hash(b"other").as_slice()),
+                (Label::SERVER_FINISHED, th),
+                (Label::CLIENT_FINISHED, hash.hash(b"other").as_slice()),
             ] {
                 assert_eq!(
                     verify_finished(hash, &master, label, transcript, &body),
@@ -325,25 +346,41 @@ mod tests {
         let master = [0x55u8; 48];
         let transcript = [0xaau8; 32];
 
-        let vd_client =
-            finished_verify_data(HashAlg::Sha256, &master, b"client finished", &transcript);
-        let vd_server =
-            finished_verify_data(HashAlg::Sha256, &master, b"server finished", &transcript);
+        let vd_client = finished_verify_data(
+            HashAlg::Sha256,
+            &master,
+            Label::CLIENT_FINISHED,
+            &transcript,
+        );
+        let vd_server = finished_verify_data(
+            HashAlg::Sha256,
+            &master,
+            Label::SERVER_FINISHED,
+            &transcript,
+        );
         assert_eq!(vd_client.len(), 12);
         assert_eq!(vd_server.len(), 12);
         // Different labels must produce different verify_data.
         assert_ne!(vd_client, vd_server);
 
         // Deterministic.
-        let vd_client_again =
-            finished_verify_data(HashAlg::Sha256, &master, b"client finished", &transcript);
+        let vd_client_again = finished_verify_data(
+            HashAlg::Sha256,
+            &master,
+            Label::CLIENT_FINISHED,
+            &transcript,
+        );
         assert_eq!(vd_client, vd_client_again);
 
         // A changed transcript flips the output.
         let mut transcript2 = transcript;
         transcript2[0] ^= 1;
-        let vd_other =
-            finished_verify_data(HashAlg::Sha256, &master, b"client finished", &transcript2);
+        let vd_other = finished_verify_data(
+            HashAlg::Sha256,
+            &master,
+            Label::CLIENT_FINISHED,
+            &transcript2,
+        );
         assert_ne!(vd_client, vd_other);
     }
 
@@ -525,7 +562,13 @@ mod tests {
         let seed = [0x99u8; 64];
 
         let mut via_prf = [0u8; 48];
-        prf(HashAlg::Sha256, secret, label, &seed, &mut via_prf);
+        prf(
+            HashAlg::Sha256,
+            secret,
+            Label::MASTER_SECRET,
+            &seed,
+            &mut via_prf,
+        );
 
         let mut combined = alloc::vec::Vec::with_capacity(label.len() + seed.len());
         combined.extend_from_slice(label);

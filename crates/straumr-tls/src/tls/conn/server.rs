@@ -833,7 +833,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
 
         self.core.require_handshake_boundary()?;
         let ch = ClientHello::decode(body)?;
-        if ext::find(&ch.extensions, ExtensionType(44)).is_some()
+        if ext::find(&ch.extensions, ExtensionType::COOKIE).is_some()
             || ext::find(&ch.extensions, ExtensionType::PADDING)
                 .is_some_and(|p| p.iter().any(|&x| x != 0))
         {
@@ -917,7 +917,9 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // MUST abort with `illegal_parameter` otherwise. Checked only once
         // the offer is known to be 1.3 so a 1.2-only client offering
         // DEFLATE still gets the (more useful) `protocol_version` alert.
-        if ch.legacy_version != 0x0303 || ClientHello::legacy_compression_methods(body)? != [0] {
+        if ch.legacy_version != ProtocolVersion::TLSv1_2.as_u16()
+            || ClientHello::legacy_compression_methods(body)? != [0]
+        {
             return Err(Error::IllegalParameter);
         }
 
@@ -1829,7 +1831,7 @@ mod tests {
         ServerConnection<crate::rng::HmacDrbg<Sha256>>,
         Result<(), Error>,
     ) {
-        let rng = crate::rng::HmacDrbg::<Sha256>::new(b"default-server", b"nonce", &[]);
+        let rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"default-server", b"nonce", &[]);
         let mut server = ServerConnection::new(test_server_config(), rng);
         let raw = forged_hello(groups, shares).encode();
         let res = server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw);
@@ -1889,7 +1891,7 @@ mod tests {
     /// A share for `group` that is a valid public key. The hybrid's ML-KEM half is
     /// one of a client's own.
     fn valid_share(group: NamedGroup) -> (NamedGroup, Vec<u8>) {
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"valid-share", b"nonce", &[]);
+        let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"valid-share", b"nonce", &[]);
         let mut point = |curve| {
             BoxedEcdhPrivateKey::try_generate(curve, &mut rng)
                 .unwrap()
@@ -2094,7 +2096,7 @@ mod tests {
     #[test]
     fn an_offered_psk_is_checked_and_passed_over() {
         let outcome = |psk: Vec<u8>, drop: Option<ExtensionType>, retry: bool| {
-            let mut crng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"psk-c", b"n", &[]);
+            let mut crng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"psk-c", b"n", &[]);
             let share = X25519PrivateKey::try_generate(&mut crng)
                 .unwrap()
                 .public_key();
@@ -2224,7 +2226,7 @@ mod tests {
         let cfg = test_server_config()
             .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let rng = HmacDrbg::<crate::hash::Sha256>::new(b"f1-13-s", b"nonce", &[]);
+        let rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"f1-13-s", b"nonce", &[]);
         let mut s = ServerConnection::new(cfg, rng);
         s.state = State::WaitClientCertificate;
 
@@ -2266,7 +2268,7 @@ mod tests {
         let cfg = test_server_config()
             .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let rng = HmacDrbg::<crate::hash::Sha256>::new(b"f1-13-s-ok", b"nonce", &[]);
+        let rng = HmacDrbg::<crate::hash::Sha256>::fixed(b"f1-13-s-ok", b"nonce", &[]);
         let mut s = ServerConnection::new(cfg, rng);
         s.state = State::WaitClientCertificate;
 
@@ -2290,8 +2292,8 @@ mod tests {
         ] {
             let cfg = test_server_config().with_groups(alloc::vec![group]);
             let mut server =
-                ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"cmp-s", b"nonce", &[]));
-            let mut crng = HmacDrbg::<Sha256>::new(b"cmp-c", b"nonce", &[]);
+                ServerConnection::new(cfg, HmacDrbg::<Sha256>::fixed(b"cmp-s", b"nonce", &[]));
+            let mut crng = HmacDrbg::<Sha256>::fixed(b"cmp-c", b"nonce", &[]);
             let full = BoxedEcdhPrivateKey::try_generate(curve, &mut crng)
                 .unwrap()
                 .public_key()

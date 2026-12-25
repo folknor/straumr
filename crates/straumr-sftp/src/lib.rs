@@ -26,8 +26,8 @@ mod windows_pipe;
 pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome};
 pub use driver::blocking::Sftp;
 pub use error::{
-    Capability, Change, Error, Failure, InvalidConfig, IoCause, Limit, LocalOp, Op, PipeFailure,
-    PipeOp, RequiredBy, Result, Setting, SettingFault, Timeout, Violation,
+    Capability, Change, Error, Failure, InternalFault, InvalidConfig, IoCause, Limit, LocalOp, Op,
+    PathFault, PipeFailure, PipeOp, RequiredBy, Result, Setting, SettingFault, Timeout, Violation,
 };
 pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};

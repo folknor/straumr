@@ -161,7 +161,7 @@ acvp_mlkem_keycheck_tests!(
 fn implicit_rejection_matches_openssl_768() {
     use crate::test_util::{from_hex, from_hex_vec};
     let (dk, _ek) = MlKem768DecapsKey::from_seeds(&[0u8; 32], &[0u8; 32]);
-    let ct: [u8; CIPHERTEXT_BYTES] =
+    let ct: [u8; MlKem768Ciphertext::BYTES] =
         from_hex_vec(include_str!("../../testdata/mlkem768_openssl_ct.hex"))
             .try_into()
             .unwrap();
@@ -172,7 +172,7 @@ fn implicit_rejection_matches_openssl_768() {
             "6cc6dea2d438a0bfcaeae72be6dab56b7ea30be846851e26b1ee0fb97010e931",
         ),
         (
-            CIPHERTEXT_BYTES - 1,
+            MlKem768Ciphertext::BYTES - 1,
             0x80,
             "fd02d401994e30e2b1ddabc4c411c4172ed8aec33bf9c1f379bcfec2b36659eb",
         ),
@@ -196,14 +196,18 @@ fn implicit_rejection_matches_openssl_768() {
 fn fips203_sizes() {
     // FIPS 203 §8.
     assert_eq!(
-        (ENCAPS_KEY_BYTES, DECAPS_KEY_BYTES, CIPHERTEXT_BYTES,),
+        (
+            MlKem768EncapsKey::BYTES,
+            MlKem768DecapsKey::BYTES,
+            MlKem768Ciphertext::BYTES,
+        ),
         (1184, 2400, 1088)
     );
 }
 
 #[test]
 fn roundtrip_768() {
-    let mut rng = HmacDrbg::<Sha256>::new(b"mlkem-768", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"mlkem-768", b"nonce", &[]);
     let (dk, ek) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
     let (ct, ss_a) = ek.try_encapsulate(&mut rng).unwrap();
     let ss_b = dk.decapsulate(&ct);
@@ -225,7 +229,7 @@ fn openssl_interop_768_unchanged_after_refactor() {
     );
 
     let ct_bytes = from_hex_vec(include_str!("../../testdata/mlkem768_openssl_ct.hex"));
-    let mut ct = [0u8; CIPHERTEXT_BYTES];
+    let mut ct = [0u8; MlKem768Ciphertext::BYTES];
     ct.copy_from_slice(&ct_bytes);
     let ss = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
     assert_eq!(
@@ -237,7 +241,7 @@ fn openssl_interop_768_unchanged_after_refactor() {
 /// The validated loader rejects corruption in the embedded key hash.
 #[test]
 fn decaps_key_from_bytes_validated_catches_corruption() {
-    let mut rng = HmacDrbg::<Sha256>::new(b"validated", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"validated", b"nonce", &[]);
     let (dk, _) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
     let good = dk.to_bytes();
     assert!(MlKem768DecapsKey::from_bytes_validated(good).is_ok());
@@ -256,7 +260,7 @@ fn decaps_key_from_bytes_validated_catches_corruption() {
 #[test]
 fn decaps_key_from_bytes_validated_checks_embedded_ek_modulus() {
     use crate::hash::Digest;
-    let mut rng = HmacDrbg::<Sha256>::new(b"dk-modulus", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"dk-modulus", b"nonce", &[]);
 
     let (dk, _) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
     let mut bad = dk.to_bytes();
@@ -267,9 +271,10 @@ fn decaps_key_from_bytes_validated_checks_embedded_ek_modulus() {
     bad[pke_dk] = 0xff;
     bad[pke_dk + 1] |= 0x0f;
     let mut h = crate::hash::Sha3_256::new();
-    h.update(&bad[pke_dk..pke_dk + ENCAPS_KEY_BYTES]);
+    let hash_start = pke_dk + MlKem768EncapsKey::BYTES;
+    h.update(&bad[pke_dk..hash_start]);
     let h = h.finalize();
-    bad[pke_dk + ENCAPS_KEY_BYTES..pke_dk + ENCAPS_KEY_BYTES + 32].copy_from_slice(h.as_ref());
+    bad[hash_start..hash_start + 32].copy_from_slice(h.as_ref());
     assert!(
         MlKem768DecapsKey::from_bytes_validated(bad).is_err(),
         "off-modulus embedded ek must be rejected"
@@ -286,7 +291,7 @@ fn mlkem1024_checked_imports() {
         (Ek::BYTES, Dk::BYTES, MlKem1024Ciphertext::BYTES),
         (1568, 3168, 1568)
     );
-    let mut rng = HmacDrbg::<Sha256>::new(b"mlkem-1024", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"mlkem-1024", b"nonce", &[]);
     let (dk, ek) = Dk::try_generate(&mut rng).unwrap();
     let (ct, shared) = ek.try_encapsulate(&mut rng).unwrap();
     let mut bytes = dk.to_bytes();
@@ -477,4 +482,19 @@ fn mlkem1024_openssl_both_directions() {
         "pkeyutl", "-decap", "-inkey", "key.der", "-in", "ours", "-out", "peer-ss",
     ]);
     assert_eq!(k[..], fs::read(dir.join("peer-ss")).unwrap());
+}
+
+#[test]
+fn compact_debug() {
+    fn check(value: impl core::fmt::Debug) {
+        assert!(alloc::format!("{value:?}").len() < 128);
+    }
+    check(MlKem768EncapsKey::from_bytes_validated([0; MlKem768EncapsKey::BYTES]).unwrap());
+    check(MlKem1024EncapsKey::from_bytes_validated([0; MlKem1024EncapsKey::BYTES]).unwrap());
+    check(MlKem768Ciphertext::from_bytes(
+        [0; MlKem768Ciphertext::BYTES],
+    ));
+    check(MlKem1024Ciphertext::from_bytes(
+        [0; MlKem1024Ciphertext::BYTES],
+    ));
 }

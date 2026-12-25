@@ -9,7 +9,9 @@
 //! each package's binary hands its targets to.
 
 use std::{
+    collections::hash_map::RandomState,
     fs,
+    hash::BuildHasher,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::Mutex,
@@ -60,6 +62,11 @@ fn bucket(count: u8) -> u8 {
 struct Rng(u64);
 
 impl Rng {
+    fn from_seed(seed: u64) -> Self {
+        // Xorshift has one fewer usable state than there are seeds.
+        Self(if seed == 0 { u64::MAX } else { seed })
+    }
+
     fn next_word(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
@@ -154,11 +161,13 @@ fn fuzz(
     let mut queue: Vec<Vec<u8>> = vec![Vec::new()];
     queue.extend(seeds.iter().cloned());
     if let Ok(entries) = fs::read_dir(&corpus_dir) {
-        for entry in entries {
-            queue.push(fs::read(entry?.path())?);
+        let mut files = entries.collect::<std::io::Result<Vec<_>>>()?;
+        files.sort_by_key(fs::DirEntry::file_name);
+        for entry in files {
+            queue.push(fs::read(entry.path())?);
         }
     }
-    let mut rng = Rng(seed | 1);
+    let mut rng = Rng::from_seed(seed);
     let mut corpus: Vec<Vec<u8>> = Vec::new();
     let mut seen = vec![0u8; edges];
     let start = Instant::now();
@@ -271,7 +280,11 @@ pub fn main_in(targets: &[Target], root: &Path) -> std::io::Result<()> {
                 return Err(io::Error::other("SECONDS must be between 1 and 120"));
             }
             let time = Duration::from_secs(seconds);
-            let random = args.get(2).map_or(Ok(1), |s| number(s))?;
+            let random = match args.get(2) {
+                Some(value) => number(value)?,
+                None => RandomState::new().hash_one(name),
+            };
+            eprintln!("{name}: seed={random}");
             if !fuzz(root, name, target, &[seed.to_vec()], words, time, random)? {
                 std::process::exit(1);
             }
@@ -285,6 +298,22 @@ pub fn main_in(targets: &[Target], root: &Path) -> std::io::Result<()> {
             Err(io::Error::other(
                 "usage: TARGET SECONDS [SEED] | replay TARGET FILE | --list",
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rng;
+    use std::collections::HashSet;
+
+    #[test]
+    fn consecutive_seeds_give_distinct_nonzero_words() {
+        let mut words = HashSet::new();
+        for seed in 0..=100 {
+            let word = Rng::from_seed(seed).next_word();
+            assert_ne!(word, 0);
+            assert!(words.insert(word), "duplicate at seed {seed}");
         }
     }
 }

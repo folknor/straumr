@@ -39,7 +39,7 @@ impl MessageKind {
 
 /// The endpoint determines the masking cost and supplies the keys.
 /// All positions are offsets into this queue, adjusted together on advance.
-struct OutputQueue {
+pub(super) struct OutputQueue {
     endpoint: Endpoint,
     out: WipedVec,
     out_pos: usize,
@@ -50,8 +50,7 @@ struct OutputQueue {
     /// Where the last frame the caller queued ends in `out`: what follows is
     /// automatic (Pongs, keepalive Pings).
     data_end: usize,
-    /// The pending-output budget, copied from the limits.
-    max_output: u64,
+    pub(super) limits: Limits,
     bytes_out: u64,
 }
 
@@ -89,7 +88,7 @@ impl OutputQueue {
 
     fn check_data_room(&self, extra: usize) -> Result<(), WsError> {
         let counted = self.pending() - self.automatic(self.out.len());
-        if (counted as u64).saturating_add(extra as u64) <= self.max_output {
+        if (counted as u64).saturating_add(extra as u64) <= self.limits.max_output() {
             Ok(())
         } else {
             Err(WsError::OutputFull)
@@ -99,14 +98,8 @@ impl OutputQueue {
     /// Writes `data` as one or more frames of at most `send_frame` bytes;
     /// the first uses `first`, the rest are continuations; `fin` marks the
     /// last. Refused whole, with nothing written, if it does not fit.
-    fn write_fragments(
-        &mut self,
-        limits: &Limits,
-        first: Opcode,
-        data: &[u8],
-        fin: bool,
-    ) -> Result<(), WsError> {
-        let fragments = Fragments::new(first, fin, data, limits);
+    fn write_fragments(&mut self, first: Opcode, data: &[u8], fin: bool) -> Result<(), WsError> {
+        let fragments = Fragments::new(first, fin, data, &self.limits);
         self.check_data_room(fragments.encoded_len(self.endpoint.role() == Role::Client))?;
         let before = self.out.len();
         for (header, piece) in fragments {
@@ -140,7 +133,7 @@ impl OutputQueue {
     fn queue_ping(&mut self, payload: &[u8]) -> bool {
         let size = self.frame_size(payload.len());
         let total = (self.pending() as u64).saturating_add(size as u64);
-        if total > self.max_output || self.automatic(self.out.len()) + size > AUTOMATIC {
+        if total > self.limits.max_output() || self.automatic(self.out.len()) + size > AUTOMATIC {
             return false;
         }
         if self.raw_control(Opcode::Ping, payload).is_err() {
@@ -205,7 +198,7 @@ impl OutputQueue {
     fn make_room(&mut self, n: usize) {
         if self.out.capacity() - self.out.len() < n {
             let wanted = self.out.len().saturating_add(n);
-            let limit = usize::try_from(self.max_output.saturating_add(CONTROL_HEADROOM))
+            let limit = usize::try_from(self.limits.max_output().saturating_add(CONTROL_HEADROOM))
                 .unwrap_or(usize::MAX)
                 .saturating_add(self.out_pos);
             let mut target = self.out.capacity().saturating_mul(2).max(wanted);
@@ -258,7 +251,8 @@ impl OutputQueue {
     fn pong_fits(&self, len: usize) -> bool {
         let size = self.frame_size(len);
         self.automatic(self.out.len()) + size <= AUTOMATIC
-            && (self.pending() + size) as u64 <= self.max_output.saturating_add(AUTOMATIC as u64)
+            && (self.pending() + size) as u64
+                <= self.limits.max_output().saturating_add(AUTOMATIC as u64)
     }
 
     fn append_pong(&mut self, payload: &[u8], mask: Option<[u8; 4]>) {
@@ -288,7 +282,7 @@ impl OutputQueue {
         self.pong_at = None;
     }
 
-    fn advance(&mut self, n: usize, retain: usize) {
+    fn advance(&mut self, n: usize) {
         let before = self.out_pos;
         self.out_pos = self.out_pos.saturating_add(n).min(self.out.len());
         self.bytes_out = self
@@ -302,7 +296,7 @@ impl OutputQueue {
             self.pong_at = None;
         }
         if self.out_pos == self.out.len() {
-            self.reset(retain);
+            self.reset(self.limits.retain());
         } else if self.out_pos > OUT_COMPACT && self.out_pos > self.out.len() / 2 {
             self.out.discard_prefix(self.out_pos);
             self.pong_at = self
@@ -326,7 +320,7 @@ impl OutputQueue {
 /// queue a Close while the reader lends an event.
 pub(super) struct Writer {
     pub(super) phase: Phase,
-    queue: OutputQueue,
+    pub(super) queue: OutputQueue,
     pub(super) sending: Option<MessageKind>,
     pub(super) messages_out: u64,
 }
@@ -344,7 +338,7 @@ impl Writer {
                 pong_at: None,
                 deferred: None,
                 data_end: 0,
-                max_output: Limits::DEFAULT_MAX_OUTPUT,
+                limits: Limits::new(),
                 bytes_out: 0,
             },
         }
@@ -352,10 +346,6 @@ impl Writer {
 
     pub(super) fn role(&self) -> Role {
         self.queue.endpoint.role()
-    }
-
-    pub(super) fn set_limit(&mut self, limit: u64) {
-        self.queue.max_output = limit;
     }
 
     pub(super) fn bytes_out(&self) -> u64 {
@@ -410,29 +400,17 @@ impl Writer {
         self.phase.close(by);
     }
 
-    fn send_message(
-        &mut self,
-        limits: &Limits,
-        kind: MessageKind,
-        data: &[u8],
-    ) -> Result<(), WsError> {
+    fn send_message(&mut self, kind: MessageKind, data: &[u8]) -> Result<(), WsError> {
         self.check_can_send()?;
         if let Some(kind) = self.sending {
             return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
         }
-        self.queue
-            .write_fragments(limits, kind.opcode(), data, true)?;
+        self.queue.write_fragments(kind.opcode(), data, true)?;
         self.messages_out = self.messages_out.saturating_add(1);
         Ok(())
     }
 
-    fn send_fragment(
-        &mut self,
-        limits: &Limits,
-        kind: MessageKind,
-        data: &[u8],
-        fin: bool,
-    ) -> Result<(), WsError> {
+    fn send_fragment(&mut self, kind: MessageKind, data: &[u8], fin: bool) -> Result<(), WsError> {
         self.check_can_send()?;
         let opcode = match self.sending {
             None => kind.opcode(),
@@ -441,7 +419,7 @@ impl Writer {
                 return Err(WsError::Refused(CallRefusal::OtherKindInProgress));
             }
         };
-        self.queue.write_fragments(limits, opcode, data, fin)?;
+        self.queue.write_fragments(opcode, data, fin)?;
         self.sending = if fin { None } else { Some(kind) };
         if fin {
             self.messages_out = self.messages_out.saturating_add(1);
@@ -480,7 +458,7 @@ impl Writer {
         Ok(())
     }
 
-    fn send_prepared(&mut self, limits: &Limits, message: &PreparedMessage) -> Result<(), WsError> {
+    fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
         if self.queue.endpoint.role() == Role::Client {
             return Err(WsError::Refused(CallRefusal::ClientCannotSendPrepared));
         }
@@ -488,7 +466,7 @@ impl Writer {
         if let Some(kind) = self.sending {
             return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
         }
-        if message.largest_frame() > limits.send_frame() {
+        if message.largest_frame() > self.queue.limits.send_frame() {
             return Err(WsError::Refused(CallRefusal::PreparedFrameTooLarge));
         }
         self.queue.prepared(message.as_bytes())?;
@@ -570,8 +548,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x81, 0x02, b'h', b'i']);
     /// ```
     pub fn send_text(&mut self, text: &str) -> Result<(), WsError> {
-        self.writer
-            .send_message(&self.limits, MessageKind::Text, text.as_bytes())
+        self.writer.send_message(MessageKind::Text, text.as_bytes())
     }
 
     /// Sends a binary message (split like [`send_text`](Self::send_text)).
@@ -588,8 +565,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x82, 0x03, 1, 2, 3]);
     /// ```
     pub fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
-        self.writer
-            .send_message(&self.limits, MessageKind::Binary, data)
+        self.writer.send_message(MessageKind::Binary, data)
     }
 
     /// Sends one fragment of a text message; `fin` ends the message. Each
@@ -612,7 +588,7 @@ impl Connection {
     /// ```
     pub fn send_text_fragment(&mut self, text: &str, fin: bool) -> Result<(), WsError> {
         self.writer
-            .send_fragment(&self.limits, MessageKind::Text, text.as_bytes(), fin)
+            .send_fragment(MessageKind::Text, text.as_bytes(), fin)
     }
 
     /// Sends one fragment of a binary message; `fin` ends the message.
@@ -631,8 +607,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x02, 0x01, 1, 0x89, 0x00, 0x80, 0x01, 2]);
     /// ```
     pub fn send_binary_fragment(&mut self, data: &[u8], fin: bool) -> Result<(), WsError> {
-        self.writer
-            .send_fragment(&self.limits, MessageKind::Binary, data, fin)
+        self.writer.send_fragment(MessageKind::Binary, data, fin)
     }
 
     /// Sends a Ping (payload at most 125 bytes).
@@ -724,7 +699,7 @@ impl Connection {
     /// assert_eq!(conn.output(), b"bc");
     /// ```
     pub fn advance_output(&mut self, n: usize) {
-        self.writer.queue.advance(n, self.limits.retain());
+        self.writer.queue.advance(n);
     }
 
     /// For a driver past the close deadline, which writes nothing more: a
@@ -792,7 +767,7 @@ impl Connection {
     ///
     /// See [`PreparedMessage`].
     pub fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
-        self.writer.send_prepared(&self.limits, message)
+        self.writer.send_prepared(message)
     }
 }
 
@@ -805,7 +780,6 @@ impl Connection {
 /// See [`Connection::poll_split`].
 pub struct Sender<'a> {
     pub(super) writer: &'a mut Writer,
-    pub(super) limits: &'a Limits,
 }
 
 impl fmt::Debug for Sender<'_> {
@@ -827,8 +801,7 @@ impl Sender<'_> {
     ///
     /// See [`Connection::poll_split`].
     pub fn send_text(&mut self, text: &str) -> Result<(), WsError> {
-        self.writer
-            .send_message(self.limits, MessageKind::Text, text.as_bytes())
+        self.writer.send_message(MessageKind::Text, text.as_bytes())
     }
 
     /// As [`Connection::send_binary`].
@@ -852,8 +825,7 @@ impl Sender<'_> {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
-        self.writer
-            .send_message(self.limits, MessageKind::Binary, data)
+        self.writer.send_message(MessageKind::Binary, data)
     }
 
     /// As [`Connection::send_ping`].
@@ -932,6 +904,6 @@ impl Sender<'_> {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
-        self.writer.send_prepared(self.limits, message)
+        self.writer.send_prepared(message)
     }
 }

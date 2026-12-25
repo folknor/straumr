@@ -60,7 +60,7 @@ fn client() -> ClientConn {
 /// A server with streams 1, 3, 5 and 7 open and nothing sent on them.
 fn server() -> ServerConn {
     let mut conn = Connection::<Server>::new(Config::new());
-    let mut wire = frame::PREFACE.to_vec();
+    let mut wire = crate::H2_PREFACE.to_vec();
     frame::settings_frame(&[], 16_384, &mut wire).unwrap();
     let mut encoder = Encoder::new(4096);
     for stream in [1, 3, 5, 7] {

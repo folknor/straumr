@@ -162,7 +162,8 @@ fn sign_pss_deterministic<D: Digest>(
         seed.as_ref(),
         nonce.as_ref(),
         b"straumr x509 RSASSA-PSS salt",
-    );
+    )
+    .map_err(Error::Entropy)?;
     let spec = PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest);
     Ok(spec.sign_with_public_salt(key, tbs, &mut drbg)?)
 }

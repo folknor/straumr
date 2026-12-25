@@ -61,7 +61,7 @@ pub(super) fn noise(seed: &[u8], eta: i32, nonce: u16, out: &mut Poly) {
 }
 
 pub(super) fn masks(p: Params, seed: &[u8; 64], nonce: u16, out: &mut [Poly]) {
-    let mut buf = Zeroizing::new([0; 640]);
+    let mut buf = Zeroizing::new([0; Z_MAX_BYTES]);
     let bytes = &mut buf[..p.z_bytes()];
     for (j, v) in out.iter_mut().enumerate() {
         shake(&[seed, &(nonce + j as u16).to_le_bytes()], bytes);

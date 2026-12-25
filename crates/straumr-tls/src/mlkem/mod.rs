@@ -27,7 +27,7 @@ type MlKem1024 = Params<4, 11, 5>;
 impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     const PKE_SECRET_BYTES: usize = {
         assert!(matches!((K, DU, DV), (3, 10, 4) | (4, 11, 5)));
-        indcpa::POLYBYTES * K
+        poly::POLYBYTES * K
     };
     const ENCAPS_KEY_BYTES: usize = Self::PKE_SECRET_BYTES + 32;
     const DECAPS_KEY_BYTES: usize = Self::PKE_SECRET_BYTES + Self::ENCAPS_KEY_BYTES + 64;
@@ -35,24 +35,20 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     const CIPHERTEXT_BYTES: usize = Self::U_POLY_BYTES * K + 32 * DV;
 }
 
-/// The embedded key hash or the encapsulation key coefficients failed validation.
+/// An encoded key failed validation: a coefficient of the encapsulation key is
+/// out of range or, in a decapsulation key, the embedded hash of it is wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EncapsKeyCheckError;
+#[non_exhaustive]
+pub struct KeyValidationError;
 
-impl core::fmt::Display for EncapsKeyCheckError {
+impl core::fmt::Display for KeyValidationError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("ML-KEM key failed validation")
     }
 }
 
-impl core::error::Error for EncapsKeyCheckError {}
+impl core::error::Error for KeyValidationError {}
 
-/// Size in bytes of an ML-KEM-768 encapsulation key.
-pub const ENCAPS_KEY_BYTES: usize = MlKem768EncapsKey::BYTES;
-/// Size in bytes of an ML-KEM-768 decapsulation key.
-pub const DECAPS_KEY_BYTES: usize = MlKem768DecapsKey::BYTES;
-/// Size in bytes of an ML-KEM-768 ciphertext.
-pub const CIPHERTEXT_BYTES: usize = MlKem768Ciphertext::BYTES;
 /// Size in bytes of a shared secret (same across all ML-KEM sets).
 pub const SHARED_SECRET_BYTES: usize = 32;
 
@@ -81,13 +77,20 @@ macro_rules! keys {
         impl Eq for $ek {}
         impl core::fmt::Debug for $ek {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.debug_tuple(stringify!($ek)).field(&self.0).finish()
+                f.debug_tuple(stringify!($ek)).field(&&self.1[..8]).finish()
             }
         }
 
         /// An ML-KEM ciphertext.
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
         pub struct $ct([u8; $set::CIPHERTEXT_BYTES]);
+
+        impl core::fmt::Debug for $ct {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                let digest = crate::hash::sha3_256(&self.0);
+                f.debug_tuple(stringify!($ct)).field(&&digest[..8]).finish()
+            }
+        }
 
         impl $dk {
             /// Length of the expanded secret key encoding.
@@ -125,7 +128,7 @@ macro_rules! keys {
             /// This does not establish that the two keys form a pair.
             pub fn from_bytes_validated(
                 bytes: [u8; Self::BYTES],
-            ) -> Result<Self, EncapsKeyCheckError> {
+            ) -> Result<Self, KeyValidationError> {
                 let key = Self(Zeroizing::new(bytes));
                 $set::check_dk(&key.0[..])?;
                 Ok(key)
@@ -163,7 +166,7 @@ macro_rules! keys {
             /// Checks that each encoded coefficient is below q (§7.2).
             pub fn from_bytes_validated(
                 bytes: [u8; Self::BYTES],
-            ) -> Result<Self, EncapsKeyCheckError> {
+            ) -> Result<Self, KeyValidationError> {
                 $set::check_ek(&bytes)?;
                 Ok(Self(bytes, crate::hash::sha3_256(&bytes)))
             }

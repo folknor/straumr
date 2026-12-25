@@ -659,6 +659,56 @@ impl fmt::Display for Failure {
     }
 }
 
+/// Why a remote path cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PathFault {
+    /// It is empty.
+    Empty,
+    /// It holds a NUL byte.
+    Nul,
+    /// It does not name a file.
+    MissingFileName,
+}
+
+impl fmt::Display for PathFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "it is empty",
+            Self::Nul => "it holds a NUL byte",
+            Self::MissingFileName => "it does not name a file",
+        })
+    }
+}
+
+/// Which internal SFTP invariant failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InternalFault {
+    /// A blocking operation did not finish.
+    BlockingPending,
+    /// A change has no entry.
+    MissingEntry,
+    /// A refusal without its request.
+    MissingRequest,
+    /// A wait nobody could stop was stopped.
+    UnexpectedStop,
+    /// An opened file has no handle.
+    MissingHandle,
+}
+
+impl fmt::Display for InternalFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BlockingPending => "a blocking operation did not finish",
+            Self::MissingEntry => "a change has no entry",
+            Self::MissingRequest => "a refusal without its request",
+            Self::UnexpectedStop => "a wait nobody could stop was stopped",
+            Self::MissingHandle => "an opened file has no handle",
+        })
+    }
+}
+
 /// Everything that can go wrong.
 ///
 /// Query the client's `is_usable()` after an operation to determine whether
@@ -676,8 +726,8 @@ impl fmt::Display for Failure {
 pub enum Error {
     /// The connection settings cannot be used. Nothing was started.
     InvalidConfig(InvalidConfig),
-    /// A remote path is empty or holds a NUL byte. Nothing was sent.
-    InvalidPath(&'static str),
+    /// The remote path cannot be used for this operation. Nothing was sent.
+    InvalidPath(PathFault),
     /// The handle belongs to another session.
     ForeignHandle,
     /// The checkpoint was begun for another remote path, or with another
@@ -688,9 +738,11 @@ pub enum Error {
     /// server's version arrived. It can still be used.
     NotReady,
     /// A mistake of this crate.
-    Internal(&'static str),
+    Internal(InternalFault),
     /// Could not generate a temporary upload name.
     RandomUnavailable,
+    /// The entropy source generated the destination itself as the temporary name.
+    TemporaryNameCollision,
     /// Starting the configured process or setting up its pipes failed. Which
     /// program that was is left out, as is every value in [`InvalidConfig`].
     /// A process that was running by then is not left to itself: the system has been
@@ -908,6 +960,9 @@ impl fmt::Display for Error {
         match self {
             Error::InvalidConfig(invalid) => write!(f, "invalid SFTP settings: {invalid}"),
             Error::RandomUnavailable => f.write_str("temporary upload name entropy unavailable"),
+            Error::TemporaryNameCollision => {
+                f.write_str("temporary upload name collides with its destination")
+            }
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
             Error::WorkerSpawn { name, .. } => write!(f, "cannot start the thread {name}"),
             Error::ForeignHandle => f.write_str("the file belongs to another session"),
@@ -969,7 +1024,7 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Error::NotADirectory { path } => {
-                write!(f, "mkdir {path}: exists and is not a directory")
+                write!(f, "create_dir_all {path}: exists and is not a directory")
             }
             Error::Unsupported(capability) => {
                 let what = match capability {
@@ -1064,6 +1119,7 @@ impl From<Error> for io::Error {
             | Error::CommitUnknown { .. }
             | Error::Internal(_)
             | Error::LimitExceeded(_)
+            | Error::TemporaryNameCollision
             | Error::RandomUnavailable => io::ErrorKind::Other,
         };
         io::Error::new(kind, error)

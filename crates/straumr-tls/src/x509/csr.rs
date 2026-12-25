@@ -145,8 +145,7 @@ impl CertificationRequest {
 
     /// Splits the request into its three top-level fields.
     fn parts(&self) -> Result<CsrParts<'_>, Error> {
-        let mut outer = Reader::new(&self.der);
-        let mut csr = outer.read_sequence()?;
+        let mut csr = Reader::only_sequence(&self.der)?;
         let cri = csr.read_element()?;
         let sig_algid = csr.read_element()?;
         let signature = csr.read_bit_string()?;
@@ -331,7 +330,7 @@ mod tests {
     }
 
     fn ec_signer_key() -> BoxedEcdsaPrivateKey {
-        let mut rng = HmacDrbg::<Sha256>::new(b"csr-test", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"csr-test", b"nonce", &[]);
         BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap()
     }
 
@@ -946,7 +945,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut rng = HmacDrbg::<Sha256>::new(b"ca-key", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"ca-key", b"nonce", &[]);
         let ca_key =
             BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P384, &mut rng).unwrap();
         let ca_signer = CertSigner::Ecdsa(&ca_key);

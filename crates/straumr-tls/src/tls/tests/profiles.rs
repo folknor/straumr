@@ -152,7 +152,7 @@ impl Party {
     /// The name and the kind give the key, but for RSA, which has two.
     fn new(name: &str, kind: Kind) -> Self {
         let ecdsa = |curve| {
-            let mut rng = crate::rng::HmacDrbg::<Sha256>::new(name.as_bytes(), b"profiles", &[]);
+            let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(name.as_bytes(), b"profiles", &[]);
             let key = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             Some(SigningKey::Ecdsa(key))
         };
@@ -1329,7 +1329,7 @@ fn a_key_exchange_has_a_group_of_the_profile() {
 
 /// A share of a server in TLS 1.2 for the group with this number, if it could have one.
 fn share(group: u16) -> Vec<u8> {
-    let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"share", b"profiles", &[]);
+    let mut rng = crate::rng::HmacDrbg::<Sha256>::fixed(b"share", b"profiles", &[]);
     let mut on = |curve| {
         let key = crate::ec::BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
         key.public_key().to_sec1()

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 pub(crate) const SETTINGS_FAILURE_TTL: Duration = Duration::from_secs(30);
 pub(crate) const SETTINGS_REFRESH: Duration = Duration::from_secs(60);
-pub(crate) const PAC_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const DOWN_TTL: Duration = Duration::from_secs(300);
 pub(crate) const SOCKS_ADDRESSES: usize = 4;
 #[cfg(any(
@@ -23,21 +23,25 @@ pub(crate) const LOGIN_CAPACITY: usize = 1024;
 pub(crate) const LOGIN_BACKOFF: Duration = Duration::from_secs(64);
 pub(crate) const DOWN_CAPACITY: usize = 1024;
 pub(crate) const LOOKUP_CAPACITY: usize = 16;
-/// Of those, for one resolver. More than one because WinHTTP and CFNetwork
+// Each independent reader pool can lose a full wave to abandoned reads
+// and still serve new lookups. KDE and host files have separate pools.
+const BLOCKING_READERS: usize = 64;
+const _: () = assert!(BLOCKING_READERS > LOOKUP_CAPACITY);
+/// Of the process lookup places, for one resolver. More than one because WinHTTP and CFNetwork
 /// evaluate a script for several targets at once.
 pub(crate) const LOOKUP_PLACES: usize = 4;
 #[cfg(any(
     all(unix, any(test, not(target_os = "macos"))),
     all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
 ))]
-pub(crate) const HELPER_READERS: usize = 16;
+pub(crate) const HELPER_READERS: usize = BLOCKING_READERS;
 /// Reads of `kioslaverc`, and as many of the host name files. Each holds a
 /// thread, also when it was given up. Well above `LOOKUP_CAPACITY`.
 #[cfg(any(
     all(unix, not(target_os = "macos")),
     all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
 ))]
-pub(crate) const FILE_READERS: usize = 64;
+pub(crate) const LOCAL_FILE_READERS: usize = BLOCKING_READERS;
 /// For every `kioslaverc` together, and for each of the host name files.
 #[cfg(any(
     all(unix, not(target_os = "macos")),
@@ -51,9 +55,11 @@ pub(crate) const CF_RUN_LOOP_SLICE: Duration = Duration::from_millis(50);
 /// thread that calls the synchronous interface can have one too.
 #[cfg(target_os = "macos")]
 pub(crate) const CF_EVALUATIONS: usize = 256;
+#[cfg(target_os = "macos")]
+const _: () = assert!(CF_EVALUATIONS > LOOKUP_CAPACITY);
 /// Reads of the settings of macOS. A resolver has one at a time.
 #[cfg(target_os = "macos")]
-pub(crate) const SETTINGS_READERS: usize = 16;
+pub(crate) const SETTINGS_READERS: usize = BLOCKING_READERS;
 pub(crate) const CONNECT_MARGIN: Duration = Duration::from_secs(1);
 
 #[cfg(feature = "pac")]
@@ -70,7 +76,7 @@ pub(crate) mod pac {
     pub(crate) const DNS_WORKERS: usize = 16;
     pub(crate) const SCRIPT_WORKERS: usize = 64;
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-    pub(crate) const FILE_READERS: usize = 16;
+    pub(crate) const SCRIPT_READERS: usize = super::BLOCKING_READERS;
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(crate) const REDIRECTS: usize = 3;
 }

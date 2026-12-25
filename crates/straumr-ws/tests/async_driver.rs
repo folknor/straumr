@@ -2249,9 +2249,10 @@ async fn test_async_client_limits_hold_from_the_first_byte() {
     let (connected, ()) = tokio::join!(ws::connect_with(stream, "a", "/", &hs), answer);
     let (mut ws, _) = connected.unwrap();
     assert_eq!(next(&mut ws).await, Message::text("first"));
+    // The unset frame limit follows the message limit and is checked first.
     assert!(matches!(
         ws.recv().await,
-        Some(Err(Error::Protocol(WsError::MessageTooLarge)))
+        Some(Err(Error::Protocol(WsError::FrameTooLarge)))
     ));
 }
 

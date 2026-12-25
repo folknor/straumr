@@ -51,10 +51,30 @@ impl<'a> Stapled<'a> {
 impl core::fmt::Debug for Stapled<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Stapled")
-            .field("ocsp", &self.ocsp)
+            .field(
+                "ocsp",
+                &self
+                    .ocsp
+                    .iter()
+                    .map(|response| response.as_ref().map(Vec::len))
+                    .collect::<Vec<_>>(),
+            )
             .field("crl", &self.crl.map(<[u8]>::len))
             .finish()
     }
+}
+
+#[test]
+fn stapled_debug_shows_lengths_by_certificate() {
+    let responses = [Some(alloc::vec![123, 234]), None, Some(alloc::vec![98])];
+    let stapled = Stapled {
+        ocsp: &responses,
+        crl: Some(&[90, 91, 92]),
+    };
+    assert_eq!(
+        alloc::format!("{stapled:?}"),
+        "Stapled { ocsp: [Some(2), None, Some(1)], crl: Some(3) }"
+    );
 }
 
 /// Validates a server's chain for [`ChainPurpose::Server`] with the OCSP

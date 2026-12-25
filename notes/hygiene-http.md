@@ -23,65 +23,6 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## HTTP-001 - The HTTP/2 preface is defined twice, both public
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`preface.rs` has `H2_PREFACE`, `h2/frame/mod.rs` has `PREFACE`, the same 24 bytes
-typed out twice. Both are used, sometimes in one function: `Connection::step`
-checks the input with `is_h2_preface` (which reads `H2_PREFACE`) and then advances
-by `PREFACE.len()`. `straumr-server` and its tests use the first name,
-`straumr-http/src/session/http2.rs` and `devtools/fuzz` the second. The value
-cannot change, so they will not diverge; what it costs is two names in the public
-API for one thing. The length is restated as well: `try_with_max_head_bytes` has a
-literal 24 ("the HTTP/2 preface") as its minimum, and
-`UpgradeHeadScan::scan_lines` clamps to 24 twice.
-
-Move: one constant, and `H2_PREFACE.len()` for the minimum.
-Enforce: a textlint for `PRI \* HTTP/2` in `region = "code"`, excluding the owner.
-
-## HTTP-002 - HTTP/2's initial values have no names
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`DEFAULT_MAX_FRAME_SIZE` is named. Its two siblings are not:
-
-- 65,535, the initial window: `Config::stream_window` and `connection_window` (the
-  lower clamp), `with_config` (`recv_window`, `send_window`), `send_preface` (three
-  times) and `SettingValues::default`. Outside the crate:
-  `straumr-http/src/client.rs` (the valid range), and `straumr-http/src/limits.rs`
-  (the default of `h2_stream_window`; `H1_READ_AHEAD` has the same number for
-  another reason).
-- 4096, the initial HPACK table: `Config::new` (twice, for two different knobs),
-  `with_config` (`Decoder::new(4096)`), `send_preface` (`!= 4096`),
-  `SettingValues::default`, and `peer_max` in `Encoder::new`.
-
-These sites mean different things. Three are "what the RFC says both sides start
-at", which must never change; others are "our default", which somebody may tune.
-Nothing in `Decoder::new(4096)` tells a reader which it is, except the comment
-there. Whoever tunes `header_table_size` in `Config::new` by search and replace
-breaks the connection.
-
-`straumr-http` also restates the rule and not only the number: it checks
-`65_535..=MAX_WINDOW` itself, because the core clamps in silence (see HTTP-020).
-
-Move: `INITIAL_WINDOW_SIZE` and `INITIAL_HEADER_TABLE_SIZE` beside
-`DEFAULT_MAX_FRAME_SIZE`, and `SettingValues::default()` built from the three.
-Enforce: a textlint on `\b65_?535\b|\b4096\b` under `src/h2/`, `test_code = "skip"`,
-like `tls-record-size-owner`.
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-*65,535 is written as a literal wherever the initial window is meant.*
-
-`frame::MAX_WINDOW` and `frame::DEFAULT_MAX_FRAME_SIZE` have names, the initial window has none. The literal
-is in `Config::derive`, in `ClientLimits::default`, in the rustdoc of `h2_stream_window`, and seven times in
-the production code of the core's `h2/conn/mod.rs`. `H1_READ_AHEAD` is 65,535 as well, for no protocol reason
-that is stated.
-
-Repair: `frame::DEFAULT_WINDOW` in the core. Say of `H1_READ_AHEAD` that it is a size of our own.
-
-Enforce: a textlint on `65_535` outside `h2/frame`.
-
 ## HTTP-003 - The parser's ceilings are copied into the HTTP/2 connection, where they are unwrapped
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -130,19 +71,6 @@ history, and it is why the table on `Limits` has five rows that name another row
 Enforce: a textlint for `try_with_max_field_line` outside `limits.rs` would catch a
 fifth copy. A type for "head budget" is stronger.
 
-## HTTP-005 - `100-continue` is recognised in five places
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`interpret.rs` (received), `out/request.rs` (`is_continue`, a private helper, used
-twice), `h2/conn/outgoing.rs` (spelled again, over the same `list_elements`), and
-outside `straumr-ws/src/server/request.rs`. It is written as a literal by
-`Request::expect_continue` and by `straumr-http/src/session/http2.rs`. They agree
-today. The helper exists; it is private and behind the `client` feature.
-
-Move: `fields::expects_continue(value: &[u8])` beside the other field rules, and a
-constant for the token. Enforce: textlint on `"100-continue"`.
-
 ## HTTP-006 - The request line and the field line are written by hand in several places
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -167,23 +95,6 @@ the other way, a type that only a check can make.
 Move: `wire::write_request_line` and `write_field` everywhere, and make the status
 line writer public for `straumr-ws`.
 Enforce: a textlint on `b": "` and `b" HTTP/1.1` in code outside `wire.rs`.
-
-## HTTP-007 - Wire codepoints and their names are two lists
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`ErrorCode` and `FrameType` have the constants, and then `name()` matches on the
-raw numbers again. `SettingId`'s `Debug` at least matches on the constants.
-`FrameError::code` has `SettingValue { id: 0x4, .. }` for
-`SettingId::INITIAL_WINDOW_SIZE`, and its test repeats `0x4` and `0x2`.
-`receiving_head` reads the frame type at `const TYPE: usize = 3` although
-`FrameHeader::parse` is the reader of that layout.
-
-The same crate has the answer: `registry!` in `status.rs` makes constant, name and
-text from one line. `straumr-tls` has `u16_id!` with the lint `tls-codepoint-owner`.
-
-Move: one macro for the three. `FrameError::SettingValue { id: SettingId }`.
-Enforce: the macro makes a name without a constant impossible.
 
 ## HTTP-008 - RFC 3986's character sets are written twice
 
@@ -677,34 +588,6 @@ counters already: `Buffer::compacted` and `regrown` under `cfg(test)`, and
 test there prints its timings with `eprintln!`.
 
 Move: count scanned bytes in a unit test and leave timing to `brokkr bench`.
-
-## HTTP-038 - A private copy of the HTTP grammar in `forwarded.rs`
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`is_tchar`, `is_ows` and `trim_ows` are defined there, and
-`straumr_http_core::grammar` exports all three. `straumr-proxy` uses the exported ones.
-Beside it `RawPath::decode` in `params.rs` has its own hex digit, since the core's
-`hex_value` is `pub(crate)`.
-
-The file is adapted from serve-net and still speaks as that crate: "no field serve-net
-reads", and `parse_v4_fast` claims that its accepted set stays the standard one, citing
-the test `test_v4_fast_agrees_with_std`, which does not exist anywhere in this
-repository. The claim matters, since the address decides whom to trust.
-
-Direction: use the core's grammar. Drop `parse_v4_fast` (`Ipv4Addr` parses from ASCII
-quickly enough for a header) or bring the test along.
-
-Enforcement: a textlint for `fn is_(tchar|ows|token)\b` outside of
-`straumr-http-core/src/grammar`.
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- `straumr-server/src/web/forwarded.rs` has private `is_ows`, `trim_ows` and
-  `is_tchar`. All three are public in `straumr_http_core::grammar`. In the same file
-  a blank line is found with `trim_ascii`, which also removes CR, LF and form feed;
-  the field rules leave those out before, so there is no difference in effect. It also
-  speaks of "no field serve-net reads", another crate's name.
 
 ## HTTP-039 - `straumr-ws` has its own `OwnedAuthority`
 
@@ -1223,41 +1106,6 @@ Enforcement: yes, and the precedent is `tls-limits-owner` in `brokkr.toml`, whos
 can be repeated for `src/web/**`. For the docs table, a test or script that lists the
 public `Duration` fields of the config types and requires each name on the page.
 
-## HTTP-069 - `accept_poll_interval` and the branches for neither Unix nor Windows do nothing
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*`Admission::accept_poll_interval` is a public setting that no supported platform reads.*
-
-Its one use, in `Listen::accept_loop`, is behind `#[cfg(not(any(unix, windows)))]`. The Tokio
-listener never looks at it. On Linux, macOS and Windows a caller sets it and nothing says
-that it is ignored. See HTTP-069 for why the branch itself is dead.
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*The branches for neither Unix nor Windows.*
-
-`Listen::accept_loop` (polling, with
-`accept_poll_interval`), `retryable_accept` (`false`), and about ten `#[cfg(any(unix, windows))]`
-around everything else, in this scope alone. What tells me it is dead: `blocking/endpoint.rs`
-and `tls/stream.rs` use `rustix::event` and `straumr_time::sockets` without any such `cfg`,
-the server needs a thread for each connection, no sweep in `brokkr.toml` and no workflow
-builds such a target, and `docs/` names none. What is left would be WASI, which has no
-threads by default. Remove the branches, the setting (HTTP-069) and the `cfg`s, and say
-`compile_error!` for the rest, which is the enforcement.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-*`Admission::accept_poll_interval` does nothing on any supported system.*
-
-It is read once, in `accept_loop`, under `#[cfg(not(any(unix, windows)))]`. Its rustdoc
-says "on drivers without a readiness poller", which reads like a property of a driver a
-Unix user might have. Tokio ignores it as well. The same `cfg` carries a UDP `Bell` in
-`park.rs`. No sweep in `brokkr.toml` compiles such a target, `docs/security.md` lists none
-as tested beyond "WebAssembly", and the crate needs threads, sockets and `poll`, so I
-doubt that one exists where it runs. What tells me it is dead is the `cfg`. What I did not
-do is try to compile it.
-
-Direction: remove the field, the loop and the UDP bell, and refuse such a target with a
-`compile_error!`.
-
 ## HTTP-070 - No configuration of the servers is validated
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -1463,22 +1311,6 @@ and redacts its own cause.
 Enforcement: yes. A private trait `Ours` implemented by each payload type, or one macro
 table that both read. Today a new payload type compiles and is wrong in both.
 
-## HTTP-080 - "The peer is gone" is three lists of `io::ErrorKind`, and they differ
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-  - `Driver::admitted` in `blocking.rs`: `ConnectionReset`, `ConnectionAborted`, `TimedOut`.
-  - `failure::departed`: `BrokenPipe`, `ConnectionAborted`, `ConnectionReset`,
-    `NotConnected`, and `UnexpectedEof`.
-  - `failure::stands`: the first four of these.
-
-  So an upload whose read says `NotConnected`, `BrokenPipe`, or something like "no route to
-  host" still runs the application's handler and then tries to send a reply, where a reset
-  ends the connection. Whether that is wanted for some of them is said nowhere.
-  Fix: one function `is_gone(kind)` in `failure.rs`, with named exceptions at each caller.
-  Enforce: textlint on `ErrorKind::NotConnected` outside `failure.rs`, with
-  `Endpoint::end` as the one exception.
-
 ## HTTP-082 - Three private markers mean "a time ran out"
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -1487,28 +1319,6 @@ table that both read. Today a new payload type compiles and is wrong in both.
 (`tls/stream.rs`) and `Over` (`straumr-time`), and `handshake_error` translates the second to the
 first. Each has its reason, but which one a new wait should use can only be learnt by
 reading all three. One table in the header of `time.rs` would do. No enforcement.
-
-## HTTP-083 - `Router` and `App` panic on a bad route without naming it
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*The mirror: aborts on input of a caller.*
-
-  - `Router::insert` panics on a bad pattern with "invalid route pattern" and "empty route
-    parameter name", and `App` with "duplicate route" and "invalid rest capture". None
-    names the pattern or the method, there is no `# Panics` in the rustdoc, and no
-    `#[track_caller]`, so the location is a line in `router.rs`. An application that registers fifty
-    routes at startup is told that one of them is wrong. Routes can also come from a
-    configuration file. Fix: `try_insert -> Result<_, RouteError { pattern, reason }>`, and
-    the panicking form over it with `track_caller`. `clippy::missing_panics_doc` would hold
-    the documentation.
-  - `/:id/:id` is accepted, and one of the two values is out of reach by name.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-- `App::route` panics on a bad pattern or a duplicate route, with
-  "invalid route pattern" and no pattern in it. The input is the program's own, so a panic
-  is right. The message should name the pattern: it is what the caller typed, not a
-  client's secret.
 
 ## HTTP-084 - What `Stub` keeps to itself
 
@@ -1554,17 +1364,6 @@ drain, cut. `reject` is the same function twice, with the two counters in
   `AdmissionCore` with "what happened" in, "what to do" out, and two thin drivers. That is
   a real rewrite, and the one that would pay most in this scope: findings HTTP-072, HTTP-073, HTTP-077, BUG-041
   and HTTP-085 each have to be fixed twice without it. Enforced by structure.
-
-## HTTP-087 - "Cutting a handshake short is no failure" is decided twice
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-"Cutting a handshake short is no failure" is decided twice, with the same comment, in
-`Server::serve_with_context` (`slot.stopping() || failed.cut_short()`) and in
-`web/blocking.rs` (`phase != Handshake || !cut`). Both swallow *every* handshake failure
-once a stop has begun, also a wrong ALPN list or `Failed::internal`. `Conn::blame` and
-`settle` have been built to tell exactly that apart for heads. Move it to `Slot::failure`
-or `Failed`, and let `stands` decide.
 
 ## HTTP-088 - `Router` has two policies behind a `bool`
 
@@ -2102,15 +1901,6 @@ connection whose peer was slow to take a message. Nothing compares the two setti
 the ping interval is accepted, so the Ping never goes out and every quiet peer is dropped. See HTTP-129 for the
 version in which the rule need not be explained.
 
-## HTTP-127 - The limit on the late search is stated as fixed in one driver
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-The end of the module text in `src/blocking.rs` says "in at most 1024 reads and 1 MiB". `src/tokio.rs` has the
-same sentence with "by default". The allowance is `Limits::close_search`, and 1024 is that divided by
-`SEARCH_READ`, so with another allowance the first is false. The memory section of `src/tokio.rs` says "at
-most 64 KiB of queued messages" where `Limits::send_ahead` decides. Link the setting and leave the number to it.
-
 ## HTTP-128 - The WebSocket crate's tunables have no list
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -2172,27 +1962,6 @@ on its own page, nor does the client in `connect`. A silent peer keeps the threa
 Move: make the deadline a parameter of the plain functions (`Duration::MAX` or `Cutoff` for never) and drop the
 `_until` pair, so that nobody gets the unbounded one by choosing the shorter name. Enforced by: the signature.
 
-## HTTP-131 - WebSocket defaults have no name, and are restated
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-- `Limits` names six defaults as public constants. The two later ones, `send_ahead` and `close_search`, are
-  bare numbers in `Limits::new`.
-- `Keepalive` names none. 5 s and 60 s are in `Keepalive::new`, its rustdoc, the table on `Keepalive`, the
-  comment on `Default for Clock` in `conn/timers.rs`, `finish` in both drivers, `lib.rs`, `README.md`,
-  `docs/timeouts-and-errors.md` and `docs/security.md`. `Dialer::DEFAULT_TIMEOUT` shows the shape.
-- `Default for Clock` takes the close and message timeouts from `Keepalive::new()` and writes `Timeout::Off` for
-  the other two by hand. If `Keepalive::new` ever switches Pings on, a plain `Connection` does not follow. It
-  should call its own `set`.
-- `Limits::DEFAULT_MAX_OUTPUT` is read twice for one connection: by `Limits::new` and by `Writer::new`, which
-  keeps `max_output` a second time. `Connection::with_limits` keeps the two in step by calling `set_limit`. The
-  queue could be given the limits per call, as `write_fragments` and `advance` are.
-- `AcceptPolicy` holds `Option<Keepalive>`, `ClientHandshake` a `Keepalive`. `None` behaves as
-  `Keepalive::new()` in every case, so the `Option` says nothing and `keepalive()` makes the caller handle it.
-
-Enforced by: constants for the first two, with the numbers in rustdoc replaced by links. The last three by removing
-the second copy.
-
 ## HTTP-132 - A wrong WebSocket limit is clamped, or refused without a reason
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -2217,15 +1986,6 @@ On the server side, `ServerHandshake::from_http` holds the retained text to `MAX
 server in front was configured to take. Move: a `max_head` in `Limits`, read by both sides, and passed to
 `UpgradeHeadScan`. Enforced by: nothing mechanical for the relation between the two crates. A family test could
 send one head of 20 KiB through both clients.
-
-## HTTP-134 - The WebSocket client offers what its own server refuses
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`AcceptPolicy::check` never sees more than 64 subprotocols, since a longer offer is `InvalidProtocol`.
-`ClientHandshake::with_protocols` takes any number. The same with the head: `write_request` has no upper
-size, and the server stops at 16 KiB. The client could refuse both with a `ConfigError` before it dials.
-`with_protocols` also differs between the two ends in what it refuses: the client's a repeated name, the server's not.
 
 ## HTTP-136 - The vocabulary of the WebSocket handshake is spelled at every site
 

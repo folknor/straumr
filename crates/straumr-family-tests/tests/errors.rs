@@ -68,6 +68,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_server::Http2Error>();
     error::<straumr_server::blocking::BufferedFinalRequired>();
     error::<straumr_server::tls::IdentityError>();
+    error::<straumr_server::router::RouteError>();
     error::<straumr_server::web::NoPlace>();
     error::<straumr_server::web::NoWorker>();
     error::<straumr_server::web::forwarded::WalkError>();
@@ -88,7 +89,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_tls::kdf::HkdfError>();
     error::<straumr_tls::kdf::Pbkdf2Error>();
     error::<straumr_tls::mldsa::Error>();
-    error::<straumr_tls::mlkem::EncapsKeyCheckError>();
+    error::<straumr_tls::mlkem::KeyValidationError>();
     error::<straumr_tls::rng::RngError>();
     error::<straumr_tls::rsa::Error>();
     error::<straumr_tls::tls::CertificateError>();

@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn differential_vs_montgomery_oracle() {
         let o = Oracle::new();
-        let mut rng = HmacDrbg::<Sha256>::new(b"fe51-differential", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"fe51-differential", b"nonce", &[]);
 
         let edges = edge_values();
         let mut values = [[0u8; 32]; 74];
@@ -670,7 +670,7 @@ mod tests {
     #[test]
     fn lazy_bounds_differential() {
         let o = Oracle::new();
-        let mut rng = HmacDrbg::<Sha256>::new(b"fe51-lazy-bounds", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"fe51-lazy-bounds", b"nonce", &[]);
         let mut rand_below = |bits: u32| -> [u64; 5] {
             let mut l = [0u64; 5];
             for v in &mut l {

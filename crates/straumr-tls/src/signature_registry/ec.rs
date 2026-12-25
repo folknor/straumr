@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn ecdsa_p256_sha256_verify_via_registry() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"reg-ec-p256", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"reg-ec-p256", b"n", &[]);
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn modern_policy_names_its_curves() {
         use crate::signature_registry::{AlgorithmId as Id, Use};
-        let mut rng = HmacDrbg::<Sha256>::new(b"reg-ec-floor", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"reg-ec-floor", b"n", &[]);
         let modern = SignaturePolicy::modern();
         for &curve in CurveId::ALL {
             let key = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
@@ -242,7 +242,7 @@ mod tests {
     /// maps that to a scheme/key mismatch).
     #[test]
     fn ecdsa_entries_refuse_other_curves_and_key_types() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"reg-ec-p256-2", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"reg-ec-p256-2", b"n", &[]);
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();

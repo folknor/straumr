@@ -301,13 +301,7 @@ impl Worker {
             let ran = worker.run(&owned, origin, &inner).await;
             ending.done = true;
             if let Err(failed) = ran {
-                let phase = failed.phase.unwrap_or_else(|| owned.current());
-                // Cutting a handshake short is part of stopping, and of making
-                // room.
-                let cut = owned.stopping() || failed.cut_short();
-                if phase != Phase::Handshake || !cut {
-                    owned.failure(failed.at(phase));
-                }
+                owned.failure(failed);
             }
         });
         Exec {

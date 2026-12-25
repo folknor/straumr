@@ -395,7 +395,7 @@ fn cipher_suite_name_table() {
 /// case.)
 #[test]
 fn negotiated_cipher_suite_is_none_before_handshake() {
-    let mut rng = HmacDrbg::<Sha256>::new(b"suite-none", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"suite-none", b"nonce", &[]);
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),

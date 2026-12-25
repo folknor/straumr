@@ -202,7 +202,8 @@ impl Resolver {
     }
     /// Ask the PAC script at an `http`, `https` or `file` URL.
     pub fn pac_url(url: &str) -> Self {
-        Self::plain(Kind::Pac(Source::Location(url.trim().into())))
+        let url = PacSource::location_url(url).unwrap_or_default();
+        Self::plain(Kind::Pac(Source::Location(url)))
     }
     /// Ask this script. macOS runs it natively and shows it what it shows the one
     /// of [`Self::pac_url`]. Every other system needs the `pac` feature.
@@ -426,7 +427,7 @@ impl Inner {
 
 struct Options {
     clock: Option<Arc<dyn straumr_http::Clock>>,
-    pac_timeout: Duration,
+    lookup_timeout: Duration,
     auto_logon: bool,
     #[cfg(feature = "pac")]
     pac_tuning: crate::PacTuning,
@@ -436,7 +437,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             clock: None,
-            pac_timeout: crate::tuning::PAC_TIMEOUT,
+            lookup_timeout: crate::tuning::LOOKUP_TIMEOUT,
             auto_logon: false,
             #[cfg(feature = "pac")]
             pac_tuning: crate::PacTuning::default(),
@@ -452,7 +453,7 @@ impl Options {
             kind,
             pool: Runner::pool(),
             engine: Arc::new(Engine::new(
-                self.pac_timeout,
+                self.lookup_timeout,
                 self.auto_logon,
                 #[cfg(feature = "pac")]
                 Arc::clone(&clock),
@@ -461,7 +462,7 @@ impl Options {
             )),
             clock,
             given_clock: self.clock,
-            timeout: self.pac_timeout,
+            timeout: self.lookup_timeout,
             logins: self.logins,
         }))
     }
@@ -559,8 +560,8 @@ impl ResolverBuilder {
     /// ends. There can be only so many in a process: past that, reads fail at
     /// once with a `ReaderCapacity`. A reader given with
     /// [`Self::settings_reader`] has to keep to the time itself.
-    pub fn pac_timeout(mut self, timeout: Duration) -> Self {
-        self.options.pac_timeout = timeout;
+    pub fn lookup_timeout(mut self, timeout: Duration) -> Self {
+        self.options.lookup_timeout = timeout;
         self
     }
     /// Sets cache lifetimes and DNS timeouts for the portable PAC engine.
@@ -904,7 +905,7 @@ mod tests {
                 } else {
                     Ok(None)
                 };
-                assert_eq!(end.left(), crate::tuning::PAC_TIMEOUT);
+                assert_eq!(end.left(), crate::tuning::LOOKUP_TIMEOUT);
                 result
             })
             .build();

@@ -55,9 +55,11 @@ pub const MAX_FRAME_SIZE_LIMIT: u32 = 16_777_215;
 /// The largest flow-control window and window increment, 2^31 - 1.
 pub const MAX_WINDOW: u32 = 0x7fff_ffff;
 
-/// The 24 bytes a client sends before its first frame (RFC 9113 section
-/// 3.4).
-pub const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// Initial stream and connection window in bytes (RFC 9113 section 6.9.2).
+pub const INITIAL_WINDOW_SIZE: u32 = 65_535;
+
+/// Initial HPACK dynamic table limit in bytes (RFC 9113 section 6.5.2).
+pub const INITIAL_HEADER_TABLE_SIZE: u32 = 4096;
 
 /// Frame flags (RFC 9113 section 6). A flag a frame type does not define is
 /// ignored when read and never written.
@@ -89,30 +91,34 @@ pub mod flags {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameType(u8);
 
-impl FrameType {
-    /// `DATA`.
-    pub const DATA: Self = Self(0x0);
-    /// `HEADERS`.
-    pub const HEADERS: Self = Self(0x1);
-    /// `PRIORITY` (its signal is deprecated; the frame is still read).
-    pub const PRIORITY: Self = Self(0x2);
-    /// `RST_STREAM`.
-    pub const RST_STREAM: Self = Self(0x3);
-    /// `SETTINGS`.
-    pub const SETTINGS: Self = Self(0x4);
-    /// `PUSH_PROMISE`.
-    pub const PUSH_PROMISE: Self = Self(0x5);
-    /// `PING`.
-    pub const PING: Self = Self(0x6);
-    /// `GOAWAY`.
-    pub const GOAWAY: Self = Self(0x7);
-    /// `WINDOW_UPDATE`.
-    pub const WINDOW_UPDATE: Self = Self(0x8);
-    /// `CONTINUATION`.
-    pub const CONTINUATION: Self = Self(0x9);
-    /// `PRIORITY_UPDATE` (RFC 9218).
-    pub const PRIORITY_UPDATE: Self = Self(0x10);
+codepoints! {
+    FrameType {
+        /// `DATA`.
+        DATA = 0x0,
+        /// `HEADERS`.
+        HEADERS = 0x1,
+        /// `PRIORITY` (its signal is deprecated; the frame is still read).
+        PRIORITY = 0x2,
+        /// `RST_STREAM`.
+        RST_STREAM = 0x3,
+        /// `SETTINGS`.
+        SETTINGS = 0x4,
+        /// `PUSH_PROMISE`.
+        PUSH_PROMISE = 0x5,
+        /// `PING`.
+        PING = 0x6,
+        /// `GOAWAY`.
+        GOAWAY = 0x7,
+        /// `WINDOW_UPDATE`.
+        WINDOW_UPDATE = 0x8,
+        /// `CONTINUATION`.
+        CONTINUATION = 0x9,
+        /// `PRIORITY_UPDATE` (RFC 9218).
+        PRIORITY_UPDATE = 0x10,
+    }
+}
 
+impl FrameType {
     /// The type with this value.
     #[must_use]
     pub const fn new(value: u8) -> Self {
@@ -123,25 +129,6 @@ impl FrameType {
     #[must_use]
     pub const fn value(self) -> u8 {
         self.0
-    }
-
-    /// The type's name, or `None` for a type this crate does not define.
-    #[must_use]
-    pub const fn name(self) -> Option<&'static str> {
-        Some(match self.0 {
-            0x0 => "DATA",
-            0x1 => "HEADERS",
-            0x2 => "PRIORITY",
-            0x3 => "RST_STREAM",
-            0x4 => "SETTINGS",
-            0x5 => "PUSH_PROMISE",
-            0x6 => "PING",
-            0x7 => "GOAWAY",
-            0x8 => "WINDOW_UPDATE",
-            0x9 => "CONTINUATION",
-            0x10 => "PRIORITY_UPDATE",
-            _ => return None,
-        })
     }
 }
 
@@ -249,6 +236,9 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    // The type can be read before the rest of the header arrives.
+    pub(super) const TYPE_OFFSET: usize = 3;
+
     /// Reads a header from the first 9 bytes of `bytes`; `None` when there
     /// are fewer.
     #[must_use]
@@ -256,7 +246,7 @@ impl FrameHeader {
         let h: &[u8; HEADER_LEN] = bytes.get(..HEADER_LEN)?.try_into().ok()?;
         Some(Self {
             len: u32::from_be_bytes([0, h[0], h[1], h[2]]),
-            kind: FrameType(h[3]),
+            kind: FrameType(h[Self::TYPE_OFFSET]),
             flags: h[4],
             stream: StreamId::masked(u32::from_be_bytes([h[5], h[6], h[7], h[8]])),
         })

@@ -80,7 +80,7 @@
 //!
 //! What a peer sends cannot grow memory past the budgets: reassembly grows
 //! with the bytes that arrive, never with the length a header claims, and a
-//! message that stops arriving times out ([`Keepalive`], 60 s by default).
+//! message that stops arriving times out ([`Keepalive`], [`Keepalive::DEFAULT_MESSAGE_TIMEOUT`] by default).
 //! An idle connection holds no buffers at all
 //! ([`Connection::release_memory`]; the async driver does this by itself).
 //!

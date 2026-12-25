@@ -69,6 +69,19 @@ pub enum PacSource {
     Unreadable,
 }
 
+impl PacSource {
+    /// Blank optional locations are absent. A required location uses
+    /// `Unreadable` when this returns `None`.
+    pub(crate) fn location(url: &str) -> Option<Self> {
+        Self::location_url(url).map(Self::Location)
+    }
+
+    pub(crate) fn location_url(url: &str) -> Option<String> {
+        let url = url.trim();
+        (!url.is_empty()).then(|| url.into())
+    }
+}
+
 impl std::fmt::Debug for PacSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

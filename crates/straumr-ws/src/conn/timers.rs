@@ -77,23 +77,22 @@ pub(super) struct Clock {
     now: Millis,
 }
 
-/// A connection's timers start as [`Keepalive::new`]'s: no Ping, no idle
-/// timeout, the 5 s close timeout and the 60 s message timeout, so a
-/// connection whose peer never answers its Close, or never finishes a
-/// message, is released without any configuration.
+/// Use the same defaults as the handshake builders.
 impl Default for Clock {
     fn default() -> Self {
-        Self {
+        let mut clock = Self {
             ping: Timeout::Off,
             idle: Timeout::Off,
-            close: CloseTimer::Waiting(Timeout::from_duration(Keepalive::new().close_timeout())),
-            message: Timeout::from_duration(Keepalive::new().message_timeout()),
+            close: CloseTimer::Waiting(Timeout::Off),
+            message: Timeout::Off,
             last_rx: None,
             ping_sent: false,
             message_timer: ProgressTimer::default(),
             partial_timer: ProgressTimer::default(),
             now: Millis(0),
-        }
+        };
+        clock.set(Keepalive::new());
+        clock
     }
 }
 

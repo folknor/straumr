@@ -20,8 +20,8 @@ fn keylog_tls13_loopback_agrees() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"kl-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"kl-server", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"kl-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"kl-server", b"nonce", &[]);
     let mut client_config = ClientConfig::trusting(roots);
     client_config.options().key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
     let mut client = ClientConnection::new_with_offer(
@@ -91,11 +91,11 @@ fn keylog_tls12_loopback_agrees() {
     use crate::tls::WriterKeyLog;
     use alloc::sync::Arc;
 
-    let mut crng = HmacDrbg::<Sha256>::new(b"kl12-client", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"kl12-server", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"kl12-client", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"kl12-server", b"nonce", &[]);
 
     // Generate an ECDSA P-256 server cert.
-    let mut keyrng = HmacDrbg::<Sha256>::new(b"kl12-key", b"nonce", &[]);
+    let mut keyrng = HmacDrbg::<Sha256>::fixed(b"kl12-key", b"nonce", &[]);
     let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut keyrng)
         .unwrap();
     let validity = Validity::new(

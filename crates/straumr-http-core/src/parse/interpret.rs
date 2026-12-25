@@ -135,7 +135,7 @@ fn scan_fields(
         } else if name.eq_ignore_ascii_case(b"expect") {
             // RFC 9110 section 10.1.1: the expectation is case-insensitive.
             for e in list_elements(value) {
-                if e.eq_ignore_ascii_case(b"100-continue") {
+                if crate::fields::is_continue(e) {
                     facts.expect_continue = true;
                 } else {
                     facts.expect_other = true;

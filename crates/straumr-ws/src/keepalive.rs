@@ -62,8 +62,8 @@ impl Add<Duration> for Millis {
 /// |---|---|---|
 /// | [`ping_interval`](Self::with_ping_interval) | off | no byte arrived for this long: queue one Ping carrying the time, if there is room |
 /// | [`idle_timeout`](Self::with_idle_timeout) | off | no byte arrived for this long: fail with [`IdleTimeout`](crate::WsError::IdleTimeout), Close 1001 queued |
-/// | [`close_timeout`](Self::with_close_timeout) | 5 s | this end sent Close and the peer did not answer: fail with [`CloseTimeout`](crate::WsError::CloseTimeout), nothing more sent |
-/// | [`message_timeout`](Self::with_message_timeout) | 60 s | a data message, or a frame header or control frame, stayed incomplete this long: fail with [`MessageTimeout`](crate::WsError::MessageTimeout), Close 1008 queued |
+/// | [`close_timeout`](Self::with_close_timeout) | [`DEFAULT_CLOSE_TIMEOUT`](Self::DEFAULT_CLOSE_TIMEOUT) | this end sent Close and the peer did not answer: fail with [`CloseTimeout`](crate::WsError::CloseTimeout), nothing more sent |
+/// | [`message_timeout`](Self::with_message_timeout) | [`DEFAULT_MESSAGE_TIMEOUT`](Self::DEFAULT_MESSAGE_TIMEOUT) | a data message, or a frame header or control frame, stayed incomplete this long: fail with [`MessageTimeout`](crate::WsError::MessageTimeout), Close 1008 queued |
 ///
 /// Pass [`Duration::MAX`] to turn a timer off; its getter then returns `None`.
 /// The engine rounds configured delays up to whole milliseconds.
@@ -83,8 +83,8 @@ impl Add<Duration> for Millis {
 /// let k = Keepalive::new()
 ///     .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
 ///     .with_idle_timeout(Duration::from_secs(75));
-/// assert_eq!(k.close_timeout(), Some(Duration::from_secs(5)));
-/// assert_eq!(k.message_timeout(), Some(Duration::from_secs(60)));
+/// assert_eq!(k.close_timeout(), Some(Keepalive::DEFAULT_CLOSE_TIMEOUT));
+/// assert_eq!(k.message_timeout(), Some(Keepalive::DEFAULT_MESSAGE_TIMEOUT));
 /// assert_eq!(k.with_message_timeout(Duration::MAX).message_timeout(), None);
 /// ```
 #[non_exhaustive]
@@ -103,28 +103,33 @@ impl Default for Keepalive {
 }
 
 impl Keepalive {
-    /// Pings and the idle timeout off; close timeout 5 s; message timeout
-    /// 60 s, so a peer that starts a message and stops sending does not
+    /// Default time to wait for the peer's Close.
+    pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Default time to complete an incoming message.
+    pub const DEFAULT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// Pings and the idle timeout off. The default close and message
+    /// deadlines ensure that a peer that starts a message and stops sending does not
     /// hold the connection's reassembly buffer for as long as the TCP
     /// connection lives.
     ///
     /// # Examples
     ///
     /// ```
-    /// use core::time::Duration;
+    /// use straumr_ws::Keepalive;
     ///
-    /// let k = straumr_ws::Keepalive::new();
+    /// let k = Keepalive::new();
     /// assert_eq!((k.ping_interval(), k.idle_timeout()), (None, None));
-    /// assert_eq!(k.close_timeout(), Some(Duration::from_secs(5)));
-    /// assert_eq!(k.message_timeout(), Some(Duration::from_secs(60)));
+    /// assert_eq!(k.close_timeout(), Some(Keepalive::DEFAULT_CLOSE_TIMEOUT));
+    /// assert_eq!(k.message_timeout(), Some(Keepalive::DEFAULT_MESSAGE_TIMEOUT));
     /// ```
     #[must_use]
     pub const fn new() -> Self {
         Self {
             ping: None,
             idle: None,
-            close: Some(Duration::from_secs(5)),
-            message: Some(Duration::from_secs(60)),
+            close: Some(Self::DEFAULT_CLOSE_TIMEOUT),
+            message: Some(Self::DEFAULT_MESSAGE_TIMEOUT),
         }
     }
 
@@ -188,7 +193,8 @@ impl Keepalive {
     /// first check after it passed, so a message whose last bytes are read
     /// before that check is still delivered. In the drivers the time of a
     /// message begins when they get to it, not while the caller is still busy
-    /// with a message ahead of it. The default 60 s takes a full default 16 MiB message at 2.3 Mbit/s or
+    /// with a message ahead of it. The [`default deadline`](Self::DEFAULT_MESSAGE_TIMEOUT)
+    /// takes a full default message at 2.3 Mbit/s or
     /// faster; raise it for larger or slower messages, or pass
     /// [`Duration::MAX`] to never time a message out.
     ///

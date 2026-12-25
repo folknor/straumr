@@ -175,10 +175,7 @@ impl Default for Common {
     fn default() -> Self {
         Self {
             clock: Arc::new(SystemClock),
-            #[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
-            rng: Some(Arc::new(crate::rng::OsRng)),
-            #[cfg(not(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown"))))]
-            rng: None,
+            rng: crate::rng::platform_source(),
             crls: CrlStore::new(),
             verification_time: None,
             alpn_protocols: Vec::new(),
@@ -760,17 +757,6 @@ pub trait EntropySource: Send + Sync {
     /// Calls can come from several threads at once. The implementation owns
     /// any synchronization that its source needs.
     fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError>;
-}
-
-/// Adapts the platform RNG for shared use by endpoints.
-#[cfg(any(unix, windows, // wasm: matches the targets for which `rng::OsRng` is defined.
-        all(target_arch = "wasm32", target_os = "unknown")))]
-impl EntropySource for crate::rng::OsRng {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
-        use crate::rng::RngCore;
-        // `OsRng` is a stateless ZST; a fresh value is equivalent.
-        crate::rng::OsRng.try_fill_bytes(dest)
-    }
 }
 
 /// The versions an endpoint speaks. Never none.

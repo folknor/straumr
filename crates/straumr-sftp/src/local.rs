@@ -22,19 +22,41 @@ fn check_length(file: &File, offset: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Opens a local file, and refuses at once whatever is not a regular one. Opening a
+/// named pipe would wait for its other end, where no timeout of a session reaches.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "regular file checks surround this open"
+)]
+pub(crate) fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected a regular local file");
+    match path.metadata() {
+        Ok(meta) if !meta.is_file() => return Err(invalid()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    // A FIFO can replace the file between metadata and open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
 fn open_source(path: &Path, offset: u64) -> io::Result<File> {
-    let mut file = File::open(path)?;
+    let mut file = open_regular(path, OpenOptions::new().read(true))?;
     check_length(&file, offset)?;
     go_to(&mut file, offset)?;
     Ok(file)
 }
 
 fn open_target(path: &Path, offset: u64) -> io::Result<File> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(offset == 0)
-        .truncate(false)
-        .open(path)?;
+    let mut file = open_regular(path, OpenOptions::new().write(true).create(offset == 0))?;
     check_length(&file, offset)?;
     file.set_len(offset)?;
     go_to(&mut file, offset)?;

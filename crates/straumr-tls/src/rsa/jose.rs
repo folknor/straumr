@@ -11,7 +11,7 @@ const PS256: PssSpec<Mgf1Scheme<Sha256>> = PssSpec::new(PssSalt::Digest);
 
 /// The keys for it, on both sides: RFC 7518 §3.5 demands 2048 bits.
 const POLICY: RsaPolicy = RsaPolicy {
-    min_bits: crate::signature_registry::DEFAULT_MIN_RSA_BITS as usize,
+    min_bits: 2048,
     ..RsaPolicy::DEFAULT
 };
 

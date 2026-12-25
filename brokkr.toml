@@ -280,24 +280,37 @@ message = "name the record-size constant from crates/straumr-tls/src/tls/codec/r
 # use the names. Tests may build unnamed or bogus codepoints on purpose.
 [[textlint]]
 name = "tls-codepoint-owner"
-pattern = '\b(?:ExtensionType|CipherSuite|SignatureScheme|NamedGroup)\(0x[0-9A-Fa-f]+\)'
+pattern = '\b(?:ExtensionType|CipherSuite|SignatureScheme|NamedGroup)\(\s*(?:0x[0-9A-Fa-f_]+|[0-9][0-9_]*)(?:u16)?\s*\)'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection/**/*.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection/**/*.rs", "crates/straumr-tls/src/tls/crypto/**/*.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/tls/plan.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "add the codepoint to the codec's u16_id! table and use its name"
 
 # Handshake state the engines derive in one step is held in one type
 # (`Session12`, `HandshakeKeys`, `ClientFinishKeys`), so no handler unwraps a
-# field on the promise that an earlier handler set it.
+# field on the promise that an earlier handler set it. No `region`: under "code"
+# the text of the message, which this goes by, is not seen.
 [[textlint]]
 name = "tls-engine-no-expect-set"
 pattern = '\.expect\("[^"]*\bset\b[^"]*"\)'
 require_live_paths = true
 paths = ["crates/straumr-tls/src/tls/conn/**/*.rs"]
-region = "code"
 test_code = "skip"
 message = "keep state derived together in one type and fail with an Error, not a panic on call order"
+
+# A plain store and `black_box` promise nothing, so secrets are wiped with
+# volatile stores. The one exception is measured: `wipe_block` in
+# cipher/chacha20.rs, which runs for each block of the scalar path.
+[[textlint]]
+name = "tls-wipe-owner"
+pattern = '\bblack_box\('
+require_live_paths = true
+paths = ["crates/straumr-tls/src/cipher/**/*.rs", "crates/straumr-tls/src/hash/**/*.rs", "crates/straumr-tls/src/kdf/**/*.rs", "crates/straumr-tls/src/rng/**/*.rs"]
+region = "code"
+test_code = "skip"
+allow_marker = "// measured: per-block wipe"
+message = "wipe with crate::zeroize or cpu::wipe, and take a mask through crate::ct::barrier"
 
 # Code unused on some targets says so per item with `expect(dead_code)`, so the
 # attribute fails the build the day the code becomes used or goes away.
@@ -586,6 +599,62 @@ paths = ["crates/straumr-proxy/src/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED"
+
+# What both versions of HTTP and the WebSocket handshake recognize is spelled
+# once in the core. Tests write the bytes out, since they check the constant too.
+[[textlint]]
+name = "http2-preface-owner"
+pattern = 'PRI \* HTTP/2'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs", "devtools/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/preface.rs"]
+region = "string"
+test_code = "skip"
+message = "use straumr_http_core::H2_PREFACE or is_h2_preface"
+
+[[textlint]]
+name = "http-continue-owner"
+pattern = '(?i)100-continue'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/fields.rs"]
+region = "string"
+test_code = "skip"
+message = "use CONTINUE_EXPECTATION or is_continue of straumr_http_core::fields"
+
+# The values that HTTP/2 gives a connection before any SETTINGS. In these files
+# either number is nearly always one of them.
+[[textlint]]
+name = "http2-initial-values-owner"
+pattern = '\b(?:65_?535|4_?096)(?:[iu](?:8|16|32|64|128|size))?\b'
+require_live_paths = true
+paths = ["crates/straumr-http-core/src/h2/**/*.rs", "crates/straumr-http/src/client.rs", "crates/straumr-http/src/limits.rs", "crates/straumr-http/src/session/http2.rs", "crates/straumr-server/src/web/h2.rs", "crates/straumr-server/src/web/h2/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/h2/frame/mod.rs"]
+region = "code"
+test_code = "skip"
+allow_marker = "// no HTTP/2 initial value"
+message = "use INITIAL_WINDOW_SIZE or INITIAL_HEADER_TABLE_SIZE of h2::frame, or mark a number that is neither"
+
+# The names and codes of SFTP come from the crate's own tables. tests/wire.rs
+# spells them out, as vectors that depend on none of them.
+[[textlint]]
+name = "sftp-extension-name-owner"
+pattern = '@openssh\.com'
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-sftp/tests/**/*.rs"]
+exclude = ["crates/straumr-sftp/src/proto/extension.rs", "crates/straumr-sftp/tests/wire.rs"]
+region = "string"
+message = "use the name of a straumr_sftp::Extension"
+
+[[textlint]]
+name = "sftp-message-kind-names"
+pattern = '\.message\(\s*[0-9]'
+require_live_paths = true
+paths = ["crates/straumr-sftp/tests/**/*.rs"]
+exclude = ["crates/straumr-sftp/tests/wire.rs"]
+region = "code"
+multiline = true
+message = "use straumr_sftp::proto::kinds"
 
 [[textlint]]
 name = "sftp-temporary-name-entropy"

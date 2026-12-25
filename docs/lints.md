@@ -59,8 +59,11 @@ the standard library, socket2, rustix, Tokio and async-net. What to do instead:
   says why a peer that has gone does no harm there, in a test for instance that it holds
   the other end itself.
 
-Clippy reads only the nearest `clippy.toml`. That of `straumr-proxy` repeats the list,
-and the `workspace` script compares the two.
+Clippy reads only the nearest `clippy.toml`. Those of `straumr-proxy` and `straumr-sftp`
+repeat the list beside bans of their own, and the `workspace` script compares them with
+the root's. `straumr-proxy` bans the system's clocks, and `straumr-sftp` every open of a
+local file but the one in `local::open_regular`, since opening a named pipe can wait for
+ever.
 
 ## unsafe
 
@@ -117,7 +120,8 @@ comment if only one crate needs it.
 The separate `workspace` script checks dependency inheritance, production
 features that mention dev-only dependencies, that a crate's own `clippy.toml` has the
 root's list, and that the sweeps with every
-feature (`all`, `windows-all`, `macos-all`) list every package and feature.
+feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
+packages) list every package and feature.
 
 ## Other platforms
 
@@ -159,6 +163,20 @@ In `brokkr.toml`, all text-only and fast:
   accelerated kernels inside the scheme `src/cpu.rs` describes, where the
   compiler compares a kernel's instructions with what was probed. They are
   tripwires for the ways around it, not the check itself.
+- `tls-wipe-owner`: no `black_box` in the symmetric code of `straumr-tls`, where it once
+  stood in for a wipe. Secrets are wiped with volatile stores. The one exception carries
+  the marker `// measured: per-block wipe` and its reason.
+- `tls-codepoint-owner`: the TLS engines take an extension, suite, group or signature
+  scheme by its name in the codec's tables, never by its number.
+- `http2-preface-owner` and `http-continue-owner`: the HTTP/2 preface and the
+  `100-continue` expectation are spelled in `straumr-http-core` alone.
+- `http2-initial-values-owner`: 65,535 and 4096 in the HTTP/2 code are the named initial
+  values of a connection. A line where the number is something else ends in
+  `// no HTTP/2 initial value`.
+- `sftp-extension-name-owner` and `sftp-message-kind-names`: `straumr-sftp` and its tests
+  use the crate's names for extensions and message kinds. `tests/wire.rs` spells them out,
+  since it checks them. All of these rules leave other tests free to write wire bytes, but
+  for the two of SFTP.
 - `proxy-login-status-name`: `straumr-proxy` compares with the named status and
   not with a bare 407. Comments and tests may write the number.
 - `tls-features` (a script check, `scripts/check_tls_features.py`): no

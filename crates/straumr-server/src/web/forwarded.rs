@@ -1,6 +1,7 @@
 //! Client IP resolution. Choose one forwarding header per listener.
 use crate::RequestHead;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
+use straumr_http_core::grammar::{is_ows, is_tchar, trim_ows};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Forwarding {
@@ -88,7 +89,7 @@ pub fn client_ip(
 /// never reads the rest of the line.
 ///
 /// Quoted strings are tracked by toggling on every `"`. That is exact
-/// because no field serve-net reads may carry a backslash escape inside a
+/// because no field this server reads may carry a backslash escape inside a
 /// quoted string; a line with a backslash in quoted mode is refused.
 struct RevElements<'h> {
     line: &'h [u8],
@@ -158,58 +159,9 @@ fn trim_span(line: &[u8], mut s: usize, mut e: usize) -> (usize, usize) {
     (s, e)
 }
 
-fn is_ows(b: u8) -> bool {
-    b == b' ' || b == b'\t'
-}
-
-fn trim_ows(v: &[u8]) -> &[u8] {
-    let (s, e) = trim_span(v, 0, v.len());
-    &v[s..e]
-}
-
-/// A dotted-quad IPv4 address read straight from bytes: four decimal
-/// octets of at most 255, each one to three digits with no leading zero.
-/// Every address it accepts, `Ipv4Addr::from_str` accepts with the same
-/// value; anything else is `None` and goes to the standard parser, so the
-/// accepted set stays exactly the standard one (`test_v4_fast_agrees_with_std`).
-#[inline]
-fn parse_v4_fast(s: &[u8]) -> Option<Ipv4Addr> {
-    let mut octets = [0u8; 4];
-    let mut i = 0;
-    for (k, octet) in octets.iter_mut().enumerate() {
-        if k > 0 {
-            if s.get(i) != Some(&b'.') {
-                return None;
-            }
-            i += 1;
-        }
-        let start = i;
-        let mut v: u16 = 0;
-        while let Some(&b) = s.get(i) {
-            if !b.is_ascii_digit() {
-                break;
-            }
-            if i - start == 3 {
-                return None;
-            }
-            v = v * 10 + u16::from(b - b'0');
-            i += 1;
-        }
-        let len = i - start;
-        if len == 0 || (len > 1 && s[start] == b'0') {
-            return None;
-        }
-        *octet = u8::try_from(v).ok()?;
-    }
-    (i == s.len()).then(|| Ipv4Addr::from(octets))
-}
-
 /// An `X-Forwarded-For` entry: an IPv4 or IPv6 literal, IPv6 optionally in
 /// brackets, no port, no zone id.
 fn parse_xff_entry(entry: &[u8]) -> Result<IpAddr, WalkError> {
-    if let Some(ip) = parse_v4_fast(entry) {
-        return Ok(IpAddr::V4(ip));
-    }
     let text = core::str::from_utf8(entry).map_err(|_| WalkError::Malformed)?;
     let inner = match text.strip_prefix('[') {
         Some(rest) => {
@@ -244,7 +196,7 @@ fn parse_forwarded_element(element: &[u8]) -> Result<IpAddr, WalkError> {
 
 /// Calls `f(name, value)` for every `name=value` pair of an element, with the
 /// value unquoted. A quoted value with a backslash escape is refused: no
-/// parameter serve-net reads may contain one.
+/// parameter this server reads may contain one.
 fn for_each_pair<'e>(
     element: &'e [u8],
     mut f: impl FnMut(&'e [u8], &'e [u8]) -> Result<(), WalkError>,
@@ -307,10 +259,7 @@ fn parse_node(value: &[u8]) -> Result<IpAddr, WalkError> {
             Some(at) => (&text[..at], &text[at..]),
             None => (text, ""),
         };
-        let ip = match parse_v4_fast(h.as_bytes()) {
-            Some(ip) => ip,
-            None => h.parse().map_err(|_| WalkError::Malformed)?,
-        };
+        let ip = h.parse().map_err(|_| WalkError::Malformed)?;
         (IpAddr::V4(ip), p)
     };
     if !port.is_empty() {
@@ -330,6 +279,16 @@ fn parse_node(value: &[u8]) -> Result<IpAddr, WalkError> {
     Ok(host)
 }
 
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_header_formats_require_standard_ipv4_literals() {
+        for text in ["010.0.0.1", "1.2.3.256", "1.2.3", "1.2.3.4"] {
+            let expected = text.parse::<IpAddr>().ok();
+            assert_eq!(parse_xff_entry(text.as_bytes()).ok(), expected);
+            assert_eq!(parse_node(text.as_bytes()).ok(), expected);
+        }
+    }
 }

@@ -108,7 +108,10 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
             // connection of a network without a script under
             // `PacFailure::Error`, and outlive the network.
             Some(_) if s.auto_detect => None,
-            Some(url) => Some(script(url.map(str::trim), PacSource::Location)),
+            Some(url) => Some(
+                url.and_then(PacSource::location)
+                    .unwrap_or(PacSource::Unreadable),
+            ),
             None => match values.text("ProxyAutoConfigJavaScript") {
                 // Discovery finds locations only, so somebody configured this
                 // text, and discovery must not answer in its place.

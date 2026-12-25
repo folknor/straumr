@@ -132,6 +132,10 @@ impl App {
     /// The handler returns a [`Response`], a [`Reply`], or a [`Result`] of one
     /// with an [`io::Error`](std::io::Error) or a
     /// [`BodyError`](crate::BodyError), so `?` works.
+    ///
+    /// # Panics
+    /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
+    #[track_caller]
     pub fn route<F>(
         &mut self,
         method: crate::Method,
@@ -139,6 +143,22 @@ impl App {
         limit: BodyLimit,
         handler: impl Fn(Request) -> F + Send + Sync + 'static,
     ) where
+        F: Future<Output: Into<Reply>> + Send + 'static,
+    {
+        if let Err(error) = self.try_route(method, path, limit, handler) {
+            panic!("{error}");
+        }
+    }
+
+    /// Like [`route`](Self::route), returning the registration error on failure.
+    pub fn try_route<F>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        handler: impl Fn(Request) -> F + Send + Sync + 'static,
+    ) -> Result<(), crate::router::RouteError>
+    where
         F: Future<Output: Into<Reply>> + Send + 'static,
     {
         self.routes.insert_app(
@@ -151,7 +171,7 @@ impl App {
                     Box::pin(async move { handler.await.into() })
                 }),
             },
-        );
+        )
     }
     /// Invoke the same application stack without HTTP serialization.
     ///

@@ -46,7 +46,8 @@ use crate::rsa::BoxedRsaPrivateKey;
 use crate::tls::codec::extension as ext;
 
 use crate::tls::codec::handshake12::{
-    CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, signed_message,
+    CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, build_finished,
+    signed_message,
 };
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
@@ -56,7 +57,8 @@ use crate::tls::crypto::Transcript;
 use crate::tls::crypto::aead12::RecordCrypter12;
 
 use crate::tls::crypto::prf::{
-    check_exporter, extended_master_secret, finished_verify_data, master_secret, tls12_exporter,
+    Label, VerifyData, check_exporter, extended_master_secret, finished_verify_data, master_secret,
+    tls12_exporter,
 };
 
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
@@ -404,6 +406,11 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         self.rec.io.pending_output()
     }
 
+    #[cfg(test)]
+    pub(crate) fn transcript_len_for_test(&self) -> usize {
+        self.transcript.buffered_len()
+    }
+
     /// Whether the handshake is still in progress.
     pub fn is_handshaking(&self) -> bool {
         !matches!(self.state, State::Connected | State::Closed(_))
@@ -569,7 +576,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         {
             return Err(Error::InappropriateFallback);
         }
-        if ch.legacy_version < 0x0303 {
+        if ch.legacy_version < ProtocolVersion::TLSv1_2.as_u16() {
             return Err(Error::UnsupportedVersion);
         }
 
@@ -578,7 +585,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         }
         if let Some(body) = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS) {
             ext::client_offers_tls13(body)?;
-            if !body[1..].chunks_exact(2).any(|v| v == [3, 3]) {
+            let tls12 = ProtocolVersion::TLSv1_2.as_u16().to_be_bytes();
+            if !body[1..].chunks_exact(2).any(|v| v == tls12) {
                 return Err(Error::UnsupportedVersion);
             }
         }
@@ -1089,9 +1097,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         if msg_type != hs_type::FINISHED {
             return Err(Error::UnexpectedMessage);
         }
-        if body.len() != 12 {
-            return Err(Error::Decode);
-        }
+        let body: &VerifyData = body.try_into().map_err(|_| Error::Decode)?;
         if !self.rec.peer_keys_active() {
             return Err(Error::UnexpectedMessage);
         }
@@ -1123,7 +1129,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         crate::tls::crypto::prf::verify_finished(
             suite.hash,
             master.bytes(),
-            b"client finished",
+            Label::CLIENT_FINISHED,
             th.as_slice(),
             body,
         )?;
@@ -1139,11 +1145,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         let verify_data = finished_verify_data(
             suite.hash,
             master.bytes(),
-            b"server finished",
+            Label::SERVER_FINISHED,
             th2.as_slice(),
         );
         let finished = build_finished(&verify_data);
-        self.transcript.update(&finished);
         self.rec.emit_encrypted(ContentType::Handshake, &finished)?;
 
         self.rec.close_ccs_window();
@@ -1151,19 +1156,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         if !self.ems_negotiated {
             self.session.forget_master();
         }
+        self.transcript.seal();
         self.state = State::Connected;
         Ok(())
     }
-}
-
-/// Builds a TLS 1.2 `Finished` handshake message body from a 12-byte
-/// `verify_data`.
-fn build_finished(verify_data: &[u8; 12]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + 12);
-    out.push(hs_type::FINISHED);
-    out.extend_from_slice(&[0, 0, 12]);
-    out.extend_from_slice(verify_data);
-    out
 }
 
 /// RFC 8446 §4.1.3 marks a TLS 1.3 server negotiating TLS 1.2.
@@ -1273,7 +1269,7 @@ mod tests {
     #[test]
     fn server12_caps_handshake_reassembly() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::new(b"s12-reasm", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-reasm", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
 
         // First fragment: a handshake header claiming a ~16 MiB ClientHello
@@ -1325,11 +1321,11 @@ mod tests {
     #[test]
     fn server12_rejects_no_overlap_suite() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::new(b"s12-bad", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-bad", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
 
         // Build a synthetic CH that lists only TLS_NULL_WITH_NULL_NULL.
-        let mut crng = HmacDrbg::<Sha256>::new(b"s12-bad-c", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-bad-c", b"nonce", &[]);
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1376,7 +1372,7 @@ mod tests {
                 extensions,
             }
             .encode();
-            let rng = HmacDrbg::<Sha256>::new(b"ec-formats", b"nonce", &[]);
+            let rng = HmacDrbg::<Sha256>::fixed(b"ec-formats", b"nonce", &[]);
             let mut server = ServerConnection12::new(test_rsa_server_config(), rng);
             server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw)?;
             Ok::<_, Error>(server.peer_formats)
@@ -1397,10 +1393,10 @@ mod tests {
     #[test]
     fn server12_requires_signature_algorithms() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::new(b"s12-nosig", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-nosig", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::new(b"s12-nosig-c", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-nosig-c", b"nonce", &[]);
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1440,10 +1436,10 @@ mod tests {
     #[test]
     fn server12_rejects_client_without_extended_master_secret_by_default() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::new(b"s12-noems", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-noems", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::new(b"s12-noems-c", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-noems-c", b"nonce", &[]);
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1481,10 +1477,10 @@ mod tests {
     fn server12_accepts_no_ems_when_requirement_disabled() {
         let cfg =
             test_rsa_server_config().configure(|opts| opts.require_extended_master_secret = false);
-        let rng = HmacDrbg::<Sha256>::new(b"s12-noems-ok", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-noems-ok", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::new(b"s12-noems-ok-c", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-noems-ok-c", b"nonce", &[]);
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1524,7 +1520,7 @@ mod tests {
         // A legacy TLS 1.2 ClientHello (no supported_versions), reused for both
         // server variants.
         let build_ch = || {
-            let mut crng = HmacDrbg::<Sha256>::new(b"s12-dgrd-c", b"nonce", &[]);
+            let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-dgrd-c", b"nonce", &[]);
             let mut random = [0u8; 32];
             crng.try_fill_bytes(&mut random).unwrap();
             let ch = ClientHello {
@@ -1554,7 +1550,7 @@ mod tests {
 
         let server_random = |supports_tls13: bool| -> [u8; 32] {
             let cfg = test_rsa_server_config().with_supports_tls13(supports_tls13);
-            let rng = HmacDrbg::<Sha256>::new(b"s12-dgrd", b"nonce", &[]);
+            let rng = HmacDrbg::<Sha256>::fixed(b"s12-dgrd", b"nonce", &[]);
             let mut s = ServerConnection12::new(cfg, rng);
             s.read_tls(&build_ch());
             s.process_new_packets().unwrap();
@@ -1576,10 +1572,10 @@ mod tests {
     #[test]
     fn server12_emits_full_server_flight() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::new(b"s12-flight", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-flight", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::new(b"s12-flight-c", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-flight-c", b"nonce", &[]);
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1639,7 +1635,7 @@ mod tests {
     #[test]
     fn server12_rejects_empty_handshake_fragment() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::new(b"s12-empty-hs", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-empty-hs", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
         let mut rec = Vec::new();
         write_record(
@@ -1723,7 +1719,7 @@ mod tests {
         let server_cfg = test_rsa_server_config()
             .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let rng = HmacDrbg::<Sha256>::new(b"f1-s12", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"f1-s12", b"nonce", &[]);
         let mut s = ServerConnection12::new(server_cfg, rng);
         s.state = State::WaitClientCertificate;
 
@@ -1766,7 +1762,7 @@ mod tests {
         let server_cfg = test_rsa_server_config()
             .configure(|opts| opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true)))
             .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-        let rng = HmacDrbg::<Sha256>::new(b"f1-s12-ok", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"f1-s12-ok", b"nonce", &[]);
         let mut s = ServerConnection12::new(server_cfg, rng);
         s.state = State::WaitClientCertificate;
 
@@ -1785,7 +1781,7 @@ mod tests {
     fn tls12_ecdhe_rejects_compressed_points() {
         use super::super::client12::peer_uncompressed_point;
         use crate::ec::BoxedEcdhPrivateKey;
-        let mut rng = HmacDrbg::<Sha256>::new(b"s12-compressed", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"s12-compressed", b"nonce", &[]);
         for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
             let sk = BoxedEcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
             let unc = sk.public_key().to_sec1();
@@ -1813,10 +1809,10 @@ mod tests {
     #[test]
     fn server12_rejects_oversized_session_id() {
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::new(b"s12-sid", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-sid", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
 
-        let mut crng = HmacDrbg::<Sha256>::new(b"s12-sid-c", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-sid-c", b"nonce", &[]);
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
@@ -1850,7 +1846,7 @@ mod tests {
     #[test]
     fn server12_clamps_record_size_limit_above_protocol_max() {
         fn hello_with_limit(limit: u16) -> Vec<u8> {
-            let mut crng = HmacDrbg::<Sha256>::new(b"s12-rsl-c", b"nonce", &[]);
+            let mut crng = HmacDrbg::<Sha256>::fixed(b"s12-rsl-c", b"nonce", &[]);
             let mut random = [0u8; 32];
             crng.try_fill_bytes(&mut random).unwrap();
             let ch = ClientHello {
@@ -1879,14 +1875,14 @@ mod tests {
         }
 
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::new(b"s12-rsl", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-rsl", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
         s.read_tls(&hello_with_limit(65535));
         assert!(s.process_new_packets().is_ok());
         assert!(s.peer_offered_record_size_limit);
 
         let cfg = test_rsa_server_config();
-        let rng = HmacDrbg::<Sha256>::new(b"s12-rsl", b"nonce", &[]);
+        let rng = HmacDrbg::<Sha256>::fixed(b"s12-rsl", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
         s.read_tls(&hello_with_limit(63));
         assert!(matches!(

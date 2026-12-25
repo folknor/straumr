@@ -193,7 +193,10 @@ impl Engine for H2Engine {
             fields.push(HeaderField::new(b"content-length", len.as_bytes()));
         }
         if !empty && r.expect_continue {
-            fields.push(HeaderField::new(b"expect", b"100-continue"));
+            fields.push(HeaderField::new(
+                b"expect",
+                straumr_http_core::fields::CONTINUE_EXPECTATION,
+            ));
         }
         fields.extend(r.headers.iter().map(HeaderField::from));
         let key = self
@@ -429,7 +432,7 @@ mod tests {
         cfg.limits.h2_connection_window = 654_321;
         cfg.validate().unwrap();
         let engine = H2Engine::new(&cfg, Instant::now());
-        let output = &engine.output()[frame::PREFACE.len()..];
+        let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
         let Decoded::Frame {
             frame: Frame::Settings(settings),
             len,

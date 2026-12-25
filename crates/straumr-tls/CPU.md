@@ -1,7 +1,4 @@
-# CPU dispatch and memory audit
-
-The review covered every accelerated kernel and unsafe block in the source,
-including tests and non-host targets.
+# Runtime CPU dispatch and baseline target
 
 ## Dispatch
 
@@ -10,7 +7,7 @@ can generate unsupported instructions outside any guarded function and can
 make a standard feature probe a compile-time constant. The unit test
 `build_stays_within_sandy_bridge` fails a test build compiled with any of the
 later features it lists unless `STRAUMR_NATIVE_BUILD` declares it native
-(see `docs/test-environment.md`).
+(see [test environment](https://github.com/folknor/straumr/blob/main/docs/test-environment.md)).
 
 `src/cpu.rs` uses Rust's OS-aware feature detection. On x86-64 this includes
 the XCR0 requirements for AVX (XMM and YMM) and AVX-512 (also opmask and
@@ -23,8 +20,11 @@ kernel's features. A token's features are listed once, in the table in
 kernel's entry point are both generated from that row, and the compiler checks
 the rest: a kernel does not compile if it enables a feature its token does not
 prove, or uses an intrinsic its features do not cover. `src/cpu.rs` describes
-the two forms a kernel can take. Keys, moduli and sponges carry the token of
-the kernel they were made for, so nothing is probed again.
+the two forms a kernel can take. AES, GHASH, ChaCha20, ChaCha20-Poly1305, accelerated
+moduli and parallel Keccak retain capability tokens at construction. Message
+length still determines which enabled kernels can run. SHA-1 and SHA-2 query
+cached capabilities on each compression run. In tests, construct keyed contexts
+inside the capability level being exercised.
 
 A token requires the whole of its row, and whatever
 [rustc implies](https://doc.rust-lang.org/reference/attributes/codegen.html#x86-or-x86_64)
@@ -51,9 +51,9 @@ compiler's check, and on building for the baseline.
 | hash/{sha1,sha256,sha512,sha512_arm,sha_hw} | SHA-1/256 require SHA and SSE through SSE4.1, or Arm SHA2 and NEON; without SHA, SHA-256 schedules in XMM and requires AVX or SSSE3. SHA-512 requires AVX2 and both BMI features, plus F and VL for the wider schedule, or Arm SHA3 including SHA2; its XMM schedule requires AVX. Whole 64/128-byte blocks, fixed state arrays and a separate final single block bound the loads. |
 | hash/keccak_x4 | AVX2 or AVX-512F. The interleaved permutation borrows exactly 25 × 4 or 25 × 8 words. Absorption checks the rate and leaves room for padding. |
 | bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers copy fixed arrays of eight or four u64 lanes respectively. |
-| ct/barrier | Empty assembly barriers constrain register optimization. They access no memory and issue no optional instructions. |
+| ct/barrier | x86-64 and AArch64 use empty assembly to constrain register optimization. Other targets and constant functions in `bignum::montgomery` use `core::hint::black_box` as a best-effort barrier. |
 | zeroize | Exclusive slices provide the extent. Volatile byte stores reach word alignment, whole words stay within the slice, then a byte tail. Spare storage uses MaybeUninit. String erasure leaves valid UTF-8. |
-| rng/{mod,linux_getrandom,wasm} | Writable slices supply the pointer and byte count to the platform RNG or host import. Linux handles short reads and EINTR and rejects zero or oversized progress. The syscall assembly declares register inputs, outputs and clobbers. The test writer uses the supplied remaining buffer. |
+| rng/{mod,linux_getrandom,wasm} | Writable slices supply the pointer and byte count to the platform RNG or host import. Linux handles short reads and EINTR and rejects zero or oversized progress. The syscall assembly declares register inputs, outputs and clobbers. |
 
 ## Secret-dependent work
 
@@ -72,50 +72,8 @@ loops, masked window selection and a public-key result check. Keys with
 prime factors also use base blinding. Keys built from the modulus and
 exponents alone lack the factors needed by this blinding implementation.
 Variable-time public verification, parsing, public lengths, sampling retries
-and final success/failure are outside that claim. The release disassembly
-spot check included division in AES expansion (word index modulo key width)
-and Montgomery reduction (limb counts). This is a source review and selected
-machine-code checks, without a compiler-level constant-time proof, a timing
-or taint study, or execution on Arm, Windows or Wasm.
-
-## Hardware run
-
-The commands, the fixtures and the converter below are in the repository and not in
-the published package. The figures are of the build of that time.
-
-From the workspace root, set `RUSTFLAGS=-Ctarget-cpu=x86-64` before running
-`brokkr test -p straumr-tls --release cpu_`, `tls_gcm_dispatch` and
-`public_versions` as separate filters. The all-feature release test
-executables were built locally. All three fingerprints had that baseline.
-The two machines used the same binaries. On the Xeon the fixture root
-`STRAUMR_TEST_ROOT` pointed to the copied crate directory containing
-`testdata/wycheproof`. See the [test environment](../../docs/test-environment.md)
-for current fixture and scratch settings.
-
-With `STRAUMR_EXPECT_XMM=1` on the Xeon, `tls_gcm_dispatch` checked the
-baseline and recorded completion inside the fused kernel for both seal
-and open of TLS 1.2 and 1.3 records. Each processed 1,024 whole blocks
-at one block per vector. The matching unit binary on both machines had
-SHA-256 `0e43f722b0be5a263b909ab8fa1aa63ef1d3d10f2bd8427defdb3984db0fb4ff`.
-`objdump -d -C` shows AESENC and PCLMUL instructions in both
-`wide_x86::xmm::gcm::<10, ...>` specializations. The Ryzen ran the ZMM
-kernel. Both hosts also negotiated each version separately with example.com
-using configured trust roots and received HTTP 200.
-
-| Processor | TLS 1.2 pairs/s | TLS 1.3 pairs/s | AES-128-GCM MiB/s | ChaCha20-Poly1305 MiB/s |
-|---|---:|---:|---:|---:|
-| Xeon E5-1650 | 1750.3 | 1534.1 | 1152.0 | 314.2 |
-| Ryzen 9 9950X3D2 | 3273.4 | 3928.8 | 17672.1 | 5223.6 |
-
-Medians of three two-second runs per metric on shared, unpinned machines.
-Local results varied substantially with load. Each full handshake uses
-fresh in-memory client and server connections, X25519, a verified P-256
-identity, AES-128-GCM and no resumption. The AEAD unit benchmark seals
-16 KiB in place with five bytes of AAD and distinct nonces, reusing the
-expanded key. It includes the unit-test dispatch instrumentation.
-The Xeon's ChaCha20-Poly1305 figure predates the XMM ChaCha kernel.
-After measurement we checked vector counts, removed unused curve accessors
-and updated comments. The dispatch evidence above is from the final build.
+and final success/failure are outside that claim. These claims describe
+source-level control flow and memory access. Compiler transformations can affect timing.
 
 `STRAUMR_TEST_CPU` holds a unit-test process to one capability level; the
 level tests above need no mask. Integration tests link production

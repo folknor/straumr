@@ -1,5 +1,25 @@
 //! Sans-IO HTTP/2 engine.
 
+macro_rules! codepoints {
+    ($ty:ident { $( $(#[$attr:meta])* $name:ident = $value:literal, )* }) => {
+        impl $ty {
+            $(
+                $(#[$attr])*
+                pub const $name: Self = Self($value);
+            )*
+
+            /// The registered name, or `None` for an unknown wire value.
+            #[must_use]
+            pub const fn name(self) -> Option<&'static str> {
+                match self {
+                    $(Self::$name => Some(stringify!($name)),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 pub mod conn;
 mod error;
 pub mod frame;

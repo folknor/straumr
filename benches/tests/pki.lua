@@ -105,10 +105,11 @@ test("rsa-public-key 4096 binds its key and checks the bits", function()
         bench = "rsa-public-key",
         params = { "--bits", "4096" },
         calls = { { exit = 0, stderr = block {
-            "window_ms=60000.0", "count=600000", "modulus_bits=2048",
+            "window_ms=60000.0", "count=1750000", "modulus_bits=2048",
         } } },
     }
     assert(r.outcome == "failed", r.outcome)
+    assert(string.find(r.reason, "the key has 2048 bits, not 4096", 1, true), r.reason)
     assert(flag(r.calls[1].argv, "key") == FIXTURES .. "rsa/rsa4096.pem")
     assert(flag(r.calls[1].argv, "bits") == "4096")
 end)

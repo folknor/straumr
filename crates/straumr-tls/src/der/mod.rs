@@ -9,6 +9,7 @@ mod oid;
 mod pem;
 pub mod pkcs8;
 mod writer;
+pub(crate) use writer::encode_unsigned;
 
 pub(crate) use oid::is_canonical_oid;
 pub use oid::{encode_oid_arcs, oid_tlv, parse_oid};
@@ -131,6 +132,14 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
         Reader { data }
+    }
+
+    /// Opens the sole SEQUENCE and rejects trailing data outside it.
+    pub(crate) fn only_sequence(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut outer = Self::new(bytes);
+        let sequence = outer.read_sequence()?;
+        outer.finish()?;
+        Ok(sequence)
     }
 
     /// Returns true if all input has been consumed.

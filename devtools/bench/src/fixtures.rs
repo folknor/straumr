@@ -161,10 +161,15 @@ struct Keys {
     drawn: usize,
 }
 
+/// The seeds are the names of the fixtures, written out in this file.
+fn drbg(seed: &str) -> HmacDrbg<Sha256> {
+    HmacDrbg::new(seed.as_bytes(), b"straumr-bench fixtures", &[]).expect("a fixture has a name")
+}
+
 impl Keys {
     fn new(seed: &str, kind: Kind) -> Self {
         Self {
-            drbg: HmacDrbg::<Sha256>::new(seed.as_bytes(), b"straumr-bench fixtures", &[]),
+            drbg: drbg(seed),
             kind,
             drawn: 0,
         }
@@ -538,7 +543,7 @@ fn json_fixture(dir: &Path) -> Result<u64, Failure> {
     ];
     const LAST: [&str; 6] = ["vej", "gade", "allé", "vænget", "stien", "parken"];
 
-    let mut drbg = HmacDrbg::<Sha256>::new(b"straumr-bench/json", b"straumr-bench fixtures", &[]);
+    let mut drbg = drbg("straumr-bench/json");
     let mut draw = |below: u64| -> Result<u64, Failure> {
         let mut bytes = [0; 8];
         drbg.generate(&mut bytes, &[])

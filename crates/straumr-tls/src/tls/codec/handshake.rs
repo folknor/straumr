@@ -243,7 +243,7 @@ impl ServerHello {
         let mut out = Vec::new();
         put_u8(&mut out, hs_type::SERVER_HELLO);
         with_len_u24(&mut out, |b| {
-            put_u16(b, 0x0303);
+            put_u16(b, crate::tls::ProtocolVersion::TLSv1_2.as_u16());
             b.extend_from_slice(&self.random);
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
             put_u16(b, self.cipher_suite.0);
@@ -260,7 +260,7 @@ impl ServerHello {
     /// has it answer with `protocol_version`.
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut c = ReadCursor::new(body);
-        if c.u16()? != 0x0303 {
+        if c.u16()? != crate::tls::ProtocolVersion::TLSv1_2.as_u16() {
             return Err(Error::UnsupportedVersion);
         }
         let random = read_random(&mut c)?;

@@ -1,4 +1,5 @@
 use std::{collections::HashMap, fmt};
+use straumr_http_core::grammar::hex_value;
 
 /// Raw path captures keyed by their route parameter names.
 #[derive(Default)]
@@ -57,9 +58,8 @@ impl<'a> RawPath<'a> {
         let mut bytes = self.0.bytes();
         let mut data = Vec::new();
         while let Some(b) = bytes.next() {
-            let hex = |b: u8| (b as char).to_digit(16).and_then(|n| u8::try_from(n).ok());
             data.push(if b == b'%' {
-                hex(bytes.next()?)? * 16 + hex(bytes.next()?)?
+                hex_value(bytes.next()?)? * 16 + hex_value(bytes.next()?)?
             } else {
                 b
             });

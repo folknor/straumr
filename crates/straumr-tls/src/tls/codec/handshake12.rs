@@ -13,6 +13,21 @@ use super::{
 use crate::tls::Error;
 use alloc::vec::Vec;
 
+/// `ECCurveType` for a curve given by its name (RFC 8422 §5.4).
+const NAMED_CURVE: u8 = 3;
+/// `ClientCertificateType` for a certified RSA key (RFC 5246 §7.4.4).
+pub(crate) const RSA_SIGN: u8 = 1;
+/// `ClientCertificateType` for a certified ECDSA key (RFC 8422 §5.5).
+pub(crate) const ECDSA_SIGN: u8 = 64;
+
+/// The whole `Finished` message, header included (RFC 5246 §7.4.9).
+pub(crate) fn build_finished(verify_data: &crate::tls::crypto::prf::VerifyData) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + verify_data.len());
+    out.push(hs_type::FINISHED);
+    with_len_u24(&mut out, |body| body.extend_from_slice(verify_data));
+    out
+}
+
 /// `ServerKeyExchange` for ECDHE cipher suites (RFC 5246 §7.4.3, RFC 4492 §5.4).
 ///
 /// Wire form:
@@ -45,7 +60,7 @@ impl ServerKeyExchange {
         let mut out = Vec::new();
         put_u8(&mut out, hs_type::SERVER_KEY_EXCHANGE);
         with_len_u24(&mut out, |b| {
-            put_u8(b, 0x03); // curve_type = named_curve
+            put_u8(b, NAMED_CURVE);
             put_u16(b, self.group.0);
             with_len_u8(b, |p| p.extend_from_slice(&self.point));
             put_u16(b, self.scheme.0);
@@ -59,7 +74,7 @@ impl ServerKeyExchange {
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut c = ReadCursor::new(body);
         let curve_type = c.u8()?;
-        if curve_type != 0x03 {
+        if curve_type != NAMED_CURVE {
             // Only `named_curve` is supported; `explicit_prime`/`explicit_char2`
             // were deprecated and have no modern use.
             return Err(Error::IllegalParameter);
@@ -98,7 +113,7 @@ pub(crate) fn signed_message(
     let mut out = Vec::with_capacity(32 + 32 + 1 + 2 + 1 + point.len());
     out.extend_from_slice(client_random);
     out.extend_from_slice(server_random);
-    out.push(0x03); // curve_type = named_curve
+    out.push(NAMED_CURVE);
     out.extend_from_slice(&group.0.to_be_bytes());
     with_len_u8(&mut out, |p| p.extend_from_slice(point));
     out
@@ -268,6 +283,13 @@ mod tests {
         let (ty, body) = read_handshake(&mut c).unwrap();
         assert_eq!(ty, expected_ty);
         body.to_vec()
+    }
+
+    #[test]
+    fn finished_encodes_the_verify_data_length() {
+        let mut expected = alloc::vec![20, 0, 0, 12];
+        expected.extend_from_slice(&[0xab; 12]);
+        assert_eq!(build_finished(&[0xab; 12]), expected);
     }
 
     #[test]

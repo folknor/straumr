@@ -3,7 +3,7 @@
 mod common;
 
 use straumr_sftp::proto::StatusCode;
-use straumr_sftp::{Change, Limit, PipeOp, RemotePath, Timeout};
+use straumr_sftp::{Change, Extension, Limit, PathFault, PipeOp, RemotePath, Timeout};
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
@@ -57,7 +57,7 @@ fn a_reader_that_claims_more_than_the_buffer_holds_is_not_believed() {
     assert_eq!(failure.io.unwrap().operation, PipeOp::ReadOutput);
 }
 
-const POSIX_RENAME: &[(&str, &str)] = &[("posix-rename@openssh.com", "1")];
+const POSIX_RENAME: &[(&str, &str)] = &[(Extension::POSIX_RENAME.name, "1")];
 
 fn impatient() -> SessionOptions {
     SessionOptions {
@@ -86,6 +86,21 @@ fn file(content: Vec<u8>, chunk: usize) -> impl FnMut(&Seen) -> Option<Vec<u8>> 
             kind => panic!("request {kind}"),
         })
     }
+}
+
+#[test]
+fn a_fresh_download_without_fstat_reads_to_eof() {
+    let mut serve = file(b"content".to_vec(), 7);
+    let mut sftp = answering(quick(), &[], move |r| {
+        if r.kind == FSTAT {
+            return Some(status(r.id, StatusCode::OpUnsupported.as_raw()));
+        }
+        serve(r)
+    });
+    let mut output = Vec::new();
+    let count = sftp.download(common::remote("/a"), &mut output).unwrap();
+    assert_eq!(count, 7);
+    assert_eq!(output, b"content");
 }
 
 #[test]
@@ -363,14 +378,17 @@ fn text_in_an_error_is_made_safe_to_print() {
 #[test]
 fn bad_paths_are_refused_before_anything_is_sent() {
     let mut sftp = answering(quick(), &[], |r| panic!("request {}", r.kind));
-    assert!(matches!(RemotePath::new(""), Err(Error::InvalidPath(_))));
+    assert!(matches!(
+        RemotePath::new(""),
+        Err(Error::InvalidPath(PathFault::Empty))
+    ));
     assert!(matches!(
         RemotePath::new("a\0b"),
-        Err(Error::InvalidPath(_))
+        Err(Error::InvalidPath(PathFault::Nul))
     ));
     assert!(matches!(
         straumr_sftp::SymlinkTarget::new("b\0"),
-        Err(Error::InvalidPath(_))
+        Err(Error::InvalidPath(PathFault::Nul))
     ));
     assert!(matches!(
         sftp.upload_atomic(
@@ -394,7 +412,7 @@ fn invalid_atomic_destinations_and_server_paths_are_rejected() {
     for dest in ["/dir/", ".", "/dir/.."] {
         assert!(matches!(
             sftp.upload_atomic(common::remote(dest), io::empty(), &UploadOptions::default()),
-            Err(Error::InvalidPath(_))
+            Err(Error::InvalidPath(PathFault::MissingFileName))
         ));
     }
     assert!(matches!(

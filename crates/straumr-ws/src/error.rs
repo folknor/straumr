@@ -441,7 +441,9 @@ pub enum ConfigError {
     InvalidOrigin,
     /// The request target is not a path and optional query.
     InvalidTarget,
-    /// A configured subprotocol is not a token or a client offer is repeated.
+    /// The serialized opening request exceeds the server head budget.
+    RequestTooLarge,
+    /// Invalid, duplicate or excessive protocols, or an empty required list.
     InvalidProtocol,
     /// An extra handshake header has a reserved name or invalid syntax.
     InvalidExtraHeader,
@@ -452,12 +454,11 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RequestTooLarge => f.write_str("opening request too large"),
             Self::InvalidHost => f.write_str("invalid configured host"),
             Self::InvalidOrigin => f.write_str("invalid configured origin"),
             Self::InvalidTarget => f.write_str("invalid request target"),
-            Self::InvalidProtocol => {
-                f.write_str("invalid configured subprotocol or repeated client offer")
-            }
+            Self::InvalidProtocol => f.write_str("invalid configured subprotocol list"),
             Self::InvalidExtraHeader => f.write_str("reserved or malformed extra handshake header"),
             Self::MissingNonce => f.write_str("the handshake has no opening nonce"),
         }

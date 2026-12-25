@@ -41,9 +41,13 @@ pub fn encode_sequence(content: &[u8]) -> Vec<u8> {
 /// zeros and prepending `0x00` when needed to keep the value positive. The
 /// empty slice is encoded as the canonical zero (`02 01 00`).
 pub fn encode_integer(unsigned_be: &[u8]) -> Vec<u8> {
+    encode_unsigned(tag::INTEGER, unsigned_be)
+}
+
+pub(crate) fn encode_unsigned(tag: u8, unsigned_be: &[u8]) -> Vec<u8> {
     if unsigned_be.is_empty() {
         // Canonical zero encoding rather than panicking on `trimmed[0]`.
-        return encode_tlv(tag::INTEGER, &[0u8]);
+        return encode_tlv(tag, &[0u8]);
     }
     // Strip leading zero bytes, keeping at least one byte.
     let mut start = 0;
@@ -57,7 +61,7 @@ pub fn encode_integer(unsigned_be: &[u8]) -> Vec<u8> {
         content.push(0x00);
     }
     content.extend_from_slice(trimmed);
-    encode_tlv(tag::INTEGER, &content)
+    encode_tlv(tag, &content)
 }
 
 /// Encodes an `OCTET STRING`.

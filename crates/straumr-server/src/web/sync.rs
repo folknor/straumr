@@ -673,6 +673,10 @@ impl App {
     /// let mut app = App::default();
     /// app.blocking_route(straumr_server::Method::POST, "/greet", BodyLimit(64), greet);
     /// ```
+    ///
+    /// # Panics
+    /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
+    #[track_caller]
     pub fn blocking_route<R: Into<Reply>>(
         &mut self,
         method: crate::Method,
@@ -686,6 +690,7 @@ impl App {
             workers.run(req, leave, whose, move |req| handler(req).into())
         });
     }
+    #[track_caller]
     fn synchronous<F: Future<Output = Reply> + Send + 'static>(
         &mut self,
         method: crate::Method,
@@ -699,7 +704,9 @@ impl App {
         };
         let handler = Arc::new(handler);
         let entry = super::app::RouteEntry { limit, handler };
-        self.routes.insert_app(method, path, entry);
+        if let Err(error) = self.routes.insert_app(method, path, entry) {
+            panic!("{error}");
+        }
     }
     /// A [`blocking_route`](Self::blocking_route) under a [`Concurrency`] limit,
     /// on any driver. Routes given the same one share its places. A call that
@@ -719,6 +726,10 @@ impl App {
     /// Offloaded calls also count against [`max_workers`](Self::max_workers),
     /// for which nobody waits: there can be a 503 for want of a worker after the
     /// wait for the place.
+    ///
+    /// # Panics
+    /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
+    #[track_caller]
     pub fn sync_route<R: Into<Reply>>(
         &mut self,
         method: crate::Method,
@@ -766,6 +777,10 @@ impl App {
     ///     });
     /// }
     /// ```
+    ///
+    /// # Panics
+    /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
+    #[track_caller]
     pub fn collected_route<R: Into<Reply>>(
         &mut self,
         method: crate::Method,

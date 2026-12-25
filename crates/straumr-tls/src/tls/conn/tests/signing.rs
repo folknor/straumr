@@ -35,8 +35,8 @@ fn tls12_p384_identities_both_ends() {
     let identity = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
     let client_cfg = client_config12(roots)
         .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(identity)));
-    let mut crng = HmacDrbg::<Sha256>::new(b"p384-both-ends-c", b"nonce", &[]);
-    let srng = HmacDrbg::<Sha256>::new(b"p384-both-ends-s", b"nonce", &[]);
+    let mut crng = HmacDrbg::<Sha256>::fixed(b"p384-both-ends-c", b"nonce", &[]);
+    let srng = HmacDrbg::<Sha256>::fixed(b"p384-both-ends-s", b"nonce", &[]);
     let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     pump12_with(&mut client, &mut server, |_, _| {}).unwrap();
@@ -102,8 +102,8 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
         let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
         let client_cfg = client_config12(roots)
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
-        let mut crng = HmacDrbg::<Sha256>::new(b"cv-scheme-c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::new(b"cv-scheme-s", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"cv-scheme-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::fixed(b"cv-scheme-s", b"nonce", &[]);
         let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         let mut patched = false;
@@ -144,8 +144,8 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
         let mut client_cfg = client_config12(roots);
         client_cfg.test_signature_algorithms =
             Some(offer.iter().map(|&c| SignatureScheme(c)).collect());
-        let mut crng = HmacDrbg::<Sha256>::new(b"pkcs1-fallback-c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::new(b"pkcs1-fallback-s", b"nonce", &[]);
+        let mut crng = HmacDrbg::<Sha256>::fixed(b"pkcs1-fallback-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::fixed(b"pkcs1-fallback-s", b"nonce", &[]);
         let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         let r = pump12_with(&mut client, &mut server, |_, _| {});
@@ -175,7 +175,7 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
 /// DER. The certificate is signed with the curve's matched hash and
 /// the server signs `CertificateVerify` with the matching IANA scheme.
 fn ecdsa_server(curve: crate::ec::CurveId) -> (ServerConfig, Vec<u8>) {
-    let mut rng = HmacDrbg::<Sha256>::new(b"loopback-ecdsa-key", b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(b"loopback-ecdsa-key", b"nonce", &[]);
     let key = crate::ec::BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
     let validity = Validity::new(

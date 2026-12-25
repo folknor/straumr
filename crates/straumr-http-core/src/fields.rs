@@ -5,6 +5,15 @@ use crate::{
     grammar::{check_field_value, is_h2c, is_protocol, is_token, list_members, trim_ows},
 };
 
+/// The HTTP expectation for an interim response before sending the body.
+pub const CONTINUE_EXPECTATION: &[u8] = b"100-continue";
+
+/// Whether one element of an `Expect` field requests continuation.
+#[must_use]
+pub fn is_continue(element: &[u8]) -> bool {
+    element.eq_ignore_ascii_case(CONTINUE_EXPECTATION)
+}
+
 /// The reason a caller-supplied request header is reserved. Available as
 /// the source of the HTTP client invalid request error during admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

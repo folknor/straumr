@@ -7,11 +7,8 @@
 
 use super::kinds::{self as kind, *};
 use super::{Extension, ExtensionRecord, Extensions, Status, StatusCode};
-use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
-
-pub use crate::error::Capability;
 use crate::error::{Error, Result, Violation, protocol};
-
+use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
 use crate::{ForeignText, Limit, Op, PathPair, RemotePath, SymlinkTarget};
 use std::fmt;
 

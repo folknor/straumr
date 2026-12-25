@@ -163,7 +163,11 @@ fn agent() -> Result<Agent, ConfigError> {
     let config = ClientConfig::builder(ClientPolicy::public())
         .roots(RootCertStore::mozilla())
         .build()?;
-    Ok(TlsConnector::new(&config)?.agent(Agent::config_builder().build()))
+    // Without a deadline a silent peer can stall the TLS handshake indefinitely.
+    let settings = Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .build();
+    Ok(TlsConnector::new(&config)?.agent(settings))
 }
 ```
 

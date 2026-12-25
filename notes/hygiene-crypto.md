@@ -42,58 +42,6 @@ that no libc dependency is wanted. `rustix::io::fcntl_getfd` is that without a l
 
 Enforceable: with finding SHR-002's rule.
 
-## CRY-002 - The targets with an OS entropy source are listed again and again
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-*The list of supported targets is written many times.*
-
-In `linux_getrandom.rs` the predicate "x86_64 or aarch64 with 64-bit pointers, arm,
-riscv64" appears about ten times: on the function, on its loop, on the stub, on two
-error variants, on four tests, in the module text. "`OsRng` exists" (`unix`,
-`windows`, `wasm32` with `unknown`) is spelled in `rng/mod.rs` twice,
-in `tls/config.rs` three times, one of them with a comment that it "matches the
-targets for which `rng::OsRng` is defined".
-
-The copies have not diverged, but they are incomplete, see finding CRY-005. Move: one
-`cfg` on a `mod imp` (or `cfg_if`-like selection) and an `OsRng` that exists on every
-target, returning `RngError::Unavailable` where there is no source. Then
-`try_os_entropy` needs one body and `Common::default` no `cfg` at all.
-
-Enforceable: with `OsRng` unconditional, there is nothing left to restate. For the
-architecture list, module-level `cfg` does the same.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`any(unix, windows, all(target_arch = "wasm32", target_os = "unknown"))` is in `tls/config.rs` three times (once negated) and in
-`rng/mod.rs` twice (once negated). A comment says "matches the targets for which `rng::OsRng` is defined". A new
-target needs all of them changed, and if one is missed the build falls back to "no source" at run time: `build` then fails with
-`MissingEntropySource` on a platform that has one. Move: `rng::platform_source() -> Option<Arc<dyn EntropySource>>`
-beside `OsRng`, and the `EntropySource` impl there too. Enforced by: a textlint for that predicate outside `rng/`.
-
-## CRY-003 - An entropy error names neither its source nor its subject
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`RngError` in `rng/mod.rs`:
-
-- `Os(i32)` prints `OS entropy failed (error 2)`. The number is not explained, and
-  it does not say what failed. On the fallback path the subject is known and thrown
-  away: `open_seeded` can fail on `/dev/random` (the seed) or on `/dev/urandom`, by
-  open or by read, and `try_fill_bytes` keeps only the errno. An operator in a
-  chroot sees "error 2" and not "`/dev/random` is missing".
-- An `io::Error` without an errno, such as `UnexpectedEof` from a device that is
-  really a file, becomes `Unavailable`, "entropy source unavailable".
-- `rng/wasm.rs` puts the embedder's own status into `Os` too. Status 1, which the
-  example in the same file returns, prints as if it were errno 1.
-- `ProcessPrngFailed` names a function of the platform, the others name none.
-
-Move: a variant for the device path with the `io::ErrorKind` or errno, and a
-separate `Host(i32)`. Show the system's text for an errno (`io::Error::from_raw_os_error`
-does that; the crate has `std`).
-
-Enforceable: the separation by the type. The quality of the text only by a test
-that lists the messages.
-
 ## CRY-004 - The cached `/dev/urandom` descriptor trusts the rest of the process
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -190,39 +138,6 @@ points others to the same detour. RSA and ECDSA are deterministic here (with the
 `sign_with(rng)`. Enforce: the signature. Otherwise this scope is clean: the clock is always passed in, and nothing reads the
 environment, the working directory or a file.
 
-## CRY-007 - Four ways to wipe in one scope, with contradicting reasons
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-1. `Zeroize` and `Zeroizing` (`zeroize.rs`): volatile, word at a time, one fence.
-2. `cpu::wipe` and `WordBuffer::wipe` (`cpu.rs`): volatile, a vector at a time, a
-   fence written out again.
-3. `wipe_words` in `cipher/chacha20.rs`: a plain store and `black_box`.
-4. The same by hand, `x = [0; N]; let _ = black_box(&x);`: once in
-   `ChaCha20::xor_ctr32`, once in each of the four ChaCha20 kernels' tails, and in
-   `poly1305.rs` in `blocks4` (eight times), `blocks2` (two) and the AVX2 kernel
-   (the lanes, `sum`, `h_in` and eight powers).
-
-Rust promises nothing for `black_box`, and `zeroize.rs` exists because of that. The
-reasons given for the fourth form contradict each other:
-
-- `poly_key` in `chacha20poly1305.rs` and `Drop` of `Poly1305` say that the
-  word-wise volatile wipe "makes it free", "costs nothing measurable", and that the
-  plain store was the old way.
-- `blocks4`, `blocks2` and the AVX2 kernel in the same file still have the old way,
-  because "the plain-store barrier suffices".
-- In the AVX2 kernel `sum`, `h_in` and `r1` to `r8` get the plain store, and three
-  lines on the vectors made of the same powers get `cpu::wipe`.
-- In the AVX-512 ChaCha20 kernel `tmp`, one block of keystream, gets the plain store,
-  and `ks`, from which it was copied, the volatile one.
-
-Move: `Zeroizing` or `cpu::wipe` everywhere except the one site with a measured
-cost, `ChaCha20::block`. That one then is the only owner of the weak form.
-
-Enforceable: yes. A textlint on `black_box\(` in `cipher/`, `hash/`, `kdf/`, `rng/`
-with `region = "code"` and `test_code = "skip"`, and an allow marker for the one
-site.
-
 ## CRY-008 - The kernels do not agree on what they wipe
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -302,57 +217,6 @@ by both the caller and the report.
 
 Enforceable: mostly by structure. A test under `straumr_bench` could compare the
 report with the kernels that `levels::entered` recorded.
-
-## CRY-013 - Selection thresholds are spread out and mostly unnamed
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-What the set of tunables is, nothing says. By reading it is:
-
-| Where | Value | Named |
-|---|---|---|
-| `ChaCha20::xor_ctr32` | more than 64 bytes for AVX-512, more than 128 for AVX2, AVX, SSSE3, NEON | no |
-| the four ChaCha20 kernels | the same 64 or 128 again, as the tail they leave | no |
-| `every_kernel_matches_scalar` | the same as test arguments | no |
-| `poly1305::ifma::MIN_LEN`, `poly1305::simd::MIN_LEN` | 384, 256 | yes |
-| `Poly1305::update` | 512 for four stripes, 64 for two | no |
-| `stitched` | 1024, by the type of a pass | no |
-| `x86_backend` in `sha512.rs` | more than one block for AVX2 | no |
-| `fused_x86::LAG` | 2 | yes |
-| `Gcm::gctr`, `Cbc::decrypt` | windows of 1024 and 256 bytes | the second |
-
-The caller's threshold and the kernel's tail must be equal: if the caller admits
-less than the kernel handles, the kernel returns `done = 0` and the scalar loop does
-the work, correct and slower, with nothing noticing. For ChaCha20 that pair is
-written out for every kernel.
-
-All that carry a reason were measured on Zen 5 (`sha512.rs` says "the one CPU this
-order was measured on"). The crate's declared target is Sandy Bridge.
-
-Move: a constant for each kernel, `MIN_LEN` beside the kernel as Poly1305 has it,
-read by the caller, the kernel and the test. The comment there says on which CPU it
-was measured.
-
-Enforceable: `const { assert!(..) }` where the two are used. A textlint against
-`\.len\(\) (>|>=) \d+` in the dispatchers would be cheap.
-
-## CRY-014 - `CPU.md` says that nothing is probed again, and the hashes and ChaCha20 do
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-"Keys, moduli and sponges carry the token of the kernel they were made for, so
-nothing is probed again." AES, GHASH, `KeccakXn` and the moduli do. `ChaCha20` and
-`Poly1305` ask `Token::get` on every record, SHA-1, SHA-256 and SHA-512 on every
-run of blocks, and `hmac_iterate_with` through them twice per PBKDF2 round. The cost
-is small (an atomic load), the statement is wrong, and the two policies have a
-practical side: a key made under one level and used under another keeps its kernel
-for AES and changes it for ChaCha20, which the notes at `at_every_level` have to
-work around.
-
-Move: let `ChaCha20Poly1305` hold its backend as `Aes*` does, and correct the text
-for the hashes.
-
-Enforceable: by structure for the ciphers.
 
 ## CRY-015 - No operator can find out which kernel runs
 
@@ -492,17 +356,6 @@ Move: `pub(crate)`, no `Display`, one unit error for a tag that does not match.
 Enforceable: `unreachable_pub` would show the visibility. `docs/lints.md` lists it as
 not adopted. For this crate alone it may be worth it.
 
-## CRY-023 - `HmacDrbg` panics on empty entropy
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`HmacDrbg::new` and `reseed` are public and `assert!` on an empty slice. The length
-of a seed is data for a caller who reads it from a file or a device. The type
-already returns `RngError` from `generate`. `rfc6979` passes a fixed-width secret and
-cannot hit it. Move: return an error, or take a type for the seed.
-
-Enforceable: by the signature.
-
 ## CRY-024 - Fast paths of this crate are methods of a public trait
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -562,36 +415,6 @@ marked. This turns documentation into a check, and is the largest gain in this
 report for its size.
 
 Enforceable: by the Valgrind test, by hand, and by removing the second pair.
-
-## CRY-028 - `CPU.md` mixes a contract with the diary of one run
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-It is published with the crate and linked from the README as "runtime CPU dispatch
-and baseline target notes". Stale or uncheckable in it:
-
-- "without ... execution on Arm, Windows or Wasm": `docs/security.md` says that
-  Windows on x86-64 and macOS on AArch64 are tested before each release.
-- "Keys, moduli and sponges carry the token ..., so nothing is probed again": see
-  finding CRY-014.
-- The SHA-256 of a test binary that nobody has, benchmark figures, two CPU models,
-  and "The dispatch evidence above is from the final build". The text itself says
-  that the figures are of the build of that time, and that one of them predates the
-  kernel that is there now.
-- The row on `rng` speaks of the test writer, the row on `ct/barrier` of empty
-  assembly only and not of the `black_box` fallback, which is what every other
-  target and the `const fn`s of `bignum::montgomery` get.
-- "The review covered every accelerated kernel and unsafe block": undated. It cannot
-  hold for code added since.
-- It links to `../../docs/test-environment.md`, which is not in the package. The
-  README uses absolute links for this.
-
-`AGENTS.md` asks for wording without specifics that drift. Move: keep the dispatch
-contract and the table of requirements, much of which `cpu.rs` says better. Drop the
-section "Hardware run", or give the benches the job.
-
-Enforceable: `scripts/check_package_files.py` could refuse relative links that leave
-the crate. The rest only by reading.
 
 ## CRY-029 - Comments describe an ancestor of this crate
 
@@ -805,24 +628,6 @@ bounds (`ROUNDS`, `WINDOW`, `WINDOWS`, `PAIRS`).
 One `uniform_below(low, n, rng)` in `bignum` would own the sampling and the limit.
 Enforceable by having only one sampler; no lint finds a second one reliably.
 
-## CRY-037 - The strength floor of the TLS policy doubles as the PS256 rule
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`rsa/jose.rs` takes `DEFAULT_MIN_RSA_BITS` from `signature_registry` as the
-minimum for PS256 and cites RFC 7518, which demands 2048. `rsa/keygen.rs` takes
-the same constant as the smallest size it generates. These are three facts that
-happen to be 2048: the default policy of a TLS verifier, a requirement of a
-standard, and what key generation offers. Raising the TLS default to 3072 would
-make `Ps256Signer` refuse keys that the RFC allows, under a comment that says the
-RFC demands it.
-
-It also points the wrong way: `rsa/` is a primitive and depends on the policy
-layer above it, which depends on `rsa/`. Give PS256 its own constant. Let
-`RsaPolicy` hold the sizes and have the policy read them. A rule that `rsa/`, `ec/`,
-`bignum/`, `mldsa/` and `mlkem/` do not name `crate::signature_registry` or
-`crate::tls` is a one-line textlint.
-
 ## CRY-038 - The largest RSA modulus has four answers
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -837,27 +642,6 @@ RSA-8192 key falls back to the portable ladder on a CPU that has IFMA:
 `IfmaModulus::new` returns `None` and nothing says so. The sources state it, and
 `CPU.md` does not. A `const` assertion relating `MAX_V` to `MAX_RSA_BITS`, or a
 sentence in `CPU.md`, would make the choice visible.
-
-## CRY-039 - The size of an ML-KEM polynomial is a constant and a literal
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`POLYBYTES = 384` lives in `mlkem/indcpa.rs`, while `encode`, `is_canonical` and
-`from_bytes` in `mlkem/poly.rs` take `[u8; 384]`. The array types keep them in
-step at compile time, so this is only naming. ML-DSA has no names at all for its
-packed sizes: 320 (t1), 416 (t0), 96 and 128 (noise), 192 and 128 (w1) are spread
-over `mldsa/mod.rs` and `mldsa/sign.rs`, and 640 in `mldsa/sample.rs` is the largest
-`z_bytes()`.
-
-## CRY-040 - `mlkem` exports the ML-KEM-768 sizes twice
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`ENCAPS_KEY_BYTES`, `DECAPS_KEY_BYTES` and `CIPHERTEXT_BYTES` are public free
-constants of the module and equal the `BYTES` of the 768 types. Their names do not
-say 768, and the module covers 1024 too. Outside the module only a test
-(`tls/conn/tests/retry.rs`) uses one. Production uses `BYTES`. Remove them;
-nothing needs enforcing afterwards.
 
 ## CRY-044 - The range check of a scalar is written twice
 
@@ -928,18 +712,6 @@ that has done this once should go on using the CRT. Enforceable by a test:
 `corrupted_crt_half_falls_back_to_correct_signature` already builds the case and
 could require the event.
 
-## CRY-050 - `Debug` of post-quantum keys fills the log
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`MlKem*EncapsKey` prints its 1184 or 1568 bytes as a list of decimals, the
-ciphertext types derive the same, and `mldsa::PublicKey` derives `Debug` and prints
-1312 to 2592 bytes plus `tr`. `AnyPublicKey` carries the last one along. These are
-public values, so nothing leaks. But one `{key:?}` becomes a line of many
-kilobytes, while the RSA and EC types print a width. Print the set and a short
-digest. A test over the public key types that bounds the length of `{:?}` would
-hold it.
-
 ## CRY-051 - Two test prints go past the owner of their channel
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -979,16 +751,6 @@ the checked one to the public API and make the unchecked ones crate-private.
 `PssSpec::sign` returns `InvalidSaltPolicy` for `PssSalt::Any`. The error variant
 exists for this alone. Verification takes `Option<usize>` anyway, so `sign` could
 take a type without `Any`, and the variant goes away.
-
-## CRY-055 - `EncapsKeyCheckError` names one of three faults
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-It is a unit struct returned for a bad coefficient in an encapsulation key, for one
-inside a decapsulation key, and for a wrong hash in a decapsulation key. Its name
-is about encapsulation keys, and `from_bytes_validated` of a decapsulation key
-returns it. It is also a public type without `#[non_exhaustive]` that anybody can
-construct (rule 9). The TLS code drops it, so only direct callers notice.
 
 ## CRY-056 - Four shapes for "it did not verify"
 

@@ -290,7 +290,7 @@ mod tests {
             for z in 0..23 {
                 // Check which component would fail with the first in-range
                 // draw. With n = p = 23, r is exactly the x-coordinate.
-                let mut drbg = HmacDrbg::<Sha256>::new(&[scalar], &[z], &[]);
+                let mut drbg = HmacDrbg::<Sha256>::fixed(&[scalar], &[z], &[]);
                 let k = loop {
                     let mut buf = [0];
                     drbg.generate(&mut buf, &[]).unwrap();
@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn generated_key_roundtrip() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"ecdsa-keygen", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"ecdsa-keygen", b"nonce", &[]);
         let sk = BoxedEcdsaPrivateKey::try_generate(CURVE, &mut rng).unwrap();
         let pk = sk.public_key();
 
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn vartime_verify_matches_constant_time_path() {
         use crate::hash::Digest;
-        let mut rng = HmacDrbg::<Sha256>::new(b"ecdsa-vartime-diff", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"ecdsa-vartime-diff", b"nonce", &[]);
         for i in 0..48u32 {
             let sk = BoxedEcdsaPrivateKey::try_generate(CURVE, &mut rng).unwrap();
             let pk = sk.public_key();
@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn signature_r_s_accessors_roundtrip() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"ecdsa-rs", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"ecdsa-rs", b"nonce", &[]);
         let sk = BoxedEcdsaPrivateKey::try_generate(CURVE, &mut rng).unwrap();
         let sig = sk.sign::<Sha256>(b"hello").unwrap();
 

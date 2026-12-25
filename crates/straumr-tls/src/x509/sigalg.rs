@@ -155,8 +155,7 @@ fn is_pkcs1_v15_oid(oid: &[u64]) -> bool {
 
 /// The OID arcs of a DER `AlgorithmIdentifier` TLV, parameters ignored.
 pub(crate) fn algid_oid(der: &[u8]) -> Result<Vec<u64>, Error> {
-    let mut r = Reader::new(der);
-    let mut algid = r.read_sequence()?;
+    let mut algid = Reader::only_sequence(der)?;
     Ok(parse_oid(algid.read_oid()?)?)
 }
 

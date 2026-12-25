@@ -38,6 +38,24 @@ fn test_reserve_lifted_budgets_capped_at_one_mib() {
 }
 
 #[test]
+fn implicit_frame_budget_tracks_messages_in_both_directions() {
+    let limits = Limits::new().with_max_message(126);
+    assert_eq!(limits.max_frame(), 126);
+    assert_eq!(limits.with_max_message(1 << 30).max_frame(), 1 << 30);
+    let mut client = Connection::client_with_seed([4; 32]).with_limits(limits);
+    let mut wire = vec![0x82, 126, 0, 126];
+    wire.extend_from_slice(&[7; 126]);
+    client.feed_all(&wire);
+    assert!(matches!(client.poll(), Ok(Event::Binary(data)) if data == [7; 126]));
+
+    let explicit = Limits::new().with_max_frame(125).with_max_message(126);
+    assert_eq!(explicit, limits.with_max_frame(125));
+    let mut client = Connection::client_with_seed([4; 32]).with_limits(explicit);
+    client.feed_all(&wire);
+    assert_eq!(client.poll().unwrap_err(), WsError::FrameTooLarge);
+}
+
+#[test]
 fn test_budget_maximum_length_header_fails_before_payload() {
     // 2^63 - 1 bytes announced: refused from the header alone.
     let mut wire = vec![0x82, 0x80 | 127];

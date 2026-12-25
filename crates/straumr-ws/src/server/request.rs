@@ -193,7 +193,7 @@ impl ServerHandshake {
             } else if name.eq_ignore_ascii_case("connection") {
                 connection.read(value, b"upgrade", is_token);
             } else if name.eq_ignore_ascii_case("expect")
-                && grammar::list_elements(value).any(|e| e.eq_ignore_ascii_case(b"100-continue"))
+                && grammar::list_elements(value).any(straumr_http_core::fields::is_continue)
             {
                 // RFC 9110 sections 7.8 and 10.1.1. A 100 would have
                 // to precede the 101, but this GET cannot have content.

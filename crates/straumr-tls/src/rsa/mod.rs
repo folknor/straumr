@@ -53,6 +53,13 @@ pub struct RsaPolicy {
 }
 
 impl RsaPolicy {
+    /// Modulus range supported by key generation.
+    pub(crate) const GENERATION: Self = Self {
+        min_bits: 2048,
+        max_bits: 8192,
+        ..Self::DEFAULT
+    };
+
     /// The default parsers' bounds: 1024 to 16384 bits, `e < 2^256`, at
     /// most eight primes. The 1024-bit floor keeps PKCS#1 v1.5 padding
     /// arithmetic far from its `k < 11` edge and refuses obviously broken

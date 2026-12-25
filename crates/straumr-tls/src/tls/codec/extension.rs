@@ -11,6 +11,9 @@ use super::{
 use crate::tls::{Error, ProtocolVersion};
 use alloc::vec::Vec;
 
+/// `CertificateStatusType` for one OCSP response (RFC 6066 §8).
+const OCSP: u8 = 1;
+
 /// The TLS 1.3 messages in which a server sends extensions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ServerMessage {
@@ -356,7 +359,7 @@ fn parse_record_size_limit_raw(body: &[u8]) -> Result<u16, Error> {
 /// universal "I'll accept whatever OCSP response you have for the leaf" opt-in.
 pub(crate) fn status_request_ocsp() -> RawExtension {
     let mut body = Vec::new();
-    put_u8(&mut body, 1); // status_type = ocsp
+    put_u8(&mut body, OCSP);
     with_len_u16(&mut body, |_| {}); // responder_id_list = []
     with_len_u16(&mut body, |_| {}); // request_extensions = []
     (ExtensionType::STATUS_REQUEST, body)
@@ -378,7 +381,7 @@ pub(crate) fn parse_status_request(body: &[u8]) -> Result<(), Error> {
     c.expect_empty()?;
     // status_type 1 = ocsp. Any other value (currently none are assigned)
     // is unsupported.
-    if status_type != 1 {
+    if status_type != OCSP {
         return Err(Error::Decode);
     }
     Ok(())
@@ -434,7 +437,7 @@ pub(crate) fn parse_status_request_sh_ack(body: &[u8]) -> Result<(), Error> {
 /// length of the DER blob that follows.
 pub(crate) fn certificate_status_ocsp(ocsp_der: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
-    put_u8(&mut body, 1); // status_type = ocsp
+    put_u8(&mut body, OCSP);
     with_len_u24(&mut body, |b| b.extend_from_slice(ocsp_der));
     body
 }
@@ -445,7 +448,7 @@ pub(crate) fn certificate_status_ocsp(ocsp_der: &[u8]) -> Vec<u8> {
 pub(crate) fn parse_certificate_status(body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut c = ReadCursor::new(body);
     let status_type = c.u8()?;
-    if status_type != 1 {
+    if status_type != OCSP {
         return Err(Error::IllegalParameter);
     }
     let ocsp = c.vec_u24()?.to_vec();

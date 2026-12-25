@@ -16,7 +16,7 @@
 )]
 
 use super::Params;
-use super::poly::{self, N, Poly};
+use super::poly::{self, N, POLYBYTES, Poly};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{Avx2, Avx512f};
 #[cfg(target_arch = "x86_64")]
@@ -24,8 +24,6 @@ use crate::hash::keccak_x4::{KeccakXn, LANES, LANES8, MAX_RATE, Permute};
 use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
 use crate::{Zeroize, Zeroizing};
 
-/// Bytes per `ByteEncode₁₂` polynomial.
-pub(super) const POLYBYTES: usize = 384;
 /// SHAKE128 rate, the matrix-XOF squeeze block (divisible by 3).
 const XOF_BLOCK: usize = Shake128::BLOCK_LEN;
 

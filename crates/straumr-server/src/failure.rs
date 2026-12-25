@@ -497,6 +497,17 @@ impl Failed {
     pub fn cut_short(&self) -> bool {
         cut_short(&self.error)
     }
+    /// Whether a handshake ended with this because the server stops or wants
+    /// the place. Of a server that is `stopping` that is also its own end of the
+    /// drain or an abort, and a transport that it may have shut.
+    pub fn handshake_interrupted(&self, stopping: bool) -> bool {
+        let by_stop = match self.cause {
+            FailureCause::Cancelled(Cancelled::DrainExpired | Cancelled::Forced) => true,
+            FailureCause::Transport => !stands(&self.error),
+            _ => false,
+        };
+        self.cut_short() || (stopping && by_stop)
+    }
     pub fn ended(self, current: Phase) -> ConnectionError {
         ConnectionError {
             phase: self.phase.unwrap_or(current),
@@ -516,21 +527,27 @@ impl From<BodyError> for Failed {
     }
 }
 
+/// Socket errors that preclude a reply. EOF can still leave the write half open.
+pub(crate) fn is_gone(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+    matches!(
+        kind,
+        BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected
+    )
+}
+
 /// What a look at the peer has found, where its end means that it has left. An
 /// error that says anything else keeps its cause.
 #[cfg(feature = "web")]
 pub(crate) fn departed(error: io::Error) -> Failed {
-    use io::ErrorKind::{
-        BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
-    };
     let failed = Failed::wire(error);
     if failed.cause != FailureCause::Transport {
         return failed;
     }
     let kind = match crate::time::said(&failed.error).kind() {
         // TLS without a close_notify. Whoever leaves need not send one.
-        UnexpectedEof => ConnectionAborted,
-        kind @ (BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected) => kind,
+        io::ErrorKind::UnexpectedEof => io::ErrorKind::ConnectionAborted,
+        kind if is_gone(kind) => kind,
         _ => return failed,
     };
     Cancelled::PeerDisconnected(kind).into()
@@ -541,17 +558,12 @@ pub(crate) fn departed(error: io::Error) -> Failed {
 /// has shut a socket, the system can call it reset if the peer goes on sending,
 /// and nobody can tell that from a reset by the peer.
 pub(crate) fn stands(error: &io::Error) -> bool {
-    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
     #[cfg(feature = "tls")]
     if straumr_tls::tls::Error::of(error).is_some() {
         return true;
     }
     let error = crate::time::said(error);
-    let ended = matches!(
-        error.kind(),
-        ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected
-    );
-    error.raw_os_error().is_some() && !ended
+    error.raw_os_error().is_some() && !is_gone(error.kind())
 }
 /// What a read of a head comes to on a socket that this server may have shut.
 /// Ask last, after every look at a clock: if the server has called the
@@ -792,6 +804,36 @@ mod tests {
             let source = Failed::application(body.into());
             assert_eq!(source.cause, FailureCause::Application);
         }
+    }
+
+    #[test]
+    fn a_half_close_differs_from_a_lost_socket() {
+        use io::ErrorKind;
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::NotConnected,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+        ] {
+            assert!(is_gone(kind));
+        }
+        assert!(!is_gone(ErrorKind::UnexpectedEof));
+        assert!(!is_gone(ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn shutdown_only_hides_interrupted_handshakes() {
+        let reset = Failed::wire(io::ErrorKind::ConnectionReset.into());
+        assert!(reset.handshake_interrupted(true));
+        assert!(!reset.handshake_interrupted(false));
+        assert!(Failed::wire(CutShort.into()).handshake_interrupted(false));
+        for reason in [Cancelled::DrainExpired, Cancelled::Forced] {
+            assert!(Failed::from(reason).handshake_interrupted(true));
+            assert!(Failed::wire(reason.into()).handshake_interrupted(true));
+        }
+        let late = Failed::from(Cancelled::ConnectionDeadline);
+        assert!(!late.handshake_interrupted(true));
+        assert!(!Failed::internal(io::Error::other("setup")).handshake_interrupted(true));
     }
 
     /// By what the operation said and not by its kind, which others have too.

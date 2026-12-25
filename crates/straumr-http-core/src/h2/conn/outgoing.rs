@@ -76,8 +76,8 @@ impl<'a> Section<'a> {
         let length = section.check(|field| {
             fields::check_regular(field)?;
             if field.name == b"expect" {
-                expects_continue |= crate::grammar::list_elements(field.value)
-                    .any(|e| e.eq_ignore_ascii_case(b"100-continue"));
+                expects_continue |=
+                    crate::grammar::list_elements(field.value).any(crate::fields::is_continue);
             }
             if kind == Kind::Trace && crate::fields::trace_credential(field.name, field.sensitive) {
                 return Err(Malformed::TraceCredential);

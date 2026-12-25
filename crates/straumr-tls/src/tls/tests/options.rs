@@ -37,13 +37,13 @@ pub(super) fn validity() -> Validity {
 
 /// A deterministic P-256 key.
 pub(super) fn ecdsa_key(seed: &[u8]) -> BoxedEcdsaPrivateKey {
-    let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(seed, b"nonce", &[]);
     BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap()
 }
 
 /// A deterministic RSA key of `bits`.
 fn rsa_key(seed: &[u8], bits: usize) -> BoxedRsaPrivateKey {
-    let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
+    let mut rng = HmacDrbg::<Sha256>::fixed(seed, b"nonce", &[]);
     crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng).unwrap()
 }
 

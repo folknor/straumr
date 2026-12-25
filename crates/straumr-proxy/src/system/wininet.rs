@@ -38,13 +38,10 @@ fn entries(list: &str) -> impl Iterator<Item = (String, &str)> {
 /// `http=a:80;socks=b:1080`, where socks means version 4. WinINet takes the
 /// server of `ftp=` for an HTTP proxy too, unless `ftp://` before it says that
 /// it is a gateway that speaks FTP. Such a gateway cannot be used.
-pub(crate) fn settings(options: InternetOptions) -> SystemSettings {
+pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
     let mut s = SystemSettings::new(Origin::Windows);
     s.auto_detect = options.auto_detect;
-    s.pac = options
-        .pac_url
-        .filter(|u| !u.trim().is_empty())
-        .map(PacSource::Location);
+    s.pac = options.pac_url.as_deref().and_then(PacSource::location);
     s.bypass = Bypass::parse(
         options.bypass.as_deref().unwrap_or_default(),
         Dialect::WinInet,
@@ -85,7 +82,7 @@ mod tests {
     use crate::{Route, Target};
 
     fn read(proxy: &str, bypass: &str) -> SystemSettings {
-        settings(InternetOptions {
+        settings(&InternetOptions {
             proxy: Some(proxy.into()),
             bypass: Some(bypass.into()),
             ..Default::default()
@@ -257,10 +254,10 @@ mod tests {
             "https://b:443"
         );
         assert_eq!(via(&read("http=a:80", ""), "https://a.x/"), "direct");
-        assert!(!settings(InternetOptions::default()).covers_more_than_ftp());
-        let s = settings(InternetOptions {
+        assert!(!settings(&InternetOptions::default()).covers_more_than_ftp());
+        let s = settings(&InternetOptions {
             auto_detect: true,
-            pac_url: Some("http://pac.corp/p.pac".into()),
+            pac_url: Some("  http://pac.corp/p.pac ".into()),
             ..Default::default()
         });
         assert!(s.uses_pac() && s.auto_detect);

@@ -23,6 +23,8 @@ use crate::ct::barrier::mask_from_bit;
 
 /// The polynomial degree (number of coefficients).
 pub(super) const N: usize = 256;
+/// Bytes per `ByteEncode₁₂` polynomial.
+pub(super) const POLYBYTES: usize = N * 12 / 8;
 /// The modulus `q`.
 pub(super) const Q: i16 = 3329;
 const Q32: i32 = Q as i32;
@@ -216,7 +218,7 @@ fn freeze(x: i16) -> i16 {
 }
 
 /// `ByteEncode₁₂`: serializes a polynomial to 384 bytes (12 bits/coefficient).
-pub(super) fn encode(p: &Poly, r: &mut [u8; 384]) {
+pub(super) fn encode(p: &Poly, r: &mut [u8; POLYBYTES]) {
     for i in 0..N / 2 {
         let t0 = freeze(p.c[2 * i]) as u16;
         let t1 = freeze(p.c[2 * i + 1]) as u16;
@@ -237,7 +239,7 @@ fn unpack_pair(&[a, b, c]: &[u8; 3]) -> [i16; 2] {
 
 /// FIPS 203 §7.2 checks the original encoding of the public key.
 /// Checking after reduction would lose the distinction between 0 and q.
-pub(super) fn is_canonical(a: &[u8; 384]) -> bool {
+pub(super) fn is_canonical(a: &[u8; POLYBYTES]) -> bool {
     a.as_chunks::<3>().0.iter().all(|pair| {
         let [x, y] = unpack_pair(pair);
         x < Q && y < Q
@@ -246,7 +248,7 @@ pub(super) fn is_canonical(a: &[u8; 384]) -> bool {
 
 /// FIPS 203 Algorithm 6, `ByteDecode₁₂`. A 12-bit field is below 2q,
 /// so one subtraction and a masked add-back suffice even for imported keys.
-pub(super) fn from_bytes(a: &[u8; 384]) -> Poly {
+pub(super) fn from_bytes(a: &[u8; POLYBYTES]) -> Poly {
     let mut p = Poly::zero();
     for (bytes, out) in a.as_chunks::<3>().0.iter().zip(p.c.as_chunks_mut::<2>().0) {
         *out = unpack_pair(bytes).map(|x| freeze(x - Q));
@@ -398,13 +400,13 @@ mod tests {
     fn byte_decode_12_reduces_both_fields_but_validation_checks_raw_values() {
         for low in 0..4096i16 {
             let high = 4095 - low;
-            let mut bytes = [0; 384];
+            let mut bytes = [0; POLYBYTES];
             let packed = i32::from(low) | (i32::from(high) << 12);
             bytes[..3].copy_from_slice(&packed.to_le_bytes()[..3]);
             let p = from_bytes(&bytes);
             assert_eq!(p.c[..2], [low % Q, high % Q]);
             assert_eq!(is_canonical(&bytes), low < Q && high < Q);
-            let mut canonical = [0; 384];
+            let mut canonical = [0; POLYBYTES];
             encode(&p, &mut canonical);
             assert!(is_canonical(&canonical));
             assert_eq!(canonical == bytes, is_canonical(&bytes));
@@ -417,7 +419,7 @@ mod tests {
         for (i, c) in p.c.iter_mut().enumerate() {
             *c = (i % Q as usize) as i16;
         }
-        let mut bytes = [0; 384];
+        let mut bytes = [0; POLYBYTES];
         encode(&p, &mut bytes);
         let q = from_bytes(&bytes);
         for i in 0..N {

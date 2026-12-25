@@ -7,7 +7,7 @@ use super::{
     send::{CONTROL_MAX, Writer},
 };
 use crate::{
-    CloseCode, CloseFrame, Limits, Message, MessageKind, Received, WsError,
+    CloseCode, CloseFrame, Message, MessageKind, Received, WsError,
     frame::{ControlPayload, FrameHeader, MAX_HEADER_LEN, Opcode, apply_mask},
 };
 
@@ -379,7 +379,7 @@ impl Connection {
     }
 
     /// Copies as much of `bytes` into the input buffer as fits (at most
-    /// [`Limits::input_buffer`] bytes are buffered) and returns how many
+    /// [`Limits::input_buffer`](crate::Limits::input_buffer) bytes are buffered) and returns how many
     /// were taken. Poll, then feed the rest: bytes past the count are not
     /// buffered, and dropping them loses them. Returns zero after EOF,
     /// a peer Close or failure. To hand over a whole slice
@@ -427,7 +427,7 @@ impl Connection {
             return 0;
         }
         let mut taken = 0;
-        let cap = self.limits.input_buffer();
+        let cap = self.limits().input_buffer();
         while !bytes.is_empty() {
             let spare = self.reader.spare(cap);
             if spare.is_empty() {
@@ -445,7 +445,7 @@ impl Connection {
 
     /// Takes all of `bytes`, however many: the simple way to hand over a
     /// read. What does not fit the input buffer is held in a buffer grown
-    /// to fit it, which goes back to [`Limits::input_buffer`] once it is
+    /// to fit it, which goes back to [`Limits::input_buffer`](crate::Limits::input_buffer) once it is
     /// read. Poll until [`Event::NeedInput`] before the next read, or until
     /// [`Event::Closed`], after which nothing is read.
     ///
@@ -512,7 +512,7 @@ impl Connection {
         if !self.writer.phase.accepts_input() {
             return &mut [];
         }
-        self.reader.spare(self.limits.input_buffer())
+        self.reader.spare(self.writer.queue.limits.input_buffer())
     }
 
     /// Records that `n` bytes were written into [`read_buf`](Self::read_buf).
@@ -566,7 +566,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xEF]);
     /// ```
     pub fn poll(&mut self) -> Result<Event<'_>, WsError> {
-        poll_inner(&mut self.reader, &mut self.writer, &self.limits)
+        poll_inner(&mut self.reader, &mut self.writer)
     }
 
     /// As [`poll`](Self::poll), also returning a [`Sender`] that borrows
@@ -592,24 +592,16 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn poll_split(&mut self) -> Result<(Event<'_>, Sender<'_>), WsError> {
-        let Self {
-            reader,
-            writer,
-            limits,
-            ..
-        } = self;
-        let event = poll_inner(reader, writer, limits)?;
-        Ok((event, Sender { writer, limits }))
+        let event = poll_inner(&mut self.reader, &mut self.writer)?;
+        let writer = &mut self.writer;
+        Ok((event, Sender { writer }))
     }
 }
 
 /// The receive state machine, over the two halves so that a [`Sender`] can
 /// borrow the writer while the event borrows the reader.
-fn poll_inner<'r>(
-    reader: &'r mut Reader,
-    writer: &mut Writer,
-    limits: &Limits,
-) -> Result<Event<'r>, WsError> {
+fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'r>, WsError> {
+    let limits = writer.queue.limits;
     reader.lent = None;
     if matches!(reader.message, Reassembly::Delivered) {
         reader.message = Reassembly::Idle;

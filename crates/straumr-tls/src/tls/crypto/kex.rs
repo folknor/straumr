@@ -27,7 +27,7 @@ mod tests {
     use alloc::vec::Vec;
 
     fn rng(tag: &[u8]) -> HmacDrbg<Sha256> {
-        HmacDrbg::<Sha256>::new(tag, b"kex-tests", &[])
+        HmacDrbg::<Sha256>::fixed(tag, b"kex-tests", &[])
     }
 
     fn assert_illegal<T>(r: Result<T, Error>) {

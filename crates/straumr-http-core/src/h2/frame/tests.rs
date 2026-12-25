@@ -389,7 +389,13 @@ fn test_settings_rules() {
         let mut p = id.to_be_bytes().to_vec();
         p.extend_from_slice(&value.to_be_bytes());
         let e = connection_error(&frame(0x4, 0, 0, &p));
-        assert_eq!(e, FrameError::SettingValue { id, value });
+        assert_eq!(
+            e,
+            FrameError::SettingValue {
+                id: SettingId::new(id),
+                value,
+            }
+        );
         assert_eq!(e.code(), code);
     }
     // The edges of each range are accepted.

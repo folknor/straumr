@@ -6,7 +6,7 @@ use crate::frame::MAX_CONTROL_PAYLOAD;
 ///
 /// | Budget | Default | Bounds |
 /// |---|---|---|
-/// | incoming frame payload ([`max_frame`](Self::max_frame)) | 16 MiB | at least 125 |
+/// | incoming frame payload ([`max_frame`](Self::max_frame)) | that of a message | at least 125 |
 /// | incoming message, all fragments ([`max_message`](Self::max_message)) | 16 MiB | any |
 /// | outgoing frame payload ([`send_frame`](Self::send_frame)) | 1 MiB | at least 125 |
 /// | pending output ([`max_output`](Self::max_output)) | 32 MiB | any; [`CONTROL_HEADROOM`](Self::CONTROL_HEADROOM) extra bytes for automatic frames and the Close |
@@ -25,8 +25,8 @@ use crate::frame::MAX_CONTROL_PAYLOAD;
 /// The incoming budgets are checked from frame headers, before the payload
 /// is read: a frame over the frame budget, or one that would take its
 /// message over the message budget, fails the connection with close code
-/// 1009. The frame and message defaults are equal because most peers send a
-/// message as one frame, whatever its size. A send that would take the
+/// 1009. The frame budget is that of a message until it is set, because most
+/// peers send a message as one frame, whatever its size. A send that would take the
 /// pending output over its budget is
 /// refused with [`WsError::OutputFull`](crate::WsError::OutputFull), and
 /// changes nothing.
@@ -40,7 +40,7 @@ use crate::frame::MAX_CONTROL_PAYLOAD;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Limits {
-    frame: u64,
+    frame: Option<u64>,
     message: u64,
     /// Outgoing frame payload size, when set.
     send_frame: u64,
@@ -69,7 +69,7 @@ impl Limits {
     pub const AUTOMATIC_HEADROOM: u64 = crate::conn::AUTOMATIC as u64;
 
     /// The default incoming frame budget: 16 MiB, a full default message.
-    pub const DEFAULT_MAX_FRAME: u64 = 16 * 1024 * 1024;
+    pub const DEFAULT_MAX_FRAME: u64 = Self::DEFAULT_MAX_MESSAGE;
     /// The default outgoing frame payload: 1 MiB.
     pub const DEFAULT_SEND_FRAME: u64 = 1024 * 1024;
     /// The default incoming message budget: 16 MiB.
@@ -81,6 +81,10 @@ impl Limits {
     pub const DEFAULT_INPUT_BUFFER: usize = 64 * 1024;
     /// The default capacity kept in each buffer after use: 64 KiB.
     pub const DEFAULT_RETAIN: usize = 64 * 1024;
+    /// Default queued message allowance in the Tokio driver.
+    pub const DEFAULT_SEND_AHEAD: usize = 64 * 1024;
+    /// Default byte budget for finding Close after the deadline.
+    pub const DEFAULT_CLOSE_SEARCH: usize = 1024 * 1024;
     /// The smallest input buffer: room for a whole masked control frame and a whole header (14 bytes) with space to spare.
     pub const MIN_INPUT_BUFFER: usize = 256;
     /// The largest input buffer: 1 MiB.
@@ -99,13 +103,13 @@ impl Limits {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            frame: Self::DEFAULT_MAX_FRAME,
+            frame: None,
             message: Self::DEFAULT_MAX_MESSAGE,
             send_frame: Self::DEFAULT_SEND_FRAME,
             output: Self::DEFAULT_MAX_OUTPUT,
             input: Self::DEFAULT_INPUT_BUFFER,
-            send_ahead: 64 * 1024,
-            close_search: 1024 * 1024,
+            send_ahead: Self::DEFAULT_SEND_AHEAD,
+            close_search: Self::DEFAULT_CLOSE_SEARCH,
             retain: Self::DEFAULT_RETAIN,
         }
     }
@@ -120,11 +124,11 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn with_max_frame(mut self, bytes: u64) -> Self {
-        self.frame = if bytes < MAX_CONTROL_PAYLOAD as u64 {
+        self.frame = Some(if bytes < MAX_CONTROL_PAYLOAD as u64 {
             MAX_CONTROL_PAYLOAD as u64
         } else {
             bytes
-        };
+        });
         self
     }
 
@@ -138,6 +142,12 @@ impl Limits {
     }
 
     /// Sets the largest accepted message, summed over its fragments.
+    /// The frame limit follows this value (minimum 125) unless explicitly
+    /// set with [`with_max_frame`](Self::with_max_frame), in either order.
+    ///
+    /// A message within this limit still has to arrive in time: for larger ones
+    /// raise [`Keepalive::with_message_timeout`](crate::Keepalive::with_message_timeout)
+    /// too, whose default suits a message of the default size.
     ///
     /// # Examples
     ///
@@ -159,7 +169,11 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn max_frame(&self) -> u64 {
-        self.frame
+        match self.frame {
+            Some(bytes) => bytes,
+            None if self.message < MAX_CONTROL_PAYLOAD as u64 => MAX_CONTROL_PAYLOAD as u64,
+            None => self.message,
+        }
     }
 
     /// The message budget.

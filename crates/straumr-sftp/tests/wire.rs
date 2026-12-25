@@ -11,13 +11,11 @@ use std::collections::BTreeSet;
 
 use common::{Fields, attrs, data, fields, handle, names, status, version};
 use proptest::prelude::*;
-use straumr_sftp::proto::{
-    Capability, Decoder, Extension, MAX_PACKET, Message, Reply, Request, init,
-};
+use straumr_sftp::proto::{Decoder, Extension, MAX_PACKET, Message, Reply, Request, init};
 use straumr_sftp::session::{Answer, Call, Session, calls};
 use straumr_sftp::{
-    Attrs, Error, ExtensionRecord, Extensions, FileType, Handle, Limit, Limits, Mode, OpenOptions,
-    Owner, PathPair, RemotePath, StatVfs, SymlinkTarget, Times,
+    Attrs, Capability, Error, ExtensionRecord, Extensions, FileType, Handle, Limit, Limits, Mode,
+    OpenOptions, Owner, PathPair, RemotePath, StatVfs, SymlinkTarget, Times,
 };
 
 fn decoded(bytes: &[u8]) -> Handle {

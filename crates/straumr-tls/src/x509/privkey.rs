@@ -232,7 +232,7 @@ mod tests {
     use crate::rng::HmacDrbg;
 
     fn rng(seed: &[u8]) -> HmacDrbg<Sha256> {
-        HmacDrbg::<Sha256>::new(seed, b"nonce", &[])
+        HmacDrbg::<Sha256>::fixed(seed, b"nonce", &[])
     }
 
     #[test]
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn a_refused_envelope_says_why() {
         use crate::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Params};
-        use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
+        use crate::der::{encode_octet_string, encode_sequence, oid_tlv};
         let mut r = rng(b"refused-envelope");
         let read =
             |der: &[u8]| AnyPrivateKey::from_pkcs8_der(der, Pkcs8ReadOptions::new().password(b"p"));
@@ -370,26 +370,7 @@ mod tests {
 
         // Fewer iterations than anybody should use.
         let sequence = |parts: &[Vec<u8>]| encode_sequence(&parts.concat());
-        let prf = sequence(&[
-            oid_tlv(&[1, 2, 840, 113549, 2, 9]),
-            crate::der::encode_null(),
-        ]);
-        let kdf = sequence(&[
-            encode_octet_string(&[7; 16]),
-            encode_integer(&999u32.to_be_bytes()),
-            prf,
-        ]);
-        let scheme = sequence(&[
-            sequence(&[oid_tlv(&[1, 2, 840, 113549, 1, 5, 12]), kdf]),
-            sequence(&[
-                oid_tlv(&[2, 16, 840, 1, 101, 3, 4, 1, 42]),
-                encode_octet_string(&[0; 16]),
-            ]),
-        ]);
-        let envelope = sequence(&[
-            sequence(&[oid_tlv(&[1, 2, 840, 113549, 1, 5, 13]), scheme]),
-            encode_octet_string(&[0; 16]),
-        ]);
+        let envelope = pbes2::weak_iteration_envelope();
         assert!(matches!(
             read(&envelope),
             Err(Error::Decryption(pbes2::Error::IterationsOutOfRange {

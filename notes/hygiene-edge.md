@@ -68,25 +68,6 @@ Move: one `EnvironmentSnapshot` type (made once from `vars_os` or from
 empty rule. It would also be the place for BUG-032. Enforce: a text rule that
 `REQUEST_METHOD` and `"HTTP_` appear in that file only.
 
-## EDGE-003 - Two constants called `FILE_READERS`, and a rationale that three of its siblings contradict
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`tuning.rs`: `FILE_READERS` = 64 with "Each holds a thread, also when it was given up.
-Well above `LOOKUP_CAPACITY`"; `CF_EVALUATIONS` = 256 with the same reason. But
-`pac::FILE_READERS`, `HELPER_READERS` and `SETTINGS_READERS` are 16, which **is**
-`LOOKUP_CAPACITY`. A held helper keeps a permit in just the same way. Sixteen stuck
-`gsettings` (home directory on a dead file server) and every later settings read in
-the process fails with `ReaderCapacity`, while sixteen stuck `kioslaverc` reads
-leave 48.
-
-`FILE_READERS` also sizes two separate semaphores (`KDE_READS`, `HOST_READS`), which
-only the comment says.
-
-Enforce: `const _: () = assert!(HELPER_READERS > LOOKUP_CAPACITY)` and so on beside
-the constants, as straumr-tls does in its `limits.rs`. That turns the prose into a
-check and decides which of the numbers is wrong.
-
 ## EDGE-005 - Whether there is a PAC engine is written three times (kept in step)
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -127,16 +108,6 @@ running into one is a public error (`ReaderCapacity`, `WorkerCapacity`,
 Enforce: a text rule like `tls-limits-owner` (`^(?:pub(?:\([a-z]+\))? )?const [A-Z_]+:
 (usize|u32|u64|Duration)` outside `tuning.rs`, with exceptions for wire constants), and
 the table test of SHR-031 for completeness.
-
-## EDGE-007 - `pac_timeout` is not only about PAC
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-It bounds every settings read: `gsettings`, `nmcli`, `kioslaverc`, `SCDynamicStore`
-(`Resolver::allowance`), also for machines without a script. The rustdoc says so in
-its first sentence. `docs/timeouts-and-errors.md` says "Time to fetch or evaluate a
-PAC/route lookup". Someone whose log says `nmcli: did not finish within the deadline`
-will not look for a knob called PAC. Rename to `lookup_timeout`.
 
 ## EDGE-008 - Knobs of the proxy resolver that are accepted and do nothing
 
@@ -408,15 +379,6 @@ in mode 4, and then for five names. On a machine where `XDG_CURRENT_DESKTOP` nam
 another desktop, `choose` never asks KDE, and that is known at construction. Move: keep
 none in that case. Better still, look the names up at the read in the environment that
 the application handed in, or keep only variables that parse as a proxy or list.
-
-## EDGE-024 - The location of a proxy script is trimmed by four rules
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Resolver::pac_url`, GNOME and macOS trim the location. Windows filters by the trimmed
-text and keeps the untrimmed one (`wininet::settings`). One constructor
-`PacSource::location(&str) -> PacSource`, which also decides about blank, would replace
-four versions of "blank is unreadable, or absent".
 
 ## EDGE-025 - Taking a permit before a blocking read is written out seven times
 
@@ -1034,20 +996,6 @@ Enforce: that is the enforcement. The panics go.
 While there: each of these functions is documented as "Queue the ... operation". They make a
 `Call`. `Session::request` queues it.
 
-## EDGE-066 - `InvalidPath` and `Internal` hold free text
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-Everything else in this crate that can be refused has an enum, and tests that read it.
-`Error::InvalidPath(&'static str)` has four sentences, and its rustdoc knows two: "empty or
-holds a NUL byte". The others are "it does not name a file" and "it is its own temporary
-name". The last is no fault of the path at all, but of the caller's entropy.
-
-`NotADirectory` prints "mkdir ...", from a call named `create_dir_all`.
-
-Move: an enum `PathFault`, and the last as an error of the entropy source.
-Enforce: the type.
-
 ## EDGE-067 - `validate` builds a command with a timeout that nobody wants
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -1059,36 +1007,6 @@ overwrites the second later. If the second survived somewhere, connects would fa
 Move: the template is a struct without the timeout, `SshCommand` is that and a timeout, and
 `command` is `validate` and a timeout, which is EDGE-040 again.
 Enforce: the missing field.
-
-## EDGE-068 - Parts of the SFTP crate that are not load-bearing
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- **`tests/metadata.rs`, `resource_limit_constants_live_in_limits`**: see EDGE-046. It passes
-  whatever anybody does except one thing.
-- **`tests/metadata.rs`, `wire_metadata_has_one_source`**: the list of test files to check is
-  written out. `changes.rs`, `upload_mode.rs`, `clock.rs` and `diagnostics.rs` are not
-  in it, and `changes.rs` has `.message(201)` and `.message(105)`. The names of the
-  extensions are checked in `src/` only. `hostile.rs`, `changes.rs`, `tokio.rs` and
-  `upload_mode.rs` spell `"posix-rename@openssh.com"` and others by hand, `openssh.rs` uses
-  `Extension::LIMITS.name`. Both tests read source text, for which the repository has
-  textlints now, with globs and one place to look. Move them there. `wire.rs` stays the
-  exception that is spelled out on purpose.
-- **`pub use crate::error::Capability` in `proto/codec.rs`**: with `pub use codec::*` this
-  makes `proto::Capability` a second public name of `straumr_sftp::Capability`. Nothing in the
-  workspace uses it, and `AGENTS.md` wants no such names. It looks like a leftover of the time
-  when the protocol was apart from the errors.
-- **`[[example]]` in `Cargo.toml`** with `required-features = []`: both keys say what Cargo
-  finds by itself. It came with the move out of the old umbrella crate.
-- **`#[path = "atomic.rs"] mod atomic` and `#[path = "transfer/mod.rs"] mod transfer` in
-  `client.rs`**: the modules are children of `client` and their files lie beside it. With
-  `client/atomic.rs` and `client/transfer/` neither attribute is needed, `super::super::*` can be
-  followed, and nobody looks for `crate::atomic`.
-- **The textlint `sftp-temporary-name-entropy`** forbids `RandomState` in this crate. It
-  guards against one spelling of one mistake. If SHR-002 is done, the shared rule replaces it.
-- **`README.md`**: "Connection failures are classified from `ssh` stderr as ...
-  `Error::TimedOut`, or `Error::Connect`". `TimedOut` comes from the clock and `Connect` is
-  the absence of a classification.
 
 ## EDGE-069 - That at most one change waits is a convention
 

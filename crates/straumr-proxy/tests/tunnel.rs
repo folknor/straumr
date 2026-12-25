@@ -816,7 +816,7 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
     let hangs = Arc::clone(&entered);
     let clock = HandClock::new();
     let with = |b: straumr_proxy::ResolverBuilder| {
-        let b = b.environment([("", ""); 0]).pac_timeout(Duration::MAX);
+        let b = b.environment([("", ""); 0]).lookup_timeout(Duration::MAX);
         ProxyConnector::new_with_clock(b.build(), clock.handle()).with_timeout(TEN)
     };
     let hung = with(Resolver::builder().settings_reader(move |_| {

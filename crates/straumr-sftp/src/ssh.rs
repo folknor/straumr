@@ -280,7 +280,8 @@ impl SshConfig {
         self
     }
 
-    /// The remote user name.
+    /// The remote user name. An interior backslash is allowed for domain
+    /// logins with older clients. OpenSSH 10.3 and later reject it.
     pub fn user(mut self, user: impl Into<String>) -> Self {
         self.user = Some(user.into());
         self
@@ -743,13 +744,13 @@ fn check_host(host: &str) -> Result<()> {
     }
 }
 
-/// The characters refused here are those `ssh` refuses too.
+/// Enforce the shell syntax restrictions even with older ssh clients.
 fn check_user(user: &str) -> Result<()> {
-    let bad = |c: char| c.is_control() || "'`\";&<>|(){}$".contains(c);
+    let bad = |c: char| c.is_control() || "'`\";&<>|(){}$*?[]".contains(c);
     if user.is_empty() {
         return Err(Error::config(Setting::User, SettingFault::Empty));
     }
-    if user.starts_with('-') || user.ends_with('\\') || user.contains(bad) {
+    if user.starts_with('-') || user.ends_with('\\') || user.contains(bad) || user.contains(" -") {
         return Err(Error::config(Setting::User, SettingFault::UnsafeText));
     }
     Ok(())
@@ -775,7 +776,8 @@ fn readable(path: &Path, setting: Setting) -> Result<PathBuf> {
     if !path.metadata().map_err(unreadable)?.is_file() {
         return Err(Error::config(setting, SettingFault::NotAFile));
     }
-    std::fs::File::open(&path).map_err(unreadable)?;
+    crate::local::open_regular(&path, std::fs::OpenOptions::new().read(true))
+        .map_err(unreadable)?;
     Ok(path)
 }
 
@@ -848,7 +850,20 @@ mod tests {
         for user in ["alice", "svc@corp.example", "DOMAIN\\alice", "a-b", "a b"] {
             assert!(check_user(user).is_ok(), "{user}");
         }
-        for user in ["", "-oProxyCommand=x", "a;b", "$(x)", "a`b`", "a\nb", "a\\"] {
+        for user in [
+            "a*",
+            "a?",
+            "[a",
+            "a]",
+            "a -b",
+            "",
+            "-oProxyCommand=x",
+            "a;b",
+            "$(x)",
+            "a`b`",
+            "a\nb",
+            "a\\",
+        ] {
             assert!(check_user(user).is_err(), "{user:?}");
         }
     }

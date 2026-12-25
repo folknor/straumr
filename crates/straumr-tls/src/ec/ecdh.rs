@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn alice_bob_agree() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"ecdh-agree", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"ecdh-agree", b"nonce", &[]);
         let alice = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let bob = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
 
@@ -74,7 +74,7 @@ mod tests {
                 .to_bytes(),
             *k.to_bytes()
         );
-        let mut rng = HmacDrbg::<Sha256>::new(b"ecdh-to-bytes", b"n", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"ecdh-to-bytes", b"n", &[]);
         let k = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let back =
             crate::ec::BoxedEcdhPrivateKey::from_bytes(CurveId::P256, &k.to_bytes()).unwrap();

@@ -29,23 +29,29 @@ const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
 
 use crate::zeroize::{ZeroizeOnDrop, Zeroizing};
 
-/// Best-effort wipe of the state matrix inside [`ChaCha20::block`].
+/// Best-effort wipe of what the scalar path leaves behind for each block: the
+/// state matrices of [`ChaCha20::block`] and the keystream made from them.
 ///
 /// Every ChaCha20 state matrix embeds the 256-bit key, and raw keystream is
 /// key-equivalent for the bytes it covers - neither should be left behind in a
 /// dead stack frame for a later caller to read.
 ///
-/// This is deliberately **not** [`crate::zeroize::Zeroize`]: `block` runs once
+/// This is deliberately **not** [`crate::zeroize::Zeroize`]: it runs once
 /// per 64 bytes on the scalar path, and volatile stores are never merged into
-/// the single vector store the plain assignment compiles to - measured at ~7%
-/// of that kernel's throughput. `Zeroize`'s word-at-a-time path narrows the
-/// gap but cannot close it, since this is per-block rather than per-operation.
-/// Per-operation wipes elsewhere in the crate (including this cipher's own
-/// one-time key and Poly1305 state) do use `Zeroize`.
+/// the vector stores the plain assignment compiles to - measured for the
+/// matrices at ~7% of that kernel's throughput. `Zeroize`'s word-at-a-time path
+/// narrows the gap but cannot close it, since this is per-block rather than
+/// per-operation.
+///
+/// That is the whole of the exception, and `brokkr.toml` holds the crate's
+/// symmetric code to it. A plain store and `black_box` promise nothing, so
+/// what is wiped once per call uses `Zeroize` or `cpu::wipe`: the tails of the
+/// wide kernels here, and the powers and stripes of Poly1305, whose cost is a
+/// few words per message and not per block.
 #[inline]
-fn wipe_words(w: &mut [u32; 16]) {
-    *w = [0u32; 16];
-    let _ = core::hint::black_box(w);
+fn wipe_block<T: Copy + Default, const N: usize>(block: &mut [T; N]) {
+    *block = [T::default(); N];
+    let _ = core::hint::black_box(block); // measured: per-block wipe
 }
 
 /// The ChaCha20 quarter-round on four words of the state (RFC 8439 §2.1).
@@ -74,6 +80,16 @@ fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
 /// so on error the buffer is unchanged.
 #[derive(Clone)]
 pub struct ChaCha20 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    neon: Option<Neon>,
+    #[cfg(target_arch = "x86_64")]
+    ssse3: Option<Ssse3>,
+    #[cfg(target_arch = "x86_64")]
+    avx: Option<Avx>,
+    #[cfg(target_arch = "x86_64")]
+    avx2: Option<Avx2>,
+    #[cfg(target_arch = "x86_64")]
+    avx512f: Option<Avx512f>,
     key: Zeroizing<[u32; 8]>,
 }
 
@@ -86,7 +102,19 @@ impl ChaCha20 {
         for (word, chunk) in k.iter_mut().zip(key.chunks_exact(4)) {
             *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
-        ChaCha20 { key: k }
+        ChaCha20 {
+            key: k,
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            neon: Neon::get(),
+            #[cfg(target_arch = "x86_64")]
+            ssse3: Ssse3::get(),
+            #[cfg(target_arch = "x86_64")]
+            avx: Avx::get(),
+            #[cfg(target_arch = "x86_64")]
+            avx2: Avx2::get(),
+            #[cfg(target_arch = "x86_64")]
+            avx512f: Avx512f::get(),
+        }
     }
 
     /// Builds the initial state matrix for a nonce and block counter.
@@ -124,8 +152,8 @@ impl ChaCha20 {
         }
         // `initial[4..12]` is the key; `s` is the pre-feed-forward state
         // (key-equivalent for this block).
-        wipe_words(&mut initial);
-        wipe_words(&mut s);
+        wipe_block(&mut initial);
+        wipe_block(&mut s);
         out
     }
 
@@ -203,28 +231,28 @@ impl ChaCha20 {
         // The scalar loop is the whole path on every other CPU. Every choice
         // here depends only on the CPU and the public buffer length.
         #[cfg(target_arch = "x86_64")]
-        let (done, mut block_counter) = if buf.len() > 64
-            && let Some(isa) = Avx512f::get()
+        let (done, mut block_counter) = if buf.len() > simd512::MAX_TAIL
+            && let Some(isa) = self.avx512f
         {
             simd512::apply_keystream(isa, &self.key, nonce, counter, buf)
-        } else if buf.len() > 128
-            && let Some(isa) = Avx2::get()
+        } else if buf.len() > simd::MAX_TAIL
+            && let Some(isa) = self.avx2
         {
             simd::apply_keystream(isa, &self.key, nonce, counter, buf)
-        } else if buf.len() > 128
-            && let Some(isa) = Avx::get()
+        } else if buf.len() > xmm::MAX_TAIL
+            && let Some(isa) = self.avx
         {
             xmm::apply_avx(isa, &self.key, nonce, counter, buf)
-        } else if buf.len() > 128
-            && let Some(isa) = Ssse3::get()
+        } else if buf.len() > xmm::MAX_TAIL
+            && let Some(isa) = self.ssse3
         {
             xmm::apply_ssse3(isa, &self.key, nonce, counter, buf)
         } else {
             (0, counter)
         };
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let (done, mut block_counter) = if buf.len() > 128
-            && let Some(isa) = Neon::get()
+        let (done, mut block_counter) = if buf.len() > neon::MAX_TAIL
+            && let Some(isa) = self.neon
         {
             neon::apply_keystream(isa, &self.key, nonce, counter, buf)
         } else {
@@ -240,11 +268,7 @@ impl ChaCha20 {
             for (b, k) in block.iter_mut().zip(ks.iter()) {
                 *b ^= *k;
             }
-            // Don't leave raw keystream for this key in the stack frame - this
-            // runs on every ChaCha20 / ChaCha20-Poly1305 operation. Per-block
-            // inner loop, so not `Zeroize` (see `wipe_words`).
-            ks = [0u8; 64];
-            let _ = core::hint::black_box(&ks);
+            wipe_block(&mut ks);
             block_counter = block_counter.wrapping_add(1);
         }
     }
@@ -311,6 +335,9 @@ impl Interleave for () {
 /// Pinned byte-for-byte against the scalar path by a differential test.
 #[cfg(target_arch = "x86_64")]
 pub(super) mod simd512 {
+    /// Maximum scalar tail in bytes. The first longer input enters this kernel.
+    pub(super) const MAX_TAIL: usize = 64;
+
     use super::CONSTANTS;
     use super::Interleave;
     use crate::cpu::{self, Avx512f};
@@ -470,7 +497,7 @@ pub(super) mod simd512 {
         }
         let rest_len = rest.len();
         let mut done = len - rest_len;
-        if rest_len > 64 {
+        if rest_len > MAX_TAIL {
             // A partial pass: every whole block it covers, plus the
             // final partial block through a scratch block.
             let mut ks = keystream16(isa, key, &n, ctr, &mut ());
@@ -484,10 +511,7 @@ pub(super) mod simd512 {
                 for (d, k) in tail.iter_mut().zip(tmp.iter()) {
                     *d ^= *k;
                 }
-                // Raw keystream; once per call, so the plain store plus
-                // barrier (see the scalar `block`).
-                tmp = [0u8; 64];
-                let _ = core::hint::black_box(&tmp);
+                crate::zeroize::Zeroize::zeroize(&mut tmp);
             }
             // Indexed by a run-time block count, so unlike a full pass's
             // (consumed from registers) this pass's 1 KiB of raw
@@ -510,6 +534,9 @@ pub(super) mod simd512 {
 /// byte-for-byte by a differential test.
 #[cfg(target_arch = "x86_64")]
 mod simd {
+    /// Maximum scalar tail in bytes. The first longer input enters this kernel.
+    pub(super) const MAX_TAIL: usize = 128;
+
     use super::CONSTANTS;
     use crate::cpu::{self, Avx2};
     use core::arch::x86_64::__m256i;
@@ -656,7 +683,7 @@ mod simd {
         }
         let rest_len = rest.len();
         let mut done = len - rest_len;
-        if rest_len > 128 {
+        if rest_len > MAX_TAIL {
             let mut ks = keystream8(isa, key, &n, ctr);
             let (halves, tail) = rest.as_chunks_mut::<32>();
             for (half, k) in halves.iter_mut().zip(ks.iter()) {
@@ -668,9 +695,7 @@ mod simd {
                 for (d, k) in tail.iter_mut().zip(tmp.iter()) {
                     *d ^= *k;
                 }
-                // Raw keystream; once per call (see the scalar `block`).
-                tmp = [0u8; 32];
-                let _ = core::hint::black_box(&tmp);
+                crate::zeroize::Zeroize::zeroize(&mut tmp);
             }
             // An array in the frame here (see the AVX-512 kernel): this
             // pass's 512 bytes of raw keystream. Once per call.
@@ -697,6 +722,9 @@ mod simd {
 /// each entry point.
 #[cfg(target_arch = "x86_64")]
 mod xmm {
+    /// Maximum scalar tail in bytes. The first longer input enters this kernel.
+    pub(super) const MAX_TAIL: usize = 128;
+
     use super::CONSTANTS;
     use crate::cpu::{self, Avx, Ssse3};
     use core::arch::x86_64::__m128i;
@@ -874,7 +902,7 @@ mod xmm {
         // into scratch, XORed as far as needed. Blocks past the end of
         // `buf` are computed and discarded, so a counter wrap they could
         // incur is harmless.
-        if rest.len() > 128 {
+        if rest.len() > MAX_TAIL {
             init = init4(isa, key, &n, ctr);
             v = init;
             rounds(isa, &mut v);
@@ -883,10 +911,7 @@ mod xmm {
             for (dst, k) in rest.iter_mut().zip(ks.iter()) {
                 *dst ^= *k;
             }
-            // Raw keystream for this key: the scalar path's barrier
-            // (per call, so not `Zeroize` - see `wipe_words`).
-            ks = [0u8; 256];
-            let _ = core::hint::black_box(&ks);
+            crate::zeroize::Zeroize::zeroize(&mut ks);
             done = len;
             ctr = ctr.wrapping_add(rest.len().div_ceil(64) as u32);
         }
@@ -930,6 +955,9 @@ fn nonce_words(nonce: &[u8; 12]) -> [u32; 3] {
 /// in `0..=1024` and beyond.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
+    /// Maximum scalar tail in bytes. The first longer input enters this kernel.
+    pub(super) const MAX_TAIL: usize = 128;
+
     use super::CONSTANTS;
     use crate::cpu::{self, Neon};
     use core::arch::aarch64::{uint8x16_t, uint32x4_t};
@@ -1115,7 +1143,7 @@ mod neon {
         // 4-block set into scratch and XOR what is needed. Blocks past the
         // end of `buf` are computed and discarded, so the counter wrap
         // they could incur is harmless.
-        if rest.len() > 128 {
+        if rest.len() > MAX_TAIL {
             ia = init4(isa, key, &n, ctr);
             a = ia;
             for _ in 0..10 {
@@ -1126,10 +1154,7 @@ mod neon {
             for (dst, k) in rest.iter_mut().zip(ks.iter()) {
                 *dst ^= *k;
             }
-            // Raw keystream for this key: same `black_box` barrier as the
-            // scalar path (per-call, so not `Zeroize` - see `wipe_words`).
-            ks = [0u8; 256];
-            let _ = core::hint::black_box(&ks);
+            crate::zeroize::Zeroize::zeroize(&mut ks);
             done = len;
             ctr = ctr.wrapping_add(rest.len().div_ceil(64) as u32);
         }
@@ -1265,7 +1290,7 @@ only one tip for the future, sunscreen would be it.";
         // Name, the longest tail it may leave to the scalar loop, the kernel.
         let mut kernels: Vec<(&str, usize, Kernel<'_>)> = Vec::new();
         macro_rules! kernel {
-            ($token:ident, $tail:literal, $name:literal, $entry:path) => {
+            ($token:ident, $tail:expr, $name:literal, $entry:path) => {
                 let token = crate::cpu::$token::get();
                 let run = |key: &[u32; 8], nonce: &[u8; 12], ctr: u32, buf: &mut [u8]| {
                     $entry(token.unwrap(), key, nonce, ctr, buf)
@@ -1280,20 +1305,40 @@ only one tip for the future, sunscreen would be it.";
             };
         }
         #[cfg(target_arch = "x86_64")]
-        kernel!(Ssse3, 128, "ssse3 4-wide", super::xmm::apply_ssse3);
+        kernel!(
+            Ssse3,
+            super::xmm::MAX_TAIL,
+            "ssse3 4-wide",
+            super::xmm::apply_ssse3
+        );
         #[cfg(target_arch = "x86_64")]
-        kernel!(Avx, 128, "avx 4-wide", super::xmm::apply_avx);
+        kernel!(
+            Avx,
+            super::xmm::MAX_TAIL,
+            "avx 4-wide",
+            super::xmm::apply_avx
+        );
         #[cfg(target_arch = "x86_64")]
-        kernel!(Avx2, 128, "avx2 8-wide", super::simd::apply_keystream);
+        kernel!(
+            Avx2,
+            super::simd::MAX_TAIL,
+            "avx2 8-wide",
+            super::simd::apply_keystream
+        );
         #[cfg(target_arch = "x86_64")]
         kernel!(
             Avx512f,
-            64,
+            super::simd512::MAX_TAIL,
             "avx512 16-wide",
             super::simd512::apply_keystream
         );
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        kernel!(Neon, 128, "neon 2x4-wide", super::neon::apply_keystream);
+        kernel!(
+            Neon,
+            super::neon::MAX_TAIL,
+            "neon 2x4-wide",
+            super::neon::apply_keystream
+        );
 
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
         let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(3));
@@ -1319,6 +1364,9 @@ only one tip for the future, sunscreen would be it.";
                 for (name, max_tail, kernel) in &kernels {
                     let mut w = base.clone();
                     let (done, next) = kernel(&c.key, &nonce, ctr, &mut w);
+                    if len <= *max_tail {
+                        assert_eq!(done, 0, "{name} entered below threshold");
+                    }
                     assert!(len - done <= *max_tail, "{name} tail len={len} done={done}");
                     assert_eq!(
                         next,

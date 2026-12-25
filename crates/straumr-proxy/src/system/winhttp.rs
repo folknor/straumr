@@ -74,7 +74,7 @@ pub(super) fn read() -> Result<Option<SystemSettings>> {
             take(config.lpszProxyBypass),
         )
     };
-    Ok(Some(wininet::settings(InternetOptions {
+    Ok(Some(wininet::settings(&InternetOptions {
         auto_detect: config.fAutoDetect != 0,
         pac_url,
         proxy,
@@ -139,8 +139,14 @@ pub(crate) struct Session {
 unsafe impl Send for Session {}
 // SAFETY: as above.
 unsafe impl Sync for Session {}
+fn start_error() -> Error {
+    // SAFETY: called immediately after a failed WinHTTP call on this thread.
+    let code = unsafe { GetLastError() };
+    Error::NativePac(crate::NativePacFailure::WinHttpStart(code))
+}
+
 impl Session {
-    pub fn new(timeout: Duration) -> Option<Self> {
+    pub fn new(timeout: Duration) -> Result<Self> {
         let agent = wide("straumr-proxy");
         // SAFETY: `agent` outlives the call and the null pointers are what
         // this access type asks for.
@@ -154,7 +160,7 @@ impl Session {
             )
         };
         if handle.is_null() {
-            return None;
+            return Err(start_error());
         }
         let handle = Handle(handle);
         // Zero is no limit to WinHTTP, so it stands for one that is off and
@@ -165,9 +171,9 @@ impl Session {
         });
         // SAFETY: the handle is open.
         if unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) } == 0 {
-            return None;
+            return Err(start_error());
         }
-        Some(Self { handle })
+        Ok(Self { handle })
     }
     /// With `auto_logon` the script may be fetched with the identity of the
     /// user, and WinHTTP stops caching it.
@@ -217,7 +223,7 @@ impl Session {
         // WINHTTP_INVALID_STATUS_CALLBACK is -1. Without the callback the
         // lookup would look like a server that cannot be reached.
         if old.is_some_and(|f| f as usize == usize::MAX) {
-            return Err(Error::NativePac(crate::NativePacFailure::WinHttpStart));
+            return Err(start_error());
         }
 
         let (tx, rx) = async_channel::bounded(1);

@@ -120,7 +120,6 @@ struct Shared {
     changed: Condvar,
     rejected: AtomicU64,
     dropped: Arc<AtomicU64>,
-    #[cfg(any(unix, windows))]
     accept_wake: Mutex<Option<AcceptWake>>,
     /// Told of every stop, outside the registry lock.
     #[cfg(feature = "web")]
@@ -160,7 +159,6 @@ impl ShutdownHandle {
         let _configured = self.0.clock.get_or_init(|| clock);
     }
 
-    #[cfg(any(unix, windows))]
     fn wake_accept(&self) {
         if let Some(socket) = self
             .0
@@ -237,7 +235,6 @@ impl ShutdownHandle {
     fn tell(&self, state: MutexGuard<'_, Registry>, forced: bool) {
         self.0.changed.notify_all();
         drop(state);
-        #[cfg(any(unix, windows))]
         self.wake_accept();
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStopping { forced });
         #[cfg(feature = "web")]
@@ -497,7 +494,13 @@ impl Slot {
     }
     /// Report what ended the connection.
     pub fn failure(&self, failed: Failed) {
-        self.whose.failure(self.current(), failed);
+        let current = self.current();
+        if failed.phase.unwrap_or(current) == Phase::Handshake
+            && failed.handshake_interrupted(self.stopping())
+        {
+            return;
+        }
+        self.whose.failure(current, failed);
     }
     /// Report a panic, once: whoever unwinds may not be the last to hold this.
     pub fn panicked(&self, phase: Phase) {
@@ -545,7 +548,6 @@ impl Slot {
             entry.reading_head = reading_head;
         }
         drop(state);
-        #[cfg(any(unix, windows))]
         if entered.wake {
             self.stop().wake_accept();
         }
@@ -719,7 +721,6 @@ impl Drop for Registration {
         let entry = self.stop.lock().places.remove(self.id);
         drop(entry);
         self.stop.0.changed.notify_all();
-        #[cfg(any(unix, windows))]
         self.stop.wake_accept();
     }
 }
@@ -820,9 +821,6 @@ impl Server {
                         slot.failure(failed);
                     }
                 }
-                // Cutting a handshake short is part of stopping, and of making
-                // room.
-                Err(failed) if slot.stopping() || failed.cut_short() => {}
                 Err(failed) => slot.failure(failed),
             }
             || {}
@@ -882,7 +880,6 @@ impl Listen {
         stop.set_drain(self.admission.drain_timeout);
         let _guard = Guard(stop.clone());
         let result = self.accept(run);
-        #[cfg(any(unix, windows))]
         drop(
             stop.0
                 .accept_wake
@@ -930,7 +927,6 @@ impl Listen {
         let stop = &self.events.stop;
         let mut id = 0u64;
         let mut retries = vec![crate::admission::AcceptBackoff::default(); self.sources.len()];
-        #[cfg(any(unix, windows))]
         let (wake, mut fds) = {
             #[cfg(unix)]
             let (wake, notify) = AcceptWake::pair()?;
@@ -1007,55 +1003,45 @@ impl Listen {
                 }
             }
             if quiet {
-                #[cfg(not(any(unix, windows)))]
-                {
-                    let _next = next;
-                    self.pause(self.admission.accept_poll_interval.get(), waiting);
-                }
-                #[cfg(any(unix, windows))]
-                {
-                    let now = stop.now();
-                    let wait = waiting.next_deadline(now);
-                    // It may have passed since, which is no wait at all.
-                    let next = next.instant().map(|_| next.left(now).min(MAX_WAIT));
-                    let backoff = retries
-                        .iter()
-                        .filter_map(|retry| retry.remaining(now))
-                        .min();
-                    let timeout = wait.into_iter().chain(next).chain(backoff).min();
-                    let ready_sources = self
-                        .sources
-                        .iter()
-                        .zip(&retries)
-                        .filter(|(_, retry)| retry.remaining(now).is_none())
-                        .map(|(bound, _)| bound);
-                    fds.clear();
-                    use rustix::event::{PollFd, PollFlags, poll};
-                    fds.push(PollFd::new(&wake, PollFlags::IN));
-                    fds.extend(ready_sources.map(Source::poll_fd));
-                    let timeout = timeout.map(super::endpoint::timespec);
-                    match poll(&mut fds, timeout.as_ref()) {
-                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                        Err(error) => {
-                            let error = io::Error::from(error);
-                            straumr_diagnostics::report!(
-                                straumr_diagnostics::Event::ServerPollWaitFailed {
-                                    kind: error.kind(),
-                                }
-                            );
-                            return Err(error);
-                        }
+                let now = stop.now();
+                let wait = waiting.next_deadline(now);
+                // It may have passed since, which is no wait at all.
+                let next = next.instant().map(|_| next.left(now).min(MAX_WAIT));
+                let backoff = retries
+                    .iter()
+                    .filter_map(|retry| retry.remaining(now))
+                    .min();
+                let timeout = wait.into_iter().chain(next).chain(backoff).min();
+                let ready_sources = self
+                    .sources
+                    .iter()
+                    .zip(&retries)
+                    .filter(|(_, retry)| retry.remaining(now).is_none())
+                    .map(|(bound, _)| bound);
+                fds.clear();
+                use rustix::event::{PollFd, PollFlags, poll};
+                fds.push(PollFd::new(&wake, PollFlags::IN));
+                fds.extend(ready_sources.map(Source::poll_fd));
+                let timeout = timeout.map(super::endpoint::timespec);
+                match poll(&mut fds, timeout.as_ref()) {
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => {
+                        let error = io::Error::from(error);
+                        straumr_diagnostics::report!(
+                            straumr_diagnostics::Event::ServerPollWaitFailed { kind: error.kind() }
+                        );
+                        return Err(error);
                     }
-                    let mut events = [0; 64];
-                    // Consume a bounded batch so churn cannot delay accepting.
-                    for _ in 0..64 {
-                        #[cfg(unix)]
-                        let event = wake.recv(&mut events);
-                        #[cfg(windows)]
-                        let event = io::Read::read(&mut &wake, &mut events);
-                        if !matches!(event, Ok(n) if n > 0) {
-                            break;
-                        }
+                }
+                let mut events = [0; 64];
+                // Consume a bounded batch so churn cannot delay accepting.
+                for _ in 0..64 {
+                    #[cfg(unix)]
+                    let event = wake.recv(&mut events);
+                    #[cfg(windows)]
+                    let event = io::Read::read(&mut &wake, &mut events);
+                    if !matches!(event, Ok(n) if n > 0) {
+                        break;
                     }
                 }
             }
@@ -1205,8 +1191,6 @@ pub(crate) fn retryable_accept(error: &io::Error) -> bool {
             Some(10024 | 10050 | 10051 | 10053 | 10054 | 10055 | 10064 | 10065)
         )
     }
-    #[cfg(not(any(unix, windows)))]
-    false
 }
 
 #[cfg(all(test, target_os = "linux"))]

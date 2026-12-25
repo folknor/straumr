@@ -9,6 +9,49 @@ use straumr_ws::{
     ResponseRejected, ServerHandshake, accept_key,
 };
 
+#[test]
+fn configured_protocol_lists_match_wire_constraints() {
+    let policy = AcceptPolicy::new();
+    assert_eq!(
+        policy.clone().with_required_protocols(&[]),
+        Err(ConfigError::InvalidProtocol)
+    );
+    assert_eq!(
+        policy.with_protocols(&["chat", "chat"]),
+        Err(ConfigError::InvalidProtocol)
+    );
+    let names: Vec<_> = (0..=ServerHandshake::MAX_PROTOCOLS)
+        .map(|i| format!("v{i}"))
+        .collect();
+    let tokens: Vec<_> = names.iter().map(String::as_str).collect();
+    let client = ClientHandshake::with_nonce([0; 16]);
+    assert!(client.clone().with_protocols(&tokens[1..]).is_ok());
+    assert_eq!(
+        client.with_protocols(&tokens).unwrap_err(),
+        ConfigError::InvalidProtocol
+    );
+}
+
+#[test]
+fn request_budget_excludes_prefix_and_rolls_back_on_overflow() {
+    let client = ClientHandshake::with_nonce([0; 16]);
+    let mut out = vec![42];
+    client.write_request("a", "/", &mut out).unwrap();
+    let path = format!(
+        "/{}",
+        "x".repeat(ServerHandshake::MAX_HEAD - (out.len() - 1))
+    );
+    out.truncate(1);
+    client.write_request("a", &path, &mut out).unwrap();
+    assert_eq!(out.len(), ServerHandshake::MAX_HEAD + 1);
+    out.truncate(1);
+    assert_eq!(
+        client.write_request("a", &(path + "x"), &mut out),
+        Err(ConfigError::RequestTooLarge)
+    );
+    assert_eq!(out, [42]);
+}
+
 /// RFC 6455 section 1.2's request.
 const RFC_REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\n\
 Host: server.example.com\r\n\
@@ -688,9 +731,8 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
     );
     let policy = AcceptPolicy::new()
         .with_origins(OriginPolicy::allow(&["http://example.com"]).unwrap())
-        .with_protocols(&["superchat", "chat"])
+        .with_required_protocols(&["superchat", "chat"])
         .unwrap()
-        .require_protocol()
         .with_limits(straumr_ws::Limits::new().with_max_message(8192));
     let (response, connection) = policy.upgrade(&request).unwrap().into_parts();
     assert_eq!(response.status(), 101);

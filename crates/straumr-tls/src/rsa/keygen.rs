@@ -20,17 +20,10 @@ use crate::bignum::prime::{TrialDivision, miller_rabin_boxed};
 use crate::bignum::{BoxedUint, PublicExponent};
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
 use crate::rng::{CryptoRng, RngCore, RngError};
-use crate::signature_registry::{DEFAULT_MIN_RSA_BITS, SignaturePolicy};
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
-/// The sizes that [`BoxedRsaPrivateKey::try_generate`] makes: from the default
-/// minimum of a [`SignaturePolicy`] to the most that any admits.
-const GENERATED: RsaPolicy = RsaPolicy {
-    min_bits: DEFAULT_MIN_RSA_BITS as usize,
-    max_bits: SignaturePolicy::MAX_RSA_BITS as usize,
-    ..RsaPolicy::DEFAULT
-};
+const GENERATED: RsaPolicy = RsaPolicy::GENERATION;
 
 /// Miller-Rabin rounds for each prime. With independent uniform bases one composite
 /// number passes them all with a probability of at most `4^-64 = 2^-128`, whichever
@@ -56,7 +49,7 @@ const PAIRS: usize = 512;
 
 impl BoxedRsaPrivateKey {
     /// Generates a new key with a modulus of exactly `bits` bits, from 2048 to
-    /// [`SignaturePolicy::MAX_RSA_BITS`], and the public exponent 65537. The two
+    /// 8192, and the public exponent 65537. The two
     /// primes have half the bits each, or one more in the first for an odd size.
     /// Primes too close together to be safe are refused, and the finished key is
     /// checked with a private operation.
@@ -243,7 +236,7 @@ mod tests {
     }
     impl Source {
         fn new(good: usize, then: Then) -> Self {
-            let drbg = HmacDrbg::new(b"rsa-keygen-source", b"nonce", &[]);
+            let drbg = HmacDrbg::fixed(b"rsa-keygen-source", b"nonce", &[]);
             Self {
                 drbg,
                 good,
@@ -351,7 +344,7 @@ mod tests {
 
     #[test]
     fn primes_have_the_size_asked_for() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"prime-test-seed", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"prime-test-seed", b"nonce", &[]);
         let table = TrialDivision::new();
         for bits in [33, 63, 64, 65, 96, 128, 129, 512] {
             let prime = random_prime(&mut rng, bits, &table).unwrap();

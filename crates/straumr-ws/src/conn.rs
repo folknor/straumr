@@ -216,7 +216,6 @@ impl Endpoint {
 /// }
 /// ```
 pub struct Connection {
-    limits: Limits,
     reader: Reader,
     writer: Writer,
     clock: Clock,
@@ -229,7 +228,7 @@ impl fmt::Debug for Connection {
             .field("state", &self.state())
             .field("buffered_input", &self.reader.buffered())
             .field("pending_output", &self.buffered_output())
-            .field("limits", &self.limits)
+            .field("limits", &self.writer.queue.limits)
             .finish()
     }
 }
@@ -237,7 +236,6 @@ impl fmt::Debug for Connection {
 impl Connection {
     fn with_endpoint(endpoint: Endpoint) -> Self {
         Self {
-            limits: Limits::new(),
             reader: Reader::default(),
             writer: Writer::new(endpoint),
             clock: Clock::default(),
@@ -345,8 +343,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
-        self.writer.set_limit(limits.max_output());
+        self.writer.queue.limits = limits;
         self
     }
 
@@ -359,7 +356,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn limits(&self) -> &Limits {
-        &self.limits
+        &self.writer.queue.limits
     }
 
     /// This end's role.

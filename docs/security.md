@@ -94,9 +94,11 @@ limits.
   refuses non-socket paths, including symlinks.
 - **WebSocket (`straumr-ws`):** `AcceptPolicy` rejects cross-origin requests by
   default when an `Origin` header is present (browser-facing servers should set
-  both `with_endpoint` and `with_hosts`). `Limits` default to 16 MiB per frame,
-  16 MiB per message, 32 MiB output buffer, and a 60 s timeout on incomplete
-  messages. `wss://` fails closed before dialing if no trust roots are
+  both `with_endpoint` and `with_hosts`). `Limits` default to 16 MiB per message
+  and a 32 MiB output buffer. A frame may be as large as a message unless
+  `with_max_frame` says otherwise. An incomplete message times out after 60 s
+  (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), and the wait for the peer's Close after
+  5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`). `wss://` fails closed before dialing if no trust roots are
   configured.
 - **Proxies (`straumr-proxy`):** malformed proxy environment variables or
   settings fail the targets they cover instead of silently going direct.
@@ -251,8 +253,8 @@ finds no free worker gets a `503`.
 
 - **No outside audit** or independent cryptographic review.
 - **No formal verification** or compiler-level constant-time proofs, and no
-  comprehensive timing or taint study across all primitives (`CPU.md` documents
-  the scope of the source review and disassembly spot checks).
+  comprehensive timing or taint study across all primitives (`CPU.md` says which
+  claims are made of the source, and that compilers can change the timing).
 - **No continuous fuzzing** (such as OSS-Fuzz); fuzzers run manually.
 - **No CI coverage for other targets** beyond Linux x86-64, Windows x86-64, and
   macOS AArch64, and no live PAC/WPAD or SSPI proxy fixtures in CI on Windows

@@ -819,7 +819,7 @@ fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()>
 fn run<F: Future>(operation: F) -> std::result::Result<F::Output, Error> {
     match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => Ok(result),
-        Poll::Pending => Err(Error::Internal("a blocking operation did not finish")),
+        Poll::Pending => Err(Error::Internal(crate::InternalFault::BlockingPending)),
     }
 }
 
@@ -1028,7 +1028,7 @@ impl Sftp {
         self.client.deliver(result)
     }
 
-    /// Download into a local file, from the start or from `checkpoint`.
+    /// Download into a regular local file, from the start or from `checkpoint`.
     ///
     /// A fresh checkpoint creates or empties the file. Otherwise the file is
     /// cut back to the checkpoint and continued; it must be the one written
@@ -1047,7 +1047,7 @@ impl Sftp {
             .map_err(|error| error.with_local_path(local))
     }
 
-    /// Upload a local file, from the start or from `checkpoint`.
+    /// Upload a regular local file, from the start or from `checkpoint`.
     pub fn upload_file(
         &mut self,
         local: impl AsRef<Path>,

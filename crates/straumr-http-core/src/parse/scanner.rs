@@ -662,7 +662,7 @@ impl UpgradeHeadScan {
         }
         // The request parser has room for the HTTP/2 preface. An upgrade
         // caller can specify a smaller budget, enforced by the input slice.
-        let parser_budget = max_bytes.clamp(24, crate::limits::HARD_CAP);
+        let parser_budget = max_bytes.clamp(crate::H2_PREFACE.len(), crate::limits::HARD_CAP);
         let limits = Limits::new()
             .with_max_body(crate::BodyLimit(u64::MAX))
             .try_with_max_start_line(parser_budget)
@@ -670,7 +670,9 @@ impl UpgradeHeadScan {
             .and_then(|limits| limits.try_with_max_field_line(parser_budget))
             .and_then(|limits| limits.try_with_max_headers(max_bytes.min(65_536)))
             .and_then(|limits| {
-                limits.try_with_max_head_bytes(max_bytes.clamp(24, 2 * crate::limits::HARD_CAP))
+                limits.try_with_max_head_bytes(
+                    max_bytes.clamp(crate::H2_PREFACE.len(), 2 * crate::limits::HARD_CAP),
+                )
             })
             .map_err(|_| PeerError::HeadersTooLarge)?;
         if let Some(Ok(len)) = self.outcome {

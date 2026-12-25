@@ -25,8 +25,9 @@ pub(crate) const MAX_URL_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_REQUEST_FIELD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_H1_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_H2_RESPONSE_HEADER_LIST_SIZE: u32 = 64 * 1024;
-/// Bound unread response body data in the HTTP/1.1 pipe.
-pub(crate) const H1_READ_AHEAD: usize = 65_535;
+/// Bound unread response body data in the HTTP/1.1 pipe: a budget of this client,
+/// independent of the flow control of HTTP/2.
+pub(crate) const H1_READ_AHEAD: usize = 65_535; // no HTTP/2 initial value
 
 /// Encoded representation bytes consumed before content decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +164,7 @@ impl Default for ClientLimits {
             h2_response_header_list_size: MAX_H2_RESPONSE_HEADER_LIST_SIZE,
             h1_read_ahead: H1_READ_AHEAD,
             h2_streams: 32,
-            h2_stream_window: 65_535,
+            h2_stream_window: straumr_http_core::h2::frame::INITIAL_WINDOW_SIZE,
             h2_connection_window: 1 << 23,
             attempt_delay: crate::socket::DEFAULT_ATTEMPT_DELAY,
             dns: crate::socket::DnsPool::default(),

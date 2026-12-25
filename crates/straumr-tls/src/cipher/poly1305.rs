@@ -39,6 +39,8 @@ use crate::zeroize::Zeroize;
 /// the state goes out of scope - these are all derived from the secret
 /// one-time key.
 pub(super) struct Poly1305 {
+    #[cfg(target_arch = "x86_64")]
+    backend: Backend,
     /// The polynomial state: `r`, its reduction multiples and `h`.
     st: imp::State,
     /// The final additive pad `s`.
@@ -48,11 +50,40 @@ pub(super) struct Poly1305 {
     leftover: usize,
 }
 
+/// Capability proofs shared by stitching and streaming across records.
+#[derive(Clone, Copy)]
+pub(super) struct Backend {
+    #[cfg(target_arch = "x86_64")]
+    pub(super) ifma: Option<Avx512Ifma>,
+    #[cfg(target_arch = "x86_64")]
+    avx2: Option<Avx2>,
+}
+
+impl Backend {
+    pub(super) fn detect() -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            ifma: Avx512Ifma::get(),
+            #[cfg(target_arch = "x86_64")]
+            avx2: Avx2::get(),
+        }
+    }
+}
+
 impl Poly1305 {
     /// Creates a Poly1305 state from a 32-byte one-time key (`r ‖ s`).
+    #[cfg(test)]
     pub(super) fn new(key: OneTimeKey) -> Self {
+        Self::with_backend(key, Backend::detect())
+    }
+
+    pub(super) fn with_backend(key: OneTimeKey, backend: Backend) -> Self {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = backend;
         let (r, s) = key.bytes().split_at(16);
         let mac = Poly1305 {
+            #[cfg(target_arch = "x86_64")]
+            backend,
             st: imp::State::new(r.try_into().expect("16-byte r")),
             pad: u128::from_le_bytes(s.try_into().expect("16-byte s")),
             buffer: [0; 16],
@@ -87,13 +118,13 @@ impl Poly1305 {
         // depends only on the public message length.
         #[cfg(target_arch = "x86_64")]
         if data.len() >= ifma::MIN_LEN
-            && let Some(isa) = Avx512Ifma::get()
+            && let Some(isa) = self.backend.ifma
         {
             let (groups, rest) = data.as_chunks::<128>();
             ifma::blocks(isa, &mut self.st, groups);
             data = rest;
         } else if data.len() >= simd::MIN_LEN
-            && let Some(isa) = Avx2::get()
+            && let Some(isa) = self.backend.avx2
         {
             let (groups, rest) = data.as_chunks::<128>();
             simd::blocks(isa, &mut self.st, groups);
@@ -108,12 +139,15 @@ impl Poly1305 {
         #[cfg(any(target_arch = "x86_64", target_pointer_width = "64"))]
         {
             let quad_len = data.len() & !63;
-            if quad_len >= 512 {
+            // Amortize power setup over eight quads or two pairs.
+            const FOUR_STRIPES_MIN: usize = 512;
+            const TWO_STRIPES_MIN: usize = 64;
+            if quad_len >= FOUR_STRIPES_MIN {
                 self.st.blocks4(&data[..quad_len]);
                 data = &data[quad_len..];
             }
             let pair_len = data.len() & !31;
-            if pair_len >= 64 {
+            if pair_len >= TWO_STRIPES_MIN {
                 self.st.blocks2(&data[..pair_len]);
                 data = &data[pair_len..];
             }
@@ -326,25 +360,14 @@ mod imp {
                 ha[1] + hb[1] + hc[1] + hd[1],
                 ha[2] + hb[2] + hc[2] + hd[2],
             ];
-            // `r³`/`r⁴` are key-derived and the stripes are accumulator
-            // state; this runs once per `update`, so the plain-store barrier
-            // suffices.
-            r3 = [0; 3];
-            s3 = [0; 2];
-            r4 = [0; 3];
-            s4 = [0; 2];
-            ha = [0; 3];
-            hb = [0; 3];
-            hc = [0; 3];
-            hd = [0; 3];
-            let _ = core::hint::black_box(&r3);
-            let _ = core::hint::black_box(&s3);
-            let _ = core::hint::black_box(&r4);
-            let _ = core::hint::black_box(&s4);
-            let _ = core::hint::black_box(&ha);
-            let _ = core::hint::black_box(&hb);
-            let _ = core::hint::black_box(&hc);
-            let _ = core::hint::black_box(&hd);
+            r3.zeroize();
+            s3.zeroize();
+            r4.zeroize();
+            s4.zeroize();
+            ha.zeroize();
+            hb.zeroize();
+            hc.zeroize();
+            hd.zeroize();
         }
 
         /// Absorbs `data` (a non-empty multiple of 32 bytes) with two
@@ -371,12 +394,8 @@ mod imp {
             ha = mul(ha, self.r2, self.s2);
             hb = mul(hb, self.r, self.s);
             self.h = [ha[0] + hb[0], ha[1] + hb[1], ha[2] + hb[2]];
-            // Stripe scratch is key-derived accumulator state; this runs once
-            // per `update`, so the plain-store barrier suffices.
-            ha = [0; 3];
-            hb = [0; 3];
-            let _ = core::hint::black_box(&ha);
-            let _ = core::hint::black_box(&hb);
+            ha.zeroize();
+            hb.zeroize();
         }
 
         /// Fully carries the lazy limbs (input limbs up to 2⁴⁷) so that
@@ -1052,6 +1071,7 @@ pub(super) mod ifma {
 mod simd {
     use super::imp;
     use crate::cpu::{self, Avx2};
+    use crate::zeroize::Zeroize;
     use core::arch::x86_64::__m256i;
 
     /// Below this many bytes the scalar path wins (power precomputation and
@@ -1301,8 +1321,7 @@ mod simd {
             // Four lanes below 2²⁷ + 2¹⁰ each: the sum stays under 2²⁹.
             sum[i] = lanes[0] + lanes[1] + lanes[2] + lanes[3];
             // Best-effort wipe of the spilled secret lanes.
-            lanes = [0; 4];
-            let _ = core::hint::black_box(&lanes);
+            lanes.zeroize();
         }
 
         // Carry back into lazy 26-bit limbs, then into the scalar state.
@@ -1323,22 +1342,14 @@ mod simd {
         let h0 = h0 as u64 + c * 5;
         let carry = (h0 >> 26) as u32;
         st.set_h26([(h0 as u32) & 0x03ff_ffff, h1 + carry, h2, h3, h4]);
-        // `sum` and `h_in` are accumulator state. This kernel runs once
-        // per `update` of >= MIN_LEN bytes, so its scratch keeps the
-        // cheap vector store plus `black_box` rather than per-limb
-        // volatile stores (which would be a visible share of a 256-byte
-        // update).
-        sum = [0; 5];
-        h_in = [0; 5];
-        let _ = core::hint::black_box(&sum);
-        let _ = core::hint::black_box(&h_in);
+        sum.zeroize();
+        h_in.zeroize();
 
         // Best-effort wipe of the key-derived powers.
         for p in [
             &mut r1, &mut r2, &mut r3, &mut r4, &mut r5, &mut r6, &mut r7, &mut r8,
         ] {
-            *p = [0u32; 5];
-            let _ = core::hint::black_box(&*p);
+            p.zeroize();
         }
         for limbs in [&mut rr, &mut rpa, &mut rpb] {
             cpu::wipe(limbs);

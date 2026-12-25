@@ -45,6 +45,25 @@ u16_id!(
     }
 );
 
+impl CipherSuite {
+    /// Diagnostic names only. These CBC offers cannot be negotiated.
+    pub(crate) fn legacy_offer_name(self) -> &'static str {
+        match self.0 {
+            0x000A => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+            0x002F => "TLS_RSA_WITH_AES_128_CBC_SHA",
+            0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
+            0x003C => "TLS_RSA_WITH_AES_128_CBC_SHA256",
+            0x003D => "TLS_RSA_WITH_AES_256_CBC_SHA256",
+            0xC012 => "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
+            0xC013 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            0xC014 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+            0xC027 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+            0xC028 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256",
+            _ => "UNKNOWN",
+        }
+    }
+}
+
 u16_id!(
     /// A named (EC)DHE group.
     NamedGroup {

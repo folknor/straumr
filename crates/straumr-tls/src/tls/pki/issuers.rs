@@ -128,7 +128,8 @@ mod tests {
     }
 
     fn named(name: &str, seed: &str, curve: CurveId) -> Party {
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(seed.as_bytes(), b"n", &[]);
+        let mut rng =
+            crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(seed.as_bytes(), b"n", &[]);
         Party {
             name: Name::common_name(name),
             key: BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap(),

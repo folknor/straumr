@@ -109,7 +109,7 @@ mod tests {
     fn shake_pss_roundtrip() {
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let mut r = HmacDrbg::<Sha256>::new(b"rsa-pss-shake", b"nonce", &[]);
+        let mut r = HmacDrbg::<Sha256>::fixed(b"rsa-pss-shake", b"nonce", &[]);
 
         let sig = PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest)
             .sign(&key, b"m", &mut r)
@@ -213,7 +213,7 @@ mod tests {
     fn mgf_with_equal_digests_matches_default() {
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let drbg = || HmacDrbg::<Sha256>::new(b"rsa-pss-mgf-eq", b"nonce", &[]);
+        let drbg = || HmacDrbg::<Sha256>::fixed(b"rsa-pss-mgf-eq", b"nonce", &[]);
         let a = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"m", &mut drbg())
             .unwrap();
@@ -258,7 +258,7 @@ mod tests {
     fn distinct_mgf_hash_binds_both_digests() {
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let mut r = HmacDrbg::<Sha256>::new(b"rsa-pss-mgf-sha1", b"nonce", &[]);
+        let mut r = HmacDrbg::<Sha256>::fixed(b"rsa-pss-mgf-sha1", b"nonce", &[]);
         let sig = PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest)
             .sign(&key, b"m", &mut r)
             .unwrap();
@@ -306,7 +306,7 @@ mod tests {
     fn sign_verify_roundtrip() {
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let mut r = HmacDrbg::<Sha256>::new(b"rsa-pss", b"nonce", &[]);
+        let mut r = HmacDrbg::<Sha256>::fixed(b"rsa-pss", b"nonce", &[]);
 
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"pss message", &mut r)
@@ -334,7 +334,7 @@ mod tests {
         // Two signatures over the same message differ (random salt).
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let mut r = HmacDrbg::<Sha256>::new(b"rsa-pss-rand", b"nonce", &[]);
+        let mut r = HmacDrbg::<Sha256>::fixed(b"rsa-pss-rand", b"nonce", &[]);
         let a = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"m", &mut r)
             .unwrap();
@@ -355,7 +355,7 @@ mod tests {
         // SHA-256 output is 32; exercise sLen = 0, 32 (default) and 56.
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let mut r = HmacDrbg::<Sha256>::new(b"rsa-pss-salt", b"nonce", &[]);
+        let mut r = HmacDrbg::<Sha256>::fixed(b"rsa-pss-salt", b"nonce", &[]);
         for &slen in &[0usize, 32, 56] {
             let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen))
                 .sign(&key, b"m", &mut r)
@@ -388,7 +388,7 @@ mod tests {
     fn oversized_salt_len_errors_instead_of_panicking() {
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let mut r = HmacDrbg::<Sha256>::new(b"rsa-pss-huge-salt", b"nonce", &[]);
+        let mut r = HmacDrbg::<Sha256>::fixed(b"rsa-pss-huge-salt", b"nonce", &[]);
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"m", &mut r)
             .unwrap();
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn salt_recovery_cannot_sign() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"pss-verify-only", b"nonce", &[]);
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"pss-verify-only", b"nonce", &[]);
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any).sign(
                 &rsa_test_key_a(),
@@ -426,7 +426,7 @@ mod tests {
         // accepted under salt recovery.
         let key = rsa_test_key_a();
         let pk = key.public_key();
-        let mut r = HmacDrbg::<Sha256>::new(b"rsa-pss-strict", b"nonce", &[]);
+        let mut r = HmacDrbg::<Sha256>::fixed(b"rsa-pss-strict", b"nonce", &[]);
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(16))
             .sign(&key, b"m", &mut r)
             .unwrap();

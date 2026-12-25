@@ -684,8 +684,6 @@ struct Bell(
 );
 #[cfg(windows)]
 struct Bell(std::net::TcpStream, std::net::TcpStream);
-#[cfg(not(any(unix, windows)))]
-struct Bell(std::net::UdpSocket);
 impl Bell {
     #[cfg(unix)]
     fn new() -> io::Result<Self> {
@@ -701,15 +699,6 @@ impl Bell {
         Ok(Self(read, write))
     }
 
-    #[cfg(not(any(unix, windows)))]
-    fn new() -> io::Result<Self> {
-        use std::net::UdpSocket;
-        let socket = UdpSocket::bind("127.0.0.1:0").or_else(|_| UdpSocket::bind("[::1]:0"))?;
-        socket.connect(socket.local_addr()?)?;
-        socket.set_nonblocking(true)?;
-        Ok(Self(socket))
-    }
-
     fn ring(&self) {
         use crate::blocking::endpoint::send_wakeup;
         #[cfg(unix)]
@@ -719,8 +708,6 @@ impl Bell {
             use std::io::Write as _;
             send_wakeup(|| (&self.1).write(&[0]));
         }
-        #[cfg(not(any(unix, windows)))]
-        send_wakeup(|| self.0.send(&[0]));
     }
     fn drain(&self) {
         let mut buf = [0; 64];

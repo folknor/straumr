@@ -64,7 +64,7 @@ fn validity() -> Validity {
 static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
     use ParameterSet::{MlDsa44, MlDsa65, MlDsa87};
     [MlDsa44, MlDsa65, MlDsa87].map(|set| {
-        let mut rng = HmacDrbg::<Sha256>::new(b"fuzz ML-DSA", b"fixture", &[]);
+        let mut rng = HmacDrbg::<Sha256>::new(b"fuzz ML-DSA", b"fixture", &[]).unwrap();
         let (cert, key) =
             Certificate::loopback_mldsa_with_rng(set, &validity(), &[], &mut rng).unwrap();
         let signature = key.try_sign(&mut rng, b"m").unwrap();
@@ -172,7 +172,7 @@ impl EntropySource for Fixed {
 }
 
 static PEERS: LazyLock<(ClientConfig, ServerConfig)> = LazyLock::new(|| {
-    let mut rng = HmacDrbg::<Sha256>::new(b"fuzz hybrid", b"fixture", &[]);
+    let mut rng = HmacDrbg::<Sha256>::new(b"fuzz hybrid", b"fixture", &[]).unwrap();
     let (cert, key) =
         Certificate::loopback_server_with_rng(&validity(), &["localhost"], &mut rng).unwrap();
     let mut roots = RootCertStore::new();

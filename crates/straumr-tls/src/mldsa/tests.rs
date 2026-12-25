@@ -346,3 +346,12 @@ fn decoder_mutations() {
         }
     }
 }
+
+#[test]
+fn compact_debug() {
+    use ParameterSet::*;
+    for set in [MlDsa44, MlDsa65, MlDsa87] {
+        let key = PublicKey::from_bytes(set, &alloc::vec![0; set.public_key_len()]).unwrap();
+        assert!(alloc::format!("{key:?}").len() < 128);
+    }
+}

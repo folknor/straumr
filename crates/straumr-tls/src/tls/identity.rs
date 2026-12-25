@@ -514,7 +514,7 @@ mod tests {
     /// The real key with each scheme, by the policies that there are.
     #[test]
     fn an_identity_signs_only_with_what_the_policy_permits_a_peer() {
-        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"curves", b"n", &[]);
+        let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::fixed(b"curves", b"n", &[]);
         let mut on = |curve| BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         let ecdsa = |key: BoxedEcdsaPrivateKey| {
             let leaf = leaf_of(&CertSigner::Ecdsa(&key));
