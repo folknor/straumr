@@ -66,11 +66,17 @@ pub(crate) enum Aead {
 }
 
 impl Aead {
-    pub(crate) fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> AeadTag {
+    pub(crate) fn encrypt(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<AeadTag, Error> {
         match self {
-            Aead::AesGcm(g) => g.encrypt(Nonce96(*nonce), aad, buf),
-            Aead::ChaCha20Poly1305(c) => c.encrypt(Nonce96(*nonce), aad, buf),
+            Aead::AesGcm(g) => g.try_encrypt(Nonce96(*nonce), aad, buf),
+            Aead::ChaCha20Poly1305(c) => c.try_encrypt(Nonce96(*nonce), aad, buf),
         }
+        .map_err(|_| Error::RecordOverflow)
     }
 
     pub(crate) fn decrypt(
@@ -239,7 +245,9 @@ impl RecordCrypter {
         let inner_start = out.len();
         out.extend_from_slice(content);
         out.push(content_type.as_u8());
-        let tag = self.aead.encrypt(&nonce, &header, &mut out[inner_start..]);
+        let sealed = self.aead.encrypt(&nonce, &header, &mut out[inner_start..]);
+        // Never leave the plaintext in what goes to the peer.
+        let tag = sealed.inspect_err(|_| out.truncate(inner_start - RECORD_HEADER_LEN))?;
         out.extend_from_slice(&tag.0);
         Ok(())
     }
@@ -656,7 +664,7 @@ mod tests {
             let [hi, lo] = u16::try_from(size + AEAD_TAG_LEN).unwrap().to_be_bytes();
             // Authenticate the received legacy version even when it differs from 0303.
             let header = [23, 3, 1, hi, lo];
-            let tag = aead.encrypt(&iv, &header, &mut inner);
+            let tag = aead.encrypt(&iv, &header, &mut inner).unwrap();
             inner.extend_from_slice(&tag.0);
             let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
             let result = reader.decrypt(&header, &inner);
@@ -689,7 +697,7 @@ mod tests {
         let mut inner = b"still readable".to_vec();
         inner.push(ContentType::ApplicationData.as_u8());
         let header = [23u8, 3, 3, 0, u8::try_from(inner.len() + 16).unwrap()];
-        let tag = aead.encrypt(&nonce, &header, &mut inner);
+        let tag = aead.encrypt(&nonce, &header, &mut inner).unwrap();
         let mut fragment = inner;
         fragment.extend_from_slice(&tag.0);
 
@@ -791,7 +799,7 @@ mod tests {
             let mut inner = alloc::vec![0u8; len];
             let [hi, lo] = u16::try_from(len + AEAD_TAG_LEN).unwrap().to_be_bytes();
             let header = [23, 3, 3, hi, lo];
-            let tag = aead.encrypt(&iv, &header, &mut inner);
+            let tag = aead.encrypt(&iv, &header, &mut inner).unwrap();
             inner.extend_from_slice(&tag.0);
             let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
             let refused = reader.decrypt(&header, &inner).unwrap_err();

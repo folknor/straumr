@@ -182,8 +182,10 @@ except a connect timeout about the very same end, which becomes the total timeou
 
 A timeout of straumr-proxy names the last step that began in time, whose limit it was, and
 whether only this route's share of it was over. None of the three decides by itself about the
-next route or about marking a proxy down. How far the proxy had answered does, and only a
-limit of the connector's own can mark one down.
+next route or about marking a proxy down. How far the proxy had answered does. Its silence
+until a limit of the connector's own marks it down. Until a deadline of the caller's it does
+only if enough time was left when the wait for the proxy began, since that deadline can be
+nearly over before the proxy is asked.
 
 ## What may be repeated
 

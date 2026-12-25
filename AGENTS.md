@@ -67,8 +67,8 @@ In a checkout with local research notes, start with `research/STRAUMR-PROMPT.md`
 params. Each runs fixed work and is ranked on the measured child's wall.
 Compare revisions with `brokkr bench --rounds N --commit A --commit B NAME`.
 CPU and wake-ups per phase come from `brokkr sidecar UUID`, window phase.
-`http-idle` and `sftp-idle` are fixed observations, not timings: read their
-record and the sidecar, not the wall.
+`http-idle`, `sftp-idle` and `ws-idle` are fixed observations, not timings: read
+their record and the sidecar, not the wall.
 
 **CI before a release.** The workflows in `.github/workflows/` cover what the
 local gate cannot: the tests on Windows and macOS, and the oldest Rust version we

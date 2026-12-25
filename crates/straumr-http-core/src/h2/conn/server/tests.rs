@@ -3634,9 +3634,9 @@ fn a_field_block_may_be_as_large_as_its_limits() {
     };
     let error = |kind| Some(Ev::Error(kind));
     let fits = |config, empty| matches!(request(config, empty), Some(Ev::Request { .. }));
-    assert!(fits(Config::new(), 31));
+    assert!(fits(Config::new(), 35));
     assert_eq!(
-        request(Config::new(), 32),
+        request(Config::new(), 36),
         error(ConnErrorKind::ContinuationFlood)
     );
     assert!(fits(Config::new().max_header_block(size), 0));

@@ -200,16 +200,7 @@ impl BoxedRsaPrivateKey {
     /// `version = 1` with `otherPrimeInfos` (`prime`, `exponent`,
     /// `coefficient` per extra prime) for a multi-prime one.
     ///
-    /// # Panics
-    /// Panics if the prime factors are not retained (i.e. the key was built via
-    /// [`from_components`](Self::from_components)).
-    ///
-    /// The validating importers
-    /// reject primes the CRT precomputation cannot use (even, equal, or
-    /// below `5`), so every key they return re-exports a real `qInv`. Only a
-    /// key assembled through the unvalidated `from_components_with_*`
-    /// constructors from degenerate primes can reach the fallback that
-    /// writes `qInv = 0`.
+    /// All public constructors retain the factors required by PKCS#1.
     pub fn to_pkcs1_der(&self) -> Vec<u8> {
         use crate::der::{encode_integer, tag};
         assert!(
@@ -289,9 +280,6 @@ impl BoxedRsaPrivateKey {
     /// ```
     ///
     /// Use [Self::to_pkcs8_der_encrypted] for password-based encryption.
-    ///
-    /// # Panics
-    /// Panics if the prime factors are absent, as for [Self::to_pkcs1_der].
     pub fn to_pkcs8_der(&self) -> Vec<u8> {
         use crate::der::{encode_integer, encode_null, encode_sequence, oid_tlv, tag};
         let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION), encode_null()].concat());

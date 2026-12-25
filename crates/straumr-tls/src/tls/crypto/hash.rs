@@ -14,6 +14,7 @@
 //! [`replace_with_message_hash`]: Transcript::replace_with_message_hash
 
 use super::schedule::{HashAlg, Secret};
+use crate::tls::Error;
 use alloc::vec::Vec;
 
 /// Accumulates handshake-message bytes and yields `Transcript-Hash` on demand.
@@ -82,43 +83,31 @@ impl Transcript {
     }
 
     /// `Transcript-Hash` of everything accumulated so far.
-    ///
-    /// # Panics
-    /// Panics if the hash has not been selected with [`set_alg`].
-    pub(crate) fn current_hash(&self) -> Secret {
+    pub(crate) fn current_hash(&self) -> Result<Secret, Error> {
         self.hash_with(&[])
     }
 
     /// What [`current_hash`](Self::current_hash) would be if `message` came next, for one
     /// that may never be sent.
-    ///
-    /// # Panics
-    /// Panics if the hash has not been selected with [`set_alg`](Self::set_alg).
-    pub(crate) fn hash_with(&self, message: &[u8]) -> Secret {
-        let alg = self
-            .alg
-            .expect("transcript hash used before suite negotiated");
-        alg.hash_two(&self.buf, message)
+    pub(crate) fn hash_with(&self, message: &[u8]) -> Result<Secret, Error> {
+        let alg = self.alg.ok_or(Error::InappropriateState)?;
+        Ok(alg.hash_two(&self.buf, message))
     }
 
     /// Rewrites the transcript for HelloRetryRequest: the buffered
     /// `ClientHello1` is replaced by a synthetic `message_hash` handshake
     /// message `[254, 0, 0, Hash.length] || Hash(ClientHello1)` (RFC 8446
     /// §4.4.1).
-    ///
-    /// # Panics
-    /// Panics if the hash has not been selected with [`set_alg`].
-    pub(crate) fn replace_with_message_hash(&mut self) {
-        let alg = self
-            .alg
-            .expect("transcript hash used before suite negotiated");
+    pub(crate) fn replace_with_message_hash(&mut self) -> Result<(), Error> {
+        let alg = self.alg.ok_or(Error::InappropriateState)?;
         let h = alg.hash(&self.buf);
         let mut synthetic = Vec::with_capacity(4 + h.as_slice().len());
         synthetic.push(254); // message_hash
         synthetic.extend_from_slice(&[0, 0]);
-        synthetic.push(u8::try_from(h.as_slice().len()).expect("hash output fits in one byte"));
+        synthetic.push(u8::try_from(h.as_slice().len()).map_err(|_| Error::InappropriateState)?);
         synthetic.extend_from_slice(h.as_slice());
         self.buf = synthetic;
+        Ok(())
     }
 }
 
@@ -128,13 +117,24 @@ mod tests {
     use crate::hash::{Digest, Sha256};
 
     #[test]
+    fn unselected_hash_is_a_state_error() {
+        let mut t = Transcript::new();
+        assert!(matches!(t.current_hash(), Err(Error::InappropriateState)));
+        assert!(matches!(t.hash_with(b"x"), Err(Error::InappropriateState)));
+        assert!(matches!(
+            t.replace_with_message_hash(),
+            Err(Error::InappropriateState)
+        ));
+    }
+
+    #[test]
     fn hash_matches_concatenation() {
         let mut t = Transcript::new();
         t.set_alg(HashAlg::Sha256);
         t.update(b"hello ");
         t.update(b"world");
         assert_eq!(
-            t.current_hash().as_slice(),
+            t.current_hash().unwrap().as_slice(),
             Sha256::digest(b"hello world").as_ref()
         );
     }
@@ -146,15 +146,15 @@ mod tests {
             let mut t = Transcript::new();
             t.set_alg(alg);
             t.update(&[7; 1000]);
-            let before = t.current_hash();
+            let before = t.current_hash().unwrap();
             for message in [&[][..], b"world", &[9; 5000]] {
-                let ahead = t.hash_with(message);
-                assert_eq!(t.current_hash().as_slice(), before.as_slice());
+                let ahead = t.hash_with(message).unwrap();
+                assert_eq!(t.current_hash().unwrap().as_slice(), before.as_slice());
                 let mut then = Transcript::new();
                 then.set_alg(alg);
                 then.update(&[7; 1000]);
                 then.update(message);
-                assert_eq!(ahead.as_slice(), then.current_hash().as_slice());
+                assert_eq!(ahead.as_slice(), then.current_hash().unwrap().as_slice());
             }
         }
     }
@@ -183,13 +183,13 @@ mod tests {
         t.set_alg(HashAlg::Sha256);
         t.update(b"client hello 1");
         let inner = Sha256::digest(b"client hello 1");
-        t.replace_with_message_hash();
+        t.replace_with_message_hash().unwrap();
 
         // The rewritten buffer's hash equals Hash(254||00 00 20||Hash(CH1)).
         let mut expected = alloc::vec![254u8, 0, 0, 32];
         expected.extend_from_slice(inner.as_ref());
         assert_eq!(
-            t.current_hash().as_slice(),
+            t.current_hash().unwrap().as_slice(),
             Sha256::digest(&expected).as_ref()
         );
     }

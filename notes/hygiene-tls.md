@@ -174,52 +174,24 @@ no such method and its rustdoc sends callers off to write their own rules. Rule 
 Move: variants for the real events, and drop the two. Enforce: not mechanically, but finding TLS-006's enum removes most of the
 temptation.
 
-## TLS-008 - Causes are dropped by the readers of keys and certificates
+## TLS-008 - Readers of EC and ML-DSA keys drop the cause of a failure
 
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-*Causes that are dropped on the way.*
+*From `tls-x509` and `tls-pubkey`; paths relative to `crates/straumr-tls/src/`.*
 
-Rule 7: a cause survives until the caller has it. These lose it:
+PKCS#8, X25519 and RSA imports keep the DER error, and an unreadable certificate in an OCSP response is told. Without a
+cause are still:
 
-- `AnyPrivateKey::load`: `PrivateKeyInfo::parse(plain).map_err(|_| Error::Malformed)`, although `Error::Der` and the
-  `From` for it exist. The RSA path next to it keeps the cause. The X25519 arm does the same as the first;
-- all of `BoxedEcdsaPrivateKey`'s readers map `der::Error` to a bare `ec::Error::Malformed`, a PEM error included, so a
-  truncated file, a wrong label and a bad point look the same;
-- `pbes2.rs` maps every DER and PEM error to `BadEncoding`, in more than twenty `map_err` calls;
-- `mldsa` readers map to `der::Error::Malformed`, unsupported parameter sets included;
-- `ocsp.rs::named` passes over an embedded certificate that cannot be read ("names nobody"). If that was the responder's,
-  the result is `ResponderId`, "nobody known has the name the OCSP response gives its signer", which sends the operator to
-  look for a missing certificate that is there;
-- `sct.rs`, see BUG-015.
+- `ec/boxed.rs` and `ec/parameters.rs`: the DER or PEM error at nearly every step, so a wrong label, trailing data and
+  a bad tag look alike. `ec::Error::InvalidInput` also covers an off-curve point, a scalar out of range, peers on
+  different curves, a public key of another private key, and an explicit curve that is not supported;
+- `ec/ecdsa.rs`: a failure of the nonce generator is `InvalidInput`;
+- `mldsa/encoding.rs`: `mldsa::Error::InvalidKey` becomes `der::Error::Malformed`;
+- `tls/crypto/sign.rs`: whatever ECDSA signing said becomes `HandshakeFailure`;
+- `der/pkcs8/pbes2.rs`: every DER and PEM error is `BadEncoding`. That a wrong password and bad padding look alike is on
+  purpose and has to stay.
 
-Move: carry `der::Error` in `BadEncoding` and `ec::Error::Malformed`; let `named` note the first certificate it could not read. Enforce:
-clippy's `map_err_ignore` finds `map_err(|_| ...)`. It would need exceptions where the cause is withheld on purpose (the CBC
-padding), which is a useful list to have.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*`ec::Error` cannot say why.*
-
-`rsa::Error` has `Der(cause)` and `Entropy(cause)`. `ec::Error` has neither:
-
-- `ec/boxed.rs` and `ec/parameters.rs` drop the DER or PEM error at every step
-  with `map_err(|_| Error::Malformed)`, over thirty times. A wrong PEM label,
-  trailing data and a bad tag look alike.
-- `ecdsa::sign` turns a failure of the nonce generator (an `RngError`) into
-  `InvalidInput`, "invalid elliptic-curve input". There was nothing wrong with the
-  input.
-- `InvalidInput` also covers an off-curve point, a scalar out of range, peers on
-  different curves, a public key that is not the private key's, and an unsupported
-  explicit curve.
-
-`tls/crypto/sign.rs` then turns whatever ECDSA signing said into
-`HandshakeFailure`, where RSA keeps `Entropy` and `OwnSignatureInvalid` apart.
-
-ML-DSA's DER functions return `der::Error` and turn `mldsa::Error::InvalidKey`,
-such as a public key that does not match, into `Malformed`.
-
-Give `ec::Error` and the ML-DSA importers `Der(der::Error)` and `Entropy(RngError)`
-as RSA has. With `From<der::Error>`, `?` replaces the closures. A textlint on
-`map_err\(\|_\|` in these modules, with a marker for the deliberate ones, keeps it.
+Move: `Der(der::Error)` and `Entropy(RngError)` in `ec::Error` and for ML-DSA, as RSA has. Then
+`clippy::map_err_ignore` for these modules, with an exception where the cause is withheld on purpose.
 
 ## TLS-009 - The parsers that read the most foreign input are not fuzzed
 
@@ -335,26 +307,6 @@ document I found: 64 and 32 extensions, 256 policy entries, 1,000 policy nodes, 
 bounds, which are outside `limits.rs`. The missing ones are those that an operator meets as `LimitExceeded`, also without
 the number. Move: with TLS-012, `ParseLimit` can say it, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
 that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs` reads its notice and generator.
-
-## TLS-014 - One host list, two ideas of what a name is
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-A list of host strings becomes a `subjectAltName` in two ways:
-
-| | `names_from_strings` (all `issue*` and `create` with `dns_names`) | `loopback_extensions` |
-|---|---|---|
-| Parser | own `parse_ipv4`, else the bytes as they are | `ReferenceName::parse` |
-| IPv6 | refused later, "as the dNSName it is not" | an iPAddress |
-| `bücher.example` | refused as `Malformed` | mapped to A-labels |
-| Upper case, trailing dot | kept | normalised |
-| Doubled names | kept | dropped |
-
-The rustdoc explains the IPv6 case twice instead of handling it. `parse_ipv4` was written because `str::parse::<u32>` took
-`+10` and `010`; the standard library's `Ipv4Addr` parser, which `ReferenceName::parse` relies on for the same strictness, refuses both. So it is a
-third IP parser in the crate with one production caller, and its comment argues against code that is gone. Wildcards are the one thing
-`ReferenceName::parse` does not take and issuance needs. Move: one function in `ident.rs`, "a name to certify", with the wildcard as
-its only difference, used by both; remove `parse_ipv4`. Enforce: a type for it in place of `&[&str]`.
 
 ## TLS-021 - How strict a version field or an empty list is depends on the object
 
@@ -886,28 +838,6 @@ Move: each state carries what it needs, and what outlives the handshake goes int
 remove findings BUG-002 and TLS-073 with it. It is worth it: the property "a server that requires a certificate
 reaches `Connected` only with a verified one" would be in a type.
 
-## TLS-076 - A panic on call order gets past the rule against it
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`tls-engine-no-expect-set` forbids `.expect("... set ...")` in `conn/`. Still there:
-
-- `process_client_hello` in `server.rs`: `.expect("signature scheme negotiated during ClientHello")`,
-  on a field that the same function sets 150 lines earlier. The local `scheme` is still in scope at
-  the assignment.
-- `Transcript::hash_with` and `replace_with_message_hash` (`crypto/hash.rs`): `.expect("transcript
-  hash used before suite negotiated")`, reachable from every engine by call order. A transcript that
-  is `Buffering` or `Hashing(alg)` as two types cannot be asked too early.
-- `ClientSelector::live` and `live_mut` (`connection/select.rs`): two `unreachable!`, because the
-  selector is two `Option`s, `tls13` and `decided`. It is one enum of `Provisional { tls13,
-  downgrade, sent, received }` and `Decided(engine)`.
-
-A panic inside the engine is contained by `Session::advance`, which is good, but it still unwinds
-through the application.
-
-Enforceable: forbid `expect` and `unreachable!` in `conn/`, `connection/` and `crypto/hash.rs`
-outside tests altogether, with a marker for proven ones. The word in the message is no criterion.
-
 ## TLS-077 - Four engines repeat what is the same for all
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -1028,16 +958,6 @@ stop. Together, since the fix is one edit:
 Where a type can do it (findings TLS-056, TLS-058, TLS-060, TLS-062, TLS-069, TLS-076), it is the better tool, since none of these
 patterns could be written so that the next variation is caught.
 
-## TLS-086 - `TlsPlatformNameMissing` has only unreachable emitters
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`Platform::verify` in `tls/connection/translate.rs` says "Not reached" above the `report!`:
-`Connection::client` refuses such a configuration first. The second emitter, in `system/windows.rs`, is behind the first one,
-which returns before it asks the platform. I did not look for other callers of that function.
-The event tells operators of something that cannot happen. Move: give `PeerCertificates` of a server a name that
-is not optional where a platform is asked, or keep the error and drop the event. Enforced by: the type, in the first case.
-
 ## TLS-088 - Nothing shows that secrets are being exported
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -1119,25 +1039,6 @@ both. It exists because `TlsPolicy::custom` hands over a finished configuration 
 policy cannot be changed after that. Move: if `to_builder` gave access to narrow the policy
 (`narrow(|policy| ..)`, which can only remove), the special setter would go, since a rule for issuers is part of that. Enforced by: not
 having the method.
-
-## TLS-096 - An empty server name counts as none
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`server_name("")` clears the name and `build` succeeds. The mistake comes back as `Error::MissingServerName` from
-`Connection::client`, per connection. Any other bad name is `ConfigError::InvalidServerName` at `build`. It is
-documented. An empty value from a settings file is the most likely wrong value there is. Move: refuse it, and let a
-caller that means none not call the method. Enforced by: a unit test, or `server_name(ReferenceName)` instead of a string, which also ends the
-`pending_name` field.
-
-## TLS-097 - The two configurations do not answer the same questions
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`ClientConfig::requires_extended_master_secret` has no counterpart in `ServerConfig`, although the setting comes from the same macro for
-both. `ServerConfig` has no way to tell its versions, groups or suites, while the client has `offer()`. So an
-operator cannot print what a server will accept, and `HANDSHAKE.md` can only point at tests. Move: the getters into the macro
-`common_settings!` or one beside it, and a `Terms` for the server like `Offer`. Enforced by: the macro, for the common part.
 
 ## TLS-099 - Outside Unix the key log has almost no protection, and only the docs say so
 

@@ -128,7 +128,13 @@ impl DnsPool {
                 // The network is waited on only once a worker makes that
                 // call: until then the work is queued on this side.
                 waits.on(Wait::Local);
-                let permit = self.0.acquire_arc().await;
+                let permit = match self.0.try_acquire_arc() {
+                    Some(permit) => permit,
+                    None => {
+                        straumr_diagnostics::report!(straumr_diagnostics::Event::HttpLookupQueued);
+                        self.0.acquire_arc().await
+                    }
+                };
                 let (host, waits) = (host.to_owned(), waits.clone());
                 crate::offload::run(move || {
                     use std::net::ToSocketAddrs;
@@ -611,6 +617,25 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn queued_lookup_timeout_has_a_local_cause() {
+        use crate::{BlockingClient, Config, ErrorKind, Request};
+        let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
+        let _guard = pool.0.try_acquire().unwrap();
+        let mut config = Config::default();
+        config.limits.dns = pool.clone();
+        config.connect_timeout = Duration::from_millis(100);
+        let client = BlockingClient::try_new(config).unwrap();
+        let request = Request::get("http://example.invalid/").unwrap();
+        let error = client.send(request).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+        let cause = std::error::Error::source(&error).unwrap();
+        assert!(matches!(
+            cause.downcast_ref::<DialError>(),
+            Some(DialError::Local(_))
+        ));
     }
 
     #[test]

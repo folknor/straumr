@@ -2,14 +2,8 @@
 //! Linux from `/proc`: the server process's resident memory per connection,
 //! its CPU time while nothing happens, and a broadcast to all of them. The
 //! clients run in a process of their own, started by this one.
-//!
-//! Each connection needs a descriptor in each process: raise the limit first.
-//!
-//! ```sh
-//! ulimit -n 30000
-//! brokkr run --features tokio connections 10000
-//! ```
 
+use crate::common::{Args, Markers, Outcome, Phases, Report, millis};
 use std::{
     error::Error,
     fs,
@@ -34,25 +28,36 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 /// Clients per loopback source address: ephemeral ports run out otherwise.
 const PER_ADDRESS: usize = 10_000;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+pub(super) fn run(
+    name: &str,
+    args: &mut Args,
+    report: &mut Report,
+    markers: &Markers,
+) -> Option<Outcome> {
+    match name {
+        "ws-idle" | "ws-client" => {
+            Some(measure(name, args, report, markers).map_err(|e| e.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn measure(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Result<()> {
     if !cfg!(target_os = "linux") {
-        return Err("connections requires Linux process counters in /proc".into());
+        return Err("ws-idle requires Linux process counters in /proc".into());
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (address, count) = match args.as_slice() {
-        [] => (None, PER_ADDRESS),
-        [count] => (None, count.parse()?),
-        [role, address, count] if role == "client" => (Some(address.parse()?), count.parse()?),
-        _ => return Err("usage: connections [COUNT]".into()),
-    };
-    let max = PER_ADDRESS * usize::from(u8::MAX);
-    if !(1..=max).contains(&count) {
-        return Err(format!("expected between 1 and {max} connections").into());
+    let count = usize::try_from(args.u64("connections")?)?;
+    if !(1..=PER_ADDRESS * usize::from(u8::MAX)).contains(&count) {
+        return Err("connections outside the loopback address range".into());
     }
-    match address {
-        Some(address) => client(address, count).await,
-        None => server(count).await,
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    if name == "ws-client" {
+        let addr = args.string("address")?.parse()?;
+        runtime.block_on(client(addr, count))
+    } else {
+        runtime.block_on(server(count, report, markers))
     }
 }
 
@@ -100,11 +105,14 @@ async fn serve(
     }
 }
 
-async fn server(count: usize) -> Result<()> {
+async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<()> {
+    let mut phases = Phases::start(markers);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let mut child = Command::new(std::env::current_exe()?)
-        .args(["client", &addr.to_string(), &count.to_string()])
+        .args(["ws-client", "--address", &addr.to_string()])
+        .args(["--connections", &count.to_string()])
+        .stdout(Stdio::piped())
         .stdin(Stdio::null())
         .spawn()?;
     // Pings, so that the timers are part of the measurement.
@@ -115,7 +123,6 @@ async fn server(count: usize) -> Result<()> {
     let (send, _) = broadcast::channel(16);
     let open = Arc::new(AtomicUsize::new(0));
     let before = resident()?;
-    let start = Instant::now();
     for _ in 0..count {
         let (stream, _) = loop {
             match tokio::time::timeout(Duration::from_secs(1), listener.accept()).await {
@@ -140,43 +147,54 @@ async fn server(count: usize) -> Result<()> {
         }
         sleep(Duration::from_millis(10)).await;
     }
-    println!("{count} connections open after {:?}", start.elapsed());
+    report.put("connections", count);
     sleep(Duration::from_secs(1)).await;
     let idle = resident()?;
-    println!(
-        "resident: {} KiB more than empty, {} bytes per connection",
-        idle.saturating_sub(before),
-        idle.saturating_sub(before) * 1024 / count
+    report.put(
+        "idle_bytes_per_connection",
+        idle.saturating_sub(before) * 1024 / count,
     );
+    phases.open_window();
     let ticks = cpu()?;
     sleep(Duration::from_secs(10)).await;
-    println!(
-        "CPU over 10 idle seconds: {} ticks",
-        cpu()?.saturating_sub(ticks)
-    );
+    report.put("idle_ticks", cpu()?.saturating_sub(ticks));
     let ticks = cpu()?;
     sleep(Duration::from_secs(30)).await;
-    println!(
-        "CPU over 30 s with one keepalive Ping to each: {} ticks",
-        cpu()?.saturating_sub(ticks)
-    );
+    report.put("keepalive_ticks", cpu()?.saturating_sub(ticks));
+    let _ = phases.close_window();
     let update = PreparedMessage::text(&format!(
         r#"{{"type":"entity","pad":"{}"}}"#,
         "x".repeat(200)
     ));
     for _ in 0..5 {
-        let _ = send.send(update.clone())?;
+        if send.send(update.clone())? != count {
+            return Err("a connection closed before the broadcast".into());
+        }
         sleep(Duration::from_secs(1)).await;
     }
-    println!(
-        "resident after five broadcasts: {} bytes per connection",
-        resident()?.saturating_sub(before) * 1024 / count
+    report.put(
+        "broadcast_bytes_per_connection",
+        resident()?.saturating_sub(before) * 1024 / count,
     );
     drop(send);
-    let status = child.wait()?;
+    let output = child.wait_with_output()?;
+    let status = output.status;
     if !status.success() {
         return Err(format!("client exited with {status}").into());
     }
+    let samples = String::from_utf8(output.stdout)?;
+    let mut broadcasts = 0;
+    for sample in samples
+        .lines()
+        .filter_map(|line| line.strip_prefix("broadcast_ms="))
+    {
+        broadcasts += 1;
+        report.put(&format!("broadcast_{broadcasts}_ms"), sample);
+    }
+    if broadcasts != 5 {
+        return Err("missing broadcast timings".into());
+    }
+    phases.finish(report);
     Ok(())
 }
 
@@ -213,7 +231,7 @@ async fn client(addr: SocketAddr, count: usize) -> Result<()> {
         if now >= target {
             if target > count {
                 let took = first.map(|t: Instant| t.elapsed());
-                println!("client: broadcast received by {count} in {took:?}");
+                println!("broadcast_ms={}", millis(took.unwrap_or_default()));
             }
             target += count;
             deadline = Instant::now() + Duration::from_secs(90);

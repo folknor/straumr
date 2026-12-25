@@ -250,9 +250,14 @@ impl ServerPlan {
     pub(crate) fn new(wanted: &Wanted<'_>, kind: Option<SigKind>) -> Result<Self, ConfigError> {
         let mut suites = wanted.suites();
         suites.retain(|s| s.sig_kind.is_none_or(|needed| Some(needed) == kind));
+        let versions = wanted.negotiable(&suites)?;
         Ok(Self {
-            versions: wanted.negotiable(&suites)?,
-            groups: wanted.groups.to_vec(),
+            versions,
+            groups: if versions == Versions::Tls12 {
+                groups::in_tls12(wanted.groups)
+            } else {
+                wanted.groups.to_vec()
+            },
             suites,
         })
     }

@@ -66,6 +66,45 @@ impl TlsPolicy {
         RootCertStore::configured().map(Self::with_roots)
     }
 
+    /// Load lazy roots into the cache shared with clones before serving requests.
+    /// A custom factory still runs only for an actual server name and offer.
+    pub async fn preload(&self) -> io::Result<()> {
+        self.check()?;
+        if matches!(self.source, Source::Configured) {
+            self.configured_roots(RootCertStore::configured).await?;
+        }
+        Ok(())
+    }
+
+    /// Check static settings without reading files or invoking a factory.
+    pub fn check(&self) -> io::Result<()> {
+        if matches!(self.source, Source::Factory(_)) {
+            return self.check_factory();
+        }
+        let builder = ClientConfig::builder(self.client.clone().unwrap_or_default())
+            .server_name("example.invalid");
+        let builder = match &self.source {
+            Source::Roots(roots) => builder.roots(roots.clone()),
+            #[cfg(feature = "system-trust")]
+            Source::System(trust) => builder.system_trust(trust),
+            Source::Unchecked => builder.dangerously_accept_invalid_certificates(),
+            // Root loading is deferred until preload or the first TLS request.
+            Source::Configured => builder.roots(RootCertStore::default()),
+            Source::Factory(_) => unreachable!(),
+        };
+        self.overridden(builder).build().map(drop).map_err(unusable)
+    }
+
+    fn check_factory(&self) -> io::Result<()> {
+        if self.client.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                PolicyBesideFactory,
+            ));
+        }
+        Ok(())
+    }
+
     /// Trust exactly these roots.
     pub fn with_roots(roots: RootCertStore) -> Self {
         Self::of(Source::Roots(roots))
@@ -203,13 +242,8 @@ impl TlsPolicy {
                 .alpn(alpn(offer))
         };
         let builder = match &self.source {
-            Source::Factory(_) if self.client.is_some() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    PolicyBesideFactory,
-                ));
-            }
             Source::Factory(make) => {
+                self.check_factory()?;
                 let config = make(name, offer)?;
                 if !self.overrides() {
                     return Ok(config);

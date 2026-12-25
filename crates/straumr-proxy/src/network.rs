@@ -153,7 +153,7 @@ impl Lookup {
     /// Fails with [`DialError::Expired`] if it is too late for that, which changes nothing
     /// about what was waited for before.
     pub fn asking(&self) -> Result<(), DialError> {
-        self.peer.begin(News::Asked)
+        self.peer.begin(|left| News::Asked { left })
     }
 }
 impl fmt::Debug for Lookup {
@@ -221,7 +221,7 @@ impl Dial {
     /// no other one answers. From then on ask [`Self::cutoff`] in place of this, after
     /// [`Self::waiting_here`].
     pub fn trying(&self, all_tried: bool) -> Result<(), DialError> {
-        self.peer.begin(News::Peer { all_tried })
+        self.peer.begin(|left| News::Peer { all_tried, left })
     }
 }
 impl fmt::Debug for Dial {
@@ -230,11 +230,12 @@ impl fmt::Debug for Dial {
     }
 }
 impl Peer {
-    fn begin(&self, news: News) -> Result<(), DialError> {
-        if self.end.expired() {
+    fn begin(&self, news: impl FnOnce(Duration) -> News) -> Result<(), DialError> {
+        let left = self.end.left();
+        if left.is_zero() {
             return Err(DialError::Expired);
         }
-        self.report.say(news);
+        self.report.say(news(left));
         Ok(())
     }
 }
@@ -247,19 +248,22 @@ pub(crate) struct Means {
     pub needs_socket: bool,
 }
 
-/// What a lookup or a dial has come to wait on.
+/// What a lookup or a dial has come to wait on, and how much time was `left` then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum News {
     Here,
-    /// A worker thread is about to ask the resolver.
+    /// A worker thread is about to ask the resolver. Too late if nothing is left.
     Resolver {
-        late: bool,
+        left: Duration,
     },
     /// A resolver is asked, in time.
-    Asked,
+    Asked {
+        left: Duration,
+    },
     /// An address is tried, in time.
     Peer {
         all_tried: bool,
+        left: Duration,
     },
 }
 
@@ -283,10 +287,11 @@ impl Report {
         // the lock that the end of the term waits for.
         self.say(match wait {
             Wait::Local => News::Here,
-            Wait::Resolver => News::Resolver {
-                late: end.expired(),
+            Wait::Resolver => News::Resolver { left: end.left() },
+            Wait::Peer { all_tried } => News::Peer {
+                all_tried,
+                left: end.left(),
             },
-            Wait::Peer { all_tried } => News::Peer { all_tried },
         });
     }
     /// For a part of the same work, which can end before the rest.
@@ -438,19 +443,21 @@ mod tests {
         let log = Arc::clone(&heard);
         let whole = Term::new(move |news| log.lock().unwrap().push(news));
         let part = whole.report().part();
-        let resolver = News::Resolver { late: false };
+        let left_over = Duration::from_secs(1);
+        let resolver = News::Resolver { left: left_over };
+        let asked = News::Asked { left: left_over };
         let (left, ask) = (part.report(), whole.report());
         left.say(News::Here);
         drop(part);
         left.say(resolver);
-        ask.say(News::Asked);
+        ask.say(asked);
         let later = whole.report().part().report();
         later.say(resolver);
         let nested = whole.report().part();
         drop(whole);
         ask.say(News::Here);
         nested.report().say(resolver);
-        assert_eq!(*heard.lock().unwrap(), [News::Here, News::Asked]);
+        assert_eq!(*heard.lock().unwrap(), [News::Here, asked]);
     }
 
     /// A clock can wait for whoever is about to drop the lookup.

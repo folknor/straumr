@@ -21,6 +21,12 @@ pub(crate) const HELPER_OUTPUT: usize = 1 << 20;
 pub(crate) const LOGIN_SWEEP: usize = 64;
 pub(crate) const LOGIN_CAPACITY: usize = 1024;
 pub(crate) const LOGIN_BACKOFF: Duration = Duration::from_secs(64);
+/// A proxy that is silent for this long is down, also where the time that ended was the
+/// caller's. A lost SYN is sent again after a second, so less than that would not tell a
+/// proxy that is gone from one lost packet. It is well below what each of two or three
+/// proxies gets of a connect timeout of 5 seconds. To be wrong costs little: the proxy goes
+/// behind the others of its group for a while, and is back with the first success.
+pub(crate) const FAIR_WAIT: Duration = Duration::from_millis(1500);
 pub(crate) const DOWN_CAPACITY: usize = 1024;
 pub(crate) const LOOKUP_CAPACITY: usize = 16;
 // Each independent reader pool can lose a full wave to abandoned reads

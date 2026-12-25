@@ -113,6 +113,12 @@ impl core::fmt::Debug for Opened<'_> {
     }
 }
 
+impl Drop for ClientOpening {
+    fn drop(&mut self) {
+        crate::conn::memory::wipe_vec(&mut self.request);
+    }
+}
+
 impl ClientOpening {
     /// Prepare the request with the supplied handshake nonce and OS masking keys.
     ///
@@ -150,7 +156,9 @@ impl ClientOpening {
     ) -> Result<Self, Error> {
         let mut request = Vec::new();
         handshake.write_request(authority, target, &mut request)?;
-        let connection = Some(connect(&handshake)?);
+        let connection = Some(connect(&handshake).inspect_err(|_| {
+            crate::conn::memory::wipe_vec(&mut request);
+        })?);
         Ok(Self {
             handshake,
             request,

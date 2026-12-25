@@ -21,6 +21,7 @@ from collections import defaultdict
 import glob
 from pathlib import Path
 import os
+import re
 import sys
 import tomllib
 
@@ -102,6 +103,11 @@ def satisfied(expr, allowed):
 
 
 def self_test():
+    bans = {"Stream::set_old", "Stream::set_kept", "Other::set_old"}
+    errors = list(setter_errors("Stream", {"set_new", "set_kept"}, bans, "fixture"))
+    if errors != ["clippy.toml: unreviewed socket setter Stream::set_new",
+                  "clippy.toml: setter missing from fixture: Stream::set_old"]:
+        raise SystemExit(f"socket setter self-test failed: {errors}")
     allow = {"MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception"}
     cases = [
         ("MIT", True),
@@ -124,11 +130,56 @@ def self_test():
             raise SystemExit(f"self-test: {expr!r} gave {got}, want {want}")
 
 
-def manifest_of(name, version):
+# Scan the implementation files across cfgs, including targets absent on this host.
+SOCKET_SOURCES = {
+    "socket2": ("socket2::Socket", ("socket.rs", "sys/unix.rs", "sys/windows.rs")),
+    "rustix": ("rustix::net::sockopt", ("net/sockopt.rs",)),
+    "tokio": ("tokio::net::TcpStream", ("net/tcp/stream.rs",)),
+    "async-net": ("async_net::TcpStream", ("tcp.rs",)),
+}
+
+
+# Never of use on a connected stream, which is what the ban is about. A listener is right to
+# set those that come before a bind, and the others are for datagram, raw, DCCP or XDP sockets.
+NOT_CONNECTED = re.compile(
+    r"set_(?:reuse_|only_v6|exclusive_address|freebind_|ip_transparent_|broadcast|multicast_"
+    r"|header_included_|dccp_|socket_reuse|ipv6_v6only|ip(?:v6)?_freebind|socket_broadcast"
+    r"|ip(?:v6)?_multicast_|ip(?:v6)?_(?:add|drop)_(?:source_)?membership|txtime|xdp_)")
+
+
+def socket_errors(name, src, bans):
+    owner, files = SOCKET_SOURCES[name]
+    methods = set()
+    for file in files:
+        source = (src / file).read_text(encoding="utf-8")
+        if name == "async-net":
+            # tcp.rs also implements TcpListener.
+            source = source.partition("impl TcpStream {")[2].partition("\n}")[0]
+        methods.update(re.findall(r"^\s*pub (?:const |unsafe |async )*fn (set_\w+)", source, re.M))
+    if name == "socket2":
+        # Descriptor flags use fcntl, ioctl or handle APIs, outside setsockopt.
+        methods -= {"set_nonblocking", "set_cloexec", "set_no_inherit"}
+    methods = {method for method in methods if not NOT_CONNECTED.match(method)}
+    yield from setter_errors(owner, methods, bans, src)
+
+
+def setter_errors(owner, methods, bans, src):
+    paths = {owner + "::" + method for method in methods}
+    listed = {path for path in bans if path.startswith(owner + "::")}
+    for path in sorted(paths - listed):
+        yield f"clippy.toml: unreviewed socket setter {path}"
+    for path in sorted(listed - paths):
+        yield f"clippy.toml: setter missing from {src}: {path}"
+
+
+def manifest_of(name, version, errors, bans):
     home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
     hits = glob.glob(os.path.join(home, "registry", "src", "*", f"{name}-{version}", "Cargo.toml"))
     if not hits:
         return None
+    if name in SOCKET_SOURCES:
+        for hit in sorted(hits):
+            errors.extend(socket_errors(name, Path(hit).parent / "src", bans))
     packages = [tomllib.loads(Path(hit).read_text(encoding="utf-8"))["package"]
                 for hit in sorted(hits)]
     policy_fields = {(pkg.get("license"), pkg.get("links")) for pkg in packages}
@@ -159,6 +210,8 @@ def wildcard_errors():
 
 
 def main():
+    bans = {entry["path"] for entry in tomllib.loads(
+        (ROOT / "clippy.toml").read_text(encoding="utf-8"))["disallowed-methods"]}
     self_test()
     with open(os.path.join(ROOT, "deny.toml"), "rb") as f:
         deny = tomllib.load(f)
@@ -206,7 +259,7 @@ def main():
                 errors.append(f"{label}: path package with no repository manifest")
                 continue
         else:
-            manifest = manifest_of(name, version)
+            manifest = manifest_of(name, version, errors, bans)
             if manifest is None:
                 path = packages[name, version, source].relative_to(ROOT)
                 errors.append(f"{label}: manifest missing from the Cargo registry source cache. "

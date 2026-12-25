@@ -904,10 +904,12 @@ impl App {
     /// filters around an answer to a failed upload run within the budget.
     ///
     /// Requires a Tokio runtime with time enabled, including in-process calls.
+    /// The blocking server rejects this app at startup, even for a zero budget.
     /// Futures must yield. An interim Continue write has its own write deadline
     /// and can delay the timeout response. A running sync handler keeps its
     /// slot until it returns.
     pub fn request_timeout(&mut self, budget: Duration) {
+        self.needs_tokio_time = true;
         self.layer(move |req, next| async move {
             let clock = req.info.clocks.monotonic;
             let deadline = Deadline::after(clock(), budget);
@@ -1005,13 +1007,7 @@ impl Server {
     pub fn new(app: App) -> Self {
         Self {
             app: Arc::new(app),
-            config: Config {
-                transport: crate::TransportConfig {
-                    tcp: crate::TcpOptions::RUNTIME,
-                    ..Default::default()
-                },
-                ..Config::default()
-            },
+            config: Config::default(),
             admission: crate::Admission::default(),
             listener: 0,
             worker_idle_timeout: crate::DEFAULT_WORKER_IDLE_TIMEOUT,
@@ -1272,9 +1268,11 @@ impl Server {
                         }
                         continue;
                     }
-                    Err(e) => break Err(crate::ListenerError::wrap(
-                        self.listener + index, "accept", e,
-                    )),
+                    Err(e) => {
+                        let listener = self.listener + index;
+                        self.events.emit(ListenerEvent::AcceptFailed { listener, kind: e.kind() });
+                        break Err(crate::ListenerError::wrap(listener, "accept", e));
+                    }
                 },
             };
             report!(Diagnostic::ServerAccepted { id, listener });

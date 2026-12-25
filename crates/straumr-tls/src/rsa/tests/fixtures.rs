@@ -1,16 +1,12 @@
 //! Test keys, raw primitive checks and generation.
-use super::key::{
-    public_exponent_shape, validate_crt_consistency, validate_private_components,
-    validate_private_exponent, validate_public_params,
-};
+use super::key::public_exponent_shape;
 use super::private_op::raw_private_checked_boxed;
 use super::{BoxedRsaPrivateKey, Error, RsaPolicy, emsa};
 use crate::bignum::BoxedUint;
-use crate::ct::ConstantTimeEq;
 use crate::rng::{CryptoRng, RngCore};
 use alloc::{vec, vec::Vec};
 
-/// Smallest modulus [`try_generate`] produces and [`from_crt_components`] accepts:
+/// Smallest modulus [`try_generate`] produces and [`BoxedRsaPrivateKey::from_crt_components`] accepts:
 /// [`RsaPolicy::LEGACY`]'s floor, so every generated key reads back under it.
 /// Both primes have 128 bits or more, far above the trial-division table.
 pub(super) const MIN_RSA_KEYGEN_BITS: usize = RsaPolicy::LEGACY.min_bits;
@@ -40,72 +36,6 @@ pub(super) fn raw_input_be(k: usize, n: &BoxedUint, input: &[u8]) -> Result<Vec<
         return Err(Error::MessageTooLong);
     }
     Ok(buf)
-}
-
-/// Builds a two-prime private key from all eight RFC 8017 §3.2
-/// `RSAPrivateKey` components - `n`, `e`, `d`, `p`, `q`,
-/// `dP = d mod (p − 1)`, `dQ = d mod (q − 1)` and `qInv = q⁻¹ mod p`
-/// (OpenSSL's `n`, `e`, `d`, `p`, `q`, `dmp1`, `dmq1`, `iqmp`) -
-/// checking that they form one consistent key, then building it with
-/// [`from_components_with_primes`](BoxedRsaPrivateKey::from_components_with_primes).
-///
-/// Unlike the other component constructors this **validates**, with the
-/// same checks as the PKCS#1 / PKCS#8 parsers (which ignore a blob's
-/// CRT values and recompute them) plus a comparison of the supplied CRT
-/// values against the recomputed ones:
-/// * `n` of 256 to 16384 bits (the keygen floor - lower than the
-///   1024-bit parse floor - so any key [`try_generate`]
-///   makes can be rebuilt here);
-/// * `e` odd, `3 ≤ e < n`, `e < 2^256`; `1 ≤ d < n`;
-/// * `p`, `q` odd, `≥ 5`, distinct, and `p · q = n`;
-/// * `e · d ≡ 1 (mod p − 1)` and `(mod q − 1)`, i.e. `d` inverts `e`
-///   modulo `λ(n) = lcm(p − 1, q − 1)` (a `d` reduced mod `λ(n)` and the
-///   textbook one mod `φ(n)` are both accepted);
-/// * `dP`, `dQ`, `qInv` equal to `d mod (p − 1)`, `d mod (q − 1)` and
-///   `q⁻¹ mod p` (fully reduced, so `qInv · q ≡ 1 (mod p)`).
-///
-/// `p` and `q` are not tested for primality (nor are they by the
-/// parsers): a composite factor breaks the CRT relations, which the
-/// per-operation fault check then catches. The secret comparisons run
-/// on the constant-time limb compare; which check failed is not
-/// reported.
-///
-/// # Errors
-/// * [`Error::ModulusBits`] for a modulus outside 256..=16384 bits.
-/// * Public key policy errors or [`Error::InvalidKey`] for inconsistent private components.
-#[allow(clippy::too_many_arguments)] // the eight RFC 8017 components
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "takes the components as the constructors of the key do"
-)]
-pub(super) fn from_crt_components(
-    n: BoxedUint,
-    e: BoxedUint,
-    d: BoxedUint,
-    p: BoxedUint,
-    q: BoxedUint,
-    dp: BoxedUint,
-    dq: BoxedUint,
-    qinv: BoxedUint,
-) -> Result<BoxedRsaPrivateKey, Error> {
-    validate_public_params(&n, &e, &RsaPolicy::LEGACY)?;
-    validate_private_exponent(&n, &d)?;
-    validate_private_components(&n, &[&p, &q])?;
-    validate_crt_consistency(&e, &d, &[&p, &q])?;
-    let key = BoxedRsaPrivateKey::from_components_with_primes(n, e, d, p, q);
-    // `derive_crt_boxed` recomputed the three values on the
-    // constant-time ladder. Of the primes the checks above let through
-    // it declines none (`validate_private_components` already enforces
-    // its 3-bit floor); the `else` arm is defensive.
-    let Some(crt) = key.crt.as_deref() else {
-        return Err(Error::InvalidKey);
-    };
-    // One public verdict over the three secret comparisons.
-    let ok = crt.dp.ct_eq(&dp) & crt.dq.ct_eq(&dq) & crt.qinv.ct_eq(&qinv);
-    if !ok.declassify() {
-        return Err(Error::InvalidKey);
-    }
-    Ok(key)
 }
 
 /// The CRT parameters `(dP, dQ, qInv)` of RFC 8017 §3.2 -

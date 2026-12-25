@@ -337,6 +337,23 @@ pub enum FailureCause {
     Internal,
 }
 impl FailureCause {
+    pub(crate) fn diagnostic(&self) -> straumr_diagnostics::ServerCause {
+        use straumr_diagnostics::ServerCause;
+        match self {
+            Self::Timeout => ServerCause::Timeout,
+            Self::Malformed(_) => ServerCause::Malformed,
+            #[cfg(feature = "web")]
+            Self::Http2(_) => ServerCause::Http2,
+            Self::Content => ServerCause::Content,
+            Self::Limit => ServerCause::Limit,
+            Self::Cancelled(_) => ServerCause::Cancelled,
+            Self::Transport => ServerCause::Transport,
+            Self::Tls => ServerCause::Tls,
+            Self::Application => ServerCause::Application,
+            Self::Internal => ServerCause::Internal,
+        }
+    }
+
     /// What an operation on the client's connection said.
     pub(crate) fn wire(error: &io::Error) -> Self {
         if let Some(reason) = crate::time::cancelled(error) {

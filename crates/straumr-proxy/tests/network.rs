@@ -737,6 +737,51 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
     assert_eq!(REFUSALS.load(SeqCst), 1);
 }
 
+/// The client gives less time than the connector would take. A proxy that is silent for a
+/// fair share of it goes behind the other one, and one that had too little of it does not.
+#[test]
+fn silence_until_the_clients_deadline_counts_if_it_was_long_enough() {
+    const BOTH: [&str; 2] = ["a.test:80", "b.test:80"];
+    for (seconds, next) in [(5, &BOTH[1..]), (2, &BOTH[..])] {
+        let clock = HandClock::new();
+        let share = Duration::from_secs(seconds) / 2;
+        let (asked, waits) = std::sync::mpsc::channel();
+        let hand = Arc::clone(&clock);
+        // Ends with the network, which has the sender.
+        std::thread::spawn(move || {
+            while waits.recv().is_ok() {
+                while !hand.waits(share) {
+                    std::thread::yield_now();
+                }
+                hand.advance(share);
+            }
+        });
+        let fake = Fake::new(move |ask| {
+            if ask.host() != "a.test" {
+                return open(Peer::new(REFUSED));
+            }
+            let asked = asked.clone();
+            Box::pin(async move {
+                ask.trying(true)?;
+                asked.send(()).unwrap();
+                std::future::pending().await
+            })
+        });
+        let routes = through(&["http://a.test", "http://b.test"], &fake);
+        let c = BlockingClient::new(Config {
+            connector: Arc::new(HttpConnector::new(routes)),
+            clock: Some(clock.handle()),
+            connect_timeout: share * 2,
+            ..Config::default()
+        });
+        for order in [&BOTH[..], next] {
+            let error = c.send(get("http://o.test/")).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
+            assert_eq!(fake.dialled(), order);
+        }
+    }
+}
+
 /// A network that says the time is up while there is some has failed in a way of its own.
 #[test]
 fn time_that_is_left_has_not_run_out() {

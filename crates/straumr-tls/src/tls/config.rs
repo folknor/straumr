@@ -447,6 +447,26 @@ impl ClientConfig {
 }
 
 impl ServerConfig {
+    /// Versions enabled for this identity, newest first.
+    pub fn versions(&self) -> &[ProtocolVersion] {
+        self.engines.plan.versions.each()
+    }
+
+    /// Key exchange groups in server preference order.
+    pub fn key_exchange_groups(&self) -> &[NamedGroup] {
+        &self.engines.plan.groups
+    }
+
+    /// Suites permitted by the policy and the server signing key.
+    pub fn cipher_suites(&self) -> impl Iterator<Item = SupportedCipherSuite> + '_ {
+        self.engines.plan.suites.iter().map(|suite| suite.id)
+    }
+
+    /// Whether TLS 1.2 clients must negotiate Extended Master Secret.
+    pub fn requires_extended_master_secret(&self) -> bool {
+        self.settings.common.require_extended_master_secret
+    }
+
     /// A server that permits what `policy` does, is `identity` and asks for no client
     /// certificates. The policy stays, here and in what
     /// [`to_builder`](Self::to_builder) makes of the result.
@@ -1097,7 +1117,7 @@ impl ClientConfigBuilder {
     /// server certificate. Only DNS names are sent as SNI. A configuration that verifies
     /// can be built without one, to be named by
     /// [`with_server_name`](ClientConfig::with_server_name) later, but not used. An empty
-    /// name is none.
+    /// name fails at build time with [`ConfigError::InvalidServerName`].
     pub fn server_name(mut self, name: impl Into<String>) -> Self {
         self.pending_name = Some(name.into());
         self
@@ -1181,7 +1201,6 @@ impl ClientConfigBuilder {
     pub fn build(self) -> Result<ClientConfig, ConfigError> {
         let server_name = match self.pending_name {
             None => self.server_name,
-            Some(name) if name.is_empty() => None,
             Some(name) => {
                 Some(super::ReferenceName::parse(&name).ok_or(ConfigError::InvalidServerName)?)
             }

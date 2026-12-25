@@ -105,10 +105,7 @@ fn verify_pss<D: IdentifiedDigest, M: IdentifiedDigest>(
     let spec = PssSpec::<Mgf1Scheme<D, M>>::new(salt);
     // The key restricts a minimum. The signature fixes an exact length,
     // including when its profile selects the digest width.
-    let salt_len = spec
-        .salt_len()
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or(Error::Malformed)?;
+    let salt_len = u32::try_from(spec.salt_len()).map_err(|_| Error::Malformed)?;
     let key = rsa_key(
         key,
         KeyUse::Pss {

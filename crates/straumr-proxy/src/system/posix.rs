@@ -299,6 +299,13 @@ fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
     Some(s)
 }
 
+fn first_proxy<'a>(ids: &[&'a str], methods: &str) -> Option<&'a str> {
+    ids.iter()
+        .copied()
+        .zip(methods.lines().step_by(2))
+        .find_map(|(id, method)| (!matches!(method.trim(), "" | "--" | "none")).then_some(id))
+}
+
 /// The three lines of `nmcli -g proxy.method,proxy.pac-url,proxy.pac-script`.
 /// Only `auto` is a choice. `none` is what every connection starts with.
 fn network_manager(output: &str) -> Option<SystemSettings> {
@@ -458,16 +465,31 @@ pub(crate) fn read(
         let Some(uuids) = run(crate::SettingsHelper::Nmcli, &active, end)? else {
             return Ok(None);
         };
-        // A VPN often carries the proxy, so every connection is asked.
-        for uuid in uuids.lines().map(str::trim).filter(|u| !u.is_empty()) {
-            let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
-            let args = ["-g", fields, "connection", "show", uuid];
-            let found = run(crate::SettingsHelper::Nmcli, &args, end)?;
-            if let Some(settings) = found.and_then(|out| network_manager(&out)) {
-                return Ok(Some(settings));
-            }
+        // Ask for methods together, in active order. Fetch the winning
+        // profile separately since an inline script can contain nmcli's
+        // blank record separator.
+        let ids: Vec<_> = uuids
+            .lines()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .collect();
+        let mut args = vec!["-g", "proxy.method", "connection", "show"];
+        for &id in &ids {
+            args.extend(["uuid", id]);
         }
-        Ok(None)
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let Some(methods) = run(crate::SettingsHelper::Nmcli, &args, end)? else {
+            return Ok(None);
+        };
+        let Some(id) = first_proxy(&ids, &methods) else {
+            return Ok(None);
+        };
+        let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
+        let args = ["-g", fields, "connection", "show", "uuid", id];
+        let found = run(crate::SettingsHelper::Nmcli, &args, end)?;
+        Ok(found.and_then(|out| network_manager(&out)))
     };
     choose(&env.desktop, &gnome, &kioslaverc, &network)
 }
@@ -515,6 +537,14 @@ fn choose(
 mod tests {
     use super::*;
     use crate::{Route, Target};
+
+    #[test]
+    fn active_methods_follow_profile_order() {
+        let ids = ["bridge", "vpn", "wifi"];
+        assert_eq!(first_proxy(&ids, "none\n\nauto\n\nauto\n"), Some("vpn"));
+        assert_eq!(first_proxy(&ids, "\n\n--\n\nnone\n"), None);
+        assert_eq!(first_proxy(&ids, "new\n\nauto\n"), Some("bridge"));
+    }
 
     fn direct(s: &SystemSettings, url: &str) -> bool {
         s.manual(&Target::parse(url).unwrap()).unwrap() == [Route::Direct]

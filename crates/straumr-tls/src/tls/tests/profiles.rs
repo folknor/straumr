@@ -1107,6 +1107,7 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
                 ServerEngine::Tls13(Arc::new(config))
             };
             judge.engines = Arc::new(ServerEngines {
+                plan: engines.plan.clone(),
                 common,
                 engine,
                 signer: None,

@@ -45,16 +45,12 @@ name = "autobahn"
 path = "tools/autobahn.rs"
 required-features = ["tokio"]
 
-[[example]]
-name = "connections"
-path = "tools/connections.rs"
-required-features = ["tokio"]
-
 [[test]]
 name = "dial"
 required-features = ["dial", "tokio"]
 
 [dev-dependencies]
+straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
 straumr-proxy = { workspace = true, features = ["http-connector"] }
 futures-util = { workspace = true, features = ["sink", "std"] }

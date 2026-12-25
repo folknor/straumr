@@ -84,6 +84,8 @@ pub struct App {
     pub(super) routes: Router<RouteEntry>,
     pub(super) layers: Vec<Layer>,
     cors: bool,
+    #[cfg(feature = "tokio")]
+    pub(super) needs_tokio_time: bool,
     #[cfg(feature = "compression")]
     pub(super) compression: Option<super::Compression>,
     pub(super) workers: Arc<sync::Workers>,

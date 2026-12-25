@@ -435,6 +435,10 @@ fn validators_before_ranges() {
     }
     assert_eq!(get("Accept-Encoding: *;q=0\r\n").status(), 406);
 }
+/// Only dates with a year of two digits depend on it.
+#[cfg(all(feature = "files", any(unix, windows)))]
+const NOW: std::time::SystemTime = std::time::SystemTime::UNIX_EPOCH;
+
 #[cfg(all(feature = "files", any(unix, windows)))]
 #[test]
 fn disk_variants_and_traversal() {
@@ -475,7 +479,7 @@ fn disk_variants_and_traversal() {
         "%ff",
     ] {
         assert_eq!(
-            dir.serve(&head("").view(), RawPath::new(path), "text/plain")
+            dir.serve(&head("").view(), RawPath::new(path), "text/plain", NOW)
                 .response()
                 .status(),
             404
@@ -486,6 +490,7 @@ fn disk_variants_and_traversal() {
         &head("Accept-Encoding: br\r\n").view(),
         RawPath::new("a"),
         "text/plain",
+        NOW,
     );
     assert_eq!(
         published.response().header_value("etag"),
@@ -493,7 +498,7 @@ fn disk_variants_and_traversal() {
     );
     assert!(published.response().header_value("last-modified").is_none());
 
-    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), "text/plain");
+    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), "text/plain", NOW);
     let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
     assert_eq!(reply.response().status(), 206);
     assert_eq!(
@@ -1556,6 +1561,7 @@ fn web_contract_conditional_fields_are_one_list() {
             EntityTag::parse(b"\"v,1\""),
             None,
             None,
+            std::time::SystemTime::UNIX_EPOCH,
         )
     };
     for invalid in [
@@ -1640,7 +1646,7 @@ fn web_contract_file_method_precedes_negotiation() {
         let root = straumr_test_support::Scratch::new("file-method");
         std::fs::write(root.path().join("item"), b"file").unwrap();
         let dir = files::Directory::open(root.path()).unwrap();
-        check(dir.serve(&h, RawPath::new("item"), "text/plain"));
+        check(dir.serve(&h, RawPath::new("item"), "text/plain", NOW));
     }
 }
 
@@ -1651,7 +1657,7 @@ fn short_names_and_what_is_no_file_are_not_found() {
     let root = straumr_test_support::Scratch::new("short");
     let dir = files::Directory::open(root.path()).unwrap();
     let status = |name: &str| {
-        let reply = dir.serve(&head("").view(), RawPath::new(name), "text/plain");
+        let reply = dir.serve(&head("").view(), RawPath::new(name), "text/plain", NOW);
         assert!(reply.error().is_none(), "{name}: {:?}", reply.error());
         reply.response().status().as_u16()
     };
@@ -1699,7 +1705,7 @@ fn web_contract_file_names_at_the_filesystem_limit() {
     let dir = files::Directory::open(root.path()).unwrap();
     for (offer, expected) in [("gzip", 200), ("gzip, identity;q=0", 406)] {
         let h = head(&format!("Accept-Encoding: {offer}\r\n"));
-        let reply = dir.serve(&h.view(), RawPath::new(&name), "text/plain");
+        let reply = dir.serve(&h.view(), RawPath::new(&name), "text/plain", NOW);
         assert_eq!(reply.response().status(), expected, "{:?}", reply.error());
     }
 }

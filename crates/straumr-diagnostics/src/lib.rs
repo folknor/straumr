@@ -15,7 +15,13 @@ pub enum Event {
     EntropyUnavailable,
     HttpAlternateAddress,
     HttpConnectionRetired {
+        /// What first kept it from taking more requests.
         reason: HttpRetirement,
+        /// What failed, if the connection ended in a failure. That can come after
+        /// the `reason`.
+        failure: Option<HttpFailure>,
+        /// The HTTP/2 error code of the last `GOAWAY` from the peer.
+        code: Option<u32>,
     },
     /// The content of a response could not be decoded. Its framing was fine.
     HttpDecodeRejected {
@@ -33,6 +39,8 @@ pub enum Event {
         file: &'static str,
         line: u32,
     },
+    /// A host lookup has to wait, since as many as the client permits are under way.
+    HttpLookupQueued,
     HttpOriginEvicted,
     HttpPingTimeout,
     HttpTlsFailed {
@@ -43,7 +51,12 @@ pub enum Event {
         cross_origin: bool,
     },
     ProxyBypassEntrySkipped,
+    /// The settings ask for automatic discovery, and nothing here can evaluate a
+    /// PAC script. No network was asked.
+    ProxyDiscoveryEngineMissing,
     ProxyDiscoveryUnavailable,
+    /// A login can make no further answer for its proxy, which has refused nothing.
+    ProxyLoginExhausted,
     ProxyMarkedDown,
     ProxyPacFallback,
     ProxyPacWorkerQuarantined,
@@ -59,6 +72,11 @@ pub enum Event {
     },
     ProxySystemSettingsSelected(ProxySettingsOrigin),
     ProxyWpadCandidateFailed,
+    /// A fatal accept error, before draining connections.
+    ServerAcceptFailed {
+        listener: usize,
+        kind: std::io::ErrorKind,
+    },
     ServerAcceptRetry {
         kind: std::io::ErrorKind,
     },
@@ -72,6 +90,7 @@ pub enum Event {
     ServerFailed {
         id: u64,
         listener: usize,
+        cause: ServerCause,
         phase: ServerPhase,
         kind: std::io::ErrorKind,
     },
@@ -83,6 +102,11 @@ pub enum Event {
         id: u64,
         kind: std::io::ErrorKind,
     },
+    /// The listener loop is ending.
+    ServerPollWaitFatal {
+        kind: std::io::ErrorKind,
+    },
+    /// The wait will be retried.
     ServerPollWaitFailed {
         kind: std::io::ErrorKind,
     },
@@ -154,9 +178,13 @@ pub enum Event {
         anchor: bool,
         cause: CertificateRejection,
     },
-    /// The platform verifier was handed no server name to check, so it
-    /// refused without asking the platform.
-    TlsPlatformNameMissing,
+    /// A private operation with an RSA key gave a wrong result: the key is damaged
+    /// in memory, or this machine miscomputed. Nothing of it was released. If
+    /// `recovered`, a second computation without the CRT was right, which takes
+    /// about four times as long. Reported for every such operation.
+    TlsRsaFault {
+        recovered: bool,
+    },
     TlsServerSelected12,
     TlsWindowsTrustRejected {
         policy: u32,
@@ -217,6 +245,48 @@ pub enum HttpRetirement {
     Failure,
 }
 
+/// What ended a client connection that failed, by the kind of its error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpFailure {
+    /// A limit of the client was reached.
+    Limit,
+    /// This host failed.
+    Local,
+    OriginTls,
+    ProxyTls,
+    Proxy,
+    Timeout,
+    /// An HTTP/2 ping got no answer in time.
+    PingTimeout,
+    /// The connection broke.
+    Transport,
+    /// The peer broke the rules of HTTP.
+    Protocol,
+    /// The connection ended before a message did.
+    Truncated,
+    Reset,
+    GoAway,
+    /// Something of a single request or its body.
+    Request,
+}
+
+/// The server's classification of a failure, without error payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerCause {
+    Timeout,
+    Malformed,
+    Http2,
+    Content,
+    Limit,
+    Cancelled,
+    Transport,
+    Tls,
+    Application,
+    Internal,
+}
+
 /// The stage of a server connection when its diagnostic occurred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -253,20 +323,24 @@ pub enum Level {
 
 impl Event {
     /// Severity used by the log adapter and available to observers.
-    /// Errors indicate bugs or panics. Warnings call for operator attention
+    /// Errors indicate bugs, panics, fatal listener failures, or a private key
+    /// or processor that gives wrong results. Warnings call for operator attention
     /// to host resources, configuration or data loss. Routine activity and
     /// peer-triggered failures stay at debug, including transport timeouts.
     #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn level(self) -> Level {
         match self {
-            Self::HttpInvariant { .. } | Self::ServerPanicked { .. } | Self::ServerTaskPanicked => {
-                Level::Error
-            }
+            Self::ServerAcceptFailed { .. }
+            | Self::ServerPollWaitFatal { .. }
+            | Self::HttpInvariant { .. }
+            | Self::ServerPanicked { .. }
+            | Self::ServerTaskPanicked
+            | Self::TlsRsaFault { .. } => Level::Error,
             Self::ProxySettingsRefreshed { succeeded: false }
             | Self::ServerDrained { survivors: 1.. }
             | Self::ServerStopping { forced: true }
             | Self::ServerFailed {
-                phase: ServerPhase::Spawn,
+                cause: ServerCause::Internal | ServerCause::Application,
                 ..
             }
             | Self::EntropyUnavailable
@@ -290,8 +364,7 @@ impl Event {
             | Self::TlsBundledRootsSkipped { .. }
             | Self::TlsEntropyUnavailable
             | Self::TlsExtraRootRejected { .. }
-            | Self::TlsKeyLogFailed { .. }
-            | Self::TlsPlatformNameMissing => Level::Warn,
+            | Self::TlsKeyLogFailed { .. } => Level::Warn,
             Self::HttpAlternateAddress
             | Self::HttpConnectionRetired { .. }
             | Self::HttpDecodeRejected { .. }
@@ -299,10 +372,13 @@ impl Event {
             | Self::HttpDialFailureReused
             | Self::HttpGoAway
             | Self::HttpHeadRejected
+            | Self::HttpLookupQueued
             | Self::HttpOriginEvicted
             | Self::HttpPingTimeout
             | Self::HttpTlsFailed { .. }
             | Self::HttpRedirect { .. }
+            | Self::ProxyDiscoveryEngineMissing
+            | Self::ProxyLoginExhausted
             | Self::ProxyPasswordBackoff
             | Self::ProxyRouteFailed { .. }
             | Self::ProxySettingsRefreshed { .. }

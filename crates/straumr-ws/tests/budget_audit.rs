@@ -185,6 +185,16 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
             if code.starts_with("//") {
                 continue;
             }
+            if matches!(guard, Some("max_message" | "max_output" | "input_buffer"))
+                && ["Vec::with_capacity(", ".to_vec()", ".to_string()"]
+                    .iter()
+                    .any(|site| code.contains(site))
+            {
+                missing.push(format!(
+                    "{name}:{}: use fallible buffer growth: {code}",
+                    i + 1
+                ));
+            }
             if GROWTH.iter().any(|g| code.contains(g)) {
                 sites += 1;
                 match guard {

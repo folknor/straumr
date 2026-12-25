@@ -278,6 +278,7 @@ fn test_slow_response_progress_does_not_refresh_write_deadline() {
     let error = serve_connection(
         stream,
         config,
+        straumr_server::blocking::ConnectionInfo::default(),
         straumr_server::EventSink::default(),
         |_| -> Answer {
             Decision::Respond(Response::text(

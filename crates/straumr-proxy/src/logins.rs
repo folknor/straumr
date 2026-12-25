@@ -273,7 +273,7 @@ impl Permit {
             LoginVerdict::Refused => self.refused(),
             // The nonces know it already.
             LoginVerdict::Exhausted => {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordRefused);
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyLoginExhausted);
             }
             LoginVerdict::Unknown => {}
         }

@@ -127,7 +127,7 @@ pub(crate) fn fill_entropy(source: Option<&Entropy>, dest: &mut [u8]) -> Result<
         Some(fill) => fill(dest),
         None => getrandom::fill(dest)
             .inspect_err(|_| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+                crate::report_engine(straumr_diagnostics::Event::EntropyUnavailable);
             })
             .map_err(EntropyError::Provider),
     }
@@ -143,6 +143,12 @@ pub(crate) struct MaskGen {
     pool: Vec<u8>,
     used: usize,
     source: Option<Arc<Entropy>>,
+}
+
+impl Drop for MaskGen {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 impl MaskGen {

@@ -64,10 +64,10 @@ impl Session {
     /// and not left half way for whoever catches that. Nothing remains to be asked then.
     pub(super) fn advance(
         &mut self,
-        step: impl FnOnce(&mut Box<dyn SessionEngine>) -> Result<(), Error>,
+        step: impl FnOnce(Box<dyn SessionEngine>) -> (Box<dyn SessionEngine>, Result<(), Error>),
     ) -> Result<(), Error> {
-        let mut engine = self.engine.take().ok_or(Error::InappropriateState)?;
-        let done = step(&mut engine);
+        let engine = self.engine.take().ok_or(Error::InappropriateState)?;
+        let (engine, done) = step(engine);
         if done.is_ok() {
             self.engine = Some(engine);
         } else {

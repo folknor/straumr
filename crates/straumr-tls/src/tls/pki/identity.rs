@@ -191,20 +191,23 @@ mod tests {
         assert!(verify_hostname(&email_cert, "login.bank.example").is_err());
     }
 
-    /// Regression: `parse_ipv4` used `str::parse::<u32>`, which accepts a
-    /// leading zero and a `+` sign, so the reference identifier
+    /// Regression: the labels were once read with `str::parse::<u32>`, which
+    /// accepts a leading zero and a `+` sign, so the reference identifier
     /// `"010.0.0.1"` matched an iPAddress SAN of 10.0.0.1 - while
     /// `inet_aton` reads `010` as octal and resolves it to 8.0.0.1. Such
     /// non-canonical forms must match no SAN at all, yet still be kept out
     /// of SNI like any IP literal.
     #[test]
     fn non_canonical_ipv4_host_matches_nothing() {
-        use crate::x509::cert::parse_ipv4;
         use crate::x509::{
             CertSigner, GeneralName, KeyUsageBits,
             extension::{basic_constraints, key_usage, subject_alt_name},
         };
 
+        let parse_ipv4 = |host: &str| match crate::ident::ReferenceName::parse(host) {
+            Some(crate::ident::ReferenceName::Ip(core::net::IpAddr::V4(ip))) => Some(ip.octets()),
+            _ => None,
+        };
         assert_eq!(parse_ipv4("10.0.0.1"), Some([10, 0, 0, 1]));
         assert_eq!(parse_ipv4("0.0.0.0"), Some([0, 0, 0, 0]));
         assert_eq!(parse_ipv4("255.255.255.255"), Some([255; 4]));

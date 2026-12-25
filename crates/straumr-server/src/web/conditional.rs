@@ -2,6 +2,7 @@
 
 use super::headers::unique;
 use crate::{Method, RequestHead};
+use std::time::SystemTime;
 use straumr_http_core::{Hidden, HttpDate};
 
 /// An HTTP entity tag, borrowing its opaque bytes without the quotes.
@@ -59,6 +60,8 @@ pub enum Plan {
 
 /// Evaluate preconditions and, when a length is supplied, a single GET range.
 /// Modification times are Unix seconds. If-Range requires a strong entity tag.
+/// `now` is the wall time of the driver, from [`ContextInfo::clocks`](super::ContextInfo::clocks):
+/// the oldest form of a date has a year of two digits, and it says which century.
 /// A malformed tag list cannot authorize a change or validate a cached copy.
 /// Callers handle routing, representation selection, and response headers.
 pub fn plan(
@@ -66,12 +69,16 @@ pub fn plan(
     tag: Option<EntityTag<'_>>,
     modified: Option<u64>,
     len: Option<u64>,
+    now: SystemTime,
 ) -> Plan {
+    let now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
     let date = |name: &str| {
         unique(h, name)
             .ok()
             .flatten()
-            .and_then(HttpDate::parse_unix_seconds)
+            .and_then(|value| HttpDate::parse_unix_seconds(value, now))
     };
     let precondition_failed = if h.header("if-match").is_some() {
         tags(h, "if-match", tag, true) != Some(true)
@@ -278,7 +285,27 @@ mod tests {
             let ServerEvent::Request(req) = conn.poll().unwrap() else {
                 panic!("expected a request");
             };
-            assert_eq!(plan(&req, tag, None, Some(3)), expected, "{wire:?}");
+            let now = SystemTime::UNIX_EPOCH;
+            assert_eq!(plan(&req, tag, None, Some(3), now), expected, "{wire:?}");
+        }
+    }
+
+    #[test]
+    fn the_clock_given_decides_the_century() {
+        let wire = b"GET / HTTP/1.1\r\nHost: a\r\n\
+            If-Modified-Since: Sunday, 06-Nov-94 08:49:37 GMT\r\n\r\n";
+        // In 2050 that is 2094, when the day is no Sunday.
+        for (now, expected) in [
+            (1_800_000_000, Plan::NotModified),
+            (2_524_608_000, Plan::Full),
+        ] {
+            let mut conn = ServerConn::new();
+            assert_eq!(conn.feed(wire), wire.len());
+            let ServerEvent::Request(req) = conn.poll().unwrap() else {
+                panic!("expected a request");
+            };
+            let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now);
+            assert_eq!(plan(&req, None, Some(784_111_777), None, now), expected);
         }
     }
 }

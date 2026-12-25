@@ -1327,7 +1327,13 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
     match driver {
         Callback => {
             let handler = callback(Arc::clone(calls));
-            let result = blocking::serve_connection(script(), row.callback(), sink(), handler);
+            let result = blocking::serve_connection(
+                script(),
+                row.callback(),
+                blocking::ConnectionInfo::default(),
+                sink(),
+                handler,
+            );
             drop(tx);
             Outcome {
                 result,

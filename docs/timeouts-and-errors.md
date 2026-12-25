@@ -71,7 +71,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each block of `straumr_server::BLOCK` bytes (16 KiB). On HTTP/2, each such block that the connection sends, and each one of a reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
 | `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
-| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (blocking) / 60 s, 90 s (Tokio `web`) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
+| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | `None` (`TransportConfig::default`) / 60 s, 90 s (`web::Config::default`, both web servers) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. `None` or `Duration::MAX` keeps the OS default. |
 | `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts, until the server takes no more requests. A block that is late ends the connection, but not the requests that are open on it: see [below](#the-end-of-an-http2-connection). |
 | `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
@@ -132,7 +132,7 @@ streams, `blocking::accept_until` and `blocking::connect_until` take an opening
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream. Remaining time is split across candidate routes (`Cutoff::share`), bounded by any shorter HTTP/caller deadline. Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
-| `ProxyConnector::with_down_ttl` | 300 s | How long an unreachable proxy is demoted behind other routes. |
+| `ProxyConnector::with_down_ttl` | 300 s | How long an unreachable proxy is demoted behind the other proxies of its group. [Proxy discovery](proxy-discovery.md#failover-between-routes) says when a silent one counts as unreachable. |
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
@@ -411,9 +411,10 @@ How each crate separates its own time limits from a broken connection:
   time limit (distinguishing `TimeLimit::Connector` from `TimeLimit::Caller` and
   whether only one route's share expired), separate from `Error::Closed`,
   `Error::Io`, and `Error::Dial`.
-- **`straumr-sftp`:** `Error::TimedOut { limit, failure }` names
+- **`straumr-sftp`:** `Error::TimedOut { limit, duration, failure }` names
   `Timeout::Connect`, `Timeout::Deadline`, or `Timeout::Idle`, separate from
-  `Error::Closed(failure)`. The first session-ending error is returned once;
+  `Error::Closed(failure)`. `duration` is the configured time, or `None` for an
+  overall deadline. The first session-ending error is returned once;
   later calls return `Error::Disconnected`.
 
 ## Telling whether a request may be sent again
@@ -488,6 +489,18 @@ names the place in straumr's source where the HTTP client broke an invariant of 
 own. That is a bug here. The error of the request, `LocalKind::Invariant`, has the
 place as its source, or what the protocol engine said.
 
+Some events say what no error does:
+
+- `HttpConnectionRetired` has the `reason` that first kept a connection from taking more
+  requests, the kind of `failure` it ended with if there was one, and the `code` of the
+  peer's last `GOAWAY`.
+- `HttpLookupQueued`: a host lookup waits because as many as `limits.dns` permits are
+  under way.
+- `ProxyLoginExhausted`: a login can make no further answer for its proxy, which has not
+  refused it.
+- `TlsRsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not
+  released. The key is damaged in memory, or the machine miscomputed.
+
 ### Server events (`straumr-server`)
 
 Every server listener accepts a bounded `mpsc::SyncSender<ListenerEvent>` via
@@ -528,9 +541,19 @@ handler panics or is dropped after that. The panic or the end of the connection 
 its own. A client that leaves in the middle of its upload, and takes the request along with that,
 is one event.
 
-Every `ListenerEvent` emitted by `straumr-server` (`Rejected`, `AcceptRetry`,
+Every `ListenerEvent` emitted by `straumr-server` (`Rejected`, `AcceptFailed`, `AcceptRetry`,
 `Failure`, `Panicked`, `LingerLimit`) is also reported in redacted form to
-`straumr-diagnostics` (`ServerRejected`, `ServerAcceptRetry`, `ServerFailed`,
+`straumr-diagnostics` (`ServerRejected`, `ServerAcceptFailed`, `ServerAcceptRetry`, `ServerFailed`,
 `ServerPanicked`, `ServerLingerLimit`). Use `straumr-diagnostics` for unified
 stack-wide metrics and logs, and `with_events` when you need the server's
 `Peer`, `FailureCause`, or full `io::Error` cause chain.
+
+Pass the connection ID, listener index and peer in `blocking::ConnectionInfo`
+before the event sink in `blocking::serve_connection`. Its default identifies
+an in-process connection with both numbers zero.
+
+Every listener reports `AcceptFailed` before draining connections.
+`ServerPollWaitFatal` ends the listener loop. `ServerPollWaitFailed` signals
+a recoverable wait failure. Both poll events go directly to diagnostics.
+`ServerFailed.cause` preserves the failure category without payloads.
+Application and internal failures log at Warn, other connection failures at Debug.

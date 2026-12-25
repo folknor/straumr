@@ -60,7 +60,10 @@ out of the packages. A normal or build dependency cannot use this exception.
 
    The check prints the directory of verified archives under
    `target/release-check/package-*`. Read `warnings.txt` beside the archives when the
-   check reports Cargo warnings. It allows local edits for a rehearsal.
+   check reports Cargo warnings. Each directory name records the short commit,
+   UTC completion time, a dirty marker if either status check saw edits, and
+   a unique suffix. The full commit and check summary are in `report.txt`.
+   A missing report can mean that archiving was interrupted. Local edits are fine for a rehearsal.
    A dirty-tree notice means to repeat the check after step 2. A pass says
    nothing about name availability or registry acceptance.
 4. Push, start the three workflows on that commit, and wait until all have passed:
@@ -97,6 +100,32 @@ out of the packages. A normal or build dependency cannot use this exception.
    The commit is in the `.cargo_vcs_info.json` of every package.
 8. See that docs.rs has built every crate. It builds with every feature, by
    `[package.metadata.docs.rs]` in the manifests.
+
+9. After verification and any retries, remove each `target/publish-N` used
+   for this release, including failed attempts. Check the exact paths first.
+   Keep the verified archives until comparison is complete, then remove the
+   corresponding `target/release-check/package-*` directories by exact name.
+   A rehearsal can be removed as soon as its report and warnings are reviewed.
+
+## Checks selected by hand
+
+Before each release run the release check and workflows above. Use the table
+when the affected code changes, before tagging if the change is in the release.
+Run each named filter separately. See [test environment](../docs/test-environment.md)
+for peer versions, corpus inputs and host settings. The Node.js WebSocket peer
+already runs in the gate.
+
+| Change | Command and prerequisites |
+|---|---|
+| Platform code, features or toolchain | `brokkr clippy --sweep NAME` for each affected target. Use `windows`, `windows-all`, `macos`, `macos-all`, `aarch64` and `riscv64`. Run all six for toolchain changes. |
+| Parsers and protocol engines | In each affected directory (`devtools/fuzz`, `devtools/fuzz-ws`) run `python3 run_all.py 10`. Save failing seeds and corpora. |
+| WebSocket framing or drivers | `brokkr build autobahn --features straumr-ws/tokio`, then `brokkr run autobahn-suite CASES BINARY` with upstream cases and the printed binary. Run `brokkr test -p straumr-ws test_soak_memory_bounded_no_growth` for allocation changes. |
+| Certificate validation or suffix data | `STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo` for validation. For suffix updates use `python3 crates/straumr-tls/src/tls/pki/public_suffix_list.py --check public_suffix_list.dat` with the recorded input. |
+| ML-DSA arithmetic, decoding or signing | `brokkr test -p straumr-tls FILTER` with `all_coefficients` and `decoder_mutations`. With Valgrind installed run `brokkr test --release -p straumr-tls signing_trace` for signing changes. With local RFC 9881 fixtures run the same debug command with `rfc9881_local`. |
+| X25519 arithmetic | `brokkr test -p straumr-tls rfc7748_iterated_million`. |
+| Server concurrency or streaming | `brokkr test -p straumr-server FILTER` with `scale_idle`, `scale_idle_blocking` and `scale_stream` on a host with spare descriptors and loopback capacity. |
+| Desktop proxy discovery | `brokkr test -p straumr-proxy this_machine_can_be_read` in a desktop session. |
+| Public interoperability investigation only | Choose a public test by function name from HTTP `interop.rs`, proxy `http.rs` or TLS `drivers.rs`, `pki.rs` or `system.rs`. Run `brokkr test -p CRATE FILTER` with network access and the roots or `STRAUMR_SURVEY_HOSTS` it requests. External availability varies. |
 
 ## When it stops halfway
 

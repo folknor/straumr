@@ -182,14 +182,19 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   `roots`, `system_trust`, or `platform_verifier` succeeds at `build()`, leaving
   an empty store that refuses every peer during the handshake.
 - **`straumr-http`:** `TlsPolicy::default()` calls `RootCertStore::configured()`
-  lazily on the first TLS connection (caching the result or error across clones)
-  and fails before dialling with `ErrorKind::TlsSetup`. Call
-  `TlsPolicy::configured()` to fail at startup instead.
+  lazily on the first TLS connection and fails before dialling with
+  `ErrorKind::TlsSetup`. Clones share the roots once they are loaded. After a
+  failure the next connection tries again. Call `TlsPolicy::configured()`, or
+  `TlsPolicy::preload()` on a policy, to fail at startup instead. Making a client
+  only checks what needs neither a file nor a server name (`Connector::check`):
+  settings of the policy that cannot work together are `ErrorKind::TlsSetup` there.
 - **`straumr-proxy`:** `ProxyConnector::default()` uses `TlsPolicy::default()`
   for both `https://` proxies and `HttpConnector` origins. Without roots, both
   fail before dialling (`Error::ProxyTlsSetup` / `Error::OriginTlsSetup`, which
   `HttpConnector` maps to `ErrorKind::TlsSetup`). Configure them separately
-  with `with_proxy_tls` and `with_origin_tls`.
+  with `with_proxy_tls` and `with_origin_tls`. Making an HTTP client checks the
+  settings of the second, and those of the first if the resolver was given an
+  `https://` proxy. One that the system or a script names is not known by then.
 - **`straumr-ws`:** without roots enabled on `straumr-tls` (and without
   `Dialer::with_tls`), `wss://` fails before dialling with
   `DialError::TlsSetup`.

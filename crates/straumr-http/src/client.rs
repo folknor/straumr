@@ -273,7 +273,9 @@ impl Config {
             .with_max_body(h1::BodyLimit(u64::MAX))
             .with_max_interim(limits.interim);
         let head = apply!(head, try_with_max_header_bytes, h1_response_head_bytes)?;
-        apply!(head, try_with_max_headers, h1_response_fields)
+        let head = apply!(head, try_with_max_headers, h1_response_fields)?;
+        self.connector.check()?;
+        Ok(head)
     }
 }
 

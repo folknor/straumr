@@ -10,6 +10,7 @@ other targets) and build the workspace documentation with warnings denied.
 See reference/releasing.md for the separate clean-tree and CI requirements.
 """
 
+from datetime import datetime, timezone
 from graphlib import TopologicalSorter
 import hashlib
 import json
@@ -188,6 +189,7 @@ def package_all(target, selection, warnings, *features):
 
 
 def check(target):
+    dirty = bool(run("git", "--no-optional-locks", "status", "--porcelain"))
     commit = run("git", "rev-parse", "HEAD").decode().strip()
     config = read(ROOT / "Cargo.toml")["workspace"]
     lock = read(ROOT / "Cargo.lock")["package"]
@@ -197,7 +199,8 @@ def check(target):
     errors = list(check_workspace(config, packages, members, graph))
     if errors:
         sys.exit("\n".join(errors))
-    print(f"release: order: {', '.join(order(members))}", flush=True)
+    report = [f"release: order: {', '.join(order(members))}"]
+    print(report[0], flush=True)
     selection = [arg for name in members for arg in ("-p", name)]
     warnings = set()
     archives = package_all(target, selection, warnings)
@@ -222,12 +225,14 @@ def check(target):
         errors.append("HEAD changed during the release check")
     if config != read(ROOT / "Cargo.toml")["workspace"] or lock != read(ROOT / "Cargo.lock")["package"]:
         errors.append("workspace manifest or lockfile changed during the release check")
-    if run("git", "--no-optional-locks", "status", "--porcelain"):
-        print("release: dirty tree, repeat on the clean release commit before publishing")
+    if run("git", "--no-optional-locks", "status", "--porcelain") or dirty:
+        dirty = True
+        report.append("release: dirty tree, repeat on the clean release commit before publishing")
+        print(report[-1])
 
     if errors:
         sys.exit("\n".join(errors))
-    return archives, warnings
+    return archives, warnings, commit, dirty, report
 
 
 def main():
@@ -236,20 +241,26 @@ def main():
         target = Path(scratch)
         os.environ.update(CARGO_TARGET_DIR=scratch, CARGO_BUILD_BUILD_DIR=scratch,
                           CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0", TMPDIR=scratch)
-        archives, warnings = check(target)
+        archives, warnings, commit, dirty, report = check(target)
         # Retain only verified archives. Never clean or reuse a previous run.
-        output = TARGET / f"package-{target.name}"
-        output.mkdir()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        state = "-dirty" if dirty else ""
+        output = Path(tempfile.mkdtemp(dir=TARGET, prefix=f"package-{commit[:12]}-{stamp}{state}-"))
         sizes = {path: path.stat().st_size for path in archives}
         for path in sizes:
             path.rename(output / path.name)
+        printed = len(report)
         if warnings:
             log = output / "warnings.txt"
             log.write_text("".join(f"{line}\n" for line in sorted(warnings)), encoding="utf-8")
-            print(f"release: {len(warnings)} distinct warnings in {log.relative_to(ROOT)}")
+            report.append(f"release: {len(warnings)} distinct warnings in {log.relative_to(ROOT)}")
         largest = max(sizes, key=sizes.get)
-        print(f"release: {len(archives)} packages in {output.relative_to(ROOT)}, "
-              f"{sum(sizes.values())} bytes, largest {largest.stem} ({sizes[largest]} of {MAX_UPLOAD})")
+        report.append(f"release: {len(archives)} packages in {output.relative_to(ROOT)}, "
+                      f"{sum(sizes.values())} bytes, largest {largest.stem} ({sizes[largest]} of {MAX_UPLOAD})")
+        (output / "report.txt").write_text(
+            "\n".join([commit, *report, "release ok", ""]), encoding="utf-8")
+        for line in report[printed:]:
+            print(line)
     print("release ok")
 
 

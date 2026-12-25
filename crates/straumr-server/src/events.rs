@@ -35,6 +35,11 @@ pub enum ListenerEvent {
         listener: usize,
         total: u64,
     },
+    /// A fatal accept error, reported before draining connections.
+    AcceptFailed {
+        listener: usize,
+        kind: io::ErrorKind,
+    },
     /// Once per listener and streak until a successful accept.
     AcceptRetry {
         listener: usize,
@@ -74,6 +79,11 @@ impl fmt::Debug for ListenerEvent {
                 .field("peer", peer)
                 .field("listener", listener)
                 .field("total", total)
+                .finish(),
+            Self::AcceptFailed { listener, kind } => f
+                .debug_struct("AcceptFailed")
+                .field("listener", listener)
+                .field("kind", kind)
                 .finish(),
             Self::AcceptRetry { listener, error } => f
                 .debug_struct("AcceptRetry")
@@ -117,14 +127,20 @@ impl ListenerEvent {
         use straumr_diagnostics::Event;
         match self {
             Self::Rejected { id, .. } => Event::ServerRejected { id: *id },
+            Self::AcceptFailed { listener, kind } => Event::ServerAcceptFailed {
+                listener: *listener,
+                kind: *kind,
+            },
             Self::AcceptRetry { error, .. } => Event::ServerAcceptRetry { kind: error.kind() },
             Self::Failure {
                 id,
                 listener,
                 phase,
+                cause,
                 error,
                 ..
             } => Event::ServerFailed {
+                cause: cause.diagnostic(),
                 id: *id,
                 listener: *listener,
                 phase: *phase,
@@ -299,4 +315,21 @@ impl Drop for Owing {
             busy.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+#[test]
+fn fatal_accept_keeps_listener_and_kind() {
+    use straumr_diagnostics::{Event, Level};
+    let event = ListenerEvent::AcceptFailed {
+        listener: 3,
+        kind: io::ErrorKind::InvalidInput,
+    };
+    assert!(matches!(
+        event.diagnostic(),
+        Event::ServerAcceptFailed {
+            listener: 3,
+            kind: io::ErrorKind::InvalidInput,
+        }
+    ));
+    assert_eq!(event.diagnostic().level(), Level::Error);
 }

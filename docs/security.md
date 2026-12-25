@@ -150,10 +150,11 @@ defaults for the others.
   field beside its name and value. A request whose headers are over that is
   answered with `431`, and one whose response headers are over it fails on the
   client. The connection goes on.
-- **Header blocks:** one encoded block may take 64 KiB (`max_header_block`) and
-  32 `CONTINUATION` frames (`max_continuations`). The client allows a few more
-  frames, and larger blocks if its header list limit is raised above 64 KiB.
-  Anything over that ends the connection.
+- **Header blocks:** one encoded block may take 64 KiB, or as much as the header list
+  limit if that is larger (`max_header_block`). It may come in 32 `CONTINUATION`
+  frames and one more for each full 16 KiB of that budget, so in 36 by default
+  (`max_continuations`). Anything over that ends the connection. The client has the
+  same two bounds, from its own header list limit.
 - **Concurrent streams** (`max_concurrent_streams`) default to 100 per
   connection on the web server, which refuses requests beyond that. The pooled
   client opens as many as `ClientLimits::h2_streams` (32 by default) or the

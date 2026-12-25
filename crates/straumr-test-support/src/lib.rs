@@ -116,13 +116,37 @@ pub fn has_peer(tool: &str) -> bool {
     if find(tool).is_some() {
         return true;
     }
-    // Direct stderr writes stay visible under libtest's default capture.
-    use std::io::Write;
-    drop(writeln!(
-        std::io::stderr(),
-        "SKIPPED: host program {tool} is missing"
-    ));
+    skipped(format_args!("host program {tool} is missing"));
     false
+}
+
+/// Direct stderr writes stay visible under libtest's default capture and in CI.
+pub fn skipped(reason: impl std::fmt::Display) {
+    use std::io::Write;
+    drop(writeln!(std::io::stderr(), "SKIPPED: {reason}"));
+}
+
+fn required_path(name: &str) -> PathBuf {
+    match std::env::var_os(name) {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => panic!("set {name} to a nonempty path, see docs/test-environment.md"),
+    }
+}
+
+pub fn limbo_json() -> PathBuf {
+    required_path("STRAUMR_LIMBO_JSON")
+}
+
+pub fn survey_hosts() -> PathBuf {
+    required_path("STRAUMR_SURVEY_HOSTS")
+}
+
+pub fn survey_groups() -> Option<String> {
+    match std::env::var("STRAUMR_SURVEY_GROUPS") {
+        Ok(names) => Some(names),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => panic!("STRAUMR_SURVEY_GROUPS: {error}"),
+    }
 }
 
 pub fn fixtures(manifest_dir: &str) -> PathBuf {

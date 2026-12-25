@@ -853,13 +853,21 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
     stream.breaks_after = 0;
     let config = blocking::Config::default();
     let handler = |_: &straumr_server::RequestHead<'_>| -> Decision { panic!("no request") };
-    let ended = blocking::serve_connection(stream, config, sink, handler).unwrap_err();
+    let info = blocking::ConnectionInfo {
+        id: 19,
+        listener: 4,
+        peer: straumr_server::Peer::Unix,
+    };
+    let ended = blocking::serve_connection(stream, config, info, sink, handler).unwrap_err();
     assert_eq!(ended.phase, Phase::Response);
     let event = events.try_recv().unwrap();
     assert!(
         matches!(
             event,
             ListenerEvent::Failure {
+                id: 19,
+                listener: 4,
+                peer: straumr_server::Peer::Unix,
                 phase: Phase::Head,
                 cause: FailureCause::Malformed(_),
                 ..
@@ -984,6 +992,72 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
         stop.shutdown();
         assert_eq!(serving.join().unwrap(), 0);
         assert!(events.iter().next().is_none(), "reported twice");
+    }
+}
+
+/// A request holds up the drain, and the receiver hears before it is over that
+/// nobody is let in any more.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fatal_accept_error_is_told_before_the_drain_ends() {
+    for tokio in [false, true] {
+        let (started, running) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
+        let finished = Mutex::new(finished);
+        let mut app = App::default();
+        app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
+            started.send(()).unwrap();
+            finished.lock().unwrap().recv_timeout(TIME).unwrap();
+            ok()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = listener.try_clone().unwrap();
+        let (tx, events) = mpsc::sync_channel(8);
+        let serving = thread::spawn(move || {
+            if tokio {
+                listener.set_nonblocking(true).unwrap();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let mut server = runtime::Server::new(app).with_events(tx);
+                    server.admission.drain_timeout = TIME;
+                    server.tcp(listener, std::future::pending()).await
+                })
+            } else {
+                let mut server = web::blocking::Server::new(app)
+                    .tcp(listener)
+                    .with_events(tx);
+                server.admission.drain_timeout = TIME;
+                server.serve().map(drop)
+            }
+        });
+        let mut peer = connect(addr);
+        peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        running.recv_timeout(TIME).unwrap();
+        // A listener that was shut down is none any more, and accepts nothing.
+        socket2::SockRef::from(&handle)
+            .shutdown(Shutdown::Both)
+            .unwrap();
+        let event = events.recv_timeout(TIME).unwrap();
+        assert!(
+            matches!(
+                event,
+                ListenerEvent::AcceptFailed {
+                    listener: 0,
+                    kind: ErrorKind::InvalidInput,
+                }
+            ),
+            "{event:?}"
+        );
+        assert!(!serving.is_finished());
+        finish.send(()).unwrap();
+        let ended = serving.join().unwrap().unwrap_err();
+        assert_eq!(ended.kind(), ErrorKind::InvalidInput);
     }
 }
 
@@ -1124,9 +1198,13 @@ fn writes(length: usize) -> [Vec<usize>; 2] {
     let wire = Memory::new(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
     let out = Arc::clone(&wire.out);
     let config = blocking::Config::default();
-    blocking::serve_connection(wire, config, EventSink::default(), |_| -> Decision {
-        Decision::Respond(ok().body(body.clone()))
-    })
+    blocking::serve_connection(
+        wire,
+        config,
+        blocking::ConnectionInfo::default(),
+        EventSink::default(),
+        |_| -> Decision { Decision::Respond(ok().body(body.clone())) },
+    )
     .unwrap();
     [web, sizes(&out)]
 }
@@ -1442,11 +1520,17 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                             body_timeout: budget,
                             ..blocking::Config::default()
                         };
-                        blocking::serve_connection(relay, config, events, |_| {
-                            Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| {
-                                body.map_or_else(|e| Response::new(e.status()), |_| ok())
-                            })
-                        })
+                        blocking::serve_connection(
+                            relay,
+                            config,
+                            blocking::ConnectionInfo::default(),
+                            events,
+                            |_| {
+                                Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| {
+                                    body.map_or_else(|e| Response::new(e.status()), |_| ok())
+                                })
+                            },
+                        )
                     }
                     Driver::Web => {
                         web::serve_connection(relay, &app, config, info, events).map(drop)

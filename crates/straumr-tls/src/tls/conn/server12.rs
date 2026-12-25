@@ -1050,7 +1050,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         let cr = hello.client_random;
         let sr = hello.server_random;
         let master = if self.ems_negotiated {
-            let sh = self.transcript.current_hash();
+            let sh = self.transcript.current_hash()?;
             extended_master_secret(suite.hash, &premaster, sh.as_slice())
         } else {
             master_secret(suite.hash, &premaster, &cr, &sr)
@@ -1115,7 +1115,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         // The transcript at this point covers CH..CKE (and CertVerify if
         // mTLS was negotiated); the client's verify_data is over exactly
         // that prefix.
-        let th = self.transcript.current_hash();
+        let th = self.transcript.current_hash()?;
         crate::tls::crypto::prf::verify_finished(
             suite.hash,
             master.bytes(),
@@ -1131,7 +1131,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
 
         // Compute and emit our Finished under the freshly installed crypter.
         let master = self.session.keyed()?.1;
-        let th2 = self.transcript.current_hash();
+        let th2 = self.transcript.current_hash()?;
         let verify_data = finished_verify_data(
             suite.hash,
             master.bytes(),

@@ -1180,7 +1180,7 @@ impl ClientConnection12 {
         let cr = hello.client_random;
         let sr = hello.server_random;
         let master = if self.ems_negotiated {
-            let session_hash = self.transcript.current_hash();
+            let session_hash = self.transcript.current_hash()?;
             extended_master_secret(suite.hash, &premaster, session_hash.as_slice())
         } else {
             master_secret(suite.hash, &premaster, &cr, &sr)
@@ -1215,7 +1215,7 @@ impl ClientConnection12 {
         self.rec.stage_read(server_crypter.into());
 
         // Compute and emit our Finished.
-        let th = self.transcript.current_hash();
+        let th = self.transcript.current_hash()?;
         let verify_data = finished_verify_data(
             suite.hash,
             master.bytes(),
@@ -1322,7 +1322,7 @@ impl ClientConnection12 {
         let suite = hello.suite;
 
         // The server authenticated the transcript through the client Finished.
-        let th = self.transcript.current_hash();
+        let th = self.transcript.current_hash()?;
         crate::tls::crypto::prf::verify_finished(
             suite.hash,
             master.bytes(),

@@ -106,6 +106,11 @@ impl PreparedMessage {
         Self::encode(Opcode::Binary, data, limits)
     }
 
+    // Without memory for it this aborts, like any other allocation of the
+    // caller's, and there is no fallible constructor. The encoding is the
+    // caller's own object, made outside of any connection from a message that
+    // the caller already holds, so no peer has a say in its size. The
+    // connection reserves its own queue fallibly when it accepts these frames.
     fn encode(opcode: Opcode, data: &[u8], limits: &Limits) -> Self {
         let fragments = Fragments::new(opcode, true, data, limits);
         // budget: caller: the caller's message with its exact frame overhead

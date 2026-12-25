@@ -78,3 +78,20 @@ changelog = [
 params.coding = { choices = ["gzip", "zstd"], default = "gzip", help = "what the client accepts" }
 params.body = { from = "data.fixtures.json", default = "roads", help = "the body: a MiB of made-up map data" }
 params.requests = { integer = "u64", min = 1, default = "5000", help = "requests in the window (2 to 3 ms each in calibration)" }
+
+[bench.ws-idle]
+script_file = "../benches/http/ws-idle.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+# A fixed observation, not a ranked wall: one iteration, and its record is
+# the result.
+iterations = 1
+description = "Linux WebSocket server memory, idle and keepalive CPU ticks and five broadcasts"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.connections = { integer = "u32", min = 1, max = 2550000, default = "10000", help = "loopback sockets per process, raise the descriptor limit first" }

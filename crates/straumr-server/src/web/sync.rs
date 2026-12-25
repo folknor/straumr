@@ -882,33 +882,104 @@ impl ContextInfo {
     /// [`stopping`](Self::stopping). For synchronous code only. Async code
     /// awaits `shutdown`.
     pub fn wait_stop(&self, timeout: Duration) -> bool {
-        // A caller can supply both kinds of stop signal. Waiting only
-        // on the blocking one would miss a change to the watch channel.
         #[cfg(feature = "tokio")]
-        let watch = self.shutdown.is_some();
-        #[cfg(not(feature = "tokio"))]
-        let watch = false;
-        if !watch && let Some(stop) = &self.stop {
+        if let Some(mut shutdown) = self.shutdown.clone() {
+            use std::{
+                sync::atomic::AtomicBool,
+                task::{Wake, Waker},
+            };
+
+            /// The thread sleeps on the blocking signal if there is one, so
+            /// that a change of either ends the wait.
+            struct Waiting {
+                thread: std::thread::Thread,
+                stop: Option<super::StopToken>,
+                woken: AtomicBool,
+            }
+            impl Wake for Waiting {
+                fn wake(self: Arc<Self>) {
+                    self.wake_by_ref();
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.woken.store(true, Ordering::Release);
+                    match &self.stop {
+                        Some(stop) => stop.nudge(),
+                        None => self.thread.unpark(),
+                    }
+                }
+            }
+
+            let clock = self.clocks.monotonic;
+            let end = Deadline::after(clock(), timeout);
+            let waiting = Arc::new(Waiting {
+                thread: std::thread::current(),
+                stop: self.stop.clone(),
+                woken: AtomicBool::new(false),
+            });
+            let waker = Waker::from(Arc::clone(&waiting));
+            let mut cx = Context::from_waker(&waker);
+            let mut stopped = std::pin::pin!(shutdown.wait_for(|flag| *flag));
+            loop {
+                let left = end.left(clock());
+                if left.is_zero() || self.stopping() {
+                    return self.stopping();
+                }
+                waiting.woken.store(false, Ordering::Release);
+                // What it gives has the channel locked, so it goes at once.
+                let change = stopped.as_mut().poll(&mut cx);
+                match change.map(|seen| seen.is_ok()) {
+                    Poll::Ready(true) => return true,
+                    // A closed sender leaves the blocking signal in charge.
+                    Poll::Ready(false) => break,
+                    Poll::Pending => {}
+                }
+                match &self.stop {
+                    Some(stop) => stop.wait_or(left, &waiting.woken),
+                    None => std::thread::park_timeout(left.min(crate::time::MAX_WAIT)),
+                }
+            }
+            return self.wait_blocking(end);
+        }
+        if let Some(stop) = &self.stop {
             return stop.wait(timeout);
         }
         let clock = self.clocks.monotonic;
-        let end = Deadline::after(clock(), timeout);
-        while !self.stopping() {
-            let left = end.left(clock());
-            if left.is_zero() {
-                return false;
-            }
-            let step = left.min(Duration::from_millis(50));
-            if let Some(stop) = &self.stop {
-                if stop.wait(step) {
-                    return true;
-                }
-            } else {
-                std::thread::sleep(step);
-            }
-        }
-        true
+        self.wait_blocking(Deadline::after(clock(), timeout))
     }
+
+    fn wait_blocking(&self, end: Deadline) -> bool {
+        let clock = self.clocks.monotonic;
+        if let Some(stop) = &self.stop {
+            return stop.wait(end.left(clock()));
+        }
+        loop {
+            let left = end.left(clock()).min(crate::time::MAX_WAIT);
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left);
+        }
+        false
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+#[test]
+fn watch_wakes_a_synchronous_wait_without_a_runtime() {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let info = ContextInfo {
+        shutdown: Some(rx),
+        ..ContextInfo::default()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            tx.send_replace(true);
+        });
+        assert!(info.wait_stop(Duration::from_secs(5)));
+    });
+    tx.send_replace(false);
+    drop(tx);
+    assert!(!info.wait_stop(Duration::from_millis(1)));
 }
 
 #[cfg(all(test, feature = "tokio"))]
@@ -927,6 +998,37 @@ fn web_driver_wait_stop_observes_both_signals() {
     tx.send_replace(false);
     stop.shutdown();
     assert!(info.stopping() && info.wait_stop(Duration::ZERO));
+}
+
+/// With both signals the thread sleeps until one of them changes.
+#[cfg(all(test, feature = "tokio"))]
+#[test]
+fn either_signal_ends_a_wait_for_both() {
+    const LONG: Duration = Duration::from_secs(60);
+    for by_channel in [true, false] {
+        let stop = crate::blocking::ShutdownHandle::detached();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let info = ContextInfo {
+            stop: Some(super::StopToken::new(stop.clone())),
+            shutdown: Some(rx),
+            ..ContextInfo::default()
+        };
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                // One that stops nothing, first.
+                tx.send_replace(false);
+                if by_channel {
+                    tx.send_replace(true);
+                } else {
+                    stop.shutdown();
+                }
+            });
+            assert!(info.wait_stop(LONG));
+        });
+        assert!(start.elapsed() < LONG);
+    }
 }
 
 /// The worker's side of a pipe. One block at most is on its way to the reader:

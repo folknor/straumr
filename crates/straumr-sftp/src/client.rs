@@ -47,7 +47,7 @@ type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
 pub(crate) struct Client<T> {
     pub(crate) entropy: Box<Entropy>,
     session: Session,
-    transport: T,
+    pub(crate) transport: T,
     options: SessionOptions,
     limits: Limits,
     dropped_files: Arc<Mutex<Vec<Handle>>>,
@@ -148,6 +148,7 @@ impl<T: Transport> Client<T> {
             }
             Err(Error::TimedOut { failure, .. }) => Err(Error::TimedOut {
                 limit: Timeout::Connect,
+                duration: Some(client.options.connect_timeout.get()),
                 failure,
             }),
             // After the server has spoken SFTP, its messages can no longer be
@@ -341,8 +342,13 @@ impl<T: Transport> Client<T> {
             }
             // The time is up. What it has said already counts.
             Error::TimedOut { limit, .. } => {
+                let duration = (limit == Timeout::Idle).then(|| self.options.idle_timeout.get());
                 let failure = self.transport.known_failure();
-                self.end = Some(Error::TimedOut { limit, failure });
+                self.end = Some(Error::TimedOut {
+                    limit,
+                    duration,
+                    failure,
+                });
             }
             error => {
                 self.transport.abort();
@@ -1403,6 +1409,7 @@ const NO_HANDLE: Error = Error::Internal(crate::InternalFault::MissingHandle);
 fn timed_out(limit: Timeout) -> Error {
     Error::TimedOut {
         limit,
+        duration: None,
         failure: Failure::default(),
     }
 }

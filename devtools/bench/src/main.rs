@@ -18,6 +18,7 @@ mod fixtures;
 mod http;
 mod pki;
 mod sftp;
+mod ws;
 
 use common::{Args, Markers, Outcome, Report};
 use std::process::ExitCode;
@@ -25,7 +26,14 @@ use std::process::ExitCode;
 /// One family's dispatch: `None` when it does not own `name`.
 type Family = fn(&str, &mut Args, &mut Report, &Markers) -> Option<Outcome>;
 
-const FAMILIES: &[Family] = &[crypto::run, pki::run, http::run, sftp::run, fixtures::run];
+const FAMILIES: &[Family] = &[
+    crypto::run,
+    pki::run,
+    http::run,
+    ws::run,
+    sftp::run,
+    fixtures::run,
+];
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();

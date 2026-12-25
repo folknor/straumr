@@ -276,7 +276,8 @@ Windows (WinHTTP) and macOS (CFNetwork) fetch and run system PAC scripts and
 `Resolver::pac_url` natively. On other platforms, enable the `pac` feature,
 which embeds the Boa JavaScript engine. **The dependency on Boa is probably
 temporary.** Without `pac` on those platforms, a configured PAC script fails
-with `Error::MissingEngine`, and WPAD discovery counts as having found nothing.
+with `Error::MissingEngine`, and WPAD discovery counts as having found nothing,
+which `straumr-diagnostics` reports as `ProxyDiscoveryEngineMissing`.
 
 A script given as text (`Resolver::pac_script`, `PacSource::Text`) is run by
 CFNetwork on macOS, also with the `pac` feature on. On every other platform,
@@ -329,6 +330,11 @@ execution limits, such as the loop count during loading, produce
   proxies and then direct; `PacFailure::Error` forbids fallback. For
   `Resolver::pac_url`, unreachable is always an error. Script errors, unusable
   answers, timeouts, and TLS failures never fall back.
+  For a named system PAC URL, Boa and CFNetwork treat HTTP 404 as an error.
+  WinHTTP can report the same response as download failure 12167, with no
+  HTTP status. Windows then treats the script as unreachable, so a mistyped
+  path can lead to a direct connection. Choose `PacFailure::Error` to prevent
+  that fallback.
 - **macOS error classification**: CFNetwork permits fallback only for specific
   reachability error codes (`NSURLErrorDomain` / `kCFErrorDomainCFNetwork`
   codes `-1003`, `-1004`, `-1005`, `-1006`, `-1009`, and CFNetwork host lookup
@@ -465,10 +471,15 @@ proxy from the down list.
   - Only on an unreachable failure while dialing or during proxy TLS before the
     handshake completes.
   - **Not** marked down for `DialError::NoRoute` (local host has no route),
-    when a dial timed out before trying all addresses, when a shorter caller
-    deadline (`TimeLimit::Caller`) expired rather than the connector's own
-    timeout (`TimeLimit::Connector`), or after TCP already connected to a
-    non-TLS proxy.
+    when a dial timed out before trying all addresses, or after TCP already
+    connected to a non-TLS proxy.
+  - A silent proxy is marked down when its share of the connector's own timeout
+    (`TimeLimit::Connector`) has run out. Under a shorter deadline of the caller
+    (`TimeLimit::Caller`), such as an HTTP connect timeout of 5 seconds, it is
+    marked down if at least 1.5 seconds were left when the connector began to
+    wait for it, and for the last of its addresses if it has several. A deadline
+    that was nearly over by then, after a wait for a place in the pool for
+    instance, says nothing about the proxy.
 - **SOCKS local-DNS retries**: for `socks4://` and `socks5://` (which resolve
   the origin locally), up to `with_socks_addresses` (default 4) origin
   addresses are tried. On SOCKS 5, origin-unreachable replies

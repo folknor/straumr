@@ -52,6 +52,12 @@ pub struct ServerHandshake {
     protocols: Range<usize>,
 }
 
+impl Drop for ServerHandshake {
+    fn drop(&mut self) {
+        crate::conn::memory::wipe_vec(&mut core::mem::take(&mut self.buf).into_bytes());
+    }
+}
+
 /// Shows how long the target is and how many subprotocols were offered. Either
 /// can carry a token, the latter from a browser that has no other way.
 impl fmt::Debug for ServerHandshake {

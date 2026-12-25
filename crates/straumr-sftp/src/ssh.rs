@@ -196,6 +196,7 @@ pub struct SshCommand {
 #[derive(Clone)]
 struct CommandTemplate {
     program: OsString,
+    default_program: bool,
     args: Vec<OsString>,
     environment: Environment,
     overrides: Vec<(OsString, OsString)>,
@@ -251,6 +252,7 @@ impl SshCommand {
             None => "none".to_owned(),
         };
         SshLaunch {
+            default_program: self.template.default_program,
             command: self.render(Some(&marks)),
             login,
         }
@@ -259,6 +261,7 @@ impl SshCommand {
 
 pub(crate) struct SshLaunch {
     pub(crate) command: Command,
+    pub(crate) default_program: bool,
     /// Reads what the command says, if it can be made to mark it.
     pub(crate) login: Option<Login>,
 }
@@ -325,8 +328,8 @@ impl SshConfig {
         self
     }
 
-    /// The `ssh` program to run. By default `/usr/bin/ssh` if it can be run, or
-    /// else the first in `PATH`.
+    /// The `ssh` program to run. On Unix an executable `/usr/bin/ssh` takes
+    /// precedence. Otherwise the default is the bare name `ssh`.
     ///
     /// With a shell script here, a password or passphrase needs
     /// [`SshConfig::askpass`]: shells do not pass on the variable that carries
@@ -360,10 +363,14 @@ impl SshConfig {
 
     /// Add `-o name=value`.
     ///
-    /// This cannot replace an option this type sets, since `ssh` keeps the
-    /// first value it sees. It can add to one that takes several, such as
-    /// `IdentityFile`. The connect methods set `LogVerbose` too. A command
-    /// from [`SshCommand::into_command`] leaves it to you. Options can run commands, which see the secret of the
+    /// Options fixed by this configuration are rejected, including `ConnectTimeout`
+    /// and `LogVerbose`. Additional `IdentityFile` entries are allowed.
+    ///
+    /// Which names there are depends on the installed `ssh`. One that it does not know
+    /// passes [`SshConfig::validate`] and fails the first connect with
+    /// [`Error::Connect`] and the message of `ssh`, before anything is sent.
+    ///
+    /// Options can run commands, which see the secret of the
     /// built-in askpass, so they must not come from an untrusted source.
     /// `SendEnv`, which could send that secret to the server, and `Include` are
     /// refused together with it. A `ProxyCommand` that does not end when its
@@ -373,12 +380,18 @@ impl SshConfig {
         self
     }
 
-    /// Resolve local settings once for subsequent connections.
+    /// Resolve local settings once for subsequent connections. Nothing is run for it, so
+    /// the names given to [`SshConfig::option`] are not compared with those that `ssh` knows.
     pub fn validate(&self) -> Result<ValidatedSshConfig> {
+        // `ssh -G` would tell, but reads the configuration files like a connect does, and
+        // runs every `Match exec` in them. Asked only where there are no such files, the
+        // same mistake would be found here or there depending on a setting that has nothing
+        // to do with it, at the price of a process and a time limit for it.
         let mut config = self.clone();
         let program = config.ssh_program();
         config.program = Some(resolve_program(&program)?);
         let mut command = config.template()?;
+        command.default_program = self.program.is_none();
         if matches!(command.environment, Environment::Inherit) {
             command.environment = Environment::Snapshot(std::env::vars_os().collect());
         }
@@ -411,17 +424,23 @@ impl SshConfig {
         // Options in front win, so these hold against everything after them. That
         // goes for `-p` and `-l` too, which an earlier `-o Port` or `-o User`
         // would silently replace.
+        let mut fixed = vec!["ConnectTimeout", "LogVerbose"];
         if let Some(port) = self.port {
+            fixed.push("Port");
             if port == 0 {
                 return Err(Error::config(Setting::Port, SettingFault::OutOfRange));
             }
             args.extend([OsString::from("-p"), OsString::from(port.to_string())]);
         }
         if let Some(user) = &self.user {
+            fixed.push("User");
             check_user(user)?;
             args.extend(["-l", user].map(OsString::from));
         }
-        let mut set = |name: &str, value: &str| {
+        let mut set = |name: &'static str, value: &str| {
+            if name != "IdentityFile" {
+                fixed.push(name);
+            }
             args.extend([
                 OsString::from("-o"),
                 OsString::from(format!("{name}={value}")),
@@ -519,7 +538,16 @@ impl SshConfig {
                     SettingFault::LineBreakOrNul,
                 ));
             }
-            set(name, value);
+            if fixed.iter().any(|key| name.eq_ignore_ascii_case(key)) {
+                return Err(Error::config(
+                    Setting::OptionName(index),
+                    SettingFault::AlreadySet,
+                ));
+            }
+            args.extend([
+                OsString::from("-o"),
+                OsString::from(format!("{name}={value}")),
+            ]);
         }
 
         args.extend(["-s", "--", &self.host, "sftp"].map(OsString::from));
@@ -527,6 +555,7 @@ impl SshConfig {
         self.set_askpass(&mut overrides, secret, &prompts, isolated)?;
         Ok(CommandTemplate {
             program: self.ssh_program().into_os_string(),
+            default_program: self.program.is_none(),
             args,
             environment: if isolated {
                 Environment::Isolated(self.isolated_environment())
@@ -542,12 +571,15 @@ impl SshConfig {
         match &self.program {
             Some(path) => path.clone(),
             None => {
-                let usual = PathBuf::from("/usr/bin/ssh");
-                if executable(&usual, Setting::Program).is_ok() {
-                    usual
-                } else {
-                    PathBuf::from("ssh")
+                // A Unix root without a drive is relative to the current drive on Windows.
+                #[cfg(unix)]
+                {
+                    let usual = PathBuf::from("/usr/bin/ssh");
+                    if executable(&usual, Setting::Program).is_ok() {
+                        return usual;
+                    }
                 }
+                PathBuf::from("ssh")
             }
         }
     }
@@ -1118,7 +1150,6 @@ mod tests {
             let launch = SshConfig::new("example.invalid")
                 .program(program)
                 .host_key_policy(policy)
-                .option("LogVerbose", "*")
                 .command(timeout)
                 .unwrap()
                 .launch();
@@ -1132,24 +1163,30 @@ mod tests {
         }
     }
 
-    /// `ssh` keeps the first port and the first user it is given, whether by `-p`
-    /// and `-l` or by `-o`.
+    #[cfg(windows)]
     #[test]
-    fn an_extra_option_replaces_neither_the_port_nor_the_user() {
-        let command = SshConfig::new("example.invalid")
-            .port(2222)
-            .user("alice")
-            .option("Port", "22")
-            .option("User", "mallory")
-            .command(SessionTimeout::new(Duration::from_secs(1)).unwrap())
-            .unwrap()
-            .into_command();
-        let args: Vec<_> = command.get_args().collect();
-        let at = |wanted: &str| args.iter().position(|arg| *arg == wanted).unwrap();
-        assert!(at("-p") < at("Port=22"));
-        assert!(at("-l") < at("User=mallory"));
-        assert_eq!(args[at("-p") + 1], "2222");
-        assert_eq!(args[at("-l") + 1], "alice");
+    fn default_search_has_no_drive_relative_prefix() {
+        assert_eq!(SshConfig::new("h").ssh_program(), Path::new("ssh"));
+    }
+
+    #[test]
+    fn fixed_options_are_rejected_case_insensitively() {
+        let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
+        for name in ["port", "USER", "BatchMode", "ConnectTimeout", "LogVerbose"] {
+            let error = SshConfig::new("example.invalid")
+                .port(2222)
+                .user("alice")
+                .option(name, "ignored")
+                .command(timeout)
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidConfig(e)
+                if e.fault() == SettingFault::AlreadySet));
+        }
+        SshConfig::new("h")
+            .option("IdentityFile", "first")
+            .option("IdentityFile", "second")
+            .command(timeout)
+            .unwrap();
     }
 
     #[test]

@@ -150,8 +150,8 @@ default_package = "straumr-server"
 [bin]
 debug = true
 
-# docs/lints.md says what each of the conventions below holds and why. All of
-# them read text only and cost the check well under a second.
+# Keep each text convention's rationale and diagnostic beside its pattern.
+# docs/lints.md covers exceptions and the limits of matching text.
 
 # Source line numbers drift the moment the file is edited. Cite the file and
 # the symbol instead.
@@ -315,6 +315,15 @@ region = "code"
 multiline = true
 test_code = "skip"
 message = "add the identifier to crate::x509::oid and use its name"
+
+# Not adopted: a rule against `map_err(|_|` in the readers of keys and certificates of
+# straumr-tls, with a marker for the deliberate ones. Most of what it finds is right. A
+# length or a text that does not convert says no more than the error in its place, and an
+# encrypted key must not tell a wrong password from damaged data. The rest mostly turns a
+# DER error into the `Malformed` or `BadEncoding` of an error type that has no place for
+# it, so today those sites would get the marker too, and it would say nothing. Give the
+# types a cause first. A module that is done can then turn on `clippy::map_err_ignore`,
+# which knows a dropped error from text.
 
 # A plain store and `black_box` promise nothing, so secrets are wiped with
 # volatile stores. The one exception is measured: `wipe_block` in
@@ -657,6 +666,17 @@ require_live_paths = true
 paths = ["crates/**/*.rs"]
 exclude = ["crates/straumr-test-support/src/lib.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-ws/tests/support/test_env.rs"]
 message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
+
+# CI lists what a run has skipped, and goes by how such a line begins. One helper writes
+# it to where libtest does not swallow it.
+[[textlint]]
+name = "test-skip-owner"
+pattern = 'SKIPPED:'
+require_live_paths = true
+paths = ["crates/**/*.rs", "devtools/**/*.rs"]
+exclude = ["crates/straumr-test-support/src/lib.rs"]
+region = "string"
+message = "report it with straumr_test_support::skipped"
 
 [[textlint]]
 name = "diagnostic-facade-owner"

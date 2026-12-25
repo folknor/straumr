@@ -294,7 +294,7 @@ impl Connection {
         let is_due = |at, after| due(at, after).is_some_and(|d| d <= now);
         if is_due(clock.last_rx, clock.idle) {
             clock.start_ending(elapsed);
-            straumr_diagnostics::report!(straumr_diagnostics::Event::WsIdleTimeout);
+            crate::report_engine(straumr_diagnostics::Event::WsIdleTimeout);
             return Err(writer.fail(WsError::IdleTimeout));
         }
         if progress_overdue(clock, reader, now) {

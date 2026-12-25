@@ -13,8 +13,6 @@ pub enum PssSalt {
     Digest,
     /// Require exactly this many octets.
     Exact(usize),
-    /// Recover the salt from a valid encoding.
-    Any,
 }
 
 /// A hash and mask pair (Mgf1Scheme or ShakeScheme) and a salt policy.
@@ -32,12 +30,11 @@ impl<S: PssHasher> PssSpec<S> {
         }
     }
 
-    /// The required length, or None to recover it during verification.
-    pub const fn salt_len(&self) -> Option<usize> {
+    /// The required salt length in octets.
+    pub const fn salt_len(&self) -> usize {
         match self.salt {
-            PssSalt::Digest => Some(S::H_LEN),
-            PssSalt::Exact(len) => Some(len),
-            PssSalt::Any => None,
+            PssSalt::Digest => S::H_LEN,
+            PssSalt::Exact(len) => len,
         }
     }
 
@@ -79,7 +76,7 @@ impl<S: PssHasher> PssSpec<S> {
         rng: &mut R,
         blind: impl FnOnce(&mut R) -> Result<Zeroizing<[u8; 16]>, Error>,
     ) -> Result<Vec<u8>, Error> {
-        let len = self.salt_len().ok_or(Error::InvalidSaltPolicy)?;
+        let len = self.salt_len();
         let mut out = vec![0; key.public.k];
         emsa::sign_pss_scheme::<S, _, _>(key, msg, len, rng, blind, &mut out)?;
         Ok(out)
@@ -88,7 +85,18 @@ impl<S: PssHasher> PssSpec<S> {
     /// Verify the message with the configured hash, mask and salt policy.
     pub fn verify(&self, key: &BoxedRsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
         let (mut em, mut db) = (vec![0; key.k], vec![0; key.k]);
-        emsa::verify_pss_scheme::<S, _>(key, msg, sig, self.salt_len(), &mut em, &mut db)
+        emsa::verify_pss_scheme::<S, _>(key, msg, sig, Some(self.salt_len()), &mut em, &mut db)
+    }
+
+    /// Verify while recovering the salt length from the encoding.
+    ///
+    /// ```compile_fail,E0599
+    /// use straumr_tls::{hash::Sha256, rsa::*};
+    /// let _ = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any);
+    /// ```
+    pub fn verify_any_salt(key: &BoxedRsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+        let (mut em, mut db) = (vec![0; key.k], vec![0; key.k]);
+        emsa::verify_pss_scheme::<S, _>(key, msg, sig, None, &mut em, &mut db)
     }
 }
 
@@ -121,9 +129,7 @@ mod tests {
         PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(32))
             .verify(&pk, b"m", &sig)
             .unwrap();
-        PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Any)
-            .verify(&pk, b"m", &sig)
-            .unwrap();
+        PssSpec::<ShakeScheme<Shake128>>::verify_any_salt(&pk, b"m", &sig).unwrap();
         assert_eq!(
             PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(&pk, b"other", &sig),
             Err(Error::Verification)
@@ -133,7 +139,7 @@ mod tests {
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Any).verify(&pk, b"m", &sig),
+            PssSpec::<ShakeScheme<Shake256>>::verify_any_salt(&pk, b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(
@@ -147,7 +153,7 @@ mod tests {
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<Mgf1Scheme<crate::hash::Sha3_256>>::new(PssSalt::Any).verify(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<crate::hash::Sha3_256>>::verify_any_salt(&pk, b"m", &sig),
             Err(Error::Verification)
         );
 
@@ -160,9 +166,7 @@ mod tests {
         PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Exact(64))
             .verify(&pk, b"m", &sig)
             .unwrap();
-        PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Any)
-            .verify(&pk, b"m", &sig)
-            .unwrap();
+        PssSpec::<ShakeScheme<Shake256>>::verify_any_salt(&pk, b"m", &sig).unwrap();
         assert_eq!(
             PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
             Err(Error::Verification)
@@ -180,9 +184,7 @@ mod tests {
             PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(slen))
                 .verify(&pk, b"m", &sig)
                 .unwrap();
-            PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Any)
-                .verify(&pk, b"m", &sig)
-                .unwrap();
+            PssSpec::<ShakeScheme<Shake128>>::verify_any_salt(&pk, b"m", &sig).unwrap();
             assert_eq!(
                 PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(slen + 1))
                     .verify(&pk, b"m", &sig),
@@ -234,12 +236,8 @@ mod tests {
         PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Exact(20))
             .verify(&pk, b"m", &a)
             .unwrap();
-        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any)
-            .verify(&pk, b"m", &a)
-            .unwrap();
-        PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Any)
-            .verify(&pk, b"m", &a)
-            .unwrap();
+        PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(&pk, b"m", &a).unwrap();
+        PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(&pk, b"m", &a).unwrap();
         let std = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"m", &mut drbg())
             .unwrap();
@@ -268,9 +266,7 @@ mod tests {
         PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Exact(32))
             .verify(&pk, b"m", &sig)
             .unwrap();
-        PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Any)
-            .verify(&pk, b"m", &sig)
-            .unwrap();
+        PssSpec::<Mgf1Scheme<Sha256, Sha1>>::verify_any_salt(&pk, b"m", &sig).unwrap();
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest).verify(&pk, b"other", &sig),
             Err(Error::Verification)
@@ -292,7 +288,7 @@ mod tests {
             Err(Error::Verification)
         );
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Any).verify(&pk, b"m", &sig),
+            PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(&pk, b"m", &sig),
             Err(Error::Verification)
         );
         // The salt length still follows the message hash `D`, not `M`.
@@ -361,9 +357,7 @@ mod tests {
                 .sign(&key, b"m", &mut r)
                 .unwrap();
             // Auto-recovery accepts any salt length.
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any)
-                .verify(&pk, b"m", &sig)
-                .unwrap();
+            PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(&pk, b"m", &sig).unwrap();
             // Exact-length verify accepts only the matching length.
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen))
                 .verify(&pk, b"m", &sig)
@@ -407,19 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn salt_recovery_cannot_sign() {
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"pss-verify-only", b"nonce", &[]);
-        assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any).sign(
-                &rsa_test_key_a(),
-                b"message",
-                &mut rng
-            ),
-            Err(Error::InvalidSaltPolicy)
-        );
-    }
-
-    #[test]
     fn strict_verify_rejects_nonstandard_salt() {
         // A signature made with sLen != hLen must be rejected by the strict
         // digest-length profile used in TLS 1.3, but
@@ -435,9 +416,7 @@ mod tests {
             Err(Error::Verification),
             "strict verify must reject sLen=16 (!= 32)"
         );
-        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any)
-            .verify(&pk, b"m", &sig)
-            .unwrap();
+        PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(&pk, b"m", &sig).unwrap();
 
         // Conversely, the strict default still accepts a default (sLen=hLen)
         // signature, and any_salt agrees.
@@ -447,8 +426,6 @@ mod tests {
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .verify(&pk, b"m", &sig_std)
             .unwrap();
-        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any)
-            .verify(&pk, b"m", &sig_std)
-            .unwrap();
+        PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(&pk, b"m", &sig_std).unwrap();
     }
 }

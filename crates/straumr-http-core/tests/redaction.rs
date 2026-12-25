@@ -375,7 +375,7 @@ fn structure_names_and_lengths_are_shown() {
     let request = Request::get("/q").header("host", "a").body(&b"abc"[..]);
     assert_eq!(
         format!("{request:?}"),
-        r#"Request { method: GET, target: <2 bytes>, fields: [("host", <1 bytes>)], body: <3 bytes>, error: None }"#
+        r#"Request { method: GET, target: <2 bytes>, fields: [("host", <1 bytes>)], body: <3 bytes>, error: None, rejected_field: None }"#
     );
     assert_eq!(
         format!("{:?}", HeaderField::sensitive(b":path", b"/q")),

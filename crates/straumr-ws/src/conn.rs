@@ -2,7 +2,7 @@
 //! handshake, and the output queue.
 
 mod lifecycle;
-mod memory;
+pub(crate) mod memory;
 mod recv;
 mod send;
 mod timers;
@@ -116,6 +116,7 @@ impl Event<'_> {
     /// [`NeedInput`](Event::NeedInput) and [`Closed`](Event::Closed).
     /// Also returns `None` for a manually constructed Ping or Pong over
     /// 125 bytes. The parser rejects those before emitting an event.
+    /// A data copy also returns `None` when the allocation fails.
     ///
     /// # Examples
     ///
@@ -130,11 +131,16 @@ impl Event<'_> {
     /// ```
     #[must_use]
     pub fn to_message(&self) -> Option<Message> {
-        // budget: max_message: a copy of a delivered message, or of a
-        // control payload (125 bytes).
+        let copy = |data: &[u8]| {
+            // budget: max_message: validated data, or caller for a hand-built event
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(data.len()).ok()?;
+            bytes.extend_from_slice(data);
+            Some(bytes)
+        };
         Some(match self {
-            Event::Text(text) => Message::Text((*text).into()),
-            Event::Binary(data) => Message::Binary(data.to_vec()),
+            Event::Text(text) => Message::Text(String::from_utf8(copy(text.as_bytes())?).ok()?),
+            Event::Binary(data) => Message::Binary(copy(data)?),
             Event::Ping(data) => Message::Ping(ControlPayload::new(data).ok()?),
             Event::Pong(data) => Message::Pong(ControlPayload::new(data).ok()?),
             Event::Close(frame) => owned_close(*frame),

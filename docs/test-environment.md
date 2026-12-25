@@ -32,13 +32,19 @@ directories and sockets need up to about 50 of them, whatever the test is called
 
 | Variable | Owner | Meaning |
 |---|---|---|
-| `STRAUMR_TEST_ROOT` | Test support fixtures resolver | Nonempty TLS crate directory containing `testdata/wycheproof`. Defaults to the TLS manifest directory. |
-| `STRAUMR_TEST_CPU` | TLS CPU probes | Capability level for unit tests and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host. A name from the level table in `crates/straumr-tls/src/cpu/levels.rs` allows only that level's features, on the host or not: `portable` has none, `westmere` AES, carry-less multiplies and SSE4.2, `sandybridge` adds AVX, `haswell` adds AVX2, FMA, F16C and BMI1/2, `alderlake` adds SHA, VAES and VPCLMULQDQ. Outside x86-64 these five masks all select the portable paths. Other values fail. Other builds ignore it. Unit tests also walk all the levels by themselves. |
-| `STRAUMR_EXPECT_XMM` | TLS CPU probes | Any value enables the XMM dispatch assertion in the TLS GCM unit test. |
-| `STRAUMR_NATIVE_BUILD` | TLS CPU probes | Any value declares the test build native, so the baseline-CPU unit test accepts target features beyond Sandy Bridge (AVX2, BMI, SHA, AVX-512 and the others it lists). The full gate sets it because the owner's cargo config builds with `-Ctarget-cpu=native`; leave it unset for builds that ship. |
+| `STRAUMR_TEST_ROOT` | Test support fixtures resolver | Nonempty TLS crate directory containing `testdata/wycheproof` and `testdata/mldsa`. Defaults to the TLS manifest directory. |
+| `STRAUMR_LIMBO_JSON` | Test support | Required path to the external x509-limbo JSON corpus for `compare_limbo`. |
+| `STRAUMR_SURVEY_HOSTS` | Test support | Required path to the server list for the ignored public internet surveys. |
+| `STRAUMR_SURVEY_GROUPS` | Test support | Comma-separated UTF-8 group names for the custom survey. Unset uses the public policy. |
+| `STRAUMR_TEST_CPU` | TLS CPU probes | Capability level for unit tests and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host. Use a name from `LEVELS` in `crates/straumr-tls/src/cpu/levels.rs` to cap detected features. Unknown names fail. The shared `crypto_mask` in `brokkr.d/benches-crypto.toml` offers a subset across architectures. Its `none` unsets the variable. Outside x86-64 its x86 masks select portable paths. Other builds ignore it. Unit tests also walk all the levels by themselves. |
+| `STRAUMR_EXPECT_XMM` | TLS CPU probes | Only `1` enables the XMM dispatch assertion in the TLS GCM unit test. |
+| `STRAUMR_NATIVE_BUILD` | TLS CPU probes | Only `1` declares the test build native, so the baseline-CPU unit test accepts target features beyond Sandy Bridge (AVX2, BMI, SHA, AVX-512 and the others it lists). The full gate sets it because the owner's cargo config builds with `-Ctarget-cpu=native`; leave it unset for builds that ship. |
 | `STRAUMR_WS_MODEL_SEEDS` | WebSocket test environment | Number of async model seeds, default 3000. |
 | `STRAUMR_WS_SOAK_PAIRS` | WebSocket test environment | Number of pairs in the ignored soak, default 10000. |
 | `STRAUMR_WS_SOAK_SECS` | WebSocket test environment | Duration of the ignored soak in seconds, default 60. |
+
+On x86-64 leave the two CPU flags unset or set them to `1`. Any other value
+(including empty or `0`) fails the corresponding test.
 
 ## TLS comparisons
 
@@ -49,7 +55,7 @@ and runs mutated chains. It also connects to public hosts, so it needs the Inter
 [limbo.json](https://raw.githubusercontent.com/C2SP/x509-limbo/5a527272010712a5f27ba70eaacb3cc3e72f30cd/limbo.json)
 to a place outside the source tree. Its SHA-256 is
 `5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540`. Then run
-`LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo`. The test checks
+`STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo`. The test checks
 every outcome. `crates/straumr-tls/tests/limbo-policy.txt` has each divergence by ID,
 direction and reason. A new difference fails the comparison, so does one that is gone, and
 so does a change in which of the corpus's roots and CRLs a store refuses to load.

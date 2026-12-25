@@ -530,6 +530,10 @@ impl<S: Read + Write> WebSocket<S> {
     /// One read of the stream.
     fn take_in(&mut self, max: Option<usize>) -> ReadFeedback {
         let buf = self.driver.conn.read_buf();
+        if buf.is_empty() {
+            // Poll the engine for the pending allocation error before any I/O.
+            return ReadFeedback::Bytes(0);
+        }
         let size = max.map_or(buf.len(), |limit| limit.min(buf.len()));
         match self.stream.read(&mut buf[..size]) {
             Ok(0) => ReadFeedback::Eof,

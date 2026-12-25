@@ -35,7 +35,7 @@ struct Meta<'a> {
     mime: &'a str,
 }
 impl Meta<'_> {
-    fn plan(&self, h: &RequestHead<'_>) -> (Response, Option<ByteRange>) {
+    fn plan(&self, h: &RequestHead<'_>, now: SystemTime) -> (Response, Option<ByteRange>) {
         use straumr_http_core::HttpDate;
         let m = self
             .modified
@@ -52,7 +52,7 @@ impl Meta<'_> {
             r
         };
         let tag = EntityTag::parse(self.tag.as_bytes());
-        let (mut r, span) = match conditional::plan(h, tag, m, Some(self.len)) {
+        let (mut r, span) = match conditional::plan(h, tag, m, Some(self.len), now) {
             Plan::NotModified => return (response(crate::FinalStatus::NOT_MODIFIED), None),
             Plan::PreconditionFailed => {
                 return (response(crate::FinalStatus::PRECONDITION_FAILED), None);
@@ -116,7 +116,8 @@ pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
         encoding: asset.encoding,
         mime,
     };
-    let (r, span) = meta.plan(h);
+    // An asset has no modification time, so no date is compared with one.
+    let (r, span) = meta.plan(h, UNIX_EPOCH);
     match span {
         None => r.into(),
         Some(ByteRange { start: s, count: n }) => {
@@ -226,28 +227,121 @@ mod disk {
     #[cfg(windows)]
     use windows::open_child;
 
-    #[cfg(unix)]
+    // The hash has no key, or every restart would make every client download
+    // everything again. So whoever guesses all that is in it can check the
+    // guess, and no inode or device is in it: they are nobody's business, and
+    // some filesystems number them anew at each mount. Length and modification
+    // time alone would be the same for other bytes where a deployment sets all
+    // times to one, and an `index.html` keeps its length when a hash in it
+    // changes. The time of the last status change tells those apart, since
+    // nothing can set it. It differs between replicas, as the inode did. They
+    // share the tags of a release.
+    //
+    // The hasher can be another in another Rust release, which costs one
+    // download. Keep a separate namespace from hexadecimal release revisions.
     fn local_tag(meta: &Metadata, coding: &str) -> String {
-        use std::os::unix::fs::MetadataExt;
-        format!(
-            "W/\"{coding}-{}-{}-{}-{}-{}\"",
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.mtime(),
-            meta.mtime_nsec()
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        #[cfg(unix)]
+        let fields = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        };
+        #[cfg(windows)]
+        let fields = {
+            use std::os::windows::fs::MetadataExt;
+            (
+                meta.creation_time(),
+                meta.last_write_time(),
+                meta.file_size(),
+            )
+        };
+        let mut hasher = DefaultHasher::new();
+        fields.hash(&mut hasher);
+        format!("W/\"{coding}-local-{:016x}\"", hasher.finish())
+    }
+
+    #[derive(Debug)]
+    struct FileError {
+        tail_bytes: usize,
+        representation: ContentCoding,
+        source: io::Error,
+    }
+    impl std::fmt::Display for FileError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "could not serve a file (encoded tail {} bytes, representation {})",
+                self.tail_bytes,
+                self.representation.token()
+            )
+        }
+    }
+    impl std::error::Error for FileError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.source)
+        }
+    }
+    fn file_error(
+        tail_bytes: usize,
+        representation: ContentCoding,
+        source: io::Error,
+    ) -> io::Error {
+        io::Error::new(
+            source.kind(),
+            FileError {
+                tail_bytes,
+                representation,
+                source,
+            },
         )
     }
 
-    #[cfg(windows)]
-    fn local_tag(meta: &Metadata, coding: &str) -> String {
-        use std::os::windows::fs::MetadataExt;
-        format!(
-            "W/\"{coding}-{}-{}-{}\"",
-            meta.creation_time(),
-            meta.last_write_time(),
-            meta.file_size()
-        )
+    #[test]
+    fn file_failure_keeps_the_os_error_and_identifies_the_attempt() {
+        let error = file_error(17, ContentCoding::Gzip, io::Error::from_raw_os_error(13));
+        assert!(error.to_string().contains("17 bytes, representation gzip"));
+        let detail = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<FileError>()
+            .unwrap();
+        assert_eq!(detail.source.raw_os_error(), Some(13));
+    }
+
+    #[test]
+    fn local_tags_are_opaque_and_repeatable() {
+        let meta = std::fs::metadata(std::env::current_exe().unwrap()).unwrap();
+        let tag = local_tag(&meta, "identity");
+        assert_eq!(tag, local_tag(&meta, "identity"));
+        assert!(tag.starts_with("W/\"identity-local-"));
+        assert_eq!(tag.len(), "W/\"identity-local-0000000000000000\"".len());
+        assert_ne!(tag, local_tag(&meta, "gzip"));
+    }
+
+    /// As a deployment does that gives every file the same time.
+    #[cfg(unix)]
+    #[test]
+    fn other_bytes_of_the_same_length_and_time_have_another_tag() {
+        let root = straumr_test_support::Scratch::new("tag");
+        let path = root.path().join("index.html");
+        let publish = |data: &[u8]| {
+            std::fs::write(&path, data).unwrap();
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_modified(UNIX_EPOCH).unwrap();
+            let meta = file.metadata().unwrap();
+            assert_eq!(meta.modified().unwrap(), UNIX_EPOCH);
+            local_tag(&meta, "identity")
+        };
+        let first = publish(b"app-1.js");
+        // Longer than a tick of the clock that filesystems go by.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_ne!(publish(b"app-2.js"), first);
     }
 
     pub struct Directory {
@@ -255,6 +349,10 @@ mod disk {
         revision: Option<u64>,
     }
     impl Directory {
+        /// The entity tags are weak and come from the length and the times of a
+        /// file. They stay the same when the server restarts. A copy of the
+        /// files has others, on a replica for one: use [`Self::open_release`]
+        /// for tags that those share.
         pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
             let root = root.as_ref();
             #[cfg(unix)]
@@ -291,18 +389,23 @@ mod disk {
         /// have a colon, a slash, a backslash or a control character in them,
         /// the device names of Windows, and those of the form it gives its
         /// short ones, such as `REPORT~1.PDF`.
+        ///
+        /// `now` is the wall time of the driver, `(req.info.clocks.wall)()`, as for
+        /// [`conditional::plan`].
         pub fn serve(
             &self,
             h: &RequestHead<'_>,
             raw: crate::web::RawPath<'_>,
             mime: &str,
+            now: SystemTime,
         ) -> Reply {
-            match self.find(h, raw, mime) {
+            let mut representation = ContentCoding::Identity;
+            match self.find(h, raw, mime, now, &mut representation) {
                 Ok(reply) => reply,
                 Err(error) if missing(&error) => {
                     Response::new(crate::FinalStatus::NOT_FOUND).into()
                 }
-                Err(error) => error.into(),
+                Err(error) => file_error(raw.as_str().len(), representation, error).into(),
             }
         }
         fn find(
@@ -310,6 +413,8 @@ mod disk {
             h: &RequestHead<'_>,
             raw: crate::web::RawPath<'_>,
             mime: &str,
+            now: SystemTime,
+            representation: &mut ContentCoding,
         ) -> io::Result<Reply> {
             let mut parent = self.root.try_clone()?;
             let mut parts = raw.as_str().split('/');
@@ -347,6 +452,7 @@ mod disk {
                     ContentCoding::Gzip => ".gz",
                     ContentCoding::Identity => "",
                 };
+                *representation = enc;
                 let (candidate, m) = match open(ext) {
                     Ok(file) => file,
                     Err(error) if missing(&error) => continue,
@@ -384,10 +490,11 @@ mod disk {
                 encoding,
                 mime,
             }
-            .plan(h);
+            .plan(h, now);
             Ok(match span {
                 None => r.into(),
                 Some(ByteRange { start: s, count: n }) => {
+                    *representation = encoding;
                     file.seek(io::SeekFrom::Start(s))?;
                     Reply::reader(r, Some(n), file.take(n))
                 }

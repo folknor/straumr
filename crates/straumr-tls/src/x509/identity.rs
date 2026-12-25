@@ -1,7 +1,6 @@
 //! Application-facing certificate helpers.
 use super::{
-    CertSigner, Certificate, DistinguishedName, Error, GeneralName, KeyUsageBits, Validity,
-    extension, oid,
+    CertSigner, Certificate, DistinguishedName, Error, KeyUsageBits, Validity, extension, oid,
 };
 use crate::mldsa::{ParameterSet, PrivateKey};
 use crate::{
@@ -105,22 +104,12 @@ fn loopback_extensions(
     validity: &Validity,
     extra_names: &[&str],
 ) -> Result<Vec<super::Extension>, Error> {
-    use crate::ident::ReferenceName;
-    use core::net::IpAddr;
     if !validity.accepts(&validity.not_before) {
         return Err(Error::Expired);
     }
-    let mut names = vec![GeneralName::IpV4(Ipv4Addr::LOCALHOST.octets())];
-    for name in extra_names {
-        let san = match ReferenceName::parse(name).ok_or(Error::NameMismatch)? {
-            ReferenceName::Ip(IpAddr::V4(v)) => GeneralName::IpV4(v.octets()),
-            ReferenceName::Ip(IpAddr::V6(v)) => GeneralName::IpV6(v.octets()),
-            ReferenceName::Dns(dns) => GeneralName::Dns(dns.into()),
-        };
-        if !names.contains(&san) {
-            names.push(san);
-        }
-    }
+    let mut hosts = vec!["127.0.0.1"];
+    hosts.extend_from_slice(extra_names);
+    let names = super::cert::names_from_strings(&hosts, false)?;
     Ok(vec![
         extension::basic_constraints(false, None),
         extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE),

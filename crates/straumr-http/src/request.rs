@@ -162,7 +162,10 @@ pub fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
         return None;
     }
     use straumr_http_core::RetryAfter;
-    Some(match RetryAfter::parse(s)? {
+    let unix = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    Some(match RetryAfter::parse(s, unix)? {
         RetryAfter::DelaySeconds(delay) => Duration::from_secs(delay),
         RetryAfter::UnixSeconds(when) => std::time::UNIX_EPOCH
             .checked_add(Duration::from_secs(when))?

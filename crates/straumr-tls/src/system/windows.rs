@@ -97,7 +97,6 @@ pub(super) fn check(
         return Err(Error::InappropriateState.into());
     }
     let Some(name) = peer.server_name else {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
         return Err(Error::MissingServerName.into());
     };
     let chain = peer.chain.as_slice();

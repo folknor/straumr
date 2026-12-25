@@ -4,7 +4,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use super::parse::{parse_ca_status, parse_key_usage};
-use super::{CaStatus, Certificate, SubjectAltNames, parse_ipv4};
+use super::{CaStatus, Certificate, SubjectAltNames};
 use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
 use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 use crate::x509::{
@@ -13,18 +13,56 @@ use crate::x509::{
 };
 use crate::x509::{extension, oid};
 
-/// The names behind the `dns_names` of certificates and requests: an IPv4
-/// dotted-quad is an iPAddress, and any other string a dNSName. An IPv6 address
-/// is refused later as the dNSName it is not. It takes a
-/// [`GeneralName::IpV6`] from a caller who builds the extension.
-pub(in crate::x509) fn names_from_strings(names: &[&str]) -> Vec<GeneralName> {
-    names
-        .iter()
-        .map(|name| match parse_ipv4(name) {
-            Some(ip) => GeneralName::IpV4(ip),
-            None => GeneralName::Dns((*name).into()),
-        })
-        .collect()
+/// The names of a certificate or request from strings: addresses, and DNS names
+/// as [`ReferenceName`](crate::ident::ReferenceName) maps them. What is neither
+/// is [`Error::Malformed`]. Loopback identities accept only concrete hosts.
+/// Issuers and requests can additionally certify an entire leftmost wildcard
+/// label.
+pub(in crate::x509) fn names_from_strings(
+    names: &[&str],
+    allow_wildcards: bool,
+) -> Result<Vec<GeneralName>, Error> {
+    use crate::ident::ReferenceName;
+    use core::net::IpAddr;
+
+    let mut result = Vec::new();
+    for &host in names {
+        let wildcard = allow_wildcards && host.starts_with("*.");
+        let value = if wildcard { &host[2..] } else { host };
+        let san = match ReferenceName::parse(value).ok_or(Error::Malformed)? {
+            ReferenceName::Dns(dns) if wildcard => {
+                GeneralName::Dns(alloc::format!("*.{}", dns.as_str()))
+            }
+            ReferenceName::Dns(dns) => GeneralName::Dns(dns.into()),
+            ReferenceName::Ip(_) if wildcard => return Err(Error::Malformed),
+            ReferenceName::Ip(IpAddr::V4(ip)) => GeneralName::IpV4(ip.octets()),
+            ReferenceName::Ip(IpAddr::V6(ip)) => GeneralName::IpV6(ip.octets()),
+        };
+        if !result.contains(&san) {
+            result.push(san);
+        }
+    }
+    Ok(result)
+}
+
+#[test]
+fn normalized_certificate_names() {
+    let hosts = [
+        "BÜCHER.example.",
+        "xn--bcher-kva.example",
+        "::1",
+        "*.EXAMPLE.org.",
+    ];
+    assert_eq!(
+        names_from_strings(&hosts, true).unwrap(),
+        [
+            GeneralName::Dns("xn--bcher-kva.example".into()),
+            GeneralName::IpV6(core::net::Ipv6Addr::LOCALHOST.octets()),
+            GeneralName::Dns("*.example.org".into()),
+        ]
+    );
+    assert!(names_from_strings(&hosts, false).is_err());
+    assert!(names_from_strings(&["*.127.0.0.1"], true).is_err());
 }
 
 /// A critical basicConstraints and, if there are `names`, a non-critical
@@ -40,7 +78,7 @@ fn basic_extensions(is_ca: bool, names: &[GeneralName]) -> Vec<Extension> {
 /// [`basic_extensions`] for names given as strings.
 #[cfg(test)]
 pub(crate) fn legacy_extensions(is_ca: bool, sans: &[&str]) -> Vec<Extension> {
-    basic_extensions(is_ca, &names_from_strings(sans))
+    basic_extensions(is_ca, &names_from_strings(sans, true).unwrap())
 }
 
 /// Builds the DER `TBSCertificate` from pre-encoded issuer and subject names,
@@ -201,10 +239,8 @@ impl Certificate {
     }
 
     /// Like [`issue`](Self::issue) but adds a `subjectAltName` extension with
-    /// the given dNSName entries (the modern way to bind host names). An IPv4
-    /// address becomes an iPAddress entry. An IPv6 address is refused: make a
-    /// [`GeneralName::IpV6`] for it, with
-    /// [`issue_with_extensions`](Self::issue_with_extensions).
+    /// DNS names and IPv4 or IPv6 addresses. DNS names are normalized
+    /// to ASCII and may start with `*.`. Duplicate entries are omitted.
     #[allow(clippy::too_many_arguments)]
     pub fn issue_with_sans(
         issuer_key: &BoxedRsaPrivateKey,
@@ -290,7 +326,7 @@ impl Certificate {
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
         let subject = subject.to_name()?;
-        let exts = default_extensions(&subject, is_ca, &names_from_strings(dns_names));
+        let exts = default_extensions(&subject, is_ca, &names_from_strings(dns_names, true)?);
         Self::issue_under(
             signer,
             &issuer.to_name()?,
@@ -763,7 +799,8 @@ mod tests {
         };
         assert!(general("10.0.0.1").is_ok());
         assert!(general("*.host.example").is_ok());
-        assert!(general("::1").is_err());
+        assert!(general("::1").is_ok());
+        assert!(general("10.1").is_err());
     }
 
     /// Both ways to a signature refuse what no verifier would take, and what

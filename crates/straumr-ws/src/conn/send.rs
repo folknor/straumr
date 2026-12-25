@@ -103,7 +103,7 @@ impl OutputQueue {
         let before = self.out.len();
         for (header, piece) in fragments {
             if let Err(e) = self.raw_frame(header, piece) {
-                // A key refill failed. Keep the previous Pong replaceable
+                // A key refill or allocation failed. Keep the previous Pong replaceable
                 // and roll back every frame of this send.
                 self.out.truncate(before);
                 return Err(e);
@@ -120,7 +120,7 @@ impl OutputQueue {
 
     fn prepared(&mut self, frames: &[u8]) -> Result<(), WsError> {
         self.check_data_room(frames.len())?;
-        self.make_room(frames.len());
+        self.make_room(frames.len())?;
         // budget: max_output: `check_data_room` above
         self.out.extend_from_slice(frames);
         self.commit_data();
@@ -166,16 +166,15 @@ impl OutputQueue {
 
     fn raw_frame(&mut self, mut frame: FrameHeader, payload: &[u8]) -> Result<(), WsError> {
         frame.mask = self.next_mask()?;
-        self.append_frame(frame, payload);
-        Ok(())
+        self.append_frame(frame, payload)
     }
 
-    fn append_frame(&mut self, frame: FrameHeader, payload: &[u8]) {
+    fn append_frame(&mut self, frame: FrameHeader, payload: &[u8]) -> Result<(), WsError> {
         let len = payload.len();
         let mut header = [0u8; MAX_HEADER_LEN];
         let n = frame.encode_header_into(&mut header);
         // One capacity check for the whole frame, not one per append.
-        self.make_room(n + len);
+        self.make_room(n + len)?;
         // budget: max_output: every caller checked the frame against it,
         // plus `CONTROL_HEADROOM` for the automatic Pong and Close.
         self.out.extend_from_slice(header.get(..n).unwrap_or(&[]));
@@ -184,6 +183,7 @@ impl OutputQueue {
         if let (Some(k), Some(body)) = (frame.mask, self.out.get_mut(start..)) {
             apply_mask(body, k, 0);
         }
+        Ok(())
     }
 
     /// Makes room for `n` more output bytes, doubling as `Vec` does, through
@@ -191,7 +191,7 @@ impl OutputQueue {
     /// the next doubling would pass the budget (with the headroom and the
     /// bytes already written) it goes straight there, so the old buffer,
     /// held until it is copied and zeroed, is at most half of it.
-    fn make_room(&mut self, n: usize) {
+    fn make_room(&mut self, n: usize) -> Result<(), WsError> {
         if self.out.capacity() - self.out.len() < n {
             let wanted = self.out.len().saturating_add(n);
             let limit = usize::try_from(self.limits.max_output().saturating_add(CONTROL_HEADROOM))
@@ -204,8 +204,13 @@ impl OutputQueue {
             let target = target.max(wanted);
             // budget: max_output: every caller checked what it adds against
             // it, plus `CONTROL_HEADROOM` for the automatic Pong and Close.
-            self.out.move_to(Vec::with_capacity(target));
+            let mut fresh = Vec::new();
+            fresh
+                .try_reserve_exact(target)
+                .map_err(|_| WsError::AllocationFailed)?;
+            self.out.move_to(fresh);
         }
+        Ok(())
     }
 
     /// Queues the automatic Pong for a received Ping.
@@ -223,11 +228,11 @@ impl OutputQueue {
         self.out.truncate(start);
         self.pong_at = None;
         if self.deferred.is_some() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::WsPongSuppressed);
+            crate::report_engine(straumr_diagnostics::Event::WsPongSuppressed);
         }
         if self.pong_fits(payload.len()) {
             self.deferred = None;
-            self.append_pong(payload, mask);
+            self.append_pong(payload, mask)?;
         } else {
             // budget: fixed: one control payload regardless of Ping count
             let reply = self.deferred.get_or_insert_with(|| {
@@ -251,11 +256,13 @@ impl OutputQueue {
                 <= self.limits.max_output().saturating_add(AUTOMATIC as u64)
     }
 
-    fn append_pong(&mut self, payload: &[u8], mask: Option<[u8; 4]>) {
+    fn append_pong(&mut self, payload: &[u8], mask: Option<[u8; 4]>) -> Result<(), WsError> {
         let mut frame = FrameHeader::new(Opcode::Pong, true, payload.len() as u64);
         frame.mask = mask;
-        self.pong_at = NonZeroUsize::new(self.out.len() + 1);
-        self.append_frame(frame, payload);
+        let start = self.out.len();
+        self.append_frame(frame, payload)?;
+        self.pong_at = NonZeroUsize::new(start + 1);
+        Ok(())
     }
 
     /// Takes back the automatic Pong that is still owed, if none of it was
@@ -278,7 +285,7 @@ impl OutputQueue {
         self.pong_at = None;
     }
 
-    fn advance(&mut self, n: usize) {
+    fn advance(&mut self, n: usize) -> Result<(), WsError> {
         let before = self.out_pos;
         self.out_pos = self.out_pos.saturating_add(n).min(self.out.len());
         self.bytes_out = self
@@ -307,8 +314,9 @@ impl OutputQueue {
             .is_some_and(|reply| self.pong_fits(reply.len))
             && let Some(reply) = self.deferred.take()
         {
-            self.append_pong(&reply.payload[..reply.len], reply.mask);
+            self.append_pong(&reply.payload[..reply.len], reply.mask)?;
         }
+        Ok(())
     }
 }
 
@@ -695,7 +703,12 @@ impl Connection {
     /// assert_eq!(conn.output(), b"bc");
     /// ```
     pub fn advance_output(&mut self, n: usize) {
-        self.writer.queue.advance(n);
+        if let Err(error) = self.writer.queue.advance(n) {
+            // This cannot return the error. Without a note of it the next poll
+            // would report a connection that closed for no reason.
+            let _ = self.writer.fail(error);
+            self.reader.allocation_failed = true;
+        }
     }
 
     /// For a driver past the close deadline, which writes nothing more: a

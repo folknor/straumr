@@ -114,7 +114,7 @@ fn chacha20_poly1305() {
         let aead = ChaCha20Poly1305::new(&crate::Zeroizing::new(key));
         fixed_aead::<12, 16, _, _>(
             case,
-            |n, aad, buf| aead.encrypt(Nonce96(*n), aad, buf).0,
+            |n, aad, buf| aead.try_encrypt(Nonce96(*n), aad, buf).unwrap().0,
             |n, aad, buf, tag| {
                 aead.try_decrypt(Nonce96(*n), aad, buf, &AeadTag(*tag))
                     .is_ok()

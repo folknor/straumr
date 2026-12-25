@@ -251,6 +251,65 @@ fn contain(work: impl FnOnce()) {
     }
 }
 
+// A synchronous turn can be nested by a transport. Restore the enclosing
+// turn before calling user code. Count repeated Pings without allocating
+// an event per frame while the connection is locked.
+use straumr_diagnostics::Event as Diagnostic;
+
+const EVENTS: [Diagnostic; 4] = [
+    Diagnostic::WsPongSuppressed,
+    Diagnostic::WsCloseTimeout,
+    Diagnostic::WsIdleTimeout,
+    Diagnostic::EntropyUnavailable,
+];
+
+thread_local! {
+    static PENDING: std::cell::Cell<Option<[usize; EVENTS.len()]>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+pub(super) fn defer(event: Diagnostic) -> bool {
+    PENDING.with(|slot| {
+        let Some(mut counts) = slot.get() else {
+            return false;
+        };
+        let Some(index) = EVENTS.iter().position(|&item| item == event) else {
+            return false;
+        };
+        if let Some(count) = counts.get_mut(index) {
+            *count = count.saturating_add(1);
+        }
+        slot.set(Some(counts));
+        true
+    })
+}
+
+struct Reports(Option<[usize; EVENTS.len()]>);
+
+impl Reports {
+    fn begin() -> Self {
+        Self(PENDING.replace(Some([0; EVENTS.len()])))
+    }
+
+    fn finish(self) {
+        let counts = PENDING.get().unwrap_or_default();
+        drop(self);
+        for (event, count) in EVENTS.into_iter().zip(counts) {
+            for _ in 0..count {
+                // To the enclosing turn, if there is one: it holds a lock still.
+                crate::report_engine(event);
+            }
+        }
+    }
+}
+
+impl Drop for Reports {
+    fn drop(&mut self) {
+        PENDING.set(self.0);
+    }
+}
+
 /// One poll of the connection by `side`. `lock` gives access to it; the lock
 /// is released before anyone is woken.
 ///
@@ -274,6 +333,7 @@ where
 {
     let mine = cx.waker().clone();
     let both = Waker::from(Arc::clone(wakers));
+    let reports = Reports::begin();
     let mut core = lock();
     // A new poll waits for what it finds, not for what the last one did.
     core.wanted[side.index()] = None;
@@ -320,6 +380,7 @@ where
         drop(core);
         drop(slots);
         // Whatever else goes wrong, this panic is the one to tell.
+        contain(|| reports.finish());
         contain(|| wake(other));
         contain(|| drop(own));
         contain(|| drop(replaced));
@@ -356,7 +417,8 @@ where
         (None, own)
     };
     let mine = || run_both(|| drop(done), || wake(own));
-    run_both(|| drop(replaced), || run_both(mine, || wake(other)));
+    let notify = || run_both(|| drop(replaced), || run_both(mine, || wake(other)));
+    run_both(notify, || reports.finish());
     result
 }
 
@@ -572,6 +634,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         let stream = Pin::new(&mut self.stream);
         let (result, again, n) = if !discard && conn.holds_input() {
             let bytes = conn.read_buf();
+            if bytes.is_empty() {
+                // Poll the engine for the pending allocation error before any I/O.
+                return ReadFeedback::Bytes(0);
+            }
             let size = read_limit.min(bytes.len());
             let mut buf = ReadBuf::new(&mut bytes[..size]);
             let (result, again) = turn.watch_read(|cx| stream.poll_read(cx, &mut buf));
@@ -1506,3 +1572,54 @@ sending!(SendHalf);
 
 // The stream is never pinned in place: every method asks for `S: Unpin`.
 impl<S> Unpin for WebSocket<S> {}
+
+#[cfg(test)]
+#[test]
+fn nested_turns_restore_the_outer_diagnostics() {
+    let outer = Reports::begin();
+    assert!(defer(Diagnostic::WsPongSuppressed));
+    let inner = Reports::begin();
+    assert_eq!(PENDING.get(), Some([0; EVENTS.len()]));
+    drop(inner);
+    assert_eq!(PENDING.get(), Some([1, 0, 0, 0]));
+    drop(outer);
+    assert!(PENDING.get().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn observer_can_access_the_other_half_after_a_turn() {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OTHER: RefCell<Option<SendHalf<::tokio::io::DuplexStream>>> =
+            const { RefCell::new(None) };
+    }
+    fn observe(event: Diagnostic) {
+        if event == Diagnostic::WsPongSuppressed {
+            OTHER.with(|slot| {
+                if let Some(half) = slot.borrow_mut().take() {
+                    assert!(half.0.core.try_lock().is_ok());
+                }
+            });
+        }
+    }
+
+    straumr_diagnostics::set_observer(observe).unwrap();
+    let runtime = ::tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let (stream, _peer) = ::tokio::io::duplex(64);
+    let (mut recv, send) = WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+    OTHER.with(|slot| *slot.borrow_mut() = Some(send));
+    let mut cx = Context::from_waker(Waker::noop());
+    let ready = recv.drive(Side::Recv, &mut cx, |_, _| {
+        crate::report_engine(Diagnostic::WsPongSuppressed);
+        OTHER.with(|slot| assert!(slot.borrow().is_some()));
+        Poll::Ready(())
+    });
+    assert!(ready.is_ready());
+    OTHER.with(|slot| assert!(slot.borrow().is_none()));
+}

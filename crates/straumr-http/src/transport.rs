@@ -257,6 +257,11 @@ pub type ConnectUntil<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Sen
 /// host even if the physical address is overridden. Proxy setup, including
 /// any CONNECT negotiation, finishes before returning.
 pub trait Connector: Send + Sync {
+    /// Validate settings independent of the target without blocking.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether the path of a request can affect its route. If so, a connection
     /// is used again only for the path it was opened for. Otherwise it can be
     /// used again for any path of the origin, and the connector is not asked
@@ -328,6 +333,12 @@ impl Connector for Tcp {
 #[derive(Default, Clone)]
 pub struct Direct(pub TlsPolicy);
 impl Connector for Direct {
+    fn check(&self) -> Result<()> {
+        self.0
+            .check()
+            .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
+    }
+
     fn connect(&self, target: Target) -> Connect {
         let direct = self.clone();
         Box::pin(async move {
@@ -384,6 +395,12 @@ impl Unix {
 }
 #[cfg(unix)]
 impl Connector for Unix {
+    fn check(&self) -> Result<()> {
+        self.tls
+            .check()
+            .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
+    }
+
     fn connect(&self, target: Target) -> Connect {
         let unix = self.clone();
         Box::pin(async move {
@@ -431,12 +448,13 @@ impl Target {
         &self,
         resolver: Option<&dyn Resolver>,
         dns: &socket::DnsPool,
+        waits: &socket::Waits,
     ) -> DialResult<Vec<SocketAddr>> {
         use socket::DialError;
         let host = self.origin.dial_host();
         let port = self.origin.port();
         let Some(resolver) = resolver else {
-            return dns.resolve(host, port, &socket::Waits::default()).await;
+            return dns.resolve(host, port, waits).await;
         };
         match resolver.resolve(host, port).await {
             Ok(list) if list.is_empty() => {
@@ -456,11 +474,32 @@ impl Target {
             Some(addr) => vec![addr],
             None => {
                 let stage = ConnectStage::Resolve;
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let local = Arc::new(AtomicBool::new(false));
+                let state = Arc::clone(&local);
+                let waits = socket::Waits::new(move |wait| {
+                    state.store(matches!(wait, socket::Wait::Local), Ordering::Release);
+                });
                 let lookup = async {
-                    let list = self.resolve(resolver, &limits.dns).await;
+                    let list = self.resolve(resolver, &limits.dns, &waits).await;
                     list.map_err(|e| Error::from_dial(stage, e))
                 };
-                self.phase(stage, lookup).await?
+                self.phase(stage, lookup).await.map_err(|error| {
+                    if error.kind() == ErrorKind::ConnectTimeout && local.load(Ordering::Acquire) {
+                        let cause = io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "host lookup still waiting for a local permit or worker",
+                        );
+                        Error::with_source(
+                            ErrorKind::ConnectTimeout,
+                            socket::DialError::Local(cause),
+                        )
+                        .at_stage(stage)
+                        .of_deadline(self.deadline.end())
+                    } else {
+                        error
+                    }
+                })?
             }
         };
         let stage = ConnectStage::Dial;
@@ -771,6 +810,18 @@ mod tests {
             Err(error) if error.kind() == ErrorKind::Invalid
                 && std::error::Error::source(&error).unwrap().is::<InvalidRequest>()
         ));
+    }
+
+    #[test]
+    fn construction_checks_policy_without_calling_the_factory() {
+        let policy = TlsPolicy::custom(|_, _| panic!("no target yet"))
+            .with_client_policy(Default::default());
+        let config = Config {
+            connector: Arc::new(Direct(policy)),
+            ..Config::default()
+        };
+        let error = BlockingClient::try_new(config).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::TlsSetup);
     }
 
     /// The factory fails with what looks like the origin's certificate, from

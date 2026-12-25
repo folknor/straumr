@@ -201,10 +201,7 @@ fn validate(t: &Value, refused: &mut Vec<(String, String, String)>) -> Result<()
 #[test]
 #[ignore = "requires the external x509-limbo corpus"]
 fn compare_limbo() {
-    let data = std::fs::read(
-        std::env::var_os("LIMBO_JSON").expect("set LIMBO_JSON, see docs/test-environment.md"),
-    )
-    .unwrap();
+    let data = std::fs::read(straumr_test_support::limbo_json()).unwrap();
     let json: Value = serde_json::from_slice(&data).unwrap();
     // Pin every disagreement in both directions. A resolved discrepancy
     // also requires review, so stale exceptions cannot accumulate.

@@ -271,7 +271,13 @@ impl RecordCrypter12 {
     /// Appends a sealed fragment to `out`: the explicit nonce (GCM only),
     /// then the payload, encrypted where it lands, then the tag. One copy
     /// of the payload, into its final place.
-    fn seal_into(&self, seq: u64, aad: &[u8], payload: &[u8], out: &mut Vec<u8>) {
+    fn seal_into(
+        &self,
+        seq: u64,
+        aad: &[u8],
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         let explicit = seq.to_be_bytes();
         let explicit = &explicit[..self.explicit_len()];
         let nonce = self.aead_nonce(seq, explicit);
@@ -279,8 +285,9 @@ impl RecordCrypter12 {
         out.extend_from_slice(explicit);
         let start = out.len();
         out.extend_from_slice(payload);
-        let tag = self.aead.encrypt(&nonce, aad, &mut out[start..]);
+        let tag = self.aead.encrypt(&nonce, aad, &mut out[start..])?;
         out.extend_from_slice(&tag.0);
+        Ok(())
     }
 
     /// Opens in place: on success the plaintext occupies
@@ -369,8 +376,11 @@ impl RecordCrypter12 {
         let wire_len = u16::try_from(fragment_len).map_err(|_| Error::RecordOverflow)?;
         out.reserve(RECORD_HEADER_LEN + fragment_len);
         let header = encode_header(content_type, ProtocolVersion::TLSv1_2, wire_len);
+        let start = out.len();
         out.extend_from_slice(&header);
-        self.seal_into(self.seq, &aad, payload, out);
+        // Never leave the plaintext in what goes to the peer.
+        self.seal_into(self.seq, &aad, payload, out)
+            .inspect_err(|_| out.truncate(start))?;
         self.seq += 1;
         Ok(())
     }
@@ -553,7 +563,7 @@ mod tests {
                 u16::try_from(payload.len()).unwrap(),
             );
             let mut expect = payload.to_vec();
-            let tag = aead.encrypt(&nonce, &aad, &mut expect);
+            let tag = aead.encrypt(&nonce, &aad, &mut expect).unwrap();
             expect.extend_from_slice(&tag.0);
             assert_eq!(wire, expect, "record {seq}");
         }
@@ -791,7 +801,9 @@ mod tests {
         // authenticate at exactly the expected sequence and record version.
         let seq = MAX_RECORDS_GCM + 1;
         let mut data = Vec::new();
-        writer.seal_into(seq, &RecordCrypter12::aad(seq, ct, 1), b"x", &mut data);
+        writer
+            .seal_into(seq, &RecordCrypter12::aad(seq, ct, 1), b"x", &mut data)
+            .unwrap();
         reader.set_seq_for_test(seq);
         let mut wrong = header(ct, &data);
         wrong[2] = 1;

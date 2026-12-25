@@ -88,9 +88,16 @@ pub(crate) async fn accept(
     policy: &AcceptPolicy,
 ) -> Result<Accepted, Error> {
     let mut acceptor = Acceptor::with_policy(policy.clone());
-    let mut bytes = Vec::new();
+    let mut bytes = crate::conn::memory::WipedVec::default();
     let answer = receive(io, &ReadMode::Wait, |chunk| {
         // budget: max_head: at most one read beyond the head.
+        let needed = bytes.len() + chunk.len();
+        if needed > bytes.capacity() {
+            let cap = (bytes.capacity() * 2)
+                .min(crate::ServerHandshake::MAX_HEAD + crate::tuning::STACK_READ)
+                .max(needed);
+            bytes.move_to(Vec::with_capacity(cap));
+        }
         bytes.extend_from_slice(chunk);
         acceptor.reply(&bytes).transpose()
     })

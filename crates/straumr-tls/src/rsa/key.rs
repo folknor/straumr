@@ -39,9 +39,8 @@ pub struct BoxedRsaPublicKey {
 ///
 /// RFC 8017 §3.2 multi-prime keys (`RSAPrivateKey` `version = 1` with
 /// `otherPrimeInfos`, `n = p · q · r₃ ⋯ rᵤ`) are accepted by the PKCS#1 /
-/// PKCS#8 parsers and by
-/// [`from_components_with_other_primes`](Self::from_components_with_other_primes);
-/// the extra primes are kept, the private operation runs the `u`-prime CRT
+/// PKCS#8 parsers.
+/// The extra primes are kept, the private operation runs the `u`-prime CRT
 /// (RFC 8017 §5.1.2 step 2.b, Garner) under the same blinding and fault
 /// check as the two-prime path, and the key re-serializes as `version = 1`.
 /// Generating multi-prime keys is not supported. The public key is `(n, e)`
@@ -56,11 +55,10 @@ pub struct BoxedRsaPublicKey {
 /// zero salt if OS entropy is unavailable. In that case clones and forked
 /// copies can repeat the same sequence. Cloning starts with an empty cache.
 ///
-/// Keys imported with [`from_components`](Self::from_components) lack the
-/// primes and run a full-width constant-time power without base blinding.
-/// Every path checks the result with the public exponent before returning
-/// a signature. If the full-width result fails this check, signing returns
-/// [`Error::InvalidKey`].
+/// Every result is checked with the public exponent before it is released. If
+/// one that was computed with the primes fails, it is computed again without
+/// the CRT, and `TlsRsaFault` is reported to diagnostics. Signing returns
+/// [`Error::InvalidKey`] if that fails too.
 pub struct BoxedRsaPrivateKey {
     /// The public half, `n`, `e`, `k` and the Montgomery context of `n`,
     /// which the private operations work in too. Assembled once, so
@@ -349,6 +347,65 @@ impl BoxedRsaPublicKey {
 }
 
 impl BoxedRsaPrivateKey {
+    /// Builds a two-prime private key from all eight RFC 8017 §3.2
+    /// `RSAPrivateKey` components - `n`, `e`, `d`, `p`, `q`,
+    /// `dP = d mod (p − 1)`, `dQ = d mod (q − 1)` and `qInv = q⁻¹ mod p`
+    /// (OpenSSL's `n`, `e`, `d`, `p`, `q`, `dmp1`, `dmq1`, `iqmp`) -
+    /// checking the same relations as the PKCS#1 parser under
+    /// [`RsaPolicy::LEGACY`] plus the supplied CRT values:
+    /// * `n` of 256 to 16384 bits, including legacy sizes;
+    /// * `e` odd, `3 ≤ e < n`, `e < 2^256`; `1 ≤ d < n`;
+    /// * `p`, `q` odd, `≥ 5`, distinct, and `p · q = n`;
+    /// * `e · d ≡ 1 (mod p − 1)` and `(mod q − 1)`, i.e. `d` inverts `e`
+    ///   modulo `λ(n) = lcm(p − 1, q − 1)` (a `d` reduced mod `λ(n)` and the
+    ///   textbook one mod `φ(n)` are both accepted);
+    /// * `dP`, `dQ`, `qInv` equal to `d mod (p − 1)`, `d mod (q − 1)` and
+    ///   `q⁻¹ mod p` (fully reduced, so `qInv · q ≡ 1 (mod p)`).
+    ///
+    /// `p` and `q` are not tested for primality (nor are they by the
+    /// parsers): a composite factor breaks the CRT relations, which the
+    /// per-operation fault check then catches. The secret comparisons run
+    /// on the constant-time limb compare; which check failed is not
+    /// reported.
+    ///
+    /// # Errors
+    /// * [`Error::ModulusBits`] for a modulus outside 256..=16384 bits.
+    /// * Public key policy errors or [`Error::InvalidKey`] for inconsistent private components.
+    #[allow(clippy::too_many_arguments)] // the eight RFC 8017 components
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes the components as the constructors of the key do"
+    )]
+    pub fn from_crt_components(
+        n: BoxedUint,
+        e: BoxedUint,
+        d: BoxedUint,
+        p: BoxedUint,
+        q: BoxedUint,
+        dp: BoxedUint,
+        dq: BoxedUint,
+        qinv: BoxedUint,
+    ) -> Result<Self, Error> {
+        validate_public_params(&n, &e, &RsaPolicy::LEGACY)?;
+        validate_private_exponent(&n, &d)?;
+        validate_private_components(&n, &[&p, &q])?;
+        validate_crt_consistency(&e, &d, &[&p, &q])?;
+        let key = Self::from_components_with_primes(n, e, d, p, q);
+        // `derive_crt_boxed` recomputed the three values on the
+        // constant-time ladder. Of the primes the checks above let through
+        // it declines none (`validate_private_components` already enforces
+        // its 3-bit floor); the `else` arm is defensive.
+        let Some(crt) = key.crt.as_deref() else {
+            return Err(Error::InvalidKey);
+        };
+        // One public verdict over the three secret comparisons.
+        let ok = crt.dp.ct_eq(&dp) & crt.dq.ct_eq(&dq) & crt.qinv.ct_eq(&qinv);
+        if !ok.declassify() {
+            return Err(Error::InvalidKey);
+        }
+        Ok(key)
+    }
+
     /// Builds a private key from `n`, `e`, and the private exponent `d` (without
     /// the prime factors, so CRT-based PKCS#1 export and base-blinding are
     /// unavailable; see the struct docs).
@@ -362,7 +419,8 @@ impl BoxedRsaPrivateKey {
     /// # Panics
     /// Panics if `n` is even or zero (the Montgomery precomputation requires
     /// an odd modulus).
-    pub fn from_components(n: BoxedUint, e: BoxedUint, d: BoxedUint) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_components(n: BoxedUint, e: BoxedUint, d: BoxedUint) -> Self {
         let public = BoxedRsaPublicKey::from_checked_components(n, e);
         let blind_cache = BlindingCache::new(public.mont.limbs());
         let p = BoxedUint::zero(1);
@@ -394,7 +452,7 @@ impl BoxedRsaPrivateKey {
     /// # Panics
     /// Panics if `n` is even or zero (the Montgomery precomputation requires an
     /// odd modulus).
-    pub fn from_components_with_primes(
+    pub(super) fn from_components_with_primes(
         n: BoxedUint,
         e: BoxedUint,
         d: BoxedUint,
@@ -427,7 +485,7 @@ impl BoxedRsaPrivateKey {
     /// # Panics
     /// Panics if `n` is even or zero (the Montgomery precomputation requires an
     /// odd modulus).
-    pub fn from_components_with_other_primes(
+    pub(super) fn from_components_with_other_primes(
         n: BoxedUint,
         e: BoxedUint,
         d: BoxedUint,
@@ -484,8 +542,7 @@ impl BoxedRsaPrivateKey {
         self.primes().map_or(0, |_| 2 + self.other_primes.len())
     }
 
-    /// The first two prime factors `(p, q)`, or `None` for a key built with
-    /// [`from_components`](Self::from_components) (which carries none).
+    /// The first two prime factors `(p, q)` when retained.
     /// When [`Self::num_primes`] exceeds two, this pair alone cannot reconstruct the key.
     pub fn primes(&self) -> Option<(&BoxedUint, &BoxedUint)> {
         if self.p.is_zero() || self.q.is_zero() {

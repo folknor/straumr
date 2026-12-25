@@ -348,8 +348,6 @@ pub enum Error {
     Verification,
     /// The certificate is outside its validity period (`notBefore`/`notAfter`).
     Expired,
-    /// The certificate does not match the expected host name.
-    NameMismatch,
     /// A PKCS#8 `EncryptedPrivateKeyInfo` was supplied without a password to
     /// decrypt it (see
     /// [`AnyPrivateKey::from_pkcs8_der`](crate::x509::AnyPrivateKey::from_pkcs8_der)).
@@ -405,7 +403,6 @@ impl core::fmt::Display for Error {
             }
             Error::Verification => f.write_str("X.509 signature verification failed"),
             Error::Expired => f.write_str("X.509 certificate outside its validity period"),
-            Error::NameMismatch => f.write_str("X.509 certificate host name mismatch"),
             Error::PasswordRequired => {
                 f.write_str("encrypted PKCS#8 private key requires a password")
             }

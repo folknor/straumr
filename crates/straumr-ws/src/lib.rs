@@ -126,6 +126,14 @@ mod url;
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+fn report_engine(event: straumr_diagnostics::Event) {
+    #[cfg(feature = "tokio")]
+    if tokio::defer(event) {
+        return;
+    }
+    straumr_diagnostics::report!(event);
+}
+
 /// HTTP types used by the handshake adapters.
 pub use straumr_http_core::{Method, PeerError, RefusalStatus, Status};
 

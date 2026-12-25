@@ -64,7 +64,6 @@ impl CertificateVerifier for Platform {
         // a name and has none, before there is a server to ask about. It would
         // be the fault of that configuration and never the certificate's.
         let Some(name) = peer.server_name else {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
             return Err(Error::MissingServerName.into());
         };
         let check = if peer.name_exempt {
@@ -229,6 +228,7 @@ pub(crate) enum ServerEngine {
 
 /// What every connection of a [`ServerConfig`](super::super::ServerConfig) is made from.
 pub(crate) struct ServerEngines {
+    pub(crate) plan: ServerPlan,
     pub(crate) common: Arc<EngineCommon>,
     pub(crate) engine: ServerEngine,
     pub(crate) signer: Option<Arc<dyn HandshakeSigner>>,
@@ -283,6 +283,7 @@ impl ServerEngines {
             },
         };
         Ok(Self {
+            plan,
             engine,
             signer: settings.identity.signer().cloned(),
             rng: entropy(&settings.common)?,

@@ -49,6 +49,7 @@ pub struct Request {
     method: Method,
     target: String,
     fields: FieldBlock,
+    rejected_field: Option<usize>,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
     pub(crate) upgrade: bool,
@@ -78,6 +79,7 @@ impl Request {
             method,
             target: target.into(),
             fields: FieldBlock::default(),
+            rejected_field: None,
             body: OutBody::Empty,
             close: false,
             upgrade: false,
@@ -315,8 +317,23 @@ impl Request {
                     }
                 }
             }
+            if self.error.is_some() {
+                self.rejected_field = Some(self.fields.fields.len());
+            }
         }
         self
+    }
+
+    /// Zero-based position of the first rejected header at insertion time,
+    /// including fields already installed by the builder. Later removals
+    /// preserve the original position.
+    // Not in `UsageError`: that is also what a connection says of a message
+    // that has no such field, and is compared as a value everywhere. The
+    // name is not kept either, since what is refused can be a secret in the
+    // wrong place.
+    #[must_use]
+    pub const fn rejected_field_index(&self) -> Option<usize> {
+        self.rejected_field
     }
 
     /// Sets the whole body, sent with `content-length`.
@@ -529,6 +546,7 @@ impl fmt::Debug for Request {
             .field("fields", &self.fields)
             .field("body", &self.body)
             .field("error", &self.error)
+            .field("rejected_field", &self.rejected_field)
             .finish()
     }
 }

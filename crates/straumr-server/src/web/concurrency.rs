@@ -108,20 +108,6 @@ impl Shared {
             sync::contained(|| waker.wake());
         }
     }
-    /// Have somebody see to it that whoever waits hears when the time is up,
-    /// whatever executor that is on. The line is locked from before this until
-    /// the caller waits in it, so the keeper is there for everybody or for
-    /// nobody.
-    fn keep(self: &Arc<Self>, line: &mut Line) -> io::Result<()> {
-        if line.kept || self.timeout == Duration::MAX {
-            return Ok(());
-        }
-        let thread = self.threads.reserve()?;
-        let shared = Arc::clone(self);
-        thread.run(Box::new(move || shared.watch()));
-        line.kept = true;
-        Ok(())
-    }
     fn watch(&self) {
         loop {
             let mut wakes = Vec::new();
@@ -252,9 +238,26 @@ impl Future for Turn<'_> {
         let mut waker = cx.waker().clone();
         let limit = self.limit;
         let shared = &limit.0;
-        let mut wakes = Vec::new();
-        let mut line = shared.line();
-        let now = line.expire(&mut wakes);
+        // Reserving may start a system thread. Recheck admission and the
+        // keeper after that unlocked interval, even if reservation failed.
+        // A spare reservation returns to the pool after tell unlocks.
+        let mut reservation = None;
+        let (mut line, now, wakes) = loop {
+            let mut wakes = Vec::new();
+            let mut line = shared.line();
+            let now = line.expire(&mut wakes);
+            if self.id.is_some()
+                || line.taken < shared.parallel
+                || line.waiting.len() >= shared.queue
+                || line.kept
+                || shared.timeout == Duration::MAX
+                || reservation.is_some()
+            {
+                break (line, now, wakes);
+            }
+            shared.tell(line, wakes);
+            reservation = Some(shared.threads.reserve());
+        };
         let done = if let Some(id) = self.id {
             match line.settled.remove(&id) {
                 Some(Outcome::Granted) => Poll::Ready(Ok(Place(limit.clone()))),
@@ -270,9 +273,20 @@ impl Future for Turn<'_> {
             Poll::Ready(Ok(Place(limit.clone())))
         } else if line.waiting.len() >= shared.queue {
             Poll::Ready(Err(NoPlace::Full))
-        } else if let Err(error) = shared.keep(&mut line) {
-            Poll::Ready(Err(NoPlace::NoThread(Arc::new(error))))
         } else {
+            // Install the keeper and its first waiter under the same lock.
+            if !line.kept && shared.timeout != Duration::MAX {
+                let thread = match reservation.take().expect("reserved for a timed wait") {
+                    Ok(thread) => thread,
+                    Err(error) => {
+                        shared.tell(line, wakes);
+                        return Poll::Ready(Err(NoPlace::NoThread(Arc::new(error))));
+                    }
+                };
+                let keeper = Arc::clone(shared);
+                thread.run(Box::new(move || keeper.watch()));
+                line.kept = true;
+            }
             let id = line.joined;
             line.joined += 1;
             let end = Deadline::after(now, shared.timeout);

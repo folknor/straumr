@@ -265,7 +265,14 @@ fn test_memory_per_connection_matches_formula() {
     let mut big = Vec::new();
     frame_into(&mut big, 0x82, &vec![1u8; 8 << 20]);
     let mut conn = Connection::server().with_limits(limits);
+    let mut sender = Connection::server().with_limits(limits.with_max_output(32 << 20));
+    sender.send_binary(b"prior").unwrap();
+    let previous = sender.output().to_vec();
     FAIL_ABOVE.store(512 * 1024, Ordering::SeqCst);
+    let refused = sender.send_binary(&big);
+    let mut buffered = Connection::server();
+    buffered.feed_all(&big);
+    let input_error = buffered.poll().err();
     let mut result = Ok(Event::NeedInput);
     let mut rest = &big[..];
     while !rest.is_empty() && result.is_ok() {
@@ -274,6 +281,9 @@ fn test_memory_per_connection_matches_formula() {
         result = conn.poll().map(|_| Event::NeedInput);
     }
     FAIL_ABOVE.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(input_error, Some(WsError::AllocationFailed));
+    assert_eq!(refused, Err(WsError::AllocationFailed));
+    assert_eq!(sender.output(), previous);
     assert_eq!(result.unwrap_err(), WsError::AllocationFailed);
     assert_eq!(
         WsError::AllocationFailed.close_code(),

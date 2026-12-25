@@ -100,6 +100,8 @@ pub enum PacFailure {
     #[default]
     NextSource,
     /// Fail. Choose this where going around the proxy must not happen.
+    /// On Windows this also blocks fallback when WinHTTP reports a download
+    /// failure for a missing script path (HTTP 404).
     Error,
 }
 
@@ -318,6 +320,35 @@ impl Resolver {
                 .is_ok_and(|target| target.shows_path() && self.0.may_ask_script(&target))
     }
 
+    /// Whether a proxy with TLS is configured here. One that the system's settings or a
+    /// script name is not known before a lookup.
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn names_https_proxy(&self) -> bool {
+        let secure = |proxy: &Proxy| proxy.scheme == crate::Scheme::Https;
+        let manual = |proxies: &ManualProxies| {
+            let slots = [
+                &proxies.http,
+                &proxies.https,
+                &proxies.ftp,
+                &proxies.fallback,
+            ];
+            slots
+                .into_iter()
+                .any(|slot| matches!(slot, ProxySlot::Proxies(list) if list.iter().any(secure)))
+        };
+        match &self.0.kind {
+            Kind::Fixed(routes) => routes
+                .iter()
+                .any(|route| matches!(route, Route::Proxy(proxy) if secure(proxy))),
+            Kind::Table(table) => manual(&table.proxies),
+            Kind::System(system) => {
+                let given = system.given.as_ref();
+                given.is_some_and(|settings| manual(&settings.proxies))
+            }
+            Kind::Pac(_) => false,
+        }
+    }
+
     async fn select(&self, target: &Target, runner: &Runner) -> Result<Vec<Route>> {
         let inner = &*self.0;
         let mut time = self.allowance();
@@ -475,7 +506,12 @@ impl Inner {
             // finding nothing.
             match self.ask(&Source::Detect, target, runner, time).await {
                 Ok(Pac::Routes(routes)) => return Ok(routes),
-                Ok(Pac::Unreachable) | Err(Error::MissingEngine) => {
+                Err(Error::MissingEngine) => {
+                    straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::ProxyDiscoveryEngineMissing,
+                    );
+                }
+                Ok(Pac::Unreachable) => {
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::ProxyDiscoveryUnavailable,
                     );

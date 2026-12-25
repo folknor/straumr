@@ -52,6 +52,12 @@ struct ExtraHeader {
     value: Vec<u8>,
 }
 
+impl Drop for ExtraHeader {
+    fn drop(&mut self) {
+        crate::conn::memory::wipe_vec(&mut self.value);
+    }
+}
+
 impl ClientHandshake {
     /// A handshake with a fresh nonce from the operating system's
     /// cryptographic random source, or an error when that source fails.
@@ -278,16 +284,29 @@ impl ClientHandshake {
         if !is_target(path) {
             return Err(ConfigError::InvalidTarget);
         }
-        let start = out.len();
-        let mut append = |bytes: &[u8]| {
-            if bytes.len() > crate::ServerHandshake::MAX_HEAD - (out.len() - start) {
-                out.truncate(start);
+        let mut size = 0;
+        self.emit_request(host, path, key, |bytes| {
+            if bytes.len() > crate::ServerHandshake::MAX_HEAD - size {
                 return Err(ConfigError::RequestTooLarge);
             }
-            // budget: max_head: per request, checked above
+            size += bytes.len();
+            Ok(())
+        })?;
+        // budget: max_head: size checked before copying any credentials
+        out.reserve_exact(size);
+        self.emit_request(host, path, key, |bytes| {
             out.extend_from_slice(bytes);
             Ok(())
-        };
+        })
+    }
+
+    fn emit_request(
+        &self,
+        host: &str,
+        path: &str,
+        key: &[u8],
+        mut append: impl FnMut(&[u8]) -> Result<(), ConfigError>,
+    ) -> Result<(), ConfigError> {
         append(b"GET ")?;
         append(path.as_bytes())?;
         append(b" HTTP/1.1\r\nhost: ")?;

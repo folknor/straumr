@@ -58,7 +58,6 @@ impl Peer {
 }
 fn both(f: impl Fn(&Peer)) {
     if !straumr_test_support::has_peer("node") {
-        eprintln!("Node unavailable");
         return;
     }
     for p in [Protocol::Http1, Protocol::Http2] {
@@ -311,11 +310,7 @@ fn interop_curl_and_node() {
         (Protocol::Http2, "--http2-prior-knowledge"),
     ] {
         if protocol == Protocol::Http2 && !curl_h2 {
-            use std::io::Write;
-            drop(writeln!(
-                std::io::stderr(),
-                "SKIPPED: curl has no HTTP/2 support"
-            ));
+            straumr_test_support::skipped("curl has no HTTP/2 support");
             continue;
         }
         let peer = Peer::new(protocol);

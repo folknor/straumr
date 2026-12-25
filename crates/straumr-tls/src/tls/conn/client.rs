@@ -850,7 +850,7 @@ impl ClientConnection {
         ks.enter_handshake(shared.as_slice());
 
         self.core.transcript.update(raw);
-        let th = self.core.transcript.current_hash();
+        let th = self.core.transcript.current_hash()?;
         let chts = ks.client_handshake_traffic_secret(th.as_slice());
         let shts = ks.server_handshake_traffic_secret(th.as_slice());
 
@@ -955,7 +955,7 @@ impl ClientConnection {
         // run (HRR is the first message after CH1 where we know it).
         self.core.transcript.set_alg(suite.hash);
         // RFC 8446 §4.4.1: replace ClientHello1 with its synthetic message_hash.
-        self.core.transcript.replace_with_message_hash();
+        self.core.transcript.replace_with_message_hash()?;
         self.core.transcript.update(raw);
 
         let extras: alloc::vec::Vec<crate::tls::codec::RawExtension> =
@@ -1153,7 +1153,7 @@ impl ClientConnection {
             |_| Ok(()),
         )?;
 
-        let th = self.core.transcript.current_hash();
+        let th = self.core.transcript.current_hash()?;
         let content = certificate_verify_content(true, th.as_slice());
         verify_signature(
             ProtocolVersion::TLSv1_3,
@@ -1181,7 +1181,7 @@ impl ClientConnection {
         // Verify the server Finished over Hash(CH..CertificateVerify).
         // RFC 8446 §4.4.4: an incorrect Finished MUST terminate the
         // connection with `decrypt_error`.
-        let th = self.core.transcript.current_hash();
+        let th = self.core.transcript.current_hash()?;
         crate::tls::crypto::verify_finished(suite.hash, shts, th.as_slice(), body)?;
         self.core.transcript.update(raw);
         // The next record has another key, so the Finished must have ended this
@@ -1193,7 +1193,7 @@ impl ClientConnection {
         let (cats, sats, ems) = {
             let ks = &mut hs.ks;
             ks.enter_master();
-            let th_app = self.core.transcript.current_hash();
+            let th_app = self.core.transcript.current_hash()?;
             let cats = ks.client_application_traffic_secret(th_app.as_slice());
             let sats = ks.server_application_traffic_secret(th_app.as_slice());
             let ems = ks.exporter_master_secret(th_app.as_slice());
@@ -1234,7 +1234,7 @@ impl ClientConnection {
         let identity = identity.ok_or(Error::InappropriateState)?;
         // Built and hashed, but not sent before there is a signature.
         let certificate = certificate_message(identity.chain());
-        let th = self.core.transcript.hash_with(&certificate);
+        let th = self.core.transcript.hash_with(&certificate)?;
         let flight = PendingClientFlight {
             scheme,
             content: certificate_verify_content(false, th.as_slice()),
@@ -1280,7 +1280,7 @@ impl ClientConnection {
             .client_hs_secret
             .take()
             .ok_or(Error::InappropriateState)?;
-        let th_for_cfin = self.core.transcript.current_hash();
+        let th_for_cfin = self.core.transcript.current_hash()?;
         let verify_data = finished_verify_data(suite.hash, &chts, th_for_cfin.as_slice());
         let finished = build_finished(verify_data.as_slice());
         self.core.emit_handshake(&finished);

@@ -85,6 +85,8 @@ impl OnDisconnect {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    /// By default with a TCP keepalive after 60 seconds, and a floor of 90 seconds
+    /// for the TCP user timeout. `TransportConfig::default()` has neither.
     pub transport: crate::TransportConfig,
     pub exchange: crate::ExchangeConfig,
     /// Time to retain buffers while idle, measured from the end of the last
@@ -125,7 +127,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            transport: crate::TransportConfig::default(),
+            transport: crate::TransportConfig {
+                tcp: crate::TcpOptions::WEB,
+                ..crate::TransportConfig::default()
+            },
             exchange: crate::ExchangeConfig::streaming(),
             idle_buffer_timeout: Duration::from_secs(1),
             idle_buffer_bytes: 0,

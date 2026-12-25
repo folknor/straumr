@@ -383,6 +383,10 @@ fn version_spanning_server_follows_its_suite_list() {
         .policy(|p| p.cipher_suites(&[ECDSA_AES_256]))
         .build()
         .unwrap();
+    assert_eq!(only12.versions(), &[lo]);
+    assert_eq!(only12.cipher_suites().collect::<Vec<_>>(), [ECDSA_AES_256]);
+    assert!(only12.key_exchange_groups().iter().all(|g| g.in_tls12()));
+    assert!(only12.requires_extended_master_secret());
     let mut client = Connection::client(&default_client).unwrap();
     let mut server = Connection::server(&only12);
     let out = run(&mut client, &mut server);
@@ -395,6 +399,8 @@ fn version_spanning_server_follows_its_suite_list() {
         .policy(|p| p.cipher_suites(&[TLS13_AES_256]))
         .build()
         .unwrap();
+    assert_eq!(only13.versions(), &[hi]);
+    assert_eq!(only13.cipher_suites().collect::<Vec<_>>(), [TLS13_AES_256]);
     assert_eq!(negotiate(&only13, &default_client).unwrap(), TLS13_AES_256);
     let client12 = unverifying_client(lo, lo).build().unwrap();
     assert!(negotiate(&only13, &client12).is_err());
@@ -879,33 +885,28 @@ fn client_name_is_required_for_verification_and_optional_otherwise() {
             .policy(|p| p.between(min, max))
             .build()
             .unwrap();
-        for cfg in [
-            base.clone(),
-            base.to_builder().server_name("").build().unwrap(),
-        ] {
-            assert!(matches!(
-                Connection::client(&cfg),
-                Err(Error::MissingServerName)
-            ));
-            let verifier = Recorder::new(Ok(()));
-            let unchecked = cfg
-                .to_builder()
-                .verify_certificates(false)
-                .certificate_verifier(std::sync::Arc::<Recorder>::clone(&verifier))
-                .build()
-                .unwrap();
-            let server = server_builder(min, min, chain.clone(), key.clone())
-                .build()
-                .unwrap();
-            let mut client = Connection::client(&unchecked).unwrap();
-            let mut peer = Connection::server(&server);
-            let out = run(&mut client, &mut peer);
-            out.client.unwrap();
-            out.server.unwrap();
-            assert_eq!(peer.peer_server_name(), None);
-            assert_eq!(verifier.seen.lock().unwrap()[0].1, None);
-        }
-        for name in ["[::1]", "010.0.0.1", "bad.example.."] {
+        assert!(matches!(
+            Connection::client(&base),
+            Err(Error::MissingServerName)
+        ));
+        let verifier = Recorder::new(Ok(()));
+        let unchecked = base
+            .to_builder()
+            .verify_certificates(false)
+            .certificate_verifier(std::sync::Arc::<Recorder>::clone(&verifier))
+            .build()
+            .unwrap();
+        let server = server_builder(min, min, chain.clone(), key.clone())
+            .build()
+            .unwrap();
+        let mut client = Connection::client(&unchecked).unwrap();
+        let mut peer = Connection::server(&server);
+        let out = run(&mut client, &mut peer);
+        out.client.unwrap();
+        out.server.unwrap();
+        assert_eq!(peer.peer_server_name(), None);
+        assert_eq!(verifier.seen.lock().unwrap()[0].1, None);
+        for name in ["", "[::1]", "010.0.0.1", "bad.example.."] {
             assert!(matches!(
                 base.to_builder().server_name(name).build(),
                 Err(crate::tls::ConfigError::InvalidServerName)

@@ -163,12 +163,6 @@ impl AeadTag {
     pub const LEN: usize = 16;
 }
 
-#[cold]
-#[track_caller]
-fn reject_aead(error: AeadError) -> ! {
-    panic!("{error}")
-}
-
 /// A length or authentication error from a fallible AEAD operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AeadError {
@@ -229,9 +223,11 @@ fn cpu_seals() {
         );
     }
     let aes = Gcm::new(Aes128::new(&crate::Zeroizing::new([1; 16])));
-    time("AES-128-GCM", |n, a, b| aes.encrypt(Nonce96(*n), a, b));
+    time("AES-128-GCM", |n, a, b| {
+        aes.try_encrypt(Nonce96(*n), a, b).unwrap()
+    });
     let chacha = ChaCha20Poly1305::new(&crate::Zeroizing::new([2; 32]));
     time("ChaCha20-Poly1305", |n, a, b| {
-        chacha.encrypt(Nonce96(*n), a, b)
+        chacha.try_encrypt(Nonce96(*n), a, b).unwrap()
     });
 }

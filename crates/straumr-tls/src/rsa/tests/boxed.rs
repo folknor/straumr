@@ -5,8 +5,7 @@ use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
 use crate::hash::{Sha1, Sha256};
 use crate::rng::HmacDrbg;
 use crate::rsa::fixtures::{
-    MIN_RSA_KEYGEN_BITS, crt_params, from_crt_components, from_pkcs8_pem_encrypted, raw_input_be,
-    raw_private,
+    MIN_RSA_KEYGEN_BITS, crt_params, from_pkcs8_pem_encrypted, raw_input_be, raw_private,
 };
 use crate::rsa::private_op::{derive_blinder_boxed, fresh_blinding_base, raw_private_crt_blinded};
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
@@ -59,9 +58,7 @@ fn mgf1_default_and_mixed_digests() {
     PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Exact(20))
         .verify(&pk, b"m", &a)
         .unwrap();
-    PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Any)
-        .verify(&pk, b"m", &a)
-        .unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(&pk, b"m", &a).unwrap();
 
     let sig = PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest)
         .sign(&sk, b"m", &mut drbg())
@@ -72,9 +69,7 @@ fn mgf1_default_and_mixed_digests() {
     PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Exact(32))
         .verify(&pk, b"m", &sig)
         .unwrap();
-    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Any)
-        .verify(&pk, b"m", &sig)
-        .unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::verify_any_salt(&pk, b"m", &sig).unwrap();
     assert_eq!(
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
         Err(Error::Verification)
@@ -366,10 +361,13 @@ fn corrupted_crt_half_falls_back_to_correct_signature() {
     let crt = key.crt.as_deref_mut().expect("CRT params present");
     crt.dp = BoxedUint::from_u64(0x1337);
 
-    let sig = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
-    key.public_key()
-        .verify_pkcs1v15::<Sha256>(b"fault me", &sig)
-        .unwrap();
+    // The second time, no cached blinding pair is left from the first.
+    for _ in 0..2 {
+        let sig = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
+        key.public_key()
+            .verify_pkcs1v15::<Sha256>(b"fault me", &sig)
+            .unwrap();
+    }
 }
 
 /// With small test factors, sampling a non-unit is frequent. The result
@@ -832,7 +830,7 @@ fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
     }
     assert!(validate_private_components(n, &[&half, &half]).is_err());
     assert!(
-        from_crt_components(
+        BoxedRsaPrivateKey::from_crt_components(
             n.clone(),
             sk.public.e.clone(),
             sk.d.clone(),
@@ -1325,7 +1323,7 @@ fn crt_parts(key: &BoxedRsaPrivateKey) -> [BoxedUint; 8] {
 
 fn from_parts(parts: [BoxedUint; 8]) -> Result<BoxedRsaPrivateKey, Error> {
     let [n, e, d, p, q, dp, dq, qinv] = parts;
-    from_crt_components(n, e, d, p, q, dp, dq, qinv)
+    BoxedRsaPrivateKey::from_crt_components(n, e, d, p, q, dp, dq, qinv)
 }
 
 /// Key generation at odd and sub-512-bit sizes: the modulus has exactly

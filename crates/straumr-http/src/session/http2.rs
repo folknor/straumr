@@ -3,7 +3,7 @@ use super::*;
 use straumr_http_core::h2::{
     ErrorCode,
     conn::{self, Event, PeerGoAway, ResetCause},
-    frame::{DEFAULT_MAX_FRAME_SIZE, FrameHeader, FrameType, HEADER_LEN, flags},
+    frame::{FrameHeader, FrameType, HEADER_LEN, flags},
     hpack::HeaderField,
 };
 
@@ -63,20 +63,12 @@ pub(super) struct H2Engine {
 
 impl H2Engine {
     pub(super) fn new(cfg: &Config, now: Instant) -> Self {
-        // The field blocks are bounded before they are decoded too. That must
-        // not refuse what the setting allows, by its bytes or by the frames
-        // they take, which a peer can fill to 16 KiB each. What comes on top
-        // of those is what the engine allows by itself. Its own block size is
-        // the least here, so that with a small list size a list that is too
-        // long resets its stream and not the connection.
-        let engine = conn::Config::new();
-        let block = engine
-            .get_max_header_block()
-            .max(cfg.limits.h2_response_header_list_size);
-        let frames = engine.get_max_continuations() + block / DEFAULT_MAX_FRAME_SIZE;
+        // The engine derives from the list size how much a field block may take
+        // before it is decoded, in bytes and in frames, so that this refuses
+        // nothing that the setting allows.
         Self {
             conn: conn::ClientConn::new(
-                engine
+                conn::Config::new()
                     .max_concurrent_streams(
                         u32::try_from(cfg.limits.h2_streams).expect("validated h2_streams"),
                     )
@@ -84,9 +76,7 @@ impl H2Engine {
                     .connection_window(cfg.limits.h2_connection_window)
                     .adaptive_window(true)
                     .max_interim(cfg.limits.interim)
-                    .max_header_list_size(cfg.limits.h2_response_header_list_size)
-                    .max_header_block(block)
-                    .max_continuations(frames),
+                    .max_header_list_size(cfg.limits.h2_response_header_list_size),
             ),
             incoming: Incoming::default(),
             limit: cfg.limits.h2_streams,

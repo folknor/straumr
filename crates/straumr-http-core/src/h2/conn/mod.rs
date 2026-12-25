@@ -122,8 +122,8 @@ pub struct Config {
     header_table_size: u32,
     max_header_list_size: u32,
     max_interim: u16,
-    max_header_block: u32,
-    max_continuations: u32,
+    max_header_block: Option<u32>,
+    max_continuations: Option<u32>,
     encoder_table_size: u32,
     reset_burst: Option<u32>,
     reset_rate: u32,
@@ -154,8 +154,8 @@ impl Config {
             header_table_size: frame::INITIAL_HEADER_TABLE_SIZE,
             max_header_list_size: 16 * 1024,
             max_interim: crate::Limits::new().max_interim(),
-            max_header_block: 64 * 1024,
-            max_continuations: 32,
+            max_header_block: None,
+            max_continuations: None,
             encoder_table_size: frame::INITIAL_HEADER_TABLE_SIZE,
             reset_burst: None,
             reset_rate: 4,
@@ -274,21 +274,23 @@ impl Config {
     }
 
     /// The bytes one field block may take on the wire, `HEADERS` and every
-    /// `CONTINUATION` together (default 64 KiB). Over it, the connection
-    /// ends (`ENHANCE_YOUR_CALM`): the bytes are refused before they are
-    /// buffered.
+    /// `CONTINUATION` together (default the larger of 64 KiB and
+    /// [`max_header_list_size`](Self::max_header_list_size)). Over it, the
+    /// connection ends (`ENHANCE_YOUR_CALM`): the bytes are refused before
+    /// they are buffered.
     #[must_use]
     pub const fn max_header_block(mut self, n: u32) -> Self {
-        self.max_header_block = n;
+        self.max_header_block = Some(n);
         self
     }
 
-    /// The `CONTINUATION` frames one field block may take (default 32;
-    /// browsers send none or one). Counts empty ones, which cost the
-    /// receiver work and no bytes.
+    /// The `CONTINUATION` frames one field block may take (default 32, and one
+    /// more for each full 16 KiB of
+    /// [`max_header_block`](Self::max_header_block); browsers send none or
+    /// one). Counts empty ones, which cost the receiver work and no bytes.
     #[must_use]
     pub const fn max_continuations(mut self, n: u32) -> Self {
-        self.max_continuations = n;
+        self.max_continuations = Some(n);
         self
     }
 
@@ -445,13 +447,19 @@ impl Config {
     /// Effective value of [`max_header_block`](Self::max_header_block).
     #[must_use]
     pub const fn get_max_header_block(&self) -> u32 {
-        self.max_header_block
+        match self.max_header_block {
+            Some(bytes) => bytes,
+            None => clamp(self.max_header_list_size, 64 * 1024, u32::MAX),
+        }
     }
 
     /// Effective value of [`max_continuations`](Self::max_continuations).
     #[must_use]
     pub const fn get_max_continuations(&self) -> u32 {
-        self.max_continuations
+        match self.max_continuations {
+            Some(count) => count,
+            None => 32 + self.get_max_header_block() / frame::DEFAULT_MAX_FRAME_SIZE,
+        }
     }
 
     /// Effective value of [`encoder_table_size`](Self::encoder_table_size).
@@ -568,8 +576,20 @@ fn documented_config_defaults() {
         crate::limits::HARD_CAP
     );
     assert_eq!(config.max_interim, crate::Limits::new().max_interim());
-    assert_eq!(config.max_header_block, 64 * 1024);
-    assert_eq!(config.max_continuations, 32);
+    assert_eq!(config.get_max_header_block(), 64 * 1024);
+    assert_eq!(config.get_max_continuations(), 36);
+    for size in [0, 16384, 65536, 100_000, 262144, u32::MAX] {
+        let limits = config.max_header_list_size(size);
+        let block = limits.get_max_header_list_size().max(65536);
+        assert_eq!(limits.get_max_header_block(), block);
+        assert_eq!(limits.get_max_continuations(), 32 + block / 16384);
+        let explicit = config
+            .max_header_block(1)
+            .max_continuations(0)
+            .max_header_list_size(size);
+        assert_eq!(explicit.get_max_header_block(), 1);
+        assert_eq!(explicit.get_max_continuations(), 0);
+    }
     assert_eq!(config.encoder_table_size, 4096);
     assert_eq!(config.max_output, 256 * 1024);
     assert!(!config.auto_release);
@@ -2145,7 +2165,7 @@ impl<R: Role> Connection<R> {
                     return Err(ConnErrorKind::Protocol(Violation::UnexpectedContinuation));
                 };
                 b.continuations = b.continuations.saturating_add(1);
-                if b.continuations > self.config.max_continuations {
+                if b.continuations > self.config.get_max_continuations() {
                     return Err(ConnErrorKind::ContinuationFlood);
                 }
                 let (stream, end_stream) = (b.stream, b.end_stream);
@@ -2383,7 +2403,7 @@ impl<R: Role> Connection<R> {
     }
 
     fn append_block(&mut self, fragment: &[u8]) -> Result<(), Fail> {
-        if self.block.len() + fragment.len() > self.config.max_header_block as usize {
+        if self.block.len() + fragment.len() > self.config.get_max_header_block() as usize {
             return Err(ConnErrorKind::HeaderBlockTooLarge);
         }
         self.block.extend_from_slice(fragment);

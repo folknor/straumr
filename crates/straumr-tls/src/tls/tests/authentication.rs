@@ -158,8 +158,8 @@ fn platform_verifier_requires_a_name() {
             Err(Error::MissingServerName)
         ));
         assert!(matches!(
-            Connection::client(&cfg(true).server_name("").build().unwrap()),
-            Err(Error::MissingServerName)
+            cfg(true).server_name("").build(),
+            Err(crate::tls::ConfigError::InvalidServerName)
         ));
         for (name, ok) in [
             ("tls.example", true),

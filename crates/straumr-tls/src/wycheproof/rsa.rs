@@ -175,7 +175,7 @@ fn pss_verify() {
                 with_digest!(sha, D => {
                     match PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Exact(slen)).verify(pk,&msg,&sig) {
                         Err(_) => Outcome::Rejected,
-                        Ok(()) if PssSpec::<Mgf1Scheme<D, D>>::new(PssSalt::Any).verify(pk, &msg, &sig).is_err() => {
+                        Ok(()) if PssSpec::<Mgf1Scheme<D, D>>::verify_any_salt(pk, &msg, &sig).is_err() => {
                             Outcome::Wrong("any-salt verify disagrees")
                         }
                         Ok(()) => Outcome::Accepted,
@@ -185,7 +185,7 @@ fn pss_verify() {
                 with_digest!(sha, D => with_digest!(mgf_sha, M => {
                     match PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Exact(slen)).verify(pk,&msg,&sig) {
                         Err(_) => Outcome::Rejected,
-                        Ok(()) if PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Any).verify(pk, &msg, &sig).is_err() => {
+                        Ok(()) if PssSpec::<Mgf1Scheme<D, M>>::verify_any_salt(pk, &msg, &sig).is_err() => {
                             Outcome::Wrong("any-salt verify disagrees")
                         }
                         Ok(()) => Outcome::Accepted,

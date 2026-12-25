@@ -99,8 +99,21 @@ fn test_freed_buffers_hold_no_message_bytes() {
     }
     let single = client_frame(0x1, true, small.as_bytes());
 
+    let target = format!("/{small}");
     ARMED.store(true, Ordering::SeqCst);
 
+    {
+        use straumr_ws::{ClientHandshake, ClientOpening, ServerHandshake};
+
+        let handshake = ClientHandshake::with_nonce([0; 16])
+            .with_header("authorization", small.as_bytes())
+            .unwrap();
+        let opening = ClientOpening::new(handshake.clone(), "example.org", &target).unwrap();
+        let (parsed, _) = ServerHandshake::from_head(opening.request())
+            .unwrap()
+            .unwrap();
+        drop(parsed.clone());
+    }
     let mut conn = Connection::server();
     // A message over `retain` in three fragments: the reassembly buffer
     // doubles as it arrives, then is freed by the next poll.

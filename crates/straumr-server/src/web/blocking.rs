@@ -210,6 +210,13 @@ impl Server {
     /// its handshake on until it is closed, with a request in progress or as
     /// an upgraded session.
     pub fn serve(self) -> io::Result<usize> {
+        #[cfg(feature = "tokio")]
+        if self.app.needs_tokio_time {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "App::request_timeout requires the Tokio server",
+            ));
+        }
         if self.places.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -1729,6 +1736,17 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn request_deadline_is_rejected_before_accepting() {
+        let mut app = App::default();
+        app.request_timeout(Duration::from_secs(1));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Server::new(app).tcp(listener);
+        server.shutdown_handle().shutdown();
+        assert_eq!(server.serve().unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
 
     fn lent() -> Arc<Lent> {
         Arc::new(Lent {

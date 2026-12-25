@@ -165,7 +165,7 @@ fn expand_label<D: Digest>(secret: &[u8], label: &[u8], context: &[u8], out: &mu
     info.push(u8::try_from(context.len()).expect("TLS label context fits in one byte"));
     info.extend_from_slice(context);
 
-    let prk = Prk::<D>::from_secret(secret);
+    let prk = Prk::<D>::from_secret(secret).expect("a secret of the schedule is one hash long");
     hkdf_expand::<D>(&prk, &info, out);
 }
 

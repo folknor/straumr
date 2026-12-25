@@ -211,6 +211,13 @@ impl BlindingCache {
         self.take_locked(mont, t, refresh)
     }
 
+    /// Has the next operation derive a fresh pair. One that is at work in
+    /// another thread may still store its successor over this, which costs no
+    /// more than another check that fails.
+    fn discard(&self) {
+        self.uses_left.store(0, Ordering::Relaxed);
+    }
+
     pub(super) fn try_lock(&self) -> Option<BlindingLock<'_>> {
         self.lock
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -871,6 +878,12 @@ fn raw_private_full_width(
 /// Check every private result before release, including keys without
 /// primes. A failed CRT attempt gets one full-width recomputation.
 /// A failed full-width check returns an error even for padded signatures.
+///
+/// The fault is reported each time and not made the caller's error. No faulty
+/// value leaves either way, and refusing would only take a server down for a
+/// result that can still be had. Nor is the CRT given up for this key after a
+/// fault: a machine that miscomputed once would then sign at a quarter of the
+/// speed until it is restarted.
 pub(super) fn raw_private_checked_boxed(
     key: &BoxedRsaPrivateKey,
     c: &BoxedUint,
@@ -904,13 +917,22 @@ pub(super) fn raw_private_checked_boxed(
         if verified(&m) {
             return Ok(m);
         }
+        // The damage may be in the cached pair, which later ones are made from.
+        key.blind_cache.discard();
     }
-    let m = raw_private_full_width(key, nonce, salt, c)?;
-    if verified(&m) {
-        Ok(m)
-    } else {
-        Err(super::Error::InvalidKey)
+    let result = raw_private_full_width(key, nonce, salt, c).and_then(|m| {
+        if verified(&m) {
+            Ok(m)
+        } else {
+            Err(super::Error::InvalidKey)
+        }
+    });
+    if key.crt.is_some() {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsRsaFault {
+            recovered: result.is_ok(),
+        });
     }
+    result
 }
 
 #[test]

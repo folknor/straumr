@@ -184,28 +184,6 @@ As a function in `bignum/boxed.rs`, `boxed_montgomery.rs`, `montgomery.rs`,
 for this, with the hex decoders in it. A textlint on the constant
 `9e37_?79b9_?7f4a_?7c15` with one owner would hold it.
 
-## CRY-021 - Every AEAD has a panicking and a fallible form, and the wrong one is used
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`Gcm` and `ChaCha20Poly1305` have `encrypt`, which panics on an oversized input, and
-`try_encrypt`. Production calls only the panicking one (`tls/crypto/aead.rs`,
-`der/pkcs8/pbes2.rs`), and `try_encrypt` is called by `encrypt` and tests. Both
-documentations tell a caller with untrusted sizes to use the fallible form.
-Opening has only the fallible form, sealing in TLS is bounded by the record size,
-and in PBES2 the limit is out of reach, so nothing can panic today. It is the shape
-that is off: the caller that is right by argument uses the form that aborts.
-
-The same pairs: `ChaCha20::apply_keystream` with `try_apply_keystream`, and
-`hkdf_expand` with `try_hkdf_expand`. `pbkdf2` has one fallible form under the plain
-name. Three conventions in one scope. `Prk::from_secret` panics on a wrong length
-and has no fallible form, although it is public.
-
-Move: one form, fallible, under the plain name. The module `cipher` is private, so
-this touches three callers.
-
-Enforceable: by there being no second form.
-
 ## CRY-025 - The wide x86 kernels for ECB and CBC serve one private key file
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -350,53 +328,6 @@ short table there or in `CPU.md` would answer the question. The TLS engines have
 way in. A caller with an RSA-16384 root cannot admit it, and one who wants to cap
 verification cost at 4096 cannot either. The minimum can also be set above the
 maximum. Then no RSA is left, which is documented and not refused where it is set.
-
-## CRY-049 - A CRT fault while signing leaves no trace
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`raw_private_checked_boxed` (`rsa/private_op.rs`) computes the signature by CRT
-and checks it with the public exponent. If the check fails it runs the full-width
-path and returns that. The caller gets a correct signature, and nothing is
-reported.
-
-A key that passed import does not fail that check unless the machine
-miscomputed, memory was damaged, a kernel is wrong, or somebody is injecting
-faults. The comment in the code names the attack (Boneh, DeMillo, Lipton). It is
-the most significant thing that can happen in this file, and the operator's only
-hint is that signing got slower. The full-width power is several times the work,
-and if the damage is in the key's CRT values it is paid on every signature from
-then on.
-
-The same function's failure to take a lock is reported as an event. So the trivial
-case has a diagnostic and the serious one has none. `keygen.rs` knows it: "Signing
-goes on without that path if its result is wrong, so a signature would not tell
-that it does not work."
-
-Add `Event::TlsRsaCrtFault` at `Level::Warn` or `Error`, and consider whether a key
-that has done this once should go on using the CRT. Enforceable by a test:
-`corrupted_crt_half_falls_back_to_correct_signature` already builds the case and
-could require the event.
-
-## CRY-053 - The unchecked constructors panic on an even modulus
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`from_components`, `from_components_with_primes` and
-`from_components_with_other_primes` panic for an even or zero `n`, which is
-documented, and check nothing else. The checked constructor from components,
-`from_crt_components`, exists only in `rsa/fixtures.rs` for tests. So a caller with
-raw numbers has the choice of a panic or writing DER to reach a check.
-`Ps256Signer::new` documents that it relies on signing to find a bad key. Promote
-the checked one to the public API and make the unchecked ones crate-private.
-
-## CRY-054 - A PSS salt that can only be verified is refused at run time
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`PssSpec::sign` returns `InvalidSaltPolicy` for `PssSalt::Any`. The error variant
-exists for this alone. Verification takes `Option<usize>` anyway, so `sign` could
-take a type without `Any`, and the variant goes away.
 
 ## CRY-056 - Four shapes for "it did not verify"
 

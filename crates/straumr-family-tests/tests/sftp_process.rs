@@ -93,7 +93,7 @@ fn a_process_that_never_stops_writing_is_given_up_on_time() {
         ..patient()
     };
     for error in refusals("babble", &options) {
-        let Error::TimedOut { limit, failure } = error else {
+        let Error::TimedOut { limit, failure, .. } = error else {
             panic!("{error}");
         };
         assert_eq!(limit, Timeout::Connect);

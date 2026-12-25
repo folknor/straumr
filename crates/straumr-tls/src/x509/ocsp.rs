@@ -595,7 +595,7 @@ impl OcspResponse {
     /// [`VerifiedStaple::signer`] for that.
     pub fn delegated_responder_cert(&self) -> Result<Option<Certificate>, Error> {
         let id = self.responder_id()?;
-        self.named(&id)?
+        self.named(&id, false)?
             .first()
             .map(|cert| Certificate::from_der(cert.der.to_vec()))
             .transpose()
@@ -603,24 +603,39 @@ impl OcspResponse {
 
     /// The certificates in `BasicOCSPResponse.certs` that `id` names. More than one
     /// can: a renewed one keeps its name, or its key. They come in any order, with
-    /// others among them, and one that cannot be read names nobody.
-    fn named(&self, id: &ResponderId<'_>) -> Result<Vec<Embedded<'_>>, Error> {
+    /// others among them. Report the first unreadable candidate only when
+    /// neither the issuer nor any readable certificate matches.
+    fn named(
+        &self,
+        id: &ResponderId<'_>,
+        issuer_matches: bool,
+    ) -> Result<Vec<Embedded<'_>>, Error> {
         let mut found = Vec::new();
         let Some(certs) = self.basic_parts()?.certs_inner else {
             return Ok(found);
         };
         let mut list = Reader::only_sequence(certs)?;
         let mut index = 0;
+        let mut first_error = None;
         while !list.is_empty() {
             let der = list.read_element()?;
-            if let Ok(cert) = Certificate::from_der(der.to_vec())
-                && let (Ok(subject), Ok(bits)) =
-                    (cert.subject_der(), cert.subject_public_key_bits())
-                && id.names(subject, bits)
-            {
-                found.push(Embedded { index, der });
+            let matches = Certificate::from_der(der.to_vec()).and_then(|cert| {
+                Ok(id.names(cert.subject_der()?, cert.subject_public_key_bits()?))
+            });
+            match matches {
+                Ok(true) => found.push(Embedded { index, der }),
+                Ok(false) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
             index += 1;
+        }
+        if !issuer_matches
+            && found.is_empty()
+            && let Some(error) = first_error
+        {
+            return Err(error);
         }
         Ok(found)
     }
@@ -645,7 +660,7 @@ impl OcspResponse {
         let signers: Vec<_> = issuer
             .then_some(None)
             .into_iter()
-            .chain(self.named(&id)?.into_iter().map(Some))
+            .chain(self.named(&id, issuer)?.into_iter().map(Some))
             .collect();
         if signers.is_empty() {
             return Err(OcspCheckError::ResponderId);
@@ -1818,11 +1833,26 @@ mod tests {
         )
         .expect("issue responder");
 
-        // The OCSP response is signed by the delegated responder key; the
-        // delegated cert is embedded in `BasicOCSPResponse.certs[0]`.
+        // Keep the responder ID but supply only an unreadable certificate.
+        let mut builder =
+            OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+                .unwrap()
+                .delegated_responder_cert(responder_cert.to_der().to_vec());
+        builder.certs.clear();
+        let bad = vec![0x30, 0];
+        // A SEQUENCE is all that `from_der` asks for: the subject is what fails.
+        let unreadable = Certificate::from_der(bad.clone()).unwrap();
+        let expected = unreadable.subject_der().unwrap_err();
+        let resp = builder
+            .embed(bad)
+            .sign(&CertSigner::Ecdsa(&responder_key))
+            .unwrap();
+        assert_eq!(resp.delegated_responder_cert().err(), Some(expected));
+
         let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
             .delegated_responder_cert(responder_cert.to_der().to_vec())
+            .embed(vec![0x30, 0])
             .sign(&CertSigner::Ecdsa(&responder_key))
             .unwrap();
 

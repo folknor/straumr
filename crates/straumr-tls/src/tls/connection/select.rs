@@ -182,9 +182,17 @@ impl SessionEngine for ServerSelector {
     fn exporter(&self, _label: &[u8], _context: &[u8], _out: &mut [u8]) -> Result<(), Error> {
         Err(Error::InappropriateState)
     }
-    fn resolve(&mut self) -> Option<Box<dyn SessionEngine>> {
-        self.resolved.take()
+    fn resolve(mut self: Box<Self>) -> Box<dyn SessionEngine> {
+        match self.resolved.take() {
+            Some(engine) => engine,
+            None => self,
+        }
     }
+}
+
+enum ClientEngine {
+    Tls13(Box<ClientConnection>),
+    Decided(Box<dyn SessionEngine>),
 }
 
 /// Version-spanning client. Starts as a TLS 1.3 client that emitted a hybrid
@@ -193,11 +201,8 @@ impl SessionEngine for ServerSelector {
 /// replays the buffered server flight into it. At most one downgrade
 /// happens; once the version is decided the engine goes to the facade.
 pub(super) struct ClientSelector {
-    /// The provisional TLS 1.3 engine, live from the start: it sent the
-    /// hello and processes the server's answer.
-    tls13: Option<Box<ClientConnection>>,
-    /// The engine the decision settled on, until the facade takes it.
-    decided: Option<Box<dyn SessionEngine>>,
+    engine: ClientEngine,
+    committed_tls13: bool,
     /// The 1.2 engine's configuration, until a downgrade spends it.
     downgrade: Option<Downgrade>,
     /// The exact ClientHello handshake-message bytes the 1.3 engine emitted -
@@ -214,8 +219,8 @@ impl ClientSelector {
         // seed the 1.2 engine on downgrade.
         let sent_ch = tls13.sent_client_hello().to_vec();
         Self {
-            tls13: Some(Box::new(tls13)),
-            decided: None,
+            engine: ClientEngine::Tls13(Box::new(tls13)),
+            committed_tls13: false,
             downgrade: Some(downgrade),
             sent_ch,
             recv_buffer: Vec::new(),
@@ -225,29 +230,21 @@ impl ClientSelector {
     /// The engine every call goes to: the decided one, else the
     /// provisional TLS 1.3 engine.
     fn live(&self) -> &dyn SessionEngine {
-        match (&self.decided, &self.tls13) {
-            (Some(engine), _) => engine.as_ref(),
-            (None, Some(tls13)) => tls13.as_ref(),
-            (None, None) => {
-                unreachable!("a client selector holds an engine until it hands it over")
-            }
-        }
-    }
-    fn live_mut(&mut self) -> &mut dyn SessionEngine {
-        match (&mut self.decided, &mut self.tls13) {
-            (Some(engine), _) => engine.as_mut(),
-            (None, Some(tls13)) => tls13.as_mut(),
-            (None, None) => {
-                unreachable!("a client selector holds an engine until it hands it over")
-            }
+        match &self.engine {
+            ClientEngine::Tls13(c) => c.as_ref(),
+            ClientEngine::Decided(c) => c.as_ref(),
         }
     }
 
-    /// Commits to the provisional TLS 1.3 engine.
-    fn keep_tls13(&mut self) {
-        if let Some(tls13) = self.tls13.take() {
-            self.decided = Some(tls13);
+    fn live_mut(&mut self) -> &mut dyn SessionEngine {
+        match &mut self.engine {
+            ClientEngine::Tls13(c) => c.as_mut(),
+            ClientEngine::Decided(c) => c.as_mut(),
         }
+    }
+
+    fn keep_tls13(&mut self) {
+        self.committed_tls13 = true;
         self.recv_buffer = Vec::new();
     }
 }
@@ -278,8 +275,8 @@ impl Observed for ClientSelector {
 
 impl SessionEngine for ClientSelector {
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
-        if let Some(engine) = &mut self.decided {
-            return engine.feed(wire);
+        if self.committed_tls13 {
+            return self.live_mut().feed(wire);
         }
         // Undecided: only the 1.3 engine is live. It sees the bytes first;
         // whatever it has not settled is then retained so it can be replayed
@@ -289,8 +286,9 @@ impl SessionEngine for ClientSelector {
         // certificate chain) is legitimate and decides the version by
         // itself, so the peek bound must only ever apply to bytes we would
         // actually keep around.
-        let Some(c) = &mut self.tls13 else {
-            return Err(Error::InappropriateState);
+        let c = match &mut self.engine {
+            ClientEngine::Tls13(c) => c,
+            ClientEngine::Decided(engine) => return engine.feed(wire),
         };
         c.read_tls(wire);
         if let Err(error) = c.process_new_packets() {
@@ -311,8 +309,7 @@ impl SessionEngine for ClientSelector {
             let mut buffered = core::mem::take(&mut self.recv_buffer);
             buffered.extend_from_slice(wire);
             let r = t12.feed(&buffered);
-            self.tls13 = None;
-            self.decided = Some(t12);
+            self.engine = ClientEngine::Decided(t12);
             return r;
         }
         // The 1.3 engine fixed its suite (ServerHello processed) ⇒ committed
@@ -361,7 +358,11 @@ impl SessionEngine for ClientSelector {
     fn request_key_update(&mut self) -> Result<(), Error> {
         self.live_mut().request_key_update()
     }
-    fn resolve(&mut self) -> Option<Box<dyn SessionEngine>> {
-        self.decided.take()
+    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
+        match self.engine {
+            ClientEngine::Decided(engine) => engine,
+            ClientEngine::Tls13(c) if self.committed_tls13 => c,
+            ClientEngine::Tls13(_) => self,
+        }
     }
 }

@@ -235,3 +235,34 @@ test("http-compress refuses a short run and another coding", function()
         assert(r.outcome == "failed", r.outcome)
     end
 end)
+
+local function ws_idle(count)
+    return block {
+        "setup_ms=800", "window_ms=40001", "teardown_ms=5100",
+        "connections=" .. count, "idle_bytes_per_connection=7100",
+        "idle_ticks=1", "keepalive_ticks=4", "broadcast_bytes_per_connection=7500",
+        "broadcast_1_ms=1", "broadcast_2_ms=2", "broadcast_3_ms=3",
+        "broadcast_4_ms=4", "broadcast_5_ms=5",
+    }
+end
+
+test("ws-idle keeps the fixed observation and five broadcasts", function()
+    local r = run {
+        bench = "ws-idle",
+        params = { "--connections", "80" },
+        calls = { { exit = 0, stderr = ws_idle(80) } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    assert(r.calls[1].argv[1] == "ws-idle")
+    assert(r.calls[1].argv[2] == "--connections" and r.calls[1].argv[3] == "80")
+    assert(r.record.child.broadcast_5_ms == 5)
+end)
+
+test("ws-idle rejects a different connection count", function()
+    local r = run {
+        bench = "ws-idle",
+        params = { "--connections", "80" },
+        calls = { { exit = 0, stderr = ws_idle(79) } },
+    }
+    assert(r.outcome == "failed", r.reason)
+end)

@@ -448,7 +448,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // RFC 8446 §4.4.1: rewrite the transcript so that subsequent hashes
         // see `message_hash(Hash(CH1)) || HRR || ...`. This MUST happen
         // before we feed HRR bytes.
-        self.core.transcript.replace_with_message_hash();
+        self.core.transcript.replace_with_message_hash()?;
 
         let hrr = ServerHello {
             random: HRR_RANDOM,
@@ -1086,7 +1086,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         self.core.emit_handshake(&server_hello);
         self.suite = Some(suite);
 
-        let th = self.core.transcript.current_hash();
+        let th = self.core.transcript.current_hash()?;
         let chts = ks.client_handshake_traffic_secret(th.as_slice());
         let shts = ks.server_handshake_traffic_secret(th.as_slice());
 
@@ -1121,11 +1121,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // via `provide_signature`; the rest of the flight (CertificateVerify
         // + Finished + key install) runs then. For an in-process key we
         // sign inline and continue.
-        let th = self.core.transcript.current_hash();
+        let th = self.core.transcript.current_hash()?;
         let content = certificate_verify_content(true, th.as_slice());
-        let scheme = self
-            .negotiated_sig_scheme
-            .expect("signature scheme negotiated during ClientHello");
         if matches!(self.config.identity.key, SigningKey::External { .. }) {
             self.pending_flight = Some(Box::new(PendingServerFlight {
                 scheme,
@@ -1183,14 +1180,14 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         ch_random: [u8; 32],
     ) -> Result<(), Error> {
         let suite = self.suite.ok_or(Error::InappropriateState)?;
-        self.send_finished(suite, shts);
+        self.send_finished(suite, shts)?;
         // CertificateVerify and Finished must be queued before the flight
         // counts as sent.
         self.core.check_write_error()?;
 
         // Derive application traffic secrets over Hash(CH..server Finished).
         ks.enter_master();
-        let th_app = self.core.transcript.current_hash();
+        let th_app = self.core.transcript.current_hash()?;
         let cats = ks.client_application_traffic_secret(th_app.as_slice());
         let sats = ks.server_application_traffic_secret(th_app.as_slice());
         let ems = ks.exporter_master_secret(th_app.as_slice());
@@ -1342,12 +1339,13 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         self.core.emit_handshake(&msg);
     }
 
-    fn send_finished(&mut self, suite: SuiteParams, shts: &Secret) {
-        let th = self.core.transcript.current_hash();
+    fn send_finished(&mut self, suite: SuiteParams, shts: &Secret) -> Result<(), Error> {
+        let th = self.core.transcript.current_hash()?;
         let verify_data = finished_verify_data(suite.hash, shts, th.as_slice());
         let mut msg = alloc::vec![hs_type::FINISHED];
         with_len_u24(&mut msg, |b| b.extend_from_slice(verify_data.as_slice()));
         self.core.emit_handshake(&msg);
+        Ok(())
     }
 
     /// mTLS: process the client's `Certificate` message. Empty chain is
@@ -1423,7 +1421,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         // The transcript at this point includes everything up to (and not
         // including) this CertificateVerify, which is exactly the input the
         // client signed.
-        let th = self.core.transcript.current_hash();
+        let th = self.core.transcript.current_hash()?;
         let content = certificate_verify_content(false, th.as_slice());
         let leaf_key = self
             .client_leaf_key
@@ -1455,7 +1453,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
 
         // RFC 8446 §4.4.4: an incorrect Finished MUST terminate the
         // connection with `decrypt_error`.
-        let th = self.core.transcript.current_hash();
+        let th = self.core.transcript.current_hash()?;
         crate::tls::crypto::verify_finished(
             suite.hash,
             &keys.handshake_secret,

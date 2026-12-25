@@ -50,6 +50,21 @@ fn idle(socket: &TcpStream) -> Duration {
     seconds(socket, TCP_KEEPIDLE)
 }
 
+/// Both servers have the same, also after somebody has replaced the configuration.
+#[test]
+fn the_defaults_are_those_of_the_configuration() {
+    use straumr_server::web::{Config, blocking};
+    for config in [
+        Config::default(),
+        Server::new(App::default()).config,
+        blocking::Server::new(App::default()).config,
+    ] {
+        let tcp = config.transport.tcp;
+        assert_eq!(tcp.keepalive, Some(Duration::from_secs(60)));
+        assert_eq!(tcp.user_timeout_floor, Some(Duration::from_secs(90)));
+    }
+}
+
 #[tokio::test]
 async fn an_accepted_socket_has_the_keepalive_asked_for() {
     let unusual = Some(Duration::from_secs(37));

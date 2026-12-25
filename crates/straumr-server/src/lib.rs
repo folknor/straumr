@@ -322,10 +322,12 @@ pub struct TcpOptions {
     pub user_timeout_floor: Option<Duration>,
 }
 impl TcpOptions {
-    /// TCP defaults for the Tokio listener. The blocking transport keeps
-    /// the system defaults unless configured by the caller.
-    #[cfg(all(feature = "tokio", feature = "web"))]
-    pub(crate) const RUNTIME: Self = Self {
+    /// The defaults of `web::Config`, for both of its servers. A client that is
+    /// gone without a word could else hold an upgraded session for as long as
+    /// nothing is sent. `TransportConfig` alone, which the callback server
+    /// goes by, leaves both to the system.
+    #[cfg(feature = "web")]
+    pub(crate) const WEB: Self = Self {
         keepalive: Some(Duration::from_secs(60)),
         user_timeout_floor: Some(Duration::from_secs(90)),
     };

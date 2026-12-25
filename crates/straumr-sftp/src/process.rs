@@ -268,8 +268,9 @@ pub(crate) fn prepare_process(command: &mut std::process::Command, stderr: Optio
     }
 }
 
-pub(crate) fn spawn_error(source: std::io::Error) -> crate::Error {
+pub(crate) fn spawn_error(source: std::io::Error, default_program: bool) -> crate::Error {
     crate::Error::Spawn {
+        default_program,
         source: source.into(),
     }
 }

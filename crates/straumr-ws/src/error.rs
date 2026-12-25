@@ -196,11 +196,9 @@ pub enum WsError {
     /// past the message timeout (a slow peer holds its memory). A Close with 1008 was queued; flush it,
     /// then close the transport.
     MessageTimeout,
-    /// Memory for an incoming message could not be allocated: the system
-    /// is out of memory (the message itself was within its budget). A
-    /// Close with 1011 (Internal Error) was queued instead of the process
-    /// aborting; flush it, then close the transport, and lower the budgets
-    /// or the number of connections.
+    /// A connection buffer could not grow. A refused data send leaves
+    /// earlier output intact. Receive failures attempt a 1011 Close when
+    /// there is enough memory to queue it.
     AllocationFailed,
 }
 
@@ -273,7 +271,7 @@ impl fmt::Display for WsError {
             Self::IdleTimeout => "no input within the idle timeout",
             Self::CloseTimeout => "the connection did not finish closing within the close timeout",
             Self::MessageTimeout => "a message stayed incomplete past the message timeout",
-            Self::AllocationFailed => "memory for an incoming message could not be allocated",
+            Self::AllocationFailed => "memory for a connection buffer could not be allocated",
         };
         f.write_str(msg)
     }

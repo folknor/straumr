@@ -28,14 +28,16 @@ pub struct Prk<D: Digest>(Zeroizing<DigestBuffer<D::Output>>);
 
 impl<D: Digest> Prk<D> {
     /// Imports an existing pseudorandom secret, such as a TLS 1.3 derived
-    /// secret. The caller is responsible for the secret's provenance.
-    ///
-    /// # Panics
-    /// Panics if `secret` is not exactly one digest output long.
-    pub fn from_secret(secret: &[u8]) -> Self {
+    /// secret. The caller is responsible for the secret's provenance. `None`
+    /// if `secret` is not exactly one digest output long.
+    pub fn from_secret(secret: &[u8]) -> Option<Self> {
         let mut key = Zeroizing::digest(D::zeroed_output());
-        key.bytes.as_mut().copy_from_slice(secret);
-        Self(key)
+        let bytes = key.bytes.as_mut();
+        if bytes.len() != secret.len() {
+            return None;
+        }
+        bytes.copy_from_slice(secret);
+        Some(Self(key))
     }
 
     /// Borrows the pseudorandom key bytes.
@@ -142,6 +144,14 @@ mod tests {
                  9d201395faa4b61a96c8"
             )
         );
+    }
+
+    #[test]
+    fn a_secret_has_the_length_of_the_digest() {
+        for (len, fits) in [(0, false), (31, false), (32, true), (33, false)] {
+            let prk = Prk::<Sha256>::from_secret(&[7; 33][..len]);
+            assert_eq!(prk.is_some(), fits, "{len}");
+        }
     }
 
     #[test]

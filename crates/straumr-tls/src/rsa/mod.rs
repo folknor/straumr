@@ -104,8 +104,6 @@ pub enum Error {
     Exponent,
     /// More factors than permitted by the private key policy.
     PrimeCount,
-    /// Signing requires a definite PSS salt length.
-    InvalidSaltPolicy,
     /// The random source failed, or what it gave was no use.
     Entropy(crate::rng::RngError),
     /// The message (or encoded digest) is too long for the modulus.
@@ -127,7 +125,6 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
             Error::Der(_) => "the encoding of the RSA key is invalid",
-            Error::InvalidSaltPolicy => "PSS salt recovery is verification-only",
             Error::Entropy(_) => "no usable randomness for the RSA operation",
             Error::MessageTooLong => "message too long for RSA modulus",
             Error::InvalidLength => "signature length mismatch",

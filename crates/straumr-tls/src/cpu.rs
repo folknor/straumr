@@ -636,13 +636,13 @@ pub(crate) fn count_wiped(f: impl FnOnce()) -> usize {
 /// The one report of which accelerated kernels a differential test ran
 /// against its reference on this host, so a test log shows the coverage the
 /// CPU (and any `STRAUMR_TEST_CPU` mask) allowed: `what: RUNNING kernel` or
-/// `what: SKIPPED kernel (not supported here)`. Returns `ran`.
+/// `SKIPPED: what: kernel (not supported here)`. Returns `ran`.
 #[cfg(test)]
 pub(crate) fn report_kernel(what: &str, kernel: &dyn core::fmt::Display, ran: bool) -> bool {
     if ran {
         std::eprintln!("{what}: RUNNING {kernel}");
     } else {
-        std::eprintln!("{what}: SKIPPED {kernel} (not supported here)");
+        straumr_test_support::skipped(format_args!("{what}: {kernel} (not supported here)"));
     }
     ran
 }
@@ -660,8 +660,19 @@ pub(crate) fn assert_granted_on_a_mac(needed: Features, granted: bool) {
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
+fn switch(name: &str) -> bool {
+    match std::env::var_os(name) {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(_) => panic!("{name} must be unset or 1"),
+    }
+}
+
+// The manual dispatch check also verifies the build lacks compile-time
+// acceleration, which the per-level coverage checks cannot establish.
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn expect_xmm() -> bool {
-    std::env::var_os("STRAUMR_EXPECT_XMM").is_some()
+    switch("STRAUMR_EXPECT_XMM")
 }
 
 #[cfg(test)]
@@ -688,6 +699,7 @@ mod tests {
             "adx" "avx512bitalg" "avx512cd" "avx512dq" "avx512vbmi" "avx512vbmi2" "avx512vnni"
             "avx512vpopcntdq" "gfni" "lzcnt" "movbe" "rdrand" "rdseed" "xsavec" "xsaves"
         ];
+        let native = switch("STRAUMR_NATIVE_BUILD");
         let sandy_bridge = levels::named("sandybridge").features;
         let beyond: Vec<&str> = COMPILED_IN
             .iter()
@@ -696,7 +708,7 @@ mod tests {
             .map(|(name, _)| *name)
             .collect();
         assert!(
-            beyond.is_empty() || std::env::var_os("STRAUMR_NATIVE_BUILD").is_some(),
+            beyond.is_empty() || native,
             "compiled with {beyond:?}, beyond the Sandy Bridge baseline; build for the baseline \
              CPU, or set STRAUMR_NATIVE_BUILD for a build that never leaves this machine"
         );

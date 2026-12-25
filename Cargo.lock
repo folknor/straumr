@@ -1483,6 +1483,7 @@ dependencies = [
  "straumr-sftp",
  "straumr-test-support",
  "straumr-tls",
+ "straumr-ws",
  "tokio",
 ]
 

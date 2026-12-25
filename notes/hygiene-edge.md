@@ -198,19 +198,6 @@ Host names are ruled out by the crate's promise ("no URLs"), but typed fields ar
 - `ProxyMarkedDown` and `ProxyRouteFailed`: the scheme, and the route's index and
   count. With two proxies the log cannot tell a dead one from two.
 
-## EDGE-014 - Three proxy events have names that mislead
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-- `ProxyWpadCandidateFailed` is sent when a candidate is known to have **no** script,
-  which is the normal way on. If a candidate really fails, which ends the search and
-  fails the lookup, nothing is sent (`search` in `pac/script.rs`).
-- `ProxyDiscoveryUnavailable` stands for "this network has no script" and for "this
-  build has no engine" (`Inner::system`). The second is permanent, a matter of the
-  build, and repeated at every connection.
-- `ProxyPasswordRefused` is also sent for `LoginVerdict::Exhausted`, of which
-  `reference/error-model.md` says that it "says less than a refusal".
-
 ## EDGE-015 - `ProxySystemSettingsSelected` is sent for each lookup and not for each change
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -515,25 +502,6 @@ Move: a small module of the family tests with the roles as an enum, the names an
 numbers, used by both sides. `openssh.rs` uses `common::process`.
 Enforce: the enum makes an unknown role impossible.
 
-## EDGE-049 - `ssh` options that cannot have an effect are taken in silence
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`SshConfig::option("StrictHostKeyChecking", "no")`, `"BatchMode"`, `"ConnectTimeout"` and
-some twenty more are put on the command line behind the crate's own, where `ssh` ignores them.
-The rustdoc says so. The caller who has not read it believes that a setting holds, which for `ConnectTimeout` or `LogLevel`
-is a nuisance and for `ForwardAgent` or `ControlPath` a wrong idea of what runs. All names that `command` sets are known at that point.
-
-A name that `ssh` does not know is worse off: it passes `validate` too and is found by
-`ssh` at the first connect, as `Error::Connect` with the text of its parser.
-
-Move: `command` keeps the names it has set and refuses a second one with a new
-`SettingFault`. Those that take several values, such as `IdentityFile`, are left
-out. For unknown names `validate` could run `ssh -G`, which parses everything and connects
-to nothing. With a user's configuration that can run its `Match exec`, so only where the
-configuration is isolated.
-Enforce: `set` records the name itself, so a new fixed option is covered by being set.
-
 ## EDGE-050 - The environment that `ssh` gets is written down nowhere
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -649,26 +617,6 @@ Move: `SftpEnded { session, reason }`, from `Client::end_with`, which is the one
 every end goes through, and `SftpPipeFailed { op, kind }` from `PipeFailure::new` for all.
 Enforce: both are single places already. A test like `tests/diagnostics.rs` for each reason.
 
-## EDGE-061 - An SFTP timeout does not say how long, nor a failure of what
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- `Error::TimedOut` names the limit, `Idle`, and not its length. "timed out: no progress from
-  the server" cannot be acted on without the source of the program.
-- No error has or offers the host. The family keeps hosts out of `Display`, by
-  `reference/error-model.md`, and straumr-http has `origin()` for whoever asks. Here nobody
-  can ask.
-- `Error::Spawn` says "cannot start the SFTP process" and leaves the program out, as it does
-  with every setting. But when the caller has set none, the crate chose it. `/usr/bin/ssh` or
-  "the first in `PATH`" gives nothing away and is what the reader needs.
-- `InvalidConfig` for a timeout says "the timeout is out of range", not which range.
-- What `ssh` said on standard error while all went well is kept, 16 KiB of it, and can be read
-  only if the session fails later. A warning at login is lost.
-
-Move: the duration in `TimedOut`, a `program` in `Spawn` that says only "the default" or "the
-configured one", an accessor `messages()` on a live session.
-Enforce: fields of the variants.
-
 ## EDGE-062 - A `close` that runs out of time is a success
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -741,3 +689,14 @@ Three of these are worth doing as one change each:
 3. **A `clippy.toml` for the crate**, as straumr-proxy has one, with `std::env`,
    `File::open`, `thread::sleep`, `tokio::time::sleep` and `Instant::now`. The `workspace`
    script already compares the family's list with that of a crate that has its own.
+
+## EDGE-073 - A NetworkManager profile that goes away during the lookup may fail all of it
+
+*Read from the code, not verified; paths relative to `crates/straumr-proxy/src/`.*
+
+`system/posix.rs` asks `nmcli` for the active connections and then for the proxy settings of all of them in one call. If
+one of them disappears in between, `nmcli` may answer with an error for the whole call, and the read of the settings
+fails, for every target and until it is tried again. Before there was one call for each, and only that profile was lost.
+
+Move: find out what `nmcli` prints and returns for a list with an unknown UUID. If it fails as a whole, list and ask once
+more, and only then give up.

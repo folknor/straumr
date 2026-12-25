@@ -529,7 +529,7 @@ fn pki_public_hosts() {
     }
 }
 
-/// One handshake with every server of the list in SURVEY_HOSTS, one after the other
+/// One handshake with every server of the list in STRAUMR_SURVEY_HOSTS, one after the other
 /// and a second apart, under `policy` and with a configuration that `configure` completes. It prints
 /// what comes of them and judges nothing, but that the list can be read. A line of
 /// the list is `host:port`, with `/smtp` behind it for STARTTLS.
@@ -607,7 +607,7 @@ fn survey(
         drop(tls.close());
         Ok(said)
     };
-    let list = fs::read_to_string(std::env::var("SURVEY_HOSTS").unwrap()).unwrap();
+    let list = fs::read_to_string(straumr_test_support::survey_hosts()).unwrap();
     for entry in list.lines().filter(|line| !line.is_empty()) {
         match ask(entry) {
             Ok(said) => eprintln!("accepted  {entry}  {said}"),
@@ -627,7 +627,7 @@ fn survey(
 /// How servers fare without P-256 issuers.
 #[cfg(feature = "webpki-roots")]
 #[test]
-#[ignore = "requires public internet and a list of servers in SURVEY_HOSTS"]
+#[ignore = "requires public internet and a list of servers in STRAUMR_SURVEY_HOSTS"]
 fn survey_of_p256_issuers() {
     use straumr_tls::tls::IssuerPolicy;
     let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
@@ -635,20 +635,22 @@ fn survey_of_p256_issuers() {
 }
 
 /// Which group, cipher suite and signature servers choose: from our default offer,
-/// or with no other groups than those named in SURVEY_GROUPS, separated by commas. Certificates are
+/// or with no other groups than those named in STRAUMR_SURVEY_GROUPS, separated by commas. Certificates are
 /// not checked, since nothing is sent and an unknown root would hide the answer.
 #[cfg(feature = "webpki-roots")]
 #[test]
-#[ignore = "requires public internet and a list of servers in SURVEY_HOSTS"]
+#[ignore = "requires public internet and a list of servers in STRAUMR_SURVEY_HOSTS"]
 fn survey_of_key_exchange() {
     use straumr_tls::tls::NamedGroup;
-    let policy = match std::env::var("SURVEY_GROUPS") {
-        Ok(names) => {
+    let policy = match straumr_test_support::survey_groups() {
+        Some(names) => {
             let named = names.split(',').map(NamedGroup::from_name);
-            let groups = named.collect::<Option<Vec<_>>>().unwrap();
+            let groups = named
+                .collect::<Option<Vec<_>>>()
+                .expect("unknown group in STRAUMR_SURVEY_GROUPS");
             ClientPolicy::public().key_exchange_groups(&groups)
         }
-        Err(_) => ClientPolicy::public(),
+        None => ClientPolicy::public(),
     };
     survey(&policy, |config| {
         config

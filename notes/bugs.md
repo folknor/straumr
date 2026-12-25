@@ -226,22 +226,6 @@ and the mapping needs all three.
 `verifiers_refuse_by_cause` covers only ECDSA. Extending it to one malformed
 signature per family would hold the rule.
 
-## BUG-017 - Key export panics on a key without primes, also where it returns a `Result`
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`BoxedRsaPrivateKey::to_pkcs1_der` asserts that the primes are there. Everything
-above inherits it: `to_pkcs1_pem`, `to_pkcs8_der`, `to_pkcs8_pem`. The encrypted
-forms, `to_pkcs8_der_encrypted` and `to_pkcs8_pem_encrypted`, already return
-`Result`, and panic all the same; their docs do not say so. `from_components`,
-which makes such keys, is public, so a caller who builds a key from a JWK or HSM
-export without primes aborts the process by saving it.
-
-It should be an error. Better, make it unwritable: the two kinds of key are
-already different in blinding, CRT and export, so a key with primes could be its
-own type, or `primes: Option<Factors>` inside, in place of `p` and `q` that are
-zero to mean absent, `phi_n_minus_1: Option`, and `crt: Option`.
-
 ## BUG-020 - A contained panic leaves again when its payload is dropped
 
 *From `foundations`; paths relative to `crates/`.*
@@ -253,34 +237,6 @@ panics leaves `Guarded::drop` or `Cause::drop` as a panic, in the middle of
 taking a connection's task down, which is what both comments say must not happen.
 From reading, not reproduced. It takes a caller whose reader or error panics with
 such a payload.
-
-## BUG-021 - The HTTP/2 block budgets have to fit the list size, and only the client knows
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`max_header_block` (64 KiB) and `max_continuations` (32) bound the same section as
-`max_header_list_size`, before it is decoded. If the list size is raised alone, a
-head that the setting allows ends the *connection* with `ENHANCE_YOUR_CALM`
-(`HeaderBlockTooLarge`), and `is_abuse()` is true, so a gate may count it against
-the address.
-
-`straumr-http/src/session/http2.rs` found this out and derives both from the list
-size, with its own copies of the core's defaults (`FIELD_BLOCK`,
-`SPARE_CONTINUATIONS`) and a comment on why. `straumr-server` passes the caller's
-`Config` through (`Http2::limits`, `Conn::new` in `web/h2.rs`). An operator who
-sets only `.max_header_list_size(256 * 1024)` gets a server that advertises
-256 KiB and drops the connection of a client that sends 100 KiB of fields without
-Huffman coding. The docs of `max_header_list_size` promise "answered `431` ... and
-the connection goes on".
-
-This is a divergence in fact between the two drivers.
-
-Move: `max_header_block: Option<u32>` and `max_continuations: Option<u32>`,
-derived from the list size when unset, as the three budgets that follow
-`max_concurrent_streams` already are (`per_stream`). The client's two constants and
-its computation then go.
-Enforce: a test over list sizes, that a literal block of exactly that list size is
-accepted with only that setting changed.
 
 ## BUG-023 - `HttpHeadRejected` is reported for the wrong things and not for the right ones
 
@@ -362,21 +318,6 @@ first only.
 Direction: derive the overlapping HTTP/2 values from `Limits` unless set, or refuse a
 pair that differs, in the validation of HTTP-070.
 
-## BUG-026 - RFC 850 dates use a fixed window
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`HttpDate::parse_date` puts two-digit years into 1970 to 2069, "for compatibility
-with existing callers". RFC 9110 section 5.6.7 asks a recipient to read a year that
-appears more than 50 years in the future as the past, which needs the current time.
-The two agree on the split only while 50 years from now ends in 2069, which was in
-2019. Since then `-70` is 1970 here and 2070 by the RFC. The effect is small (a `Retry-After` or `If-Modified-Since` in a format that
-nobody has to send any more). The reason given is one this project does not accept:
-there are no existing callers to be compatible with.
-
-Move: take `now`, as every other time in this crate is handed in, or say that the
-window is ours and why.
-
 ## BUG-027 - A resolver, a DNS pool and an attempt delay do nothing once a proxy connector is installed
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -444,29 +385,6 @@ Repair: move `Flight` down into this crate and use it for both.
 
 Enforce: a test with a loader that blocks and two callers with short deadlines, which must run it once.
 
-## BUG-035 - A script server that answers 404 is "unreachable" on Windows and an error elsewhere, and no document says so
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-For a **named** script:
-
-- Boa: any status but 200 is `PacFetchFailure::Refused`, an error (`fetch`,
-  `load_named` in `pac/script.rs`).
-- macOS: an error; the test `a_status_that_refuses_is_an_error` pins it.
-- Windows: `ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT` is `Pac::Unreachable`, and the
-  comment in `system/winhttp.rs` says that "12167 covers a server that answers with
-  404 as well".
-
-Under the default `PacFailure::NextSource`, a mistyped path in the PAC URL therefore
-means manual proxies and then **direct** on Windows, and a refusal on the other two.
-"How the engines differ" in `docs/proxy-discovery.md` lists redirects as
-indistinguishable for WinHTTP and is silent about refusals. The API may leave no
-choice; then it is a doc fix and a sentence at `PacFailure::Error`. The three
-classifications of "no way to a script" (`judge` in `pac/script.rs`, `unreachable`
-in `system/native_pac.rs`, `failed` in `winhttp.rs`) have no common table to compare
-them with. Enforce: only a CI fixture with a 404 on each system could; there is none
-for WinHTTP (`.github/workflows/windows.yml` says so).
-
 ## BUG-036 - Host names are normalised by four rules, and one of them fails without a word
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -490,39 +408,6 @@ constructor that takes a `url::Host`, so that no unnormalised string can be a pa
 the DNS limits as one function in `host.rs`, used by `wpad`. `parse_entry` in
 `pac/mod.rs` adds a fifth bound (300 characters), and straumr-sftp (`ssh.rs`) a sixth.
 
-## BUG-037 - A shorter HTTP connect timeout quietly turns off the memory of dead proxies
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`marks_down` needs `TimeLimit::Connector` for a timeout, and `within` gives that only
-if the connector's 9 s end before the caller's time. The 9 s are made to fit
-straumr-http's **default** of 10 s. Whoever sets `connect_timeout` to 5 s, or
-straumr-ws' `with_timeout` below 9 s, and does not know to change
-`ProxyConnector::with_timeout` too, gets `TimeLimit::Caller` for every silent proxy.
-None is ever marked down, and each new connection spends its share of the time on
-the dead one again. The same happens at the defaults to a request that waited more
-than a second for its place in the pool. `docs/proxy-discovery.md` lists "a shorter
-caller deadline expired" among what does not mark down, not that an ordinary
-setting makes that permanent.
-
-Move: `HttpConnector` could derive its limit from the time that it is given less
-`CONNECT_MARGIN`, so that the relation holds for every value and not for one pair of
-constants. Enforce: a test in the family crate that dials a silent proxy with a 5 s
-client and asserts the order of the next attempt.
-
-## BUG-040 - One `nmcli` for each active connection, inside three seconds
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`read` in `system/posix.rs` starts `nmcli ... connection show UUID` for every active
-connection, one after another, each with two threads. NetworkManager lists bridges and
-virtual interfaces as active connections, so a container host can have dozens. If they
-take more than the 3 s of `pac_timeout` together, the settings read is
-`SettingsProgram { Nmcli, Deadline }`, which fails **every** target and is kept for
-30 s; then it starts again. A machine without any proxy loses its connections because
-of a proxy lookup. Move: one call for all UUIDs, and no reading beyond the first match.
-Check with the nmcli at hand that it takes several.
-
 ## BUG-042 - The clock of a `ShutdownHandle` depends on who calls first
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -537,18 +422,6 @@ that much later, and if it is ahead by more than the drain time, everybody is cu
 `grace` are set late for the same reason, with `Admission::default()` as stand-in until then.
 Fix: `Stop::Requested` until the server serves, and an instant from its own clock when it
 starts to drain. Or a handle that exists only once the configuration is final.
-
-## BUG-043 - `App::request_timeout` panics per request on the other server
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-It is a method of the shared `App`, wraps the chain in `tokio::time::timeout`, and says
-"Requires a Tokio runtime with time enabled". The same `App` may be given to
-`web::blocking::Server`, which is the design. There the first poll of the timer has no
-runtime and panics, so with any finite budget every request ends its connection. The refusal belongs in
-`serve()`, where both the app and the server are known, or better nowhere: with finding
-SHR-014 the clock can wake it on any server. As it is, the blocking server has no deadline for
-a handler at all, though it does drop async handlers at `connection_timeout`.
 
 ## BUG-044 - `collected_route` holds one body per stream, not per connection
 
@@ -568,18 +441,6 @@ Direction: count the collecting requests, or their bytes, against the `Concurren
 is already there (a place in the queue before the upload), and correct the sentence.
 Until then `docs/security.md` should have the product.
 
-## BUG-053 - Out of memory is a refusal in one WebSocket buffer and an abort in the others
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`room` in `conn/memory.rs` reserves fallibly, and `AllocationFailed` promises a Close "instead of the process
-aborting". That holds for reassembly. `OutputQueue::make_room` asks for up to `max_output` (32 MiB by default) with
-`Vec::with_capacity`, which aborts. So do `Reader::spare`, `Reader::hold`, the copies in `poll_message` (up to the input
-buffer, or a whole message if its buffer is less than half full) and `PreparedMessage`. The output is the likelier one: many connections with
-slow readers and a broadcast. A send has an error path already, and `make_room` is called after `check_data_room`
-and before anything is written, but for the later fragments of a message, which roll back. Enforced by: extending `budget_audit.rs` so that a site guarded by `max_message` or
-`max_output` uses `try_reserve`. The existing test with `FAIL_ABOVE` in `tests/memory.rs` can cover the send.
-
 ## BUG-054 - The refusal of a WebSocket request can be lost on its way
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -590,30 +451,6 @@ almost by definition. straumr-server has half-close and a bounded linger for thi
 Here is no rule and no word on it. At least return the stream with the error, so that whoever owns the socket can end
 it well, or shut down and drain within the deadline. Enforced by: a test that sends 20 KiB and expects to read a 431.
 I have not run this, it follows from how TCP closes.
-
-## BUG-055 - On Windows the default `ssh` is `\usr\bin\ssh` on the current drive, if anybody has put a file there
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`SshConfig::ssh_program` in `ssh.rs` tries `/usr/bin/ssh` first, on every system. On
-Windows that path is rooted but has no drive, so it means `C:\usr\bin\ssh` for a program
-that runs on `C:`. `executable` asks there only whether it is a regular file. The
-standard library then starts `ssh.exe` beside it if there is one, or else that very file:
-`resolve_exe` falls back to the literal path. By the usual permissions of a system drive any
-logged-in user can create a directory in its root. So on a shared Windows machine one user
-can choose the program that another user's `Sftp::connect` runs, which then gets the
-`Auth::Key` path and the environment. The permissions are from memory, not checked.
-
-`printenv_program`, in the same file, returns early on Windows with a comment about not
-using "an arbitrary PATH entry". The rule is known, and was applied to one of two paths.
-
-Move: a table of trusted places per system. On Windows
-`%SystemRoot%\System32\OpenSSH\ssh.exe`, with the directory from the system and not from the
-environment, then the search.
-Enforce: a function `system_programs(name) -> &[&Path]` under `cfg`, as the only holder of
-absolute program paths, and a textlint against `"/usr/` and `"/bin/` in
-`crates/*/src/**` outside it. A unit test under `cfg(windows)` that the default is absolute
-(`Path::is_absolute` is false for `\usr\bin\ssh`).
 
 ## BUG-058 - Dropping a file that was opened for writing loses its failed close, and `close` says that all is well
 
@@ -638,3 +475,13 @@ they are.
 Enforce: by the type of the queue. `Session::close_abandoned` would then be called for
 transient handles only. A test beside `a_dropped_file_is_closed_before_the_next_operation`,
 whose file is opened for reading.
+
+## BUG-069 - `web::serve_connection` takes an app that it cannot serve
+
+*Met while reviewing; paths relative to `crates/straumr-server/src/web/`.*
+
+`App::request_timeout` needs Tokio's timer. `web::blocking::Server` refuses such an app when it starts.
+`web::serve_connection`, for one connection on a socket of the caller's, does not look, so without a Tokio runtime the
+first request panics. The rustdoc of the layer names only the server.
+
+Fix: the same check there (`App::needs_tokio_time`), and both in the rustdoc. Enforce: a test beside that of the server.

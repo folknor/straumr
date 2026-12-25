@@ -185,6 +185,19 @@ def fuzz_errors():
             yield f"devtools/fuzz and devtools/fuzz-ws differ in {name}"
 
 
+def environment_errors(rules):
+    # Nobody but these files may name a variable in code: see the rule itself.
+    rule = next(rule for rule in rules if rule["name"] == "test-environment-owners")
+    used = set()
+    for path in rule["exclude"]:
+        used.update(re.findall(r'"(STRAUMR_[A-Z_]+)"', (ROOT / path).read_text(encoding="utf-8")))
+    page = "docs/test-environment.md"
+    listed = set(re.findall(r"^\| `(STRAUMR_[A-Z_]+)` \|", (ROOT / page).read_text(encoding="utf-8"), re.M))
+    for label, names in (("missing", used - listed), ("stale", listed - used)):
+        if names:
+            yield f"{page}: {label} variables: {', '.join(sorted(names))}"
+
+
 def main():
     check_tokio_policy()
     inventory = workspace()
@@ -198,6 +211,7 @@ def main():
     errors = list(version_errors(package_info))
     errors.extend(ci_errors(package_info["rust-version"]))
     errors.extend(fuzz_errors())
+    errors.extend(environment_errors(config["textlint"]))
     for filename in LICENSES:
         if not (ROOT / filename).is_file():
             errors.append(f"missing {filename}")

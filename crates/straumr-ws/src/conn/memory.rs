@@ -8,7 +8,7 @@ use core::{
 };
 
 #[derive(Default)]
-pub(super) struct WipedVec(Vec<u8>);
+pub(crate) struct WipedVec(Vec<u8>);
 
 impl Deref for WipedVec {
     type Target = [u8];
@@ -29,7 +29,7 @@ impl Drop for WipedVec {
 }
 
 impl WipedVec {
-    pub(super) fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.0.capacity()
     }
 
@@ -45,7 +45,7 @@ impl WipedVec {
         self.0.drain(..n);
     }
 
-    pub(super) fn extend_from_slice(&mut self, bytes: &[u8]) {
+    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
         assert!(bytes.len() <= self.capacity() - self.len());
         // budget: capacity: checked above, never reallocate in place
         self.0.extend_from_slice(bytes);
@@ -56,7 +56,7 @@ impl WipedVec {
         *self = Self(fresh);
     }
 
-    pub(super) fn move_to(&mut self, fresh: Vec<u8>) {
+    pub(crate) fn move_to(&mut self, fresh: Vec<u8>) {
         let mut next = Self(fresh);
         // budget: capacity: the caller supplies room for all live bytes
         next.extend_from_slice(self);
@@ -157,7 +157,7 @@ impl WipedText {
 
 /// Zeroes all of `v`'s allocation, spare capacity included (bytes a
 /// compaction or a `clear` left behind), then empties it.
-fn wipe_vec(v: &mut Vec<u8>) {
+pub(crate) fn wipe_vec(v: &mut Vec<u8>) {
     // Both writes compile to `memset`: this runs on every free of a buffer
     // that held message bytes, so a byte loop would cost as much as the
     // message's copy.

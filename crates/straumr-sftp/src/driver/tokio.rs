@@ -413,6 +413,19 @@ pub struct Sftp {
 }
 
 impl Sftp {
+    /// Snapshot the bounded tail of process stderr collected so far. It may
+    /// contain server-controlled text. An external stderr file yields empty text.
+    pub fn messages(&self) -> crate::ForeignText {
+        let Some(process) = &self.client.transport.process else {
+            return crate::ForeignText::default();
+        };
+        let state = process
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.failure().message
+    }
+
     /// Supplies cryptographically secure bytes for unique atomic-upload names.
     #[must_use]
     pub fn with_entropy(
@@ -432,7 +445,16 @@ impl Sftp {
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
         let launch = config.command(options.connect_timeout)?.launch();
-        Self::from_process(launch.command, None, options, timer, deadline, launch.login).await
+        Self::from_process(
+            launch.command,
+            None,
+            options,
+            timer,
+            deadline,
+            launch.login,
+            launch.default_program,
+        )
+        .await
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
@@ -442,7 +464,16 @@ impl Sftp {
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options);
         let launch = config.command(options.connect_timeout).launch();
-        Self::from_process(launch.command, None, options, timer, deadline, launch.login).await
+        Self::from_process(
+            launch.command,
+            None,
+            options,
+            timer,
+            deadline,
+            launch.login,
+            launch.default_program,
+        )
+        .await
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
@@ -452,7 +483,7 @@ impl Sftp {
     /// what it has started.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        Self::from_process(command, None, options, timer, deadline, None).await
+        Self::from_process(command, None, options, timer, deadline, None, false).await
     }
 
     /// As [`Sftp::from_command`], with the standard error of the process going to
@@ -472,7 +503,7 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        Self::from_process(command, Some(stderr), options, timer, deadline, None).await
+        Self::from_process(command, Some(stderr), options, timer, deadline, None, false).await
     }
 
     async fn from_process(
@@ -482,6 +513,7 @@ impl Sftp {
         timer: Timer,
         deadline: Deadline,
         login: Option<Login>,
+        default_program: bool,
     ) -> Result<Self> {
         let collects = stderr.is_none();
         crate::process::prepare_process(&mut command, stderr);
@@ -498,7 +530,8 @@ impl Sftp {
             None
         };
         // From here `child` owns the process: an error or a panic below kills it.
-        let (child, stdio) = child::Child::spawn(command).map_err(crate::process::spawn_error)?;
+        let (child, stdio) = child::Child::spawn(command)
+            .map_err(|source| crate::process::spawn_error(source, default_program))?;
         #[cfg(test)]
         child::faults::started();
         let (Some(stdin), Some(stdout)) = (stdio.stdin, stdio.stdout) else {

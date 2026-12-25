@@ -15,7 +15,7 @@ use std::{
     },
     task::{Context, Poll},
 };
-use straumr_diagnostics::HttpRetirement as Retirement;
+use straumr_diagnostics::{HttpFailure, HttpRetirement as Retirement};
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 
 mod home;
@@ -242,8 +242,44 @@ mod pipe {
         }
     }
 
+    /// The kind of a connection's error as diagnostics have it.
+    pub(super) fn failure(error: &Error) -> HttpFailure {
+        use ErrorKind as Kind;
+        match error.kind() {
+            Kind::Limit(_) => HttpFailure::Limit,
+            Kind::Local(_) | Kind::TlsSetup => HttpFailure::Local,
+            Kind::OriginCertificate | Kind::OriginTls => HttpFailure::OriginTls,
+            Kind::ProxyCertificate | Kind::ProxyTls => HttpFailure::ProxyTls,
+            Kind::Proxy
+            | Kind::ProxyAuthenticationRequired
+            | Kind::ProxyAuthenticationRejected
+            | Kind::ProxyRefused(_)
+            | Kind::Socks(_) => HttpFailure::Proxy,
+            Kind::ConnectTimeout | Kind::IdleTimeout | Kind::TotalTimeout | Kind::HeadTimeout => {
+                HttpFailure::Timeout
+            }
+            Kind::PingTimeout => HttpFailure::PingTimeout,
+            Kind::Connect | Kind::ConnectionClosed | Kind::Transport | Kind::Io => {
+                HttpFailure::Transport
+            }
+            Kind::Protocol => HttpFailure::Protocol,
+            Kind::Truncated => HttpFailure::Truncated,
+            Kind::Reset(_) => HttpFailure::Reset,
+            Kind::GoAway(_) => HttpFailure::GoAway,
+            Kind::Invalid
+            | Kind::PoolFull(_)
+            | Kind::RequestBody
+            | Kind::UploadCutShort
+            | Kind::Decode
+            | Kind::Resume
+            | Kind::Json => HttpFailure::Request,
+        }
+    }
+
     /// How a connection ended for the requests that are still waiting.
     pub(super) struct Ending {
+        /// For diagnostics, which hear of it even if nobody waits.
+        pub(super) failure: HttpFailure,
         pub(super) refusal: Error,
         /// The peer said why, which is worth more than a failure of our own to
         /// write to it.
@@ -423,6 +459,8 @@ mod pipe {
             let settling = std::mem::take(&mut shared.settling);
             shared.leave_idle();
             shared.state = ConnState::Closed(reason);
+            let failure = ending.as_ref().map(|ending| ending.failure);
+            let code = shared.goaway.map(|goaway| goaway.code.value());
             let word = self.last_word();
             // What first closed the connection to new requests is what they are
             // told.
@@ -435,6 +473,8 @@ mod pipe {
             }
             Some(Closed {
                 reason,
+                failure,
+                code,
                 left,
                 refusal: word.get(),
                 displaced,
@@ -443,6 +483,8 @@ mod pipe {
     }
     pub(super) struct Closed {
         pub(super) reason: Retirement,
+        failure: Option<HttpFailure>,
+        code: Option<u32>,
         left: VecDeque<Job>,
         refusal: Error,
         displaced: Option<Error>,
@@ -702,7 +744,9 @@ mod pipe {
                 return;
             };
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired {
-                reason: closed.reason
+                reason: closed.reason,
+                failure: closed.failure,
+                code: closed.code,
             });
             self.bin.keep(closed.displaced);
             for job in closed.left {
@@ -718,6 +762,7 @@ mod pipe {
             // The task can disappear during runtime shutdown or an unwinding reader.
             let gone = Error::new(ErrorKind::Local(LocalKind::Task));
             let ending = Ending {
+                failure: failure(&gone),
                 refusal: Error::with_source(ErrorKind::ConnectionClosed, gone),
                 explained: false,
             };
@@ -2190,6 +2235,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         Ok(()) => (Retirement::PumpEnded, None),
         Err(error) => {
             let ending = Ending {
+                failure: pipe::failure(error),
                 refusal: s.refusal(error),
                 explained: error.is_peer_alert(),
             };

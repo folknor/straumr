@@ -370,9 +370,10 @@ impl Connection {
     /// The signature for the flight that waits for it. Without one the handshake is over,
     /// and the peer hears of a fault here but not what it was.
     fn apply_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
-        self.session.advance(|engine| {
+        self.session.advance(|mut engine| {
             let applied = engine.provide_signature(signature);
-            applied.inspect_err(|_| engine.abort(AlertDescription::InternalError))
+            let result = applied.inspect_err(|_| engine.abort(AlertDescription::InternalError));
+            (engine, result)
         })
     }
 
@@ -592,7 +593,10 @@ impl Connection {
             return Ok(());
         }
         let op = self.active_sign.take();
-        let r = self.session.advance(|engine| engine.close_notify());
+        let r = self.session.advance(|mut engine| {
+            let result = engine.close_notify();
+            (engine, result)
+        });
         self.said_goodbye = r.is_ok();
         drop(op);
         r
@@ -840,7 +844,10 @@ impl Connection {
 
 /// Wire bytes into the engine, by the chunk: a large slice of the caller stays out of the
 /// buffers for records and version selection. An empty one still drives what is pending.
-fn feed_engine(engine: &mut Box<dyn SessionEngine>, wire_in: &[u8]) -> Result<(), Error> {
+fn feed_engine(
+    mut engine: Box<dyn SessionEngine>,
+    wire_in: &[u8],
+) -> (Box<dyn SessionEngine>, Result<(), Error>) {
     let mut rest = wire_in;
     loop {
         let (chunk, tail) = rest.split_at(rest.len().min(super::limits::FEED_CHUNK));
@@ -848,9 +855,7 @@ fn feed_engine(engine: &mut Box<dyn SessionEngine>, wire_in: &[u8]) -> Result<()
         // A selector that decided hands over its engine whether or not the chunk
         // processed: that engine owns the alert it queued and any data it already
         // authenticated.
-        if let Some(decided) = engine.resolve() {
-            *engine = decided;
-        }
+        engine = engine.resolve();
         if let Err(e) = r {
             // An alert that ends the connection is not answered, nor
             // followed by what was meant for a peer that goes on, such as
@@ -859,11 +864,11 @@ fn feed_engine(engine: &mut Box<dyn SessionEngine>, wire_in: &[u8]) -> Result<()
             if e.peer_alert().is_some() {
                 engine.write_into(&mut Vec::new());
             }
-            return Err(e);
+            return (engine, Err(e));
         }
         rest = tail;
         if rest.is_empty() {
-            return Ok(());
+            return (engine, Ok(()));
         }
     }
 }

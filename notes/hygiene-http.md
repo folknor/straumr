@@ -123,27 +123,6 @@ for a sans-IO core as long as the drivers report it. The client maps all but one
 them to `ErrorKind::Protocol`. If BUG-023 is resolved by moving the event to the
 engines, these belong to it.
 
-## HTTP-014 - A refused outgoing field does not say which field
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-The builders remember the first error of a chain and give it back when the
-response is sent, which can be in another module. What comes back is
-`UsageError::InvalidHeaderValue`: "invalid field value or surrounding whitespace",
-or `ReservedHeader`: "header is managed by the connection; use the builder method
-instead". No name, although every one of these is found with the name in hand
-(`check_field`), and names are not secret by the crate's own rule (`redact.rs`).
-The same for `TrailerNotAllowed`, `TraceCredential` and, on HTTP/2,
-`SendError::Field(Malformed::FieldValue)`. An application that sets eight headers
-in middleware has to bisect.
-
-This is the sharpest loss of context in the crate, and it is by design of the
-type: `UsageError` is `Copy`.
-
-Move: the field's index or name in the error (a `Box<str>`, not `Copy`), at least
-from the two builders. The HTTP/2 `Section::check` has the index for nothing.
-Enforce: the type, once the variant has the field.
-
 ## HTTP-015 - `PeerError` puts several events under one kind
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -371,24 +350,13 @@ everything on. Offer the deadline race as a free helper for connectors that do n
 
 Enforce: by the signature.
 
-## HTTP-042 - A TLS policy that cannot work is found at the first `https` request
+## HTTP-042 - The WebSocket dialer does not ask whether its connector can work
 
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
+*From `http-client`; paths relative to `crates/`.*
 
-Nothing asks the connector whether it can be used. These are all known when the client is built:
-
-- `PolicyBesideFactory`, a `TlsPolicy` with both a factory and a client policy.
-- No root source compiled in, or `SSL_CERT_FILE` with a typo.
-- A client policy that cannot be combined with the issuer rule or the EMS override.
-
-Each comes as `ErrorKind::TlsSetup` on the first `https` request, which can be hours in for a client that
-mostly speaks to a loopback service. `TlsPolicy::configured()` loads early for one constructor only.
-
-Repair: `Connector::check(&self) -> Result<()>` with an empty default, called by `try_new` and `try_tokio`;
-for `TlsPolicy` everything that needs neither a name nor a file. An explicit `preload` for the roots.
-Make the first case unrepresentable: `with_client_policy` belongs to a builder that a factory does not have.
-
-Enforce: the first case by types, the rest by tests of `try_new`.
+`Connector::check` lets the HTTP client refuse a TLS policy that cannot work when it is built, through a proxy as well.
+`Dialer` in `straumr-ws/src/dial.rs` takes the same connectors and never calls it, so there the mistake shows at the first
+dial. Its constructors return no error today.
 
 ## HTTP-048 - Where name lookups and root loading run is decided by what other crates enable
 
@@ -434,42 +402,6 @@ Repair: one `Limit` type for times in `straumr-time` whose only "off" is a varia
 DecodedBytes`, or better the name `decoded_limit` in both places.
 
 Enforce: by the types.
-
-## HTTP-052 - A lookup that waits on this side looks like a slow resolver
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`socket::Waits` was made to tell whether a dial was waiting for this side (`Wait::Local`, a place in the
-lookup queue), for the resolver or for the peer. The proxy uses it. `Target::resolve` and `Target::dial`, the
-crate's own direct route, pass `Waits::default()`, which ignores the news.
-
-So if 16 lookups hang in the system's resolver, which has no timeout and keeps its permit until it returns,
-every later request of the process fails with `ConnectTimeout` and "looking up the host". There is no source
-and no event. The operator looks at DNS for a host whose name was never asked for. The same goes for a full
-`blocking` pool (HTTP-048).
-
-Repair: hear the `Waits` in `Target::phase` and give the timeout a source, for instance
-`DialError::Local` with "no place for a lookup". Report an event when a permit is not there at once.
-
-Enforce: a test with a one-permit `DnsPool`, as `lookup_budget_is_shared_and_bypassed_for_loopback` has, that
-goes through the client and checks the source.
-
-## HTTP-053 - A connection that fails while idle tells nobody why
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-If nothing is under way when a pooled connection ends in an error, the pump puts the error into the `Bin`,
-which only drops it, and reports `HttpConnectionRetired { reason: Failure }`. That covers a TLS alert, bytes
-that nobody asked for on an HTTP/1.1 connection, a protocol violation of an HTTP/2 peer, and a reset. For
-HTTP/1.1 the second is the sign of response smuggling or of a broken server, and it is exactly the case in
-which no request exists that could carry the error.
-
-A request that was queued gets it as the source of `ConnectionClosed`. An idle connection has none.
-
-Repair: give `Retirement::Failure` what failed, as an enum of the `ErrorKind` classes with the peer's numeric
-code. `HttpTlsFailed` and `ProxyRouteFailed` show that the diagnostics crate allows that much.
-
-Enforce: a test with an observer, in a test binary of its own as `straumr-tls/tests/diagnostics.rs` has.
 
 ## HTTP-055 - The same class of failure is told with a cause at one place and without at the next
 
@@ -644,57 +576,6 @@ Direction: `Config::validate() -> Result<(), ConfigError>` called by both `serve
 
 Enforcement: by type for the zeros, by one table-driven test for the rest.
 
-## HTTP-071 - The two web servers have different TCP defaults and only one says why not
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`web::runtime::Server::new` installs `TcpOptions::RUNTIME` (60 s, 90 s).
-`web::blocking::Server` has `None`, `None` for the same `web::Config`. `server.config = web::Config::default()`,
-or any configuration built from that, silently drops the keepalive on the Tokio server too,
-since its defaults are applied in `new` and not in the type. A dead peer of an idle upgraded
-session is noticed on one server and kept on the other for as long as the session is quiet.
-Documented in the table, but no reason is given anywhere. Decide one default. A test on
-`Default` can hold it.
-
-## HTTP-072 - A listener that dies says so only after the drain
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*A fatal accept error is told only after the drain, up to 30 s later.*
-
-In
-`Listen::serve` the error of `accept` is put aside, then come `stop.shutdown()`,
-`stop.drained()`, and only then is it returned. Meanwhile the only event is
-`ServerStopping { forced: false }`, the one of an orderly stop. The Tokio `run` does the
-same. An operator sees a server that has stopped for no reason, and with a long
-`drain_timeout` (`Duration::MAX` is allowed) or a session that stays, never hears why.
-Fix: an event `ServerAcceptFailed { listener, kind }` and a `ListenerEvent` of that name at the
-moment it happens. Hold it with a test in `tests/failures.rs`.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-In `web/runtime.rs`, `Server::run` leaves its loop with `break Err(e)` on an accept error
-that is not retryable. It then reports `ServerStopping { forced: false }`, the event of an
-ordinary stop, waits up to `drain_timeout` (30 s by default, for ever with
-`Duration::MAX`), and only then returns the error. `Listen::serve` in
-`blocking/listener.rs` does the same with `accept`'s result. Until then nobody is told
-that the server has stopped accepting, or why. One failing listener of several also ends
-all of them.
-
-Direction: an event with the listener and the error at the moment of the `break`.
-
-## HTTP-074 - `ServerFailed` omits whose failure it was
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`ListenerEvent::Failure` has a
-`FailureCause`, which `reference/error-model.md` calls the fact that is decided first hand.
-`ListenerEvent::diagnostic` drops it and gives `phase` and `kind`. By the crate's own
-argument (header of `failure.rs`) neither of these tells the client's connection from the
-application's database. So with diagnostics alone nobody can count application failures, and
-no level can be chosen (SHR-004: a client that left should be Debug, `Application` and
-`Internal` Warn or Error). Fix: a payload-free `ServerCause` in the diagnostics crate, the
-way `ServerPhase` is already shared.
-
 ## HTTP-075 - Two channels with different contents
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -707,14 +588,6 @@ an application that uses `with_events` never hears of `ServerPollWaitFailed`,
 bypass `EventSink` and call `report!` themselves (`blocking/listener.rs`, `web/park.rs`).
 Fix: everything goes through `EventSink::emit`. Enforce: textlint, `report!` in
 `crates/straumr-server/src` only in `events.rs` and `stub.rs`.
-
-## HTTP-076 - `ServerPollWaitFailed` means two opposite things
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-From `web/park.rs` it is a fault
-that is retried. From `Listen::accept_loop` it is one that ends the server. The payload
-(`kind`) is the same. See BUG-041 for the policy behind it.
 
 ## HTTP-077 - Significant things in the server that nobody reports
 
@@ -732,16 +605,6 @@ that is retried. From `Listen::accept_loop` it is one that ends the server. The 
     nor a handshake says anything once that is overdue. As far as I read,
     `tls::Identity::new` does not look at the validity either. The clients see it, the server
     does not.
-
-## HTTP-078 - `blocking::serve_connection` cannot say whom it serves
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-Its events carry the id zero,
-listener zero and `Peer::InProcess`, whatever the socket is. With an accept loop of one's own, and
-the one `EventSink` that its doc recommends for all of its connections, no event can be
-assigned to a connection. `web::serve_connection` takes a `ContextInfo` for that. Fix:
-take `ContextInfo`'s first three fields here too.
 
 ## HTTP-079 - The server's lists of its own error types are kept by hand and disagree
 
@@ -978,20 +841,6 @@ none.
 
 Enforcement: the same as in HTTP-102.
 
-## HTTP-105 - `ContextInfo::wait_stop` polls every 50 ms
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-On Tokio (`self.shutdown.is_some()`), `ContextInfo::wait_stop` in `sync.rs` loops over
-`thread::sleep(50 ms)`. `Reply::events` tells its producers to use exactly this between
-events, so each open event stream of a synchronous producer wakes a thread twenty times a
-second for nothing. The step is a literal. The crate's named interval for looking for a
-stop is `TransportConfig::read_slice`, which is configurable and 100 ms.
-
-There is no need for a step: `block_on` of an `or` between `watch::Receiver::wait_for`
-and the token's `Condvar` side, or one stop type for both servers (finding HTTP-106), waits
-once.
-
 ## HTTP-106 - Two mechanisms for one stop
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -1072,18 +921,6 @@ injection point, and it is private and used by one test.
 Direction: a `Threads` (and an event sink, and a stop) in one `Driver` or `Host` value
 that every `serve_connection` takes.
 
-## HTTP-114 - A file that cannot be read is an error without a file
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`Directory::serve` ends with `Err(error) => error.into()`. For a file with the wrong
-permissions the operator gets `Failure { phase: Handler, cause: Application }` and
-"Permission denied (os error 13)", with no name and nothing to look for. The error model
-(rule 6) keeps paths out of errors, with an exception for SFTP. Something has to give:
-the raw path is the client's own, so its length and the coding tried (`.gz` sibling or
-the file itself) can be told at least, and an accessor on the reply can hold the rest,
-as errors elsewhere do.
-
 ## HTTP-115 - Failures around the Unix socket path are swallowed
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -1110,18 +947,6 @@ this crate decompresses nothing. It is not in the rustdoc of `App`, `route` or `
 nor in `docs/`, and cannot be turned off.
 
 Direction: a policy per route or app, `identity` let through, and routing first.
-
-## HTTP-117 - A thread is started under the lock of a `Concurrency`
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`Turn::poll` holds `shared.line()` while `shared.keep(&mut line)` calls
-`Threads::reserve()`, which may spawn a thread. This is polled on the executor of an
-async handler, and everybody else who acquires or gives back a place, on any thread,
-waits for that spawn. The comment explains why the two have to be one step. A `kept`
-state of "being started" would do that without holding the lock across the call: reserve
-first, then lock, and give the reservation back if somebody was faster. `Reserved` was
-made for that.
 
 ## HTTP-118 - The server's socket is lent and given back by promise
 
@@ -1170,25 +995,6 @@ I found no test that names `ServerEvicted`, `ServerRequestTimeout`,
 `ServerPollRegistrationFailed`, `ServerPollWaitFailed` or `ServerPollWorkerSpawnFailed`.
 The observers in
 `tests/runtime.rs` and `tests/conformance.rs` are there for panics and failures.
-
-## HTTP-123 - The entity tag of a file on disk is its device, inode and time
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`local_tag` in `files.rs` formats `dev-ino-len-mtime-nsec` into the `ETag`. Two
-consequences on hosts that differ:
-
-- Replicas behind one address, a container whose overlay gives new numbers, or a volume
-  mounted again give other tags for the same bytes, and every client downloads anew. That
-  is silent. `open_release` is the documented way out, but `open` does not mention it.
-- It tells every client the inode and device numbers. Little, but not something a static
-  file server has to say.
-
-On Windows the tag has creation time, write time and size. A replacement that keeps all
-three, as an unpacked archive can, is the same tag for other bytes.
-
-Direction: hash the fields (that settles the second point), and say in `open`'s rustdoc
-what `open_release` is for.
 
 ## HTTP-125 - Smaller findings in the web layer
 
@@ -1276,16 +1082,6 @@ operator of one that does not. Move: `WsFailed { role, cause }` and `WsRefused {
 cause as an enum of the diagnostics crate. Both are single places: `Writer::fail` and `AcceptPolicy::check`.
 Enforced by: an exhaustive match from `WsError` and `RequestRefusal` to that enum, so that a new variant has to choose.
 
-## HTTP-142 - The observer runs under the WebSocket connection's lock
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-On Tokio every `report!` of the engine happens inside `drive`, with the `Mutex` of a split connection held. The
-contract that an observer "must not call back into straumr" covers it. What it does not say is that a slow log
-sink holds up the other half, and that a panic in a logger is caught in `drive` and ends the WebSocket. Collect the
-event in the turn and report it after the unlock, as is done for wakers. Enforced by: a test whose
-observer looks at the other half.
-
 ## HTTP-145 - Three ways to give a time to `straumr-ws`, by driver
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -1340,30 +1136,6 @@ server that sends much. The stream's `tls_peer` and `handshake` are out of reach
 Move: `RecvHalf::stats`, `state` and `with_stream`, and `reunite`. Enforced by: nothing but a test. Consider beside it a budget
 in the engine for control frames and empty fragments, as the HTTP/2 engine has with `control_budget`. Today a
 peer that sends whole empty fragments is stopped by the message timeout alone, and `Duration::MAX` lifts that.
-
-## HTTP-151 - The credentials of a WebSocket opening are not wiped
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`Connection` wipes every buffer a message was in, and a test scans freed memory for it. The `Authorization` or `Cookie`
-of the opening gets nothing: `ExtraHeader::value`, the clones of `ClientHandshake` that `renewed` and
-`opening::connect` make for each attempt, the growing `Vec` in `write_request` that leaves copies behind at each
-reallocation, and `ClientOpening::request`, which lives until the opening is over. `straumr-proxy` keeps its credentials
-in `Zeroizing`. On the server, `ServerHandshake::buf` can hold a token in the target or in a subprotocol, as its
-own `Debug` notes, and the `bytes` in `opening::accept` hold the whole head with its cookies.
-
-`MaskGen` has no `Drop`, so a client that is dropped, and not `wipe`d, leaves its keys. That matters little.
-
-None of it reaches a log. Move: `Zeroizing<Vec<u8>>` for values and heads, with the request sized before it is written.
-Enforced by: the scan in `tests/wipe.rs` with a marker in a header.
-
-## HTTP-152 - An instrument of `straumr-ws` is outside of the bench suite
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`tools/connections.rs` measures what an idle connection costs, for Linux alone. The other instruments are in
-`devtools/bench`, run with `brokkr bench` under the lock, and keep a history. Move it there beside `http-idle`, and drop
-the target of the crate.
 
 ## HTTP-153 - An upgraded WebSocket route finds out at run time whose state it has
 

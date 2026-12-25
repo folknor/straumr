@@ -20,7 +20,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
     },
     task::{Context, Poll},
     time::Duration,
@@ -176,6 +176,9 @@ enum Phase {
 struct Attempt {
     plan: Plan,
     waiting: AtomicU8,
+    /// Whether [`FAIR_WAIT`](crate::tuning::FAIR_WAIT) or more was left when the last wait on
+    /// the network began.
+    fair: AtomicBool,
     /// The last step that began in time.
     step: Mutex<ConnectStep>,
 }
@@ -192,6 +195,7 @@ impl Attempt {
         Self {
             plan,
             waiting: AtomicU8::new(Self::LOCAL),
+            fair: AtomicBool::new(false),
             step: Mutex::new(ConnectStep::Routes),
         }
     }
@@ -256,24 +260,47 @@ impl Attempt {
     /// A wait that already is on the network goes on, whatever the time.
     fn network(&self) {
         if self.waiting.load(Relaxed) == Self::LOCAL {
-            self.begun(self.expired());
+            self.begun(self.plan.end.left());
         }
     }
-    fn begun(&self, late: bool) {
+    /// `left` is the time there was when it began: none if that was too late.
+    fn begun(&self, left: Duration) {
+        if self.waiting.load(Relaxed) != Self::LOCAL {
+            return;
+        }
+        self.weigh(left);
+        let late = left.is_zero();
         let next = if late { Self::LATE } else { Self::NETWORK };
-        self.change(Self::LOCAL, next);
+        self.waiting.store(next, Relaxed);
     }
     /// The first address of a dial was tried, or the last. The dial had found
-    /// that it was not too late, and a second look could only contradict it.
-    fn peer(&self, all_tried: bool) {
+    /// that it was not too late, and a second look could only contradict it, so
+    /// `left` is only weighed.
+    fn peer(&self, all_tried: bool, left: Duration) {
         let next = if all_tried {
             Self::NETWORK
         } else {
             Self::PARTIAL
         };
-        if self.waiting.load(Relaxed) != Self::LATE {
-            self.waiting.store(next, Relaxed);
+        let before = self.waiting.load(Relaxed);
+        if before == Self::LATE {
+            return;
         }
+        // The last address has to have had a fair share as well.
+        if before != next {
+            self.weigh(left);
+        }
+        self.waiting.store(next, Relaxed);
+    }
+    fn weigh(&self, left: Duration) {
+        self.fair.store(left >= crate::tuning::FAIR_WAIT, Relaxed);
+    }
+    /// Whether silence until the end says that the proxy is down. The connector's own
+    /// limit is there to say when that is. The caller's can be nearly over when the
+    /// attempt begins, after a wait for a place in the pool or for a login, so it says
+    /// so only if the wait that it ended had a fair share of it.
+    fn is_conclusive(&self) -> bool {
+        self.plan.limit == TimeLimit::Connector || self.fair.load(Relaxed)
     }
     /// Two threads never write at the same time: a [`Network`] is heard under the lock of
     /// its [`Term`], and the attempt writes nothing itself during one.
@@ -287,9 +314,9 @@ impl Attempt {
         let this = Arc::clone(self);
         Term::new(move |news| match news {
             News::Here => this.local(),
-            News::Resolver { late } => this.begun(late),
-            News::Asked => this.peer(true),
-            News::Peer { all_tried } => this.peer(all_tried),
+            News::Resolver { left } => this.begun(left),
+            News::Asked { left } => this.peer(true, left),
+            News::Peer { all_tried, left } => this.peer(all_tried, left),
         })
     }
     /// The addresses of a host. None, unless one is needed, if the network connects by name.
@@ -403,7 +430,8 @@ impl Error {
         matches!(self, Error::Timeout { .. }) && phase == Phase::Local
     }
 
-    fn marks_down(&self, reach: Reach, limit: TimeLimit, phase: Phase) -> bool {
+    /// `conclusive` counts only for a timeout too: [`Attempt::is_conclusive`].
+    fn marks_down(&self, reach: Reach, conclusive: bool, phase: Phase) -> bool {
         self.unreachable()
             && !matches!(
                 self,
@@ -413,8 +441,7 @@ impl Error {
                 }
             )
             && matches!(reach, Reach::Dialing | Reach::TlsAnswered)
-            && (!matches!(self, Error::Timeout { .. })
-                || phase == Phase::Network && limit == TimeLimit::Connector)
+            && (!matches!(self, Error::Timeout { .. }) || phase == Phase::Network && conclusive)
     }
 
     fn fallback(self, reach: Reach, refusal: Option<Error>, phase: Phase) -> Failure {
@@ -508,7 +535,9 @@ impl ProxyConnector {
         self.limits = limits;
         self
     }
-    /// How long an unreachable proxy is moved behind other proxies.
+    /// How long an unreachable proxy is moved behind other proxies. One that is silent
+    /// counts as that when [`Self::with_timeout`] has run out. Under a shorter deadline of
+    /// the caller's it does if it was waited for with 1.5 seconds or more to go.
     pub fn with_down_ttl(mut self, ttl: Duration) -> Self {
         self.down_ttl = ttl;
         self
@@ -641,6 +670,16 @@ impl ProxyConnector {
         }
         result
     }
+    /// What is wrong with a TLS policy, as far as that shows without a target. That for
+    /// proxies counts only if one with TLS is known already.
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn check_policies(&self) -> Result<()> {
+        self.origin_tls.check().map_err(Error::OriginTlsSetup)?;
+        if self.resolver.names_https_proxy() {
+            self.proxy_tls.check().map_err(Error::ProxyTlsSetup)?;
+        }
+        Ok(())
+    }
     /// The time under a deadline from outside, and whose limit it is.
     #[cfg(feature = "http-connector")]
     pub(crate) fn within(&self, outer: &Cutoff) -> (Cutoff, TimeLimit) {
@@ -731,7 +770,7 @@ impl ProxyConnector {
         means: Means,
         plan: Plan,
     ) -> std::result::Result<Reached, Failure> {
-        let (limit, mode) = (plan.limit, plan.mode);
+        let mode = plan.mode;
         let current = Arc::new(Attempt::new(plan));
         let Route::Proxy(proxy) = route else {
             let work = async {
@@ -759,7 +798,7 @@ impl ProxyConnector {
             }
             Err((error, phase)) => {
                 let reach = seen.reach.get();
-                if error.marks_down(reach, limit, phase) {
+                if error.marks_down(reach, current.is_conclusive(), phase) {
                     self.shared.down.mark(proxy);
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
                 }
@@ -1536,16 +1575,10 @@ mod tests {
                 matches!(timed_out().fallback(reach, None, net), Failure::Retry(_)),
                 retry
             );
-            assert_eq!(
-                timed_out().marks_down(reach, TimeLimit::Connector, net),
-                down
-            );
-            assert!(!timed_out().marks_down(reach, TimeLimit::Caller, net));
-            assert_eq!(
-                Error::Closed.marks_down(reach, TimeLimit::Caller, net),
-                down
-            );
-            assert!(!REFUSED.marks_down(reach, TimeLimit::Connector, net));
+            assert_eq!(timed_out().marks_down(reach, true, net), down);
+            assert!(!timed_out().marks_down(reach, false, net));
+            assert_eq!(Error::Closed.marks_down(reach, false, net), down);
+            assert!(!REFUSED.marks_down(reach, true, net));
             assert!(matches!(
                 REFUSED.fallback(reach, None, net),
                 Failure::Final(Error::AuthenticationRejected { .. })
@@ -1570,12 +1603,12 @@ mod tests {
                 timed_out().fallback(reach, Some(socks(3)), local),
                 Failure::Final(Error::Socks(reply)) if reply.code() == 3
             ));
-            for limit in [TimeLimit::Connector, TimeLimit::Caller] {
-                assert!(!timed_out().marks_down(reach, limit, local));
+            for conclusive in [true, false] {
+                assert!(!timed_out().marks_down(reach, conclusive, local));
             }
             assert_eq!(
-                Error::Closed.marks_down(reach, TimeLimit::Connector, local),
-                Error::Closed.marks_down(reach, TimeLimit::Connector, Phase::Network)
+                Error::Closed.marks_down(reach, true, local),
+                Error::Closed.marks_down(reach, true, Phase::Network)
             );
         }
         assert!(matches!(
@@ -1597,10 +1630,7 @@ mod tests {
             (DialError::Unreachable, true, true),
         ] {
             let error = || proxy_dial(dialled(io()));
-            assert_eq!(
-                error().marks_down(Reach::Dialing, TimeLimit::Connector, net),
-                down
-            );
+            assert_eq!(error().marks_down(Reach::Dialing, true, net), down);
             for (error, reach, expected) in [
                 (error(), Reach::Dialing, retry),
                 (error(), Reach::Answered, false),
@@ -1638,10 +1668,7 @@ mod tests {
             (tls(Handshake), false),
             (Error::ProxyTlsSetup(broken()), false),
         ] {
-            assert_eq!(
-                error.marks_down(Reach::Dialing, TimeLimit::Connector, net),
-                retry
-            );
+            assert_eq!(error.marks_down(Reach::Dialing, true, net), retry);
             let routed = error.fallback(Reach::Dialing, None, net);
             assert_eq!(matches!(routed, Failure::Retry(_)), retry);
         }
@@ -1708,7 +1735,7 @@ mod tests {
             fault: fault(&source),
             source,
         };
-        assert!(error.marks_down(Reach::Dialing, TimeLimit::Connector, Phase::Network));
+        assert!(error.marks_down(Reach::Dialing, true, Phase::Network));
         let routed = error.fallback(Reach::Dialing, None, Phase::Network);
         assert!(matches!(routed, Failure::Retry(_)));
     }
@@ -1858,7 +1885,7 @@ mod tests {
         // a refusal and on a timeout.
         let begin = |a: &Attempt| a.network();
         // The dial judged the time itself.
-        let peer = |a: &Attempt| a.peer(true);
+        let peer = |a: &Attempt| a.peer(true, a.plan.end.left());
         let answered = |a: &Attempt| a.local();
         let next = |a: &Attempt| drop(a.start(ConnectStep::Login));
         let message = |a: &Attempt| drop(a.start_message());
@@ -1922,7 +1949,7 @@ mod tests {
         let clock = Arc::new(straumr_http::SystemClock);
         let attempt = Arc::new(attempt_until(Cutoff::after(clock, Duration::from_secs(60))));
         let waits = |wait: Option<bool>| match wait {
-            Some(all_tried) => attempt.peer(all_tried),
+            Some(all_tried) => attempt.peer(all_tried, Duration::MAX),
             None => attempt.local(),
         };
         let phase = || attempt.judge(timed_out()).1;
@@ -1936,16 +1963,57 @@ mod tests {
             attempt.start(ConnectStep::Login).unwrap();
             heard.iter().copied().for_each(waits);
             assert_eq!(phase(), expected, "{heard:?}");
-            for limit in [TimeLimit::Connector, TimeLimit::Caller] {
+            for conclusive in [true, false] {
                 assert_eq!(
-                    timed_out().marks_down(Reach::Dialing, limit, expected),
-                    down && limit == TimeLimit::Connector
+                    timed_out().marks_down(Reach::Dialing, conclusive, expected),
+                    down && conclusive
                 );
             }
             // An error that names its own cause needs no phase.
-            assert!(Error::Closed.marks_down(Reach::Dialing, TimeLimit::Connector, expected));
+            assert!(Error::Closed.marks_down(Reach::Dialing, true, expected));
             let routed = timed_out().fallback(Reach::Dialing, None, expected);
             assert_eq!(matches!(routed, Failure::Retry(_)), retry);
+        }
+    }
+
+    /// A caller's time that was short from the start, or was spent on something else, says
+    /// nothing about the proxy. Nor does what was left of it for the last address.
+    #[test]
+    fn a_callers_time_is_conclusive_after_a_fair_share() {
+        let fair = crate::tuning::FAIR_WAIT;
+        let moment = Duration::from_millis(1);
+        type Step = Option<bool>;
+        // Each step comes a moment after the one before: an address is tried, or a wait
+        // for something of the peer's begins.
+        for (limit, time, steps, expected) in [
+            (TimeLimit::Caller, fair + moment, &[None][..], true),
+            (TimeLimit::Caller, fair, &[None], false),
+            (TimeLimit::Caller, fair + moment, &[Some(true)], true),
+            (TimeLimit::Caller, fair, &[Some(true)], false),
+            (
+                TimeLimit::Caller,
+                fair + moment,
+                &[Some(false), Some(true)],
+                false,
+            ),
+            // It is the same wait as before.
+            (TimeLimit::Caller, fair + moment, &[Some(true), None], true),
+            (TimeLimit::Caller, Duration::MAX, &[None], true),
+            (TimeLimit::Caller, fair * 2, &[], false),
+            (TimeLimit::Connector, moment * 2, &[None], true),
+        ] as [(_, _, &[Step], _); 9]
+        {
+            let clock = straumr_test_support::HandClock::new();
+            let mut attempt = attempt_until(Cutoff::after(clock.handle(), time));
+            attempt.plan.limit = limit;
+            for step in steps {
+                clock.advance(moment);
+                match step {
+                    Some(all_tried) => attempt.peer(*all_tried, attempt.plan.end.left()),
+                    None => attempt.network(),
+                }
+            }
+            assert_eq!(attempt.is_conclusive(), expected, "{time:?} {steps:?}");
         }
     }
 

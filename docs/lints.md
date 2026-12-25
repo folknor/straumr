@@ -38,7 +38,16 @@ socket, or with a reset over TCP. Linux takes the option all the same, so code t
 sets one and expects no failure works here and fails there now and then.
 
 `disallowed_methods` is therefore denied, and `clippy.toml` lists the setters of
-the standard library, socket2, rustix, Tokio and async-net. What to do instead:
+the standard library, socket2, rustix, Tokio and async-net. On dependency updates,
+`scripts/check_deps.py` compares the public `set_*` declarations in the
+tracked implementation files with the bans in both directions. Review the
+file list if an implementation moves or starts generating methods. The
+standard library is reviewed separately on toolchain updates. Descriptor
+flags such as nonblocking mode are outside this socket option rule. So are the
+options that are of no use on a connected stream, which the script names: those
+that a listener sets before it binds, and those of datagram, raw and other sockets.
+
+What to do instead:
 
 - In a test, `straumr_test_support::Peer` is the other end of a connection. It keeps
   its timeouts beside the socket, so they can be set at any time, and its
@@ -118,7 +127,8 @@ and that each nextest run has time to report after its global timeout.
 It also checks dependency inheritance, production
 features that mention dev-only dependencies, that Tokio is optional in every published
 crate and no default feature turns it on even through sibling features, that a crate's own `clippy.toml` has the
-root's list, that the two fuzz packages build and run alike, and that the sweeps with every
+root's list, that the two fuzz packages build and run alike, that the table in
+[test environment](test-environment.md) has the variables that tests read, and that the sweeps with every
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
 packages) list every package and feature.
 
@@ -140,84 +150,17 @@ function is right.
 
 ## Text conventions
 
-In `brokkr.toml`, all text-only and fast:
+Read the `[[textlint]]` tables in `brokkr.toml` for the complete list. Each
+rule keeps its rationale, paths, pattern and diagnostic together. Brokkr also
+runs its default `gremlins` scan for typographic punctuation and invisible
+characters. Script checks have their own `[[script_check]]` tables.
 
-- `gremlins` (brokkr's default scan, no table): no curly quotes, typographic
-  dashes, ellipses or invisible characters in source or docs.
-- `docs-cite-no-line-numbers`: docs cite a file and a symbol, never a file
-  with a line number after a colon, since line numbers drift.
-- `durable-text-never-cites-notes`: code, docs, manifests, workflows and bench scripts never point into
-  the transient findings folder; they carry the context inline instead.
-- `build-scripts-set-no-rustc-env`: a changing build-script env recompiles
-  the package graph on every check.
-- `no-kernel-timeouts`: the timeouts of the system's sockets, where clippy does not
-  see them: in doctests, and in code for other platforms. It goes by the result
-  that those setters return and ours do not, so it can miss one. A line that has an
-  `expect` for clippy ends in `// held-peer`.
-- `no-allow-dead-code`: code in a crate's `src/` that is unused on some targets
-  or without some feature carries a per-item, cfg-scoped
-  `expect(dead_code, reason = ...)`, never an `allow`, so the exception fails
-  once the code is used or gone. Helpers shared by integration tests may have
-  the `allow`, since each test binary uses others of them.
-- `tls-record-size-owner`: the 2^14 bytes of a TLS record are
-  `MAX_PLAINTEXT_FRAGMENT` of the codec and what is derived from it, in tests as
-  well.
-- `tls-cpu-probe-owner`, `tls-attributed-kernels-are-safe` and
-  `tls-token-kernels-import-no-intrinsics`: they keep `straumr-tls`'s
-  accelerated kernels inside the scheme `src/cpu.rs` describes, where the
-  compiler compares a kernel's instructions with what was probed. They are
-  tripwires for the ways around it, not the check itself.
-- `ct-barrier-owner`: a mask from a secret bit is made in `ct/barrier.rs` of `straumr-tls`,
-  by the `asm!` barrier or, in a `const fn`, by `const_mask_from_bit`.
-- `tls-wipe-owner`: no `black_box` in the symmetric code of `straumr-tls`, where it once
-  stood in for a wipe. Secrets are wiped with volatile stores. The one exception carries
-  the marker `// measured: per-block wipe` and its reason.
-- `tls-codepoint-owner`: the TLS engines take an extension, suite, group or signature
-  scheme by its name in the codec's tables, never by its number.
-- `tls-oid-owner`: an object identifier is declared and encoded by its name in
-  `x509::oid`. The rule knows the ways in which `straumr-tls` writes one down and no other
-  array of numbers. Tests write the arcs out, since they check the table too.
-- `http2-preface-owner` and `http-continue-owner`: the HTTP/2 preface and the
-  `100-continue` expectation are spelled in `straumr-http-core` alone.
-- `http1-line-owner`: in `straumr-http-core` a request line and a field line are put
-  together from their parts by the functions in `wire.rs`. A whole line that is
-  constant, such as `connection: close`, is written out where it is sent.
-- `http2-initial-values-owner`: 65,535 and 4096 in the HTTP/2 code are the named initial
-  values of a connection. A line where the number is something else ends in
-  `// no HTTP/2 initial value`.
-- `sftp-extension-name-owner` and `sftp-message-kind-names`: `straumr-sftp` and its tests
-  use the crate's names for extensions and message kinds. `tests/wire.rs` spells them out,
-  since it checks them. All of these rules leave other tests free to write wire bytes, but
-  for the two of SFTP.
-- `sftp-limits-owner`: the resource limits of `straumr-sftp` are in `src/limits.rs`, beside
-  the assertions that relate them. It goes by the names: `MAX_`, `MIN_` and `MOST_` in
-  front, `_BUFFER` and `_TAIL` at the end. `MAX_CLOSE_FRAME` follows from the wire format
-  and stays in the codec.
-- `ws-tuning-owner`: a constant of `straumr-ws` that is not public and is a bare number or
-  time is in `src/tuning.rs`. Public defaults stay with the setting they belong to, and
-  what is derived from the protocol stays with the protocol.
-- `proxy-login-status-name`: `straumr-proxy` compares with the named status and
-  not with a bare 407. Comments and tests may write the number.
-- `features` (`scripts/check_features.py`) checks Cargo feature names in Rust
-  and Markdown under crates and devtools, docs, reference, the root README and
-  changelog. Shared text can use any workspace feature. A qualified name such
-  as `straumr-ws/tokio` selects its crate. Bare names within a member belong to it.
-- `ci-required-tests` (`scripts/ci_required_tests.py --check-sources`) looks for
-  each platform's required test by its final name in the library sources or
-  integration test file. CI checks the complete path and result in JUnit.
-- `no-audit-labels`: a comment does not carry the number that some old review gave
-  its subject, since nobody can look it up. The rule knows the forms that were found
-  here. The numbers in `straumr-ws`'s `tests/attacks.rs` are its own.
-- `no-module-wide-casts`: the scope that [Writing an exception](#writing-an-exception)
-  refuses to the parsers of `straumr-tls` and `straumr-sftp`.
-- `doc-examples-compile`: no Rust example in a crate is marked `ignore`. One that cannot
-  run here is `no_run`, and what is no Rust says so, such as `text`.
-- `test-trust-owner`: a test that needs some `SystemTrust` takes it from
-  `tests/support/trust.rs` of `straumr-tls`, which needs no installed roots where trust
-  comes from files. One that is about the machine's trust, or about what the constructor
-  refuses, ends the line in `// machine trust`.
-- `tls-evidence` (a script check, `scripts/check_tls_evidence.py`): each path and test that
-  the conformance table in `straumr-tls`'s `HANDSHAKE.md` names is in the crate.
+A match sees text, including comments and examples. Check the rule's paths
+and pattern before changing a match. Use the named owner where one exists.
+Where a rule accepts a line marker, copy its spelling and placement from the
+rule and explain locally why the exception applies. A marker such as
+`// held-peer` accompanies the corresponding Clippy exception. Keep a new
+exclusion as narrow as the case that needs it and document it beside the rule.
 
 Not adopted:
 

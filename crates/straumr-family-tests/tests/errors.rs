@@ -207,9 +207,12 @@ fn reads_well(error: &(dyn StdError + 'static)) {
 
 #[test]
 fn process_and_identity_errors_read_well() {
-    reads_well(&straumr_sftp::Error::Spawn {
-        source: io::ErrorKind::PermissionDenied.into(),
-    });
+    for default_program in [false, true] {
+        reads_well(&straumr_sftp::Error::Spawn {
+            default_program,
+            source: io::ErrorKind::PermissionDenied.into(),
+        });
+    }
     let input = format!("-----BEGIN CERTIFICATE-----{SECRET}");
     let error = Identity::from_pem(&input, "").err().unwrap();
     reads_well(straumr_server::tls::IdentityError::of(&error).unwrap());

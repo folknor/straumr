@@ -157,7 +157,7 @@ impl AnyPrivateKey {
             der
         };
 
-        let info = PrivateKeyInfo::parse(plain).map_err(|_| Error::Malformed)?;
+        let info = PrivateKeyInfo::parse(plain)?;
         let alg = info.alg_oid.as_slice();
         if alg == oid::RSA_ENCRYPTION {
             Ok(AnyPrivateKey::Rsa(BoxedRsaPrivateKey::from_pkcs8_info(
@@ -175,9 +175,9 @@ impl AnyPrivateKey {
                 plain,
             )?))
         } else if alg == oid::ID_X25519 {
-            Ok(AnyPrivateKey::X25519(
-                X25519PrivateKey::from_pkcs8_info(&info).map_err(|_| Error::Malformed)?,
-            ))
+            Ok(AnyPrivateKey::X25519(X25519PrivateKey::from_pkcs8_info(
+                &info,
+            )?))
         } else {
             Err(Error::UnsupportedAlgorithm)
         }
@@ -304,9 +304,12 @@ mod tests {
         ));
         assert!(matches!(
             check(encode_null(), key.public_key().to_bytes()),
-            Err(Error::Malformed)
+            Err(Error::Der(crate::der::Error::Malformed))
         ));
-        assert!(matches!(check(Vec::new(), [0; 32]), Err(Error::Malformed)));
+        assert!(matches!(
+            check(Vec::new(), [0; 32]),
+            Err(Error::Der(crate::der::Error::Malformed))
+        ));
     }
 
     #[test]
@@ -530,7 +533,7 @@ x2dqVh/sT12MnE=\n\
         for v in [2u8, 3, 0x7f] {
             assert!(matches!(
                 AnyPrivateKey::from_pkcs8_der(&with_version(v), Pkcs8ReadOptions::new()),
-                Err(Error::Malformed)
+                Err(Error::Der(crate::der::Error::Malformed))
             ));
         }
     }

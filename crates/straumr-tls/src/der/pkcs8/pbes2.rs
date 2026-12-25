@@ -281,7 +281,9 @@ pub fn encrypt(
             rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
             let gcm = Gcm::new(Aes256::new(&key));
             let mut buf = Zeroizing::new(pkcs8_der.to_vec());
-            let tag = gcm.encrypt(Nonce96(iv), &[], &mut buf);
+            let tag = gcm
+                .try_encrypt(Nonce96(iv), &[], &mut buf)
+                .map_err(|_| Error::BadEncoding)?;
             buf.extend_from_slice(&tag.0);
             (encode_aes256_gcm_algid(&iv), buf)
         }

@@ -441,6 +441,8 @@ pub enum SettingFault {
     },
     /// The number is zero or beyond its limit.
     OutOfRange,
+    /// The command already fixes this option.
+    AlreadySet,
     /// The path is not UTF-8.
     NotUtf8,
     /// The path holds a control character or `${`, which `ssh` would expand.
@@ -471,6 +473,7 @@ impl fmt::Display for SettingFault {
             Self::NotAlphanumeric => "holds more than ASCII letters and digits",
             Self::LineBreakOrNul => "holds a line break or a NUL",
             Self::TooLong { max } => return write!(f, "has more than {max} bytes"),
+            Self::AlreadySet => "is already set by the SFTP command",
             Self::OutOfRange => "is out of range",
             Self::NotUtf8 => "has a path that is not UTF-8",
             Self::UnquotablePath => "has a path with a control character or \"${\"",
@@ -562,6 +565,14 @@ impl fmt::Debug for InvalidConfig {
 
 impl fmt::Display for InvalidConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if matches!(self.setting, Setting::Timeout) && self.fault == SettingFault::OutOfRange {
+            return write!(
+                f,
+                "{} must be positive and at most {:?}",
+                self.setting,
+                crate::limits::MAX_TIMEOUT
+            );
+        }
         write!(f, "{} {}", self.setting, self.fault)
     }
 }
@@ -719,6 +730,11 @@ impl fmt::Display for InternalFault {
 /// Query the client's `is_usable()` after an operation to determine whether
 /// the connection can still be used.
 ///
+/// No error says which host it is about, and neither does a session. A caller with several
+/// sessions has to keep the name beside each and add it to what it logs. Only the caller has
+/// it in every case: a connect that fails leaves no session to ask, and a session made from
+/// a command was told no host.
+///
 /// If the session ends before the server has answered a request that changes
 /// something, the error is [`Error::Unconfirmed`], or for the rename of an atomic
 /// upload [`Error::CommitUnknown`], which has one more cause. With any other error
@@ -751,6 +767,8 @@ pub enum Error {
     /// Starting the configured process failed. Which
     /// program that was is left out, as is every value in [`InvalidConfig`].
     Spawn {
+        /// Whether the crate chose the default SSH program.
+        default_program: bool,
         /// What the system said.
         source: IoCause,
     },
@@ -795,6 +813,8 @@ pub enum Error {
     TimedOut {
         /// Which one.
         limit: Timeout,
+        /// Configured clock length, or None for an absolute deadline.
+        duration: Option<std::time::Duration>,
         /// What was known by then. Nothing more was waited for.
         failure: Failure,
     },
@@ -979,12 +999,28 @@ impl fmt::Display for Error {
             Error::NotReady => f.write_str("the SFTP session has not begun yet"),
             Error::Internal(text) => write!(f, "internal SFTP error: {text}"),
             Error::Pipes { .. } => f.write_str("cannot set up the SFTP pipes"),
-            Error::Spawn { .. } => f.write_str("cannot start the SFTP process"),
+            Error::Spawn {
+                default_program, ..
+            } => {
+                let program = if *default_program {
+                    "default SSH"
+                } else {
+                    "configured SFTP"
+                };
+                write!(f, "cannot start the {program} process")
+            }
             Error::Connect(failure) => write!(f, "cannot open an SFTP session: {failure}"),
             Error::HostKey(failure) => write!(f, "host key verification failed: {failure}"),
             Error::Authentication(failure) => write!(f, "authentication failed: {failure}"),
-            Error::TimedOut { limit, failure } => {
+            Error::TimedOut {
+                limit,
+                duration,
+                failure,
+            } => {
                 write!(f, "timed out: {limit}")?;
+                if let Some(length) = duration {
+                    write!(f, " ({length:?})")?;
+                }
                 if failure.is_silent() {
                     return Ok(());
                 }
@@ -1076,7 +1112,7 @@ impl std::error::Error for Error {
         match self {
             Error::InvalidConfig(invalid) => invalid.source(),
             Error::WorkerSpawn { source, .. }
-            | Error::Spawn { source }
+            | Error::Spawn { source, .. }
             | Error::Pipes { source }
             | Error::Local { source, .. }
             | Error::LocalFile { source, .. } => Some(&**source),
@@ -1107,7 +1143,7 @@ impl From<Error> for io::Error {
             | Error::CheckpointMismatch
             | Error::NotReady => io::ErrorKind::InvalidInput,
             Error::WorkerSpawn { source, .. }
-            | Error::Spawn { source }
+            | Error::Spawn { source, .. }
             | Error::Pipes { source }
             | Error::Local { source, .. }
             | Error::LocalFile { source, .. } => match source.kind() {
@@ -1224,7 +1260,10 @@ mod tests {
         let path = RemotePath::new("/a\nb").unwrap();
         let closed = || Box::new(Error::Closed(failure("ssh said\nthis")));
         let errors = [
-            Error::Spawn { source: cause() },
+            Error::Spawn {
+                default_program: false,
+                source: cause(),
+            },
             Error::Pipes { source: cause() },
             Error::WorkerSpawn {
                 name: "x",
@@ -1295,6 +1334,7 @@ mod tests {
             (io::ErrorKind::StorageFull, io::ErrorKind::StorageFull),
         ] {
             let error = Error::Spawn {
+                default_program: false,
                 source: local.into(),
             };
             assert_eq!(io::Error::from(error).kind(), kind);

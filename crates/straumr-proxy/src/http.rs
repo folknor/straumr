@@ -186,6 +186,12 @@ impl ForwardExchange for Prepared {
     }
 }
 impl Connector for HttpConnector {
+    /// The TLS policy for origins, and that for proxies if the [`Resolver`](crate::Resolver)
+    /// was given an `https` one. Nothing is looked up.
+    fn check(&self) -> straumr_http::Result<()> {
+        let checked = self.routes.check_policies();
+        checked.map_err(|e| http_error(ConnectError::without_route(e)))
+    }
     fn path_dependent(&self, url: &url::Url) -> bool {
         self.routes.resolver().path_dependent(url)
     }
@@ -309,6 +315,52 @@ mod tests {
         assert!(!ask("https://host/path"));
         let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::direct()));
         assert!(!connector.path_dependent(&"http://host/path".parse().unwrap()));
+    }
+
+    #[test]
+    fn policies_are_checked_for_what_is_known_without_a_lookup() {
+        use crate::{
+            Origin, Proxy, ProxyConfig, ProxySlot, Resolver, Route, SystemSettings, TlsPolicy,
+        };
+        let unusable = || {
+            TlsPolicy::custom(|_, _| panic!("there is no target yet"))
+                .with_client_policy(Default::default())
+        };
+        let proxy = |url: &str| Proxy::parse(url).unwrap();
+        let fixed = |url: &str| Resolver::routes(vec![Route::Proxy(proxy(url))]);
+        let explicit = |url: &str| {
+            let config = ProxyConfig {
+                https: url.into(),
+                ..ProxyConfig::default()
+            };
+            Resolver::explicit(&config).unwrap()
+        };
+        let given = |url: &str| {
+            let mut settings = SystemSettings::new(Origin::Application);
+            settings.proxies.fallback = ProxySlot::from(proxy(url));
+            let environment = [("", ""); 0];
+            let resolver = Resolver::builder().environment(environment);
+            resolver.settings(settings).build()
+        };
+        let (plain, secure) = ("http://p.test", "https://p.test");
+        for (resolver, known) in [
+            (fixed(plain), false),
+            (fixed(secure), true),
+            (explicit(plain), false),
+            (explicit(secure), true),
+            (given(plain), false),
+            (given(secure), true),
+            (Resolver::pac_url("https://p.test/proxy.pac"), false),
+        ] {
+            let routes = ProxyConnector::new(resolver);
+            assert!(HttpConnector::new(routes.clone()).check().is_ok());
+            let origin = HttpConnector::new(routes.clone().with_origin_tls(unusable()));
+            assert_eq!(origin.check().unwrap_err().kind(), ErrorKind::TlsSetup);
+            let proxies = HttpConnector::new(routes.with_proxy_tls(unusable()));
+            let error = proxies.check().err();
+            let kind = error.map(|error| error.kind());
+            assert_eq!(kind, known.then_some(ErrorKind::TlsSetup));
+        }
     }
 
     #[test]

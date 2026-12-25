@@ -69,6 +69,8 @@ pub(super) struct Reader {
     utf8: Utf8Stream,
     /// Input arrived that the clock has not noted yet.
     pub(super) arrived: bool,
+    /// A buffer could not grow, and the next poll says so.
+    pub(super) allocation_failed: bool,
     lent: Option<Lent>,
     pub(super) bytes_in: u64,
     pub(super) frames_in: u64,
@@ -80,6 +82,9 @@ pub(super) struct Reader {
 
 impl Reader {
     fn spare(&mut self, cap: usize) -> &mut [u8] {
+        if self.allocation_failed {
+            return &mut [];
+        }
         if self.input.len() > cap {
             // Grown by `feed_all`: back to the input buffer once what is
             // unread fits it, and no more input until then.
@@ -88,7 +93,11 @@ impl Reader {
                 return &mut [];
             }
             // budget: input_buffer
-            let mut fresh = Vec::with_capacity(cap);
+            let mut fresh = Vec::new();
+            if fresh.try_reserve_exact(cap).is_err() {
+                self.allocation_failed = true;
+                return &mut [];
+            }
             fresh.extend_from_slice(self.input.get(self.pos..self.filled).unwrap_or(&[]));
             // budget: input_buffer: within the capacity just allocated
             fresh.resize(cap, 0);
@@ -116,7 +125,12 @@ impl Reader {
             } else if len < cap {
                 let grown = len.saturating_mul(2).clamp(INPUT_MIN.min(cap), cap);
                 // budget: input_buffer
-                self.input.move_to(Vec::with_capacity(grown));
+                let mut fresh = Vec::new();
+                if fresh.try_reserve_exact(grown).is_err() {
+                    self.allocation_failed = true;
+                    return &mut [];
+                }
+                self.input.move_to(fresh);
                 // budget: input_buffer: within the capacity just allocated
                 self.input.fill_to(grown);
             }
@@ -128,10 +142,17 @@ impl Reader {
     /// Moves the unread input and then `rest` into a buffer that holds
     /// exactly them, past the input buffer's size (`feed_all`).
     fn hold(&mut self, rest: &[u8]) {
+        if self.allocation_failed {
+            return;
+        }
         let unread = self.input.get(self.pos..self.filled).unwrap_or(&[]);
         let size = unread.len().saturating_add(rest.len());
         // budget: caller: the slice passed to `feed_all`, held until read
-        let mut fresh = Vec::with_capacity(size);
+        let mut fresh = Vec::new();
+        if fresh.try_reserve_exact(size).is_err() {
+            self.allocation_failed = true;
+            return;
+        }
         fresh.extend_from_slice(unread);
         fresh.extend_from_slice(rest);
         self.input.replace(fresh);
@@ -273,6 +294,7 @@ impl Reader {
 
     pub(super) fn wipe(&mut self) {
         self.frame = None;
+        self.allocation_failed = false;
         self.release_input();
         self.release_message();
     }
@@ -378,7 +400,8 @@ impl Connection {
     /// [`Limits::input_buffer`](crate::Limits::input_buffer) bytes are buffered) and returns how many
     /// were taken. Poll, then feed the rest: bytes past the count are not
     /// buffered, and dropping them loses them. Returns zero after EOF,
-    /// a peer Close or failure. To hand over a whole slice
+    /// a peer Close or failure. A short feed can also signal an allocation
+    /// failure, reported on the next poll. To hand over a whole slice
     /// at once, use [`feed_all`](Self::feed_all).
     ///
     /// # Examples
@@ -487,8 +510,8 @@ impl Connection {
 
     /// Spare space at the end of the input buffer, for reading from a
     /// socket without an intermediate copy; follow with
-    /// [`commit`](Self::commit). Never empty while the connection is waiting
-    /// for input.
+    /// [`commit`](Self::commit). If growth fails, this returns an empty
+    /// slice and the next poll reports [`WsError::AllocationFailed`].
     ///
     /// Empty after EOF, a peer Close or failure. A read into an empty buffer
     /// returns zero, which looks like the end of the stream: a client that
@@ -597,6 +620,9 @@ impl Connection {
 /// The receive state machine, over the two halves so that a [`Sender`] can
 /// borrow the writer while the event borrows the reader.
 fn poll_inner<'r>(reader: &'r mut Reader, writer: &mut Writer) -> Result<Event<'r>, WsError> {
+    if core::mem::take(&mut reader.allocation_failed) {
+        return Err(writer.fail(WsError::AllocationFailed));
+    }
     let limits = writer.queue.limits;
     reader.lent = None;
     if matches!(reader.message, Reassembly::Delivered) {
@@ -869,26 +895,36 @@ impl Connection {
             Event::NeedInput => return Ok(Polled::NeedInput),
             Event::Close(frame) => return Ok(Polled::Close(owned_close(frame))),
             Event::Closed => return Ok(Polled::Closed),
-            // Large data is taken from the reader below.
-            Event::Text(t) if t.len() >= MOVE_MIN => {}
-            Event::Binary(b) if b.len() >= MOVE_MIN => {}
-            event => {
-                if let Some(message) = event.to_message() {
-                    return Ok(Polled::Message(message));
-                }
+            // All data copies use the same fallible path below.
+            Event::Text(_) | Event::Binary(_) => {}
+            Event::Ping(data) => {
+                return Ok(Polled::Message(Message::Ping(ControlPayload::new(data)?)));
+            }
+            Event::Pong(data) => {
+                return Ok(Polled::Message(Message::Pong(ControlPayload::new(data)?)));
             }
         }
+        let writer = &mut self.writer;
+        let mut copy = |data: &[u8]| {
+            let mut bytes = Vec::new();
+            // budget: max_message: copy only validated live bytes
+            bytes
+                .try_reserve_exact(data.len())
+                .map_err(|_| writer.fail(WsError::AllocationFailed))?;
+            bytes.extend_from_slice(data);
+            Ok::<_, WsError>(bytes)
+        };
         let r = &mut self.reader;
         // A buffer more than half empty is copied: moving it would hand the
         // caller memory for what the peer claimed, not for what it sent.
-        let tight = |len: usize, capacity: usize| capacity / 2 <= len;
+        let tight = |len: usize, capacity: usize| len >= MOVE_MIN && capacity / 2 <= len;
         let message = match r.lent.take() {
             Some(Lent::Reassembled(MessageKind::Text)) => {
                 Message::Text(if tight(r.text.len(), r.text.capacity()) {
                     r.text.take()
                 } else {
                     // budget: max_message: copy only live bytes
-                    r.text.to_string()
+                    String::from_utf8(copy(r.text.as_bytes())?).map_err(|_| WsError::InvalidUtf8)?
                 })
             }
             Some(Lent::Reassembled(MessageKind::Binary)) => {
@@ -896,12 +932,12 @@ impl Connection {
                     r.msg.take()
                 } else {
                     // budget: max_message: copy only live bytes
-                    r.msg.to_vec()
+                    copy(&r.msg)?
                 })
             }
             Some(Lent::Input(kind, start, end)) => {
                 // budget: max_message: the delivered message, owned
-                let bytes = r.input.get(start..end).unwrap_or(&[]).to_vec();
+                let bytes = copy(r.input.get(start..end).unwrap_or(&[]))?;
                 match kind {
                     // `poll` validated it, so this cannot fail.
                     MessageKind::Text => {
@@ -950,7 +986,8 @@ impl Connection {
     /// the input buffer is copied (at most the input buffer size).
     ///
     /// Returns `None`, changing nothing, when the last poll returned no data
-    /// message, or when input was fed since.
+    /// message, or when input was fed since. If the copy cannot allocate,
+    /// this returns `None` and the next poll reports [`WsError::AllocationFailed`].
     ///
     /// # Examples
     ///
@@ -984,7 +1021,12 @@ impl Connection {
             }
             Lent::Input(kind, start, end) => {
                 // budget: max_message: the delivered message, into the caller's buffer
-                into.extend_from_slice(r.input.get(start..end).unwrap_or(&[]));
+                let data = r.input.get(start..end).unwrap_or(&[]);
+                if into.try_reserve_exact(data.len()).is_err() {
+                    r.allocation_failed = true;
+                    return None;
+                }
+                into.extend_from_slice(data);
                 Some(kind)
             }
         }

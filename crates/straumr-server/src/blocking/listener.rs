@@ -420,6 +420,24 @@ impl StopToken {
             self.0.pause(left);
         }
     }
+    /// Sleep for `timeout`, or less when the server stops or `woken` is set.
+    /// Whoever sets it calls [`nudge`](Self::nudge) afterwards. It can end early.
+    #[cfg(all(feature = "web", feature = "tokio"))]
+    pub(crate) fn wait_or(&self, timeout: Duration, woken: &AtomicBool) {
+        let ShutdownHandle(shared) = &self.0;
+        let _wait = shared
+            .changed
+            .wait_timeout_while(self.0.lock(), timeout.min(MAX_WAIT), |state| {
+                !state.stopped() && !woken.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    #[cfg(all(feature = "web", feature = "tokio"))]
+    pub(crate) fn nudge(&self) {
+        // A waiter that has just looked holds the lock until it sleeps.
+        drop(self.0.lock());
+        self.0.0.changed.notify_all();
+    }
 }
 
 #[derive(Clone)]
@@ -965,7 +983,13 @@ impl Listen {
                         }
                         continue;
                     }
-                    Err(error) => return Err(ListenerError::wrap(source, "accept", error)),
+                    Err(error) => {
+                        self.events.sink.emit(ListenerEvent::AcceptFailed {
+                            listener: source,
+                            kind: error.kind(),
+                        });
+                        return Err(ListenerError::wrap(source, "accept", error));
+                    }
                 };
                 quiet = false;
                 *retry = crate::admission::AcceptBackoff::default();
@@ -1011,12 +1035,13 @@ impl Listen {
                     Ok(_) | Err(rustix::io::Errno::INTR) => {}
                     Err(error) => {
                         let error = io::Error::from(error);
-                        straumr_diagnostics::report!(
-                            straumr_diagnostics::Event::ServerPollWaitFailed { kind: error.kind() }
-                        );
+                        use straumr_diagnostics::{Event, report};
+                        let kind = error.kind();
                         if !retryable_wait(&error) {
+                            report!(Event::ServerPollWaitFatal { kind });
                             return Err(error);
                         }
+                        report!(Event::ServerPollWaitFailed { kind });
                         let delay = self.admission.accept_retry;
                         stop.pause(timeout.map_or(delay, |limit| limit.min(delay)));
                         continue;

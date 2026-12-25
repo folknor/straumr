@@ -121,9 +121,7 @@ pub(super) trait SessionEngine: Observed {
     /// the facade swaps it in, so nothing dispatches twice afterwards.
     /// Asked after every feed, failed ones included: the engine owns the
     /// connection from the moment it exists.
-    fn resolve(&mut self) -> Option<Box<dyn SessionEngine>> {
-        None
-    }
+    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine>;
 }
 
 /// The 1.2 exporter's "no context" for an empty one (RFC 5705 tells the
@@ -170,6 +168,10 @@ impl Observed for ClientConnection {
 }
 
 impl SessionEngine for ClientConnection {
+    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
+        self
+    }
+
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
         self.read_tls(wire);
         self.process_new_packets()
@@ -249,6 +251,10 @@ impl Observed for ServerConnection<ConfigRng> {
 }
 
 impl SessionEngine for ServerConnection<ConfigRng> {
+    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
+        self
+    }
+
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
         self.read_tls(wire);
         self.process_new_packets()
@@ -326,6 +332,10 @@ impl Observed for ClientConnection12 {
 }
 
 impl SessionEngine for ClientConnection12 {
+    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
+        self
+    }
+
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
         self.read_tls(wire);
         self.process_new_packets()
@@ -393,6 +403,10 @@ impl Observed for ServerConnection12<ConfigRng> {
 }
 
 impl SessionEngine for ServerConnection12<ConfigRng> {
+    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
+        self
+    }
+
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
         self.read_tls(wire);
         self.process_new_packets()

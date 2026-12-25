@@ -924,10 +924,12 @@ fn search(
             Ok(Candidate::Lease(url)) => load_named(&url, budget, runtime),
             Ok(Candidate::Guess(url)) => load_guessed(&url, budget, runtime),
         };
+        if matches!(loaded, Loaded::Failed(_) | Loaded::Hurried(_)) {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
+        }
         if !matches!(loaded, Loaded::Unreachable) {
             return loaded;
         }
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
     }
     // Every candidate is judged, so the time does not matter any more.
     Loaded::Unreachable

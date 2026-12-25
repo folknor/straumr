@@ -60,10 +60,9 @@ impl CertificationRequest {
     /// Creates a CSR for `subject`, signed by `signer`. The request's public key
     /// is the signer's; `dns_names`, when non-empty, are requested as a
     /// `subjectAltName` via an `extensionRequest` attribute. As in
-    /// [`Certificate::issue_general`](super::Certificate::issue_general) an IPv4
-    /// address becomes an iPAddress entry, and an IPv6 address is refused: make a
-    /// [`GeneralName::IpV6`] for it, with
-    /// [`create_with_extensions`](Self::create_with_extensions).
+    /// [`Certificate::issue_general`](super::Certificate::issue_general) both IPv4 and IPv6 become
+    /// iPAddress entries. DNS names are normalized to ASCII and may start
+    /// with `*.`. Duplicate entries are omitted.
     pub fn create(
         signer: &CertSigner,
         subject: &dyn ToName,
@@ -72,7 +71,8 @@ impl CertificationRequest {
         let exts = if dns_names.is_empty() {
             Vec::new()
         } else {
-            vec![extension::subject_alt_name(&names_from_strings(dns_names))]
+            let names = names_from_strings(dns_names, true)?;
+            vec![extension::subject_alt_name(&names)]
         };
         Self::create_with_extensions(signer, subject, &exts)
     }
@@ -600,15 +600,7 @@ mod tests {
         let key = ec_signer_key();
         let signer = CertSigner::Ecdsa(&key);
         let subject = DistinguishedName::common_name("x").to_name().unwrap();
-        for bad in [
-            "",
-            " ",
-            "::1",
-            "a..b",
-            "10.1",
-            "010.0.0.1",
-            "b\u{fc}cher.example",
-        ] {
+        for bad in ["", " ", "a..b", "a.*.example", "10.1", "010.0.0.1"] {
             let refused = CertificationRequest::create(&signer, &subject, &["a.example", bad]);
             assert_eq!(refused, Err(Error::Malformed), "{bad:?}");
         }
@@ -652,7 +644,8 @@ mod tests {
         let blank = Name::from_der(&blank).unwrap();
         let hosts = ["a.example"];
         assert!(CertificationRequest::create(&signer, &blank, &hosts).is_err());
-        let exts = [extension::subject_alt_name(&names_from_strings(&hosts))];
+        let names = names_from_strings(&hosts, true).unwrap();
+        let exts = [extension::subject_alt_name(&names)];
         let csr = CertificationRequest::sign(&signer, &blank, &exts).unwrap();
         assert_eq!(csr.subject().unwrap(), blank);
         assert_eq!(issue(&signer, &csr).err(), Some(Error::Malformed));

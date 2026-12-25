@@ -210,14 +210,23 @@ where
     }
 }
 
+/// Identity assigned by the caller's accept loop for connection reports.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectionInfo {
+    pub id: u64,
+    pub listener: usize,
+    pub peer: crate::Peer,
+}
+
 /// Drive a blocking stream. A head read can include body bytes. No further
 /// reads are made before the handler decides whether to collect the body.
 ///
-/// A failure that was answered goes to `events`, under the number zero, and
+/// A failure that was answered goes to `events`, identified by `info`, and
 /// the one that ends the connection is returned.
 pub fn serve_connection<S, H, F>(
     mut stream: S,
     config: Config,
+    info: ConnectionInfo,
     events: EventSink,
     handler: H,
 ) -> Result<(), ConnectionError>
@@ -227,8 +236,14 @@ where
     F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
 {
     let whose = Whose {
+        id: info.id,
+        listener: info.listener,
+        peer: info.peer,
         events: events.weak(),
-        ..Whose::default()
+        #[cfg(feature = "web")]
+        busy: None,
+        #[cfg(feature = "web")]
+        exchange: None,
     };
     let start = (config.transport.clocks.monotonic)();
     let driver = Driver::new(config, start, None, whose);
