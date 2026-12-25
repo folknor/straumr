@@ -63,6 +63,22 @@ pub enum Event {
     ProxyDiscoveryUnavailable,
     /// A login can make no further answer for its proxy, which has refused nothing.
     ProxyLoginExhausted,
+    /// An open failed before it could attempt a route, possibly after
+    /// earlier routes failed. Standalone settings and lookup calls are separate.
+    ProxyLookupFailed {
+        cause: ProxyLookupFailure,
+    },
+    /// Origin TLS under the proxy connector, including its deadline.
+    ProxyOriginTlsFailed {
+        setup: bool,
+        timeout: bool,
+    },
+    /// A forwarded request received 407, even if returned as a response.
+    /// A completed request need not have carried a login.
+    ProxyForward407 {
+        complete: bool,
+        rejected: bool,
+    },
     ProxyMarkedDown,
     ProxyPacFallback,
     ProxyPacWorkerQuarantined,
@@ -424,6 +440,9 @@ impl Event {
             | Self::ProxyDiscoveryEngineMissing
             | Self::ProxyLoginExhausted
             | Self::ProxyPasswordBackoff
+            | Self::ProxyLookupFailed { .. }
+            | Self::ProxyOriginTlsFailed { .. }
+            | Self::ProxyForward407 { .. }
             | Self::ProxyRouteFailed { .. }
             | Self::ProxySettingsRefreshed { .. }
             | Self::ProxySystemSettingsSelected(_)
@@ -466,6 +485,28 @@ pub enum ProxySettingsOrigin {
     Kde,
     NetworkManager,
     Application,
+}
+
+/// Why an open could not select a route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxyLookupFailure {
+    InvalidEnvironment,
+    InvalidSettings,
+    SettingsRead,
+    MissingEngine,
+    PacDiscovery,
+    PacFetch,
+    PacEvaluation,
+    PacNative,
+    EmptyRoutes,
+    InvalidTarget,
+    Internal,
+    Timeout {
+        caller: bool,
+        shared_out: bool,
+        routes_known: bool,
+    },
 }
 
 /// Failure reported for one proxy route attempt. Settings and PAC lookups come before

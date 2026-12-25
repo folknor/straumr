@@ -20,6 +20,7 @@ use straumr_tls::Zeroizing;
 
 static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
 
+#[cfg(any(feature = "pac", not(target_os = "macos")))]
 impl SettingsHelper {
     fn command(self) -> &'static str {
         match self {
@@ -50,37 +51,23 @@ impl Drop for Running {
     }
 }
 
-/// Standard output, untranslated and in UTF-8. None when the program is
-/// missing or says it failed, which is how they report that there is nothing
-/// to read. An error when it does not end by `end`, is ended by a signal or
-/// prints something unreadable.
-///
+pub(super) type Ended = (Zeroizing<Vec<u8>>, ExitStatus);
+pub(super) type Output = std::result::Result<Option<Ended>, Failure>;
+
+#[cfg(any(feature = "pac", not(target_os = "macos")))]
+pub(crate) fn execute(program: SettingsHelper, args: &[&str], end: &Cutoff) -> Output {
+    command(program.command(), args, end)
+}
+
 /// It is started on a thread that may be left behind as well: the search for it
 /// goes through every directory of `PATH`, and one can be on a file server that
 /// is gone. The same thread kills it, so it can still be there when this returns,
 /// and one that is held up is not killed before it has started.
-#[cfg(unix)]
-pub(crate) fn run(
-    program: SettingsHelper,
-    args: &[&str],
-    end: &Cutoff,
-) -> Result<Option<Zeroizing<String>>> {
-    run_unless(program, args, end, |_| true)
-}
-
-/// The same where only some exit codes say that there is nothing to read. Any
-/// other one is an error.
-pub(crate) fn run_unless(
-    program: SettingsHelper,
-    args: &[&str],
-    end: &Cutoff,
-    nothing: impl FnOnce(i32) -> bool,
-) -> Result<Option<Zeroizing<String>>> {
-    let fail = |cause| Error::SettingsProgram { program, cause };
+fn command(name: &str, args: &[&str], end: &Cutoff) -> Output {
     if end.expired() {
-        return Err(fail(Failure::Deadline));
+        return Err(Failure::Deadline);
     }
-    let mut command = Command::new(program.command());
+    let mut command = Command::new(name);
     command
         .args(args)
         // In the plain C locale GLib prints a `?` for every letter outside
@@ -93,11 +80,24 @@ pub(crate) fn run_unless(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let until = end.clone();
-    let done = aside(end, &READERS, move |slot| supervise(command, slot, &until));
-    let Some((out, status)) = done
+    aside(end, &READERS, move |slot| supervise(command, slot, &until))
         .unwrap_or_else(|why| Err(unanswered(why, Failure::Stopped)))
-        .map_err(fail)?
-    else {
+}
+
+/// Standard output, untranslated and in UTF-8. None when the program is
+/// missing or says it failed, which is how they report that there is nothing
+/// to read. An error when it does not end by `end`, is ended by a signal or
+/// prints something unreadable.
+///
+/// Each query defines which unsuccessful exits mean absence. Check
+/// this before decoding any partial output of an unsuccessful program.
+pub(crate) fn classify(
+    program: SettingsHelper,
+    done: Output,
+    nothing: impl FnOnce(i32) -> bool,
+) -> Result<Option<Zeroizing<String>>> {
+    let fail = |cause| Error::SettingsProgram { program, cause };
+    let Some((out, status)) = done.map_err(fail)? else {
         straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySettingsHelperMissing);
         return Ok(None);
     };
@@ -120,13 +120,12 @@ fn unanswered(why: Unanswered, gone: Failure) -> Failure {
     }
 }
 
-type Ended = (Zeroizing<Vec<u8>>, ExitStatus);
 /// What the program printed and how it ended. None if there is no such program.
 fn supervise(
     mut command: Command,
     slot: async_lock::SemaphoreGuard<'static>,
     end: &Cutoff,
-) -> std::result::Result<Option<Ended>, Failure> {
+) -> Output {
     // Held until the program is over and its output is read, which can take
     // longer. The program goes before this does, however this ends.
     let slot = Arc::new(slot);
@@ -199,11 +198,7 @@ mod tests {
                     std::fs::read_to_string(&file).unwrap()
                 });
                 assert!(matches!(
-                    super::run(
-                        SettingsHelper::Test("sh"),
-                        &["-c", &script, "sh", shown],
-                        &end
-                    ),
+                    run_at("sh", &["-c", &script, "sh", shown], &end),
                     Err(Error::SettingsProgram {
                         cause: Failure::Deadline,
                         ..
@@ -248,13 +243,9 @@ mod tests {
             reads: AtomicUsize::new(0),
         });
         let end = Cutoff::after(Arc::<Frozen>::clone(&clock), Duration::from_secs(10));
-        let output = super::run(
-            SettingsHelper::Test("sh"),
-            &["-c", "printf done; exec >&-; exec sleep 1"],
-            &end,
-        )
-        .unwrap()
-        .unwrap();
+        let output = run_at("sh", &["-c", "printf done; exec >&-; exec sleep 1"], &end)
+            .unwrap()
+            .unwrap();
         assert_eq!(output.as_str(), "done");
         // Include startup and both callers of the clock. The former fixed
         // one-millisecond loop alone would usually read it a thousand times.
@@ -275,16 +266,18 @@ mod tests {
         ));
     }
 
+    fn run_at(name: &str, args: &[&str], end: &Cutoff) -> Result<Option<Zeroizing<String>>> {
+        classify(SettingsHelper::Gsettings, command(name, args, end), |_| {
+            true
+        })
+    }
+
     fn run(
         program: &'static str,
         args: &[&str],
         time: Duration,
     ) -> Result<Option<Zeroizing<String>>> {
-        super::run(
-            SettingsHelper::Test(program),
-            args,
-            &Cutoff::after(Arc::new(SystemClock), time),
-        )
+        run_at(program, args, &Cutoff::after(Arc::new(SystemClock), time))
     }
     #[test]
     fn programs_are_bounded() {
@@ -308,10 +301,11 @@ mod tests {
         assert!(run("straumr-no-such-program", &[], long).unwrap().is_none());
         for (script, code) in [("exit 3", Some(3)), ("kill -9 $$", None)] {
             let end = Cutoff::after(Arc::new(SystemClock), long);
-            let result =
-                super::run_unless(SettingsHelper::Test("sh"), &["-c", script], &end, |code| {
-                    code == 1
-                });
+            let result = classify(
+                SettingsHelper::Nmcli,
+                command("sh", &["-c", script], &end),
+                |code| code == 1,
+            );
             assert!(matches!(
                 result,
                 Err(Error::SettingsProgram { cause: Failure::Exit(c), .. }) if c == code

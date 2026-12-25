@@ -1,0 +1,207 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use straumr_proxy::{
+    Bypass, ConfigIssue::*, Dialect, Error, InvalidInput, Origin, PacFailure, PacSource, Proxy,
+    ProxyConfig, ProxyConnector, ProxySlot, Resolver, SettingsSource, SystemSettings, Target,
+};
+
+#[test]
+fn startup_inspection_is_redacted_and_only_reads_on_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    let builder = Resolver::builder()
+        .environment([("NO_PROXY", "secret/99")])
+        .settings(SettingsSource::Disabled)
+        .settings(SettingsSource::reader(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut s = SystemSettings::new(Origin::Application);
+            s.proxies.ftp = ProxySlot::Unreadable;
+            s.bypass = Bypass::parse("secret/99", Dialect::NoProxy);
+            s.pac = Some(PacSource::Location("htp:/secret".into()));
+            Ok(Some(s))
+        }))
+        .login(Proxy::parse("u:secret@private.example").unwrap())
+        .unwrap()
+        .pac_failure(PacFailure::Error);
+    assert!(!format!("{builder:?}").contains("secret"));
+    let c = ProxyConnector::new(builder.build()).with_timeout(Duration::ZERO);
+    let shown = format!("{c:?}");
+    for word in [
+        "Reader",
+        "login_backoff",
+        "down_ttl",
+        "socks_addresses",
+        "refresh",
+        "limits",
+        "pac_failure",
+    ] {
+        assert!(shown.contains(word), "{shown}");
+    }
+    assert!(!shown.contains("secret") && !shown.contains("private.example"));
+    let issues = c.validate();
+    assert!(issues.contains(&SkippedBypass {
+        source: "NO_PROXY",
+        count: 1
+    }));
+    assert!(issues.contains(&ZeroTimeout("timeout")));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    for _ in 0..2 {
+        let live = c.validate_with_settings();
+        assert!(issues.iter().all(|issue| live.contains(issue)));
+        assert!(live.contains(&InvalidPacLocation));
+        assert!(live.contains(&Unreadable {
+            origin: Origin::Application,
+            field: "ftp"
+        }));
+        assert!(live.contains(&SkippedSystemBypass {
+            origin: Origin::Application,
+            count: 1
+        }));
+        assert!(!format!("{live:?}").contains("secret"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shadowed_settings_never_run_and_bad_slots_remain_target_specific() {
+    let r = Resolver::builder()
+        .environment([("HTTPS_PROXY", "secret:bad")])
+        .settings(SettingsSource::reader(|_| panic!("shadowed")))
+        .refresh(None)
+        .settings_failure_ttl(Duration::ZERO)
+        .lookup_timeout(Duration::ZERO)
+        .pac_failure(PacFailure::Error)
+        .pac_auto_logon(true)
+        .build();
+    let issues = r.validate_with_settings();
+    assert!(matches!(issues[0],InvalidVariable(name) if name.name()=="HTTPS_PROXY"));
+    for name in [
+        "settings",
+        "refresh",
+        "settings_failure_ttl",
+        "lookup_timeout",
+        "pac_failure",
+        "pac_auto_logon",
+    ] {
+        assert!(issues.contains(&Ignored(name)));
+    }
+    assert!(
+        r.lookup(&Target::parse("https://example.test").unwrap())
+            .is_err()
+    );
+    assert!(
+        r.lookup(&Target::parse("http://example.test").unwrap())
+            .is_ok()
+    );
+    assert!(!format!("{r:?}").contains("secret"));
+    let disabled = Resolver::builder()
+        .environment([] as [(&str, &str); 0])
+        .settings(SettingsSource::reader(|_| panic!("replaced")))
+        .settings(SettingsSource::Disabled)
+        .build();
+    assert!(disabled.validate_with_settings().is_empty());
+}
+
+#[test]
+fn unconditional_and_conditional_settings() {
+    assert_eq!(Resolver::routes(vec![]).validate(), [EmptyRoutes]);
+    assert!(
+        Resolver::pac_url("htp:/secret")
+            .validate()
+            .contains(&InvalidPacLocation)
+    );
+    let config = ProxyConfig {
+        all: "secret".into(),
+        no_proxy: "secret/99".into(),
+        ..Default::default()
+    };
+    let explicit = Resolver::explicit(&config).unwrap();
+    assert!(!format!("{explicit:?} {config:?}").contains("secret"));
+    assert_eq!(
+        explicit.validate(),
+        [SkippedBypass {
+            source: "ProxyConfig.no_proxy",
+            count: 1
+        }]
+    );
+    let mut fixed = SystemSettings::new(Origin::Application);
+    fixed.pac = Some(PacSource::Location("https://secret/".into()));
+    let r = Resolver::builder()
+        .environment([] as [(&str, &str); 0])
+        .settings(fixed)
+        .refresh(None)
+        .pac_failure(PacFailure::Error)
+        .build();
+    let issues = r.validate();
+    assert!(issues.contains(&Ignored("refresh")));
+    assert_eq!(
+        issues.contains(&Ignored("pac_failure")),
+        !cfg!(any(feature = "pac", windows, target_os = "macos"))
+    );
+    assert!(!format!("{r:?}").contains("secret"));
+    let live = Resolver::builder()
+        .environment([] as [(&str, &str); 0])
+        .settings(SettingsSource::reader(|_| {
+            Err(Error::Invalid(InvalidInput::LoginHost))
+        }))
+        .refresh(Some(Duration::ZERO))
+        .settings_failure_ttl(Duration::ZERO)
+        .build();
+    assert_eq!(live.validate_with_settings(), [SettingsReadFailed]);
+}
+
+#[test]
+fn default_logins_reject_headers_and_keep_the_first_mask() {
+    let mask = Proxy::parse("peer").unwrap();
+    for name in ["Proxy-Authorization", "X-Example"] {
+        let login = mask.clone().with_header(name, "secret").unwrap();
+        assert!(matches!(
+            Resolver::builder().login(login),
+            Err(Error::Invalid(InvalidInput::LoginHeaders))
+        ));
+    }
+    let r = Resolver::builder()
+        .environment([("ALL_PROXY", "peer")])
+        .login(mask)
+        .unwrap()
+        .login(Proxy::parse("u:secret@PEER.").unwrap())
+        .unwrap()
+        .build();
+    assert_eq!(r.validate(), [ShadowedLogins(1)]);
+    assert!(
+        matches!(&r.lookup(&Target::parse("https://example.test").unwrap()).unwrap()[0],straumr_proxy::Route::Proxy(p) if !p.has_credentials())
+    );
+}
+
+#[cfg(feature = "pac")]
+#[test]
+fn portable_tuning_depends_on_platform_and_source() {
+    let mut tuning = straumr_proxy::PacTuning::default();
+    tuning.dns_timeout = Duration::ZERO;
+    tuning.script_ttl = Duration::ZERO;
+    let mut s = SystemSettings::new(Origin::Application);
+    s.pac = Some(PacSource::Text("secret".into()));
+    let r = Resolver::builder()
+        .environment([] as [(&str, &str); 0])
+        .settings(s)
+        .pac_auto_logon(true)
+        .pac_tuning(tuning)
+        .lookup_timeout(Duration::ZERO)
+        .build();
+    let issues = r.validate();
+    assert!(issues.contains(&ZeroTimeout("lookup_timeout")));
+    assert!(issues.contains(&Ignored("pac_auto_logon")));
+    assert_eq!(
+        issues.contains(&ZeroTimeout("dns_timeout")),
+        !cfg!(target_os = "macos")
+    );
+    assert_eq!(
+        issues.contains(&Ignored("pac_tuning")),
+        cfg!(target_os = "macos")
+    );
+}

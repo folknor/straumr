@@ -86,7 +86,12 @@ impl std::error::Error for ConfigError {
 
 impl fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ProxyConfig(..)")
+        f.debug_struct("ProxyConfig")
+            .field("http", &!self.http.trim().is_empty())
+            .field("https", &!self.https.trim().is_empty())
+            .field("all", &!self.all.trim().is_empty())
+            .field("no_proxy", &!self.no_proxy.trim().is_empty())
+            .finish()
     }
 }
 
@@ -179,24 +184,35 @@ fn cache_settings_error(error: &Error, whole: bool) -> bool {
 struct System {
     /// `NO_PROXY` holds for the system's proxies too.
     bypass: Bypass,
-    given: Option<SystemSettings>,
-    reader: Arc<SettingsReader>,
-    refresh: Option<Duration>,
-    failure_ttl: Duration,
-    read: Mutex<Arc<SettingsRead>>,
-    failure: PacFailure,
+    source: Settings,
 }
+
+enum Settings {
+    Fixed(Box<SystemSettings>),
+    Live {
+        reader: Arc<SettingsReader>,
+        read: Mutex<Arc<SettingsRead>>,
+    },
+}
+impl System {
+    fn given(&self) -> Option<&SystemSettings> {
+        match &self.source {
+            Settings::Fixed(s) => Some(s),
+            Settings::Live { .. } => None,
+        }
+    }
+}
+mod inspection;
+pub use inspection::ConfigIssue;
+
 struct Inner {
     /// Of the caches, which outlive every lookup and are filled on the
     /// blocking pool.
     clock: Arc<dyn straumr_http::Clock>,
-    /// The same if the application gave it.
-    given_clock: Option<Arc<dyn straumr_http::Clock>>,
+    options: Options,
     kind: Kind,
     engine: Arc<Engine>,
     pool: Runner,
-    timeout: Duration,
-    logins: ConfiguredLogins,
 }
 
 /// Chooses routes. Clones share caches.
@@ -208,11 +224,6 @@ struct Inner {
 /// targets it covers and never silently means direct.
 #[derive(Clone)]
 pub struct Resolver(Arc<Inner>);
-impl fmt::Debug for Resolver {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Resolver(..)")
-    }
-}
 impl Default for Resolver {
     fn default() -> Self {
         Self::builder().build()
@@ -223,12 +234,7 @@ impl Resolver {
     pub fn builder() -> ResolverBuilder {
         ResolverBuilder {
             environment: None,
-            system: true,
-            settings: None,
-            reader: None,
-            refresh: Some(crate::tuning::SETTINGS_REFRESH),
-            failure_ttl: crate::tuning::SETTINGS_FAILURE_TTL,
-            failure: PacFailure::default(),
+            source: SettingsSource::Desktop,
             options: Options::default(),
         }
     }
@@ -236,7 +242,7 @@ impl Resolver {
         &self.0.clock
     }
     pub(crate) fn given_clock(&self) -> Option<&Arc<dyn straumr_http::Clock>> {
-        self.0.given_clock.as_ref()
+        self.0.options.clock.as_ref()
     }
 
     fn plain(kind: Kind) -> Self {
@@ -245,7 +251,8 @@ impl Resolver {
     pub fn direct() -> Self {
         Self::routes(vec![Route::Direct])
     }
-    /// The same routes for every target.
+    /// The same routes for every target. An empty plan fails closed at lookup
+    /// and is reported by [`Self::validate`] before any connection is needed.
     pub fn routes(routes: Vec<Route>) -> Self {
         Self::plain(Kind::Fixed(routes))
     }
@@ -300,12 +307,12 @@ impl Resolver {
 
     async fn lookup_with(&self, target: &Target, runner: &Runner) -> Result<Vec<Route>> {
         let mut routes = self.select(target, runner).await?;
-        self.0.logins.apply(&mut routes);
+        self.0.options.logins.apply(&mut routes);
         Ok(routes)
     }
 
     fn allowance(&self) -> Allowance {
-        Allowance::new(Arc::clone(&self.0.clock), self.0.timeout)
+        Allowance::new(Arc::clone(&self.0.clock), self.0.options.lookup_timeout())
     }
 
     /// False if all paths of this URL's origin get the same routes. Only a PAC
@@ -342,7 +349,7 @@ impl Resolver {
                 .any(|route| matches!(route, Route::Proxy(proxy) if secure(proxy))),
             Kind::Table(table) => manual(&table.proxies),
             Kind::System(system) => {
-                let given = system.given.as_ref();
+                let given = system.given();
                 given.is_some_and(|settings| manual(&settings.proxies))
             }
             Kind::Pac(_) => false,
@@ -363,13 +370,19 @@ impl Resolver {
                 Pac::Unreachable => return Err(source.failure(crate::PacFailureCause::Unreachable)),
             },
             Kind::System(s) if s.bypass.matches(target) => vec![Route::Direct],
-            Kind::System(system) => match self.settings_with(runner, &mut time).await? {
+            Kind::System(_) => match self.settings_with(runner, &mut time).await? {
                 Some(s) => {
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::ProxySystemSettingsSelected(s.origin.into())
                     );
                     inner
-                        .system(s, target, system.failure, runner, &mut time)
+                        .system(
+                            s,
+                            target,
+                            inner.options.failure.unwrap_or_default(),
+                            runner,
+                            &mut time,
+                        )
                         .await?
                 }
                 None => vec![Route::Direct],
@@ -426,15 +439,16 @@ impl Resolver {
         let Kind::System(system) = &self.0.kind else {
             return Ok(None);
         };
-        if system.given.is_some() {
-            return Ok(system.given.clone());
-        }
+        let (reader, read) = match &system.source {
+            Settings::Fixed(s) => return Ok(Some((**s).clone())),
+            Settings::Live { reader, read } => (Arc::clone(reader), read),
+        };
         // The last read may have the error of an application's reader, which can do
         // anything when it is dropped: ask for these settings, for one.
         let mut expired = None;
         let entry = {
             let now = self.0.clock.now();
-            let mut read = crate::util::lock(&system.read);
+            let mut read = crate::util::lock(read);
             if read.done().is_some_and(|(at, reading)| {
                 reading
                     .ttl
@@ -445,10 +459,9 @@ impl Resolver {
             Arc::clone(&read)
         };
         drop(expired);
-        let reader = Arc::clone(&system.reader);
         let whole = time.is_whole();
-        let refresh = system.refresh;
-        let failure_ttl = system.failure_ttl;
+        let refresh = self.0.options.refresh();
+        let failure_ttl = self.0.options.failure_ttl();
         let read = entry.join(runner, time, move |end| {
             let result = reader(end).map_err(Arc::new);
             straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySettingsRefreshed {
@@ -477,7 +490,7 @@ impl Inner {
             Kind::Pac(_) => true,
             Kind::System(system) => {
                 !system.bypass.matches(target)
-                    && system.given.as_ref().is_none_or(SystemSettings::uses_pac)
+                    && system.given().is_none_or(SystemSettings::uses_pac)
             }
         }
     }
@@ -542,27 +555,31 @@ impl Inner {
     }
 }
 
+#[derive(Default)]
 struct Options {
+    requested_source: Option<SourceKind>,
+    refresh: Option<Option<Duration>>,
+    failure_ttl: Option<Duration>,
+    failure: Option<PacFailure>,
     clock: Option<Arc<dyn straumr_http::Clock>>,
-    lookup_timeout: Duration,
-    auto_logon: bool,
+    lookup_timeout: Option<Duration>,
+    auto_logon: Option<bool>,
     #[cfg(feature = "pac")]
-    pac_tuning: crate::PacTuning,
+    pac_tuning: Option<crate::PacTuning>,
     logins: ConfiguredLogins,
 }
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            clock: None,
-            lookup_timeout: crate::tuning::LOOKUP_TIMEOUT,
-            auto_logon: false,
-            #[cfg(feature = "pac")]
-            pac_tuning: crate::PacTuning::default(),
-            logins: ConfiguredLogins::default(),
-        }
-    }
-}
 impl Options {
+    fn lookup_timeout(&self) -> Duration {
+        self.lookup_timeout.unwrap_or(crate::tuning::LOOKUP_TIMEOUT)
+    }
+    fn refresh(&self) -> Option<Duration> {
+        self.refresh
+            .unwrap_or(Some(crate::tuning::SETTINGS_REFRESH))
+    }
+    fn failure_ttl(&self) -> Duration {
+        self.failure_ttl
+            .unwrap_or(crate::tuning::SETTINGS_FAILURE_TTL)
+    }
     fn build(self, kind: Kind) -> Resolver {
         let system = || straumr_http::Driver::Blocking.clock();
         let clock = self.clock.clone().unwrap_or_else(system);
@@ -570,30 +587,61 @@ impl Options {
             kind,
             pool: Runner::pool(),
             engine: Arc::new(Engine::new(
-                self.lookup_timeout,
-                self.auto_logon,
+                self.lookup_timeout(),
+                self.auto_logon.unwrap_or_default(),
                 #[cfg(feature = "pac")]
                 Arc::clone(&clock),
                 #[cfg(feature = "pac")]
-                self.pac_tuning,
+                self.pac_tuning.clone().unwrap_or_default(),
             )),
             clock,
-            given_clock: self.clock,
-            timeout: self.lookup_timeout,
-            logins: self.logins,
+            options: self,
         }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Desktop,
+    Disabled,
+    Fixed,
+    Reader,
+}
+
+/// Where to look when no proxy variable is set. The default is Desktop.
+pub enum SettingsSource {
+    Desktop,
+    Disabled,
+    Fixed(Box<SystemSettings>),
+    Reader(Arc<SettingsReader>),
+}
+impl From<SystemSettings> for SettingsSource {
+    fn from(settings: SystemSettings) -> Self {
+        Self::Fixed(Box::new(settings))
+    }
+}
+impl SettingsSource {
+    /// Concurrent callers share a read. Honour the supplied cutoff on the
+    /// resolver clock, passing it on unchanged so spent time stays spent.
+    pub fn reader(
+        read: impl Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Reader(Arc::new(read))
+    }
+    fn kind(&self) -> SourceKind {
+        match self {
+            Self::Desktop => SourceKind::Desktop,
+            Self::Disabled => SourceKind::Disabled,
+            Self::Fixed(_) => SourceKind::Fixed,
+            Self::Reader(_) => SourceKind::Reader,
+        }
     }
 }
 
 #[must_use]
 pub struct ResolverBuilder {
     environment: Option<Vec<(OsString, OsString)>>,
-    system: bool,
-    settings: Option<SystemSettings>,
-    reader: Option<Arc<SettingsReader>>,
-    refresh: Option<Duration>,
-    failure_ttl: Duration,
-    failure: PacFailure,
+    source: SettingsSource,
     options: Options,
 }
 impl ResolverBuilder {
@@ -609,7 +657,7 @@ impl ResolverBuilder {
 
     /// Use these variables for proxy discovery and desktop selection.
     /// System helper processes inherit the application's environment, so they
-    /// can reach its desktop session. Supply `settings_reader` to replace
+    /// can reach its desktop session. Supply [`SettingsSource::reader`] to replace
     /// helper-based settings reads.
     pub fn environment<K: Into<OsString>, V: Into<OsString>>(
         mut self,
@@ -622,26 +670,11 @@ impl ResolverBuilder {
         );
         self
     }
-    /// Whether to ask the system at all. On by default.
-    pub fn system(mut self, system: bool) -> Self {
-        self.system = system;
-        self
-    }
-    /// Use these settings where the system's would be read.
-    pub fn settings(mut self, settings: SystemSettings) -> Self {
-        self.settings = Some(settings);
-        self
-    }
-    /// Read system settings using an application-supplied reader.
-    /// The argument is when the whole read has to end, on the clock of this
-    /// resolver. The reader must honor it: pass it on as it is, since starting
-    /// what is left of it again gives back time that was spent. Concurrent
-    /// callers share the result of the in-flight read.
-    pub fn settings_reader(
-        mut self,
-        reader: impl Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync + 'static,
-    ) -> Self {
-        self.reader = Some(Arc::new(reader));
+    /// Replace the previous source. Accepts fixed [`SystemSettings`] directly.
+    /// Any proxy variable still takes precedence, including a malformed one.
+    pub fn settings(mut self, source: impl Into<SettingsSource>) -> Self {
+        self.source = source.into();
+        self.options.requested_source = Some(self.source.kind());
         self
     }
 
@@ -649,18 +682,18 @@ impl ResolverBuilder {
     /// None keeps the first successful reading. Failed reads are retried
     /// after at most 30 seconds by default.
     pub fn refresh(mut self, refresh: Option<Duration>) -> Self {
-        self.refresh = refresh;
+        self.options.refresh = Some(refresh);
         self
     }
     /// Maximum cache lifetime of a failed system settings read. A shortage of
     /// readers or a worker that failed to start allows an immediate retry.
     pub fn settings_failure_ttl(mut self, ttl: Duration) -> Self {
-        self.failure_ttl = ttl;
+        self.options.failure_ttl = Some(ttl);
         self
     }
 
     pub fn pac_failure(mut self, failure: PacFailure) -> Self {
-        self.failure = failure;
+        self.options.failure = Some(failure);
         self
     }
     /// For reading settings or getting a script, 3 seconds by default.
@@ -677,29 +710,32 @@ impl ResolverBuilder {
     /// a file, fails in time all the same and leaves a thread behind until that
     /// ends. There can be only so many in a process: past that, reads fail at
     /// once with a `ReaderCapacity`. A reader given with
-    /// [`Self::settings_reader`] has to keep to the time itself.
+    /// [`SettingsSource::reader`] has to keep to the time itself.
     pub fn lookup_timeout(mut self, timeout: Duration) -> Self {
-        self.options.lookup_timeout = timeout;
+        self.options.lookup_timeout = Some(timeout);
         self
     }
     /// Sets cache lifetimes and DNS timeouts for the portable PAC engine.
+    /// On Windows only text uses it. macOS runs all resolver scripts natively.
     #[cfg(feature = "pac")]
     pub fn pac_tuning(mut self, tuning: crate::PacTuning) -> Self {
-        self.options.pac_tuning = tuning;
+        self.options.pac_tuning = Some(tuning);
         self
     }
 
     /// Let Windows log in as the user to fetch a PAC script. Off by default,
     /// since whoever answers the discovery gets to ask for the login.
     pub fn pac_auto_logon(mut self, allow: bool) -> Self {
-        self.options.auto_logon = allow;
+        self.options.auto_logon = Some(allow);
         self
     }
     /// The login for a discovered proxy that comes without one. It is used
     /// only where scheme, host and port are those of this proxy.
-    pub fn login(mut self, proxy: Proxy) -> Self {
-        self.options.logins.add(proxy);
-        self
+    /// First match wins. A proxy without credentials masks later defaults.
+    /// Headers belong on explicit routes and are rejected here.
+    pub fn login(mut self, proxy: Proxy) -> Result<Self> {
+        self.options.logins.add(proxy)?;
+        Ok(self)
     }
     /// Nothing is read from the system until the first lookup.
     pub fn build(self) -> Resolver {
@@ -708,25 +744,32 @@ impl ResolverBuilder {
             .unwrap_or_else(|| std::env::vars_os().collect());
         let vars = EnvironmentSnapshot::new(vars, cfg!(windows));
         let table = environment(&vars, cfg!(windows));
-        let kind = if !table.proxies.is_empty() || !self.system && self.settings.is_none() {
+        let kind = if !table.proxies.is_empty() || matches!(self.source, SettingsSource::Disabled) {
             Kind::Table(Box::new(table))
         } else {
-            Kind::System(Box::new(System {
-                bypass: table.bypass,
-                given: self.settings,
-                reader: self.reader.unwrap_or_else(|| {
+            let live = |reader| Settings::Live {
+                reader,
+                read: Mutex::default(),
+            };
+            let source = match self.source {
+                SettingsSource::Disabled => unreachable!("handled with the environment"),
+                SettingsSource::Fixed(s) => Settings::Fixed(s),
+                SettingsSource::Reader(reader) => live(reader),
+                SettingsSource::Desktop => {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
                         let desktop = crate::system::DesktopEnvironment::from_snapshot(vars);
-                        Arc::new(move |end: &Cutoff| crate::system::read_posix(end, &desktop))
+                        live(Arc::new(move |end: &Cutoff| {
+                            crate::system::read_posix(end, &desktop)
+                        }))
                     }
                     #[cfg(not(all(unix, not(target_os = "macos"))))]
-                    Arc::new(SystemSettings::read)
-                }),
-                refresh: self.refresh,
-                failure_ttl: self.failure_ttl,
-                read: Mutex::default(),
-                failure: self.failure,
+                    live(Arc::new(SystemSettings::read))
+                }
+            };
+            Kind::System(Box::new(System {
+                bypass: table.bypass,
+                source,
             }))
         };
         self.options.build(kind)
@@ -834,7 +877,7 @@ mod tests {
     fn env(vars: &[(&str, &str)], url: &str) -> String {
         let r = Resolver::builder()
             .environment(vars.iter().copied())
-            .system(false)
+            .settings(SettingsSource::Disabled)
             .build();
         show(r.lookup(&Target::parse(url).unwrap()))
     }
@@ -994,7 +1037,7 @@ mod tests {
     fn environment_validation_and_loopback_defaults() {
         let malformed = Resolver::builder()
             .environment([("HTTPS_PROXY", "bogus://proxy"), ("ALL_PROXY", "proxy:bad")])
-            .system(false)
+            .settings(SettingsSource::Disabled)
             .build();
         assert_eq!(
             malformed
@@ -1050,14 +1093,14 @@ mod tests {
         let first = std::sync::atomic::AtomicBool::new(true);
         let resolver = Resolver::builder()
             .environment([("", ""); 0])
-            .settings_reader(move |_| {
+            .settings(SettingsSource::reader(move |_| {
                 if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     return Err(Error::KdeSettings(
                         crate::SettingsFileFailure::ReaderCapacity,
                     ));
                 }
                 Ok(None)
-            })
+            }))
             .build();
         assert!(resolver.settings().is_err());
         assert!(resolver.settings().is_ok());
@@ -1088,7 +1131,7 @@ mod tests {
         let resolver = Resolver::builder()
             .environment([("", ""); 0])
             .clock(Arc::clone(&own))
-            .settings_reader(move |end| {
+            .settings(SettingsSource::reader(move |end| {
                 assert!(Arc::ptr_eq(end.clock(), &own));
                 let result = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     ready.send(()).unwrap();
@@ -1099,7 +1142,7 @@ mod tests {
                 };
                 assert_eq!(end.left(), crate::tuning::LOOKUP_TIMEOUT);
                 result
-            })
+            }))
             .build();
         std::thread::scope(|scope| {
             let first = scope.spawn(|| resolver.settings());
@@ -1131,11 +1174,11 @@ mod tests {
         let resolver = Resolver::builder()
             .environment([("NO_PROXY", "near.example")])
             .refresh(Some(Duration::ZERO))
-            .settings_reader(move |_| {
+            .settings(SettingsSource::reader(move |_| {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 hold.lock().unwrap().recv().unwrap();
                 Ok(None)
-            })
+            }))
             .build();
         let target = |host| Target::parse(&format!("http://{host}/")).unwrap();
         let (far, near) = (target("far.example"), target("near.example"));
@@ -1167,7 +1210,7 @@ mod tests {
         let (entered_tx, entered) = std::sync::mpsc::channel();
         let resolver = Resolver::builder()
             .environment([("", ""); 0])
-            .settings_reader(move |_| {
+            .settings(SettingsSource::reader(move |_| {
                 entered_tx.send(()).unwrap();
                 hold.lock().unwrap().recv().unwrap();
                 let mut s = SystemSettings::new(Origin::Application);
@@ -1175,7 +1218,7 @@ mod tests {
                     "var n = 0; function FindProxyForURL(u, h) { return 'PROXY p:' + ++n; }".into(),
                 ));
                 Ok(Some(s))
-            })
+            }))
             .build();
         let target = Target::parse("http://far.example/").unwrap();
         block_on(async {
@@ -1230,7 +1273,12 @@ mod tests {
                 false,
                 false,
             ),
-            ("no system", build(&|b| b.system(false)), false, false),
+            (
+                "no system",
+                build(&|b| b.settings(SettingsSource::Disabled)),
+                false,
+                false,
+            ),
             (
                 "variables",
                 Resolver::builder()
@@ -1244,7 +1292,7 @@ mod tests {
             // Whatever it says now, it can name a script the next time.
             (
                 "reader",
-                build(&|b| b.settings_reader(|_| Ok(None))),
+                build(&|b| b.settings(SettingsSource::reader(|_| Ok(None)))),
                 true,
                 true,
             ),
@@ -1359,6 +1407,7 @@ mod tests {
         let routes = Resolver::builder()
             .environment([("ALL_PROXY", "http://sys.:80")])
             .login(Proxy::parse("http://u:p@sys:80").unwrap())
+            .unwrap()
             .build()
             .lookup(&Target::parse("https://example.test/").unwrap())
             .unwrap();
@@ -1374,7 +1423,9 @@ mod tests {
                 .environment(vars.iter().copied())
                 .settings(s.clone())
                 .login(Proxy::parse("http://u:p@sys:1").unwrap())
+                .unwrap()
                 .login(Proxy::parse("https://u:p@p:1").unwrap())
+                .unwrap()
                 .build()
         };
         let target = Target::parse("https://a.x/").unwrap();

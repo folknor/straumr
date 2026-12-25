@@ -93,7 +93,9 @@ pub struct PacTuning {
     pub dns_timeout: Duration,
     pub dns_ttl: Duration,
     pub quarantine: Duration,
+    /// Resolver cache only. A standalone script is held by its caller.
     pub script_ttl: Duration,
+    /// Resolver cache only. Standalone load failures return to the caller.
     pub failure_ttl: Duration,
 }
 

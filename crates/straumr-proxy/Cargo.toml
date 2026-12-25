@@ -55,6 +55,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
 straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }

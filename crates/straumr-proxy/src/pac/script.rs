@@ -20,7 +20,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket},
     sync::{
-        Arc, Mutex,
+        Arc,
         mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
@@ -41,6 +41,7 @@ static SCRIPT_WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(limits
 
 #[derive(Clone)]
 struct Runtime {
+    dates: Option<Arc<DateSources>>,
     clock: Arc<dyn straumr_http::Clock>,
     tuning: crate::PacTuning,
 }
@@ -48,9 +49,36 @@ struct Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self {
+            dates: None,
             clock: Arc::new(straumr_http::SystemClock),
             tuning: crate::PacTuning::default(),
         }
+    }
+}
+
+struct DateSources {
+    millis: Box<dyn Fn() -> i64 + Send + Sync>,
+    offset: Box<dyn Fn(i64) -> i32 + Send + Sync>,
+}
+
+struct ScriptClock {
+    monotonic: boa_engine::context::time::StdClock,
+    dates: Arc<DateSources>,
+}
+
+impl boa_engine::context::Clock for ScriptClock {
+    fn now(&self) -> boa_engine::context::time::JsInstant {
+        self.monotonic.now()
+    }
+
+    fn system_time_millis(&self) -> i64 {
+        (self.dates.millis)()
+    }
+}
+
+impl boa_engine::context::HostHooks for ScriptClock {
+    fn local_timezone_offset_seconds(&self, seconds: i64) -> i32 {
+        (self.dates.offset)(seconds)
     }
 }
 
@@ -73,7 +101,7 @@ enum Worker {
 pub struct PacScript {
     text: Arc<str>,
     timeout: Duration,
-    worker: Mutex<Worker>,
+    worker: slot::Slot,
     /// Held by a call, so that the next one waits for the script no longer than
     /// it has time, and one of the resolver without a thread.
     turn: Turn,
@@ -99,7 +127,47 @@ impl PacScript {
         clock: Arc<dyn straumr_http::Clock>,
         tuning: crate::PacTuning,
     ) -> Result<Self> {
-        Self::load_inline(text, timeout, Runtime { clock, tuning })
+        Self::load_inline(
+            text,
+            timeout,
+            Runtime {
+                clock,
+                tuning,
+                dates: None,
+            },
+        )
+    }
+
+    /// Like [`Self::with_runtime`], with explicit sources for JavaScript
+    /// `Date` and the PAC date functions. Otherwise Boa uses system time
+    /// and the system zone, falling back to UTC for an unavailable offset.
+    ///
+    /// The worker calls `unix_millis` for milliseconds since the Unix epoch
+    /// and `offset_seconds` with Unix seconds for the offset east of UTC in
+    /// seconds. Boa also uses that hook on local civil timestamps, so local
+    /// constructors and setters can disagree with getters at DST transitions.
+    /// These sources apply at load and on restart. Deadlines still use `clock`.
+    pub fn with_date_sources(
+        text: &str,
+        timeout: Duration,
+        clock: Arc<dyn straumr_http::Clock>,
+        tuning: crate::PacTuning,
+        unix_millis: impl Fn() -> i64 + Send + Sync + 'static,
+        offset_seconds: impl Fn(i64) -> i32 + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let dates = Arc::new(DateSources {
+            millis: Box::new(unix_millis),
+            offset: Box::new(offset_seconds),
+        });
+        Self::load_inline(
+            text,
+            timeout,
+            Runtime {
+                clock,
+                tuning,
+                dates: Some(dates),
+            },
+        )
     }
 
     fn load_inline(text: &str, timeout: Duration, runtime: Runtime) -> Result<Self> {
@@ -113,7 +181,7 @@ impl PacScript {
     // Callers bound the input in bytes before any character decoding.
     fn load(text: &str, timeout: Duration, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
         let text: Arc<str> = text.into();
-        let worker = Mutex::new(Worker::Running(start(
+        let worker = slot::Slot::new(Worker::Running(start(
             Arc::clone(&text),
             budget,
             runtime.clone(),
@@ -156,45 +224,87 @@ impl PacScript {
     }
 
     fn find_with_budget(&self, target: &Target, budget: Cutoff) -> Result<String> {
-        // One mutable JavaScript context lives on the worker. Serialize
-        // sending and receiving so a timeout quarantines that exact context.
-        // The caller has the turn, so this waits for nobody.
-        let mut worker = crate::util::lock(&self.worker);
-        if budget.expired() {
-            return Err(Error::Script(crate::ScriptFailure::BudgetSpent));
+        let Some(worker) = self.worker.enter() else {
+            unreachable!("the admitted call owns the PAC worker");
+        };
+        worker.evaluate(self, target, budget)
+    }
+}
+
+// Turn coordinates pool places with callers on their own threads. A second
+// wait here would escape that admission protocol and the caller's deadline.
+mod slot {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard, TryLockError};
+
+    pub(super) struct Slot(Mutex<Worker>);
+    pub(super) struct Guard<'a>(MutexGuard<'a, Worker>);
+
+    impl Slot {
+        pub(super) fn new(worker: Worker) -> Self {
+            Self(Mutex::new(worker))
         }
-        let tx = match &*worker {
-            Worker::Running(tx) => tx.clone(),
-            Worker::Stuck(until) => {
-                if !until.expired() {
-                    return Err(Error::Script(crate::ScriptFailure::Quarantined));
-                }
-                let tx = start(
-                    std::sync::Arc::<_>::clone(&self.text),
-                    &budget,
-                    self.runtime.clone(),
-                )?;
-                *worker = Worker::Running(tx.clone());
-                tx
+
+        pub(super) fn enter(&self) -> Option<Guard<'_>> {
+            Some(Guard(match self.0.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => return None,
+            }))
+        }
+
+        #[cfg(test)]
+        pub(super) fn replace(&mut self, worker: Worker) {
+            self.0 = Mutex::new(worker);
+        }
+    }
+
+    impl Guard<'_> {
+        // Serialize send through answer so a timeout quarantines that exact context.
+        pub(super) fn evaluate(
+            mut self,
+            script: &PacScript,
+            target: &Target,
+            budget: Cutoff,
+        ) -> Result<String> {
+            if budget.expired() {
+                return Err(Error::Script(crate::ScriptFailure::BudgetSpent));
             }
-        };
-        let (reply, rx) = async_channel::bounded(1);
-        let wait_budget = budget.clone();
-        let question = Question {
-            url: target.pac_url(),
-            host: target.host(),
-            reply,
-            budget,
-        };
-        let asked = tx.send(question).ok();
-        match asked.map(|()| answer(&wait_budget, &rx)) {
-            Some(Ok(answer)) => answer,
-            _ => {
-                let clock = Arc::clone(&self.runtime.clock);
-                *worker = Worker::Stuck(Cutoff::after(clock, self.runtime.tuning.quarantine));
-                drop(worker);
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacWorkerQuarantined);
-                Err(Error::Script(crate::ScriptFailure::NoAnswer))
+            let tx = match &*self.0 {
+                Worker::Running(tx) => tx.clone(),
+                Worker::Stuck(until) => {
+                    if !until.expired() {
+                        return Err(Error::Script(crate::ScriptFailure::Quarantined));
+                    }
+                    let tx = start(
+                        std::sync::Arc::<_>::clone(&script.text),
+                        &budget,
+                        script.runtime.clone(),
+                    )?;
+                    *self.0 = Worker::Running(tx.clone());
+                    tx
+                }
+            };
+            let (reply, rx) = async_channel::bounded(1);
+            let wait_budget = budget.clone();
+            let question = Question {
+                url: target.pac_url(),
+                host: target.host(),
+                reply,
+                budget,
+            };
+            let asked = tx.send(question).ok();
+            match asked.map(|()| answer(&wait_budget, &rx)) {
+                Some(Ok(answer)) => answer,
+                _ => {
+                    let clock = Arc::clone(&script.runtime.clock);
+                    *self.0 = Worker::Stuck(Cutoff::after(clock, script.runtime.tuning.quarantine));
+                    drop(self);
+                    straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::ProxyPacWorkerQuarantined
+                    );
+                    Err(Error::Script(crate::ScriptFailure::NoAnswer))
+                }
             }
         }
     }
@@ -279,7 +389,16 @@ fn load(text: &str) -> std::result::Result<Context, ScriptFailure> {
 }
 /// All that a script finds there.
 fn engine() -> JsResult<Context> {
-    let mut context = Context::default();
+    let dates = RUNTIME.with_borrow(|runtime| runtime.dates.as_ref().map(Arc::clone));
+    let mut builder = Context::builder();
+    if let Some(dates) = dates {
+        let clock = std::rc::Rc::new(ScriptClock {
+            monotonic: Default::default(),
+            dates,
+        });
+        builder = builder.clock(std::rc::Rc::clone(&clock)).host_hooks(clock);
+    }
+    let mut context = builder.build()?;
     let vm_limits = context.runtime_limits_mut();
     vm_limits.set_loop_iteration_limit(limits::LOOP_ITERATIONS);
     vm_limits.set_recursion_limit(limits::RECURSION);
@@ -603,32 +722,32 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
         b.lookups = b.lookups.checked_sub(1)?;
         Some(b.deadline.within(timeout))
     })?;
-    NAMES.with_borrow_mut(|names| {
-        let unable = || {
+    let unable = || {
+        fell_short();
+        JsError::from_opaque(JsValue::undefined())
+    };
+    let name = host.to_string();
+    let answer = aside(&wait, &DNS_LOOKUPS, move |_slot| {
+        (name.as_str(), 0)
+            .to_socket_addrs()
+            .map(|l| l.map(|a| a.ip()).collect())
+    });
+    // To the script, a name that is not found in time does not exist.
+    let list: Vec<_> = match answer {
+        Ok(Ok(list)) => list,
+        Ok(Err(e)) if !lookup_broke(&e) => Vec::new(),
+        Err(Unanswered::Capacity) => return Err(unable()),
+        // Bound, so that the error counts as read where no other code reads it.
+        Err(Unanswered::Start(_error)) => return Err(unable()),
+        _ => {
             fell_short();
-            JsError::from_opaque(JsValue::undefined())
-        };
-        let name = host.to_string();
-        let answer = aside(&wait, &DNS_LOOKUPS, move |_slot| {
-            (name.as_str(), 0)
-                .to_socket_addrs()
-                .map(|l| l.map(|a| a.ip()).collect())
-        });
-        // To the script, a name that is not found in time does not exist.
-        let list: Vec<_> = match answer {
-            Ok(Ok(list)) => list,
-            Ok(Err(e)) if !lookup_broke(&e) => Vec::new(),
-            Err(Unanswered::Capacity) => return Err(unable()),
-            // Bound, so that the error counts as read where no other code reads it.
-            Err(Unanswered::Start(_error)) => return Err(unable()),
-            _ => {
-                fell_short();
-                Vec::new()
-            }
-        };
-        // An exhausted evaluation deadline must never produce a false DNS predicate.
-        spend(|_| Some(()))?;
-        let at = RUNTIME.with_borrow(|runtime| runtime.clock.now());
+            Vec::new()
+        }
+    };
+    // An exhausted evaluation deadline must never produce a false DNS predicate.
+    spend(|_| Some(()))?;
+    let at = RUNTIME.with_borrow(|runtime| runtime.clock.now());
+    NAMES.with_borrow_mut(|names| {
         // Capacity bounds what we remember. It must never turn a new
         // lookup into a negative answer for the rest of the TTL.
         if names.len() >= limits::CACHED_NAMES

@@ -767,11 +767,13 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
         let b = b.environment([("", ""); 0]).lookup_timeout(Duration::MAX);
         ProxyConnector::new_with_clock(b.build(), clock.handle()).with_timeout(TEN)
     };
-    let hung = with(Resolver::builder().settings_reader(move |_| {
-        hangs.fetch_add(1, SeqCst);
-        hang.lock().unwrap().recv().unwrap();
-        Ok(None)
-    }));
+    let hung = with(
+        Resolver::builder().settings(straumr_proxy::SettingsSource::reader(move |_| {
+            hangs.fetch_add(1, SeqCst);
+            hang.lock().unwrap().recv().unwrap();
+            Ok(None)
+        })),
+    );
     let target = Target::new("smtp", "origin.example", 25).unwrap();
     for _ in 0..40 {
         let mut attempt = Attempt::new(hung.connect(&target));
@@ -780,7 +782,8 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
         let e = why(attempt.end());
         assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     }
-    let other = with(Resolver::builder().settings_reader(|_| Ok(None)));
+    let other =
+        with(Resolver::builder().settings(straumr_proxy::SettingsSource::reader(|_| Ok(None))));
     let (tx, found) = mpsc::channel();
     thread::spawn(move || tx.send(block_on(other.check(&target))));
     let found = found.recv_timeout(LIMIT);

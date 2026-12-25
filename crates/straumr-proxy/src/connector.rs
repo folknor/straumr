@@ -20,10 +20,7 @@ use std::{
     fmt, io,
     net::SocketAddr,
     pin::Pin,
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
-    },
+    sync::{Arc, LazyLock, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -52,7 +49,8 @@ impl Shared {
 /// Opens connections along the routes a `Resolver` chooses.
 ///
 /// Make one and share it between clients and between reconnects. It remembers which
-/// logins were refused, until [`Self::clear_refusals`], and which proxies are down.
+/// logins were refused until [`Self::clear_refusal`] or [`Self::clear_refusals`],
+/// and which proxies are down.
 /// Clones have that memory in common. With one made anew for each attempt, a wrong
 /// password goes out every time, which can lock the account.
 ///
@@ -81,10 +79,33 @@ pub struct ProxyConnector {
     observer: Option<Arc<Observer>>,
     network: Arc<dyn Network>,
     shared: Arc<Shared>,
+    overrides: Overrides,
+}
+
+/// Record which opaque policies were supplied without asking application
+/// code to describe itself, even through Debug.
+#[derive(Clone, Default, Debug)]
+struct Overrides {
+    network: bool,
+    entropy: bool,
+    proxy_tls: bool,
+    origin_tls: bool,
 }
 impl fmt::Debug for ProxyConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ProxyConnector(..)")
+        f.debug_struct("ProxyConnector")
+            .field("resolver", &self.resolver)
+            .field("timeout", &self.timeout)
+            .field("standalone_keepalive", &self.keepalive)
+            .field("limits", &self.limits)
+            .field("down_ttl", &self.down_ttl)
+            .field("socks_addresses", &self.socks_addresses)
+            .field("login_backoff", &self.login_backoff)
+            .field("login_provider", &self.provider.is_some())
+            .field("observer", &self.observer.is_some())
+            .field("custom_clock", &self.clock.is_some())
+            .field("overrides", &self.overrides)
+            .finish_non_exhaustive()
     }
 }
 
@@ -127,9 +148,9 @@ type Reached = (Inner, Option<Forward>);
 /// Progress survives cancellation, reconnects and retries of SOCKS addresses.
 /// TLS can send a byte before the proxy stream is ready. That forbids
 /// fallback even when a failed TLS handshake still marks the proxy down.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, PartialOrd, Ord)]
 enum Reach {
+    #[default]
     NotStarted,
     Dialing,
     TlsAnswered,
@@ -138,21 +159,15 @@ enum Reach {
 }
 
 #[derive(Default)]
-struct ProgressMark(AtomicU8);
+struct ProgressMark(Mutex<Reach>);
 
 impl ProgressMark {
     fn advance(&self, next: Reach) {
-        self.0.fetch_max(next as u8, Relaxed);
+        let mut reach = crate::util::lock(&self.0);
+        *reach = (*reach).max(next);
     }
     fn get(&self) -> Reach {
-        match self.0.load(Relaxed) {
-            0 => Reach::NotStarted,
-            1 => Reach::Dialing,
-            2 => Reach::TlsAnswered,
-            3 => Reach::ProxyReady,
-            4 => Reach::Answered,
-            _ => unreachable!("only Reach discriminants are stored"),
-        }
+        *crate::util::lock(&self.0)
     }
 }
 
@@ -180,32 +195,30 @@ enum Phase {
 /// decides nothing.
 struct Attempt {
     plan: Plan,
-    waiting: AtomicU8,
-    /// Whether [`FAIR_WAIT`](crate::tuning::FAIR_WAIT) or more was left when the last wait on
-    /// the network began.
-    fair: AtomicBool,
-    /// The last step that began in time.
-    step: Mutex<ConnectStep>,
+    waiting: Mutex<Waiting>,
+}
+
+/// A late start is terminal. Keep the previous step for its timeout.
+#[derive(Clone, Copy)]
+struct Waiting {
+    phase: Option<Phase>,
+    step: ConnectStep,
+    fair: bool,
 }
 
 impl Attempt {
-    const LOCAL: u8 = 0;
-    const NETWORK: u8 = 1;
-    /// Something began after the time was up. It stays that way.
-    const LATE: u8 = 2;
-    /// The network, in a dial that has not tried every address.
-    const PARTIAL: u8 = 3;
-
     fn new(plan: Plan) -> Self {
         Self {
             plan,
-            waiting: AtomicU8::new(Self::LOCAL),
-            fair: AtomicBool::new(false),
-            step: Mutex::new(ConnectStep::Routes),
+            waiting: Mutex::new(Waiting {
+                phase: Some(Phase::Local),
+                step: ConnectStep::Routes,
+                fair: false,
+            }),
         }
     }
     fn step(&self) -> ConnectStep {
-        *crate::util::lock(&self.step)
+        crate::util::lock(&self.waiting).step
     }
     fn timeout(&self) -> Error {
         self.plan.timeout(self.step())
@@ -218,19 +231,24 @@ impl Attempt {
     /// Asked before each operation of the attempt. If it is too late for this one,
     /// the one before is what took the time.
     fn start(&self, step: ConnectStep) -> Result<()> {
-        self.admit(Self::LOCAL, step)
+        self.admit(Phase::Local, step)
     }
     /// Asked before the first byte of each message to the proxy.
     fn start_message(&self) -> Result<()> {
-        self.admit(Self::NETWORK, ConnectStep::Handshake)
+        self.admit(Phase::Network, ConnectStep::Handshake)
     }
-    fn admit(&self, waiting: u8, step: ConnectStep) -> Result<()> {
-        if self.expired() {
-            self.waiting.store(Self::LATE, Relaxed);
-            return Err(self.timeout());
+    fn admit(&self, phase: Phase, step: ConnectStep) -> Result<()> {
+        let left = self.plan.end.left();
+        let mut wait = crate::util::lock(&self.waiting);
+        if left.is_zero() || wait.phase.is_none() {
+            wait.phase = None;
+            return Err(self.plan.timeout(wait.step));
         }
-        self.waiting.store(waiting, Relaxed);
-        *crate::util::lock(&self.step) = step;
+        *wait = Waiting {
+            phase: Some(phase),
+            step,
+            fair: phase == Phase::Network && left >= crate::tuning::FAIR_WAIT,
+        };
         Ok(())
     }
     /// A failed lookup or dial. One that ran out of time did so at the end of this
@@ -259,59 +277,37 @@ impl Attempt {
         Ok(())
     }
     fn local(&self) {
-        self.change(Self::NETWORK, Self::LOCAL);
-        self.change(Self::PARTIAL, Self::LOCAL);
+        let mut wait = crate::util::lock(&self.waiting);
+        if wait.phase.is_some() {
+            wait.phase = Some(Phase::Local);
+            wait.fair = false;
+        }
     }
-    /// A wait that already is on the network goes on, whatever the time.
     fn network(&self) {
-        if self.waiting.load(Relaxed) == Self::LOCAL {
+        // The clock can call application code. Check again after it returns.
+        if crate::util::lock(&self.waiting).phase == Some(Phase::Local) {
             self.begun(self.plan.end.left());
         }
     }
-    /// `left` is the time there was when it began: none if that was too late.
     fn begun(&self, left: Duration) {
-        if self.waiting.load(Relaxed) != Self::LOCAL {
-            return;
+        let mut wait = crate::util::lock(&self.waiting);
+        if wait.phase == Some(Phase::Local) {
+            wait.phase = (!left.is_zero()).then_some(Phase::Network);
+            wait.fair = left >= crate::tuning::FAIR_WAIT;
         }
-        self.weigh(left);
-        let late = left.is_zero();
-        let next = if late { Self::LATE } else { Self::NETWORK };
-        self.waiting.store(next, Relaxed);
     }
-    /// The first address of a dial was tried, or the last. The dial had found
-    /// that it was not too late, and a second look could only contradict it, so
-    /// `left` is only weighed.
+    /// The dial already checked its deadline. Only weigh the supplied time,
+    /// once for the first address and again when all have been tried.
     fn peer(&self, all_tried: bool, left: Duration) {
         let next = if all_tried {
-            Self::NETWORK
+            Phase::Network
         } else {
-            Self::PARTIAL
+            Phase::PartialDial
         };
-        let before = self.waiting.load(Relaxed);
-        if before == Self::LATE {
-            return;
-        }
-        // The last address has to have had a fair share as well.
-        if before != next {
-            self.weigh(left);
-        }
-        self.waiting.store(next, Relaxed);
-    }
-    fn weigh(&self, left: Duration) {
-        self.fair.store(left >= crate::tuning::FAIR_WAIT, Relaxed);
-    }
-    /// Whether silence until the end says that the proxy is down. The connector's own
-    /// limit is there to say when that is. The caller's can be nearly over when the
-    /// attempt begins, after a wait for a place in the pool or for a login, so it says
-    /// so only if the wait that it ended had a fair share of it.
-    fn is_conclusive(&self) -> bool {
-        self.plan.limit == TimeLimit::Connector || self.fair.load(Relaxed)
-    }
-    /// Two threads never write at the same time: a [`Network`] is heard under the lock of
-    /// its [`Term`], and the attempt writes nothing itself during one.
-    fn change(&self, from: u8, to: u8) {
-        if self.waiting.load(Relaxed) == from {
-            self.waiting.store(to, Relaxed);
+        let mut wait = crate::util::lock(&self.waiting);
+        if wait.phase.is_some() && wait.phase != Some(next) {
+            wait.phase = Some(next);
+            wait.fair = left >= crate::tuning::FAIR_WAIT;
         }
     }
     /// Has a lookup or a dial say what it waits on while it runs.
@@ -388,37 +384,41 @@ impl Attempt {
     }
     /// An error with what it interrupted. The result of an operation that
     /// began too late is not used, whatever it was.
-    fn judge(&self, error: Error) -> (Error, Phase) {
-        match self.waiting.load(Relaxed) {
-            Self::LOCAL => (error, Phase::Local),
-            Self::NETWORK => (error, Phase::Network),
-            Self::PARTIAL => (error, Phase::PartialDial),
-            _ => (self.timeout(), Phase::Local),
-        }
+    fn judge(&self, error: Option<Error>) -> (Error, Phase, bool) {
+        // A Term can still report until cancellation drops it. Freeze all
+        // evidence together, before dropping any application error.
+        let wait = *crate::util::lock(&self.waiting);
+        let timeout = || self.plan.timeout(wait.step);
+        let Some(phase) = wait.phase else {
+            return (timeout(), Phase::Local, false);
+        };
+        // Only a fair share of an outside deadline counts against a proxy.
+        let conclusive = self.plan.limit == TimeLimit::Connector || wait.fair;
+        (error.unwrap_or_else(timeout), phase, conclusive)
     }
     /// Run the attempt until its end. The work is polled before the timer,
     /// so an operation that ended in time is not taken for a silent one.
     async fn run<T>(
         &self,
         work: impl Future<Output = Result<T>>,
-    ) -> std::result::Result<T, (Error, Phase)> {
+    ) -> std::result::Result<T, (Error, Phase, bool)> {
         let result = future::or(
             async {
                 let work = async {
                     self.start(self.step())?;
                     work.await
                 };
-                work.await.map_err(|e| self.judge(e))
+                work.await.map_err(|e| self.judge(Some(e)))
             },
             async {
                 self.plan.end.wait().await;
-                Err(self.judge(self.timeout()))
+                Err(self.judge(None))
             },
         )
         .await;
         match result {
             // The work was done, so the timeout is no evidence about the peer.
-            Ok(_) if self.expired() => Err((self.timeout(), Phase::Local)),
+            Ok(_) if self.expired() => Err((self.timeout(), Phase::Local, false)),
             result => result,
         }
     }
@@ -438,7 +438,7 @@ impl Error {
         matches!(self, Error::Timeout { .. }) && phase == Phase::Local
     }
 
-    /// `conclusive` counts only for a timeout too: [`Attempt::is_conclusive`].
+    /// `conclusive` counts only for a timeout too: [`Attempt::judge`].
     fn marks_down(&self, reach: Reach, conclusive: bool, phase: Phase) -> bool {
         self.unreachable()
             && !matches!(
@@ -555,6 +555,7 @@ impl ProxyConnector {
             observer: None,
             network: Arc::new(SystemNetwork),
             shared: Shared::new(lists),
+            overrides: Overrides::default(),
         }
     }
     /// Make every lookup and every connection of this connector through `network`, also
@@ -564,12 +565,14 @@ impl ProxyConnector {
     ///
     /// Under [`Self::connect_blocking`] only the sockets of [`SystemNetwork`] will do.
     pub fn with_network(mut self, network: Arc<dyn Network>) -> Self {
+        self.overrides.network = true;
         self.network = network;
         self.shared = Shared::new(Arc::clone(&self.shared.clock));
         self
     }
     /// Supplies entropy for tunnel and forwarding Digest authentication.
     pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::tls::EntropySource>) -> Self {
+        self.overrides.entropy = true;
         self.entropy = entropy;
         self
     }
@@ -623,11 +626,13 @@ impl ProxyConnector {
     }
     /// How an `https://` proxy is authenticated.
     pub fn with_proxy_tls(mut self, policy: TlsPolicy) -> Self {
+        self.overrides.proxy_tls = true;
         self.proxy_tls = policy;
         self
     }
     /// How the origin of an HTTPS request is authenticated.
     pub fn with_origin_tls(mut self, policy: TlsPolicy) -> Self {
+        self.overrides.origin_tls = true;
         self.origin_tls = policy;
         self
     }
@@ -654,14 +659,40 @@ impl ProxyConnector {
     pub fn resolver(&self) -> &Resolver {
         &self.resolver
     }
+    /// Inspect the resolver snapshot and connector limits without I/O.
+    pub fn validate(&self) -> Vec<crate::ConfigIssue> {
+        self.check_timeout(self.resolver.validate())
+    }
+    /// Also check one system settings snapshot. May block and run helpers.
+    pub fn validate_with_settings(&self) -> Vec<crate::ConfigIssue> {
+        self.check_timeout(self.resolver.validate_with_settings())
+    }
+    fn check_timeout(&self, mut issues: Vec<crate::ConfigIssue>) -> Vec<crate::ConfigIssue> {
+        if self.timeout.is_zero() {
+            issues.push(crate::ConfigIssue::ZeroTimeout("timeout"));
+        }
+        issues
+    }
+
     /// Allow refused credentials to be sent again, after the user has dealt
-    /// with the problem. Attempts that began earlier cannot undo this. That a proxy
+    /// with the problem. Attempts holding old entries cannot undo this. That a proxy
     /// asked for Digest is forgotten with them, so that Basic can go out again.
     ///
     /// This is for every clone, and with [`Self::shared`] for the whole process.
     pub fn clear_refusals(&self) {
         self.shared.logins.clear();
     }
+    /// How many logins are blocked by refusal or exhausted Digest renewal.
+    /// A live count across clones. Active or delayed logins can also pin slots.
+    pub fn refusal_count(&self) -> usize {
+        self.shared.logins.refusal_count()
+    }
+    /// Forget only this blocked address and credential pair across all clones.
+    /// This permits Basic again. Attempts holding the old entry keep it.
+    pub fn clear_refusal(&self, proxy: &Proxy) -> bool {
+        self.shared.logins.clear_refusal(proxy)
+    }
+
     /// Fail if the route that would be tried first for this target needs
     /// credentials that its proxy has refused. Nothing is sent. A later connection
     /// looks its route up again and checks for itself. If a `LoginProvider` logs in
@@ -774,17 +805,20 @@ impl ProxyConnector {
         // needs a final poll to learn whether a proxy answered.
         let late = plan.timeout(ConnectStep::Routes);
         let routes = plan.end.race(lookup, late).await;
-        let mut routes = routes.map_err(ConnectError::without_route)?;
+        let mut routes = routes.map_err(|e| selection_failure(e, None))?;
         self.shared.down.order(&mut routes, self.down_ttl);
         let asked = match address {
-            Some(a) => target.at_address(a).map_err(ConnectError::without_route)?,
+            Some(a) => target
+                .at_address(a)
+                .map_err(|e| selection_failure(e, None))?,
             None => target.clone(),
         };
         let mut earlier = Vec::new();
         let Some((mut route, mut remaining)) = routes.split_first() else {
-            return Err(ConnectError::without_route(Error::Internal(
-                crate::Invariant::EmptyPlan,
-            )));
+            return Err(selection_failure(
+                Error::Internal(crate::Invariant::EmptyPlan),
+                None,
+            ));
         };
         loop {
             let share = plan.share(remaining.len() + 1);
@@ -794,7 +828,7 @@ impl ProxyConnector {
                 // It can be over for all of them, whatever this one's part was.
                 let whole = plan.end.end().passed(now);
                 let error = if whole { &plan } else { &share }.timeout(ConnectStep::Routes);
-                return Err(ConnectError::new(error, None, Arc::new(earlier)));
+                return Err(selection_failure(error, Some(earlier)));
             }
             let failure = match self.attempt(route, &asked, &means, share).await {
                 Ok((inner, forward)) => {
@@ -811,7 +845,7 @@ impl ProxyConnector {
             let step = ConnectStep::Routes;
             if matches!(error, Error::Timeout { step: s, .. } if *s == step) {
                 let (Failure::Retry(error) | Failure::Final(error)) = failure;
-                return Err(ConnectError::new(error, None, Arc::new(earlier)));
+                return Err(selection_failure(error, Some(earlier)));
             }
             if let Some(event) = route_failure(matches!(route, Route::Proxy(_)), error) {
                 straumr_diagnostics::report!(event);
@@ -852,7 +886,7 @@ impl ProxyConnector {
             return current
                 .run(work)
                 .await
-                .map_err(|(error, phase)| error.fallback(Reach::Dialing, None, phase));
+                .map_err(|(error, phase, _)| error.fallback(Reach::Dialing, None, phase));
         };
 
         let mut seen = AttemptProgress {
@@ -866,9 +900,9 @@ impl ProxyConnector {
                 self.shared.down.recovered(proxy);
                 Ok(opened)
             }
-            Err((error, phase)) => {
+            Err((error, phase, conclusive)) => {
                 let reach = seen.reach.get();
-                if error.marks_down(reach, current.is_conclusive(), phase) {
+                if error.marks_down(reach, conclusive, phase) {
                     self.shared.down.mark(proxy);
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
                 }
@@ -1531,6 +1565,41 @@ impl io::Write for BlockingTunnel {
     }
 }
 
+fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>) -> ConnectError {
+    use crate::PacFailureCause as Pac;
+    use straumr_diagnostics::{Event, ProxyLookupFailure as Cause};
+    straumr_diagnostics::report!(Event::ProxyLookupFailed {
+        cause: match &error {
+            Error::Timeout {
+                limit, shared_out, ..
+            } => Cause::Timeout {
+                caller: *limit == TimeLimit::Caller,
+                shared_out: *shared_out,
+                routes_known: earlier.is_some()
+            },
+            Error::InvalidEnvironment(_) => Cause::InvalidEnvironment,
+            Error::InvalidSystemSettings(_) => Cause::InvalidSettings,
+            Error::SystemRead(_)
+            | Error::SettingsProgram { .. }
+            | Error::KdeSettings(_)
+            | Error::MacOsSettings(_)
+            | Error::WinHttpSettings(_) => Cause::SettingsRead,
+            Error::MissingEngine => Cause::MissingEngine,
+            Error::PacLookup { cause, .. } => match cause {
+                Pac::Discovery(_) => Cause::PacDiscovery,
+                Pac::Fetch(_) | Pac::Unreachable => Cause::PacFetch,
+                Pac::Native(_) => Cause::PacNative,
+                Pac::Evaluate(_) => Cause::PacEvaluation,
+            },
+            Error::Script(_) => Cause::PacEvaluation,
+            Error::Invalid(crate::InvalidInput::EmptyRouteList) => Cause::EmptyRoutes,
+            Error::Invalid(_) => Cause::InvalidTarget,
+            _ => Cause::Internal,
+        }
+    });
+    ConnectError::new(error, None, Arc::new(earlier.unwrap_or_default()))
+}
+
 fn route_failure(proxied: bool, error: &Error) -> Option<straumr_diagnostics::Event> {
     use straumr_diagnostics::{Event, ProxyRouteFailure as Cause};
     let cause = match error {
@@ -1854,7 +1923,7 @@ mod tests {
         ] {
             assert_eq!(step(late.unwrap_err()), ConnectStep::ProxyTls);
         }
-        let (error, phase) = attempt.judge(Error::Closed);
+        let (error, phase, _) = attempt.judge(Some(Error::Closed));
         assert_eq!((step(error), phase), (ConnectStep::ProxyTls, Phase::Local));
     }
 
@@ -1986,11 +2055,39 @@ mod tests {
             early.iter().for_each(|step| step(&attempt));
             *clock.0.lock().unwrap() += second;
             late.iter().for_each(|step| step(&attempt));
-            let (error, phase) = attempt.judge(refused());
+            let (error, phase, _) = attempt.judge(Some(refused()));
             assert_eq!(matches!(error, Error::Dial { .. }), refusal);
             assert_eq!(phase == Phase::Network, network);
             assert!(attempt.start(ConnectStep::Login).is_err() && attempt.go_on().is_err());
         }
+    }
+
+    #[test]
+    fn a_timer_verdict_keeps_the_evidence_of_its_own_wait() {
+        let clock = straumr_test_support::HandClock::new();
+        let mut attempt = attempt_until(Cutoff::after(clock.handle(), crate::tuning::FAIR_WAIT));
+        attempt.plan.limit = TimeLimit::Caller;
+        attempt.start_message().unwrap();
+        let (error, phase, fair) = attempt.judge(None);
+        attempt.local();
+        clock.advance(Duration::from_millis(1));
+        attempt.start_message().unwrap();
+        assert!(!attempt.judge(None).2);
+        assert_eq!(phase, Phase::Network);
+        assert!(fair);
+        assert!(matches!(
+            error,
+            Error::Timeout {
+                step: ConnectStep::Handshake,
+                ..
+            }
+        ));
+        attempt.start(ConnectStep::Login).unwrap();
+        attempt.begun(Duration::ZERO);
+        attempt.peer(true, Duration::MAX);
+        assert!(attempt.start_message().is_err());
+        assert_eq!(attempt.step(), ConnectStep::Login);
+        assert_eq!(attempt.judge(None).1, Phase::Local);
     }
 
     /// Whatever the work gets done meanwhile, its time is not renewed.
@@ -2007,7 +2104,7 @@ mod tests {
             cx.waker().wake_by_ref();
             Poll::Pending
         });
-        let (error, phase) = future::block_on(attempt.run(work)).unwrap_err();
+        let (error, phase, _) = future::block_on(attempt.run(work)).unwrap_err();
         assert!(matches!(error, Error::Timeout { .. }) && phase == Phase::Network);
         assert_eq!(pieces, 10);
     }
@@ -2022,7 +2119,7 @@ mod tests {
             Some(all_tried) => attempt.peer(all_tried, Duration::MAX),
             None => attempt.local(),
         };
-        let phase = || attempt.judge(timed_out()).1;
+        let phase = || attempt.judge(None).1;
         for (heard, expected, retry, down) in [
             (&[][..], Phase::Local, false, false),
             (&[Some(false)], Phase::PartialDial, true, false),
@@ -2083,7 +2180,7 @@ mod tests {
                     None => attempt.network(),
                 }
             }
-            assert_eq!(attempt.is_conclusive(), expected, "{time:?} {steps:?}");
+            assert_eq!(attempt.judge(None).2, expected, "{time:?} {steps:?}");
         }
     }
 

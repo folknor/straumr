@@ -1245,11 +1245,11 @@ fn a_script_of_the_system_is_asked_for_each_path() {
     // The origin is on loopback, which no script is asked about otherwise.
     let resolver = Resolver::builder()
         .environment([("NO_PROXY", "<-loopback>")])
-        .settings_reader(move |_| {
+        .settings(straumr_proxy::SettingsSource::reader(move |_| {
             let mut s = SystemSettings::new(Origin::Application);
             s.pac = Some(PacSource::Text(script.clone()));
             Ok(Some(s))
-        })
+        }))
         .build();
     let c = client(ProxyConnector::new(resolver));
     let tunnels = || [&one_log, &other_log].map(|log| log.lock().unwrap().len());
@@ -1279,9 +1279,19 @@ fn one_connection_serves_every_path_without_a_script() {
     for (case, resolver) in [
         ("direct", Resolver::direct()),
         ("explicit", explicit(&format!("http://{proxy}"))),
-        ("no system", builder().system(false).build()),
+        (
+            "no system",
+            builder()
+                .settings(straumr_proxy::SettingsSource::Disabled)
+                .build(),
+        ),
         // No script of the system is asked about loopback.
-        ("bypassed", builder().settings_reader(|_| Ok(None)).build()),
+        (
+            "bypassed",
+            builder()
+                .settings(straumr_proxy::SettingsSource::reader(|_| Ok(None)))
+                .build(),
+        ),
     ] {
         // The heads of each connection.
         let log: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();

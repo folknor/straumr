@@ -142,6 +142,25 @@ impl Logins {
             .find(|(key, _)| key.address.matches(proxy) && &key.login == credentials)
             .is_some_and(|(_, entry)| entry.usable().is_err())
     }
+    pub fn refusal_count(&self) -> usize {
+        crate::util::lock(&self.list)
+            .iter()
+            .filter(|(_, entry)| entry.usable().is_err())
+            .count()
+    }
+    pub fn clear_refusal(&self, proxy: &Proxy) -> bool {
+        let Some(login) = remembered(proxy) else {
+            return false;
+        };
+        let mut list = crate::util::lock(&self.list);
+        let Some(index) = list.iter().position(|(key, entry)| {
+            key.address.matches(proxy) && &key.login == login && entry.usable().is_err()
+        }) else {
+            return false;
+        };
+        list.swap_remove(index);
+        true
+    }
     /// What is known of the proxy's nonces, for a login that has no turn to use the
     /// credentials yet, or needs none.
     pub fn nonces(&self, proxy: &Proxy) -> Arc<Nonces> {
@@ -429,6 +448,21 @@ mod tests {
         });
     }
     #[test]
+    fn selective_clear_detaches_the_old_entry() {
+        let logins = system();
+        let proxy = Proxy::parse("http://u:p@p").unwrap();
+        block_on(async {
+            let old = logins.ask(&proxy).await.unwrap().unwrap();
+            assert!(!logins.clear_refusal(&proxy));
+            old.refused();
+            assert!(logins.clear_refusal(&proxy));
+            let new = logins.ask(&proxy).await.unwrap().unwrap();
+            old.refused();
+            assert!(new.check().is_ok());
+            assert_eq!(logins.refusal_count(), 0);
+        });
+    }
+    #[test]
     fn cleared_refusals_do_not_reach_waiters_on_the_old_gate() {
         let logins = system();
         let proxy = Proxy::parse("http://u:p@p").unwrap();
@@ -639,6 +673,17 @@ mod tests {
                 ));
             }
             assert!((0..LOGIN_CAPACITY).all(|i| logins.refused(&proxy(i))));
+            assert_eq!(logins.refusal_count(), LOGIN_CAPACITY);
+            let custom = proxy(0)
+                .with_header("Proxy-Authorization", "other")
+                .unwrap();
+            assert!(!logins.clear_refusal(&custom));
+            assert!(!logins.clear_refusal(&proxy(LOGIN_CAPACITY)));
+            assert!(logins.clear_refusal(&proxy(0)));
+            assert!(!logins.clear_refusal(&proxy(0)));
+            assert_eq!(logins.refusal_count(), LOGIN_CAPACITY - 1);
+            assert!(logins.ask(&proxy(LOGIN_CAPACITY)).await.unwrap().is_some());
+            assert!(logins.refused(&proxy(1)));
             logins.clear();
             assert!(logins.ask(&proxy(LOGIN_CAPACITY)).await.unwrap().is_some());
         });
@@ -673,6 +718,13 @@ mod tests {
         }
         assert!(logins.nonces(&spent).is_spent());
         assert!(!logins.nonces(&wants).wants_digest());
+        assert!(!logins.clear_refusal(&spent));
+        let nonces = logins.nonces(&spent);
+        challenged(&nonces, Sent::Digest(&nonces.unasked().unwrap()));
+        assert!(nonces.is_exhausted());
+        assert_eq!(logins.refusal_count(), 1);
+        assert!(logins.clear_refusal(&spent));
+        assert_eq!(logins.refusal_count(), 0);
     }
 
     #[test]

@@ -56,7 +56,8 @@ pub use crate::pac::PacScript;
 pub use crate::pac::parse_pac_result;
 pub use crate::proxy::{ManualProxies, Proxy, ProxyAddress, ProxySlot, Route, Scheme};
 pub use crate::resolver::{
-    ConfigError, PacFailure, ProxyConfig, ProxyVariable, Resolver, ResolverBuilder,
+    ConfigError, ConfigIssue, PacFailure, ProxyConfig, ProxyVariable, Resolver, ResolverBuilder,
+    SettingsSource,
 };
 pub use crate::route::{ConnectError, FailedRoute, RouteTaken};
 pub use crate::system::{Origin, PacSource, SystemSettings};

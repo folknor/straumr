@@ -449,12 +449,22 @@ pub(crate) fn read(
     end: &straumr_http::Cutoff,
     env: &DesktopEnvironment,
 ) -> Result<Option<SystemSettings>> {
-    use super::process::run;
+    read_with(end, env, super::process::execute)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_with(
+    end: &straumr_http::Cutoff,
+    env: &DesktopEnvironment,
+    execute: impl Fn(crate::SettingsHelper, &[&str], &straumr_http::Cutoff) -> super::process::Output,
+) -> Result<Option<SystemSettings>> {
+    use super::process::classify;
     let gnome = || {
-        let output = run(
-            crate::SettingsHelper::Gsettings,
-            &["list-recursively", SCHEMA],
-            end,
+        let program = crate::SettingsHelper::Gsettings;
+        let output = classify(
+            program,
+            execute(program, &["list-recursively", SCHEMA], end),
+            |_| true,
         )?;
         Ok(output.and_then(|out| gsettings(&parse_gsettings(&out))))
     };
@@ -464,7 +474,8 @@ pub(crate) fn read(
     };
     let network = || {
         active_proxy(|args| {
-            super::process::run_unless(crate::SettingsHelper::Nmcli, args, end, |code| code != 10)
+            let program = crate::SettingsHelper::Nmcli;
+            classify(program, execute(program, args, end), |code| code != 10)
         })
     };
     choose(&env.desktop, &gnome, &kioslaverc, &network)
@@ -562,6 +573,98 @@ fn choose(
 mod tests {
     use super::*;
     use crate::{Route, Target};
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
+        use crate::SettingsHelper::{Gsettings, Nmcli};
+        use std::{
+            cell::RefCell, os::unix::process::ExitStatusExt, process::ExitStatus, sync::Arc,
+            time::Duration,
+        };
+        let end = straumr_http::Cutoff::after(
+            Arc::new(straumr_http::SystemClock),
+            Duration::from_secs(5),
+        );
+        let env =
+            DesktopEnvironment::from_vars(vec![("XDG_CURRENT_DESKTOP".into(), "GNOME".into())]);
+        let gnome = ["list-recursively", SCHEMA];
+        let active = ["-g", "UUID", "connection", "show", "--active"];
+        let methods = [
+            "-g",
+            "proxy.method",
+            "connection",
+            "show",
+            "uuid",
+            "a",
+            "uuid",
+            "b",
+        ];
+        let profile = [
+            "-g",
+            "proxy.method,proxy.pac-url,proxy.pac-script",
+            "connection",
+            "show",
+            "uuid",
+            "b",
+        ];
+        let exit = |code: i32, bytes: &[u8]| {
+            Some((
+                Zeroizing::new(bytes.to_vec()),
+                ExitStatus::from_raw(code << 8),
+            ))
+        };
+        type Call<'a> = (
+            crate::SettingsHelper,
+            &'a [&'a str],
+            Option<super::super::process::Ended>,
+        );
+        let query = |calls: Vec<Call<'_>>| {
+            let queue = RefCell::new(calls.into_iter());
+            let result = read_with(&end, &env, |program, args, cutoff| {
+                assert!(std::ptr::eq(cutoff, &end));
+                let (expected, arguments, output) = queue.borrow_mut().next().unwrap();
+                assert_eq!(program, expected);
+                assert_eq!(args, arguments);
+                Ok(output)
+            });
+            assert_eq!(queue.into_inner().len(), 0);
+            result
+        };
+        let auto = format!("{SCHEMA} mode 'auto'\n{SCHEMA} autoconfig-url 'http://p/x'\n");
+        let winner = query(vec![(Gsettings, &gnome, exit(0, auto.as_bytes()))])
+            .unwrap()
+            .unwrap();
+        assert_eq!(winner.origin, Origin::Gnome);
+        let winner = query(vec![
+            (Gsettings, &gnome, None),
+            (Nmcli, &active, exit(0, b"a\nb\n")),
+            (Nmcli, &methods, exit(10, b"auto\n\xff")),
+            (Nmcli, &active, exit(0, b"a\nb\n")),
+            (Nmcli, &methods, exit(0, b"none\n\nauto\n")),
+            (Nmcli, &profile, exit(0, b"auto\nhttp://p/x\n\n")),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(winner.origin, Origin::NetworkManager);
+        assert_eq!(winner.pac, Some(PacSource::Location("http://p/x".into())));
+        assert!(
+            query(vec![
+                (Gsettings, &gnome, exit(1, b"")),
+                (Nmcli, &active, exit(8, b""))
+            ])
+            .unwrap()
+            .is_none()
+        );
+        let signal = Some((Zeroizing::new(Vec::new()), ExitStatus::from_raw(9)));
+        assert!(matches!(
+            query(vec![(Gsettings, &gnome, signal)]),
+            Err(crate::Error::SettingsProgram {
+                program: Gsettings,
+                cause: crate::SettingsProgramFailure::Exit(None)
+            })
+        ));
+    }
 
     #[test]
     fn active_methods_follow_profile_order() {

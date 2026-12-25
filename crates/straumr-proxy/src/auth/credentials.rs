@@ -62,18 +62,39 @@ impl fmt::Debug for Credentials {
 /// including an explicit entry without credentials. A discovered login
 /// always takes precedence over a default.
 #[derive(Default)]
-pub(crate) struct ConfiguredLogins(Vec<(ProxyAddress, Option<Credentials>)>);
+pub(crate) struct ConfiguredLogins {
+    entries: Vec<(ProxyAddress, Option<Credentials>)>,
+    pub duplicates: usize,
+}
 
 impl ConfiguredLogins {
-    pub fn add(&mut self, proxy: Proxy) {
-        self.0.push((proxy.address(), proxy.credentials));
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn add(&mut self, proxy: Proxy) -> Result<()> {
+        if proxy.authorization.is_some() || !proxy.connect_headers.is_empty() {
+            return Err(Error::Invalid(crate::InvalidInput::LoginHeaders));
+        }
+        if self
+            .entries
+            .iter()
+            .any(|(address, _)| address.matches(&proxy))
+        {
+            self.duplicates += 1;
+        } else {
+            self.entries.push((proxy.address(), proxy.credentials));
+        }
+        Ok(())
     }
 
     pub fn apply(&self, routes: &mut [Route]) {
         for route in routes {
             if let Route::Proxy(proxy) = route
                 && proxy.credentials.is_none()
-                && let Some((_, login)) = self.0.iter().find(|(address, _)| address.matches(proxy))
+                && let Some((_, login)) = self
+                    .entries
+                    .iter()
+                    .find(|(address, _)| address.matches(proxy))
             {
                 proxy.credentials.clone_from(login);
             }
@@ -89,7 +110,7 @@ mod tests {
     fn defaults_fill_only_missing_credentials_on_the_exact_peer() {
         let mut defaults = ConfiguredLogins::default();
         for proxy in ["u:p@p:81", "other:p@p:81", "q:81", "u:p@q:81"] {
-            defaults.add(Proxy::parse(proxy).unwrap());
+            defaults.add(Proxy::parse(proxy).unwrap()).unwrap();
         }
         for (endpoint, expected) in [
             ("p:81", "u:p@p:81"),

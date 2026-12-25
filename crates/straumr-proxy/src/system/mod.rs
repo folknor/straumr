@@ -149,6 +149,11 @@ impl SystemSettings {
     /// such a program killed. Only so many reads and programs can be under way
     /// in a process, these included. One more fails at once. The query on
     /// Windows cannot be cut short.
+    ///
+    /// On Unix desktops other than macOS this standalone read samples the
+    /// desktop environment on each call. A resolver instead captures desktop
+    /// selection and KDE variables at construction. In both cases helpers
+    /// inherit the application environment at spawn, with locale overrides.
     pub fn read(end: &Cutoff) -> Result<Option<Self>> {
         #[cfg(windows)]
         {

@@ -10,6 +10,87 @@ fn run(body: &str, url: &str) -> Result<String> {
     PacScript::new(&text, Duration::from_secs(5))?.find_proxy(&Target::parse(url)?)
 }
 #[test]
+fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
+    // Friday, 31 December 2021 at 17:59:59 UTC. Local time is Saturday.
+    let now = Arc::new(Mutex::new(1_640_973_599_000_i64));
+    let wall = Arc::clone(&now);
+    let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+    let mut script = PacScript::with_date_sources(
+        "var loaded = Date.now();
+         function FindProxyForURL() {
+           return [loaded, new Date().getTime(), timeRange(9,17,'GMT'),
+                   timeRange(23,1), timeRange(23,0,1,0),
+                   weekdayRange('FRI','GMT'), weekdayRange('SAT'),
+                   dateRange('DEC','GMT'), dateRange('JAN'), dateRange('DEC','JAN'),
+                   new Date().getTimezoneOffset(), new Date(1640973600000).getTimezoneOffset()].join(' ');
+         }",
+        LONG,
+        Arc::clone(&clock),
+        crate::PacTuning::default(),
+        move || *wall.lock().unwrap(),
+        |seconds| {
+            if seconds < 1_640_973_600 {
+                23_400
+            } else {
+                25_200
+            }
+        },
+    )
+    .unwrap();
+    let target = Target::parse("http://a.x/").unwrap();
+    assert_eq!(
+        script.find_proxy(&target).unwrap(),
+        "1640973599000 1640973599000 true false true true true true true true -390 -420"
+    );
+    *now.lock().unwrap() += 1000;
+    assert_eq!(
+        script.find_proxy(&target).unwrap(),
+        "1640973599000 1640973600000 false false true true true true true true -420 -420"
+    );
+    script
+        .worker
+        .replace(Worker::Stuck(Cutoff::after(clock, Duration::ZERO)));
+    assert_eq!(
+        script.find_proxy(&target).unwrap(),
+        "1640973600000 1640973600000 false false true true true true true true -420 -420"
+    );
+}
+
+#[test]
+fn worker_access_never_waits_for_a_second_lock() {
+    let slot = slot::Slot::new(Worker::Running(mpsc::channel().0));
+    let guard = slot.enter().unwrap();
+    assert!(slot.enter().is_none());
+    drop(guard);
+    assert!(slot.enter().is_some());
+}
+
+#[test]
+fn dns_releases_the_cache_before_calling_the_clock() {
+    struct Checking;
+    impl straumr_http::Clock for Checking {
+        fn now(&self) -> Instant {
+            NAMES.with(|names| assert!(names.try_borrow_mut().is_ok()));
+            crate::tuning::monotonic_now()
+        }
+        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+            Box::pin(std::future::pending())
+        }
+    }
+    RUNTIME.set(Runtime {
+        clock: Arc::new(Checking),
+        ..Runtime::default()
+    });
+    arm(Cutoff::after(Arc::new(straumr_http::SystemClock), LONG));
+    assert!(
+        resolve("localhost")
+            .unwrap()
+            .iter()
+            .any(IpAddr::is_loopback)
+    );
+}
+
+#[test]
 fn discovery_clock_is_called_outside_the_script_cache_lock() {
     #[derive(Default)]
     struct Checking(std::sync::OnceLock<std::sync::Weak<Cache>>);
@@ -358,6 +439,7 @@ fn a_fetch_held_up_past_its_end_is_out_of_time() {
             at,
         });
         let runtime = Runtime {
+            dates: None,
             clock,
             tuning: crate::PacTuning::default(),
         };
@@ -703,6 +785,7 @@ fn the_first_candidate_that_is_not_absent_decides() {
 fn silence_is_not_absence() {
     let clock = straumr_test_support::HandClock::new();
     let runtime = Runtime {
+        dates: None,
         clock: clock.handle(),
         tuning: crate::PacTuning::default(),
     };
@@ -750,6 +833,7 @@ fn time_that_ends_after_the_last_candidate_changes_nothing() {
     let server = answering(vec![("/404".into(), plain("404 X", "", ""))]);
     let clock = Arc::new(Manual(Mutex::new(crate::tuning::monotonic_now())));
     let runtime = Runtime {
+        dates: None,
         clock: Arc::<Manual>::clone(&clock),
         tuning: crate::PacTuning::default(),
     };
@@ -809,11 +893,11 @@ fn script_limits_can_be_off_or_huge() {
         };
         let clock = Arc::new(straumr_http::SystemClock);
         let timeout = Duration::from_secs(1);
-        let script = PacScript::with_runtime(text, timeout, clock, tuning).unwrap();
+        let mut script = PacScript::with_runtime(text, timeout, clock, tuning).unwrap();
         // A worker that hangs. A script that loops can reach its iteration
         // limit first, and that is an answer.
         let (hung, _questions) = mpsc::channel();
-        *script.worker.lock().unwrap() = Worker::Running(hung);
+        script.worker.replace(Worker::Running(hung));
         for expected in ["NoAnswer", "Quarantined"] {
             let Err(Error::Script(why)) = script.find_proxy(&target) else {
                 panic!("a slow script answered");
@@ -886,6 +970,7 @@ fn no_host_function_begins_past_the_deadline() {
     let time = |time| Cutoff::after(Arc::clone(&clock), time);
     let long = Duration::from_secs(60);
     RUNTIME.set(Runtime {
+        dates: None,
         clock: Arc::clone(&clock),
         tuning: crate::PacTuning::default(),
     });

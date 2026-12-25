@@ -7,7 +7,7 @@ use crate::{
         bounded::{Unread, read_within},
     },
     host::fits_dns,
-    system::process::run_unless,
+    system::process::{classify, execute},
     tuning::files,
 };
 use std::io;
@@ -101,7 +101,8 @@ fn leases(end: &straumr_http::Cutoff) -> Result<Vec<String>, WpadFailure> {
     // 8 is a NetworkManager that does not run. 1 can be any failure, but it is
     // also what a machine without a message bus gives, which has no lease to
     // read there and never will. Taken for an error it would fail every lookup.
-    let output = run_unless(SettingsHelper::Nmcli, &args, end, |code| {
+    let program = SettingsHelper::Nmcli;
+    let output = classify(program, execute(program, &args, end), |code| {
         matches!(code, 1 | 8)
     });
     match output {

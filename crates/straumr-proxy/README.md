@@ -111,12 +111,13 @@ stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
 For fixed configuration without environment or system discovery, use
 `Resolver::explicit`, `Resolver::pac_url`, `Resolver::pac_script`,
 `Resolver::routes`, `Resolver::direct`, or `Resolver::builder()` (which also
-supports custom environments, `system(false)`, `settings_reader`, `clock`, and
+supports custom environments, `settings(SettingsSource::Disabled)`,
+`settings(SettingsSource::reader(read))`, `clock`, and
 default `login` credentials).
 
 Malformed proxy settings fail the targets they cover instead of silently going
-direct. Call `Resolver::invalid_environment_variables()` at startup to detect
-bad proxy variables early.
+direct. Call `Resolver::validate()` to inspect the snapshot or
+`validate_with_settings()` to include a settings read at startup.
 
 `NO_PROXY` supports domain names (`example.com`, `.example.com`,
 `*.example.com`, all matching the domain and subdomains), IP addresses, CIDR
@@ -145,7 +146,8 @@ and `socks5h://` delegate DNS resolution to the proxy.
   entry that is no host; plain HTTP
   requires explicit opt-in outside loopback.
 - **Refusal memory**: Refused credentials are remembered and not re-sent until
-  `ProxyConnector::clear_refusals()`, preventing retries from locking accounts.
+  cleared. Use `ProxyConnector::clear_refusal(&proxy)` for one blocked login
+  or `clear_refusals()` for the entire table.
   Credentials are never forwarded to the origin or printed in errors or `Debug`.
 
 ## PAC scripts

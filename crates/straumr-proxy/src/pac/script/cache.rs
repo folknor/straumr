@@ -85,7 +85,11 @@ impl Cache {
     pub fn new(clock: Arc<dyn straumr_http::Clock>, tuning: crate::PacTuning) -> Self {
         Self {
             entries: Mutex::default(),
-            runtime: Runtime { clock, tuning },
+            runtime: Runtime {
+                clock,
+                tuning,
+                dates: None,
+            },
         }
     }
 
