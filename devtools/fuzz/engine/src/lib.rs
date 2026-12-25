@@ -6,7 +6,10 @@
 //!
 //! Shared by every fuzz package in the tree: libFuzzer and honggfuzz are
 //! C and C++, so this does their part in Rust. [`main`] is the command line
-//! each package's binary hands its targets to.
+//! each package's binary hands its targets to. Run `minimise TARGET` with
+//! the same instrumented binary to prune redundant files in corpus/TARGET.
+//! Leave that directory idle during the pass. Only the observed edge buckets
+//! of disk inputs count, and all files are replayed before deletion starts.
 
 use std::{
     collections::hash_map::RandomState,
@@ -14,7 +17,10 @@ use std::{
     hash::BuildHasher,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -38,14 +44,18 @@ extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, end: *mut u8) {
     }
 }
 
-/// Every module's counters. Only this thread runs instrumented code.
-fn counters(modules: &[(usize, usize)], mut each: impl FnMut(usize, &mut u8)) {
+/// Every module's counters. Targets must join all instrumented
+/// workers before returning. LLVM increments these bytes non-atomically, so
+/// even atomic reads cannot race safely with a worker's increments.
+fn counters(modules: &[(usize, usize)], mut each: impl FnMut(usize, &AtomicU8)) {
     let mut index = 0;
     for &(start, len) in modules {
         for offset in 0..len {
             // SAFETY: LLVM gave this range of writable, static counters, and
             // nothing else refers to it while this runs.
-            each(index, unsafe { &mut *((start + offset) as *mut u8) });
+            each(index, unsafe {
+                AtomicU8::from_ptr((start + offset) as *mut u8)
+            });
             index += 1;
         }
     }
@@ -143,6 +153,81 @@ fn save(directory: &Path, input: &[u8]) -> std::io::Result<String> {
     Ok(path.display().to_string())
 }
 
+fn coverage() -> Vec<(usize, usize)> {
+    let modules = MODULES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        !modules.is_empty(),
+        "coverage requires x86_64 Linux with glibc: start the run from the fuzz package's own directory"
+    );
+    modules
+}
+
+// Drop larger files first when all their edge buckets still have witnesses.
+// This yields an inclusion-minimal cover. Finding a minimum cover is exponential.
+fn redundant(features: &[Vec<(usize, u8)>], edges: usize) -> Vec<usize> {
+    let mut counts = vec![[0usize; 8]; edges];
+    for &(edge, bit) in features.iter().flatten() {
+        counts[edge][bit.trailing_zeros() as usize] += 1;
+    }
+    let mut remove = Vec::new();
+    for (index, hits) in features.iter().enumerate() {
+        if hits
+            .iter()
+            .all(|&(edge, bit)| counts[edge][bit.trailing_zeros() as usize] > 1)
+        {
+            for &(edge, bit) in hits {
+                counts[edge][bit.trailing_zeros() as usize] -= 1;
+            }
+            remove.push(index);
+        }
+    }
+    remove
+}
+
+fn minimise(root: &Path, name: &str, target: fn(&[u8])) -> std::io::Result<()> {
+    let modules = coverage();
+    let files = inputs(&root.join("corpus").join(name))?;
+    let mut features = Vec::new();
+    let mut sizes = Vec::new();
+    for file in &files {
+        let input = fs::read(file.path())?;
+        sizes.push(input.len());
+        counters(&modules, |_, c| c.store(0, Ordering::Relaxed));
+        let start = Instant::now();
+        target(&input);
+        if start.elapsed() > INPUT_LIMIT {
+            return Err(std::io::Error::other(format!(
+                "slow input: {:?}",
+                file.path()
+            )));
+        }
+        let mut hits = Vec::new();
+        counters(&modules, |edge, c| {
+            let bit = bucket(c.load(Ordering::Relaxed));
+            if bit != 0 {
+                hits.push((edge, bit));
+            }
+        });
+        features.push(hits);
+    }
+    let edges = modules.iter().map(|m| m.1).sum();
+    let mut order: Vec<_> = (0..files.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+    let sorted: Vec<_> = order
+        .iter()
+        .map(|&i| std::mem::take(&mut features[i]))
+        .collect();
+    let remove = redundant(&sorted, edges);
+    for &i in &remove {
+        fs::remove_file(files[order[i]].path())?;
+    }
+    println!("{name}: removed {} of {} inputs", remove.len(), files.len());
+    Ok(())
+}
+
 /// Runs `target` for `time`. The corpus is read from and added to
 /// `corpus/NAME`; an input that panics goes to `artifacts/NAME`. Returns
 /// whether none did.
@@ -155,15 +240,8 @@ fn fuzz(
     time: Duration,
     seed: u64,
 ) -> std::io::Result<bool> {
-    let modules = MODULES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let modules = coverage();
     let edges: usize = modules.iter().map(|m| m.1).sum();
-    assert!(
-        edges > 0,
-        "built without coverage: start the run from the fuzz package's own directory"
-    );
     let corpus_dir = root.join("corpus").join(name);
     let mut queue: Vec<Vec<u8>> = vec![Vec::new()];
     queue.extend(seeds.iter().cloned());
@@ -195,7 +273,7 @@ fn fuzz(
             mutate(&mut input, &corpus[other], words, &mut rng);
             input
         });
-        counters(&modules, |_, c| *c = 0);
+        counters(&modules, |_, c| c.store(0, Ordering::Relaxed));
         let began = Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| target(&input)));
         let took = began.elapsed();
@@ -207,7 +285,7 @@ fn fuzz(
         }
         let mut new = false;
         counters(&modules, |i, c| {
-            let b = bucket(*c);
+            let b = bucket(c.load(Ordering::Relaxed));
             if b & !seen[i] != 0 {
                 seen[i] |= b;
                 new = true;
@@ -291,7 +369,8 @@ pub fn smoke(targets: &[Target], root: &Path) -> std::io::Result<()> {
 }
 
 /// Runs from the package root supplied by the caller for corpus and artifact paths.
-/// `BINARY TARGET SECONDS [SEED]`, or `BINARY replay TARGET FILE`.
+/// `BINARY TARGET SECONDS [SEED]`, `BINARY minimise TARGET`, or
+/// `BINARY replay TARGET FILE`.
 pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
     use std::io;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -310,6 +389,7 @@ pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
             }
             Ok(())
         }
+        ["minimise", name] => minimise(root, name, find(name)?.1),
         ["replay", name, file] => {
             find(name)?.1(&fs::read(file)?);
             println!("{name}: passed");
@@ -340,7 +420,7 @@ pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
                 println!("  {}", t.0);
             }
             Err(io::Error::other(
-                "usage: TARGET SECONDS [SEED] | replay TARGET FILE | --list",
+                "usage: TARGET SECONDS [SEED] | minimise TARGET | replay TARGET FILE | --list",
             ))
         }
     }
@@ -348,8 +428,21 @@ pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rng, run_status};
+    use super::{Rng, redundant, run_status};
     use std::collections::HashSet;
+
+    #[test]
+    fn keeps_one_witness_per_edge_and_bucket() {
+        let hits = [
+            vec![(0, 1), (1, 2)],
+            vec![(0, 1)],
+            vec![(1, 2)],
+            vec![(1, 4)],
+            vec![],
+            vec![(0, 1)],
+        ];
+        assert_eq!(redundant(&hits, 2), [0, 1, 4]);
+    }
 
     #[test]
     fn expiry_during_replay_or_on_its_last_input() {

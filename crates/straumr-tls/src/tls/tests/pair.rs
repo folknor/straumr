@@ -16,7 +16,7 @@ impl Endpoint for Connection {
     const ROUNDS: usize = 64;
     fn outgoing(&mut self) -> Result<Vec<u8>, Error> {
         self.drive()?;
-        self.pop()
+        Ok(self.pop())
     }
     fn incoming(&mut self, wire: &[u8]) -> Result<(), Error> {
         self.feed(wire).map(drop)
@@ -116,7 +116,7 @@ pub(crate) fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
         {
             out.client = Err(e);
         }
-        let c = client.pop().unwrap();
+        let c = client.pop();
         if !c.is_empty()
             && out.server.is_ok()
             && let Err(e) = server.feed(&c)
@@ -128,7 +128,7 @@ pub(crate) fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
         {
             out.server = Err(e);
         }
-        let s = server.pop().unwrap();
+        let s = server.pop();
         if !s.is_empty()
             && out.client.is_ok()
             && let Err(e) = client.feed(&s)

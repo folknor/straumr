@@ -58,6 +58,7 @@ fn no_wait_for_a_socket_is_missed() {
                 std::process::exit(1);
             }
             last = now;
+            // real-time: the watchdog must run even if the reactor stalls.
             thread::sleep(Duration::from_secs(60));
         }
     });

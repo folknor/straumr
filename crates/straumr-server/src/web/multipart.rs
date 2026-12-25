@@ -7,11 +7,15 @@ use super::{Body, Request, headers::unique};
 use crate::{BodyError, ContentError, Format};
 use straumr_http_core::{Hidden, grammar::is_token};
 
+/// The route body limit applies independently. The first limit reached
+/// wins. To allow the default 50 MiB part plus framing, give the route
+/// room for the full 52 MiB form.
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub parts: usize,
     pub header: usize,
     pub part: u64,
+    /// Entire encoded form, including headers and boundaries.
     pub total: u64,
 }
 impl Default for Limits {

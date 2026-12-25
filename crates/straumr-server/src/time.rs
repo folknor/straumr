@@ -1,5 +1,12 @@
 //! The server's side of a timeout. What one means is `straumr_time`'s to say.
 //! This says whose it was, and what may be tried again.
+//!
+//! | Marker | When to use it |
+//! | --- | --- |
+//! | `Expired` | The driver's own wait ran out. Return `expired()` when an HTTP timeout response is still possible. |
+//! | `WireTimeout` | The blocking TLS wire ran out of time inside a stream call. Only `handshake_error` converts this to `Expired` at the handshake boundary. |
+//! | `Over` in `straumr_time` | A timeout ended the stream. Preserve the cause and prevent a retry of the same operation. |
+
 use crate::Cancelled;
 use std::{
     fmt, io, thread,

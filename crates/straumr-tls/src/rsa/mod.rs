@@ -55,6 +55,9 @@ pub struct RsaPolicy {
     pub max_primes: usize,
 }
 
+// Each limit is an independent rejection rule. An empty interval denies
+// all RSA keys, and max_primes < 2 denies private key parsing but allows
+// public verification. Preserve these fail-closed policy intersections.
 impl RsaPolicy {
     /// Modulus range supported by key generation.
     pub(crate) const GENERATION: Self = Self {

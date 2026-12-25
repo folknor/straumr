@@ -80,14 +80,14 @@ pub(crate) trait Transport {
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure>;
 
     /// Send the rest of the output, close it, and let the other side finish.
-    /// Returns once that is done or `deadline` passes, or with an error if some
-    /// of the output could not be sent.
+    /// Returns once that is done, or `false` if `deadline` passes first, or an
+    /// error if some of the output could not be sent.
     fn poll_close(
         &mut self,
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<Result<()>>;
+    ) -> Poll<Result<bool>>;
 
     /// End the connection at once, without waiting.
     fn abort(&mut self);

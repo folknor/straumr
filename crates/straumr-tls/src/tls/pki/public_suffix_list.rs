@@ -8,6 +8,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // publicsuffix/list revision: 12c041cdee5e0c1f58bbb79e9b5bb8866d556023
+// publicsuffix/list date: 2026-12-18
 // Input SHA-256: 4354ae7182c0999108c563b45831db34692a7deb5c1721cff458be0be115eb0e
 // Table SHA-256: cb282212a54a800be30f751dbd3762fb78d4f9b3983a102712a6a8b9db06d01e
 

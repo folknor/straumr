@@ -57,7 +57,8 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 12
         # OpenSSL and gzip are those of Git for Windows. The TLS tests fail by
-        # themselves with an OpenSSL that is too old for them.
+        # themselves with an OpenSSL that is too old for them. The list is a
+        # part of the one in host_peers_are_installed, which is cfg(unix).
         run: |
           New-Item -ItemType Directory -Force windows-logs | Out-Null
           choco install zstandard --yes --no-progress 2>&1 |

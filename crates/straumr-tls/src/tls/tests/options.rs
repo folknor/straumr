@@ -101,7 +101,7 @@ pub(super) fn unverifying_client(
     ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(min, max))
         .server_name(HOST)
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
 }
 
 use crate::tls::pair::run;
@@ -892,7 +892,7 @@ fn client_name_is_required_for_verification_and_optional_otherwise() {
         let verifier = Recorder::new(Ok(()));
         let unchecked = base
             .to_builder()
-            .verify_certificates(false)
+            .dangerously_accept_invalid_certificates()
             .certificate_verifier(std::sync::Arc::<Recorder>::clone(&verifier))
             .build()
             .unwrap();
@@ -1051,9 +1051,9 @@ fn closure_codes_cannot_turn_an_abort_into_eof_or_continuation() {
         let out = run(&mut client, &mut server);
         assert_eq!(out.client, Ok(()));
         assert_eq!(out.server, Ok(()));
-        client.abort_with_alert(code).unwrap();
+        client.abort_with_alert(code);
         assert_eq!(
-            server.feed(&client.pop().unwrap()),
+            server.feed(&client.pop()),
             Err(Error::AlertReceived(InternalError))
         );
 
@@ -1085,8 +1085,8 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
 
         // Run until the client has the server's certificate.
         client.drive().unwrap();
-        server.feed(&client.pop().unwrap()).unwrap();
-        client.feed(&server.pop().unwrap()).unwrap();
+        server.feed(&client.pop()).unwrap();
+        client.feed(&server.pop()).unwrap();
         // TLS 1.3: the client is done; TLS 1.2: it awaits the server's
         // Finished, and reports no certificate yet. Either way its last
         // flight is queued but not yet sent.
@@ -1098,15 +1098,11 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
                 .map(crate::tls::CertChain::as_slice),
             done.then_some(&chain[..])
         );
-        client
-            .abort_with_alert(AlertDescription::UnknownCa)
-            .unwrap();
+        client.abort_with_alert(AlertDescription::UnknownCa);
         // Idempotent; the connection refuses further use.
-        client
-            .abort_with_alert(AlertDescription::BadCertificate)
-            .unwrap();
+        client.abort_with_alert(AlertDescription::BadCertificate);
         assert!(matches!(client.drive(), Ok(crate::tls::Step::WantWrite)));
-        let out = client.pop().unwrap();
+        let out = client.pop();
         assert!(matches!(client.drive(), Err(Error::InappropriateState)));
         assert!(matches!(client.feed(&[]), Err(Error::InappropriateState)));
         assert!(matches!(client.send(b"x"), Err(Error::InappropriateState)));
@@ -1177,7 +1173,7 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
             for flight in 0..5 {
                 let (from, to) = (flight % 2, (flight + 1) % 2);
                 drop(ends[from].drive());
-                let mut wire = ends[from].pop().unwrap_or_default();
+                let mut wire = ends[from].pop();
                 if case == "client's last record" && flight == 2 {
                     *wire.last_mut().unwrap() ^= 1;
                 }
@@ -1237,19 +1233,14 @@ fn failed_connection_only_drains_its_alert() {
     let v = ProtocolVersion::TLSv1_3;
     let mut client = Connection::client(&unverifying_client(v, v).build().unwrap()).unwrap();
     client.drive().unwrap();
-    let _ch = client.pop().unwrap();
+    let _ch = client.pop();
     // A ServerHello with an empty body: a decode error.
     assert!(client.feed(&[22, 3, 3, 0, 4, 2, 0, 0, 0]).is_err());
     assert!(matches!(client.drive(), Ok(crate::tls::Step::WantWrite)));
-    assert!(!client.pop().unwrap().is_empty(), "the fatal alert drains");
+    assert!(!client.pop().is_empty(), "the fatal alert drains");
     client.close().unwrap();
-    client
-        .abort_with_alert(AlertDescription::HandshakeFailure)
-        .unwrap();
-    assert!(
-        client.pop().unwrap().is_empty(),
-        "nothing follows the alert"
-    );
+    client.abort_with_alert(AlertDescription::HandshakeFailure);
+    assert!(client.pop().is_empty(), "nothing follows the alert");
     assert_eq!(client.feed(&[22]), Err(Error::InappropriateState));
     assert_eq!(client.send(b"x"), Err(Error::InappropriateState));
     assert_eq!(client.request_key_update(), Err(Error::InappropriateState));
@@ -1272,12 +1263,10 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
     let mut client = Connection::client(&unverifying_client(v, v).build().unwrap()).unwrap();
     let mut server = Connection::server(&server_cfg);
     client.drive().unwrap();
-    server.feed(&client.pop().unwrap()).unwrap();
-    let _flight = server.pop().unwrap();
-    client
-        .abort_with_alert(AlertDescription::HandshakeFailure)
-        .unwrap();
-    let alert = client.pop().unwrap();
+    server.feed(&client.pop()).unwrap();
+    let _flight = server.pop();
+    client.abort_with_alert(AlertDescription::HandshakeFailure);
+    let alert = client.pop();
     assert_eq!(alert, [21, 3, 3, 0, 2, 2, 40]);
     assert_eq!(
         server.feed(&alert),
@@ -1294,11 +1283,9 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
     .build()
     .unwrap();
     let mut server = Connection::server(&auto_cfg);
-    server
-        .abort_with_alert(AlertDescription::UnknownCa)
-        .unwrap();
+    server.abort_with_alert(AlertDescription::UnknownCa);
     assert!(matches!(server.drive(), Ok(crate::tls::Step::WantWrite)));
-    let alert = server.pop().unwrap();
+    let alert = server.pop();
     assert_eq!(alert, [21, 3, 3, 0, 2, 2, 48]);
     assert!(matches!(server.feed(&[22]), Err(Error::InappropriateState)));
     let mut client = Connection::client(
@@ -1308,7 +1295,7 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
     )
     .unwrap();
     client.drive().unwrap();
-    let _ch = client.pop().unwrap();
+    let _ch = client.pop();
     let error = client.feed(&alert).unwrap_err();
     assert_eq!(error.peer_alert(), Some(AlertDescription::UnknownCa));
 }

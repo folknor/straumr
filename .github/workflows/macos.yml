@@ -56,7 +56,8 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         # openssl@3 is the long-term 3.5, too old for some of the TLS tests, which
-        # fail by themselves with it.
+        # fail by themselves with it. That every peer is there is for
+        # host_peers_are_installed to say, in the workspace tests.
         run: |
           mkdir -p macos-logs
           {
@@ -69,9 +70,6 @@ jobs:
             zstd_bin="$(brew --prefix zstd)/bin"
             printf '%s\n' "$openssl_bin" "$zstd_bin" >> "$GITHUB_PATH"
             export PATH="$openssl_bin:$zstd_bin:$PATH"
-            command -v openssl curl node gzip zstd ssh ssh-keygen
-            test -x /usr/sbin/sshd
-            test -x /usr/libexec/sftp-server
             openssl version
             node --version
           } 2>&1 | tee macos-logs/peers.txt

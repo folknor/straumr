@@ -226,9 +226,8 @@ pub(crate) fn alpn_names(protocols: &[Vec<u8>]) -> bool {
 /// among them, and the rest, with the longest name and every key share, is far below
 /// 8 KiB.
 pub(crate) fn alpn_fits(protocols: &[Vec<u8>]) -> bool {
-    const MOST: usize = u16::MAX as usize - crate::tls::limits::MAX_HRR_COOKIE_LEN - 8 * 1024;
     let size = protocols.iter().map(|p| 1 + p.len());
-    size.fold(0, usize::saturating_add) <= MOST
+    size.fold(0, usize::saturating_add) <= crate::tls::limits::MAX_ALPN_BYTES
 }
 
 /// Parses an ALPN extension body. Returns the list of protocol names.
@@ -321,7 +320,7 @@ pub(crate) fn record_size_limit(limit: u16) -> RawExtension {
     reason = "the assertion checks it at compile time"
 )]
 pub(crate) const RECORD_SIZE_LIMIT_MAX: u16 = {
-    let limit = super::record::MAX_PLAINTEXT_FRAGMENT + 1;
+    let limit = crate::tls::limits::MAX_PLAINTEXT_FRAGMENT + 1;
     assert!(limit <= u16::MAX as usize);
     limit as u16
 };

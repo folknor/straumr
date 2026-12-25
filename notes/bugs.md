@@ -476,12 +476,32 @@ Enforce: by the type of the queue. `Session::close_abandoned` would then be call
 transient handles only. A test beside `a_dropped_file_is_closed_before_the_next_operation`,
 whose file is opened for reading.
 
-## BUG-069 - `web::serve_connection` takes an app that it cannot serve
+## BUG-070 - A listener that the server has given up on still takes connections into its queue
 
-*Met while reviewing; paths relative to `crates/straumr-server/src/web/`.*
+*Met while reviewing; paths relative to `crates/straumr-server/src/`.*
 
-`App::request_timeout` needs Tokio's timer. `web::blocking::Server` refuses such an app when it starts.
-`web::serve_connection`, for one connection on a socket of the caller's, does not look, so without a Tokio runtime the
-first request panics. The rustdoc of the layer names only the server.
+After a fatal error of `accept` a listener is retired, in `blocking/listener.rs` and in `web/runtime.rs`, and the others
+go on. Its socket stays open until the server ends. If the socket still listens, the system goes on completing
+connections up to the backlog, and those clients wait for an answer that nobody will give. A closed port would refuse
+them at once.
 
-Fix: the same check there (`App::needs_tokio_time`), and both in the rustdoc. Enforce: a test beside that of the server.
+Fix: drop the socket when the listener is retired. For a Unix socket, look at what that means for its path and the lock
+beside it. Enforce: a test that connects to a retired listener and is refused, where the system can be made to fail
+`accept` on a socket that still listens; else a comment with the reason at both sites.
+
+## BUG-071 - A graceful stop over HTTP/2 lost requests in one test run, and the reason is a guess
+
+*Seen once in a full gate, not reproduced; paths relative to `crates/straumr-server/`.*
+
+`a_slow_client_gets_all_of_it_from_a_server_that_stops` in `tests/http2.rs` failed once in the case `(Tokio, true)`: a
+stream had no body where all of it was expected. It had passed in the run before, with nothing changed that it uses.
+
+The explanation given is that the test stopped the server once the first stream had data, without knowing that the server
+had read the other three requests, and that a graceful stop may refuse requests that it has not read. The test waits for
+the head of every response now. That is from reading. The eighth hygiene wave had changed the accept loop and the
+retirement of listeners in `src/web/runtime.rs` before the failure was seen.
+
+Move: establish which it is, with the order of events that leads to an empty body. If the server is to blame, for
+instance by cutting off a stream that it has admitted, that is the defect and the test was right. RFC 9113 section 6.8
+says what a client may conclude of streams above the last one that GOAWAY names: whoever gets no answer must be told so
+by the number, so that it can try again.

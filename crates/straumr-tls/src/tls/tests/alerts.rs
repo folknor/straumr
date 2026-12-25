@@ -12,7 +12,7 @@ fn malformed_alert_level_sends_decode_error_on_every_engine() {
         // Drain the ClientHello, if any.
         drop(peer.pop());
         assert_eq!(peer.feed(&malformed), Err(Error::Decode));
-        let reply = peer.pop().unwrap();
+        let reply = peer.pop();
         assert_eq!(reply[0], 21);
         assert_eq!(&reply[3..], &[0, 2, 2, 50]);
         assert!(!peer.received_close_notify());
@@ -37,7 +37,7 @@ fn injected_close_notify_before_handshake_never_completes() {
     for (name, cfg) in clients {
         let mut c = Connection::client(&cfg).unwrap();
         // Drain the ClientHello so `drive` cannot report `WantWrite`.
-        let _ = c.pop().unwrap();
+        let _ = c.pop();
         let error = c.feed(CLOSE_NOTIFY).unwrap_err();
         assert_eq!(
             error.peer_alert(),
@@ -87,9 +87,9 @@ fn close_notify_mid_handshake_is_fatal() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
     let mut server = Connection::server(&tls12_server_cfg());
     drop(client.drive());
-    let ch = client.pop().unwrap();
+    let ch = client.pop();
     server.feed(&ch).unwrap();
-    let flight = server.pop().unwrap();
+    let flight = server.pop();
     client.feed(&flight).unwrap();
     assert!(!client.is_handshake_complete());
     assert!(matches!(
@@ -102,7 +102,7 @@ fn close_notify_mid_handshake_is_fatal() {
     // must refuse.
     while client.pending_output() > 0 {
         assert!(matches!(client.drive(), Ok(Step::WantWrite)));
-        drop(client.pop().unwrap());
+        drop(client.pop());
     }
     assert!(client.drive().is_err());
     assert!(!client.is_handshake_complete());
@@ -117,7 +117,7 @@ fn close_notify_after_handshake_is_graceful() {
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
     server.close().unwrap();
-    let bye = server.pop().unwrap();
+    let bye = server.pop();
     client.feed(&bye).unwrap();
     assert!(client.received_close_notify());
     // Completion reporting is sticky: the handshake really did complete.
@@ -157,13 +157,13 @@ fn a_client_that_gives_up_early_is_heard_and_sent_nothing() {
         let (together, sent, bytewise) = way;
         let mut client = Connection::client(client).unwrap();
         let mut server = Connection::server(config);
-        let hello = client.pop().unwrap();
+        let hello = client.pop();
         if alert == AlertDescription::CloseNotify {
             client.close().unwrap();
         } else {
-            client.abort_with_alert(alert).unwrap();
+            client.abort_with_alert(alert);
         }
-        let mut wire = client.pop().unwrap();
+        let mut wire = client.pop();
         assert_eq!((wire[0], wire.len()), (21, 7));
         if together {
             wire.splice(..0, hello);
@@ -171,7 +171,7 @@ fn a_client_that_gives_up_early_is_heard_and_sent_nothing() {
             server.feed(&hello).unwrap();
             assert_eq!(server.signature_request().is_some(), signs);
             if sent {
-                server.pop().unwrap();
+                server.pop();
             }
         }
         let (rest, last) = wire.split_at(if bytewise { wire.len() - 1 } else { 0 });
@@ -183,7 +183,7 @@ fn a_client_that_gives_up_early_is_heard_and_sent_nothing() {
         assert!(server.signature_request().is_none());
         assert!(!server.received_close_notify() && !server.is_handshake_complete());
         server.close().unwrap();
-        assert!(server.drive().is_err() && server.pop().unwrap().is_empty());
+        assert!(server.drive().is_err() && server.pop().is_empty());
     };
     for (config, signs) in servers {
         for client in [tls13_client_cfg(), auto_client_cfg()] {
@@ -206,10 +206,9 @@ fn an_alert_of_the_peer_drops_what_was_queued() {
     let over = |conn: &mut Connection| {
         assert_eq!(conn.pending_output(), 0);
         conn.close().unwrap();
-        conn.abort_with_alert(AlertDescription::InternalError)
-            .unwrap();
+        conn.abort_with_alert(AlertDescription::InternalError);
         assert!(conn.request_key_update().is_err() && conn.feed(&[]).is_err());
-        assert!(conn.drive().is_err() && conn.pop().unwrap().is_empty());
+        assert!(conn.drive().is_err() && conn.pop().is_empty());
     };
     for (client, server) in [
         (tls12_client_cfg(), tls12_server_cfg()),
@@ -226,13 +225,12 @@ fn an_alert_of_the_peer_drops_what_was_queued() {
             };
             own.send(b"too late").unwrap();
             peer.send(b"last words").unwrap();
-            peer.abort_with_alert(AlertDescription::InternalError)
-                .unwrap();
+            peer.abort_with_alert(AlertDescription::InternalError);
             assert_eq!(
-                own.feed(&peer.pop().unwrap()),
+                own.feed(&peer.pop()),
                 Err(Error::AlertReceived(AlertDescription::InternalError))
             );
-            assert_eq!(own.recv().unwrap(), b"last words");
+            assert_eq!(own.recv(), b"last words");
             over(own);
         }
     }
@@ -240,16 +238,14 @@ fn an_alert_of_the_peer_drops_what_was_queued() {
     // A client whose second hello is queued as it is turned away.
     let client = ClientConfig::builder(ClientPolicy::public().tls13_only().first_shares(&[]))
         .server_name("tls.example")
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .build()
         .unwrap();
     let mut client = Connection::client(&client).unwrap();
     let mut server = Connection::server(&tls13_server_cfg());
-    server.feed(&client.pop().unwrap()).unwrap();
-    server
-        .abort_with_alert(AlertDescription::HandshakeFailure)
-        .unwrap();
-    let error = client.feed(&server.pop().unwrap()).unwrap_err();
+    server.feed(&client.pop()).unwrap();
+    server.abort_with_alert(AlertDescription::HandshakeFailure);
+    let error = client.feed(&server.pop()).unwrap_err();
     let Error::OfferRefused(refusal) = error else {
         panic!("{error:?}")
     };
@@ -265,7 +261,7 @@ fn a_server_goes_on_after_a_cancellation_in_plaintext() {
     let greeted = || {
         let mut client = Connection::client(&tls13_client_cfg()).unwrap();
         let mut server = Connection::server(&tls13_server_cfg());
-        server.feed(&client.pop().unwrap()).unwrap();
+        server.feed(&client.pop()).unwrap();
         (client, server)
     };
     // The hello counts as well.
@@ -278,7 +274,7 @@ fn a_server_goes_on_after_a_cancellation_in_plaintext() {
     assert_eq!(server.feed(&CANCELED), Err(Error::UnexpectedMessage));
 
     let (_, mut server) = greeted();
-    server.pop().unwrap();
+    server.pop();
     server.feed(&CANCELED.repeat(most)).unwrap();
     assert_eq!(server.pending_output(), 0);
     assert_eq!(server.feed(&CANCELED), Err(Error::PeerFlood));

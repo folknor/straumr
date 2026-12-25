@@ -296,30 +296,6 @@ with `with_curve!`. A `with_digest!` beside `HashId` would leave one. A text rul
 on `HashId::Sha256 =>` outside its owner could hold it, with exceptions for the
 matches that yield data.
 
-## CRY-046 - Nothing says what the tunables of the public-key code are
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-They are, as far as I found:
-
-| Tunable | Value | Where |
-|---|---|---|
-| `RsaPolicy` | 1024 or 256 to 16384 bits, `e` below 2^256, 8 primes | `rsa/mod.rs` |
-| `MAX_RSA_BITS`, `DEFAULT_MIN_RSA_BITS` | 8192, 2048 | `signature_registry/mod.rs` |
-| `REFRESH_INTERVAL`, `TABLE` | 64 operations, 16 | `rsa/private_op.rs` |
-| `ROUNDS`, `WINDOW`, `WINDOWS`, `PAIRS` | 64, 2^15, 8, 512 | `rsa/keygen.rs` |
-| `TRIAL_DIVISION_BOUND`, `MR_FIXED_SQUARINGS` | 2^14, 64 | `bignum/prime.rs` |
-| `ATTEMPTS` | 821 | `mldsa/sign.rs` |
-| draws per scalar or base | 128 | `ec/boxed.rs`, `bignum/prime.rs` |
-| `COMB_W` | 5 | `ec/p256.rs` |
-| `MAX_V`, `MAX_PAIR_V` | 16, 8 | `bignum/ifma.rs` |
-
-Most are explained well where they stand, and most are nobody's to change. Two
-matter to an operator and are hard to find: the ceiling on a peer's RSA key and
-the parse floor. `docs/security.md` lists limits for HTTP/2 and none of these. A
-short table there or in `CPU.md` would answer the question. The TLS engines have
-`tls/limits.rs` with a lint; the sizes a peer can choose here have no equal.
-
 ## CRY-047 - `MAX_RSA_BITS` cannot be changed
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -524,47 +500,3 @@ safe. This boundary is the reason for the second range check (CRY-044), and for 
 `[u8; 66]`-backed or `Uint<9>` scalar with a private constructor would carry the
 validation in the type. A larger change; I note it because three findings come from
 it.
-
-## CRY-079 - The big tables are checked; how to make them differs
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-- P-256: `gen_p256_gen_table` prints, `gen_table_matches_computed` re-derives on
-  every run.
-- edwards25519: `gen_ed25519_base_table` prints, `base_table_matches_computed`
-  re-derives with separate formulas, including that entries are canonical.
-- P-384: `generate_p384_table` prints, `table_and_every_signed_gather` re-derives.
-
-That is the right shape, and I have nothing against the checks. The instructions
-have drifted: P-256 and edwards25519 say `cargo test --release ... -- --ignored`
-and `cargo fmt` (in the tests and in both table headers), which AGENTS.md forbids
-and the harness blocks; P-384 says `brokkr test` and `brokkr fmt`. Two of three ask
-for pasting between header and end of file. One generator that writes the three
-files, as `public_suffix_list.py` does for its table, would be better. A textlint on
-`cargo test|cargo fmt` in `crates/**/*.rs` would have found the drift.
-
-ML-KEM's `ZETAS` in `mlkem/poly.rs` is 128 typed numbers with no generator. ML-DSA
-computes its table at compile time from the root of unity, in twenty lines. The same
-would do here. Today the table is covered by the NTT tests and known answers.
-
-## CRY-081 - Smaller findings in the public-key code
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-- **`MontModulus::to_mont` checks its precondition in debug builds only.** It is a
-  public function and `x < N` is the caller's duty, which the doc says. If `bignum`
-  stays public this should be an assertion or a reduction.
-- **`RsaPolicy` accepts nonsense.** All fields are public: `min_bits` above
-  `max_bits`, or `max_primes` below 2, which the private parser answers with
-  `PrimeCount` for each key. A constructor that checks once would turn it into one
-  refusal where the policy is made.
-- **`Ps256Verifier::new` takes the key by value** and re-checks what
-  `subject_public_key` has checked, by design. Fine; only the size limit (16384) is
-  above that of the policy (8192), so a certificate that TLS refuses can still
-  verify a PS256 token.
-- **Two small checks repeat in TLS signing.** After the private operation has
-  checked its result with the public exponent, `SigningKey::sign` verifies the whole
-  signature again. The comment gives the reason. For RSA it costs a second public
-  operation, which is cheap.
-- **`rsa/key.rs`** has a `use super::RsaPolicy;` in the middle of the file, and
-  `ec/boxed.rs` a constant above its imports. rustfmt does not mind.

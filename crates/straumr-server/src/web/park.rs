@@ -211,11 +211,8 @@ impl Poller {
         });
         let watching = std::sync::Arc::<_>::clone(&poller);
         let (closed, closing) = mpsc::channel();
-        crate::spawn_named("straumr-poll", move || watching.run(closed)).inspect_err(|error| {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWorkerSpawnFailed {
-                kind: error.kind()
-            });
-        })?;
+        crate::spawn_named("straumr-poll", move || watching.run(closed))
+            .inspect_err(spawn_failed)?;
         let watcher = Watcher {
             poller: Arc::clone(&poller),
             closing,
@@ -298,12 +295,7 @@ impl Poller {
         drop(table);
         debug_assert!(old.is_none(), "parked twice");
         if let Some(error) = refused {
-            straumr_diagnostics::report!(
-                straumr_diagnostics::Event::ServerPollRegistrationFailed {
-                    id: key,
-                    kind: error.kind(),
-                }
-            );
+            registration_failed(key, &error);
         }
         serial
     }
@@ -573,9 +565,7 @@ impl Poller {
                 Duration::ZERO
             };
             if let Err(error) = self.sys.wait(keys, timeout) {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWaitFailed {
-                    kind: error.kind(),
-                });
+                wait_failed(&error);
                 // Even a permanent wait failure must leave this worker serving
                 // deadlines and notifications for already parked connections.
                 // Back off to avoid spinning while readiness is unavailable.
@@ -649,6 +639,89 @@ impl Poller {
             self.attempt(times, job, now);
         }
     }
+}
+
+fn registration_failed(id: u64, error: &io::Error) {
+    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollRegistrationFailed {
+        id,
+        kind: error.kind(),
+    });
+}
+
+fn wait_failed(error: &io::Error) {
+    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWaitFailed {
+        kind: error.kind(),
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn web_diagnostics_reach_the_observer() {
+    use straumr_diagnostics::{Event, set_observer};
+    thread_local! {
+        static EVENTS: std::cell::RefCell<Vec<Event>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    set_observer(|event| match event {
+        Event::ServerPollWorkerSpawnFailed { .. }
+        | Event::ServerPollRegistrationFailed { .. }
+        | Event::ServerPollWaitFailed { .. }
+        | Event::ServerPathLockUnavailable { .. }
+        | Event::ServerSocketCleanupFailed { .. }
+        | Event::ServerEvicted { .. }
+        | Event::ServerRequestTimeout => {
+            EVENTS.with(|events| events.borrow_mut().push(event));
+        }
+        _ => {}
+    })
+    .expect("only observer in the unit test binary");
+    let kind = io::ErrorKind::WouldBlock;
+    let error = io::Error::from(kind);
+    spawn_failed(&error);
+    registration_failed(42, &error);
+    wait_failed(&error);
+    let expected = vec![
+        Event::ServerPollWorkerSpawnFailed { kind },
+        Event::ServerPollRegistrationFailed { id: 42, kind },
+        Event::ServerPollWaitFailed { kind },
+    ];
+    #[cfg(unix)]
+    let expected = {
+        let scratch = straumr_test_support::Scratch::new("unlocked");
+        // It cannot be opened as a file.
+        let lock = scratch.path().join(".s.sock.straumr-lock");
+        std::fs::create_dir(&lock).unwrap();
+        let kind = io::ErrorKind::IsADirectory;
+        drop(super::local::bind(scratch.path().join("s.sock")).unwrap());
+        super::local::cleanup_failed(&error);
+        let mut events = expected;
+        // Once to bind the path and once to remove it.
+        events.extend([Event::ServerPathLockUnavailable { kind }; 2]);
+        events.push(Event::ServerSocketCleanupFailed { kind: error.kind() });
+        events
+    };
+    #[cfg(feature = "tokio")]
+    let expected = {
+        let mut app = super::App::default();
+        app.request_timeout(Duration::ZERO);
+        let request = super::Request::build(crate::Method::GET, "/")
+            .header("host", "a")
+            .body("")
+            .unwrap();
+        let reply = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(app.call(request));
+        assert!(reply.timed_out());
+        assert_eq!(reply.response().status(), 503);
+        super::runtime::evict_idle_connection();
+        let mut events = expected;
+        events.push(Event::ServerRequestTimeout);
+        events.push(Event::ServerEvicted { count: 1 });
+        events
+    };
+    EVENTS.with(|events| assert_eq!(*events.borrow(), expected));
 }
 
 fn spawn_failed(error: &io::Error) {

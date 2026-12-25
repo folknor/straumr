@@ -787,8 +787,7 @@ mod tests {
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let short = Duration::from_millis(20);
-        let clock = Arc::new(Behind(Instant::now()));
-        std::thread::sleep(short * 2);
+        let clock = Arc::new(Behind(Instant::now() - short * 2));
         let direct = Direct::default();
         for connector in [&Tcp as &dyn Connector, &direct] {
             for (left, open) in [(short, true), (Duration::ZERO, false)] {

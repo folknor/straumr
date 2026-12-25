@@ -88,7 +88,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         let client_cfg = ClientConfig::builder(ClientPolicy::public())
             .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
             .policy(|p| p.with_signatures(policy))
-            .verify_certificates(false)
+            .dangerously_accept_invalid_certificates()
             .server_name("ext.example")
             .build()
             .unwrap();
@@ -99,7 +99,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         let mut observed_signature = false;
         for _ in 0..32 {
             loop {
-                let out = client.pop().unwrap();
+                let out = client.pop();
                 if out.is_empty() {
                     break;
                 }
@@ -115,7 +115,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
                 }
                 match step {
                     Step::WantWrite => {
-                        let out = server.pop().unwrap();
+                        let out = server.pop();
                         if out.is_empty() {
                             break;
                         }

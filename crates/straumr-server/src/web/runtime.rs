@@ -97,6 +97,18 @@ impl Pressure {
     }
 }
 
+#[cfg(test)]
+pub(super) fn evict_idle_connection() {
+    let pressure = Arc::new(Pressure::default());
+    let held = Held::admit(Arc::clone(&pressure), 1, Instant::now);
+    let now = Instant::now();
+    assert!(held.enter(Stage::Idle(now)));
+    let mut pending = AdmissionQueue::new(crate::Admission::default(), None);
+    pending.push(now, ()).unwrap();
+    pressure.evict(pending.demand(), 1, now);
+    assert!(held.evicted());
+}
+
 /// The place of a connection, from its admission until this is dropped.
 struct Held {
     pressure: Arc<Pressure>,
@@ -483,6 +495,8 @@ impl Inlet {
     ) -> Poll<io::Result<usize>> {
         let mut read = ReadBuf::new(buf);
         let polled = std::task::ready!(Pin::new(stream).poll_read(cx, &mut read));
+        // Only request input can turn a stream error into a 408. Writes,
+        // shutdown and HTTP/2 output never select that response.
         polled.map_err(crate::time::of_stream)?;
         let n = read.filled().len();
         self.eof |= n == 0 && !buf.is_empty();
@@ -904,7 +918,8 @@ impl App {
     /// filters around an answer to a failed upload run within the budget.
     ///
     /// Requires a Tokio runtime with time enabled, including in-process calls.
-    /// The blocking server rejects this app at startup, even for a zero budget.
+    /// Both `web::blocking::Server` and `web::serve_connection` reject this
+    /// app before serving, even for a zero budget.
     /// Futures must yield. An interim Continue write has its own write deadline
     /// and can delay the timeout response. A running sync handler keeps its
     /// slot until it returns.
@@ -920,9 +935,7 @@ impl App {
                 return reply;
             }
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout);
-            let mut reply = super::Reply::from(
-                crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).close(),
-            );
+            let mut reply = super::Reply::from(super::sync::unavailable_response().close());
             reply.trouble().timed_out = true;
             reply
         });
@@ -1218,7 +1231,9 @@ impl Server {
             pending: AdmissionQueue::new(self.admission, self.config.transport.connection_timeout),
         };
         let pending = &mut signal.pending;
-        let mut retries = vec![AcceptBackoff::default(); listeners.len()];
+        // None for a listener that failed for good. It keeps its index.
+        let mut retries = vec![Some(AcceptBackoff::default()); listeners.len()];
+        let mut live = listeners.len();
         let mut cursor = 0;
         let clock = self.config.transport.clocks.monotonic;
         let reject = |(_, peer, listener, id, _)| self.reject(id, peer, listener);
@@ -1227,7 +1242,11 @@ impl Server {
             let next = pressure.evict(pending.demand(), limit, now);
             let next = next.instant().map(|_| next.left(clock()).min(MAX_WAIT));
             let wait = pending.next_deadline(now).into_iter().chain(next).min();
-            let backoff = retries.iter().filter_map(|r| r.remaining(now)).min();
+            let backoff = retries
+                .iter()
+                .flatten()
+                .filter_map(|r| r.remaining(now))
+                .min();
             let (stream, peer, listener, id, start) = tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
@@ -1248,7 +1267,7 @@ impl Server {
                 _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => continue,
                 (index, next) = next_accept(&listeners, &retries, &mut cursor, now) => match next {
                     Ok((stream, peer)) => {
-                        retries[index] = AcceptBackoff::default();
+                        retries[index] = Some(AcceptBackoff::default());
                         let listener = self.listener + index;
                         let start = (self.config.transport.clocks.monotonic)();
                         id = id.wrapping_add(1);
@@ -1262,7 +1281,8 @@ impl Server {
                         }
                     }
                     Err(e) if crate::blocking::listener::retryable_accept(&e) => {
-                        if retries[index].fail((self.config.transport.clocks.monotonic)(), self.admission.accept_retry) {
+                        let retry = retries[index].get_or_insert_default();
+                        if retry.fail(clock(), self.admission.accept_retry) {
                             let listener = self.listener + index;
                             self.events.emit(ListenerEvent::AcceptRetry { listener, error: e });
                         }
@@ -1271,7 +1291,14 @@ impl Server {
                     Err(e) => {
                         let listener = self.listener + index;
                         self.events.emit(ListenerEvent::AcceptFailed { listener, kind: e.kind() });
-                        break Err(crate::ListenerError::wrap(listener, "accept", e));
+                        // One broken socket does not take down the others.
+                        // The event says that it is gone.
+                        retries[index] = None;
+                        live -= 1;
+                        if live == 0 {
+                            break Err(crate::ListenerError::wrap(listener, "accept", e));
+                        }
+                        continue;
                     }
                 },
             };

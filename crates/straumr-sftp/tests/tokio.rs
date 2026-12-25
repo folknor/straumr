@@ -860,10 +860,10 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         let sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
         let begun = clock.time();
         let input_ended = marker.clone();
-        clock.run_out(60 * second, move || input_ended.exists());
+        clock.run_out(5 * second, move || input_ended.exists());
         in_a_task(sftp.close()).await.unwrap();
         assert!(marker.exists());
-        assert_eq!(clock.time() - begun, 60 * second);
+        assert_eq!(clock.time() - begun, 5 * second);
 
         let clock = HandClock::new();
         let command = common::process(common::HANGS_UP, &marker);

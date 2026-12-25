@@ -111,11 +111,29 @@ pub enum HostKeyPolicy {
     AcceptNew,
 }
 
+/// Parent variables inherited by default in isolated mode for every authentication method.
+pub const ISOLATED_ENVIRONMENT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "USERNAME",
+    "USERPROFILE",
+    "ProgramData",
+    "TEMP",
+    "TMP",
+];
+
 /// Which configuration files `ssh` reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SshConfigFile {
-    /// None. `ssh` gets a small, fixed environment too.
+    /// No configuration file. Inherits present entries from [`ISOLATED_ENVIRONMENT`]
+    /// and `SSH_AUTH_SOCK` with [`Auth::Default`]. Use [`SshConfig::inherit_env`]
+    /// for additional trusted variables such as `KRB5CCNAME` or `SHELL`.
     #[default]
     Isolated,
     /// The user's and the system's. These can redirect the connection, change
@@ -146,6 +164,7 @@ pub struct SshConfig {
     known_hosts: Option<PathBuf>,
     host_key_policy: HostKeyPolicy,
     config: SshConfigFile,
+    extra_env: Vec<String>,
     program: Option<PathBuf>,
     askpass: Option<PathBuf>,
     options: Vec<(String, String)>,
@@ -280,6 +299,7 @@ impl SshConfig {
             known_hosts: None,
             host_key_policy: HostKeyPolicy::Strict,
             config: SshConfigFile::Isolated,
+            extra_env: Vec::new(),
             program: None,
             askpass: None,
             options: Vec::new(),
@@ -409,6 +429,19 @@ impl SshConfig {
 
     fn template(&self) -> Result<CommandTemplate> {
         check_host(&self.host)?;
+        for (index, name) in self.extra_env.iter().enumerate() {
+            if name.is_empty()
+                || name.as_bytes()[0].is_ascii_digit()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(Error::config(
+                    Setting::EnvironmentName(index),
+                    SettingFault::InvalidIdentifier,
+                ));
+            }
+        }
         let isolated = matches!(self.config, SshConfigFile::Isolated);
         let mut args = Vec::new();
         match &self.config {
@@ -584,27 +617,21 @@ impl SshConfig {
         }
     }
 
-    /// Variables can make `ssh` load libraries or run programs, so it gets
-    /// only those it needs.
+    /// In isolated mode, also inherit this trusted parent variable when present.
+    /// Validation snapshots its value. Variables can control program loading or
+    /// expose credentials to subprocesses. Use portable ASCII identifiers.
+    pub fn inherit_env(mut self, name: impl Into<String>) -> Self {
+        self.extra_env.push(name.into());
+        self
+    }
+
     fn isolated_environment(&self) -> Vec<(OsString, OsString)> {
-        const KEEP: &[&str] = &[
-            "PATH",
-            "HOME",
-            "USER",
-            "LOGNAME",
-            "SystemRoot",
-            "SystemDrive",
-            "windir",
-            "USERNAME",
-            "USERPROFILE",
-            "ProgramData",
-            "TEMP",
-            "TMP",
-        ];
         let agent = matches!(self.auth, Auth::Default).then_some("SSH_AUTH_SOCK");
-        KEEP.iter()
+        ISOLATED_ENVIRONMENT
+            .iter()
             .copied()
             .chain(agent)
+            .chain(self.extra_env.iter().map(String::as_str))
             .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(name), value)))
             .collect()
     }
@@ -912,6 +939,14 @@ mod tests {
             "a\\",
         ] {
             assert!(check_user(user).is_err(), "{user:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_environment_names_are_rejected_before_lookup() {
+        for name in ["", "1PATH", "A=B", "A\0B"] {
+            let config = SshConfig::new("host").inherit_env(name);
+            assert!(matches!(config.validate(), Err(Error::InvalidConfig(_))));
         }
     }
 

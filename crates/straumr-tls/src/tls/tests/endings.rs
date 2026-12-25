@@ -28,13 +28,13 @@ fn is_over(conn: &mut Connection) {
     assert_eq!(conn.feed(&[]), Err(Error::InappropriateState));
     let queued = conn.pending_output();
     conn.close().unwrap();
-    conn.abort_with_alert(FAULT).unwrap();
+    conn.abort_with_alert(FAULT);
     assert_eq!(conn.pending_output(), queued);
     if queued > 0 {
         assert!(matches!(conn.drive(), Ok(Step::WantWrite)));
-        assert_eq!(conn.pop().unwrap().len(), queued);
+        assert_eq!(conn.pop().len(), queued);
     }
-    assert!(conn.drive().is_err() && conn.pop().unwrap().is_empty());
+    assert!(conn.drive().is_err() && conn.pop().is_empty());
 }
 
 /// Wherever the handshake is when it fails, and whoever ends it.
@@ -46,10 +46,10 @@ fn a_failed_handshake_leaves_no_engine() {
                 let mut client = Connection::client(&client).unwrap();
                 let mut server = Connection::server(&server);
                 if flights > 0 {
-                    server.feed(&client.pop().unwrap()).unwrap();
+                    server.feed(&client.pop()).unwrap();
                 }
                 if flights > 1 {
-                    client.feed(&server.pop().unwrap()).unwrap();
+                    client.feed(&server.pop()).unwrap();
                 }
                 let (own, peer) = if client_ends {
                     (&mut client, &mut server)
@@ -57,8 +57,8 @@ fn a_failed_handshake_leaves_no_engine() {
                     (&mut server, &mut client)
                 };
                 let complete = own.is_handshake_complete();
-                own.abort_with_alert(FAULT).unwrap();
-                let last = own.pop().unwrap();
+                own.abort_with_alert(FAULT);
+                let last = own.pop();
                 is_over(own);
                 assert_eq!(own.is_handshake_complete(), complete);
                 // The alert comes with what was still queued, and is understood wherever
@@ -111,26 +111,26 @@ fn a_connection_that_fails_later_keeps_what_was_settled() {
             assert_eq!(exports(own), Ok(()));
             if own.negotiated_version() == Some(ProtocolVersion::TLSv1_3) {
                 peer.request_key_update().unwrap();
-                own.feed(&peer.pop().unwrap()).unwrap();
-                peer.feed(&own.pop().unwrap()).unwrap();
+                own.feed(&peer.pop()).unwrap();
+                peer.feed(&own.pop()).unwrap();
                 assert_eq!((own.peer_key_updates(), own.sent_key_updates()), (1, 1));
             }
             let before = seen(own);
             assert!(before.0.is_some() && before.3.is_some() != at_server);
 
             peer.send(b"last words").unwrap();
-            let mut wire = peer.pop().unwrap();
+            let mut wire = peer.pop();
             if !together {
                 own.feed(&wire).unwrap();
                 wire.clear();
             }
-            peer.abort_with_alert(FAULT).unwrap();
-            wire.extend(peer.pop().unwrap());
+            peer.abort_with_alert(FAULT);
+            wire.extend(peer.pop());
             assert_eq!(own.feed(&wire), Err(Error::AlertReceived(FAULT)));
             is_over(own);
             assert_eq!(seen(own), before);
-            assert_eq!(own.recv().unwrap(), b"last words");
-            assert!(own.recv().unwrap().is_empty());
+            assert_eq!(own.recv(), b"last words");
+            assert!(own.recv().is_empty());
         }
     }
 }
@@ -143,9 +143,9 @@ fn a_goodbye_after_the_handshake_keeps_the_exporter() {
         let mut server = Connection::server(&server);
         drive_pair(&mut client, &mut server);
         client.close().unwrap();
-        server.feed(&client.pop().unwrap()).unwrap();
+        server.feed(&client.pop()).unwrap();
         server.close().unwrap();
-        client.feed(&server.pop().unwrap()).unwrap();
+        client.feed(&server.pop()).unwrap();
         for conn in [&client, &server] {
             assert!(conn.received_close_notify() && exports(conn).is_ok());
         }
@@ -158,13 +158,13 @@ fn a_goodbye_after_the_handshake_keeps_the_exporter() {
 fn a_tls12_client_that_leaves_early_can_read_the_answer() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
     let mut server = Connection::server(&tls12_server_cfg());
-    server.feed(&client.pop().unwrap()).unwrap();
-    client.feed(&server.pop().unwrap()).unwrap();
+    server.feed(&client.pop()).unwrap();
+    client.feed(&server.pop()).unwrap();
     client.close().unwrap();
-    server.feed(&client.pop().unwrap()).unwrap();
+    server.feed(&client.pop()).unwrap();
     assert!(server.is_handshake_complete() && server.received_close_notify());
     // Its Finished opens, or this would be `BadRecordMac` or `UnexpectedMessage`.
-    let error = client.feed(&server.pop().unwrap());
+    let error = client.feed(&server.pop());
     assert_eq!(error, Err(Error::InappropriateState));
     assert!(!client.is_handshake_complete());
     is_over(&mut client);
@@ -196,7 +196,7 @@ fn a_panic_in_the_callers_code_ends_the_connection() {
         .unwrap();
         let mut client = Connection::client(&tls13_client_cfg()).unwrap();
         let mut server = Connection::server(&config);
-        let hello = client.pop().unwrap();
+        let hello = client.pop();
         let fed = catch_unwind(AssertUnwindSafe(|| server.feed(&hello)));
         if let Ok(fed) = fed {
             fed.unwrap();

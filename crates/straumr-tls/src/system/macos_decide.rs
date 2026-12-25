@@ -51,6 +51,44 @@ const NOT_TRUSTED: isize = -67843;
 const CREATE_CHAIN_FAILED: isize = -25318;
 const HOST_NAME_MISMATCH: isize = -67602;
 
+// Security.framework's messages are localized. Check the symbols directly
+// against the installed SDK using the declarations shipped with the platform.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn status_codes_match_security_headers() {
+    let sdk = straumr_test_support::require_peer("xcrun")
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .output()
+        .unwrap();
+    assert!(sdk.status.success());
+    let root = core::str::from_utf8(&sdk.stdout).unwrap().trim();
+    let header = std::path::Path::new(root)
+        .join("System/Library/Frameworks/Security.framework/Headers/SecBase.h");
+    let declarations = std::fs::read_to_string(header).unwrap();
+    let decisions = [
+        ("errSecItemNotFound", ITEM_NOT_FOUND as isize),
+        ("errSecNoTrustSettings", NO_TRUST_SETTINGS as isize),
+        ("errSecCertificateExpired", CERTIFICATE_EXPIRED),
+        ("errSecCertificateNotValidYet", CERTIFICATE_NOT_VALID_YET),
+        ("errSecCertificateRevoked", CERTIFICATE_REVOKED),
+        ("errSecNotTrusted", NOT_TRUSTED),
+        ("errSecCreateChainFailed", CREATE_CHAIN_FAILED),
+        ("errSecHostNameMismatch", HOST_NAME_MISMATCH),
+    ];
+    for (symbol, value) in decisions {
+        let expected = alloc::format!("{value}");
+        assert!(
+            declarations.lines().any(|line| {
+                let Some((name, rhs)) = line.split_once('=') else {
+                    return false;
+                };
+                name.trim() == symbol && rhs.split(',').next().unwrap().trim() == expected
+            }),
+            "{symbol} = {value} missing from SecBase.h"
+        );
+    }
+}
+
 /// Whether a refusal reads as a name mismatch. macOS names the most serious
 /// fault only, so this is a reason to look closer and never one to accept.
 pub(super) fn names_another_host(code: Option<isize>) -> bool {

@@ -388,8 +388,7 @@ impl DesktopEnvironment {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-static KDE_READS: async_lock::Semaphore =
-    async_lock::Semaphore::new(crate::tuning::LOCAL_FILE_READERS);
+static KDE_READS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::files::READERS);
 
 /// Every `kioslaverc` in these directories. They are read on a thread that may be
 /// left behind, since nothing interrupts the read of a file whose server is gone.
@@ -400,7 +399,10 @@ fn read_kde(
 ) -> std::result::Result<Option<KdeValues>, crate::SettingsFileFailure> {
     use crate::{
         SettingsFileFailure as Failure,
-        aside::{Unanswered, Unread, aside, read_within},
+        aside::{
+            Unanswered, aside,
+            bounded::{Unread, read_within},
+        },
     };
     if dirs.is_empty() {
         return Ok(None);
@@ -410,7 +412,7 @@ fn read_kde(
     }
     let (dirs, until) = (dirs.to_vec(), end.clone());
     aside(end, &KDE_READS, move |_slot| {
-        let mut left = crate::tuning::FILE_BYTES;
+        let mut left = crate::tuning::files::BYTES;
         let mut text = |dir: &std::path::PathBuf| {
             // The file before can have taken any time.
             if until.expired() {
@@ -461,8 +463,23 @@ pub(crate) fn read(
         Ok(values.and_then(|values| kde(&values, &env.variables)))
     };
     let network = || {
+        active_proxy(|args| {
+            super::process::run_unless(crate::SettingsHelper::Nmcli, args, end, |code| code != 10)
+        })
+    };
+    choose(&env.desktop, &gnome, &kioslaverc, &network)
+}
+
+// A vanished UUID makes nmcli exit unsuccessfully even when it printed
+// earlier methods. Never associate a partial answer with a new list of IDs.
+// Both attempts spend the same cutoff captured by the caller.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn active_proxy(
+    mut query: impl FnMut(&[&str]) -> Result<Option<Zeroizing<String>>>,
+) -> Result<Option<SystemSettings>> {
+    let mut lookup = || {
         let active = ["-g", "UUID", "connection", "show", "--active"];
-        let Some(uuids) = run(crate::SettingsHelper::Nmcli, &active, end)? else {
+        let Some(uuids) = query(&active)? else {
             return Ok(None);
         };
         // Ask for methods together, in active order. Fetch the winning
@@ -480,7 +497,7 @@ pub(crate) fn read(
         if ids.is_empty() {
             return Ok(None);
         }
-        let Some(methods) = run(crate::SettingsHelper::Nmcli, &args, end)? else {
+        let Some(methods) = query(&args)? else {
             return Ok(None);
         };
         let Some(id) = first_proxy(&ids, &methods) else {
@@ -488,10 +505,18 @@ pub(crate) fn read(
         };
         let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
         let args = ["-g", fields, "connection", "show", "uuid", id];
-        let found = run(crate::SettingsHelper::Nmcli, &args, end)?;
-        Ok(found.and_then(|out| network_manager(&out)))
+        Ok(query(&args)?.and_then(|out| network_manager(&out)))
     };
-    choose(&env.desktop, &gnome, &kioslaverc, &network)
+    for _ in 0..2 {
+        match lookup() {
+            Err(crate::Error::SettingsProgram {
+                program: crate::SettingsHelper::Nmcli,
+                cause: crate::SettingsProgramFailure::Exit(Some(10)),
+            }) => {}
+            result => return result,
+        }
+    }
+    Ok(None)
 }
 
 fn names_kde(desktop: &str) -> bool {
@@ -544,6 +569,73 @@ mod tests {
         assert_eq!(first_proxy(&ids, "none\n\nauto\n\nauto\n"), Some("vpn"));
         assert_eq!(first_proxy(&ids, "\n\n--\n\nnone\n"), None);
         assert_eq!(first_proxy(&ids, "new\n\nauto\n"), Some("bridge"));
+    }
+
+    #[test]
+    fn vanished_profiles_restart_from_the_active_list_once() {
+        for lost in [1, 2] {
+            let mut calls = 0;
+            let missing = || {
+                Err(crate::Error::SettingsProgram {
+                    program: crate::SettingsHelper::Nmcli,
+                    cause: crate::SettingsProgramFailure::Exit(Some(10)),
+                })
+            };
+            let settings = active_proxy(|args| {
+                let step = calls;
+                calls += 1;
+                let output = match step {
+                    0 => {
+                        assert_eq!(args.last(), Some(&"--active"));
+                        "old\nvpn"
+                    }
+                    1 if lost == 1 => return missing(),
+                    1 => "auto\n\nnone",
+                    2 if lost == 2 => return missing(),
+                    n if n == lost + 1 => {
+                        assert_eq!(args.last(), Some(&"--active"));
+                        "vpn"
+                    }
+                    n if n == lost + 2 => {
+                        assert_eq!(&args[4..], &["uuid", "vpn"]);
+                        "auto"
+                    }
+                    _ => {
+                        assert_eq!(&args[4..], &["uuid", "vpn"]);
+                        "auto\n--\n--"
+                    }
+                };
+                Ok(Some(Zeroizing::new(output.to_owned())))
+            })
+            .unwrap()
+            .unwrap();
+            assert!(settings.auto_detect);
+            assert_eq!(calls, lost + 4);
+        }
+    }
+
+    #[test]
+    fn missing_profiles_retry_once_and_other_exits_are_final() {
+        for code in [1, 10] {
+            let mut calls = 0;
+            let result = active_proxy(|args| {
+                calls += 1;
+                if args.last() == Some(&"--active") {
+                    return Ok(Some(Zeroizing::new("vpn".to_owned())));
+                }
+                Err(crate::Error::SettingsProgram {
+                    program: crate::SettingsHelper::Nmcli,
+                    cause: crate::SettingsProgramFailure::Exit(Some(code)),
+                })
+            });
+            if code == 10 {
+                assert!(result.unwrap().is_none());
+                assert_eq!(calls, 4);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(calls, 2);
+            }
+        }
     }
 
     fn direct(s: &SystemSettings, url: &str) -> bool {
@@ -623,7 +715,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn kde_files_share_one_limit() {
-        use crate::{SettingsFileFailure as Failure, tuning::FILE_BYTES};
+        use crate::{SettingsFileFailure as Failure, tuning::files};
         let scratch = straumr_test_support::Scratch::new("kde-limit");
         let dirs = ["a", "b", "missing"].map(|dir| scratch.path().join(dir));
         let end = straumr_http::Cutoff::after(
@@ -635,7 +727,7 @@ mod tests {
             std::fs::write(dirs[dir].join("kioslaverc"), bytes).unwrap();
         };
         let mut half = b"[Proxy Settings]\nProxyType=3\n".to_vec();
-        half.resize(FILE_BYTES / 2, b' ');
+        half.resize(files::BYTES / 2, b' ');
         write(0, &half);
         write(1, &half);
         assert!(read_kde(&dirs, &end).unwrap().is_some());

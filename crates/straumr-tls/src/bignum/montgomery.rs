@@ -519,14 +519,12 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
 
     /// Converts `x` (a plain residue `< N`) into Montgomery form `xR mod N`.
     ///
-    /// `x` is required to be a plain residue strictly below the modulus; a
-    /// debug-only assertion documents and checks that precondition (it also
-    /// guards [`pow`](Self::pow), which routes its `base` through here).
-    /// Release behavior is unchanged.
+    /// # Panics
+    /// Panics if `x >= N`, including when called through [`pow`](Self::pow).
     #[inline]
     pub const fn to_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
         // x < N iff x − N borrows (a `const`-usable comparison).
-        debug_assert!(
+        assert!(
             x.sbb(&self.modulus, 0).1 == 1,
             "to_mont precondition violated: base must be < N"
         );
@@ -621,6 +619,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "to_mont precondition violated")]
+    fn to_mont_rejects_modulus() {
+        let n = Uint::<1>::from_u64(17);
+        let _ = MontModulus::new(n).to_mont(&n);
     }
 
     #[test]

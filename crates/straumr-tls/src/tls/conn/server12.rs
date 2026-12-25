@@ -423,6 +423,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         )
     }
 
+    pub(crate) fn queued_close_notify(&self) -> bool {
+        self.rec.sent_close_notify()
+    }
+
     /// True once the peer's close_notify alert has been processed.
     ///
     /// After transport EOF, a `false` here means the TLS stream was cut

@@ -291,9 +291,9 @@ fn a_moved_clock_ends_the_wait_for_a_writer_that_is_stuck() {
     let interrupt = Box::new(move || drop(release));
     let sftp = Sftp::from_io(client_read, Stuck(stuck), Some(interrupt), on(&clock)).unwrap();
     let (started, begun) = (Instant::now(), clock.time());
-    clock.run_out(60 * SECOND, || true);
+    clock.run_out(5 * SECOND, || true);
     sftp.close().unwrap();
-    assert_eq!(clock.time() - begun, 60 * SECOND);
+    assert_eq!(clock.time() - begun, 5 * SECOND);
     assert!(started.elapsed() < 30 * SECOND);
     assert_eq!(clock.sleeps(), 0);
 }
@@ -309,10 +309,10 @@ fn a_moved_clock_ends_the_wait_for_a_process() {
     let sftp = Sftp::from_command(process(STAYS, &marker), on(&clock)).unwrap();
     let begun = clock.time();
     let input_ended = marker.clone();
-    clock.run_out(60 * SECOND, move || input_ended.exists());
+    clock.run_out(5 * SECOND, move || input_ended.exists());
     sftp.close().unwrap();
     assert!(marker.exists());
-    assert_eq!(clock.time() - begun, 60 * SECOND);
+    assert_eq!(clock.time() - begun, 5 * SECOND);
 
     // It closes its output and stays, so its last words do not end.
     let clock = HandClock::new();

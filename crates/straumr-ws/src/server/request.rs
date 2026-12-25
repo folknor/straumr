@@ -4,7 +4,7 @@ use straumr_http_core::{BodyFraming, HeadBuffer, Method, Parsed, RequestHead, Ta
 
 use crate::{
     AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, RequestRefusal, accept_key,
-    grammar::{self, Authority, HostPort, Listed, is_token},
+    grammar::{self, HostPort, Listed, is_token},
     head::{self, is_visible},
     keys::is_opening_key,
 };
@@ -46,7 +46,8 @@ pub struct ServerHandshake {
     accept: AcceptKey,
     buf: String,
     target: Range<usize>,
-    host: Authority<Range<usize>>,
+    host: Range<usize>,
+    endpoint: straumr_http_core::grammar::StoredHostPort,
     origin: Option<Range<usize>>,
     /// The offered names, each with a comma after it, which no token holds.
     protocols: Range<usize>,
@@ -285,7 +286,7 @@ impl ServerHandshake {
             Ok(start..buf.len())
         };
         let target = push(target.as_bytes())?;
-        let host = Authority::new(push(host)?, parsed);
+        let host = push(host)?;
         let origin = (origins == 1).then(|| push(origin)).transpose()?;
         let mut offered = push(b"")?;
         for token in protocols {
@@ -297,6 +298,7 @@ impl ServerHandshake {
             buf,
             target,
             host,
+            endpoint: straumr_http_core::grammar::StoredHostPort::new(parsed),
             origin,
             protocols: offered,
         })
@@ -342,7 +344,7 @@ impl ServerHandshake {
     }
 
     pub(super) fn authority(&self) -> HostPort<'_> {
-        self.host.view(self.host())
+        self.endpoint.view(self.host())
     }
 
     /// The `Sec-WebSocket-Accept` value for this request.
@@ -373,7 +375,7 @@ impl ServerHandshake {
     /// See [`from_request`](Self::from_request).
     #[must_use]
     pub fn host(&self) -> &str {
-        &self.buf[self.host.text.clone()]
+        &self.buf[self.host.clone()]
     }
 
     /// The `Origin` field, if the client sent one (browsers always do).

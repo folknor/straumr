@@ -38,23 +38,6 @@ pub(crate) fn aside<T: Send + 'static>(
     spawn(end, move || work(slot))
 }
 
-/// Reads the output of a helper under the place that its supervisor has, which is
-/// taken until both are done.
-#[cfg(any(
-    all(unix, any(test, not(target_os = "macos"))),
-    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
-))]
-pub(crate) fn read_output<T: Send + 'static>(
-    end: &Cutoff,
-    slot: std::sync::Arc<async_lock::SemaphoreGuard<'static>>,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, Unanswered> {
-    spawn(end, move || {
-        let _slot = slot;
-        work()
-    })
-}
-
 fn spawn<T: Send + 'static>(
     end: &Cutoff,
     work: impl FnOnce() -> T + Send + 'static,
@@ -75,46 +58,59 @@ fn spawn<T: Send + 'static>(
     }
 }
 
-/// Why a source was not read to its end.
 #[cfg(any(
     all(unix, any(test, not(target_os = "macos"))),
     all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
 ))]
-#[derive(Debug)]
-pub(crate) enum Unread {
-    Expired,
-    TooLong,
-    Failed(io::Error),
-}
+pub(crate) mod bounded {
+    use super::{Cutoff, Unanswered, io};
 
-/// All of `source`, if that is at most `limit` bytes. It is read into one wiped
-/// allocation, since settings can hold a password.
-#[cfg(any(
-    all(unix, any(test, not(target_os = "macos"))),
-    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
-))]
-pub(crate) fn read_within(
-    mut source: impl io::Read,
-    limit: usize,
-    end: &Cutoff,
-) -> Result<straumr_tls::Zeroizing<Vec<u8>>, Unread> {
-    let mut out = straumr_tls::Zeroizing::new(vec![0; limit + 1]);
-    let mut len = 0;
-    while len < out.len() {
-        if end.expired() {
-            return Err(Unread::Expired);
-        }
-        match source.read(&mut out[len..]) {
-            Ok(0) => {
-                out.truncate(len);
-                return Ok(out);
-            }
-            Ok(n) => len += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(Unread::Failed(e)),
-        }
+    /// Reads the output of a helper under the place that its supervisor has, which is
+    /// taken until both are done.
+    pub(crate) fn read_output<T: Send + 'static>(
+        end: &Cutoff,
+        slot: std::sync::Arc<async_lock::SemaphoreGuard<'static>>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Unanswered> {
+        super::spawn(end, move || {
+            let _slot = slot;
+            work()
+        })
     }
-    Err(Unread::TooLong)
+
+    /// Why a source was not read to its end.
+    #[derive(Debug)]
+    pub(crate) enum Unread {
+        Expired,
+        TooLong,
+        Failed(io::Error),
+    }
+
+    /// All of `source`, if that is at most `limit` bytes. It is read into one wiped
+    /// allocation, since settings can hold a password.
+    pub(crate) fn read_within(
+        mut source: impl io::Read,
+        limit: usize,
+        end: &Cutoff,
+    ) -> Result<straumr_tls::Zeroizing<Vec<u8>>, Unread> {
+        let mut out = straumr_tls::Zeroizing::new(vec![0; limit + 1]);
+        let mut len = 0;
+        while len < out.len() {
+            if end.expired() {
+                return Err(Unread::Expired);
+            }
+            match source.read(&mut out[len..]) {
+                Ok(0) => {
+                    out.truncate(len);
+                    return Ok(out);
+                }
+                Ok(n) => len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Unread::Failed(e)),
+            }
+        }
+        Err(Unread::TooLong)
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +202,8 @@ mod tests {
     ))]
     #[test]
     fn a_source_is_read_up_to_its_limit() {
+        use super::bounded::{Unread, read_within};
+
         let end = Cutoff::after(Arc::new(SystemClock), LONG);
         for (bytes, fits) in [(0, true), (9, true), (10, true), (11, false), (99, false)] {
             let source = vec![b'x'; bytes];

@@ -39,6 +39,8 @@ use std::{
 /// on a connection for one.
 pub(crate) struct Workers {
     used: AtomicUsize,
+    // Routes and layers capture this Arc at registration, before max_workers
+    // may be set. Relaxed suffices for the scalar. Only used tracks permits.
     limit: AtomicUsize,
 }
 impl Default for Workers {
@@ -88,7 +90,13 @@ impl Workers {
     }
 }
 pub(super) fn unavailable() -> Reply {
-    Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into()
+    unavailable_response().into()
+}
+
+// The driver decorates late replacements itself. Only deadline expiry
+// forces a close. Neither path knows when capacity will return.
+pub(super) fn unavailable_response() -> Response {
+    Response::new(crate::failure::NO_CAPACITY)
 }
 
 thread_local! {

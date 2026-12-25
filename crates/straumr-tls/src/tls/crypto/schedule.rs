@@ -26,6 +26,10 @@
 //! generic over [`Digest`]; the runtime [`KeySchedule`] dispatches to the right
 //! monomorphization and stores secrets in a length-tagged [`Secret`] buffer so
 //! a single type holds either a 32- or 48-byte secret.
+//!
+//! The client signer in `crypto/sign.rs` also uses a local personalization
+//! string, `TLS client CertificateVerify`, followed by the wire version and
+//! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
 use super::{aead::AeadKey, suite::AeadAlg};
 use crate::hash::{Digest, HashId, Hmac, IdentifiedDigest};

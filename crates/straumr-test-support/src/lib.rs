@@ -220,6 +220,8 @@ impl Drop for Scratch {
     }
 }
 
+/// Those that the gate needs. Valgrind is for a test that is started by hand, and
+/// `xcrun` is there on macOS alone. Both fail by name where they are asked for.
 #[cfg(all(test, unix))]
 #[test]
 fn host_peers_are_installed() {

@@ -1373,15 +1373,22 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn close(&mut self) -> Res<()> {
         let mut result = self.settle_before(u64::MAX).await;
         if self.is_usable() {
-            let (until, _) =
-                self.bounded_deadline(self.transport.now(), self.options.shutdown_timeout.get());
+            let start = self.transport.now();
+            let (until, _) = self.bounded_deadline(start, self.options.shutdown_timeout.get());
             let (transport, session) = (&mut self.transport, &mut self.session);
             let closed = poll_fn(|cx| transport.poll_close(cx, session, until)).await;
+            let late = matches!(closed, Ok(false));
             if let Err(error) = closed {
                 result = Err(self.fail(error).await);
             }
             self.die();
             self.transport.abort();
+            // The observer is somebody else's code, and the process is stopped by now.
+            if late {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::SftpShutdownTimedOut {
+                    timeout: until.left(start),
+                });
+            }
         }
         let dropped = self.take_dropped_changes();
         if !dropped.matters() {

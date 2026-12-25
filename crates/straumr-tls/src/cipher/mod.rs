@@ -97,43 +97,6 @@ impl<F: FnMut(&mut [u8])> Drop for Rollback<'_, F> {
     }
 }
 
-#[cfg(test)]
-mod rollback_tests {
-    use super::Rollback;
-
-    fn flip(b: &mut [u8]) {
-        for x in b {
-            *x ^= 0xa5;
-        }
-    }
-
-    /// An uncommitted guard undoes the transform on drop, a committed one
-    /// keeps it, and a panic unwinding past an armed guard still undoes it
-    /// exactly once.
-    #[test]
-    fn restores_unless_committed_and_on_unwind() {
-        let orig = [1u8, 2, 3, 4];
-        let mut buf = orig;
-        flip(&mut buf);
-        drop(Rollback::new(&mut buf, flip));
-        assert_eq!(buf, orig, "dropped guard restores");
-
-        flip(&mut buf);
-        Rollback::new(&mut buf, flip).commit();
-        assert_ne!(buf, orig, "committed guard keeps the transform");
-        flip(&mut buf);
-
-        let mut shared = orig;
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            flip(&mut shared);
-            let _guard = Rollback::new(&mut shared, flip);
-            panic!("unwind between the passes");
-        }));
-        assert!(caught.is_err());
-        assert_eq!(shared, orig, "unwind restores");
-    }
-}
-
 /// Error returned by block-oriented modes (e.g. CBC) when the input length is
 /// not a whole number of blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,32 +165,39 @@ impl From<TagMismatch> for AeadError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CounterOverflow;
 
-#[test]
-#[ignore = "release CPU measurement"]
-fn cpu_seals() {
-    use core::hint::black_box;
-    use std::time::{Duration, Instant};
-    fn time(name: &str, seal: impl Fn(&[u8; 12], &[u8], &mut [u8]) -> AeadTag) {
-        let mut buf = [0; 16384];
-        let mut count = 0u64;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            let mut nonce = [0; 12];
-            nonce[4..].copy_from_slice(&count.to_be_bytes());
-            black_box(seal(&nonce, &[23, 3, 3, 64, 16], black_box(&mut buf)));
-            count += 1;
+#[cfg(test)]
+mod rollback_tests {
+    use super::Rollback;
+
+    fn flip(b: &mut [u8]) {
+        for x in b {
+            *x ^= 0xa5;
         }
-        std::eprintln!(
-            "{name} 16 KiB seal {:.1} MiB/s",
-            count as f64 / 64.0 / start.elapsed().as_secs_f64()
-        );
     }
-    let aes = Gcm::new(Aes128::new(&crate::Zeroizing::new([1; 16])));
-    time("AES-128-GCM", |n, a, b| {
-        aes.try_encrypt(Nonce96(*n), a, b).unwrap()
-    });
-    let chacha = ChaCha20Poly1305::new(&crate::Zeroizing::new([2; 32]));
-    time("ChaCha20-Poly1305", |n, a, b| {
-        chacha.try_encrypt(Nonce96(*n), a, b).unwrap()
-    });
+
+    /// An uncommitted guard undoes the transform on drop, a committed one
+    /// keeps it, and a panic unwinding past an armed guard still undoes it
+    /// exactly once.
+    #[test]
+    fn restores_unless_committed_and_on_unwind() {
+        let orig = [1u8, 2, 3, 4];
+        let mut buf = orig;
+        flip(&mut buf);
+        drop(Rollback::new(&mut buf, flip));
+        assert_eq!(buf, orig, "dropped guard restores");
+
+        flip(&mut buf);
+        Rollback::new(&mut buf, flip).commit();
+        assert_ne!(buf, orig, "committed guard keeps the transform");
+        flip(&mut buf);
+
+        let mut shared = orig;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flip(&mut shared);
+            let _guard = Rollback::new(&mut shared, flip);
+            panic!("unwind between the passes");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(shared, orig, "unwind restores");
+    }
 }

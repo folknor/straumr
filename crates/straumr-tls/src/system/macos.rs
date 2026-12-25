@@ -17,6 +17,9 @@ use core::{
 
 type Ref = *const c_void;
 const NULL: Ref = ptr::null();
+const UTF8_ENCODING: u32 = 0x0800_0100;
+// CFAbsoluteTime counts from 2001-01-01 UTC.
+const CF_EPOCH_UNIX_SECONDS: f64 = 978_307_200.0;
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFTypeArrayCallBacks: ArrayCallbacks;
@@ -127,7 +130,7 @@ impl Owned {
                 NULL,
                 text.as_ptr(),
                 text.len().cast_signed(),
-                0x0800_0100,
+                UTF8_ENCODING,
                 0,
             )
         })
@@ -360,7 +363,7 @@ impl PathVerifier for Verifier {
         let seconds = time
             .to_unix_checked()
             // All seconds through year 9999 are exactly representable.
-            .filter(|secs| *secs <= 253_402_300_799)
+            .filter(|secs| *secs <= crate::x509::Time::LAST_UTC_SECOND)
             .map(|secs| secs as f64)
             .ok_or_else(|| failed(PlatformOperation::DateRange))?;
         let leaf = peer.chain.leaf();
@@ -387,7 +390,7 @@ impl PathVerifier for Verifier {
             succeeded(PlatformOperation::SecTrustCreateWithCertificates, status)?;
             let trust = Owned::created(trust)
                 .ok_or_else(|| failed(PlatformOperation::SecTrustCreateWithCertificates))?;
-            let date = Owned::created(CFDateCreate(NULL, seconds - 978_307_200.0))
+            let date = Owned::created(CFDateCreate(NULL, seconds - CF_EPOCH_UNIX_SECONDS))
                 .ok_or_else(|| failed(PlatformOperation::CFDateCreate))?;
             succeeded(
                 PlatformOperation::SecTrustSetVerifyDate,

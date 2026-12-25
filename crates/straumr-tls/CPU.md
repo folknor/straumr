@@ -1,5 +1,20 @@
 # Runtime CPU dispatch and baseline target
 
+## RSA work limits
+
+Parsing and signature verification apply separate bounds. Sizes are in bits.
+
+| Boundary | Minimum modulus | Maximum modulus |
+|---|---:|---:|
+| Default RSA parser (`RsaPolicy::DEFAULT`) | 1024 | 16384 |
+| Insecure legacy parser (`RsaPolicy::LEGACY`) | 256 | 16384 |
+| Default TLS signature policy | 2048 | 8192 |
+| Standalone JOSE PS256 | 2048 | 16384 |
+
+Both parser presets cap the public exponent at 256 bits and private keys
+at eight primes. Raising the TLS minimum above 8192 disables RSA signatures.
+The ceiling bounds the cost of peer verification even for a key that parses.
+
 ## Dispatch
 
 Build distributable binaries with the baseline CPU. A global native target

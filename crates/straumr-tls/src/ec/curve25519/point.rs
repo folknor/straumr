@@ -440,9 +440,9 @@ mod tests {
 
     /// Regenerates the fixed-base table source
     /// (`src/ec/curve25519/base_table.rs`). Run with:
-    /// `cargo test --release gen_ed25519_base_table -- --ignored --nocapture`,
+    /// `brokkr test -p straumr-tls gen_ed25519_base_table -- --ignored --nocapture`,
     /// paste the emitted `static`s between the file's header comment and
-    /// EOF, and run `cargo fmt`. The non-ignored `base_table_matches_computed`
+    /// EOF, and run `brokkr fmt`. The non-ignored `base_table_matches_computed`
     /// test keeps the pasted constants honest on every test run.
     #[test]
     #[ignore = "table generator; emits Rust source on stdout"]

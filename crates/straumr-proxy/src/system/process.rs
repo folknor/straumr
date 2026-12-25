@@ -1,20 +1,43 @@
 //! The programs that Unix systems keep their settings behind.
 use crate::{
     Error, Result, SettingsHelper, SettingsProgramFailure as Failure,
-    aside::{Unanswered, Unread, aside, read_within},
-    tuning::{HELPER_OUTPUT, HELPER_POLL},
+    aside::{
+        Unanswered, aside,
+        bounded::{Unread, read_output, read_within},
+    },
+    tuning::helper,
 };
 use std::{
     io,
     process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
+    task::{Context, Wake, Waker},
     thread,
 };
 
 use straumr_http::Cutoff;
 use straumr_tls::Zeroizing;
 
-static READERS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::HELPER_READERS);
+static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
+
+impl SettingsHelper {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Gsettings => "gsettings",
+            Self::Nmcli => "nmcli",
+            #[cfg(test)]
+            Self::Test(program) => program,
+        }
+    }
+}
+
+/// A cutoff on the injected clock can expire while the thread is parked.
+struct Supervisor(thread::Thread);
+impl Wake for Supervisor {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
 
 /// A program that is ended and reaped with its owner, if it is not over by
 /// then. What of that fails nobody can do anything about.
@@ -117,8 +140,8 @@ fn supervise(
     // A grandchild can hold the pipe open past the kill. If the start of the
     // program took all the time, this does not begin.
     let until = end.clone();
-    let out = crate::aside::read_output(end, reading, move || {
-        read_within(stdout, HELPER_OUTPUT, &until)
+    let out = read_output(end, reading, move || {
+        read_within(stdout, helper::OUTPUT, &until)
     })
     .map_err(|why| unanswered(why, Failure::ReadOutput(None)))?
     .map_err(|why| match why {
@@ -126,12 +149,24 @@ fn supervise(
         Unread::TooLong => Failure::OutputLimit,
         Unread::Failed(error) => Failure::ReadOutput(Some(error)),
     })?;
+    // Child::wait needs exclusive access to the handle needed for kill.
+    // Signalling a numeric PID from another thread risks killing a reused PID
+    // after wait reaps the child. Keep both operations on this thread. Back
+    // off for a helper that closed stdout early, and wake on the caller's
+    // alarm even when the next exit check would come much later.
+    let mut alarm = end.alarm();
+    let wake = Waker::from(Arc::new(Supervisor(thread::current())));
+    let mut context = Context::from_waker(&wake);
+    let mut interval = helper::FIRST_POLL;
     loop {
         match child.0.try_wait() {
             Ok(Some(status)) => return Ok(Some((out, status))),
             // It can close its output and stay.
-            Ok(None) if !end.expired() => thread::sleep(HELPER_POLL.min(end.left())),
-            Ok(None) => return Err(Failure::Deadline),
+            Ok(None) if alarm.poll(&mut context).is_ready() => return Err(Failure::Deadline),
+            Ok(None) => {
+                thread::park_timeout(interval);
+                interval = (interval * 2).min(helper::MAX_POLL);
+            }
             Err(error) => return Err(Failure::Wait(error)),
         }
     }
@@ -189,6 +224,45 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    /// After stdout closes the helper can still succeed. Under a frozen
+    /// clock the supervisor must back off while watching for this exit.
+    #[test]
+    fn a_helper_can_exit_after_closing_output_with_the_clock_still() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use straumr_http::{Clock, Sleep};
+
+        struct Frozen {
+            at: std::time::Instant,
+            reads: AtomicUsize,
+        }
+        impl Clock for Frozen {
+            fn now(&self) -> std::time::Instant {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.at
+            }
+            fn sleep_until(&self, _: std::time::Instant) -> Sleep {
+                Box::pin(std::future::pending())
+            }
+        }
+        let clock = Arc::new(Frozen {
+            at: crate::tuning::monotonic_now(),
+            reads: AtomicUsize::new(0),
+        });
+        let end = Cutoff::after(Arc::<Frozen>::clone(&clock), Duration::from_secs(10));
+        let output = super::run(
+            SettingsHelper::Test("sh"),
+            &["-c", "printf done; exec >&-; exec sleep 1"],
+            &end,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.as_str(), "done");
+        // Include startup and both callers of the clock. The former fixed
+        // one-millisecond loop alone would usually read it a thousand times.
+        let reads = clock.reads.load(Ordering::SeqCst);
+        assert!(reads < 200, "{reads} clock reads");
     }
 
     /// The end of its output is not waited for, nor its own.

@@ -210,13 +210,7 @@ impl Server {
     /// its handshake on until it is closed, with a request in progress or as
     /// an upgraded session.
     pub fn serve(self) -> io::Result<usize> {
-        #[cfg(feature = "tokio")]
-        if self.app.needs_tokio_time {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "App::request_timeout requires the Tokio server",
-            ));
-        }
+        self.app.check_blocking()?;
         if self.places.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -1746,6 +1740,28 @@ mod tests {
         let server = Server::new(app).tcp(listener);
         server.shutdown_handle().shutdown();
         assert_eq!(server.serve().unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn request_deadline_is_rejected_before_reading() {
+        let mut app = App::default();
+        app.request_timeout(Duration::ZERO);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
+        let Err(error) = crate::web::serve_connection(
+            &socket,
+            &app,
+            Config::default(),
+            ContextInfo::default(),
+            crate::EventSink::default(),
+        ) else {
+            panic!("accepted a Tokio deadline");
+        };
+        assert_eq!(error.phase, crate::Phase::Setup);
+        assert_eq!(error.error.kind(), ErrorKind::InvalidInput);
     }
 
     fn lent() -> Arc<Lent> {

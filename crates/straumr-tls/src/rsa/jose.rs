@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 const PS256: PssSpec<Mgf1Scheme<Sha256>> = PssSpec::new(PssSalt::Digest);
 
 /// The keys for it, on both sides: RFC 7518 §3.5 demands 2048 bits.
+// Standalone JOSE uses the parser ceiling. TLS bounds peer verification
+// separately through SignaturePolicy, which does not govern token keys.
 const POLICY: RsaPolicy = RsaPolicy {
     min_bits: 2048,
     ..RsaPolicy::DEFAULT

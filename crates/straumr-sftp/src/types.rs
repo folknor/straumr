@@ -80,7 +80,7 @@ pub struct TransferLimits {
 /// assert!(options.clock.is_none());
 /// assert_eq!(options.connect_timeout.get(), Duration::from_secs(30));
 /// assert_eq!(options.idle_timeout.get(), Duration::from_secs(60));
-/// assert_eq!(options.shutdown_timeout.get(), Duration::from_secs(60));
+/// assert_eq!(options.shutdown_timeout.get(), Duration::from_secs(5));
 /// assert_eq!(options.last_words_timeout.get(), Duration::from_secs(2));
 /// assert_eq!(options.chunk_size.get(), 32_768);
 /// assert_eq!(options.window.get(), 64);
@@ -120,7 +120,7 @@ pub struct SessionOptions {
     /// Defaults to 60 seconds.
     pub idle_timeout: SessionTimeout,
     /// Time allowed to flush output and wait for the peer during close.
-    /// Defaults to 60 seconds.
+    /// Defaults to 5 seconds.
     pub shutdown_timeout: SessionTimeout,
     /// Time allowed to collect process status and stderr after a pipe closes. Of
     /// stderr that went to a file of yours there is nothing to collect.
@@ -164,7 +164,7 @@ impl Default for SessionOptions {
             clock: None,
             connect_timeout: SessionTimeout(Duration::from_secs(30)),
             idle_timeout: SessionTimeout(Duration::from_secs(60)),
-            shutdown_timeout: SessionTimeout(Duration::from_secs(60)),
+            shutdown_timeout: SessionTimeout(Duration::from_secs(5)),
             last_words_timeout: SessionTimeout(Duration::from_secs(2)),
             chunk_size: ChunkSize::new(DEFAULT_CHUNK).unwrap(),
             window: TransferWindow::new(DEFAULT_WINDOW).unwrap(),

@@ -197,7 +197,7 @@ impl ClientConfigBuilder {
             Backend::Platform(verifier) => self
                 .roots(RootCertStore::new())
                 .delegate(PlatformVerifier::System(Arc::clone(verifier))),
-            Backend::BuiltIn { roots, .. } => self.verify_certificates(true).roots(roots.clone()),
+            Backend::BuiltIn { roots, .. } => self.restore_verification().roots(roots.clone()),
         }
     }
 }

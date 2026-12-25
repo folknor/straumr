@@ -3,7 +3,7 @@ use core::fmt;
 
 use crate::{
     AcceptKey, ConfigError, Connection, Keepalive, Limits, WsError, accept_key,
-    grammar::{self, Subprotocol, check_extra, is_target},
+    grammar::{self, Subprotocol, check_extra},
     keys::{Entropy, encode_base64, opening_nonce},
 };
 
@@ -281,23 +281,21 @@ impl ClientHandshake {
         if grammar::HostPort::parse(host.as_bytes()).is_none() {
             return Err(ConfigError::InvalidHost);
         }
-        if !is_target(path) {
-            return Err(ConfigError::InvalidTarget);
-        }
-        let mut size = 0;
-        self.emit_request(host, path, key, |bytes| {
-            if bytes.len() > crate::ServerHandshake::MAX_HEAD - size {
-                return Err(ConfigError::RequestTooLarge);
+        struct Size(usize);
+        impl straumr_http_core::Output for Size {
+            fn put(&mut self, bytes: &[u8]) {
+                self.0 = self.0.saturating_add(bytes.len());
             }
-            size += bytes.len();
-            Ok(())
-        })?;
+        }
+
+        let mut size = Size(0);
+        self.emit_request(host, path, key, &mut size)?;
+        if size.0 > crate::ServerHandshake::MAX_HEAD {
+            return Err(ConfigError::RequestTooLarge);
+        }
         // budget: max_head: size checked before copying any credentials
-        out.reserve_exact(size);
-        self.emit_request(host, path, key, |bytes| {
-            out.extend_from_slice(bytes);
-            Ok(())
-        })
+        out.reserve_exact(size.0);
+        self.emit_request(host, path, key, out)
     }
 
     fn emit_request(
@@ -305,53 +303,36 @@ impl ClientHandshake {
         host: &str,
         path: &str,
         key: &[u8],
-        mut append: impl FnMut(&[u8]) -> Result<(), ConfigError>,
+        out: &mut impl straumr_http_core::Output,
     ) -> Result<(), ConfigError> {
-        append(b"GET ")?;
-        append(path.as_bytes())?;
-        append(b" HTTP/1.1\r\nhost: ")?;
-        append(host.as_bytes())?;
+        use straumr_http_core::wire::{upgrade_field, upgrade_get, upgrade_tokens};
+
+        upgrade_get(out, path).map_err(|_| ConfigError::InvalidTarget)?;
         for (name, value) in [
-            (fields::UPGRADE, fields::WEBSOCKET),
-            (fields::CONNECTION, fields::UPGRADE),
+            ("host", host.as_bytes()),
+            (fields::UPGRADE, fields::WEBSOCKET.as_bytes()),
+            (fields::CONNECTION, fields::UPGRADE.as_bytes()),
+            (fields::KEY_FIELD, key),
+            (fields::VERSION_FIELD, fields::VERSION.as_bytes()),
         ] {
-            append(b"\r\n")?;
-            append(name.as_bytes())?;
-            append(b": ")?;
-            append(value.as_bytes())?;
+            upgrade_field(out, name, value).map_err(|_| ConfigError::InvalidExtraHeader)?;
         }
-        append(b"\r\n")?;
-        append(fields::KEY_FIELD.as_bytes())?;
-        append(b": ")?;
-        append(key)?;
-        append(b"\r\n")?;
-        append(fields::VERSION_FIELD.as_bytes())?;
-        append(b": ")?;
-        append(fields::VERSION.as_bytes())?;
-        append(b"\r\n")?;
         if let Some(origin) = &self.origin {
-            append(b"origin: ")?;
-            append(origin.0.as_bytes())?;
-            append(b"\r\n")?;
+            upgrade_field(out, "origin", origin.0.as_bytes())
+                .map_err(|_| ConfigError::InvalidExtraHeader)?;
         }
         if !self.protocols.is_empty() {
-            append(fields::PROTOCOL_FIELD.as_bytes())?;
-            append(b": ")?;
-            for (i, p) in self.protocols.iter().enumerate() {
-                if i > 0 {
-                    append(b", ")?;
-                }
-                append(p.as_str().as_bytes())?;
+            let mut tokens = [""; crate::ServerHandshake::MAX_PROTOCOLS];
+            for (slot, protocol) in tokens.iter_mut().zip(&self.protocols) {
+                *slot = protocol.as_str();
             }
-            append(b"\r\n")?;
+            upgrade_tokens(out, fields::PROTOCOL_FIELD, &tokens[..self.protocols.len()])
+                .map_err(|_| ConfigError::InvalidProtocol)?;
         }
         for ExtraHeader { name, value } in &self.headers {
-            append(name.as_bytes())?;
-            append(b": ")?;
-            append(value)?;
-            append(b"\r\n")?;
+            upgrade_field(out, name, value).map_err(|_| ConfigError::InvalidExtraHeader)?;
         }
-        append(b"\r\n")?;
+        out.put(b"\r\n");
         Ok(())
     }
 

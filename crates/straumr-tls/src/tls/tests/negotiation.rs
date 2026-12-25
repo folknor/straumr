@@ -55,7 +55,7 @@ fn tls13_server_honours_cipher_suites_preference() {
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
     drop(client.drive());
-    let ch = client.pop().unwrap();
+    let ch = client.pop();
     assert_eq!(
         server.feed(&ch),
         Err(Error::NothingInCommon(Negotiated::CipherSuite))
@@ -88,12 +88,12 @@ fn a_hello_has_room_for_every_accepted_alpn_list() {
         let build = |protocols: Vec<Vec<u8>>| {
             ClientConfig::builder(ClientPolicy::public().versions(versions))
                 .server_name(name.as_str())
-                .verify_certificates(false)
+                .dangerously_accept_invalid_certificates()
                 .alpn(protocols)
                 .build()
         };
         let config = build(full.clone()).unwrap();
-        let hello = Connection::client(&config).unwrap().pop().unwrap();
+        let hello = Connection::client(&config).unwrap().pop();
         assert!(hello.len() > most);
         let mut over = full.clone();
         over.last_mut().unwrap().push(b'a');
@@ -151,12 +151,12 @@ fn handshake_info_waits_for_the_end() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&tls13_server_cfg());
     assert_eq!(client.handshake_info(), None);
-    server.feed(&client.pop().unwrap()).unwrap();
+    server.feed(&client.pop()).unwrap();
     assert!(server.negotiated_group().is_some());
     assert_eq!(server.handshake_info(), None);
-    client.feed(&server.pop().unwrap()).unwrap();
+    client.feed(&server.pop()).unwrap();
     assert!(client.handshake_info().is_some());
-    server.feed(&client.pop().unwrap()).unwrap();
+    server.feed(&client.pop()).unwrap();
     assert!(server.handshake_info().is_some());
 }
 
@@ -179,8 +179,7 @@ fn offered(record: &[u8]) -> (Vec<NamedGroup>, Option<Vec<NamedGroup>>) {
 #[test]
 fn default_hellos_have_exactly_these_groups_and_shares() {
     use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
-    let first =
-        |config: &ClientConfig| offered(&Connection::client(config).unwrap().pop().unwrap());
+    let first = |config: &ClientConfig| offered(&Connection::client(config).unwrap().pop());
     let all = alloc::vec![X25519MlKem768, Secp384r1, X25519, Secp256r1];
     let shares = Some(alloc::vec![X25519MlKem768, Secp384r1]);
     assert_eq!(first(&tls13_client_cfg()), (all.clone(), shares.clone()));
@@ -240,7 +239,7 @@ fn key_exchange_groups_restricts_the_client_offer() {
         (&[Secp256r1], &[Secp256r1]),
     ] {
         let mut client = Connection::client(&offering(groups).build().unwrap()).unwrap();
-        let hello = client.pop().unwrap();
+        let hello = client.pop();
         assert_eq!(offered(&hello), (groups.to_vec(), Some(shares.to_vec())));
     }
     assert_eq!(
@@ -282,7 +281,7 @@ fn cipher_suite_restriction_with_no_match_fails_closed() {
     let client_cfg = |max: ProtocolVersion, suites: &[SupportedCipherSuite]| {
         ClientConfig::builder(ClientPolicy::public())
             .policy(|p| p.between(max, max))
-            .verify_certificates(false)
+            .dangerously_accept_invalid_certificates()
             .server_name("example.test")
             .policy(|p| p.cipher_suites(suites))
             .build()
@@ -339,7 +338,7 @@ fn cipher_suite_restriction_with_no_match_fails_closed() {
     // Unset (None) keeps meaning "offer the defaults".
     let cfg = ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .server_name("example.test")
         .build()
         .unwrap();

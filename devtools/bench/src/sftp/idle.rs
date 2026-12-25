@@ -36,6 +36,9 @@ const WORKER: &str = "sftp-process";
 
 /// Runs `sftp-idle`.
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    if !cfg!(target_os = "linux") {
+        return Err("sftp-idle requires Linux thread counters in /proc".to_owned());
+    }
     let case = args.choice("case", &["idle", "stop-to-join"])?;
     // The installed OpenSSH sftp-server, found where the repository's own
     // tests find it, unless the bench names one.
@@ -150,8 +153,9 @@ fn stop_to_join(
     let address = listener.local_addr().map_err(|e| e.to_string())?;
     // Each descendant inherits only stderr from the session. Closing the
     // control sockets releases all holders even on failure or instrument exit.
+    let shell = straumr_test_support::require_path("sh");
     let command = || {
-        let mut command = Command::new("sh");
+        let mut command = Command::new(&shell);
         command
             .arg("-c")
             .arg(

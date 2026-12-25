@@ -24,7 +24,20 @@
 //! below the looser layer it backs up, and keep a real handshake well inside
 //! all of them.
 
-use crate::tls::codec::{MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
+/// Content type, legacy version and fragment length.
+pub(crate) const RECORD_HEADER_LEN: usize = 5;
+
+/// Maximum plaintext fragment length: `2^14` (RFC 5246 §6.2.1 / RFC 8446
+/// §5.1). A sender whose message is longer - a certificate chain of several
+/// post-quantum certificates easily is - MUST split it across records; the
+/// record layer never carries more plaintext than this in one record.
+pub(crate) const MAX_PLAINTEXT_FRAGMENT: usize = 1 << 14;
+
+/// Maximum ciphertext fragment length (`2^14 + 256`, the TLS 1.3
+/// ciphertext cap, RFC 8446 §5.2). Also the bound applied to TLS 1.2 AEAD
+/// records: their expansion is at most 24 bytes (RFC 5288 §3), so the
+/// tighter cap costs nothing and rejects garbage sooner.
+pub(crate) const MAX_FRAGMENT: usize = MAX_PLAINTEXT_FRAGMENT + 256;
 
 /// Received transport bytes a driver allows without any application data
 /// coming out of them. Tickets and key updates cost the peer little and give
@@ -111,6 +124,9 @@ pub(crate) const MAX_CLIENT_HELLO_WIRE: usize = MAX_CLIENT_HELLO * (1 + RECORD_H
 /// 8 KiB is ample and keeps CH2 well inside the wire limits.
 pub(crate) const MAX_HRR_COOKIE_LEN: usize = 8 * 1024;
 
+/// Leave room for the retry cookie and the other ClientHello extensions.
+pub(crate) const MAX_ALPN_BYTES: usize = u16::MAX as usize - MAX_HRR_COOKIE_LEN - 8 * 1024;
+
 /// Upper bound on the number of extensions accepted in a single handshake
 /// message. Real hellos carry well under 30 even with GREASE + ECH
 /// extensions. The cap keeps the codec's linear duplicate scan from being
@@ -184,3 +200,54 @@ const _: () = assert!(MAX_HRR_COOKIE_LEN < u16::MAX as usize);
 const _: () = assert!(
     REJECTED_EARLY_DATA_BUDGET > 16384 + 16384_usize.div_ceil(63) * (RECORD_HEADER_LEN + 1 + 16)
 );
+
+#[test]
+fn published_limits_match_the_engines() {
+    use alloc::format;
+
+    let readme = include_str!("../../README.md");
+    assert_eq!(MAX_QUIET_BYTES % (1024 * 1024), 0);
+    let quiet = MAX_QUIET_BYTES / (1024 * 1024);
+    assert!(readme.contains(&format!("{quiet} MiB without")));
+
+    let handbook = include_str!("../../HANDSHAKE.md");
+    for (bytes, suffix) in [
+        (SIGNER_LISTEN_BYTES, ", since"),
+        (REJECTED_EARLY_DATA_BUDGET, ", record headers"),
+        (MAX_CLIENT_HELLO, " ClientHello"),
+        (MAX_HANDSHAKE_REASSEMBLY, " and a chain"),
+    ] {
+        assert_eq!(bytes % 1024, 0);
+        assert!(handbook.contains(&format!("{} KiB{suffix}", bytes / 1024)));
+    }
+    let certificates = crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
+    assert!(handbook.contains(&format!("{certificates} certificates")));
+    assert!(handbook.contains(&format!("{MAX_EMPTY_RECORDS} consecutive empty")));
+    let events = MAX_QUIET_MESSAGES;
+    assert!(handbook.contains(&format!("{},{:03}-event", events / 1000, events % 1000)));
+    assert!(handbook.contains(&format!("{MAX_CONSECUTIVE_KEY_UPDATES} key")));
+
+    let connection = include_str!("connection/mod.rs");
+    let errors = include_str!("error.rs");
+    let output = format!("{} MiB", MAX_PENDING_OUTPUT / (1024 * 1024));
+    let plaintext = format!("{} MiB", MAX_PENDING_PLAINTEXT / (1024 * 1024));
+    assert_eq!(MAX_PENDING_OUTPUT % (1024 * 1024), 0);
+    assert_eq!(MAX_PENDING_PLAINTEXT % (1024 * 1024), 0);
+    assert!(handbook.contains(&format!("queue past {output}")));
+    assert!(handbook.contains(&format!("{plaintext} of plaintext")));
+    assert!(errors.contains(&format!("plaintext past {plaintext}")));
+    assert!(errors.contains(&format!("queue past {output}")));
+    assert!(connection.contains(&format!("queue past {output}")));
+    assert!(connection.contains(&format!("{} updates", MAX_CONSECUTIVE_KEY_UPDATES + 1)));
+    let hello = MAX_CLIENT_HELLO / 1024;
+    assert!(include_str!("peek.rs").contains(&format!("{hello} KiB limit")));
+    let identity = include_str!("identity.rs");
+    assert!(identity.contains(&format!("{certificates} certificates")));
+    assert!(identity.contains(&format!("{} KiB", MAX_HANDSHAKE_REASSEMBLY / 1024)));
+    for source in [
+        include_str!("config.rs"),
+        include_str!("codec/extension.rs"),
+    ] {
+        assert!(source.contains(&format!("{MAX_ALPN_BYTES} bytes")));
+    }
+}

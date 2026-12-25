@@ -163,6 +163,17 @@ impl Dialer {
         self
     }
 
+    /// Validate the configured connector before dialing any target. A dialer
+    /// used only for cleartext can skip this even with unusable TLS settings.
+    /// A TLS factory is not run: there is no server name to run it for yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connector's configuration error, including TLS setup failures.
+    pub fn check(&self) -> Result<(), DialError> {
+        self.connector.check().map_err(DialError::from)
+    }
+
     /// Opens streams through `connector`, such as the `HttpConnector` of
     /// `straumr-proxy`, which finds the proxy and tunnels through it. TLS is
     /// the connector's then, and so is the trust. Replaces

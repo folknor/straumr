@@ -138,9 +138,9 @@ controls proxy variables and desktop selection (`XDG_CURRENT_DESKTOP`,
 `XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `HOME`), not helper process environments;
 use `ResolverBuilder::settings_reader` to replace helper reads.
 
-A missing helper or non-zero exit counts as nothing to read (except for `nmcli`
-during WPAD lease discovery; see [WPAD](#wpad)). An unknown proxy mode in
-GNOME, MATE, KDE, or NetworkManager fails every target with
+A missing helper or non-zero exit counts as nothing to read, with exceptions
+for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery.
+An unknown proxy mode in GNOME, MATE, KDE, or NetworkManager fails every target with
 `Error::InvalidSystemSettings` rather than going direct.
 
 ### Windows (Internet Options)
@@ -264,6 +264,9 @@ for every target: settings of two sources are never combined.
     set), variables beginning with `HTTP_` are unavailable to mode `4`.
 - **NetworkManager** (`nmcli` across every active connection, so VPNs are
   checked):
+  - If a profile disappears between calls (exit code 10), discovery retries
+    once from a fresh active list within the same deadline. A second such
+    failure counts as no settings.
   - Supplies automatic proxy settings when `proxy.method` is `auto` (`none`,
     `--`, and empty are ignored). Its `browser-only` setting is not checked and
     does not affect this client.

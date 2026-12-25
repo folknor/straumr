@@ -393,7 +393,7 @@ impl<S> TlsStream<S> {
     fn drain_wire<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             self.output.check()?;
-            self.restock()?;
+            self.restock();
             if !self.wire.drained() {
                 match ready!(W::write(&mut self.io, cx, self.wire.pending())) {
                     Ok(0) => {
@@ -503,7 +503,7 @@ impl<S> TlsStream<S> {
     // behind whatever part of an earlier record is still unsent.
     fn send_last_alert<W: Wire<S>>(&mut self, cx: &mut Context<'_>) {
         let interrupted = |e: &io::Error| e.kind() == ErrorKind::Interrupted;
-        drop(self.wire.refill(&mut self.conn));
+        self.wire.refill(&mut self.conn);
         if self.wire.drained() && !self.flush_owed {
             return;
         }

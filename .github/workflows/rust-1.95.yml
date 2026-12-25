@@ -85,8 +85,9 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         # The image's own OpenSSL is 3.0, too old for some of the TLS tests. Its
-        # Homebrew is not in PATH, and only this one formula goes there. The last
-        # lines are the loopback addresses that some tests listen on.
+        # Homebrew is not in PATH, and only this one formula goes there. That every
+        # peer is there is for host_peers_are_installed to say, in the workspace
+        # tests. The last line is the loopback addresses that some tests listen on.
         run: |
           mkdir -p linux-logs
           {
@@ -95,9 +96,6 @@ jobs:
             openssl_bin="$("$brew" --prefix openssl@4)/bin"
             printf '%s\n' "$openssl_bin" >> "$GITHUB_PATH"
             export PATH="$openssl_bin:$PATH"
-            command -v openssl curl node gzip zstd ssh ssh-keygen
-            test -x /usr/sbin/sshd
-            test -x /usr/lib/openssh/sftp-server
             openssl version
             node --version
             curl --version

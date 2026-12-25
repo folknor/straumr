@@ -376,7 +376,9 @@ macro_rules! shared_methods {
 
         /// Wait until the server has answered everything, then close the
         /// connection and let the process end. If it does not within
-        /// `SessionOptions::shutdown_timeout` it is killed.
+        /// `SessionOptions::shutdown_timeout` it is killed. Expiry alone counts as success
+        /// because all requests have already been answered. The event
+        /// `SftpShutdownTimedOut` of straumr-diagnostics tells of it.
         ///
         /// Nobody can ask for dropped changes after this. If any of those that
         /// [`Sftp::take_dropped_changes`] would give was not made, or may not

@@ -49,6 +49,14 @@ Duplicates across sources are added once. Unparseable or unsupported entries
 `add_native_roots_reporting()`. An unreadable path named explicitly by
 `SSL_CERT_FILE` or `SSL_CERT_DIR` aborts loading.
 
+An explicitly selected directory with no hash names adds one
+`SkipReason::NoHashedFiles` entry to the native roots report, even when a
+separate bundle loads successfully.
+
+A load that skipped anything also reports how much to `straumr-diagnostics` (if enabled),
+with `TlsInstalledRootsSkipped`, whichever function it was. What was skipped and why is
+in the report that `add_native_roots_reporting()` and `add_native_roots_from()` return.
+
 Bundles must be regular files of at most 16 MiB. Each hashed file must be
 a regular file of at most 1 MiB. An empty variable restores the defaults of its
 source. A nonempty directory list containing only separators selects no
@@ -125,6 +133,14 @@ pin of a leaf whose issuer has another name. On every platform it refuses a root
   into SNI. `dangerously_accept_invalid_certificates()` disables peer
   verification altogether (the policy still checks the leaf key and handshake
   signature). `ClientPolicy::private()` forbids both opt-outs.
+
+### Key logs
+
+A `key_log` on a configuration hands out the secrets of its connections, and whoever has
+them can read the traffic. It weakens no check, so nothing else shows that one was
+left in. `logs_keys()` on `ClientConfig` and `ServerConfig` says whether there is one, and
+every `build()` with one reports `TlsKeyLogEnabled` to `straumr-diagnostics`, with the side
+(`TlsRole`) that the configuration is for.
 
 ## Features across crates and builds without defaults
 
@@ -340,8 +356,8 @@ still share the signature budget with path validation.
 
 Chrome and Firefox stop accepting certificate authorities with P-256 keys in
 public chains on 2027-03-15. `tls::IssuerPolicy` enforces this rule for every
-chain (including private roots and client certificates). It defaults to
-`IssuerPolicy::accept_p256()` in `0.0.1` and will change in a future release.
+chain (including private roots and client certificates). The default is
+`IssuerPolicy::accept_p256()`. The project owner decides when to change it.
 
 ```rust
 use straumr_tls::tls::{ClientPolicy, IssuerPolicy};

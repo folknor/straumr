@@ -81,7 +81,7 @@ fn suspended(identity: Identity, at_server: bool) -> (Connection, Connection) {
         return (server, client);
     }
     assert!(matches!(server.drive(), Ok(Step::WantWrite)));
-    client.feed(&server.pop().unwrap()).unwrap();
+    client.feed(&server.pop()).unwrap();
     (client, server)
 }
 
@@ -116,7 +116,7 @@ fn greeted_logged(
     }
     let mut server = Connection::server(&server.build().unwrap());
     let mut client = Connection::client(&client.build().unwrap()).unwrap();
-    server.feed(&client.pop().unwrap()).unwrap();
+    server.feed(&client.pop()).unwrap();
     (client, server)
 }
 
@@ -152,7 +152,7 @@ fn is_an_alert_alone(output: &[u8]) {
 fn told_internal_error(conn: &mut Connection, peer: &mut Connection, at_server: bool) {
     assert!(conn.signature_request().is_none());
     assert!(matches!(conn.drive(), Ok(Step::WantWrite)));
-    let output = conn.pop().unwrap();
+    let output = conn.pop();
     if !at_server {
         is_an_alert_alone(&output);
     }
@@ -160,10 +160,10 @@ fn told_internal_error(conn: &mut Connection, peer: &mut Connection, at_server: 
     assert_eq!(error, Error::AlertReceived(AlertDescription::InternalError));
     assert!(!peer.is_handshake_complete() && !conn.is_handshake_complete());
     // Once, and nothing revives it.
-    assert!(conn.drive().is_err() && conn.pop().unwrap().is_empty());
+    assert!(conn.drive().is_err() && conn.pop().is_empty());
     let late = conn.provide_signature(vec![0; 64]);
     assert_eq!(late, Err(Error::InappropriateState));
-    assert!(conn.pop().unwrap().is_empty());
+    assert!(conn.pop().is_empty());
 }
 
 /// Whatever a signer says is no event of this connection.
@@ -208,7 +208,7 @@ fn sealed_output_before_signing_already_names_the_suite() {
     let suite = server
         .negotiated_cipher_suite()
         .expect("ServerHello queued");
-    client.feed(&server.pop().unwrap()).unwrap();
+    client.feed(&server.pop()).unwrap();
     assert_eq!(client.negotiated_cipher_suite(), Some(suite));
     assert!(server.handshake_info().is_none());
     let signature = key().sign::<Sha384>(&request.message).unwrap();
@@ -241,8 +241,8 @@ fn a_manual_signature_can_be_given_after_drive_has_asked() {
         let stray = conn.provide_signature(vec![0; 64]);
         assert_eq!(stray, Err(Error::InappropriateState));
         conn.send(b"still here").unwrap();
-        peer.feed(&conn.pop().unwrap()).unwrap();
-        assert_eq!(peer.recv().unwrap(), b"still here");
+        peer.feed(&conn.pop()).unwrap();
+        assert_eq!(peer.recv(), b"still here");
     }
 }
 
@@ -258,8 +258,7 @@ fn a_client_shows_its_certificate_only_with_a_signature() {
         ),
         (
             |conn| {
-                conn.abort_with_alert(AlertDescription::HandshakeFailure)
-                    .unwrap();
+                conn.abort_with_alert(AlertDescription::HandshakeFailure);
             },
             AlertDescription::HandshakeFailure,
         ),
@@ -269,12 +268,12 @@ fn a_client_shows_its_certificate_only_with_a_signature() {
         for drained in [true, false] {
             let (mut conn, mut peer) = suspended(manual(), false);
             if drained {
-                let early = conn.pop().unwrap();
+                let early = conn.pop();
                 assert_eq!(early, [20, 3, 3, 0, 1, 1]);
                 peer.feed(&early).unwrap();
             }
             end(&mut conn);
-            let output = conn.pop().unwrap();
+            let output = conn.pop();
             is_an_alert_alone(&output);
             let error = peer.feed(&output).unwrap_err();
             assert_eq!(error, Error::AlertReceived(alert));
@@ -290,7 +289,7 @@ fn a_server_that_gives_up_withdraws_the_request() {
         let (identity, asked) = device(Does::Waits);
         let (mut client, mut server) = greeted(identity, false);
         if !at_once {
-            client.feed(&server.pop().unwrap()).unwrap();
+            client.feed(&server.pop()).unwrap();
             assert!(matches!(client.drive(), Ok(Step::WantSigner(None))));
         }
         let alert = if closes {
@@ -298,17 +297,14 @@ fn a_server_that_gives_up_withdraws_the_request() {
             AlertDescription::CloseNotify
         } else {
             let alert = AlertDescription::HandshakeFailure;
-            server.abort_with_alert(alert).unwrap();
+            server.abort_with_alert(alert);
             alert
         };
-        let error = client.feed(&server.pop().unwrap()).unwrap_err();
+        let error = client.feed(&server.pop()).unwrap_err();
         assert_eq!(error, Error::AlertReceived(alert));
         assert!(client.signature_request().is_none());
         assert_eq!(asked.load(Ordering::Relaxed), usize::from(!at_once));
-        assert!(matches!(
-            client.pop().unwrap()[..],
-            [] | [20, 3, 3, 0, 1, 1]
-        ));
+        assert!(matches!(client.pop()[..], [] | [20, 3, 3, 0, 1, 1]));
         assert!(client.drive().is_err() && !client.is_handshake_complete());
     }
 }
@@ -324,12 +320,12 @@ fn a_goodbye_withdraws_the_request() {
         }
         conn.close().unwrap();
         assert!(conn.signature_request().is_none());
-        conn.pop().unwrap();
+        conn.pop();
         assert!(matches!(conn.drive(), Ok(Step::WantRead)));
         assert_eq!(asked.load(Ordering::Relaxed), usize::from(started));
         let late = conn.provide_signature(vec![0; 64]);
         assert_eq!(late, Err(Error::InappropriateState));
-        assert!(conn.pop().unwrap().is_empty());
+        assert!(conn.pop().is_empty());
     }
 }
 
@@ -372,7 +368,7 @@ fn a_wrong_signature_stays_here() {
 #[test]
 fn a_client_that_waits_for_a_signature_has_no_key_schedule() {
     let (mut client, mut server) = greeted(manual(), false);
-    let flight = server.pop().unwrap();
+    let flight = server.pop();
     let (most, last) = flight.split_at(flight.len() - 1);
     let holds = |client: &Connection| client.session.live().unwrap().holds_key_schedule();
     client.feed(most).unwrap();
@@ -428,8 +424,7 @@ fn an_operation_that_panics_on_drop_revives_nothing() {
         let ends: [fn(&mut Connection); 3] = [
             |conn| conn.close().unwrap(),
             |conn| {
-                conn.abort_with_alert(AlertDescription::InternalError)
-                    .unwrap();
+                conn.abort_with_alert(AlertDescription::InternalError);
             },
             Connection::forget,
         ];

@@ -190,18 +190,33 @@ enum State {
 /// An ephemeral key for every group we can be asked for, since a client learns the group
 /// only when it needs the key.
 struct Ephemerals {
-    x25519: X25519PrivateKey,
-    p256: BoxedEcdhPrivateKey,
-    p384: BoxedEcdhPrivateKey,
+    x25519: Option<X25519PrivateKey>,
+    p256: Option<BoxedEcdhPrivateKey>,
+    p384: Option<BoxedEcdhPrivateKey>,
 }
 
 impl Ephemerals {
-    fn try_generate<R: RngCore + crate::rng::CryptoRng>(rng: &mut R) -> Result<Box<Self>, Error> {
+    fn try_generate<R: RngCore + crate::rng::CryptoRng>(
+        rng: &mut R,
+        groups: &[NamedGroup],
+    ) -> Result<Box<Self>, Error> {
         let nist = |curve, rng: &mut R| BoxedEcdhPrivateKey::try_generate(curve, rng);
         Ok(Box::new(Self {
-            x25519: X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?,
-            p256: nist(CurveId::P256, rng).map_err(Error::Entropy)?,
-            p384: nist(CurveId::P384, rng).map_err(Error::Entropy)?,
+            x25519: groups
+                .contains(&NamedGroup::X25519)
+                .then(|| X25519PrivateKey::try_generate(rng))
+                .transpose()
+                .map_err(Error::Entropy)?,
+            p256: groups
+                .contains(&NamedGroup::SECP256R1)
+                .then(|| nist(CurveId::P256, rng))
+                .transpose()
+                .map_err(Error::Entropy)?,
+            p384: groups
+                .contains(&NamedGroup::SECP384R1)
+                .then(|| nist(CurveId::P384, rng))
+                .transpose()
+                .map_err(Error::Entropy)?,
         }))
     }
 }
@@ -324,7 +339,7 @@ impl ClientConnection12 {
         suites: &[CipherSuite],
         groups: &[NamedGroup],
     ) -> Result<Self, Error> {
-        let ephemerals = Ephemerals::try_generate(rng)?;
+        let ephemerals = Ephemerals::try_generate(rng, groups)?;
         let mut random: Random = [0u8; 32];
         rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
 
@@ -441,7 +456,7 @@ impl ClientConnection12 {
                 None => Vec::new(),
             };
 
-        let ephemerals = Ephemerals::try_generate(rng)?;
+        let ephemerals = Ephemerals::try_generate(rng, &groups)?;
 
         let mut conn = ClientConnection12 {
             signing_seed,
@@ -702,6 +717,10 @@ impl ClientConnection12 {
                     ..
                 })
         )
+    }
+
+    pub(crate) fn queued_close_notify(&self) -> bool {
+        self.rec.sent_close_notify()
     }
 
     /// True once the peer's close_notify alert has been processed.
@@ -1357,30 +1376,27 @@ impl ClientConnection12 {
                 let peer: [u8; 32] = peer_point.try_into().map_err(|_| Error::Decode)?;
                 let peer = X25519PublicKey::from_bytes(peer);
                 // RFC 8446 §7.4.2 / RFC 7748 §6.1: small-order peer rejection.
-                let ss = own
-                    .x25519
+                let key = own.x25519.as_ref().ok_or(Error::InappropriateState)?;
+                let ss = key
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
-                Ok((
-                    ss.to_vec().into(),
-                    own.x25519.public_key().as_bytes().to_vec(),
-                ))
+                Ok((ss.to_vec().into(), key.public_key().as_bytes().to_vec()))
             }
             NamedGroup::SECP256R1 => {
                 let peer = peer_uncompressed_point(CurveId::P256, peer_point)?;
-                let ss = own
-                    .p256
+                let key = own.p256.as_ref().ok_or(Error::InappropriateState)?;
+                let ss = key
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
-                Ok((ss, own.p256.public_key().to_sec1()))
+                Ok((ss, key.public_key().to_sec1()))
             }
             NamedGroup::SECP384R1 => {
                 let peer = peer_uncompressed_point(CurveId::P384, peer_point)?;
-                let ss = own
-                    .p384
+                let key = own.p384.as_ref().ok_or(Error::InappropriateState)?;
+                let ss = key
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
-                Ok((ss, own.p384.public_key().to_sec1()))
+                Ok((ss, key.public_key().to_sec1()))
             }
             _ => Err(Error::HandshakeFailure),
         }
@@ -1394,6 +1410,13 @@ mod tests {
     use crate::rng::HmacDrbg;
     use crate::tls::conn::{host, loopback};
     use crate::tls::refusal::expect::*;
+
+    #[test]
+    fn generates_only_offered_ephemerals() {
+        let mut rng = HmacDrbg::<Sha256>::fixed(b"groups", b"nonce", &[]);
+        let keys = Ephemerals::try_generate(&mut rng, &[NamedGroup::SECP384R1]).unwrap();
+        assert!(keys.x25519.is_none() && keys.p256.is_none() && keys.p384.is_some());
+    }
 
     /// Settles a hello on `c` as its ServerHello would, without one.
     fn test_hello(c: &mut ClientConnection12) -> SuiteParams {

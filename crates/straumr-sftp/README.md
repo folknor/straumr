@@ -46,8 +46,9 @@ fn exchange() -> Result<()> {
 ## Connecting and authentication
 
 By default, `SshConfig` runs `ssh` isolated: it reads no SSH configuration file,
-passes a small fixed environment, refuses unknown host keys, and never prompts
-the terminal. Use `SshConfig::validate` to resolve paths and build a reusable
+passes `ssh` only the variables listed under `SshConfigFile::Isolated`, refuses
+unknown host keys, and never prompts the terminal. `SshConfig::inherit_env` adds
+a variable to those. Use `SshConfig::validate` to resolve paths and build a reusable
 command template for `connect_validated`.
 
 Authentication modes (`Auth`):

@@ -26,13 +26,12 @@ pub fn write_refusal(
     straumr_http_core::status::write_refusal_head(out, status);
     // A second Connection field adds upgrade to the existing close option.
     for (name, value) in crate::fields::refusal_fields(status) {
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(b"\r\n");
+        straumr_http_core::wire::upgrade_field(out, name, value.as_bytes())
+            .expect("fixed refusal field");
     }
     if let Some(secs) = retry_after_seconds {
-        out.extend_from_slice(std::format!("retry-after: {secs}\r\n").as_bytes());
+        straumr_http_core::wire::upgrade_field(out, "retry-after", secs.to_string().as_bytes())
+            .expect("decimal retry delay");
     }
     out.extend_from_slice(b"\r\n");
 }

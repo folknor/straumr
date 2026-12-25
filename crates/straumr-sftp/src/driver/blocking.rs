@@ -577,7 +577,7 @@ impl Pipes {
         }
     }
 
-    fn close(&mut self, session: &mut Session, deadline: Deadline) -> Result<()> {
+    fn close(&mut self, session: &mut Session, deadline: Deadline) -> Result<bool> {
         loop {
             let late = deadline.passed(self.now());
             let mut state = self.shared.lock();
@@ -586,7 +586,7 @@ impl Pipes {
                 return Err(Error::Closed(Failure::default()));
             }
             if late {
-                return Ok(());
+                return Ok(false);
             }
             self.shared.hand_over(&mut state, session);
             state.finish |= session.output().is_empty();
@@ -598,22 +598,28 @@ impl Pipes {
             }
             self.wait(deadline, None);
         }
-        self.wait_for_process(deadline, |process| {
+        Ok(self.wait_for_process(deadline, |process| {
             !matches!(process.child.try_wait(), Ok(None))
-        });
-        Ok(())
+        }))
     }
 
-    /// Ask until `done` or `deadline`, once at least. The standard library
+    /// Ask until `done` or `deadline`, once at least. Whether it is done. The standard library
     /// cannot wait for a process with a time limit, so this asks again after a
     /// pause, in real time like the process. Only the deadline is on the
     /// session's clock.
-    fn wait_for_process(&mut self, deadline: Deadline, mut done: impl FnMut(&mut Process) -> bool) {
+    fn wait_for_process(
+        &mut self,
+        deadline: Deadline,
+        mut done: impl FnMut(&mut Process) -> bool,
+    ) -> bool {
         let mut backoff = crate::process::Backoff::default();
         loop {
             self.shared.lock().news = false;
-            if self.process.as_mut().is_none_or(&mut done) || deadline.passed(self.now()) {
-                return;
+            if self.process.as_mut().is_none_or(&mut done) {
+                return true;
+            }
+            if deadline.passed(self.now()) {
+                return false;
             }
             self.wait(deadline, Some(backoff.next()));
         }
@@ -726,7 +732,7 @@ impl Transport for Pipes {
     }
 
     fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
-        self.wait_for_process(deadline, |process| process.observe().is_complete());
+        let _complete = self.wait_for_process(deadline, |process| process.observe().is_complete());
         Poll::Ready(self.known_failure())
     }
 
@@ -735,7 +741,7 @@ impl Transport for Pipes {
         _: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<Result<()>> {
+    ) -> Poll<Result<bool>> {
         Poll::Ready(self.close(session, deadline))
     }
 

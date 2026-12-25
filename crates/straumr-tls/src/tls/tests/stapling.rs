@@ -435,7 +435,7 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
     let hello = |roots: &RootCertStore| {
         let config = verifying_client(v12, v12, roots.clone()).build().unwrap();
         let mut client = Connection::client(&config).unwrap();
-        let hello = client.pop().unwrap();
+        let hello = client.pop();
         (client, hello)
     };
     let (_, asking) = hello(&both);
@@ -446,7 +446,7 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
         .unwrap();
     let mut server = Connection::server(&config);
     server.feed(&asking).unwrap();
-    let answer = quiet.feed(&server.pop().unwrap());
+    let answer = quiet.feed(&server.pop());
     assert_eq!(answer, Err(Error::UnsupportedExtension));
 }
 

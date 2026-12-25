@@ -10,11 +10,11 @@ use tokio::{
     sync::oneshot,
 };
 
-fn rss() -> usize {
+fn status(key: &str) -> usize {
     std::fs::read_to_string("/proc/self/status")
         .unwrap()
         .lines()
-        .find(|s| s.starts_with("VmRSS:"))
+        .find(|s| s.starts_with(key))
         .unwrap()
         .split_whitespace()
         .nth(1)
@@ -22,6 +22,11 @@ fn rss() -> usize {
         .parse()
         .unwrap()
 }
+
+fn rss() -> usize {
+    status("VmRSS:")
+}
+
 async fn head(peer: &mut TcpStream) -> String {
     let mut head = vec![];
     while !head.ends_with(b"\r\n\r\n") {
@@ -31,8 +36,8 @@ async fn head(peer: &mut TcpStream) -> String {
     String::from_utf8(head).unwrap()
 }
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "20,000 descriptors, run with brokkr test -p straumr-server scale_idle"]
-async fn scale_idle() {
+#[ignore = "20,000 descriptors, run with brokkr test -p straumr-server scale_idle_tokio"]
+async fn scale_idle_tokio() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
@@ -46,6 +51,7 @@ async fn scale_idle() {
     let running = tokio::spawn(server.tcp(listener, async { rx.await.unwrap() }));
     let mut clients = Vec::new();
     let start = rss();
+    let threads = status("Threads:");
     for _ in 0..10000 {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
@@ -55,6 +61,12 @@ async fn scale_idle() {
         clients.push(s);
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
+    let idle_threads = status("Threads:");
+    assert!(
+        idle_threads < threads + clients.len() / 10,
+        "{idle_threads} threads for {} idle peers",
+        clients.len()
+    );
     println!(
         "10000 idle, RSS KiB including loopback clients {start} -> {}",
         rss()

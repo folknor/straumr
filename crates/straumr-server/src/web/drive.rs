@@ -292,12 +292,28 @@ pub(crate) trait Wire: Runs {
     /// so: what has come is judged first.
     fn resume(&mut self) {}
 }
+impl App {
+    pub(super) fn check_blocking(&self) -> std::io::Result<()> {
+        #[cfg(feature = "tokio")]
+        if self.needs_tokio_time {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "App::request_timeout requires the Tokio server",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Drive one blocking stream of your own, such as a TLS adapter. For listeners
 /// use [`super::blocking::Server`]. Synchronous handlers run on a thread of
 /// their own here. An async one that still waits when `connection_timeout` is
 /// over is dropped. An early answer during
 /// a blocking read can wait until the read budget expires. Keep an external
 /// socket handle if the entire exchange must be interruptible.
+///
+/// An app with `App::request_timeout` fails at setup with `InvalidInput`
+/// before the first read.
 ///
 /// What went wrong and was answered goes to `events`, for the connection that
 /// `info` names. What ends the connection is returned, and nowhere else.
@@ -308,6 +324,11 @@ pub fn serve_connection<S: Stream>(
     mut info: ContextInfo,
     events: EventSink,
 ) -> Result<Option<Upgraded<S>>, ConnectionError> {
+    app.check_blocking().map_err(|error| ConnectionError {
+        phase: Phase::Setup,
+        cause: FailureCause::Application,
+        error,
+    })?;
     let whose = Whose {
         events: events.weak(),
         ..info.whose()
@@ -1111,7 +1132,7 @@ impl Unsent {
                 whose.failure(Phase::Response, whose.break_off(failed));
                 crate::invalid_response()
             }
-            Self::Busy => crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE),
+            Self::Busy => super::sync::unavailable_response(),
         };
         // What the discarded reply had of these headers does not count: an
         // invalid one has lost every header that came after its error.

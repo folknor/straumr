@@ -36,7 +36,7 @@ impl AsyncRead for Broken {
 }
 
 #[test]
-fn both_drivers_report_the_failed_read_only() {
+fn both_drivers_report_a_failed_read_and_a_late_close() {
     static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
     straumr_diagnostics::set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
     let check = |error: straumr_sftp::Error| {
@@ -69,4 +69,35 @@ fn both_drivers_report_the_failed_read_only() {
             check(result.unwrap_err());
         }
     });
+
+    #[cfg(unix)]
+    {
+        let timeout = std::time::Duration::from_millis(100);
+        let options = SessionOptions {
+            shutdown_timeout: straumr_sftp::SessionTimeout::new(timeout).unwrap(),
+            ..SessionOptions::default()
+        };
+        // Takes the opening message, answers it, and outlives its input.
+        let stays = || {
+            let mut command = straumr_test_support::require_peer("sh");
+            command.args([
+                "-c",
+                "dd bs=1 count=9 >/dev/null 2>&1; printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'; exec sleep 20",
+            ]);
+            command
+        };
+        let check = || {
+            let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+            let late = Event::SftpShutdownTimedOut { timeout };
+            assert_eq!(events.iter().filter(|event| **event == late).count(), 1);
+        };
+        let sftp = Sftp::from_command(stays(), options.clone()).unwrap();
+        sftp.close().unwrap();
+        check();
+        runtime.block_on(async {
+            let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), options);
+            sftp.await.unwrap().close().await.unwrap();
+        });
+        check();
+    }
 }

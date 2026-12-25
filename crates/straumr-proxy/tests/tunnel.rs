@@ -1001,7 +1001,7 @@ fn tls_traffic_without_data_comes_to_an_end() {
         let mut buf = [0; 16384];
         while !conn.is_handshake_complete() {
             match conn.drive().unwrap() {
-                Step::WantWrite => s.write_all(&conn.pop().unwrap()).unwrap(),
+                Step::WantWrite => s.write_all(&conn.pop()).unwrap(),
                 _ => {
                     let n = s.read(&mut buf).unwrap();
                     conn.feed(&buf[..n]).unwrap();
@@ -1015,7 +1015,7 @@ fn tls_traffic_without_data_comes_to_an_end() {
                 if conn.request_key_update().is_err() {
                     return;
                 }
-                out.extend(conn.pop().unwrap());
+                out.extend(conn.pop());
             }
             if s.write_all(&out).is_err() {
                 return;

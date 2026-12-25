@@ -72,7 +72,8 @@ pub enum Event {
     },
     ProxySystemSettingsSelected(ProxySettingsOrigin),
     ProxyWpadCandidateFailed,
-    /// A fatal accept error, before draining connections.
+    /// This listener accepts nobody any more. The others go on, and the server
+    /// ends with the last one.
     ServerAcceptFailed {
         listener: usize,
         kind: std::io::ErrorKind,
@@ -102,6 +103,13 @@ pub enum Event {
         id: u64,
         kind: std::io::ErrorKind,
     },
+    /// A Unix socket was bound or is about to be removed without the lock that keeps
+    /// two servers from doing so at the same time. `WouldBlock` means that somebody
+    /// has held it for too long, anything else that it cannot be had in this
+    /// directory.
+    ServerPathLockUnavailable {
+        kind: std::io::ErrorKind,
+    },
     /// The listener loop is ending.
     ServerPollWaitFatal {
         kind: std::io::ErrorKind,
@@ -125,6 +133,10 @@ pub enum Event {
         id: u64,
     },
     ServerRequestTimeout,
+    /// The file of a Unix socket is still there although its server has ended.
+    ServerSocketCleanupFailed {
+        kind: std::io::ErrorKind,
+    },
     ServerStopping {
         forced: bool,
     },
@@ -142,6 +154,11 @@ pub enum Event {
     SftpReadFailed {
         stderr: bool,
         kind: std::io::ErrorKind,
+    },
+    /// Closing a session took longer than it may, and its process was killed if it
+    /// had one. Every request had its answer by then.
+    SftpShutdownTimedOut {
+        timeout: std::time::Duration,
     },
     /// An interrupted upload may have left its temporary file on the server.
     SftpUploadTemporaryRetained {
@@ -163,6 +180,16 @@ pub enum Event {
     /// Final built-in path verdict, after considering alternate issuers.
     TlsPathVerificationFailed(CertificateRejection),
     TlsCrlSkipped(CrlRejection),
+    /// So many files or entries of the system's trust store cannot be used. What
+    /// only they vouch for is not trusted.
+    TlsInstalledRootsSkipped {
+        count: usize,
+    },
+    /// A configuration was built that hands the secrets of its connections to a key
+    /// log. Whoever has them can read the traffic.
+    TlsKeyLogEnabled {
+        role: TlsRole,
+    },
     TlsEntropyUnavailable,
     TlsExtraRootRejected {
         index: usize,
@@ -196,6 +223,13 @@ pub enum Event {
     WsRefusalWriteFailed {
         kind: std::io::ErrorKind,
     },
+}
+
+/// The side of a TLS connection that a configuration is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsRole {
+    Client,
+    Server,
 }
 
 /// The content coding that a client was undoing.
@@ -352,18 +386,23 @@ impl Event {
             | Self::ProxyPasswordRefused
             | Self::ProxySettingsHelperMissing
             | Self::ServerAcceptRetry { .. }
+            | Self::ServerPathLockUnavailable { .. }
             | Self::ServerPollRegistrationFailed { .. }
             | Self::ServerPollWaitFailed { .. }
             | Self::ServerPollWorkerSpawnFailed { .. }
+            | Self::ServerSocketCleanupFailed { .. }
             | Self::SftpCloseRefused
             | Self::SftpHostKeyAccepted
             | Self::SftpProcessStopFailed { .. }
             | Self::SftpReadFailed { .. }
+            | Self::SftpShutdownTimedOut { .. }
             | Self::SftpUploadTemporaryRetained { .. }
             | Self::SftpWorkerStartFailed { .. }
             | Self::TlsBundledRootsSkipped { .. }
             | Self::TlsEntropyUnavailable
             | Self::TlsExtraRootRejected { .. }
+            | Self::TlsInstalledRootsSkipped { .. }
+            | Self::TlsKeyLogEnabled { .. }
             | Self::TlsKeyLogFailed { .. } => Level::Warn,
             Self::HttpAlternateAddress
             | Self::HttpConnectionRetired { .. }

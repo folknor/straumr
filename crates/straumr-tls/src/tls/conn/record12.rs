@@ -88,6 +88,10 @@ pub(crate) struct Records12 {
 }
 
 impl Records12 {
+    pub(super) fn sent_close_notify(&self) -> bool {
+        self.sent_close_notify
+    }
+
     pub(super) fn new() -> Self {
         Records12 {
             io: RecordBuffers::default(),

@@ -565,6 +565,10 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         )
     }
 
+    pub(crate) fn queued_close_notify(&self) -> bool {
+        self.core.sent_close_notify()
+    }
+
     /// True once the peer's close_notify alert has been processed.
     ///
     /// After transport EOF, a `false` here means the TLS stream was cut
@@ -945,6 +949,9 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
             ext::find(&ch.extensions, ExtensionType::KEY_SHARE),
         ) {
             let mut supported = ext::parse_supported_groups(groups)?.into_iter();
+            // The iterator enforces order, but supported_groups can repeat
+            // even unknown IDs. Track shares independently to reject repeats
+            // without sorting or allocating for every advertised group.
             let mut seen = alloc::collections::BTreeSet::new();
             for (group, _) in ext::parse_client_key_shares(shares)? {
                 if !seen.insert(group.0) || !supported.any(|g| g == group) {

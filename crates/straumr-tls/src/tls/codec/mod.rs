@@ -12,6 +12,7 @@ mod record;
 pub(crate) use alert::{AlertAction, InboundAlertPolicy};
 pub(crate) use certificate::{CertificateFormat, CertificateList};
 
+pub(crate) use crate::tls::limits::{MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
 #[cfg(test)]
 pub(crate) use handshake::NewSessionTicket;
 pub(crate) use handshake::{
@@ -24,9 +25,8 @@ pub(crate) use handshake12::{CertificateRequest12, ServerKeyExchange, signed_mes
 pub use primitives::SignatureScheme;
 pub(crate) use primitives::{CipherSuite, ExtensionType, NamedGroup, Random};
 pub(crate) use record::{
-    MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, RECORD_HEADER_LEN, RecordHeader,
-    encode_header, fragments, is_legal_record_version, read_record, read_record_with_max,
-    write_record,
+    ParsedRecord, RecordHeader, encode_header, fragments, is_legal_record_version, read_record,
+    read_record_with_max, write_record,
 };
 
 use super::{ContentType, Error};

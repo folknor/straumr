@@ -16,6 +16,10 @@ pub struct Time {
 }
 
 impl Time {
+    /// Unix timestamp of 9999-12-31 23:59:59 UTC.
+    #[cfg(any(test, all(feature = "system-trust", target_os = "macos")))]
+    pub(crate) const LAST_UTC_SECOND: u64 = 253_402_300_799;
+
     /// A known UTC calendar date.
     ///
     /// # Panics
@@ -399,7 +403,7 @@ mod tests {
             1_609_459_200,
             1_709_251_199,
             2_524_608_000,
-            253_402_300_799,
+            Time::LAST_UTC_SECOND,
         ] {
             let time = Time::from_unix(s);
             let der = time.to_der_choice().unwrap();

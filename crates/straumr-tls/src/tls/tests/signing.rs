@@ -91,7 +91,7 @@ fn server_external_signing_round_trips() {
     .unwrap();
     let client_cfg = ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .server_name("ext.example")
         .build()
         .unwrap();
@@ -102,7 +102,7 @@ fn server_external_signing_round_trips() {
     let mut signed = false;
     for _ in 0..32 {
         loop {
-            let out = client.pop().unwrap();
+            let out = client.pop();
             if out.is_empty() {
                 break;
             }
@@ -117,7 +117,7 @@ fn server_external_signing_round_trips() {
             signed = true;
         }
         loop {
-            let out = server.pop().unwrap();
+            let out = server.pop();
             if out.is_empty() {
                 break;
             }
@@ -165,14 +165,14 @@ fn server_external_signing_rejects_disjoint_schemes() {
                     .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384),
             )
         })
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .server_name("ext.example")
         .build()
         .unwrap();
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
-    let ch = client.pop().unwrap();
+    let ch = client.pop();
     // The server rejects the ClientHello: no scheme its key can produce was
     // offered. It must error, not suspend awaiting a signature.
     let res = server.feed(&ch);
@@ -205,7 +205,7 @@ fn drive_with_local_signer_completes_without_signer_step() {
     .unwrap();
     let client_cfg = ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .server_name("ext.example")
         .build()
         .unwrap();
@@ -217,7 +217,7 @@ fn drive_with_local_signer_completes_without_signer_step() {
     let mut saw_signer_step = false;
     for _ in 0..32 {
         loop {
-            let out = client.pop().unwrap();
+            let out = client.pop();
             if out.is_empty() {
                 break;
             }
@@ -227,7 +227,7 @@ fn drive_with_local_signer_completes_without_signer_step() {
         loop {
             match server.drive().unwrap() {
                 Step::WantWrite => {
-                    let out = server.pop().unwrap();
+                    let out = server.pop();
                     if out.is_empty() {
                         break;
                     }
@@ -375,7 +375,7 @@ fn drive_with_device_signer_round_trips() {
     .unwrap();
     let client_cfg = ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .server_name("ext.example")
         .build()
         .unwrap();
@@ -386,7 +386,7 @@ fn drive_with_device_signer_round_trips() {
     let mut waited = false;
     for _ in 0..32 {
         loop {
-            let out = client.pop().unwrap();
+            let out = client.pop();
             if out.is_empty() {
                 break;
             }
@@ -395,7 +395,7 @@ fn drive_with_device_signer_round_trips() {
         loop {
             match server.drive().unwrap() {
                 Step::WantWrite => {
-                    let out = server.pop().unwrap();
+                    let out = server.pop();
                     if out.is_empty() {
                         break;
                     }

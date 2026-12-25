@@ -24,10 +24,10 @@ def report(errors, ok):
     return 0
 
 
-def run(*command, cwd=ROOT, warnings=None):
+def run(*command, cwd=ROOT, env=None, warnings=None):
     # Stay in brokkr's process group and under its deadline. Only intercept
     # diagnostics when the release check wants to report warnings on success.
-    result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
+    result = subprocess.run(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE if warnings is not None else None)
     if result.returncode:
         if result.stderr:
@@ -39,15 +39,15 @@ def run(*command, cwd=ROOT, warnings=None):
     return result.stdout
 
 
-def cargo(*args, warnings=None):
+def cargo(*args, env=None, warnings=None):
     # Even package --list can resolve and update an existing workspace lock.
-    return run("cargo", *args, "--frozen", "--color", "never", warnings=warnings)
+    return run("cargo", *args, "--frozen", "--color", "never", env=env, warnings=warnings)
 
 
-def workspace():
+def workspace(env=None):
     # Cargo expands workspace globs, exclusions, inherited fields and renamed
     # dependencies. With --no-deps it returns only workspace members.
-    data = json.loads(cargo("metadata", "--format-version=1", "--no-deps"))
+    data = json.loads(cargo("metadata", "--format-version=1", "--no-deps", env=env))
     return {pkg["name"]: pkg for pkg in data["packages"]}
 
 

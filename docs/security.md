@@ -109,8 +109,11 @@ limits.
   do not lock accounts, and credentials are never forwarded to the origin or
   printed in errors or `Debug`.
 - **SFTP (`straumr-sftp`):** `SshConfig` runs `ssh` isolated by default (no SSH
-  config file, minimal fixed environment, unknown host keys refused, and
-  `SSH_ASKPASS_REQUIRE=force` so `ssh` never prompts the terminal). `Secret`
+  config file, unknown host keys refused, and `SSH_ASKPASS_REQUIRE=force` so
+  `ssh` never prompts the terminal). Of this program's environment it then gets
+  only the variables in `ISOLATED_ENVIRONMENT`, `SSH_AUTH_SOCK` with
+  `Auth::Default`, and those that `SshConfig::inherit_env` names. Name only
+  variables you trust: some make `ssh` load code or run programs. `Secret`
   wipes its allocation with volatile writes on drop. `RemoteName::as_local`
   filters server-supplied filenames before local use. `Error::InvalidConfig`
   omits setting values.

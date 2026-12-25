@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use super::super::conn::drain_into;
 use super::super::error::{AlertDescription, Error};
-use super::engine::{Negotiated, Observed, SessionEngine};
+use super::engine::{EngineReport, Observed, SessionEngine};
 
 pub(super) struct Session {
     /// The engine, or the version selector standing in for one. Taken away for good once
@@ -106,12 +106,13 @@ struct Remains {
     output: Vec<u8>,
     received: Vec<u8>,
     /// Without what it would borrow, which follows.
-    settled: Negotiated<'static>,
+    settled: EngineReport<'static>,
     alpn: Option<Vec<u8>>,
     peer_certificates: Option<crate::tls::CertChain>,
     peer_ocsp_responses: Vec<Option<Vec<u8>>>,
     peer_server_name: Option<String>,
     complete: bool,
+    sent_close_notify: bool,
     received_close_notify: bool,
 }
 
@@ -119,6 +120,7 @@ impl Remains {
     fn of(engine: &mut dyn SessionEngine) -> Self {
         let mut remains = Self {
             complete: engine.is_handshake_complete(),
+            sent_close_notify: engine.sent_close_notify(),
             received_close_notify: engine.received_close_notify(),
             peer_server_name: engine.peer_server_name().map(String::from),
             ..Self::default()
@@ -129,14 +131,13 @@ impl Remains {
         if remains.complete {
             engine.take_received_into(&mut remains.received);
         }
-        let Negotiated {
+        let EngineReport {
             cipher_suite,
             group,
             alpn,
             peer_certificates,
             peer_signature_scheme,
-            hello_retry_request,
-            retry_request,
+            retry,
             peer_key_updates,
             sent_key_updates,
             extended_master_secret,
@@ -148,14 +149,13 @@ impl Remains {
             remains.peer_certificates = peer_certificates.cloned();
             remains.peer_ocsp_responses = peer_ocsp_responses.to_vec();
         }
-        remains.settled = Negotiated {
+        remains.settled = EngineReport {
             cipher_suite,
             group,
             alpn: None,
             peer_certificates: None,
             peer_signature_scheme,
-            hello_retry_request,
-            retry_request,
+            retry,
             peer_key_updates,
             sent_key_updates,
             extended_master_secret,
@@ -182,11 +182,14 @@ impl Observed for Remains {
     fn is_handshake_complete(&self) -> bool {
         self.complete
     }
+    fn sent_close_notify(&self) -> bool {
+        self.sent_close_notify
+    }
     fn received_close_notify(&self) -> bool {
         self.received_close_notify
     }
-    fn negotiated(&self) -> Negotiated<'_> {
-        Negotiated {
+    fn negotiated(&self) -> EngineReport<'_> {
+        EngineReport {
             alpn: self.alpn.as_deref(),
             peer_certificates: self.peer_certificates.as_ref(),
             peer_ocsp_responses: &self.peer_ocsp_responses,

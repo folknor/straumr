@@ -581,21 +581,6 @@ pub enum SettingsHelper {
     #[doc(hidden)]
     Test(&'static str),
 }
-impl SettingsHelper {
-    /// The program that is run.
-    #[cfg(any(
-        all(unix, any(test, not(target_os = "macos"))),
-        all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
-    ))]
-    pub(crate) fn command(self) -> &'static str {
-        match self {
-            Self::Gsettings => "gsettings",
-            Self::Nmcli => "nmcli",
-            #[cfg(test)]
-            Self::Test(program) => program,
-        }
-    }
-}
 impl fmt::Display for SettingsHelper {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

@@ -14,7 +14,7 @@ use super::super::error::{AlertDescription, Error};
 use super::super::limits::MAX_HS_PEEK;
 use super::super::version::ProtocolVersion;
 use super::ConfigRng;
-use super::engine::{Negotiated, Observed, SessionEngine};
+use super::engine::{EngineReport, Observed, SessionEngine};
 use super::translate::Downgrade;
 
 /// What a version-spanning server builds its engine from once the
@@ -48,6 +48,7 @@ pub(super) struct ServerSelector {
     /// A fatal alert or close_notify queued before any engine existed: a
     /// plaintext record.
     early_out: Vec<u8>,
+    sent_close_notify: bool,
 }
 
 impl ServerSelector {
@@ -58,6 +59,7 @@ impl ServerSelector {
             pending: Some(pending),
             resolved: None,
             early_out: Vec::new(),
+            sent_close_notify: false,
         }
     }
 
@@ -123,11 +125,14 @@ impl Observed for ServerSelector {
     fn is_handshake_complete(&self) -> bool {
         false
     }
+    fn sent_close_notify(&self) -> bool {
+        self.sent_close_notify
+    }
     fn received_close_notify(&self) -> bool {
         false
     }
-    fn negotiated(&self) -> Negotiated<'_> {
-        Negotiated::default()
+    fn negotiated(&self) -> EngineReport<'_> {
+        EngineReport::default()
     }
 }
 
@@ -162,6 +167,7 @@ impl SessionEngine for ServerSelector {
     /// to carry on, so none is ever built.
     fn close_notify(&mut self) -> Result<(), Error> {
         if self.pending.is_some() {
+            self.sent_close_notify = true;
             self.end_with(&super::super::Alert::warning(AlertDescription::CloseNotify));
         }
         Ok(())
@@ -265,10 +271,13 @@ impl Observed for ClientSelector {
     fn is_handshake_complete(&self) -> bool {
         self.live().is_handshake_complete()
     }
+    fn sent_close_notify(&self) -> bool {
+        self.live().sent_close_notify()
+    }
     fn received_close_notify(&self) -> bool {
         self.live().received_close_notify()
     }
-    fn negotiated(&self) -> Negotiated<'_> {
+    fn negotiated(&self) -> EngineReport<'_> {
         self.live().negotiated()
     }
 }

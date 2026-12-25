@@ -1,7 +1,7 @@
 //! Client IP resolution. Choose one forwarding header per listener.
 use crate::RequestHead;
 use std::net::{IpAddr, Ipv6Addr};
-use straumr_http_core::grammar::{is_ows, is_tchar, trim_ows};
+use straumr_http_core::grammar::{is_ows, is_token, trim_ows};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Forwarding {
@@ -86,7 +86,8 @@ pub fn client_ip(
 /// The elements of one list line, from the right: commas split (outside
 /// quoted strings when `quotes` is set), OWS is trimmed, empty elements are
 /// skipped. One backward scan, no storage: a walk that stops after `max_hops`
-/// never reads the rest of the line.
+/// can stop splitting there. The initial backslash check covers the whole
+/// line. The core list iterator walks forward and cannot bound this suffix walk.
 ///
 /// Quoted strings are tracked by toggling on every `"`. That is exact
 /// because no field this server reads may carry a backslash escape inside a
@@ -212,7 +213,7 @@ fn for_each_pair<'e>(
             .position(|&b| b == b'=')
             .ok_or(WalkError::Malformed)?;
         let name = &rest_trim[..eq];
-        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+        if !is_token(name) {
             return Err(WalkError::Malformed);
         }
         let after = &rest_trim[eq + 1..];
@@ -229,7 +230,7 @@ fn for_each_pair<'e>(
         } else {
             let end = after.iter().position(|&b| b == b';').unwrap_or(after.len());
             let value = trim_ows(&after[..end]);
-            if value.is_empty() || !value.iter().all(|&b| is_tchar(b)) {
+            if !is_token(value) {
                 return Err(WalkError::Malformed);
             }
             (value, &after[end..])

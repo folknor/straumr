@@ -48,7 +48,7 @@ fn alert(body: [u8; 2]) -> Vec<u8> {
 
 /// The bodies of the plaintext alerts queued, of which there may be nothing else.
 fn answers(conn: &mut Connection) -> Vec<[u8; 2]> {
-    let out = conn.pop().unwrap();
+    let out = conn.pop();
     let records = out.chunks(7).map(|record| {
         assert_eq!((record[0], &record[3..5]), (21, &[0, 2][..]));
         [record[5], record[6]]
@@ -66,7 +66,7 @@ fn ends(versions: &[ProtocolVersion], wire: &[u8]) -> (Error, Vec<[u8; 2]>) {
         assert_eq!(conn.negotiated_version(), None);
         assert!(!conn.is_handshake_complete() && !conn.received_close_notify());
         assert_eq!(conn.feed(wire), Err(Error::InappropriateState));
-        assert!(conn.drive().is_err() && conn.pop().unwrap().is_empty());
+        assert!(conn.drive().is_err() && conn.pop().is_empty());
         (error, said)
     });
     assert_eq!(outcomes[0], outcomes[1]);
@@ -101,7 +101,7 @@ fn a_cancellation_by_warning_is_passed_over_and_counted() {
     for versions in [&[TLSv1_2][..], &[TLSv1_3], BOTH] {
         for size in [1, usize::MAX] {
             let (mut client, mut server) = (client(versions), server(BOTH));
-            let wire = [alert(CANCELED), client.pop().unwrap()].concat();
+            let wire = [alert(CANCELED), client.pop()].concat();
             for part in wire.chunks(size.min(wire.len())) {
                 server.feed(part).unwrap();
             }
@@ -162,12 +162,12 @@ fn what_is_no_hello_gets_one_alert() {
 /// The engine that was chosen answers for what follows the hello, once.
 #[test]
 fn a_failure_behind_the_hello_has_one_answer() {
-    let hello = client(&[TLSv1_2]).pop().unwrap();
+    let hello = client(&[TLSv1_2]).pop();
     let wire = [hello, record(ContentType::Handshake, &[])].concat();
     let mut server = server(BOTH);
     assert_eq!(server.feed(&wire), Err(Error::UnexpectedMessage));
     assert_eq!(server.negotiated_version(), Some(TLSv1_2));
-    let out = server.pop().unwrap();
+    let out = server.pop();
     let alerts = out.windows(7).filter(|w| w[..5] == [21, 3, 3, 0, 2]);
     assert_eq!(alerts.count(), 1);
     assert_eq!(out[out.len() - 2..], [2, 10]);
@@ -179,13 +179,13 @@ fn a_partial_hello_has_no_negotiated_version() {
         let (mut client, mut server) = (client(versions), server(versions));
         assert_eq!(client.negotiated_version(), None);
         assert_eq!(server.negotiated_version(), None);
-        let hello = client.pop().unwrap();
+        let hello = client.pop();
         server.feed(&hello[..5]).unwrap();
         assert_eq!(server.negotiated_version(), None);
         server.feed(&hello[5..]).unwrap();
         let chosen = versions.last().copied();
         assert_eq!(server.negotiated_version(), chosen);
-        let reply = server.pop().unwrap();
+        let reply = server.pop();
         client.feed(&reply[..5]).unwrap();
         assert_eq!(client.negotiated_version(), None);
         client.feed(&reply[5..]).unwrap();
@@ -195,7 +195,7 @@ fn a_partial_hello_has_no_negotiated_version() {
 
 #[test]
 fn a_closed_selector_only_drains_its_goodbye() {
-    let hello = client(BOTH).pop().unwrap();
+    let hello = client(BOTH).pop();
     for prefix in [0, 5] {
         let mut server = server(BOTH);
         server.feed(&hello[..prefix]).unwrap();
@@ -217,12 +217,12 @@ fn nothing_follows_a_goodbye_before_the_hello() {
     let mut server = server(BOTH);
     server.close().unwrap();
     assert_eq!(server.feed(&alert([7, 7])), Err(Error::InappropriateState));
-    server.abort_with_alert(A::InternalError).unwrap();
+    server.abort_with_alert(A::InternalError);
     assert_eq!(answers(&mut server), [[1, 0]]);
 
     let mut server = self::server(BOTH);
     server.close().unwrap();
-    server.abort_with_alert(A::InternalError).unwrap();
+    server.abort_with_alert(A::InternalError);
     assert_eq!(answers(&mut server), [[1, 0]]);
 }
 
@@ -233,8 +233,8 @@ fn a_version_is_known_beside_a_refusal_in_the_same_read() {
         let config = ClientConfig::builder(ClientPolicy::public()).server_name("opening.example");
         let mut client = Connection::client(&config.build().unwrap()).unwrap();
         let mut server = server(BOTH);
-        server.feed(&client.pop().unwrap()).unwrap();
-        let flight = server.pop().unwrap();
+        server.feed(&client.pop()).unwrap();
+        let flight = server.pop();
         let hello = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
         let mut parts = flight.chunks(if whole { flight.len() } else { hello });
         let error = parts.find_map(|part| client.feed(part).err()).unwrap();
@@ -252,9 +252,9 @@ fn a_client_that_gives_up_has_no_version() {
     let endless = record(ContentType::Handshake, &endless).repeat(MAX_HS_PEEK / 16384 + 1);
     for by_caller in [false, true] {
         let mut client = client(BOTH);
-        client.pop().unwrap();
+        client.pop();
         let code = if by_caller {
-            client.abort_with_alert(A::UserCanceled).unwrap();
+            client.abort_with_alert(A::UserCanceled);
             80
         } else {
             let mut parts = endless.chunks(16389);
@@ -288,7 +288,7 @@ fn server_hello(version: u16, extensions: &[u8]) -> Vec<u8> {
 fn answer_to(versions: &[ProtocolVersion], hello: &[u8]) -> (Error, Vec<[u8; 2]>) {
     let mut outcomes = [hello.len(), 1].map(|size| {
         let mut client = client(versions);
-        client.pop().unwrap();
+        client.pop();
         let error = hello.chunks(size).find_map(|part| client.feed(part).err());
         assert!(client.drive().is_ok() && !client.is_handshake_complete());
         (error.expect("it goes on"), answers(&mut client))
@@ -341,7 +341,7 @@ fn a_tls12_server_hello_may_have_no_extensions() {
 #[test]
 fn tls12_plaintext_records_have_no_room_for_ciphertext_expansion() {
     for mut peer in [client(&[TLSv1_2]), server(&[TLSv1_2])] {
-        peer.pop().unwrap();
+        peer.pop();
         assert_eq!(peer.feed(&[22, 3, 3, 0x40, 1]), Err(Error::RecordOverflow));
         assert_eq!(answers(&mut peer), [[2, 22]]);
     }
@@ -352,8 +352,8 @@ fn tls12_alerts_after_version_selection() {
     for chunk in [1, usize::MAX] {
         let mut client = client(BOTH);
         let mut server = server(&[TLSv1_2]);
-        server.feed(&client.pop().unwrap()).unwrap();
-        let flight = server.pop().unwrap();
+        server.feed(&client.pop()).unwrap();
+        let flight = server.pop();
         let hello = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
         let mut wire = flight[..hello].to_vec();
         wire.extend(record(ContentType::Alert, &[1, 90, 2]));
@@ -361,7 +361,7 @@ fn tls12_alerts_after_version_selection() {
         let error = wire.chunks(chunk).find_map(|part| client.feed(part).err());
         assert_eq!(error, Some(Error::AlertReceived(A::InternalError)));
         assert_eq!(client.negotiated_version(), Some(TLSv1_2));
-        assert!(client.pop().unwrap().is_empty());
+        assert!(client.pop().is_empty());
     }
 }
 
@@ -369,9 +369,9 @@ fn tls12_alerts_after_version_selection() {
 fn tls12_alerts_do_not_span_a_change_of_keys() {
     let mut client = client(BOTH);
     let mut server = server(&[TLSv1_2]);
-    server.feed(&client.pop().unwrap()).unwrap();
-    client.feed(&server.pop().unwrap()).unwrap();
-    client.pop().unwrap();
+    server.feed(&client.pop()).unwrap();
+    client.feed(&server.pop()).unwrap();
+    client.pop();
     client.feed(&record(ContentType::Alert, &[1])).unwrap();
     let change = record(ContentType::ChangeCipherSpec, &[1]);
     assert_eq!(client.feed(&change), Err(Error::UnexpectedMessage));

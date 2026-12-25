@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Check that the conformance table of straumr-tls's HANDSHAKE.md names files and
-tests that exist.
+tests that exist, and that docs/tls-trust.md has the limits of the code.
 
 The table is the crate's list of evidence for the rules of the RFCs. A test that is
 renamed or removed would otherwise leave a claim behind that nothing backs. This does
 not judge whether a test proves what its row says.
+
+A test of the crate holds the pages that ship with it to the limits. The guide in docs/
+does not ship, so it is held to them here.
 """
 
 from pathlib import Path
@@ -26,13 +29,39 @@ TEST = re.compile(r"""^[ ]*\#\[(?:\w+::)?test(?:\([^\]]*\))?\]\s*
                       (?:async\s+)?fn\s+(\w+)""", re.M | re.X)
 CODE = re.compile(r"`([^`]+)`")
 
+GUIDE = ROOT / "docs/tls-trust.md"
+LIMIT = re.compile(r"^ *(?:pub\(crate\) const )?(\w+): (?:usize = )?([\d_]+)( \* 1024)?[,;]", re.M)
+# How the guide words each limit, by its name in the code.
+WORDING = {
+    "certificates": "At most **{} certificates** in the chain",
+    "certificate_bytes": "At most **{} KiB** per certificate",
+    "chain_bytes": "**{} KiB** total across the pool",
+    "MAX_HANDSHAKE_REASSEMBLY": "within the **{} KiB** handshake reassembly limit",
+    "depth": "At most **{} certificates** below the trust anchor",
+    "signatures": "**{}** signature verifications",
+    "expansions": "**{}** candidate expansions",
+    "closures": "**{}** complete path closures",
+    "comparisons": "**{}** name-constraint comparisons",
+}
+
+
+def guide_errors():
+    limits = {name: int(number) for path in ("src/x509/limits.rs", "src/tls/limits.rs")
+              for name, number, _ in LIMIT.findall((TLS / path).read_text(encoding="utf-8"))}
+    guide = " ".join(GUIDE.read_text(encoding="utf-8").split())
+    for name, wording in WORDING.items():
+        if name not in limits:
+            yield f"no limit {name} in the sources of straumr-tls"
+        elif wording.format(f"{limits[name]:,}") not in guide:
+            yield f"{GUIDE.relative_to(ROOT)}: expected {wording.format(f'{limits[name]:,}')!r}"
+
 
 def main():
     tests = set()
     for folder in ("src", "tests"):
         for path in (TLS / folder).rglob("*.rs"):
             tests.update(TEST.findall(path.read_text(encoding="utf-8")))
-    errors = []
+    errors = list(guide_errors())
     rows = 0
     inside = False
     for number, line in enumerate(TABLE.read_text(encoding="utf-8").splitlines(), 1):

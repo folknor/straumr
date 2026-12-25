@@ -84,11 +84,11 @@ fn pair(version: straumr_tls::tls::ProtocolVersion) -> (Connection, Connection) 
     let mut c = Connection::client(&client).unwrap();
     let mut s = Connection::server(&server);
     while !(c.is_handshake_complete() && s.is_handshake_complete()) {
-        let a = c.pop().unwrap();
+        let a = c.pop();
         if !a.is_empty() {
             s.feed(&a).unwrap();
         }
-        let b = s.pop().unwrap();
+        let b = s.pop();
         if !b.is_empty() {
             c.feed(&b).unwrap();
         }
@@ -96,16 +96,16 @@ fn pair(version: straumr_tls::tls::ProtocolVersion) -> (Connection, Connection) 
     }
     // Whatever follows the handshake, so the rounds below carry only data.
     for _ in 0..2 {
-        let b = s.pop().unwrap();
+        let b = s.pop();
         if !b.is_empty() {
             c.feed(&b).unwrap();
         }
-        let a = c.pop().unwrap();
+        let a = c.pop();
         if !a.is_empty() {
             s.feed(&a).unwrap();
         }
     }
-    assert!(c.recv().unwrap().is_empty() && s.recv().unwrap().is_empty());
+    assert!(c.recv().is_empty() && s.recv().is_empty());
     (c, s)
 }
 
@@ -130,11 +130,11 @@ fn one_way(
 ) {
     from.send(data).unwrap();
     wire.clear();
-    let n = from.pop_into(wire).unwrap();
+    let n = from.pop_into(wire);
     assert!(n > data.len() && n == wire.len(), "no record popped");
     assert!(to.feed(wire).unwrap() == wire.len(), "record not taken");
     plain.clear();
-    assert!(to.recv_into(plain).unwrap() == data.len(), "short read");
+    assert!(to.recv_into(plain) == data.len(), "short read");
     assert!(plain[..] == *data, "wrong plaintext");
 }
 
@@ -159,9 +159,9 @@ fn test_reused_record_buffers_allocate_nothing() {
         let n = allocations(|| {
             for _ in 0..2 {
                 c.send(&data).unwrap();
-                let w = c.pop().unwrap();
+                let w = c.pop();
                 s.feed(&w).unwrap();
-                assert_eq!(s.recv().unwrap().len(), data.len());
+                assert_eq!(s.recv().len(), data.len());
             }
         });
         assert!(n > 0, "{version:?}: the counter saw nothing");

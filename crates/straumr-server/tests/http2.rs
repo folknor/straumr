@@ -2108,7 +2108,12 @@ fn a_slow_client_gets_all_of_it_from_a_server_that_stops() {
             if keep_alive {
                 large.extend((0..3).map(|_| client.get("/large")));
             }
-            client.until(|client| !client.on(large[0]).body.is_empty());
+            // A stop may refuse what the server has not read yet, so it has
+            // to have answered every request first.
+            client.until(|client| {
+                !client.on(large[0]).body.is_empty()
+                    && large.iter().all(|&stream| client.on(stream).status != 0)
+            });
             (server.stop)();
             read_slowly(&mut client, &large);
             client.dismissed();

@@ -44,6 +44,9 @@ use straumr_http::{
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
     Some(match name {
         "http-send" => send::run(args, report, markers),
+        "http-idle" if !cfg!(target_os = "linux") => {
+            Err("http-idle requires Linux thread counters in /proc".to_owned())
+        }
         "http-idle" => idle::run(args, report, markers),
         "http-reply" => reply::run(args, report, markers),
         "http-compress" => compress::run(args, report, markers),

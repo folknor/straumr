@@ -11,7 +11,7 @@ fn no_first_shares_cost_a_retry_and_nothing_else() {
     let client_cfg = ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .server_name("tls.example")
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .policy(|p| p.first_shares(&[]))
         .build()
         .unwrap();
@@ -23,7 +23,7 @@ fn no_first_shares_cost_a_retry_and_nothing_else() {
     let mut server = Connection::server(&server_cfg);
 
     drop(client.drive());
-    let ch1 = client.pop().unwrap();
+    let ch1 = client.pop();
     // One plaintext handshake record: 5-byte record header, then the
     // 4-byte handshake header, then the ClientHello structure.
     let hello = ClientHello::decode(&ch1[9..]).expect("ClientHello");

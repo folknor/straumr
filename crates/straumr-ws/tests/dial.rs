@@ -584,10 +584,17 @@ fn test_a_tls_policy_that_cannot_be_used_is_named_the_same_through_a_proxy() {
         Dialer::new().with_tls(unusable()),
         through(proxy, unusable()),
     ] {
+        // A factory is not run before there is a name to run it for.
+        assert!(dialer.check().is_ok());
         fails("wss://localhost:9/", &request(), &dialer, |e| {
             assert!(matches!(e, DialError::TlsSetup(_)), "{e:?}");
             assert!(e.tls().is_none() && !format!("{e:?}").contains("hunter2"));
         });
+    }
+    // What is wrong with the settings themselves is said without a target.
+    let at_odds = || unusable().with_client_policy(ClientPolicy::public());
+    for dialer in [Dialer::new().with_tls(at_odds()), through(proxy, at_odds())] {
+        assert!(matches!(dialer.check(), Err(DialError::TlsSetup(_))));
     }
     assert!(log.lock().unwrap().is_empty());
 }

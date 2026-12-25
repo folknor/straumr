@@ -693,64 +693,6 @@ mod tests {
         assert_eq!(bytes(&invert(&Fe::ZERO)), bytes(&Fe::ZERO));
     }
 
-    #[test]
-    #[ignore = "manual microbenchmark"]
-    fn microbench_field_ops() {
-        use std::println;
-        use std::time::Instant;
-        let mut rng = SplitMix64(42);
-        let a = rand_fe(&mut rng);
-        let b = rand_fe(&mut rng);
-        const N: u32 = 4_000_000;
-
-        // Latency: one dependent chain; throughput: four independent ones.
-        macro_rules! bench {
-            ($name:expr, |$x:ident, $y:ident| $e:expr) => {{
-                let t = Instant::now();
-                let mut acc = a;
-                for _ in 0..N {
-                    let $x = &acc;
-                    let $y = &b;
-                    acc = $e;
-                }
-                core::hint::black_box(&acc);
-                let lat = t.elapsed().as_secs_f64() * 1e9 / f64::from(N);
-                let t = Instant::now();
-                let mut v = [a, b, ONE, R2];
-                for _ in 0..N / 4 {
-                    for w in &mut v {
-                        let $x = &*w;
-                        let $y = &b;
-                        *w = $e;
-                    }
-                }
-                core::hint::black_box(&v);
-                let thr = t.elapsed().as_secs_f64() * 1e9 / f64::from(N);
-                println!(
-                    "{:<12} latency {lat:6.2} ns   throughput {thr:6.2} ns",
-                    $name
-                );
-            }};
-        }
-        bench!("mul", |x, y| mul(x, y));
-        bench!("mul (wide)", |x, y| Fe::from_limbs(mont_reduce(&mul_wide(
-            x.as_limbs(),
-            y.as_limbs()
-        ))));
-        bench!("square", |x, _y| square(x));
-        bench!("add", |x, y| add(x, y));
-        bench!("sub", |x, y| sub(x, y));
-        bench!("negate", |x, _y| negate(x));
-
-        let t = Instant::now();
-        let mut x = a;
-        for _ in 0..2000 {
-            x = invert(&x);
-        }
-        core::hint::black_box(&x);
-        println!("invert       {:?}/op", t.elapsed() / 2000);
-    }
-
     /// Edge-shaped *operands* whose wide products exercise extreme carry
     /// patterns in the reduction.
     #[test]

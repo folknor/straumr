@@ -25,15 +25,13 @@ use super::ConfigRng;
 /// exchange), so a snapshot taken mid-handshake reports what is fixed by
 /// then and nothing else.
 #[derive(Default)]
-pub(super) struct Negotiated<'a> {
+pub(super) struct EngineReport<'a> {
     pub(super) cipher_suite: Option<SupportedCipherSuite>,
     pub(super) group: Option<super::super::codec::NamedGroup>,
     pub(super) alpn: Option<&'a [u8]>,
     pub(super) peer_certificates: Option<&'a crate::tls::CertChain>,
     pub(super) peer_signature_scheme: Option<SignatureScheme>,
-    pub(super) hello_retry_request: bool,
-    /// What the server asked a TLS 1.3 client for with it.
-    pub(super) retry_request: Option<crate::tls::RetryRequest>,
+    pub(super) retry: Option<Retry>,
     pub(super) peer_key_updates: u64,
     pub(super) sent_key_updates: u64,
     /// TLS 1.2 only, and only once the handshake completed.
@@ -43,13 +41,19 @@ pub(super) struct Negotiated<'a> {
     pub(super) record_size_limit: bool,
 }
 
-impl Negotiated<'_> {
+#[derive(Clone, Copy)]
+pub(super) enum Retry {
+    Sent,
+    Received(crate::tls::RetryRequest),
+}
+
+impl EngineReport<'_> {
     /// Each suite belongs to a single version. A retry commits both peers
     /// to TLS 1.3 even before the final ServerHello fixes the suite.
     pub(super) fn version(&self) -> Option<ProtocolVersion> {
         self.cipher_suite
             .map(SupportedCipherSuite::version)
-            .or(self.hello_retry_request.then_some(ProtocolVersion::TLSv1_3))
+            .or(self.retry.is_some().then_some(ProtocolVersion::TLSv1_3))
     }
 }
 
@@ -65,8 +69,9 @@ pub(super) trait Observed: Send {
     fn wants_write(&self) -> bool;
     /// Only a handshake that really finished, never one that closed first.
     fn is_handshake_complete(&self) -> bool;
+    fn sent_close_notify(&self) -> bool;
     fn received_close_notify(&self) -> bool;
-    fn negotiated(&self) -> Negotiated<'_>;
+    fn negotiated(&self) -> EngineReport<'_>;
     fn peer_server_name(&self) -> Option<&str> {
         None
     }
@@ -146,18 +151,20 @@ impl Observed for ClientConnection {
     fn is_handshake_complete(&self) -> bool {
         ClientConnection::is_handshake_complete(self)
     }
+    fn sent_close_notify(&self) -> bool {
+        self.queued_close_notify()
+    }
     fn received_close_notify(&self) -> bool {
         ClientConnection::received_close_notify(self)
     }
-    fn negotiated(&self) -> Negotiated<'_> {
-        Negotiated {
+    fn negotiated(&self) -> EngineReport<'_> {
+        EngineReport {
             cipher_suite: self.negotiated_cipher_suite(),
             group: ClientConnection::negotiated_group(self),
             alpn: self.alpn_protocol(),
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
-            hello_retry_request: self.hello_retry_request_seen(),
-            retry_request: self.retry_request(),
+            retry: self.retry_request().map(Retry::Received),
             peer_key_updates: self.peer_key_updates(),
             sent_key_updates: self.sent_key_updates(),
             extended_master_secret: None,
@@ -226,18 +233,20 @@ impl Observed for ServerConnection<ConfigRng> {
     fn is_handshake_complete(&self) -> bool {
         ServerConnection::is_handshake_complete(self)
     }
+    fn sent_close_notify(&self) -> bool {
+        self.queued_close_notify()
+    }
     fn received_close_notify(&self) -> bool {
         ServerConnection::received_close_notify(self)
     }
-    fn negotiated(&self) -> Negotiated<'_> {
-        Negotiated {
+    fn negotiated(&self) -> EngineReport<'_> {
+        EngineReport {
             cipher_suite: self.negotiated_cipher_suite(),
             group: ServerConnection::negotiated_group(self),
             alpn: self.alpn_protocol(),
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
-            hello_retry_request: self.hello_retry_request_sent(),
-            retry_request: None,
+            retry: self.hello_retry_request_sent().then_some(Retry::Sent),
             peer_key_updates: self.peer_key_updates(),
             sent_key_updates: self.sent_key_updates(),
             extended_master_secret: None,
@@ -310,11 +319,14 @@ impl Observed for ClientConnection12 {
     fn is_handshake_complete(&self) -> bool {
         ClientConnection12::is_handshake_complete(self)
     }
+    fn sent_close_notify(&self) -> bool {
+        self.queued_close_notify()
+    }
     fn received_close_notify(&self) -> bool {
         ClientConnection12::received_close_notify(self)
     }
-    fn negotiated(&self) -> Negotiated<'_> {
-        Negotiated {
+    fn negotiated(&self) -> EngineReport<'_> {
+        EngineReport {
             cipher_suite: self.negotiated_cipher_suite(),
             group: ClientConnection12::negotiated_group(self),
             alpn: self.alpn_protocol(),
@@ -322,8 +334,7 @@ impl Observed for ClientConnection12 {
             peer_signature_scheme: self.peer_signature_scheme(),
             extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
             peer_ocsp_responses: self.peer_ocsp_responses(),
-            hello_retry_request: false,
-            retry_request: None,
+            retry: None,
             peer_key_updates: 0,
             sent_key_updates: 0,
             record_size_limit: self.record_size_limit_negotiated(),
@@ -378,11 +389,14 @@ impl Observed for ServerConnection12<ConfigRng> {
     fn is_handshake_complete(&self) -> bool {
         ServerConnection12::is_handshake_complete(self)
     }
+    fn sent_close_notify(&self) -> bool {
+        self.queued_close_notify()
+    }
     fn received_close_notify(&self) -> bool {
         ServerConnection12::received_close_notify(self)
     }
-    fn negotiated(&self) -> Negotiated<'_> {
-        Negotiated {
+    fn negotiated(&self) -> EngineReport<'_> {
+        EngineReport {
             cipher_suite: self.negotiated_cipher_suite(),
             group: ServerConnection12::negotiated_group(self),
             alpn: self.alpn_protocol(),
@@ -390,8 +404,7 @@ impl Observed for ServerConnection12<ConfigRng> {
             peer_signature_scheme: self.peer_signature_scheme(),
             extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
             peer_ocsp_responses: &[],
-            hello_retry_request: false,
-            retry_request: None,
+            retry: None,
             peer_key_updates: 0,
             sent_key_updates: 0,
             record_size_limit: self.record_size_limit_negotiated(),

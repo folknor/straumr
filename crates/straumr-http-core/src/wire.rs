@@ -1,6 +1,56 @@
 //! Primitive HTTP/1 wire writers.
 use crate::{Output, UsageError, body::Encoder, fields::check_trailers};
 
+/// Write a GET line for an upgrade. Reject an invalid path and query before writing.
+pub fn upgrade_get(out: &mut impl Output, path: &str) -> Result<(), UsageError> {
+    if !path.starts_with('/') || !crate::grammar::is_target_chars(path.as_bytes()) {
+        return Err(UsageError::InvalidTarget);
+    }
+    write_request_line(out, b"GET", path.as_bytes());
+    Ok(())
+}
+
+/// Write one syntactically valid field. The handshake owns reserved names.
+pub fn upgrade_field(out: &mut impl Output, name: &str, value: &[u8]) -> Result<(), UsageError> {
+    crate::fields::validate_field(name, value)?;
+    write_field(out, name, value);
+    Ok(())
+}
+
+/// Write a nonempty comma-separated list of tokens without joining them in memory.
+pub fn upgrade_tokens(
+    out: &mut impl Output,
+    name: &str,
+    tokens: &[&str],
+) -> Result<(), UsageError> {
+    crate::fields::validate_field(name, b"")?;
+    if tokens.is_empty()
+        || tokens
+            .iter()
+            .any(|t| !crate::grammar::is_token(t.as_bytes()))
+    {
+        return Err(UsageError::InvalidHeaderValue);
+    }
+    write_field_parts(out, name.as_bytes(), |out| {
+        for (index, token) in tokens.iter().enumerate() {
+            if index != 0 {
+                out.put(b", ");
+            }
+            out.put(token.as_bytes());
+        }
+    });
+    Ok(())
+}
+
+#[test]
+fn invalid_upgrade_lines_write_nothing() {
+    let mut out = Vec::new();
+    assert!(upgrade_get(&mut out, "/ HTTP/1.1\r\n").is_err());
+    assert!(upgrade_field(&mut out, "x", b"a\r\nb").is_err());
+    assert!(upgrade_tokens(&mut out, "x", &["good", "bad\n"]).is_err());
+    assert!(out.is_empty());
+}
+
 /// Writes `n` in lowercase hexadecimal.
 pub(crate) fn push_hex<O: Output + ?Sized>(out: &mut O, n: u64) {
     let mut digits = [0u8; 16];

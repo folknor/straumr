@@ -23,16 +23,16 @@ fn send_without_pop_is_bounded() {
     assert!(queued <= crate::tls::limits::MAX_PENDING_OUTPUT);
     assert_eq!(client.send(&chunk), Err(Error::OutputBufferFull));
     assert_eq!(client.pending_output(), queued);
-    let wire = client.pop().unwrap();
+    let wire = client.pop();
     assert_eq!(client.pending_output(), 0);
     client.send(&chunk).unwrap();
     accepted += chunk.len();
     let mut wire = wire;
-    wire.extend_from_slice(&client.pop().unwrap());
+    wire.extend_from_slice(&client.pop());
     let mut read = 0;
     for piece in wire.chunks(64 * 1024) {
         server.feed(piece).unwrap();
-        read += server.recv().unwrap().len();
+        read += server.recv().len();
     }
     assert_eq!(read, accepted);
 }
@@ -49,7 +49,7 @@ fn sealed_output_counts_every_fragment_and_empty_record() {
     ] {
         let config = ClientConfig::builder(ClientPolicy::public().cipher_suites(&[suite]))
             .server_name("tls.example")
-            .verify_certificates(false)
+            .dangerously_accept_invalid_certificates()
             .build()
             .unwrap();
         let mut client = Connection::client(&config).unwrap();
@@ -69,10 +69,10 @@ fn sealed_output_counts_every_fragment_and_empty_record() {
         client.send(&data[..len]).unwrap();
         assert_eq!(client.pending_output(), MAX_PENDING_OUTPUT);
         assert_eq!(client.send(&[]), Err(Error::OutputBufferFull));
-        server.feed(&client.pop().unwrap()).unwrap();
+        server.feed(&client.pop()).unwrap();
         client.send(b"y").unwrap();
-        server.feed(&client.pop().unwrap()).unwrap();
-        let received = server.recv().unwrap();
+        server.feed(&client.pop()).unwrap();
+        let received = server.recv();
         assert_eq!(received.len(), len + 2);
         assert_eq!((received[0], received[len + 1]), (b'x', b'y'));
         assert!(received[1..=len].iter().all(|&byte| byte == 42));
@@ -90,9 +90,9 @@ fn sealed_output_reports_a_close_that_could_not_be_queued() {
     };
     let mut server = ServerConnection::new(Arc::clone(engine), ConfigRng::new(&config.engines.rng));
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    server.feed(&client.pop().unwrap()).unwrap();
+    server.feed(&client.pop()).unwrap();
     client.feed(&server.write_tls()).unwrap();
-    server.feed(&client.pop().unwrap()).unwrap();
+    server.feed(&client.pop()).unwrap();
     assert!(server.is_handshake_complete());
     server.set_write_seq_for_test(u64::MAX);
     for _ in 0..2 {
@@ -109,17 +109,17 @@ fn sealed_output_answers_an_update_before_a_peer_half_close() {
         drive_pair(&mut client, &mut server);
         client.request_key_update().unwrap();
         if !coalesced {
-            server.feed(&client.pop().unwrap()).unwrap();
+            server.feed(&client.pop()).unwrap();
         }
         client.close().unwrap();
-        server.feed(&client.pop().unwrap()).unwrap();
+        server.feed(&client.pop()).unwrap();
         assert!(server.received_close_notify());
         assert_eq!(server.sent_key_updates(), 1);
         server.send(b"reply").unwrap();
         server.close().unwrap();
-        client.feed(&server.pop().unwrap()).unwrap();
+        client.feed(&server.pop()).unwrap();
         assert_eq!(client.peer_key_updates(), 1);
-        assert_eq!(client.recv().unwrap(), b"reply");
+        assert_eq!(client.recv(), b"reply");
         assert!(client.received_close_notify());
     }
 }
@@ -129,12 +129,12 @@ fn tls12_initial_record_uses_compatibility_version_only_for_client_hello() {
     for minor in [0, 1, 3, 255] {
         let mut client = Connection::client(&tls12_client_cfg()).unwrap();
         let mut server = Connection::server(&tls12_server_cfg());
-        let mut ch = client.pop().unwrap();
+        let mut ch = client.pop();
         ch[2] = minor;
         server.feed(&ch).unwrap();
         drive_pair(&mut client, &mut server);
         client.send(b"x").unwrap();
-        let mut record = client.pop().unwrap();
+        let mut record = client.pop();
         record[2] = 1;
         assert_eq!(server.feed(&record), Err(Error::IllegalParameter));
     }
@@ -151,13 +151,13 @@ fn large_feed_is_terminal_on_error_and_preserves_authenticated_prefix() {
         drive_pair(&mut client, &mut server);
         let payload = alloc::vec![0x41;65537];
         client.send(&payload).unwrap();
-        let mut wire = client.pop().unwrap();
+        let mut wire = client.pop();
         wire.extend_from_slice(&[23, 3, 3, 0xff, 0xff]);
         assert_eq!(server.feed(&wire), Err(Error::RecordOverflow));
         assert_eq!(server.feed(&wire), Err(Error::InappropriateState));
-        assert_eq!(server.recv().unwrap(), payload);
-        assert!(server.recv().unwrap().is_empty());
-        assert!(!server.pop().unwrap().is_empty());
+        assert_eq!(server.recv(), payload);
+        assert!(server.recv().is_empty());
+        assert!(!server.pop().is_empty());
     }
 }
 
@@ -173,21 +173,16 @@ fn auto_server_resolves_a_client_hello_in_one_byte_records_fed_bytewise() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&auto_server_cfg());
     drop(client.drive());
-    let ch = client.pop().unwrap();
+    let ch = client.pop();
     let wire = refragment_handshake_record(&ch, 1);
     assert!(wire.len() > 6 * 1000, "a fragmented CH of >1,000 records");
 
-    let started = std::time::Instant::now();
     for b in &wire {
         server.feed(core::slice::from_ref(b)).unwrap();
     }
     assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
-    // Generous even for a debug build; the quadratic version took
-    // multiple seconds here.
-    assert!(
-        started.elapsed() < core::time::Duration::from_secs(5),
-        "ClientHello resolution must be linear in the record count"
-    );
+    // peek::tests::incremental_peeker_parses_each_record_once counts the
+    // work directly. This integration test checks resolution under fragmentation.
     drive_pair(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
 }

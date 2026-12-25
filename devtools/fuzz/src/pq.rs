@@ -235,7 +235,7 @@ fn mutate_share(mut wire: Vec<u8>, edits: &[u8], client: bool) -> Vec<u8> {
 }
 
 fn client_share(data: &[u8]) {
-    let hello = Connection::client(&PEERS.0).unwrap().pop().unwrap();
+    let hello = Connection::client(&PEERS.0).unwrap().pop();
     let mut server = Connection::server(&PEERS.1);
     let result = server.feed(&mutate_share(hello, data, true));
     if data.is_empty() {
@@ -246,8 +246,8 @@ fn client_share(data: &[u8]) {
 fn server_share(data: &[u8]) {
     let mut client = Connection::client(&PEERS.0).unwrap();
     let mut server = Connection::server(&PEERS.1);
-    server.feed(&client.pop().unwrap()).unwrap();
-    let result = client.feed(&mutate_share(server.pop().unwrap(), data, false));
+    server.feed(&client.pop()).unwrap();
+    let result = client.feed(&mutate_share(server.pop(), data, false));
     if data.is_empty() {
         result.unwrap();
     }

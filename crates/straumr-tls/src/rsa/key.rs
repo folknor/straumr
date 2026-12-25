@@ -15,7 +15,7 @@ use super::emsa::{self, RawPrivate, RawPublic};
 use super::private_op::{
     BlindingCache, BoxedRsaCrt, derive_blinding_boxed, derive_crt_boxed, raw_private_checked_boxed,
 };
-use super::{Error, Pkcs1Digest};
+use super::{Error, Pkcs1Digest, RsaPolicy};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
 use crate::ct::ConstantTimeEq;
 use crate::rng::{CryptoRng, RngCore};
@@ -144,7 +144,6 @@ impl Drop for BoxedRsaPrivateKey {
 }
 
 impl crate::zeroize::ZeroizeOnDrop for BoxedRsaPrivateKey {}
-use super::RsaPolicy;
 
 /// Check sizes on the borrowed DER before allocating either bignum.
 pub(super) fn check_public_sizes(

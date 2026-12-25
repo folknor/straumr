@@ -151,8 +151,6 @@ pub struct Connection {
     received: usize,
     /// A verifier may wait on disk or network inside `feed`.
     blocks: bool,
-    /// Our close_notify was queued.
-    said_goodbye: bool,
 }
 
 impl Connection {
@@ -187,7 +185,6 @@ impl Connection {
             active_sign: None,
             received: 0,
             blocks: blocks.is_some_and(|v| v.blocks()),
-            said_goodbye: false,
         })
     }
 
@@ -238,7 +235,6 @@ impl Connection {
             active_sign: None,
             received: 0,
             blocks: verifier.is_some_and(|v| v.blocks()),
-            said_goodbye: false,
         }
     }
 
@@ -273,7 +269,7 @@ impl Connection {
     ///     let failure = loop {
     ///         match conn.drive() {
     ///             Ok(Step::WantWrite) => {
-    ///                 sock.write_all(&conn.pop().map_err(io::Error::other)?)?;
+    ///                 sock.write_all(&conn.pop())?;
     ///                 sock.flush()?;
     ///             }
     ///             Ok(Step::WantRead) => {
@@ -295,9 +291,7 @@ impl Connection {
     ///             Err(error) => break error,
     ///         }
     ///     };
-    ///     if let Ok(bytes) = conn.pop() {
-    ///         let _ = sock.write_all(&bytes).and_then(|_| sock.flush());
-    ///     }
+    ///     let _ = sock.write_all(&conn.pop()).and_then(|_| sock.flush());
     ///     Err(io::Error::other(failure))
     /// }
     /// # use straumr_tls::tls::{ClientConfig, ClientPolicy};
@@ -309,7 +303,7 @@ impl Connection {
     /// # assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     /// # assert_eq!(Error::of(&error), Some(&Error::Truncated));
     /// # let mut client = Connection::client(&config).unwrap();
-    /// # client.pop().unwrap();
+    /// # client.pop();
     /// # let mut sock = io::Cursor::new(vec![b'H']);
     /// # let error = handshake(&mut client, &mut sock).unwrap_err();
     /// # assert_eq!(Error::of(&error), Some(&Error::NotTls));
@@ -466,7 +460,7 @@ impl Connection {
             // Another protocol's text would be taken for a record header and
             // a length that never arrives.
             if !super::codec::could_start_tls(*first) {
-                self.abort_with_alert(Error::NotTls.alert())?;
+                self.abort_with_alert(Error::NotTls.alert());
                 return Err(Error::NotTls);
             }
         }
@@ -489,7 +483,10 @@ impl Connection {
             (Error::AlertReceived(alert), Some(offer))
                 if self.session.seen().negotiated().cipher_suite.is_none() =>
             {
-                let retry = self.session.seen().negotiated().retry_request;
+                let retry = match self.session.seen().negotiated().retry {
+                    Some(engine::Retry::Received(request)) => Some(request),
+                    _ => None,
+                };
                 Error::OfferRefused(OfferRefused::new(alert, Arc::clone(offer), retry))
             }
             (error, _) => error,
@@ -498,10 +495,10 @@ impl Connection {
 
     /// Wire bytes the engine wants to send to the peer. This is a
     /// contiguous stream slice.
-    pub fn pop(&mut self) -> Result<Vec<u8>, Error> {
+    pub fn pop(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         self.session.seen_mut().write_into(&mut out);
-        Ok(out)
+        out
     }
 
     /// App bytes into the engine (post-handshake).
@@ -535,18 +532,18 @@ impl Connection {
     }
 
     /// App bytes out (post-handshake).
-    pub fn recv(&mut self) -> Result<Vec<u8>, Error> {
+    pub fn recv(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         self.session.seen_mut().take_received_into(&mut out);
-        Ok(out)
+        out
     }
 
     /// [`recv`](Self::recv) appending to `out` instead of returning a new
     /// buffer; returns the number of bytes appended. Into an empty `out` the
     /// engine's buffer and `out` trade places, so a caller that empties and
     /// reuses one buffer reads records without allocating or freeing.
-    pub fn recv_into(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
-        Ok(self.session.seen_mut().take_received_into(out))
+    pub fn recv_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.session.seen_mut().take_received_into(out)
     }
 
     /// [`pop`](Self::pop) appending to `out` instead of returning a new
@@ -554,8 +551,8 @@ impl Connection {
     /// pending). Into an empty `out` the buffers trade places, as in
     /// [`recv_into`](Self::recv_into), so the engine keeps an allocation to
     /// seal the next records into.
-    pub fn pop_into(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
-        Ok(self.session.seen_mut().write_into(out))
+    pub fn pop_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.session.seen_mut().write_into(out)
     }
 
     /// Exports keying material bound to this connection (RFC 8446 §7.5 for
@@ -597,14 +594,13 @@ impl Connection {
             let result = engine.close_notify();
             (engine, result)
         });
-        self.said_goodbye = r.is_ok();
         drop(op);
         r
     }
 
     /// Whether [`close`](Self::close) has queued a close_notify, by whatever driver it was called.
     pub(crate) fn said_goodbye(&self) -> bool {
-        self.said_goodbye
+        self.session.seen().sent_close_notify()
     }
 
     /// Forgets the secrets of a connection that its driver knows to be over, although
@@ -646,11 +642,10 @@ impl Connection {
     ///
     /// [`BadCertificate`]: AlertDescription::BadCertificate
     /// [`CertificateExpired`]: AlertDescription::CertificateExpired
-    pub fn abort_with_alert(&mut self, description: AlertDescription) -> Result<(), Error> {
+    pub fn abort_with_alert(&mut self, description: AlertDescription) {
         // A failed connection already queued its fatal alert, if it could;
         // a second one would follow it.
         self.abort(description.for_abort());
-        Ok(())
     }
 
     /// True once the handshake has completed. Not `!is_handshaking`: the
@@ -742,7 +737,7 @@ impl Connection {
             version: settled.version()?,
             cipher_suite: settled.cipher_suite?,
             group: NamedGroup::from_wire(settled.group?)?,
-            retried: settled.hello_retry_request,
+            retried: settled.retry.is_some(),
             peer_signature_scheme: settled.peer_signature_scheme,
         })
     }
@@ -760,7 +755,7 @@ impl Connection {
     /// `true` when a TLS 1.3 HelloRetryRequest was part of this handshake
     /// (received, on a client; sent, on a server) - RFC 8446 §4.1.4.
     pub fn hello_retry_request_used(&self) -> bool {
-        self.session.seen().negotiated().hello_retry_request
+        self.session.seen().negotiated().retry.is_some()
     }
 
     /// TLS 1.3 post-handshake rekey (RFC 9846 §4.7.3): rolls this side's write key
@@ -836,7 +831,7 @@ impl Connection {
     /// The engine's report once the handshake has completed. What the peer
     /// presented is private to the engine before that, since the engine keeps
     /// it from before it is judged and still has it after refusing it.
-    fn established(&self) -> Option<engine::Negotiated<'_>> {
+    fn established(&self) -> Option<engine::EngineReport<'_>> {
         self.is_handshake_complete()
             .then(|| self.session.seen().negotiated())
     }

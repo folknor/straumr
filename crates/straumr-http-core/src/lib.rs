@@ -66,7 +66,7 @@ mod server;
 pub mod status;
 #[cfg(all(test, feature = "client"))]
 mod wipe_growth;
-mod wire;
+pub mod wire;
 mod write;
 
 pub use body::{BodyLength, BodyToken};

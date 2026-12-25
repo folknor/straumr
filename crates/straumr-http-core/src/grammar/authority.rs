@@ -55,18 +55,42 @@ impl<'a> Authority<'a> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedAuthority {
     text: String,
+    endpoint: StoredHostPort,
+}
+
+/// Endpoint metadata for an authority stored inside a larger buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredHostPort {
     host: Host<usize>,
     port: Option<u16>,
     empty_port: bool,
+}
+
+impl StoredHostPort {
+    /// Save the endpoint without borrowing its spelling.
+    pub fn new(endpoint: HostPort<'_>) -> Self {
+        Self {
+            host: endpoint.host.map_name(<[u8]>::len),
+            port: endpoint.port,
+            empty_port: endpoint.empty_port,
+        }
+    }
+
+    /// Supply the original authority slice from the buffer.
+    pub fn view<'a>(&self, text: &'a str) -> HostPort<'a> {
+        HostPort {
+            host: self.host.map_name(|len| &text.as_bytes()[..len]),
+            port: self.port,
+            empty_port: self.empty_port,
+        }
+    }
 }
 
 impl OwnedAuthority {
     pub fn parse(text: String) -> Option<Self> {
         let endpoint = Authority::parse(&text)?.endpoint();
         Some(Self {
-            host: endpoint.host.map_name(<[u8]>::len),
-            port: endpoint.port,
-            empty_port: endpoint.empty_port,
+            endpoint: StoredHostPort::new(endpoint),
             text,
         })
     }
@@ -74,11 +98,7 @@ impl OwnedAuthority {
     pub fn view(&self) -> Authority<'_> {
         Authority {
             text: &self.text,
-            endpoint: HostPort {
-                host: self.host.map_name(|len| &self.text.as_bytes()[..len]),
-                port: self.port,
-                empty_port: self.empty_port,
-            },
+            endpoint: self.endpoint.view(&self.text),
         }
     }
 }

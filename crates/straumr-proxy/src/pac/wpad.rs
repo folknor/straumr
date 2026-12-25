@@ -2,13 +2,16 @@
 //! this machine is in.
 use crate::{
     Error, SettingsHelper, SettingsProgramFailure, WpadFailure,
-    aside::{Unanswered, Unread, aside, read_within},
+    aside::{
+        Unanswered, aside,
+        bounded::{Unread, read_within},
+    },
     system::process::run_unless,
-    tuning::{FILE_BYTES, LOCAL_FILE_READERS},
+    tuning::files,
 };
 use std::io;
 
-static HOST_READS: async_lock::Semaphore = async_lock::Semaphore::new(LOCAL_FILE_READERS);
+static HOST_READS: async_lock::Semaphore = async_lock::Semaphore::new(files::READERS);
 
 /// Parent domains, nearest first, up to the first public suffix. In ASCII, as
 /// they are asked for and as the list has them. None if there cannot be a host
@@ -174,7 +177,7 @@ fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> 
             let Some(file) = opened(std::fs::File::open(path))? else {
                 return Ok(None);
             };
-            match read_within(file, FILE_BYTES, &until) {
+            match read_within(file, files::BYTES, &until) {
                 Ok(mut bytes) => Ok(Some(std::mem::take(&mut *bytes))),
                 Err(Unread::Expired) => Err(WpadFailure::DomainDeadline),
                 Err(Unread::TooLong | Unread::Failed(_)) => Err(WpadFailure::Domain),

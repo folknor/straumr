@@ -445,50 +445,6 @@ gets a type of its own with little on it. The same for the CSR: today `subject()
 rustdoc says so. A `VerifiedRequest` from `verify_self_signed` would let `issue_from_csr` ask for the proof. Enforce: by the type.
 This is a big rewrite and I think it is the right one, after or together with TLS-002.
 
-## TLS-032 - The age of the trust data is recorded nowhere, and nothing asks for a refresh
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-Two tables age: the Public Suffix List and the Mozilla roots.
-
-- `public_suffix_list.rs` states a revision and a digest. Neither its header nor `NOTICE` nor
-  the generator has a date. The upstream file in the repository carries none, so the generator
-  cannot add one.
-- `reference/releasing.md` says "Bring the dependencies up to date if they should be". It
-  mentions neither the suffix list nor `webpki-root-certs`. The caret requirement also lets a
-  dependent keep an old bundle.
-
-So a release can go out with a list of any age, and nobody is told.
-
-The way to refresh has a trap. The documented command pipes the current list. The generator
-knows a revision only from `KNOWN_REVISIONS`, by digest, so a new list gives a table without a
-revision line, and the operator has to find the commit by hand, add it to the script, and
-generate again. The test then demands `NOTICE` as well. That is one value in three hand-kept
-places, held together by `provenance_agrees_with_notice_and_generator`.
-
-Repair: let the script fetch by commit, take revision and commit date as arguments, write
-both to the header, and rewrite the `NOTICE` lines. `KNOWN_REVISIONS` can then go. Add both
-tables to the release procedure.
-
-Enforce: yes. `scripts/check_release.py` can fail if the recorded date is older than a chosen
-number of days, and compare the locked `webpki-root-certs` with the newest one in the index.
-An ordinary gate should not depend on the calendar.
-
-## TLS-034 - The date on which the default issuer policy has to change is only prose
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`IssuerPolicy::accept_p256()` is the default. The rustdoc in `issuers.rs` and
-`docs/tls-trust.md` both say that Chrome and Firefox stop accepting P-256 authorities on
-2027-03-15 and that the default "will change". That is less than three months away. No open
-item in `notes/todo.md` names it. I did not look in `bz`.
-
-The date is spelled twice, and `docs/tls-trust.md` adds "defaults to ... in `0.0.1`", a version
-number that will go stale.
-
-Enforce: partly. The release check could refuse a release after that date while the default
-still accepts. When to change it is a decision.
-
 ## TLS-035 - The five seconds for revocation on Windows cannot be changed or seen
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -504,35 +460,6 @@ as it likes. The rustdoc says it "can block" and gives no duration.
 Repair: a setting on `SystemTrust` with this default.
 
 Enforce: no, beyond having one constant that the docs link to.
-
-## TLS-037 - Installed roots that are left out are reported to nobody
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-| Source | What is left out is told by |
-|---|---|
-| `mozilla()` | a `Warn` event with a count |
-| `add_webpki_roots` | the return value |
-| `add_native_roots_reporting`, `_from` | the return value |
-| `add_native_roots`, `native()`, `configured()` | nobody |
-| `SystemTrust` | `skipped()`, which no code in the workspace calls outside a test |
-
-The rows without an answer are the ones the default policy uses. If one certificate of the
-bundle is broken, say the company's own CA, `configured()` succeeds without it, and what the
-operator sees is `UnknownIssuer` at some server. A bundle of which one root out of 140 loads
-counts as success too.
-
-Files in a directory whose names are not `c_rehash` names are not even in the report:
-`names.retain(..hashed)` drops them silently. Somebody who points `SSL_CERT_DIR` at a folder
-with `corp-ca.pem` gets no hint.
-
-Repair: an event `TlsInstalledRootsSkipped { count }` at the same level as the bundled one,
-sent from `native::load`, and a skip reason for a named directory without any hashed file.
-Events carry no paths by the rule of the diagnostics crate, so the count has to do, and the
-report keeps the paths.
-
-Enforce: a test with the observer. `#[must_use]` on `NativeRoots` and `WebpkiRoots` would catch
-a caller that drops a report.
 
 ## TLS-038 - The same class of event is loud in one place and quiet or missing in another
 
@@ -632,23 +559,14 @@ Enforce: a textlint against `#[cfg(test)]` on a parameter or a field in `tls/pki
 `CheckTime::Skip` is a third switch of the kind: it turns off validity checks and exists only
 in tests.
 
-## TLS-053 - The decisions of Windows and macOS are tested against codes typed by hand
+## TLS-053 - Some codes of macOS are still only typed by hand
 
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
+*From `tls-trust`; paths relative to `crates/straumr-tls/src/system/`.*
 
-This is mostly done well: `decide.rs` compares its codes with `windows-sys` at compile time.
-`macos_decide.rs` cannot, as there are no bindings, and all its `OSStatus` values, the
-encoding `0x0800_0100`, the seconds from 1970 to 2001 and the last second of year 9999 are
-literals, the last three without a name. A wrong one turns "revoked" into an unnamed code.
-
-The keys that `SecTrustCopyExceptions` uses ("SHA1Digest", "SSLHostname" and so on) are Apple's
-undocumented ones. If a release of macOS renames one, the exemption of the name starts to
-refuse and an unknown issuer loses its reason. Both fail closed. Only the macOS workflow, started
-by hand, would show it.
-
-Enforce: a macOS-only test that asks `SecCopyErrorMessageString` for each code and compares the
-symbolic text. Name the three literals; the year 9999 belongs in `x509/time.rs`, which has the
-same number in a test.
+A test on macOS compares eight codes for trust and certificates in `macos_decide.rs` with the headers of the SDK. The
+operational codes there have no such check. Neither have the keys that `SecTrustCopyExceptions` uses ("SHA1Digest",
+"SSLHostname" and so on), which Apple does not document. If a release of macOS renames one, the exemption of the name
+starts to refuse and an unknown issuer loses its reason. Both fail closed, and only the workflow for macOS would show it.
 
 ## TLS-057 - The handshake header and its 24-bit length are decoded in four places
 
@@ -688,38 +606,6 @@ Move: the constructors take the `ServerPlan`, as `ClientConfig::new` takes the `
 defaults move to a `#[cfg(test)]` constructor beside `ClientPlan::of_defaults`.
 
 Enforceable: by the signature.
-
-## TLS-063 - The numbers of `limits.rs` are repeated in prose and messages
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-*Numbers of `limits.rs` repeated in prose.*
-
-`HANDSHAKE.md` (512 KiB, 32 KiB, 4 MiB, 64 KiB, 128 KiB, 64 certificates, 32, 1,024, 64), the crate
-README (1 MiB), `docs/tls-trust.md` (128 KiB), and rustdoc in `connection/mod.rs` ("4 MiB", "65
-updates"), `error.rs` (two times "4 MiB"), `identity.rs` ("64 certificates and 128 KiB"), `peek.rs`
-("64 KiB ceiling"). The private constants cannot be linked from public docs, so a copy is needed
-somewhere. All agree with the code today, except as in finding TLS-064.
-
-Move: `pub` constants for those that a caller meets (`MAX_PENDING_OUTPUT`, `MAX_PENDING_PLAINTEXT`,
-`MAX_HANDSHAKE_REASSEMBLY`, the certificate count), linked from rustdoc instead of quoted. For
-`HANDSHAKE.md` a unit test with `include_str!` that looks for each number formatted from its
-constant.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*`ConfigError` has numbers in its text that are constants elsewhere.*
-
-- `RecordSizeLimit::new` has `64..=RECORD_SIZE_LIMIT_MAX`, and the message says "64 to 16385 bytes". The lower
-  bound has no name, though the codec has one for the upper.
-- "49151 bytes" is in the docs of `ConfigError::Alpn` and of `alpn_fits`. It is computed from `MAX_HRR_COOKIE_LEN` and a bare
-  `8 * 1024`. A change of the cookie limit leaves both comments wrong.
-- "4 MiB" is in `Error::PlaintextBufferFull`, `Error::OutputBufferFull`, `Connection::send` and twice in `HANDSHAKE.md`; "1 MiB" in the README;
-  "64 certificates and 128 KiB" in `Identity::new`, `HANDSHAKE.md` and `docs/tls-trust.md`; "512 KiB" in `HANDSHAKE.md`;
-  "65 updates" in `Connection::request_key_update`.
-
-None has diverged. Users need the numbers and rustdoc cannot interpolate a constant, so the
-copies in prose have to exist. Move: `RECORD_SIZE_LIMIT_MIN` and `write!` in `Display`. For the prose, a test in
-`tls/limits.rs` that reads `HANDSHAKE.md` and the two source files with `include_str!` and looks for each
-value formatted from its constant. That is the only thing that would keep them in step.
 
 ## TLS-065 - No limit can be changed, by an operator or by a test
 
@@ -898,48 +784,6 @@ Move: a completed-handshake event with version, suite, group and whether there w
 numeric or fieldless and so within the rules of the diagnostics crate, for both roles, emitted where
 `Connection` first sees completion. `TlsServerSelected12` is then a special case and can go.
 
-## TLS-084 - Smaller findings in the engines
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-36. **Results that cannot fail.** `Connection::pop`, `pop_into`, `recv`, `recv_into` and
-    `abort_with_alert` return `Result` and always `Ok`. Callers handle an error that does not exist:
-    the example of `drive` maps it into an `io::Error`, and `if let Ok(bytes) = conn.pop()` in the
-    same example hides that it cannot be otherwise. Pre-1.0 is the time to return the value.
-    Enforceable: `clippy::unnecessary_wraps` skips exported items unless
-    `avoid-breaking-exported-api = false`.
-
-37. **`said_goodbye` is a second copy of `sent_close_notify`.** `Connection` sets it from the result of
-    `close`, the engine from having queued the alert. They agree as long as `close` is the only way.
-    `Observed` could be asked instead, and `Remains` keep it.
-
-38. **`hello_retry_request: bool` and `retry_request: Option<..>`** in `engine::Negotiated` say one
-    thing twice, and the server fills only the first. Also `engine::Negotiated` and
-    `error::Negotiated` are different types with one name in the same module tree.
-
-39. **A client makes three TLS 1.2 key pairs whatever it offers.** `Ephemerals::try_generate` draws
-    X25519, P-256 and P-384 for a configuration with one group, and does so in full for a pinned 1.2
-    client before the first byte. The 1.3 side reserves per offered group (`Reserved`). Besides the
-    time, an entropy failure for a group that is not offered ends the connection.
-
-40. **A test that measures time.** `auto_server_resolves_a_client_hello_in_one_byte_records_fed_bytewise`
-    (`tests/records.rs`) fails after five seconds of wall clock on a machine that is shared, and runs in
-    parallel with everything else. `records_parsed` counts the work and is what the unit test in
-    `peek.rs` uses.
-
-41. **`BTreeSet` for a duplicate check** of key shares in `server.rs`, where `parse_extensions` scans,
-    and where `supported.any(..)` consumes the iterator, so a repeated share only passes if the client
-    also repeats the group in `supported_groups`. Refusing repeated groups in the parser would remove
-    the set.
-
-42. **`MAX_EXTENSIONS` is imported in the middle of `codec/handshake.rs`**, and `limits.rs` imports
-    from the codec, which imports from `limits.rs`. Harmless in Rust, but it is why
-    `MAX_PLAINTEXT_FRAGMENT` cannot be seen in the one file for limits.
-
-43. **`SHA-256` for the client's DRBG context** in `sign_client_certificate_verify` and its label
-    `"TLS client CertificateVerify"` are the only derivation labels outside `schedule.rs` and `prf.rs`.
-    Fine as it is. It wants a mention where the labels are listed.
-
 ## TLS-085 - Every enforcement rule over the engines lets something through
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -957,21 +801,6 @@ stop. Together, since the fix is one edit:
 
 Where a type can do it (findings TLS-056, TLS-058, TLS-060, TLS-062, TLS-069, TLS-076), it is the better tool, since none of these
 patterns could be written so that the next variation is caught.
-
-## TLS-088 - Nothing shows that secrets are being exported
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-A configuration with `key_log` gives up its traffic secrets by design. `ClientConfig` and `ServerConfig` have
-accessors for the offer, ALPN, EMS, entropy and the policies of trust, but none for
-the key log, the additional `certificate_verifier`, a pinned `verification_time`, the clock, the record size limit or
-stapling. Neither implements `Debug`. A crate or operator handed a finished
-configuration cannot find out that a key log or a pinned time from a test was left in. See also TLS-097.
-
-Move: `Debug` for both with the settings by name (present or absent, no contents), plus `logs_keys()`. An event
-when `build` makes a configuration with a key log would be worth its line.
-Enforced by: writing that `Debug` with an exhaustive destructuring of `Common`, `ClientSettings` and
-`ServerSettings`, as `EngineCommon::of` already does "so that no setting is forgotten".
 
 ## TLS-090 - The `io::ErrorKind` of a TLS failure is chosen at each call site
 
@@ -1097,13 +926,3 @@ I found no divergence that is not deliberate (a timeout of a read, and the wait 
 has to be put in twice all the same. Move: write the loops once against `Wire`, whose `Poll` a blocking transport gives by
 mapping `WouldBlock` to `Pending` with the error kept beside it, and have the blocking driver decide what a `Pending` means. That is a
 real rewrite of the most delicate file here, and `stream/tests.rs` is a good net for it. Enforced by: there being one loop.
-
-## TLS-106 - `verify_certificates(bool)` is an internal switch behind a public name
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-The public `dangerously_accept_invalid_certificates` calls it with `false`. The only production caller with `true` is
-`SystemTrust` for the built-in backend. A boolean that turns off authentication is a poor shape, tests use the internal
-name some twenty times, and a search for `dangerously_` does not find those. The two `dangerously_` methods are in
-`roots.rs`, and what they do in `tls/config.rs`, with the full warning on the private one. Move: both into `config.rs`, a private
-`built_in()` for the other direction, and the public name in the tests. Falls away with TLS-093. Enforced by: removing the method.

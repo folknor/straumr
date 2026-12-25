@@ -124,6 +124,10 @@ impl From<ContentError> for BodyError {
     }
 }
 
+/// What a client is told if this server is out of threads or places. It may try
+/// again.
+pub(crate) const NO_CAPACITY: FinalStatus = FinalStatus::SERVICE_UNAVAILABLE;
+
 impl BodyError {
     /// The failure of a body, if that is what `error` says itself. What only
     /// has one among its causes may have failed on something else, and what an
@@ -141,7 +145,7 @@ impl BodyError {
             Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
             Self::Malformed(error) => error.status(),
             Self::Content(_) | Self::Io(_) => FinalStatus::BAD_REQUEST,
-            Self::NoThread(_) => FinalStatus::SERVICE_UNAVAILABLE,
+            Self::NoThread(_) => NO_CAPACITY,
             Self::Unavailable | Self::Invariant => FinalStatus::INTERNAL_SERVER_ERROR,
         }
     }
@@ -434,9 +438,11 @@ impl From<ConnectionError> for io::Error {
     }
 }
 
-/// A listener cannot go on, which ended the server. It is the direct payload of the
-/// [`io::Error`] that serving returns, and has the same kind. The original, with the
-/// code of the operating system, is its source.
+/// A listener could not be made ready, or the last of them cannot go on, which ended
+/// the server. One that fails while others go on is only told of, in
+/// [`ListenerEvent::AcceptFailed`](crate::ListenerEvent::AcceptFailed). This is the
+/// direct payload of the [`io::Error`] that serving returns, and has the same kind.
+/// The original, with the code of the operating system, is its source.
 pub struct ListenerError {
     listener: usize,
     operation: &'static str,

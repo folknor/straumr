@@ -69,40 +69,7 @@ fn fingerprint_hex() {
     );
 }
 
-use crate::tls::{ClientConfigBuilder, RootCertStore};
-impl ClientConfigBuilder {
-    /// Disables authentication of the peer. Exposes traffic to active interception.
-    ///
-    /// The policy still decides about the key of the leaf and the handshake signature, and
-    /// its rule for issuers is not applied. The private profile does not permit this:
-    /// [`ConfigError::NotInProfile`](crate::tls::ConfigError::NotInProfile).
-    pub fn dangerously_accept_invalid_certificates(self) -> Self {
-        self.verify_certificates(false)
-    }
-
-    /// Accept a certificate issued for another name. Anyone who holds a
-    /// certificate this configuration trusts, for any name at all, can then
-    /// read and change the traffic. With public roots that is anyone.
-    ///
-    /// Only the comparison with the server name is dropped, DNS name or IP
-    /// address. Every other check of the trust in use still counts: chain,
-    /// validity, usage and revocation, and with a platform verifier what the
-    /// platform trusts or distrusts. [`server_name`](Self::server_name) is
-    /// still required, and a DNS name is still sent as SNI.
-    ///
-    /// Call this after choosing the trust: `platform_verifier` and
-    /// `system_trust` bring the name check back, and
-    /// `dangerously_accept_invalid_certificates` before it is undone, which
-    /// leaves the configured roots. It holds for every connection made from
-    /// the configuration, whatever name [`ClientConfig::with_server_name`] gives
-    /// it, so keep a separate configuration for the server that needs it. The private
-    /// profile does not permit it.
-    ///
-    /// [`ClientConfig::with_server_name`]: crate::tls::ClientConfig::with_server_name
-    pub fn dangerously_accept_invalid_hostnames(self) -> Self {
-        self.exempt_name()
-    }
-}
+use crate::tls::RootCertStore;
 impl RootCertStore {
     /// The bundled Mozilla server roots alone.
     ///
@@ -228,7 +195,8 @@ impl RootCertStore {
     /// as an anchor are skipped and listed in the report. A missing PEM footer
     /// does not hide the next block. An unreadable bundle named by
     /// `SSL_CERT_FILE` or directory named by `SSL_CERT_DIR` aborts the load. An
-    /// empty entry of `SSL_CERT_DIR` names no directory.
+    /// empty entry of `SSL_CERT_DIR` names no directory. How many were skipped is
+    /// also an event of `straumr-diagnostics`, once for each load.
     ///
     /// Unlike OpenSSL, this heeds the two variables in a program with raised
     /// privileges (setuid) as well, where whoever starts it says with them whom
@@ -336,6 +304,8 @@ pub enum SkipReason {
     Io(alloc::sync::Arc<std::io::Error>),
     /// The source is not a regular file.
     NotAFile,
+    /// An explicitly named directory has no OpenSSL hash names.
+    NoHashedFiles,
     /// The file exceeds the limit for its source.
     TooLarge,
     /// It is neither PEM nor DER.
@@ -359,6 +329,7 @@ impl core::fmt::Display for SkipReason {
         f.write_str(match self {
             Self::Io(_) => "it cannot be read",
             Self::NotAFile => "expected a regular root file",
+            Self::NoHashedFiles => "no hashed root files in directory (run c_rehash)",
             Self::TooLarge => "root file is too large",
             Self::UnknownFormat => "neither PEM nor DER",
             Self::NoCertificate => "no certificate in file",
@@ -681,6 +652,9 @@ mod native {
             };
             out.sources.push(dir.clone());
             names.retain(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(hashed));
+            if sources.explicit_dirs && names.is_empty() {
+                skip(&mut out, dir, SkipReason::NoHashedFiles);
+            }
             names.sort();
             for path in names {
                 match read_root_file(&path, MAX_HASHED_FILE_BYTES) {
@@ -690,6 +664,13 @@ mod native {
             }
         }
         *store = staged;
+        // A source that was named and cannot be read is the caller's error, and has
+        // returned above.
+        if !out.skipped.is_empty() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsInstalledRootsSkipped {
+                count: out.skipped.len()
+            });
+        }
         out
     }
 
@@ -842,6 +823,24 @@ mod native {
             );
             let (cert, _) = Certificate::loopback_server(&valid, &[]).unwrap();
             crate::der::pem_encode("CERTIFICATE", cert.to_der())
+        }
+
+        #[test]
+        fn explicitly_named_directory_needs_hash_names() {
+            let scratch = straumr_test_support::Scratch::new("unhashed");
+            let dir = scratch.path();
+            let bundle = dir.join("corp-ca.pem");
+            std::fs::write(&bundle, pem()).unwrap();
+            let mut store = RootCertStore::new();
+            let report = store.add_native_roots_from(Some(&bundle), Some(&[dir.to_path_buf()]));
+            assert_eq!(report.loaded, 1);
+            assert_eq!(report.skipped.len(), 1);
+            assert_eq!(report.skipped[0].path, dir);
+            assert_eq!(report.skipped[0].index, None);
+            assert!(matches!(
+                report.skipped[0].reason,
+                SkipReason::NoHashedFiles
+            ));
         }
 
         #[test]
@@ -1299,18 +1298,30 @@ mod native {
             assert!(!said.contains(MARKER), "{said}");
         }
 
-        /// A directory that is there and empty gives no reason but itself.
+        /// A usual directory that is there and empty gives no reason but itself.
+        /// One that was named is told that it has no hash names.
         #[test]
         fn an_empty_directory_holds_no_usable_root() {
             let dir = straumr_test_support::Scratch::new("empty-directory");
-            let sources = Sources {
-                files: Vec::new(),
-                ..Sources::with_overrides(None, Some(&[dir.path().to_path_buf()]))
-            };
-            let error = load(&mut RootCertStore::new(), &sources)
-                .into_result()
-                .unwrap_err();
-            assert!(matches!(cause(&error), RootsError::Unusable(None)));
+            for explicit_dirs in [false, true] {
+                let sources = Sources {
+                    files: Vec::new(),
+                    explicit_dirs,
+                    ..Sources::with_overrides(None, Some(&[dir.path().to_path_buf()]))
+                };
+                let error = load(&mut RootCertStore::new(), &sources)
+                    .into_result()
+                    .unwrap_err();
+                let cause = cause(&error);
+                assert!(
+                    matches!(
+                        (explicit_dirs, cause),
+                        (false, RootsError::Unusable(None))
+                            | (true, RootsError::Unusable(Some(SkipReason::NoHashedFiles)))
+                    ),
+                    "{cause:?}"
+                );
+            }
         }
     }
 }

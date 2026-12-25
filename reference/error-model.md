@@ -244,16 +244,19 @@ failure, unless it is directly the `BodyError` of the request.
 A driver that serves one connection returns what ended it as a `ConnectionError`. What goes
 wrong besides, and everything in a listener, goes to one `EventSink`. Its channel never waits
 for the receiver: an event without room is dropped and counted. A request holds the channel
-weakly, and work that may outlive its connection strongly. Only what a listener
-cannot recover from ends the server, as a `ListenerError`: it names the listener and what that
+weakly, and work that may outlive its connection strongly. A listener that cannot recover is
+retired and told of as `AcceptFailed`, while the others go on. Only if it was the last one, or
+could not be made ready, does that end the server, as a `ListenerError`: it names the listener and what that
 could not do, and has the system's own error, with its code, as its source. A failure of the
 wait for all listeners is nobody's in particular and stays the system's error.
 
 A 408 is only for a budget of the driver itself that is marked as such. Any other `TimedOut`
 can be that of a dead connection. Errors with the mark reach the application, which may pass
-one on through a stream of its own, so the driver takes the mark off whatever a stream
+one on through a stream of its own, so the driver takes the mark off what a stream
 returns (`time::of_stream`): its own budgets run out beside the calls of the stream and never
-in one. The reply to a failed upload belongs to that upload: each
+in one. The blocking drivers do so for every call. On Tokio only reads go through it, those of
+a request's body included, since only a request that has not come in can be answered with a
+408. Writes, flushes, the shutdown and the output of HTTP/2 do not. The reply to a failed upload belongs to that upload: each
 layer settles the status by the upload of the request it passed on, and the server once more
 by the original one. A reply that already answers another failed upload does not count as the
 answer to this one.
@@ -297,6 +300,16 @@ Nobody is dropped only because the server ends while it is parked. After the cut
 itself and reports by the usual way: the first failure of its output or the error of its session
 comes before the cut. A guard (`Ending`) reports what is dropped all the same, and knows of the
 cut alone.
+
+A parked session has one failure at most, the first in this table that applies. Nothing
+tells of the others.
+
+| What happened | What is reported |
+|---|---|
+| The session returned an error of its own, also if its output failed before or after that | that error, as the application's |
+| The session returned an error that only passes on the failure of its output | the failure of the output |
+| The output failed, whatever the session made of it: ignored it, asked to wait or closed | the failure of the output, and the session is not called again |
+| Neither, and the time of the connection or the server's drain is up | the `Cancelled` that says which |
 
 When the HTTP/2 engine resets an open stream for a peer fault, `ResetCause::Local`
 keeps the `StreamError` that decided the wire code. A frame error or a rejected field

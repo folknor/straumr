@@ -1131,9 +1131,9 @@ mod tests {
 
     /// Regenerates the fixed-base table source (`src/ec/p256_gtable.rs`) for
     /// the current [`COMB_W`]. Run with:
-    /// `cargo test --release gen_p256_gen_table -- --ignored --nocapture`
-    /// and paste the emitted `static`s between the file's header comment and
-    /// EOF. The non-ignored `gen_table_matches_computed` test keeps the
+    /// `brokkr test -p straumr-tls gen_p256_gen_table -- --ignored --nocapture`
+    /// Paste the emitted `static`s between the header comment and EOF, then
+    /// run `brokkr fmt`. The non-ignored `gen_table_matches_computed` test keeps the
     /// pasted constants honest on every test run.
     #[test]
     #[ignore = "table generator; emits Rust source on stdout"]
@@ -1528,87 +1528,5 @@ mod tests {
         assert!(bool::from(
             curve.jac_double(&Jacobian::IDENTITY).z.is_zero()
         ));
-    }
-
-    /// Manual microbenchmark of the group operations and the P-256 users
-    /// (`cargo test --release --all-features microbench_group_ops -- --ignored --nocapture`).
-    #[test]
-    #[ignore = "manual microbenchmark"]
-    fn microbench_group_ops() {
-        use crate::ec::BoxedEcdhPrivateKey;
-        use crate::ec::BoxedEcdsaPrivateKey;
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
-        use core::hint::black_box;
-        use std::println;
-        use std::time::Instant;
-
-        fn time<F: FnMut()>(name: &str, iters: u32, mut f: F) {
-            for _ in 0..(iters / 10).max(1) {
-                f();
-            }
-            let t = Instant::now();
-            for _ in 0..iters {
-                f();
-            }
-            let ns = t.elapsed().as_nanos() as f64 / iters as f64;
-            if ns < 10_000.0 {
-                println!("  {name:<36} {ns:>10.1} ns/op");
-            } else {
-                println!("  {name:<36} {:>10.2} us/op", ns / 1000.0);
-            }
-        }
-
-        let curve = P256::new();
-        let n = P256::order();
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-microbench", b"nonce", &[]);
-        let mut rand_fe = || random_fe(&mut rng).reduce(&n);
-        let k1 = rand_fe();
-        let k2 = rand_fe();
-        let (qx, qy) = curve.to_affine(&curve.mul_generator(&k2)).unwrap();
-        let qa = curve.lift_affine(&qx, &qy);
-        let q = curve.mul_generator(&k2);
-
-        let mut p = q;
-        time("point_add", 500_000, || p = curve.point_add(&p, &qa));
-        black_box(p);
-        let mut p = q;
-        time("double", 500_000, || p = curve.double(&p));
-        black_box(p);
-        time("to_affine", 20_000, || {
-            black_box(curve.to_affine(black_box(&q)));
-        });
-        time("scalar_mul (CT)", 2_000, || {
-            black_box(curve.scalar_mul(black_box(&k1), black_box(&qa)));
-        });
-        time("mul_generator (CT)", 5_000, || {
-            black_box(curve.mul_generator(black_box(&k1)));
-        });
-        time("mul_double_vartime", 2_000, || {
-            black_box(curve.mul_double_vartime(black_box(&k1), black_box(&k2), black_box(&qa)));
-        });
-
-        let mut rng = HmacDrbg::<Sha256>::fixed(b"p256-microbench-keys", b"nonce", &[]);
-        let sk = BoxedEcdsaPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap();
-        let pk = sk.public_key();
-        let msg = b"hello world, this is a benchmark message of modest length";
-        let sig = sk.sign::<Sha256>(msg).unwrap();
-        time("ECDSA sign", 5_000, || {
-            black_box(sk.sign::<Sha256>(black_box(msg)).unwrap());
-        });
-        time("ECDSA verify", 2_000, || {
-            pk.verify::<Sha256>(black_box(msg), black_box(&sig))
-                .unwrap();
-        });
-        let e1 = BoxedEcdhPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng).unwrap();
-        let p2 = BoxedEcdhPrivateKey::try_generate(crate::ec::CurveId::P256, &mut rng)
-            .unwrap()
-            .public_key();
-        time("ECDH public_key", 5_000, || {
-            black_box(e1.public_key());
-        });
-        time("ECDH diffie_hellman", 2_000, || {
-            black_box(e1.diffie_hellman(black_box(&p2)).unwrap());
-        });
     }
 }

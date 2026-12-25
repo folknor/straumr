@@ -29,14 +29,25 @@ struct PathLock {
     _file: File,
 }
 impl PathLock {
-    /// None if there is no lock to be had: the file cannot be made, the file
-    /// system has no locks, or somebody keeps it for longer than `patience`.
-    /// All it guards against are two servers that start or stop at the same
-    /// moment, which is no reason not to serve.
-    fn take(socket: &Path, patience: Duration) -> Option<Self> {
+    /// Go on without one if there is none to be had. All it guards against are
+    /// two servers that start or stop at the same moment, which is no reason not
+    /// to serve.
+    fn take_or_report(socket: &Path) -> Option<Self> {
+        Self::take(socket, PATIENCE)
+            .inspect_err(|error| {
+                straumr_diagnostics::report!(
+                    straumr_diagnostics::Event::ServerPathLockUnavailable { kind: error.kind() }
+                );
+            })
+            .ok()
+    }
+
+    /// Fails if the file cannot be made or the file system has no locks, and
+    /// with `WouldBlock` if somebody keeps it for longer than `patience`.
+    fn take(socket: &Path, patience: Duration) -> io::Result<Self> {
         const PAUSE: Duration = Duration::from_millis(2);
         let mut name = OsString::from(".");
-        name.push(socket.file_name()?);
+        name.push(socket.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         name.push(".straumr-lock");
         let name = socket.with_file_name(name);
         let start = Instant::now();
@@ -46,29 +57,30 @@ impl PathLock {
                 .create(true)
                 .truncate(false)
                 .mode(0o600)
-                .open(&name)
-                .ok()?;
+                .open(&name)?;
             match file.try_lock() {
                 // Whoever had it before has removed the name, and somebody
                 // else may have a new file under it by now.
-                Ok(()) if is_named(&file, &name) => return Some(Self { name, _file: file }),
+                Ok(()) if is_named(&file, &name) => return Ok(Self { name, _file: file }),
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => thread::sleep(PAUSE),
                 Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(TryLockError::Error(_)) => {
+                Err(TryLockError::Error(error)) => {
                     // Nobody can lock it here.
                     drop(std::fs::remove_file(&name));
-                    return None;
+                    return Err(error);
                 }
             }
             if start.elapsed() >= patience {
-                return None;
+                return Err(io::ErrorKind::WouldBlock.into());
             }
         }
     }
 }
 impl Drop for PathLock {
     fn drop(&mut self) {
+        // Not reported: a file left here is not locked, the next to come takes
+        // it, and nobody has to do anything about it.
         drop(std::fs::remove_file(&self.name));
     }
 }
@@ -115,7 +127,7 @@ fn check_parent(path: &Path) -> io::Result<()> {
 pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
     let path = std::path::absolute(path)?;
     check_parent(&path)?;
-    let _lock = PathLock::take(&path, PATIENCE);
+    let _lock = PathLock::take_or_report(&path);
     prepare(&path)?;
     let listener = std::os::unix::net::UnixListener::bind(&path)?;
     let file = SocketFile::new(path)?;
@@ -139,13 +151,22 @@ impl Drop for SocketFile {
         if !ours() {
             return;
         }
-        let _lock = PathLock::take(&self.path, PATIENCE);
+        let _lock = PathLock::take_or_report(&self.path);
         // The listener is closed first. A later bind can even reuse
         // its inode, so check for a live socket under the lock too.
-        if ours() {
-            drop(prepare(&self.path));
+        if ours()
+            && let Err(error) = prepare(&self.path)
+            && error.kind() != io::ErrorKind::AddrInUse
+        {
+            cleanup_failed(&error);
         }
     }
+}
+
+pub(super) fn cleanup_failed(error: &io::Error) {
+    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerSocketCleanupFailed {
+        kind: error.kind()
+    });
 }
 
 /// Clear `path` for a bind: remove a socket file that no listener serves, as
@@ -404,7 +425,7 @@ mod tests {
         let name = scratch.path().join(".s.sock.straumr-lock");
         // It cannot be opened as a file.
         fs::create_dir(&name).unwrap();
-        assert!(PathLock::take(&path, PATIENCE).is_none());
+        assert!(PathLock::take(&path, PATIENCE).is_err());
         drop(UnixListener::bind(&path).unwrap());
         drop(bind(path.clone()).unwrap());
         assert!(!path.exists());
@@ -412,7 +433,8 @@ mod tests {
 
         // Nor is it waited for without end.
         let held = PathLock::take(&path, PATIENCE).unwrap();
-        assert!(PathLock::take(&path, Duration::from_millis(20)).is_none());
+        let late = PathLock::take(&path, Duration::from_millis(20)).err();
+        assert_eq!(late.unwrap().kind(), io::ErrorKind::WouldBlock);
         assert!(name.exists());
         drop(held);
         assert!(is_empty(scratch.path()));

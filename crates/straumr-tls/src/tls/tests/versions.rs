@@ -35,7 +35,7 @@ fn hybrid_only_groups_exclude_tls12_before_building_engines() {
     ));
     let mut client = Connection::client(&client_cfg).unwrap();
     let mut server = Connection::server(&server_cfg);
-    let flight = client.pop().unwrap();
+    let flight = client.pop();
     let hello = ClientHello::decode(&flight[9..]).unwrap();
     assert_eq!(
         ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS),
@@ -88,12 +88,12 @@ fn suites_decide_the_versions_of_both_roles() {
     ] {
         let mut client = Connection::client(client).unwrap();
         let mut server = Connection::server(server);
-        let first = client.pop().unwrap();
+        let first = client.pop();
         let hello = ClientHello::decode(&first[9..]).unwrap();
         let versions = ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS);
         assert_eq!(versions, offer);
         server.feed(&first).unwrap();
-        let flight = server.pop().unwrap();
+        let flight = server.pop();
         assert_eq!(sentinel(&flight), marked);
         client.feed(&flight).unwrap();
         drive_pair(&mut client, &mut server);
@@ -101,7 +101,7 @@ fn suites_decide_the_versions_of_both_roles() {
     }
     let mut client = Connection::client(&new_client).unwrap();
     let mut server = Connection::server(&old_server);
-    server.feed(&client.pop().unwrap()).unwrap_err();
+    server.feed(&client.pop()).unwrap_err();
     assert_eq!(
         both_client
             .to_builder()
@@ -148,7 +148,7 @@ fn pinned_tls13_server_rejects_tls12_client() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
     let mut server = Connection::server(&tls13_server_cfg());
     drop(client.drive());
-    let ch = client.pop().unwrap();
+    let ch = client.pop();
     assert!(!ch.is_empty());
     // The pinned 1.3 engine cannot negotiate the 1.2-only ClientHello: it
     // rejects with protocol_version rather than silently downgrading. The suites have
@@ -165,14 +165,14 @@ fn auto_server_resolves_on_fragmented_client_hello() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
     let mut server = Connection::server(&auto_server_cfg());
     drop(client.drive());
-    let ch = client.pop().unwrap();
+    let ch = client.pop();
     assert!(ch.len() > 8);
     // Feed all but the last byte one at a time: must never resolve early.
     for b in &ch[..ch.len() - 1] {
         server.feed(core::slice::from_ref(b)).unwrap();
         assert!(!server.is_handshake_complete());
         assert_eq!(server.negotiated_version(), None);
-        assert!(server.pop().unwrap().is_empty());
+        assert!(server.pop().is_empty());
     }
     // The final byte completes the ClientHello and resolves to TLS 1.2.
     server.feed(&ch[ch.len() - 1..]).unwrap();
@@ -189,7 +189,7 @@ fn auto_server_rejects_zero_length_handshake_fragment() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&auto_server_cfg());
     drop(client.drive());
-    let ch = client.pop().unwrap();
+    let ch = client.pop();
     let mut wire = alloc::vec![22u8, 0x03, 0x01, 0x00, 0x00];
     wire.extend_from_slice(&ch);
     assert!(matches!(server.feed(&wire), Err(Error::UnexpectedMessage)));
@@ -247,12 +247,12 @@ fn pinned_tls13_client_rejects_tls12_server() {
     let mut errored = false;
     for _ in 0..16 {
         drop(client.drive());
-        let c = client.pop().unwrap_or_default();
+        let c = client.pop();
         if !c.is_empty() && server.feed(&c).is_err() {
             errored = true;
             break;
         }
-        let s = server.pop().unwrap_or_default();
+        let s = server.pop();
         if !s.is_empty() && client.feed(&s).is_err() {
             errored = true;
             break;
@@ -279,9 +279,9 @@ fn auto_client_aborts_on_downgrade_sentinel() {
     let mut server = Connection::server(&auto_server_cfg());
     let mut stripped = Connection::client(&tls12_client_cfg()).unwrap();
     drop(stripped.drive());
-    let ch12 = stripped.pop().unwrap();
+    let ch12 = stripped.pop();
     server.feed(&ch12).unwrap();
-    let sh_flight = server.pop().unwrap();
+    let sh_flight = server.pop();
     assert!(!sh_flight.is_empty());
 
     // A real auto client (which offered 1.3) must treat the sentinel-bearing

@@ -11,12 +11,14 @@ pub(crate) const SOCKS_ADDRESSES: usize = 4;
     all(unix, any(test, not(target_os = "macos"))),
     all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
 ))]
-pub(crate) const HELPER_POLL: Duration = Duration::from_millis(1);
-#[cfg(any(
-    all(unix, any(test, not(target_os = "macos"))),
-    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
-))]
-pub(crate) const HELPER_OUTPUT: usize = 1 << 20;
+pub(crate) mod helper {
+    use std::time::Duration;
+
+    pub(crate) const FIRST_POLL: Duration = Duration::from_millis(1);
+    pub(crate) const MAX_POLL: Duration = Duration::from_millis(100);
+    pub(crate) const OUTPUT: usize = 1 << 20;
+    pub(crate) const READERS: usize = super::BLOCKING_READERS;
+}
 
 pub(crate) const LOGIN_SWEEP: usize = 64;
 pub(crate) const LOGIN_CAPACITY: usize = 1024;
@@ -37,23 +39,16 @@ const _: () = assert!(BLOCKING_READERS > LOOKUP_CAPACITY);
 /// evaluate a script for several targets at once.
 pub(crate) const LOOKUP_PLACES: usize = 4;
 #[cfg(any(
-    all(unix, any(test, not(target_os = "macos"))),
-    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
-))]
-pub(crate) const HELPER_READERS: usize = BLOCKING_READERS;
-/// Reads of `kioslaverc`, and as many of the host name files. Each holds a
-/// thread, also when it was given up. Well above `LOOKUP_CAPACITY`.
-#[cfg(any(
     all(unix, not(target_os = "macos")),
     all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
 ))]
-pub(crate) const LOCAL_FILE_READERS: usize = BLOCKING_READERS;
-/// For every `kioslaverc` together, and for each of the host name files.
-#[cfg(any(
-    all(unix, not(target_os = "macos")),
-    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
-))]
-pub(crate) const FILE_BYTES: usize = 1 << 20;
+pub(crate) mod files {
+    /// Each group of settings or host files gets its own permits. A reader can
+    /// hold a thread after its caller gives up.
+    pub(crate) const READERS: usize = super::BLOCKING_READERS;
+    /// Shared by the settings files together, or applied to each host file.
+    pub(crate) const BYTES: usize = 1 << 20;
+}
 #[cfg(target_os = "macos")]
 pub(crate) const CF_RUN_LOOP_SLICE: Duration = Duration::from_millis(50);
 /// Evaluations of a script by CFNetwork, one for each lookup under way. Each holds
@@ -82,9 +77,10 @@ pub(crate) mod pac {
     pub(crate) const DNS_WORKERS: usize = 16;
     pub(crate) const SCRIPT_WORKERS: usize = 64;
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-    pub(crate) const SCRIPT_READERS: usize = super::BLOCKING_READERS;
-    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-    pub(crate) const REDIRECTS: usize = 3;
+    pub(crate) mod fetch {
+        pub(crate) const READERS: usize = super::super::BLOCKING_READERS;
+        pub(crate) const REDIRECTS: usize = 3;
+    }
 }
 
 /// Time limits and cache lifetimes for the portable PAC engine. Any of them

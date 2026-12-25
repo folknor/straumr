@@ -392,6 +392,8 @@ pub enum Setting {
     Askpass,
     /// The name of an extra option, by its position, counting from 0.
     OptionName(usize),
+    /// Index of an additional inherited variable.
+    EnvironmentName(usize),
     /// The value of an extra option, by its position, counting from 0.
     OptionValue(usize),
     /// A session timeout.
@@ -411,6 +413,7 @@ impl fmt::Display for Setting {
             Self::ConfigFile => "the configuration file",
             Self::Program => "the SSH program",
             Self::Askpass => "the askpass program",
+            Self::EnvironmentName(index) => return write!(f, "environment variable #{index}"),
             Self::OptionName(index) => return write!(f, "the name of extra option #{index}"),
             Self::OptionValue(index) => return write!(f, "the value of extra option #{index}"),
             Self::Timeout => "the timeout",
@@ -432,6 +435,8 @@ pub enum SettingFault {
     UnsafeText,
     /// It holds something other than ASCII letters and digits.
     NotAlphanumeric,
+    /// Expected an ASCII identifier.
+    InvalidIdentifier,
     /// It holds a line break or a NUL.
     LineBreakOrNul,
     /// It has more than `max` bytes.
@@ -470,6 +475,7 @@ impl fmt::Display for SettingFault {
             Self::Empty => "is empty",
             Self::NotAHost => "is not a host name or address",
             Self::UnsafeText => "is not one that ssh accepts",
+            Self::InvalidIdentifier => "is not an ASCII identifier",
             Self::NotAlphanumeric => "holds more than ASCII letters and digits",
             Self::LineBreakOrNul => "holds a line break or a NUL",
             Self::TooLong { max } => return write!(f, "has more than {max} bytes"),

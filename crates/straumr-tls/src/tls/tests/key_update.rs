@@ -9,13 +9,13 @@ fn key_update_round_trips_and_is_counted() {
     drive_pair(&mut client, &mut server);
     client.request_key_update().unwrap();
     client.send(b"after rekey").unwrap();
-    server.feed(&client.pop().unwrap()).unwrap();
-    assert_eq!(server.recv().unwrap(), b"after rekey");
+    server.feed(&client.pop()).unwrap();
+    assert_eq!(server.recv(), b"after rekey");
     assert_eq!(server.peer_key_updates(), 1);
     // The server owes a reply, sent with its next write.
     server.send(b"reply").unwrap();
-    client.feed(&server.pop().unwrap()).unwrap();
-    assert_eq!(client.recv().unwrap(), b"reply");
+    client.feed(&server.pop()).unwrap();
+    assert_eq!(client.recv(), b"reply");
     assert_eq!(
         (client.sent_key_updates(), client.peer_key_updates()),
         (1, 1)

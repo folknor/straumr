@@ -42,9 +42,13 @@ VERIFIERS = [
     "straumr-tls system::tests::system_stapled_response",
 ]
 
+# The one list of the programs that the tests run. The workflows install them and leave
+# it to this test to say what is missing. Windows has fewer.
+PEERS = ["straumr-test-support host_peers_are_installed"]
+
 # By `sys.platform`.
 REQUIRED = {
-    "linux": EVERYWHERE + [
+    "linux": EVERYWHERE + PEERS + [
         # The local gate builds for the CPU of its machine, which this leaves out.
         "straumr-tls cpu::tests::build_stays_within_sandy_bridge",
         "straumr-tls::system http::system_ureq_hostname_exemption",
@@ -52,7 +56,7 @@ REQUIRED = {
         "straumr-server web::park::tests::native_backend",
         "straumr-sftp::openssh a_key_opens_a_working_session",
     ],
-    "darwin": EVERYWHERE + VERIFIERS + [
+    "darwin": EVERYWHERE + PEERS + VERIFIERS + [
         # Only CFNetwork itself can say what an exception to the proxy covers.
         "straumr-proxy system::cfnetwork::tests::exceptions_cover_what_cfnetwork_says",
         # Nowhere else is a PAC script in the settings read and run.

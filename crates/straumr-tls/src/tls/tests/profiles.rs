@@ -386,9 +386,9 @@ type Judged = Result<Option<u16>, Error>;
 fn lying_server(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> Judged {
     let mut client = Connection::client(client).unwrap();
     let mut server = Connection::server(server);
-    let hello = client.pop().unwrap();
+    let hello = client.pop();
     server.feed(&hello).unwrap();
-    let flight = messages(&server.pop().unwrap());
+    let flight = messages(&server.pop());
     let ours = codec::ClientHello::decode(&hello[9..]).unwrap().random;
     let theirs = codec::ServerHello::decode(&flight[0][4..]).unwrap().random;
     let mut wire = Vec::new();
@@ -424,14 +424,14 @@ fn lying_server(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> 
 fn lying_client(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> Judged {
     let mut client = Connection::client(client).unwrap();
     let mut server = Connection::server(server);
-    let hello = client.pop().unwrap();
+    let hello = client.pop();
     server.feed(&hello).unwrap();
-    let flight = server.pop().unwrap();
+    let flight = server.pop();
     client.feed(&flight).unwrap();
     let mut transcript = [messages(&hello), messages(&flight)].concat().concat();
     let (mut wire, mut signed) = (Vec::new(), false);
     // The rest is encrypted, and is about what was really said.
-    for message in messages(&client.pop().unwrap()) {
+    for message in messages(&client.pop()) {
         let said = match (message[0], &lie.shows, lie.signs) {
             (hs_type::CERTIFICATE, Some(chain), _) => certificate_message(chain),
             (hs_type::CERTIFICATE_VERIFY, _, Some((scheme, key))) => {
@@ -1366,7 +1366,7 @@ fn a_server_cannot_choose_another_group() {
                 let what = format!("{policy:?} {version:?} of {versions:?}: {group:#06x}");
                 if version == TLSv1_2 {
                     // The hello for both versions has the hybrid, and this version has none.
-                    let hello = Connection::client(&ours).unwrap().pop().unwrap();
+                    let hello = Connection::client(&ours).unwrap().pop();
                     let hello = codec::ClientHello::decode(&hello[9..]).unwrap();
                     let said =
                         codec::extension::find(&hello.extensions, ExtensionType::SUPPORTED_GROUPS);
@@ -1409,7 +1409,7 @@ fn a_server_cannot_choose_another_group() {
                         ],
                     };
                     let mut client = Connection::client(&ours).unwrap();
-                    client.pop().unwrap();
+                    client.pop();
                     let result = client.feed(&record(&hello.encode()));
                     assert_eq!(result.err(), Some(ILLEGAL), "{what}");
                 }
@@ -1551,8 +1551,8 @@ fn the_exact_terms_of_each_server_profile() {
             // As it is on the wire. There is one list, for both.
             let hello = Connection::client(&peer(TLSv1_2, &roots).build().unwrap());
             let mut connection = Connection::server(&server);
-            connection.feed(&hello.unwrap().pop().unwrap()).unwrap();
-            let flight = messages(&connection.pop().unwrap());
+            connection.feed(&hello.unwrap().pop()).unwrap();
+            let flight = messages(&connection.pop());
             let request = flight.iter().find(|m| m[0] == hs_type::CERTIFICATE_REQUEST);
             let request = codec::CertificateRequest12::decode(&request.unwrap()[4..]).unwrap();
             assert_eq!(request.sig_schemes, old.request.schemes);
@@ -2124,9 +2124,9 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
     for bad in [Some(true), Some(false), None] {
         let mut client = Connection::client(&c).unwrap();
         let mut server = Connection::server(&s);
-        server.feed(&client.pop().unwrap()).unwrap();
-        client.feed(&server.pop().unwrap()).unwrap();
-        server.feed(&client.pop().unwrap()).unwrap();
+        server.feed(&client.pop()).unwrap();
+        client.feed(&server.pop()).unwrap();
+        server.feed(&client.pop()).unwrap();
         let sign = |end: &mut Connection, is_server| {
             let request = end.signature_request().unwrap();
             assert_eq!(request.scheme, SignatureScheme::MLDSA65);
@@ -2155,7 +2155,7 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
         if !sign(&mut server, true) {
             continue;
         }
-        client.feed(&server.pop().unwrap()).unwrap();
+        client.feed(&server.pop()).unwrap();
         if !sign(&mut client, false) {
             continue;
         }
@@ -2212,10 +2212,7 @@ fn mldsa_signing_entropy_is_fallible_on_either_side() {
         Some(error.clone())
     );
     let mut c = Connection::client(&c).unwrap();
-    assert_eq!(
-        Connection::server(&s).feed(&c.pop().unwrap()),
-        Err(error.clone())
-    );
+    assert_eq!(Connection::server(&s).feed(&c.pop()), Err(error.clone()));
     assert_eq!(
         LocalSigner::new(leaf.key())
             .start_sign(

@@ -933,7 +933,10 @@ impl Listen {
         }
         let stop = &self.events.stop;
         let mut id = 0u64;
-        let mut retries = vec![crate::admission::AcceptBackoff::default(); self.sources.len()];
+        // None for a listener that failed for good. It keeps its index.
+        let mut retries =
+            vec![Some(crate::admission::AcceptBackoff::default()); self.sources.len()];
+        let mut live = self.sources.len();
         let (wake, mut fds) = {
             let wake = Arc::new(Bell::new()?);
             *stop
@@ -968,7 +971,10 @@ impl Listen {
             }
             let mut quiet = true;
             // One peer from each listener in turn, so none starves another.
-            for (source, (bound, retry)) in self.sources.iter().zip(&mut retries).enumerate() {
+            for (source, (bound, state)) in self.sources.iter().zip(&mut retries).enumerate() {
+                let Some(retry) = state else {
+                    continue;
+                };
                 if retry.remaining(stop.now()).is_some() {
                     continue;
                 }
@@ -988,7 +994,14 @@ impl Listen {
                             listener: source,
                             kind: error.kind(),
                         });
-                        return Err(ListenerError::wrap(source, "accept", error));
+                        // One broken socket does not take down the others.
+                        // The event says that it is gone.
+                        *state = None;
+                        live -= 1;
+                        if live == 0 {
+                            return Err(ListenerError::wrap(source, "accept", error));
+                        }
+                        continue;
                     }
                 };
                 quiet = false;
@@ -1017,6 +1030,7 @@ impl Listen {
                 let next = next.instant().map(|_| next.left(now).min(MAX_WAIT));
                 let backoff = retries
                     .iter()
+                    .flatten()
                     .filter_map(|retry| retry.remaining(now))
                     .min();
                 let timeout = wait.into_iter().chain(next).chain(backoff).min();
@@ -1024,7 +1038,7 @@ impl Listen {
                     .sources
                     .iter()
                     .zip(&retries)
-                    .filter(|(_, retry)| retry.remaining(now).is_none())
+                    .filter(|(_, state)| state.is_some_and(|retry| retry.remaining(now).is_none()))
                     .map(|(bound, _)| bound);
                 fds.clear();
                 use rustix::event::{PollFd, PollFlags, poll};
@@ -1178,45 +1192,20 @@ fn wait_resource_pressure_and_listener_context() {
 }
 
 pub(crate) fn retryable_accept(error: &io::Error) -> bool {
-    use io::ErrorKind::*;
-    if matches!(
-        error.kind(),
-        Interrupted
-            | ConnectionAborted
-            | ConnectionReset
-            | OutOfMemory
-            | NetworkDown
-            | NetworkUnreachable
-            | HostUnreachable
-    ) {
-        return true;
-    }
+    // Only a listener that is broken itself is retired. Unknown errors can concern a single
+    // peer (including firewall refusals) or transient resource pressure.
     #[cfg(unix)]
     {
         use rustix::io::Errno;
-        let errno = Errno::from_io_error(error);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if matches!(
-            errno,
-            Some(
-                Errno::NONET
-                    | Errno::PROTO
-                    | Errno::NOPROTOOPT
-                    | Errno::OPNOTSUPP
-                    | Errno::HOSTDOWN
-            )
-        ) {
-            return true;
-        }
-        matches!(errno, Some(Errno::NFILE | Errno::MFILE | Errno::NOBUFS))
+        !matches!(
+            Errno::from_io_error(error),
+            Some(Errno::BADF | Errno::INVAL | Errno::NOTSOCK)
+        )
     }
     #[cfg(windows)]
     {
-        // Winsock values are defined uniformly across Windows architectures.
-        matches!(
-            error.raw_os_error(),
-            Some(10024 | 10050 | 10051 | 10053 | 10054 | 10055 | 10064 | 10065)
-        )
+        // WSAEINVAL (socket is not listening), WSAENOTSOCK (invalid socket).
+        !matches!(error.raw_os_error(), Some(10022 | 10038))
     }
 }
 
@@ -1225,6 +1214,7 @@ pub(crate) fn retryable_accept(error: &io::Error) -> bool {
 fn linux_retries_pending_errors_and_resource_pressure() {
     use rustix::io::Errno;
     for errno in [
+        Errno::PERM,
         Errno::INTR,
         Errno::NFILE,
         Errno::MFILE,

@@ -10,7 +10,7 @@ other targets) and build the workspace documentation with warnings denied.
 See reference/releasing.md for the separate clean-tree and CI requirements.
 """
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from graphlib import TopologicalSorter
 import hashlib
 import json
@@ -27,7 +27,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_package_files import GENERATED, check_files
 from workspace import DEPENDENCY_TABLES, ROOT, cargo, published, read, run, workspace
 
-TARGET = ROOT / "target" / "release-check"
+# Not under target/, which cargo clean empties: the archives and the report are the
+# evidence of a release. Git ignores it.
+OUTPUT = ROOT / "release"
 MAX_UPLOAD = 10 * 1024 * 1024
 # Release verification requires exactly one registry.
 [registry] = read(ROOT / "deny.toml")["sources"]["allow-registry"]
@@ -176,11 +178,19 @@ def check_package(pkg, path, packages, graph, checksums, commit):
     yield from check_lock(pkg, tomllib.loads(files["Cargo.lock"].decode())["package"], graph, checksums)
 
 
-def package_all(target, selection, warnings, *features):
+def suffix_list_date():
+    table = ROOT / "crates/straumr-tls/src/tls/pki/public_suffix_list.rs"
+    dates = re.findall(r"^// publicsuffix/list date: (\S+)$", table.read_text(encoding="utf-8"), re.M)
+    if len(dates) != 1:
+        raise ValueError(f"expected one date in {table.name}, found {len(dates)}")
+    return dates[0]
+
+
+def package_all(target, env, selection, warnings, *features):
     # Cargo verifies each package in its own ephemeral workspace. Its local
     # registry is keyed by the build directory, which must be fresh for this run.
     cargo("package", "--registry", "crates-io", "--allow-dirty", *selection, *features,
-          warnings=warnings)
+          env=env, warnings=warnings)
     archives = {}
     for path in (target / "package").glob("*.crate"):
         with path.open("rb") as file:
@@ -188,33 +198,39 @@ def package_all(target, selection, warnings, *features):
     return archives
 
 
-def check(target):
+def check(target, env):
     dirty = bool(run("git", "--no-optional-locks", "status", "--porcelain"))
     commit = run("git", "rev-parse", "HEAD").decode().strip()
     config = read(ROOT / "Cargo.toml")["workspace"]
     lock = read(ROOT / "Cargo.lock")["package"]
-    packages = workspace()
+    packages = workspace(env)
     members = published(packages)
     graph = resolution(lock)
     errors = list(check_workspace(config, packages, members, graph))
     if errors:
         sys.exit("\n".join(errors))
     report = [f"release: order: {', '.join(order(members))}"]
-    print(report[0], flush=True)
+    [roots] = [p["version"] for p in lock if p["name"] == "webpki-root-certs"]
+    report.append(f"release: compare with upstream, see reference/releasing.md: Public Suffix List "
+                  f"of {suffix_list_date()}, webpki-root-certs {roots}")
+    if datetime.now(timezone.utc).date() >= date(2027, 3, 15):
+        report.append("release: owner review due for the P-256 issuer default (docs/tls-trust.md)")
+    for line in report:
+        print(line, flush=True)
     selection = [arg for name in members for arg in ("-p", name)]
     warnings = set()
-    archives = package_all(target, selection, warnings)
+    archives = package_all(target, env, selection, warnings)
     expected = {(p["name"], p["version"]): target / "package" / f"{p['name']}-{p['version']}.crate"
                 for p in members.values()}
     if archives.keys() != set(expected.values()):
         sys.exit("cargo package did not produce exactly the selected archives")
     for path in archives:
         path.unlink()
-    if package_all(target, selection, warnings, "--all-features") != archives:
+    if package_all(target, env, selection, warnings, "--all-features") != archives:
         sys.exit("packages changed between default and all-feature builds")
 
-    os.environ["CARGO_ENCODED_RUSTDOCFLAGS"] = "-D\x1fwarnings"
-    cargo("doc", "--quiet", "--no-deps", "--keep-going", "--all-features", *selection)
+    cargo("doc", "--quiet", "--no-deps", "--keep-going", "--all-features", *selection,
+          env={**env, "CARGO_ENCODED_RUSTDOCFLAGS": "-D\x1fwarnings"})
 
     checksums = {(p["name"], p["version"]): p["checksum"] for p in lock
                  if p.get("source") == CRATES_IO and p["name"] not in packages}
@@ -236,16 +252,16 @@ def check(target):
 
 
 def main():
-    TARGET.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=TARGET, prefix="") as scratch:
+    OUTPUT.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=OUTPUT, prefix="") as scratch:
         target = Path(scratch)
-        os.environ.update(CARGO_TARGET_DIR=scratch, CARGO_BUILD_BUILD_DIR=scratch,
-                          CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0", TMPDIR=scratch)
-        archives, warnings, commit, dirty, report = check(target)
+        env = {**os.environ, "CARGO_TARGET_DIR": scratch, "CARGO_BUILD_BUILD_DIR": scratch,
+               "CARGO_NET_OFFLINE": "true", "RUSTUP_AUTO_INSTALL": "0", "TMPDIR": scratch}
+        archives, warnings, commit, dirty, report = check(target, env)
         # Retain only verified archives. Never clean or reuse a previous run.
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         state = "-dirty" if dirty else ""
-        output = Path(tempfile.mkdtemp(dir=TARGET, prefix=f"package-{commit[:12]}-{stamp}{state}-"))
+        output = Path(tempfile.mkdtemp(dir=OUTPUT, prefix=f"package-{commit[:12]}-{stamp}{state}-"))
         sizes = {path: path.stat().st_size for path in archives}
         for path in sizes:
             path.rename(output / path.name)

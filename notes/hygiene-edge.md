@@ -325,16 +325,6 @@ What `read` in `posix.rs` does with two active connections, a missing helper or 
 code is therefore untested: the parsers are, the sequence is not. A
 `trait Helpers { fn run(...) }` handed to `read` would do, and the variant could go.
 
-## EDGE-029 - The helper's supervisor really sleeps under an injected clock
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`supervise` in `system/process.rs` polls the child each millisecond with
-`thread::sleep(HELPER_POLL.min(end.left()))`, on a thread of its own, for as long as the
-program lives after closing its output. Under a clock that stands still that is 1,000
-wake-ups a second until the child goes. `Child::wait` on the supervising thread with the kill
-from the waiting one, or `pidfd`/`kqueue` through rustix, would end the polling.
-
 ## EDGE-030 - Two writers of one attempt, kept apart by a comment
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -416,24 +406,6 @@ help.
 - Nothing in this crate writes a file, in production or in its tests outside the shared
   scratch directory.
 
-## EDGE-037 - Two platform predicates are written out eight and twenty-six times
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`any(all(unix, any(test, not(target_os = "macos"))), all(feature = "pac", any(test,
-not(any(windows, target_os = "macos")))))` stands on `HELPER_POLL`, `HELPER_OUTPUT`,
-`HELPER_READERS`, `SettingsHelper::command`, `system::process`, and three items in
-`aside.rs`. `FILE_READERS` and `FILE_BYTES` have a near twin with another first arm.
-`any(test, not(any(windows, target_os = "macos")))` stands on nearly every item of the
-fetching half of `pac/script.rs`. Nobody can review these, and the sweeps `windows` and
-`macos` that would notice a wrong one run by hand.
-
-Move: split `pac/script.rs` (2,264 lines) into `pac/engine.rs` (Boa, host functions,
-budget), `pac/cache.rs` and `pac/fetch.rs` with one `#[cfg]` on the `mod` line; put the
-helper constants into `system/process.rs`' module under its one `cfg`. `tuning.rs` can
-then name them through nested modules, as it does with `pac`. Enforce: a text rule that a
-`cfg` with `target_os` may stand on `mod` lines only, in `pac/`.
-
 ## EDGE-038 - `connector.rs` holds four things
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -480,42 +452,6 @@ Move: `command` resolves the program as `validate` does. Then `connect` is `vali
 start, there is one rule, and a typo is the same error by both ways.
 Enforce: `SshCommand.program` as a newtype `ResolvedProgram(PathBuf)` that only
 `resolve_program` makes.
-
-## EDGE-045 - A test process and its test agree by strings
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`sftp_peer.rs` and `sftp_process.rs` share, each with its own spelling, the roles (`"fail"`,
-`"flood"`, `"bequeath"` and others), the files `go`, `verdict` and `log`, the exit code 7, the
-texts `went wrong`, `late`, `final`, `still here`, and the size of the flood (500 times
-1000 bytes there, 500 000 here). `LIFE` (20 s) has to be below the 30 s in `judged`. The
-half second in `heir` has to be longer than `REAP_BACKOFF_MAX`, which is private to
-the crate. An unknown role panics, so that one shows itself. A renamed file ends as "the
-descendant never looked" after 30 seconds.
-
-The opening messages `[0, 0, 0, 5, 2, 0, 0, 0, 3]` are written out three times there, in the
-tests of `driver/blocking.rs`, and as `printf` escapes in two shell scripts of
-`tests/common/mod.rs`. The shell function `take()` is in `common::shell` and again in
-`text_after_the_server_has_spoken_is_not_about_the_login`.
-
-Move: a small module of the family tests with the roles as an enum, the names and the
-numbers, used by both sides. `openssh.rs` uses `common::process`.
-Enforce: the enum makes an unknown role impossible.
-
-## EDGE-050 - The environment that `ssh` gets is written down nowhere
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`isolated_environment` keeps twelve variables, and `SSH_AUTH_SOCK` for `Auth::Default`. The
-README and `docs/security.md` say "a small fixed environment". What is left out shows as
-something else: without `SHELL` a `ProxyCommand` runs under `/bin/sh` and not under the
-user's shell, and without `KRB5CCNAME` a login by a Kerberos ticket
-(with the option `GSSAPIAuthentication`) does not find one kept in another place than usual. There is no way to add one. The way out that is offered,
-`SshConfigFile::User`, passes everything on and forbids the built-in askpass.
-
-Move: the list in the rustdoc of `SshConfigFile::Isolated`, and a method to add a variable by
-name.
-Enforce: a public constant that the rustdoc shows, so text and code are one.
 
 ## EDGE-051 - What becomes of a failed kill depends on the crate
 
@@ -617,20 +553,6 @@ Move: `SftpEnded { session, reason }`, from `Client::end_with`, which is the one
 every end goes through, and `SftpPipeFailed { op, kind }` from `PipeFailure::new` for all.
 Enforce: both are single places already. A test like `tests/diagnostics.rs` for each reason.
 
-## EDGE-062 - A `close` that runs out of time is a success
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`poll_close` returns `Ok` when `shutdown_timeout` passes, and the process is killed. By then
-every request has its answer, so no data is at risk and `Ok` can be defended. But the caller
-waited a minute by default, and neither the result nor an event says why. `Timeout`
-has no variant for it. The rustdoc of `Sftp::close` says that it is killed, and not that this
-is success.
-
-Move: an event with the reason, and a shorter default. A minute is the idle limit, which
-is about a transfer, copied to a moment where nothing is left to transfer.
-Enforce: EDGE-060.
-
 ## EDGE-064 - The end of the connection is an error with an empty payload, made at thirteen places
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -689,14 +611,3 @@ Three of these are worth doing as one change each:
 3. **A `clippy.toml` for the crate**, as straumr-proxy has one, with `std::env`,
    `File::open`, `thread::sleep`, `tokio::time::sleep` and `Instant::now`. The `workspace`
    script already compares the family's list with that of a crate that has its own.
-
-## EDGE-073 - A NetworkManager profile that goes away during the lookup may fail all of it
-
-*Read from the code, not verified; paths relative to `crates/straumr-proxy/src/`.*
-
-`system/posix.rs` asks `nmcli` for the active connections and then for the proxy settings of all of them in one call. If
-one of them disappears in between, `nmcli` may answer with an error for the whole call, and the read of the settings
-fails, for every target and until it is tried again. Before there was one call for each, and only that profile was lost.
-
-Move: find out what `nmcli` prints and returns for a list with an unknown UUID. If it fails as a whole, list and ask once
-more, and only then give up.

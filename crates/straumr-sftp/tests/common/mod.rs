@@ -262,15 +262,17 @@ pub fn pattern(length: usize) -> Vec<u8> {
         .collect()
 }
 
+const VERSION: &str = "printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'";
+
+pub const TAKE: &str = "take() { dd bs=1 count=\"$1\" 2>/dev/null || exit 1; }";
+
 /// Runs `script`, with `$1` as `arg`. There, `take N` passes on the next N bytes
 /// of the input and leaves what follows. `head -c` may take more than that.
 pub fn shell(script: &str, arg: &std::path::Path) -> Command {
     let mut command = straumr_test_support::require_peer("sh");
     command
         .arg("-c")
-        .arg(format!(
-            "take() {{ dd bs=1 count=\"$1\" 2>/dev/null || exit 1; }}; {script}"
-        ))
+        .arg(format!("{TAKE}; {script}"))
         .arg("sh")
         .arg(arg);
     command
@@ -281,8 +283,7 @@ pub fn shell(script: &str, arg: &std::path::Path) -> Command {
 /// It takes the opening message first, as a server does. One that ended without
 /// that could be gone before the client had said anything.
 pub fn process(rest: &str, arg: &std::path::Path) -> Command {
-    let version = "printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'";
-    shell(&format!("take 9 >/dev/null; {version}; {rest}"), arg)
+    shell(&format!("take 9 >/dev/null; {VERSION}; {rest}"), arg)
 }
 
 /// A command that closes its standard error and speaks SFTP once the scratch
@@ -295,8 +296,10 @@ pub fn closes_stderr() -> (Scratch, io::PipeReader, Command, std::fs::File) {
     command
         .args([
             "-c",
-            "exec 2>&-; until [ -e \"$1\" ]; do sleep 0.02; done; \
-             printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'; exec cat >/dev/null",
+            &format!(
+                "exec 2>&-; until [ -e \"$1\" ]; do sleep 0.02; done; \
+             {VERSION}; exec cat >/dev/null"
+            ),
             "sh",
         ])
         .arg(scratch.path("closed"));

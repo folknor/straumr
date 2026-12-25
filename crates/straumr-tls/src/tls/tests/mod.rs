@@ -82,7 +82,7 @@ fn tls13_client_builder() -> super::super::ClientConfigBuilder {
     ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
         .server_name("tls.example")
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
 }
 
 /// Server configuration whose version range spans TLS 1.2 and 1.3 (the
@@ -123,7 +123,7 @@ fn tls12_client_cfg() -> ClientConfig {
     ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_2))
         .server_name("tls.example")
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .build()
         .unwrap()
 }
@@ -172,7 +172,7 @@ fn auto_client_cfg() -> ClientConfig {
     ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3))
         .server_name("tls.example")
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .build()
         .unwrap()
 }
@@ -254,3 +254,25 @@ mod retry;
 mod signing;
 mod stapling;
 mod versions;
+
+#[test]
+fn configs_report_key_logging_without_formatting_the_sink() {
+    struct Sink;
+    impl crate::tls::KeyLog for Sink {
+        fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+    }
+
+    assert!(!tls13_client_cfg().logs_keys());
+    assert!(!tls13_server_cfg().logs_keys());
+    let sink = alloc::sync::Arc::new(Sink);
+    let client = tls13_client_builder()
+        .key_log(alloc::sync::Arc::<Sink>::clone(&sink))
+        .build()
+        .unwrap();
+    let server = tls13_server_builder().key_log(sink).build().unwrap();
+    assert!(client.logs_keys() && server.logs_keys());
+    for report in [alloc::format!("{client:?}"), alloc::format!("{server:?}")] {
+        assert!(report.contains("key_log: true"));
+        assert!(!report.contains("Sink"));
+    }
+}

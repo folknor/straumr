@@ -65,10 +65,15 @@ fn scale_idle_blocking() {
     }
     let opened = start.elapsed();
     std::thread::sleep(Duration::from_millis(500));
+    let idle_threads = status("Threads:");
+    assert!(
+        idle_threads < threads + N / 10,
+        "{idle_threads} threads for {N} idle peers"
+    );
     println!(
         "{N} idle in {opened:?}: RSS KiB including loopback clients {rss} -> {}, threads {threads} -> {}",
         status("VmRSS:"),
-        status("Threads:")
+        idle_threads
     );
     let start = Instant::now();
     for s in &mut clients {

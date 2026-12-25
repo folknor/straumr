@@ -12,7 +12,7 @@
 use crate::fields;
 use crate::{
     AcceptKey, ConfigError, Connection, Keepalive, Limits, RequestRefusal, ServerHandshake,
-    grammar::{Authority, Host, HostPort, Origin, Subprotocol, check_extra, trim_ows},
+    grammar::{Host, HostPort, Origin, Subprotocol, check_extra, trim_ows},
     url::{Endpoint, Transport},
 };
 
@@ -266,7 +266,7 @@ pub struct AcceptPolicy {
     limits: Limits,
     keepalive: Keepalive,
     /// Allowed `Host` authorities, validated; empty means any.
-    hosts: std::sync::Arc<[Authority<String>]>,
+    hosts: std::sync::Arc<[straumr_http_core::grammar::OwnedAuthority]>,
     /// Whether the endpoint is reached over TLS, when known.
     endpoint: Endpoint,
 }
@@ -354,18 +354,13 @@ impl<'a> Decision<'a> {
             out,
             straumr_http_core::status::SWITCHING_PROTOCOLS,
         );
-        let mut write_field = |name: &str, value: &[u8]| {
-            // budget: caller: extra fields beyond the fixed handshake
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(b": ");
-            out.extend_from_slice(value);
-            out.extend_from_slice(b"\r\n");
-        };
         for (name, value) in self.response_fields() {
-            write_field(name, value);
+            straumr_http_core::wire::upgrade_field(out, name, value)
+                .expect("validated handshake field");
         }
         for (name, value) in extra {
-            write_field(name, value);
+            // budget: caller: extra fields beyond the fixed handshake
+            straumr_http_core::wire::upgrade_field(out, name, value).expect("checked extra field");
         }
         out.extend_from_slice(b"\r\n");
     }
@@ -611,8 +606,8 @@ impl AcceptPolicy {
         // budget: caller
         let mut list = Vec::with_capacity(hosts.len());
         for entry in hosts {
-            match HostPort::parse(entry.as_bytes()) {
-                Some(hp) if !hp.empty_port => list.push(Authority::new(entry.to_string(), hp)),
+            match straumr_http_core::grammar::OwnedAuthority::parse(entry.to_string()) {
+                Some(host) if !host.view().endpoint().empty_port => list.push(host),
                 _ => return Err(ConfigError::InvalidHost),
             }
         }
@@ -669,7 +664,7 @@ impl AcceptPolicy {
     ///
     /// See [`with_hosts`](Self::with_hosts).
     pub fn hosts(&self) -> impl Iterator<Item = &str> {
-        self.hosts.iter().map(|host| host.text.as_str())
+        self.hosts.iter().map(|host| host.view().as_str())
     }
 
     /// Whether `host` is allowed by the `Host` list (always, when empty).
@@ -685,7 +680,7 @@ impl AcceptPolicy {
             Endpoint::BehindProxy => None,
         };
         self.hosts.iter().any(|entry| {
-            let want = entry.view(&entry.text);
+            let want = entry.view().endpoint();
             want.host.eq_ignore_ascii_case(&got.host)
                 && want.port.or(default) == got.port.or(default)
         })

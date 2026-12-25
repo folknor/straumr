@@ -35,7 +35,8 @@ pub enum ListenerEvent {
         listener: usize,
         total: u64,
     },
-    /// A fatal accept error, reported before draining connections.
+    /// This listener accepts nobody any more. The others go on, and the server
+    /// ends with the last one.
     AcceptFailed {
         listener: usize,
         kind: io::ErrorKind,

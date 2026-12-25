@@ -1,6 +1,7 @@
-target
-research
-briefs
+/target
+/release/
+/research
+/briefs
 .brokkr
 .codex
 .agents

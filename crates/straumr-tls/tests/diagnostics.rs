@@ -4,14 +4,14 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use straumr_diagnostics::Event;
+use straumr_diagnostics::{Event, TlsRole};
 use straumr_tls::{
     rng::{OsRng, RngError},
     rsa::BoxedRsaPrivateKey,
     signature_registry::SignatureScheme,
     tls::{
         ClientConfig, ClientPolicy, Connection, EntropySource, Error, HandshakeSigner, Identity,
-        LocalSigner, ServerConfig, ServerPolicy, SignOp, SigningKey,
+        KeyLog, LocalSigner, ServerConfig, ServerPolicy, SignOp, SigningKey,
     },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
@@ -63,15 +63,21 @@ impl HandshakeSigner for Signer {
 }
 
 #[test]
-fn a_source_that_fails_a_signer_is_reported_once_for_each_draw() {
+fn the_observer_hears_of_failed_draws_key_logs_and_skipped_roots() {
     static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
     straumr_diagnostics::set_observer(|event| {
-        if matches!(event, Event::TlsEntropyUnavailable) {
+        if matches!(
+            event,
+            Event::TlsEntropyUnavailable
+                | Event::TlsKeyLogEnabled { .. }
+                | Event::TlsInstalledRootsSkipped { .. }
+        ) {
             EVENTS.lock().unwrap().push(event);
         }
     })
     .unwrap();
-    let reported = || std::mem::take(&mut *EVENTS.lock().unwrap()).len();
+    let events = || std::mem::take(&mut *EVENTS.lock().unwrap());
+    let reported = || events().len();
 
     let key = || {
         BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../testdata/rsa2048_test_a.pem")).unwrap()
@@ -97,7 +103,7 @@ fn a_source_that_fails_a_signer_is_reported_once_for_each_draw() {
             .dangerously_accept_invalid_certificates()
             .build()
             .unwrap();
-        Connection::client(&client).unwrap().pop().unwrap()
+        Connection::client(&client).unwrap().pop()
     };
     let server = |identity| {
         let well = Arc::new(Well::default());
@@ -150,4 +156,31 @@ fn a_source_that_fails_a_signer_is_reported_once_for_each_draw() {
     let asked = local().start_sign(SignatureScheme(0x0804), b"m", &dry);
     assert_eq!(asked.err(), Some(unavailable));
     assert_eq!(reported(), 0);
+
+    struct Sink;
+    impl KeyLog for Sink {
+        fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+    }
+    let client = ClientConfig::builder(ClientPolicy::public());
+    client.key_log(Arc::new(Sink)).build().unwrap();
+    let role = TlsRole::Client;
+    assert_eq!(events(), [Event::TlsKeyLogEnabled { role }]);
+    let identity = Identity::new(chain(), SigningKey::Rsa(key())).unwrap();
+    let server = ServerConfig::builder(ServerPolicy::public(), identity);
+    server.key_log(Arc::new(Sink)).build().unwrap();
+    let role = TlsRole::Server;
+    assert_eq!(events(), [Event::TlsKeyLogEnabled { role }]);
+
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+    {
+        let scratch = straumr_test_support::Scratch::new("skipped-roots");
+        let bundle = scratch.path().join("bundle.pem");
+        let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        std::fs::write(&bundle, bad.repeat(2)).unwrap();
+        let mut roots = straumr_tls::tls::RootCertStore::new();
+        let report = roots.add_native_roots_from(Some(&bundle), Some(&[]));
+        let count = report.skipped.len();
+        assert_eq!(count, 2);
+        assert_eq!(events(), [Event::TlsInstalledRootsSkipped { count }]);
+    }
 }

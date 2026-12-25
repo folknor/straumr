@@ -5,7 +5,9 @@
 //! [`HostPort`] and [`Origin`] additionally require a concrete endpoint.
 
 mod authority;
-pub use authority::{Authority, Host, HostPort, Loopback, Origin, OriginForm, OwnedAuthority};
+pub use authority::{
+    Authority, Host, HostPort, Loopback, Origin, OriginForm, OwnedAuthority, StoredHostPort,
+};
 
 mod class;
 pub(crate) use class::is_qdtext;

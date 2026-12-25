@@ -284,7 +284,7 @@ fn a_configuration_offers_what_it_says() {
             client = client.issuers(issuers);
         }
         let client = client.build().unwrap();
-        let sent = Connection::client(&client).unwrap().pop().unwrap();
+        let sent = Connection::client(&client).unwrap().pop();
         let hello = ClientHello::decode(&sent[9..]).unwrap();
         let schemes = |ty| {
             ext::find(&hello.extensions, ty)
@@ -658,8 +658,8 @@ fn what_cannot_be_used_is_no_configuration() {
     let client = unverifying_client(TLSv1_2, TLSv1_2).build().unwrap();
     let mut client = Connection::client(&client).unwrap();
     let mut server = Connection::server(&server);
-    server.feed(&client.pop().unwrap()).unwrap();
-    assert!(server.pop().unwrap().len() > 1 << 24);
+    server.feed(&client.pop()).unwrap();
+    assert!(server.pop().len() > 1 << 24);
 }
 
 /// A verifier that waits says so in either role, so that a driver can take it off the
@@ -836,7 +836,7 @@ fn the_offer_is_blamed_only_before_the_servers_hello() {
         let config = config.build().unwrap();
         let start = || {
             let mut client = Connection::client(&config).unwrap();
-            let hello = client.pop().unwrap();
+            let hello = client.pop();
             (client, hello)
         };
         let (mut client, _) = start();
@@ -852,12 +852,10 @@ fn the_offer_is_blamed_only_before_the_servers_hello() {
             let (mut client, hello) = start();
             let mut server = server(ServerPolicy::public().versions(&[*served]));
             server.feed(&hello).unwrap();
-            let flight = server.pop().unwrap();
+            let flight = server.pop();
             // All that it has to say, and the alert as it is protected then.
-            server
-                .abort_with_alert(AlertDescription::HandshakeFailure)
-                .unwrap();
-            let both = [flight, server.pop().unwrap()].concat();
+            server.abort_with_alert(AlertDescription::HandshakeFailure);
+            let both = [flight, server.pop()].concat();
             assert_eq!(
                 client.feed(&both),
                 Err(Error::AlertReceived(AlertDescription::HandshakeFailure)),
@@ -870,7 +868,7 @@ fn the_offer_is_blamed_only_before_the_servers_hello() {
             let policy = ServerPolicy::public().key_exchange_groups(&[X25519]);
             let mut server = server(policy.tls13_only());
             server.feed(&hello).unwrap();
-            let mut retry = server.pop().unwrap();
+            let mut retry = server.pop();
             retry.extend(ALERT);
             let error = client.feed(&retry).unwrap_err();
             let Error::OfferRefused(refusal) = &error else {
@@ -902,7 +900,7 @@ fn tls12_and_tls13_withhold_alpn_when_the_server_cannot_answer() {
         let mut client = Connection::client(&offer).unwrap();
         let mut server = Connection::server(&config);
         assert_eq!(
-            server.feed(&client.pop().unwrap()),
+            server.feed(&client.pop()),
             Err(Error::NothingInCommon(Negotiated::Group))
         );
         assert_eq!(server.alpn_selected(), None, "{version:?}");
@@ -927,18 +925,18 @@ fn tls12_and_tls13_report_alpn_with_the_servers_answer() {
             .unwrap();
         let mut server = Connection::server(&config);
         let mut client = Connection::client(&offer).unwrap();
-        server.feed(&client.pop().unwrap()).unwrap();
+        server.feed(&client.pop()).unwrap();
         if version == TLSv1_3 {
             assert!(server.hello_retry_request_used());
             assert_eq!(server.negotiated_version(), Some(TLSv1_3));
             assert_eq!(server.alpn_selected(), None);
-            client.feed(&server.pop().unwrap()).unwrap();
+            client.feed(&server.pop()).unwrap();
             assert_eq!(client.negotiated_version(), Some(TLSv1_3));
-            server.feed(&client.pop().unwrap()).unwrap();
+            server.feed(&client.pop()).unwrap();
         }
         assert_eq!(server.alpn_selected(), chosen);
         assert_eq!(client.alpn_selected(), None);
-        client.feed(&server.pop().unwrap()).unwrap();
+        client.feed(&server.pop()).unwrap();
         assert_eq!(client.alpn_selected(), chosen);
         let result = run(&mut client, &mut server);
         assert_eq!((result.client, result.server), (Ok(()), Ok(())));

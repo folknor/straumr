@@ -636,7 +636,7 @@ fn a_device_that_does_not_sign_holds_no_listener() {
                 let server = start(kind, acceptor, budget, 1);
                 let mut peer = tcp(server.addr);
                 let mut client = Connection::client(&trust(&id).build().unwrap()).unwrap();
-                peer.write_all(&client.pop().unwrap()).unwrap();
+                peer.write_all(&client.pop()).unwrap();
                 assert!(heard.recv_timeout(TIME).unwrap());
                 let since = Instant::now();
                 let mut server = Some(server);
@@ -654,7 +654,7 @@ fn a_device_that_does_not_sign_holds_no_listener() {
                     // The only place is another client's now.
                     let mut next = tcp(server.as_ref().unwrap().addr);
                     let mut client = Connection::client(&trust(&id).build().unwrap()).unwrap();
-                    next.write_all(&client.pop().unwrap()).unwrap();
+                    next.write_all(&client.pop()).unwrap();
                     assert!(heard.recv_timeout(TIME).unwrap(), "{what}");
                     drop(next);
                 }

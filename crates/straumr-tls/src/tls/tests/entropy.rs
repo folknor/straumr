@@ -166,7 +166,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
     .unwrap();
     let client_cfg = ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .server_name("rng.example")
         .build()
         .unwrap();
@@ -179,14 +179,14 @@ fn server_drives_handshake_from_injected_entropy_source() {
     // a handful of iterations is plenty).
     for _ in 0..16 {
         loop {
-            let out = client.pop().unwrap();
+            let out = client.pop();
             if out.is_empty() {
                 break;
             }
             server.feed(&out).unwrap();
         }
         loop {
-            let out = server.pop().unwrap();
+            let out = server.pop();
             if out.is_empty() {
                 break;
             }

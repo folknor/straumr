@@ -1061,6 +1061,68 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_broken_listener_leaves_the_others_serving() {
+    for tokio in [false, true] {
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |_| async { ok() });
+        let listeners = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+        let handles = [0, 1].map(|i: usize| listeners[i].try_clone().unwrap());
+        let addr = listeners[1].local_addr().unwrap();
+        let (tx, events) = mpsc::sync_channel(8);
+        let serving = thread::spawn(move || {
+            if tokio {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let listeners = listeners.map(|listener| {
+                        listener.set_nonblocking(true).unwrap();
+                        tokio::net::TcpListener::from_std(listener).unwrap()
+                    });
+                    let server = runtime::Server::new(app).with_events(tx);
+                    server.tcp(listeners, std::future::pending()).await
+                })
+            } else {
+                let [first, second] = listeners;
+                let server = web::blocking::Server::new(app)
+                    .tcp(first)
+                    .tcp(second)
+                    .with_events(tx);
+                server.serve().map(drop)
+            }
+        });
+        for (index, handle) in handles.iter().enumerate() {
+            // Twice, so that the loop has turned with a listener retired.
+            for _ in 0..2 {
+                let mut peer = connect(addr);
+                peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                let mut reply = Vec::new();
+                peer.read_to_end(&mut reply).unwrap();
+                assert!(reply.starts_with(b"HTTP/1.1 200 "));
+            }
+            socket2::SockRef::from(handle)
+                .shutdown(Shutdown::Both)
+                .unwrap();
+            let event = events.recv_timeout(TIME).unwrap();
+            assert!(
+                matches!(event, ListenerEvent::AcceptFailed { listener, .. } if listener == index),
+                "{event:?}"
+            );
+        }
+        let ended = serving.join().unwrap().unwrap_err();
+        let ended = ended
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<straumr_server::ListenerError>();
+        assert_eq!(ended.unwrap().listener(), 1);
+        assert!(events.iter().next().is_none(), "reported twice");
+    }
+}
+
 /// A stop comes while the upload is waited for, and so does the end of the
 /// connection's time.
 #[test]

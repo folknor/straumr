@@ -425,7 +425,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             let mut socket = socket;
             let mut conn = conn;
             if !server {
-                socket.write_all(&conn.pop().unwrap()).unwrap();
+                socket.write_all(&conn.pop()).unwrap();
             }
             let hello = damaged_hello(&mut socket, server, damage);
             if damage == Damage::ChangedCiphertext {
@@ -443,7 +443,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 }
             } else {
                 assert_eq!(conn.feed(&hello), Err(Error::IllegalParameter));
-                assert_eq!(conn.pop().unwrap(), [21, 3, 3, 0, 2, 2, 47]);
+                assert_eq!(conn.pop(), [21, 3, 3, 0, 2, 2, 47]);
             }
             continue;
         }

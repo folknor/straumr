@@ -332,6 +332,11 @@ impl TcpOptions {
         user_timeout_floor: Some(Duration::from_secs(90)),
     };
 
+    /// What is capped or ignored here is no diagnostic. The floor is on by default
+    /// in the web servers and only Linux knows it, so every start elsewhere would
+    /// warn of nothing anybody can change. The caps are hours or weeks long and
+    /// harmless, and the options say so themselves.
+    ///
     /// A connection that is over takes no option on macOS, see [`refused_as_over`]. There
     /// it goes on without them, and the next call on it says what has become of it,
     /// as on the other systems.

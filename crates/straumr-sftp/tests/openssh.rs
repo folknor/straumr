@@ -723,9 +723,9 @@ fn text_after_the_server_has_spoken_is_not_about_the_login() {
     let limits = straumr_sftp::proto::Extension::LIMITS.name;
     fs::write(world.dir.path("version"), common::version(&[(limits, "1")])).unwrap();
     let body = format!(
-        "take() {{ dd bs=1 count=\"$1\" 2>/dev/null || exit 1; }}\n\
-         take 9 >/dev/null\ncat '{}'\ntake 1 >/dev/null\n\
+        "{}\ntake 9 >/dev/null\ncat '{}'\ntake 1 >/dev/null\n\
          echo \"sshconnect2.c:verify_host_key_callback():1 (pid=$$): Host key\" >&2\nexit 255",
+        common::TAKE,
         world.dir.remote("version"),
     );
     let config = world

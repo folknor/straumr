@@ -18,6 +18,10 @@
 //! This module is the building block for the TLS 1.2 handshake's master
 //! secret derivation, `key_block` expansion (writing the read/write keys and
 //! salts for `RecordCrypter12`), and Finished `verify_data`.
+//!
+//! The client signer in `crypto/sign.rs` also uses a local personalization
+//! string, `TLS client CertificateVerify`, followed by the wire version and
+//! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
 use super::schedule::{HashAlg, with_suite_hash};
 use crate::hash::{Digest, Hmac};

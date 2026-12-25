@@ -18,6 +18,7 @@ use super::policy::{ClientPolicy, Offer, PolicySetting, Resolved, ServerPolicy};
 use super::version::ProtocolVersion;
 use crate::tls::SupportedCipherSuite;
 use crate::x509::Time;
+use straumr_diagnostics::TlsRole;
 
 /// Client-authentication policy for a server (mTLS).
 #[derive(Clone)]
@@ -357,7 +358,105 @@ pub struct ServerConfig {
     pub(crate) engines: Arc<ServerEngines>,
 }
 
+impl Common {
+    /// A key log that was left in gives the traffic away and changes nothing else that
+    /// anybody would notice.
+    fn report_key_log(&self, role: TlsRole) {
+        if self.key_log.is_some() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsKeyLogEnabled { role });
+        }
+    }
+}
+
+impl core::fmt::Debug for Common {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            clock: _,
+            rng,
+            crls,
+            verification_time,
+            alpn_protocols,
+            record_size_limit,
+            require_extended_master_secret,
+            key_log,
+            certificate_verifier,
+        } = self;
+        f.debug_struct("Common")
+            .field("clock", &"configured")
+            .field("rng", &rng.is_some())
+            .field("crls", &!crls.is_empty())
+            .field("verification_time", &verification_time.is_some())
+            .field("alpn_protocols", &!alpn_protocols.is_empty())
+            .field("record_size_limit", &record_size_limit.is_some())
+            .field(
+                "require_extended_master_secret",
+                require_extended_master_secret,
+            )
+            .field("key_log", &key_log.is_some())
+            .field("certificate_verifier", &certificate_verifier.is_some())
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let ClientSettings {
+            policy,
+            common,
+            identity,
+            roots,
+            server_auth,
+            request_stapled_crl,
+        } = self.settings.as_ref();
+        let (auth, checks_name) = match server_auth {
+            ServerAuth::Builtin(check) => ("builtin", matches!(check, NameCheck::Required)),
+            ServerAuth::Platform(_, check) => ("platform", matches!(check, NameCheck::Required)),
+            ServerAuth::Dangerous => ("disabled", false),
+        };
+        f.debug_struct("ClientConfig")
+            .field("common", common)
+            .field("private_policy", &policy.is_private())
+            .field("server_name", &self.server_name.is_some())
+            .field("identity", &identity.is_some())
+            .field("roots", &!roots.is_empty())
+            .field("server_auth", &auth)
+            .field("checks_name", &checks_name)
+            .field("request_stapled_crl", request_stapled_crl)
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let ServerSettings {
+            policy,
+            common,
+            identity: _,
+            client_auth,
+            stapled_crl,
+            stapled_ocsp_response,
+            #[cfg(test)]
+                chain_ocsp_responses: _,
+            #[cfg(test)]
+                unchecked_staples: _,
+        } = self.settings.as_ref();
+        f.debug_struct("ServerConfig")
+            .field("common", common)
+            .field("private_policy", &policy.is_private())
+            .field("identity", &true)
+            .field("client_auth", &client_auth.is_some())
+            .field("stapled_crl", &stapled_crl.is_some())
+            .field("stapled_ocsp_response", &stapled_ocsp_response.is_some())
+            .finish()
+    }
+}
+
 impl ClientConfig {
+    /// Whether this configuration exports traffic secrets to a key log.
+    pub fn logs_keys(&self) -> bool {
+        self.settings.common.key_log.is_some()
+    }
+
     /// A client that permits what `policy` does and trusts nobody yet. The policy stays,
     /// here and in what [`to_builder`](Self::to_builder) makes of the result.
     pub fn builder(policy: ClientPolicy) -> ClientConfigBuilder {
@@ -447,6 +546,11 @@ impl ClientConfig {
 }
 
 impl ServerConfig {
+    /// Whether this configuration exports traffic secrets to a key log.
+    pub fn logs_keys(&self) -> bool {
+        self.settings.common.key_log.is_some()
+    }
+
     /// Versions enabled for this identity, newest first.
     pub fn versions(&self) -> &[ProtocolVersion] {
         self.engines.plan.versions.each()
@@ -1071,6 +1175,9 @@ macro_rules! common_settings {
             /// TLS 1.3 handshake, initial application and exporter secrets.
             /// Key updates do not produce entries. [`super::WriterKeyLog`] writes
             /// NSS `SSLKEYLOGFILE` lines on a best-effort basis.
+            ///
+            /// Every `build` with one reports the event `TlsKeyLogEnabled` of
+            /// `straumr-diagnostics`, so that one that was left in is noticed.
             pub fn key_log(mut self, sink: Arc<dyn KeyLog>) -> Self {
                 self.settings.common.key_log = Some(sink);
                 self
@@ -1141,24 +1248,43 @@ impl ClientConfigBuilder {
         self.settings.identity = Some(identity);
         self
     }
-    /// Enable or disable peer-certificate chain validation.
+    /// Disables authentication of the peer. Exposes traffic to active interception.
+    /// None of the chain, its validity, revocation and the server's name is checked, so
+    /// use this only with a pin that is checked in another way.
     ///
-    /// # Warning: disables ALL peer authentication
-    ///
-    /// Passing `false` turns off *every* X.509 check the client performs -
-    /// chain-to-anchor validation, expiry, CRL/OCSP revocation, AND hostname
-    /// / SAN matching - leaving the connection fully MITM-open. Use it only
-    /// with out-of-band key pinning.
-    pub(crate) fn verify_certificates(mut self, v: bool) -> Self {
-        self.settings.server_auth = if v {
-            ServerAuth::default()
-        } else {
-            ServerAuth::Dangerous
-        };
+    /// The policy still decides about the key of the leaf and the handshake signature, and
+    /// its rule for issuers is not applied. The private profile does not permit this:
+    /// [`ConfigError::NotInProfile`].
+    pub fn dangerously_accept_invalid_certificates(mut self) -> Self {
+        self.settings.server_auth = ServerAuth::Dangerous;
         self
     }
-    pub(crate) fn exempt_name(mut self) -> Self {
+
+    /// Accept a certificate issued for another name. Anyone who holds a
+    /// certificate this configuration trusts, for any name at all, can then
+    /// read and change the traffic. With public roots that is anyone.
+    ///
+    /// Only the comparison with the server name is dropped, DNS name or IP
+    /// address. Every other check of the trust in use still counts: chain,
+    /// validity, usage and revocation, and with a platform verifier what the
+    /// platform trusts or distrusts. [`server_name`](Self::server_name) is
+    /// still required, and a DNS name is still sent as SNI.
+    ///
+    /// Call this after choosing the trust: `platform_verifier` and
+    /// `system_trust` bring the name check back, and
+    /// `dangerously_accept_invalid_certificates` before it is undone, which
+    /// leaves the configured roots. It holds for every connection made from
+    /// the configuration, whatever name [`ClientConfig::with_server_name`] gives
+    /// it, so keep a separate configuration for the server that needs it. The private
+    /// profile does not permit it.
+    pub fn dangerously_accept_invalid_hostnames(mut self) -> Self {
         self.settings.server_auth = self.settings.server_auth.exempt_name();
+        self
+    }
+    /// The built-in verification of chain and name, whatever was opted out of before.
+    #[cfg(feature = "system-trust")]
+    pub(crate) fn restore_verification(mut self) -> Self {
+        self.settings.server_auth = ServerAuth::default();
         self
     }
     /// Ask a TLS 1.3 server to staple a CRL to its certificate, off
@@ -1207,6 +1333,7 @@ impl ClientConfigBuilder {
         };
         let resolved = self.settings.resolve()?;
         let engines = Arc::new(ClientEngines::new(&self.settings, resolved)?);
+        self.settings.common.report_key_log(TlsRole::Client);
         Ok(ClientConfig {
             settings: Arc::new(self.settings),
             server_name,
@@ -1268,6 +1395,7 @@ impl ServerConfigBuilder {
     pub fn build(self) -> Result<ServerConfig, ConfigError> {
         let resolved = self.settings.resolve()?;
         let engines = Arc::new(ServerEngines::new(&self.settings, resolved)?);
+        self.settings.common.report_key_log(TlsRole::Server);
         Ok(ServerConfig {
             settings: Arc::new(self.settings),
             engines,

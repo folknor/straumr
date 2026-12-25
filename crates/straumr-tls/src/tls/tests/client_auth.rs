@@ -30,7 +30,7 @@ fn client_mtls_external_signing_round_trips() {
     // Client: external identity; does not verify the server here.
     let client_cfg = ClientConfig::builder(ClientPolicy::public())
         .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-        .verify_certificates(false)
+        .dangerously_accept_invalid_certificates()
         .server_name("srv.example")
         .identity(
             Identity::new(
@@ -50,14 +50,14 @@ fn client_mtls_external_signing_round_trips() {
     let mut signed = false;
     for _ in 0..32 {
         loop {
-            let out = client.pop().unwrap();
+            let out = client.pop();
             if out.is_empty() {
                 break;
             }
             server.feed(&out).unwrap();
         }
         loop {
-            let out = server.pop().unwrap();
+            let out = server.pop();
             if out.is_empty() {
                 break;
             }

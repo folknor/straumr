@@ -3,7 +3,7 @@
 use super::*;
 use core::hint::black_box;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[inline(never)]
 fn request(code: usize, ptr: usize, len: usize) -> usize {
@@ -105,7 +105,7 @@ fn signing_trace() {
         ("address", "Use of uninitialised value"),
         ("sign", ""),
     ] {
-        let mut child = Command::new("valgrind")
+        let mut child = straumr_test_support::require_peer("valgrind")
             .args(["--tool=memcheck", "--quiet", "--error-exitcode=97"])
             .arg(std::env::current_exe().unwrap())
             .args([

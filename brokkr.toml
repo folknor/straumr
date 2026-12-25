@@ -275,8 +275,8 @@ name = "tls-record-size-owner"
 pattern = '\b1(?:_?[ui]\w+)? << 14\b|\b0x4000\b'
 require_live_paths = true
 paths = ["crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
-exclude = ["crates/straumr-tls/src/tls/codec/record.rs"]
-message = "name the record-size constant from crates/straumr-tls/src/tls/codec/record.rs"
+exclude = ["crates/straumr-tls/src/tls/limits.rs"]
+message = "name the record-size constant from crates/straumr-tls/src/tls/limits.rs"
 
 # Wire codepoints are named once, in the codec's `u16_id!` tables; the engines
 # use the names. Tests may build unnamed or bogus codepoints on purpose.
@@ -654,9 +654,9 @@ message = "use straumr_test_support::Peer in tests and straumr_time::TimedSocket
 
 [[textlint]]
 name = "test-peer-resolution"
-pattern = 'Command::new\("(openssl|curl|node|ssh|ssh-keygen|sshd|sftp-server|gzip|zstd)"\)'
+pattern = 'Command\s*::\s*new\s*\(\s*r?#*"[A-Za-z0-9_.+-]+"'
 require_live_paths = true
-paths = ["crates/*/tests/**/*.rs"]
+paths = ["crates/*/tests/**/*.rs", "crates/*/src/**/*.rs", "devtools/bench/src/**/*.rs"]
 message = "resolve host programs through straumr_test_support"
 
 [[textlint]]
@@ -685,6 +685,26 @@ require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-diagnostics/src/lib.rs"]
 message = "route library diagnostics through straumr-diagnostics"
+
+# The client takes its clock from its configuration, so a test moves one by hand and waits
+# for what it needs to have happened. A sleep makes it slow, and wrong on a machine that is
+# slower still. What has to run in real time says why, on the line above.
+[[textlint]]
+name = "http-tests-no-sleep"
+pattern = '\b(?:thread|time)::sleep\('
+require_live_paths = true
+paths = ["crates/straumr-http/tests/**/*.rs"]
+region = "code"
+allow_marker = "// real-time:"
+allow_marker_above = 1
+message = "move a clock by hand and wait for the event, or say why with // real-time: on the line above"
+
+# Not adopted: a rule that a `cfg` with `target_os` in crates/straumr-proxy/src/pac/ stands
+# only on `mod` lines, enum variants and match arms. pac/mod.rs is where the engine of the
+# system and our own part ways, so its fields, its functions and the statements that choose
+# between the two have one rightly, and all of those would need the marker. Nor can a
+# pattern tell an enum variant from a field. The sweeps for Windows and macOS compile what
+# each `cfg` leaves.
 
 # The status that asks for a proxy login has a name. The tests of the login
 # spell the number out.
@@ -721,14 +741,16 @@ message = "use CONTINUE_EXPECTATION or is_continue of straumr_http_core::fields"
 
 # A request line and a field line are put together from parts in one place, so what is
 # between the parts cannot differ. A line that is constant is written out where it is sent.
+# The handshake of straumr-ws takes names and values from the application, and the writers
+# it uses refuse what would break out of a line.
 [[textlint]]
 name = "http1-line-owner"
 pattern = 'b"(?:: | HTTP/1\.1)'
 require_live_paths = true
-paths = ["crates/straumr-http-core/src/**/*.rs"]
+paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-ws/src/**/*.rs"]
 exclude = ["crates/straumr-http-core/src/wire.rs"]
 test_code = "skip"
-message = "use write_request_line, write_field or write_field_parts of crate::wire"
+message = "use write_request_line, write_field or write_field_parts of crate::wire in the core, and upgrade_get, upgrade_field or upgrade_tokens of straumr_http_core::wire elsewhere"
 
 # The values that HTTP/2 gives a connection before any SETTINGS. In these files
 # either number is nearly always one of them.

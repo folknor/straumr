@@ -284,7 +284,7 @@ fn a_record_size_limit_is_announced_as_its_version_has_it() {
                 .build()
                 .unwrap();
             let mut client = Connection::client(&config).unwrap();
-            let hello = client.pop().unwrap();
+            let hello = client.pop();
             let sent = ClientHello::decode(&hello[9..]).unwrap();
             assert_eq!(limit(&sent.extensions), expected);
 
@@ -292,7 +292,7 @@ fn a_record_size_limit_is_announced_as_its_version_has_it() {
             let mut server = Connection::server(&server);
             if lowest == v12 {
                 server.feed(&hello).unwrap();
-                let flight = server.pop().unwrap();
+                let flight = server.pop();
                 let end = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
                 let answer = ServerHello::decode(&flight[9..end]).unwrap();
                 assert_eq!(limit(&answer.extensions), set.bytes().min(16384));
@@ -429,7 +429,7 @@ fn without_a_clock_no_certificate_is_blamed() {
         // Only the verifier misses it, and `?` in it says what it missed.
         for client in [
             client()
-                .verify_certificates(false)
+                .dangerously_accept_invalid_certificates()
                 .certificate_verifier(borrows()),
             client().platform_verifier(borrows()),
         ] {

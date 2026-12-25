@@ -165,7 +165,7 @@ fn flight(
     wire: &mut Vec<u8>,
 ) -> Result<usize, Failure> {
     wire.clear();
-    let n = from.pop_into(wire).map_err(|e| format!("pop: {e:?}"))?;
+    let n = from.pop_into(wire);
     if n > 0 {
         let taken = to.feed(wire).map_err(|e| format!("feed: {e:?}"))?;
         if taken != n {
@@ -245,8 +245,7 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     // arrive intact.
     c.send(&data).map_err(|e| format!("send: {e:?}"))?;
     flight(&mut c, &mut s, &mut wire)?;
-    s.recv_into(&mut plain)
-        .map_err(|e| format!("recv: {e:?}"))?;
+    s.recv_into(&mut plain);
     if plain != data {
         return Err("the first record arrived changed".to_owned());
     }
@@ -263,7 +262,7 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     for i in 0..sends {
         c.send(&data).map_err(|e| format!("send: {e:?}"))?;
         wire.clear();
-        let n = c.pop_into(&mut wire).map_err(|e| format!("pop: {e:?}"))?;
+        let n = c.pop_into(&mut wire);
         records += count_records(&wire);
         wire_bytes += n as u64;
         let taken = s.feed(&wire).map_err(|e| format!("feed: {e:?}"))?;
@@ -271,9 +270,7 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
             return Err(format!("the server took {taken} of {n} bytes"));
         }
         plain.clear();
-        let got = s
-            .recv_into(&mut plain)
-            .map_err(|e| format!("recv: {e:?}"))?;
+        let got = s.recv_into(&mut plain);
         if got != record_len {
             return Err(format!("received {got} of {record_len} bytes"));
         }
@@ -421,7 +418,7 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
         let mut c = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
         if work == "client-hello" {
             wire.clear();
-            hello_bytes += c.pop_into(&mut wire).map_err(|e| format!("pop: {e:?}"))? as u64;
+            hello_bytes += c.pop_into(&mut wire) as u64;
             black_box(&wire);
             continue;
         }

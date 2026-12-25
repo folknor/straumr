@@ -33,7 +33,8 @@ pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatV
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub use proto::{Extension, ExtensionRecord, Extensions};
 pub use ssh::{
-    Auth, HostKeyPolicy, Secret, SshCommand, SshConfig, SshConfigFile, ValidatedSshConfig,
+    Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, Secret, SshCommand, SshConfig, SshConfigFile,
+    ValidatedSshConfig,
 };
 pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;

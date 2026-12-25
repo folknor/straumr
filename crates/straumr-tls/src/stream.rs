@@ -188,12 +188,12 @@ impl WireQueue {
     /// for the next records and its output buffer comes out (the two trade
     /// places, so neither is freed and allocated again per record); an
     /// unspent suffix stays first, with the new records appended behind it.
-    fn refill(&mut self, conn: &mut Connection) -> Result<(), Error> {
+    fn refill(&mut self, conn: &mut Connection) {
         if self.drained() {
             self.buf.clear();
             self.written = 0;
         }
-        conn.pop_into(&mut self.buf).map(drop)
+        conn.pop_into(&mut self.buf);
     }
 }
 
@@ -297,9 +297,7 @@ impl<S> TlsStream<S> {
             // The spent buffer goes back to the engine for the next records.
             self.plain.clear();
             self.offset = 0;
-            if let Err(error) = self.conn.recv_into(&mut self.plain) {
-                return Err(self.fail(ErrorKind::InvalidData, error));
-            }
+            self.conn.recv_into(&mut self.plain);
             if self.plain.is_empty() {
                 self.input.check()?;
             } else {
@@ -371,10 +369,8 @@ impl<S> TlsStream<S> {
     /// Nobody can wait for the signer, so there will be no signature. That is not
     /// the transport's doing, whose errors a caller may take for a timeout.
     fn signer_lost(&mut self, error: io::Error) -> Error {
-        let ended = self
-            .conn
+        self.conn
             .abort_with_alert(crate::tls::AlertDescription::InternalError);
-        drop(ended);
         crate::tls::SignerFailure::new(error).into()
     }
     /// Whether what the engine has queued goes to the peer as the handshake ends
@@ -430,13 +426,10 @@ impl<S> TlsStream<S> {
     }
     /// Take the next ciphertext from the engine, but not behind an unsent
     /// suffix: what is sent already would never be let go of then.
-    fn restock(&mut self) -> io::Result<()> {
-        if self.wire.drained()
-            && let Err(error) = self.wire.refill(&mut self.conn)
-        {
-            return Err(self.fail(ErrorKind::InvalidData, error));
+    fn restock(&mut self) {
+        if self.wire.drained() {
+            self.wire.refill(&mut self.conn);
         }
-        Ok(())
     }
     /// Ciphertext the transport has not taken yet. What the peer sends makes it no
     /// longer than by one answer to a key update, whatever it asks for and however
@@ -658,7 +651,8 @@ impl<S: Read + Write> TlsStream<S> {
     /// unsent suffix, so the peer never sees a record cut short. The failure
     /// stays what it was even if the peer has gone away.
     fn tell_peer(&mut self) {
-        if self.wire.refill(&mut self.conn).is_err() || self.wire.drained() && !self.flush_owed {
+        self.wire.refill(&mut self.conn);
+        if self.wire.drained() && !self.flush_owed {
             return;
         }
         if self.io.write_all(self.wire.pending()).is_ok() {
@@ -683,7 +677,7 @@ impl<S: Read + Write> TlsStream<S> {
     fn push(&mut self) -> io::Result<()> {
         loop {
             self.output.check()?;
-            self.restock()?;
+            self.restock();
             if !self.wire.drained() {
                 match self.io.write(self.wire.pending()) {
                     Ok(0) => return Err(self.fail_output(ErrorKind::WriteZero.into())),

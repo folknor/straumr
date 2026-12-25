@@ -121,7 +121,7 @@ impl Pipe {
         }
     }
     fn collect(&mut self) {
-        self.peer.pop_into(&mut self.inbox).unwrap();
+        self.peer.pop_into(&mut self.inbox);
     }
 }
 
@@ -517,7 +517,7 @@ fn leavings() -> [Leaving; 3] {
             // Not under any key if it is a client that has not heard of ours.
             |pipe| {
                 let alert = AlertDescription::HandshakeFailure;
-                pipe.peer.abort_with_alert(alert).unwrap();
+                pipe.peer.abort_with_alert(alert);
                 pipe.collect();
             },
             Ok(AlertDescription::HandshakeFailure),
@@ -734,11 +734,11 @@ fn a_write_without_room_goes_on_where_it_stopped() {
             assert_eq!(kind(stream.write(b"never")), ErrorKind::WouldBlock);
             assert_eq!(kind(stream.flush()), ErrorKind::WouldBlock);
         }
-        assert!(stream.get_mut().peer.recv().unwrap().is_empty());
+        assert!(stream.get_mut().peer.recv().is_empty());
         stream.get_mut().room = usize::MAX;
         assert_eq!(stream.write(b"second").unwrap(), 6);
         assert!(!stream.output_owed());
-        assert_eq!(stream.get_mut().peer.recv().unwrap(), b"firstsecond");
+        assert_eq!(stream.get_mut().peer.recv(), b"firstsecond");
     }
 }
 
@@ -757,7 +757,7 @@ fn a_read_first_finishes_a_flush_that_is_owed() {
     }
     assert_eq!(stream.get_ref().reads, reads, "waited for input");
     assert_eq!(kind(stream.read(&mut [0; 8])), again);
-    assert_eq!(stream.get_mut().peer.recv().unwrap(), b"request");
+    assert_eq!(stream.get_mut().peer.recv(), b"request");
     stream.get_mut().say(b"reply");
     let mut out = [0; 8];
     assert_eq!(stream.read(&mut out).unwrap(), 5);
@@ -814,7 +814,7 @@ fn endings() -> Vec<(Ending, Verdict)> {
         (
             |pipe| {
                 let refused = crate::tls::AlertDescription::CertificateRequired;
-                pipe.peer.abort_with_alert(refused).unwrap();
+                pipe.peer.abort_with_alert(refused);
                 pipe.collect();
             },
             Err((ErrorKind::InvalidData, true)),
@@ -975,7 +975,7 @@ fn a_close_and_a_key_update_are_taken_once() {
     // Whoever sends next finishes it.
     stream.flush().unwrap();
     assert!(!stream.output_owed());
-    assert_eq!(stream.get_mut().peer.recv().unwrap(), b"last");
+    assert_eq!(stream.get_mut().peer.recv(), b"last");
     assert!(stream.get_ref().peer.received_close_notify());
     stream.close().unwrap();
     // The other direction is still open.
@@ -1018,7 +1018,7 @@ fn a_failed_read_is_repeated_and_leaves_the_output_alone() {
     assert_eq!(kind(stream.read(&mut [0])), ErrorKind::ConnectionReset);
     stream.write_all(b"bye").unwrap();
     stream.close().unwrap();
-    assert_eq!(stream.get_mut().peer.recv().unwrap(), b"bye");
+    assert_eq!(stream.get_mut().peer.recv(), b"bye");
     assert!(stream.get_ref().peer.received_close_notify());
     assert_eq!(kind(stream.read(&mut [0])), ErrorKind::ConnectionReset);
 }
@@ -1066,7 +1066,7 @@ fn the_answer_to_a_goodbye_waits_behind_what_was_written() {
     // The end of the stream sends what it can.
     assert_eq!(stream.read(&mut out).unwrap(), 0);
     assert!(!stream.output_owed());
-    assert_eq!(stream.get_mut().peer.recv().unwrap(), b"late");
+    assert_eq!(stream.get_mut().peer.recv(), b"late");
 }
 
 /// Has the peer ask for new keys again and again, with data in between that keeps
@@ -1103,7 +1103,7 @@ fn input_can_be_read_past_blocked_output() {
     // The peer goes on, and data has the newest key.
     assert_eq!(stream.write(b"on").unwrap(), 2);
     let peer = &mut stream.get_mut().peer;
-    assert_eq!(peer.recv().unwrap().len(), 1002);
+    assert_eq!(peer.recv().len(), 1002);
     assert!(peer.peer_key_updates() <= 2);
 }
 
@@ -1138,7 +1138,7 @@ fn a_read_without_room_takes_what_is_there_and_does_not_wait() {
     assert_eq!(read(&mut stream).unwrap(), b"theirs");
     stream.get_mut().room = usize::MAX;
     stream.flush().unwrap();
-    assert_eq!(stream.get_mut().peer.recv().unwrap().len(), 1000);
+    assert_eq!(stream.get_mut().peer.recv().len(), 1000);
 }
 
 /// Then the peer may answer to what it got, and the read is one like any other.
@@ -1155,7 +1155,7 @@ fn a_read_waits_again_once_there_was_room() {
     assert_eq!(kind(stream.read(&mut [0])), ErrorKind::WouldBlock);
     assert_eq!(stream.get_ref().waited, [1, 1]);
     assert!(!stream.output_owed());
-    assert_eq!(stream.get_mut().peer.recv().unwrap(), b"x");
+    assert_eq!(stream.get_mut().peer.recv(), b"x");
 }
 
 /// As if a TLS stream above had no room: that all is sent here frees nobody to wait.
@@ -1278,7 +1278,7 @@ fn a_stream_that_failed_and_is_over_has_no_secrets_left() {
         s.get_mut().silence = ErrorKind::ConnectionReset;
         assert_eq!(kind(s.read(&mut out)), ErrorKind::ConnectionReset);
         assert_eq!(s.write(b"on").unwrap(), 2);
-        assert_eq!(s.get_mut().peer.recv().unwrap(), b"on");
+        assert_eq!(s.get_mut().peer.recv(), b"on");
         assert!(remembers(&s));
         hang_up(&mut s);
         assert_eq!(s.write(b"x").unwrap(), 1);
@@ -1336,7 +1336,7 @@ fn a_goodbye_after_a_failed_read_needs_no_secrets_once_it_is_said() {
         s.get_mut().room = usize::MAX;
         s.close().unwrap();
         assert!(!s.output_owed());
-        assert_eq!(s.get_mut().peer.recv().unwrap(), b"last");
+        assert_eq!(s.get_mut().peer.recv(), b"last");
         assert!(s.get_ref().peer.received_close_notify());
 
         // The read fails while the goodbye is still to be sealed.
@@ -1353,7 +1353,7 @@ fn a_goodbye_after_a_failed_read_needs_no_secrets_once_it_is_said() {
         s.get_mut().room = usize::MAX;
         s.close().unwrap();
         assert!(!remembers(&s));
-        assert_eq!(s.get_mut().peer.recv().unwrap(), b"last");
+        assert_eq!(s.get_mut().peer.recv(), b"last");
         assert!(s.get_ref().peer.received_close_notify());
     }
 }
@@ -2198,7 +2198,7 @@ mod sides {
         assert!(tasks.read(&mut s).is_pending());
         assert!(tasks.woken().0);
         let alert = crate::tls::AlertDescription::CertificateRequired;
-        s.get_mut().peer.abort_with_alert(alert).unwrap();
+        s.get_mut().peer.abort_with_alert(alert);
         s.get_mut().collect();
         for _ in 0..2 {
             let Poll::Ready(Err(e)) = tasks.read(&mut s) else {

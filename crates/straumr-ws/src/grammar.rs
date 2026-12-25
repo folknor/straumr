@@ -6,35 +6,6 @@ pub(crate) use straumr_http_core::grammar::{
     Host, HostPort, Origin, is_protocol, is_token, list_elements, trim_ows,
 };
 
-/// Parsed authority backed by the original spelling. A registered name is
-/// the prefix before the optional port. Literal addresses are kept by value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Authority<T> {
-    pub(crate) text: T,
-    host: Host<usize>,
-    port: Option<u16>,
-    empty_port: bool,
-}
-
-impl<T> Authority<T> {
-    pub(crate) fn new(text: T, parsed: HostPort<'_>) -> Self {
-        Self {
-            text,
-            host: parsed.host.map_name(<[u8]>::len),
-            port: parsed.port,
-            empty_port: parsed.empty_port,
-        }
-    }
-
-    pub(crate) fn view<'a>(&self, text: &'a str) -> HostPort<'a> {
-        HostPort {
-            host: self.host.map_name(|len| &text.as_bytes()[..len]),
-            port: self.port,
-            empty_port: self.empty_port,
-        }
-    }
-}
-
 /// One member looked for in the `#rule` lists of every field of a name. A
 /// member that is not well formed spoils them all (fail closed).
 #[derive(Default)]
@@ -91,11 +62,6 @@ fn extension_value(value: &[u8]) -> bool {
         }
     }
     !quoted.is_empty()
-}
-
-/// A path and query, with no fragment.
-pub(crate) fn is_target(s: &str) -> bool {
-    s.starts_with('/') && straumr_http_core::grammar::is_target_chars(s.as_bytes())
 }
 
 /// Reserve HTTP-managed fields and proxy credentials on every path into

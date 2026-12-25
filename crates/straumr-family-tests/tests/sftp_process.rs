@@ -12,9 +12,29 @@ use straumr_sftp::{
 };
 use straumr_test_support::{HandClock, Scratch};
 
-fn peer(args: &[&str]) -> Command {
+#[path = "../src/sftp_contract.rs"]
+#[expect(
+    dead_code,
+    reason = "the peer alone parses roles and sends the version packet"
+)]
+mod contract;
+use contract::*;
+
+const LOG: &str = "log";
+
+/// The longest pause is private to straumr-sftp, so it is read from the source.
+#[test]
+fn the_heir_waits_longer_than_a_session_pauses() {
+    let limits = include_str!("../../straumr-sftp/src/limits.rs");
+    let name = "REAP_BACKOFF_MAX: Duration = Duration::from_millis(";
+    let (_, value) = limits.split_once(name).expect("the constant was renamed");
+    let pause = value.split(')').next().unwrap().parse().unwrap();
+    assert!(HEIR_PAUSE >= 4 * Duration::from_millis(pause));
+}
+
+fn peer(role: Role) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sftp_peer"));
-    command.args(args);
+    command.arg(role.argument());
     command
 }
 
@@ -40,32 +60,32 @@ fn run<T>(test: impl Future<Output = T>) -> T {
 }
 
 /// Why a session with `role` did not come about, by each driver.
-fn refusals(role: &str, options: &SessionOptions) -> [Error; 2] {
+fn refusals(role: Role, options: &SessionOptions) -> [Error; 2] {
     [
-        Sftp::from_command(peer(&[role]), options.clone()).unwrap_err(),
-        run(driver::Sftp::from_command(peer(&[role]), options.clone())).unwrap_err(),
+        Sftp::from_command(peer(role), options.clone()).unwrap_err(),
+        run(driver::Sftp::from_command(peer(role), options.clone())).unwrap_err(),
     ]
 }
 
 #[test]
 fn a_process_that_fails_says_why() {
-    for error in refusals("fail", &patient()) {
+    for error in refusals(Role::Fail, &patient()) {
         let Error::Connect(failure) = error else {
             panic!("{error}");
         };
-        assert_eq!(failure.message, "went wrong");
-        assert!(failure.exit_code == Some(7));
+        assert_eq!(failure.message, FAILURE);
+        assert!(failure.exit_code == Some(i32::from(EXIT)));
     }
 }
 
 #[test]
 fn the_end_of_a_long_complaint_is_kept() {
-    for error in refusals("flood", &patient()) {
+    for error in refusals(Role::Flood, &patient()) {
         let Error::Connect(failure) = error else {
             panic!("{error}");
         };
-        assert_eq!(failure.message, "final");
-        assert!(failure.exit_code == Some(7));
+        assert_eq!(failure.message, FINAL);
+        assert!(failure.exit_code == Some(i32::from(EXIT)));
     }
 }
 
@@ -76,7 +96,7 @@ fn a_silent_process_is_given_up_on_time() {
         connect_timeout: limit(Duration::from_millis(300)),
         ..patient()
     };
-    for error in refusals("silent", &options) {
+    for error in refusals(Role::Silent, &options) {
         assert!(matches!(error, Error::TimedOut { .. }), "{error}");
     }
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -92,12 +112,12 @@ fn a_process_that_never_stops_writing_is_given_up_on_time() {
         connect_timeout: limit(Duration::from_secs(2)),
         ..patient()
     };
-    for error in refusals("babble", &options) {
+    for error in refusals(Role::Babble, &options) {
         let Error::TimedOut { limit, failure, .. } = error else {
             panic!("{error}");
         };
         assert_eq!(limit, Timeout::Connect);
-        assert!(failure.message.to_string().contains("still here"));
+        assert!(failure.message.to_string().contains(STILL_HERE));
     }
     assert!(started.elapsed() < Duration::from_secs(12));
 }
@@ -120,16 +140,16 @@ fn watched(test: impl FnOnce() + Send + 'static) {
 
 /// Both drivers, with the standard error of the process in the file `log`.
 fn logged(
-    role: &'static str,
+    role: Role,
     scratch: &Scratch,
     options: &SessionOptions,
     check: impl FnOnce(Result<Sftp, Error>) + Send + 'static,
     check_async: impl AsyncFnOnce(Result<driver::Sftp, Error>) + Send + 'static,
 ) {
     let start = || {
-        let mut command = peer(&[role]);
+        let mut command = peer(role);
         command.current_dir(scratch.path());
-        let file = std::fs::File::create(scratch.path().join("log")).unwrap();
+        let file = std::fs::File::create(scratch.path().join(LOG)).unwrap();
         (command, file, options.clone())
     };
     let (command, file, still) = start();
@@ -144,8 +164,8 @@ fn logged(
 }
 
 fn is_flood(path: &std::path::Path) {
-    let mut whole = vec![b'x'; 500_000];
-    whole.extend_from_slice(b"\r\nfinal\r\n");
+    let mut whole = vec![b'x'; CHUNKS * WIDTH];
+    whole.extend_from_slice(format!("\r\n{FINAL}\r\n").as_bytes());
     assert!(std::fs::read(path).unwrap() == whole);
 }
 
@@ -155,7 +175,7 @@ fn failed_without_words(error: &Error) {
         panic!("{error}");
     };
     assert!(failure.message.is_empty(), "{}", failure.message);
-    assert_eq!(failure.exit_code, Some(7));
+    assert_eq!(failure.exit_code, Some(i32::from(EXIT)));
 }
 
 fn still() -> SessionOptions {
@@ -168,9 +188,9 @@ fn still() -> SessionOptions {
 #[test]
 fn a_file_gets_all_that_a_failing_process_says() {
     let scratch = Scratch::new("sftp-log");
-    let (log, same) = (scratch.path().join("log"), scratch.path().join("log"));
+    let (log, same) = (scratch.path().join(LOG), scratch.path().join(LOG));
     logged(
-        "flood",
+        Role::Flood,
         &scratch,
         &still(),
         move |result| {
@@ -187,10 +207,10 @@ fn a_file_gets_all_that_a_failing_process_says() {
 #[test]
 fn a_file_gets_all_that_a_working_process_says() {
     let scratch = Scratch::new("sftp-log");
-    let (log, same) = (scratch.path().join("log"), scratch.path().join("log"));
+    let (log, same) = (scratch.path().join(LOG), scratch.path().join(LOG));
     let missing = || RemotePath::new("/missing").unwrap();
     logged(
-        "chatty",
+        Role::Chatty,
         &scratch,
         &patient(),
         move |result| {
@@ -221,20 +241,20 @@ fn a_file_gets_all_that_a_working_process_says() {
 fn a_file_that_a_descendant_holds_delays_nothing() {
     fn check(directory: &std::path::Path, result: Result<(), Error>) {
         failed_without_words(&result.unwrap_err());
-        let log = || std::fs::read_to_string(directory.join("log")).unwrap();
-        assert_eq!(log(), "went wrong\n");
-        std::fs::write(directory.join("go"), "").unwrap();
+        let log = || std::fs::read_to_string(directory.join(LOG)).unwrap();
+        assert_eq!(log(), format!("{FAILURE}\n"));
+        std::fs::write(directory.join(GO), "").unwrap();
         let started = Instant::now();
-        while log() != "went wrong\nlate\n" {
+        while log() != format!("{FAILURE}\n{LATE}\n") {
             assert!(started.elapsed() < Duration::from_secs(15), "{}", log());
             std::thread::sleep(PAUSE);
         }
-        std::fs::remove_file(directory.join("go")).unwrap();
+        std::fs::remove_file(directory.join(GO)).unwrap();
     }
     let scratch = Scratch::new("sftp-log");
     let (directory, same) = (scratch.path().to_owned(), scratch.path().to_owned());
     logged(
-        "bequeath",
+        Role::Bequeath,
         &scratch,
         &still(),
         move |result| check(&directory, result.map(drop)),
@@ -260,7 +280,7 @@ impl Orphan {
         self.scratch.path().join(name)
     }
     fn command(&self) -> Command {
-        let mut command = peer(&["parent"]);
+        let mut command = peer(Role::Parent);
         command.current_dir(self.scratch.path());
         command
     }
@@ -275,14 +295,14 @@ impl Orphan {
     }
     /// The session has given up: let the descendant look.
     fn release(&self) {
-        std::fs::write(self.path("go"), "").unwrap();
+        std::fs::write(self.path(GO), "").unwrap();
     }
     fn judged(&self) -> bool {
         assert!(
-            self.started.elapsed() < Duration::from_secs(30),
+            self.started.elapsed() < LIFE + Duration::from_secs(10),
             "the descendant never looked"
         );
-        let Ok(verdict) = std::fs::read_to_string(self.path("verdict")) else {
+        let Ok(verdict) = std::fs::read_to_string(self.path(VERDICT)) else {
             return false;
         };
         assert_eq!(verdict, "closed");

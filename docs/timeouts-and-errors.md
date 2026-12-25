@@ -148,7 +148,7 @@ streams, `blocking::accept_until` and `blocking::connect_until` take an opening
 | --- | --- | --- |
 | `connect_timeout` | 30 s | From `connect` until the SFTP session is usable (network connect, key exchange, login; also sets `ssh`'s own `ConnectTimeout`). |
 | `idle_timeout` | 60 s | Wait without progress once connected (a complete reply or output accepted by the transport; local file I/O and idle time between calls do not count). |
-| `shutdown_timeout` | 60 s | Flushing output and waiting for the peer during `close`. |
+| `shutdown_timeout` | 5 s | Flushing output and waiting for the peer during `close`. When it is over the process is killed. That alone is no failure of `close`, since every request had its answer before. |
 | `last_words_timeout` | 2 s | Collecting process exit status and stderr after the pipe closes. |
 
 `Sftp::set_deadline(timeout)` bounds all subsequent work on an open session on
@@ -500,6 +500,16 @@ Some events say what no error does:
   refused it.
 - `TlsRsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not
   released. The key is damaged in memory, or the machine miscomputed.
+- `TlsInstalledRootsSkipped`: so many files or entries of the system's trust store could
+  not be used. See [TLS trust](tls-trust.md#native-roots).
+- `TlsKeyLogEnabled`: a configuration was built that [logs its keys](tls-trust.md#key-logs).
+- `SftpShutdownTimedOut`: closing a session took longer than `shutdown_timeout`.
+- `ServerPathLockUnavailable`: a Unix socket was bound, or is about to be removed, without
+  the lock that keeps two servers from doing so at the same moment. `WouldBlock` means that
+  somebody has held the lock for too long, any other kind that there is none to be had in that
+  directory. The server goes on.
+- `ServerSocketCleanupFailed`: the file of a Unix socket is still there although its server
+  has ended.
 
 ### Server events (`straumr-server`)
 
@@ -552,7 +562,9 @@ Pass the connection ID, listener index and peer in `blocking::ConnectionInfo`
 before the event sink in `blocking::serve_connection`. Its default identifies
 an in-process connection with both numbers zero.
 
-Every listener reports `AcceptFailed` before draining connections.
+`AcceptFailed` says that a listener is broken and accepts nobody any more. The others go
+on. Only when the last one has failed does the server drain its connections and return the
+error, as a `ListenerError`.
 `ServerPollWaitFatal` ends the listener loop. `ServerPollWaitFailed` signals
 a recoverable wait failure. Both poll events go directly to diagnostics.
 `ServerFailed.cause` preserves the failure category without payloads.

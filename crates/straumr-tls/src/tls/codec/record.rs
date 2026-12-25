@@ -5,11 +5,9 @@
 //! `application_data` and protects the fragment with AEAD (handled in the
 //! record-protection layer); here we only frame the opaque payload.
 
+use crate::tls::limits::{MAX_FRAGMENT, RECORD_HEADER_LEN};
 use crate::tls::{ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
-
-/// Content type, legacy version and fragment length.
-pub(crate) const RECORD_HEADER_LEN: usize = 5;
 
 /// Preserve the received legacy version for authentication.
 pub(crate) type RecordHeader = [u8; RECORD_HEADER_LEN];
@@ -19,18 +17,6 @@ pub(crate) fn encode_header(ct: ContentType, version: ProtocolVersion, len: u16)
     let [high, low] = len.to_be_bytes();
     [ct.as_u8(), major, minor, high, low]
 }
-
-/// Maximum plaintext fragment length: `2^14` (RFC 5246 §6.2.1 / RFC 8446
-/// §5.1). A sender whose message is longer - a certificate chain of several
-/// post-quantum certificates easily is - MUST split it across records; the
-/// record layer never carries more plaintext than this in one record.
-pub(crate) const MAX_PLAINTEXT_FRAGMENT: usize = 1 << 14;
-
-/// Maximum ciphertext fragment length (`2^14 + 256`, the TLS 1.3
-/// ciphertext cap, RFC 8446 §5.2). Also the bound applied to TLS 1.2 AEAD
-/// records: their expansion is at most 24 bytes (RFC 5288 §3), so the
-/// tighter cap costs nothing and rejects garbage sooner.
-pub(crate) const MAX_FRAGMENT: usize = MAX_PLAINTEXT_FRAGMENT + 256;
 
 /// One parsed record: its content type, fragment, and total wire length.
 pub(crate) struct ParsedRecord<'a> {
@@ -54,7 +40,7 @@ pub(crate) fn read_record(buf: &[u8]) -> Result<Option<ParsedRecord<'_>>, Error>
 }
 
 /// [`read_record`] with an explicit fragment-length ceiling. The TLS 1.2
-/// engines use [`MAX_PLAINTEXT_FRAGMENT`] until the peer changes cipher
+/// engines use [`crate::tls::limits::MAX_PLAINTEXT_FRAGMENT`] until the peer changes cipher
 /// spec, then the bound for the negotiated protection.
 pub(crate) fn read_record_with_max(
     buf: &[u8],

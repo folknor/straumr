@@ -190,9 +190,11 @@ def manifest_of(name, version, errors, bans):
 
 def project_files(filename):
     """Find workspace and standalone package files, excluding local material."""
-    excluded = {"target", "reference", "research", "briefs", "notes"}
+    excluded = {"target", "release", "reference", "research", "briefs", "notes"}
     for directory, subdirs, files in os.walk(ROOT):
-        subdirs[:] = sorted(d for d in subdirs if not d.startswith(".") and d not in excluded)
+        if Path(directory) == ROOT:
+            subdirs[:] = [d for d in subdirs if d not in excluded]
+        subdirs[:] = sorted(d for d in subdirs if not d.startswith("."))
         if filename in files:
             yield Path(directory) / filename
 

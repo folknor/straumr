@@ -54,20 +54,6 @@ history, and it is why the table on `Limits` has five rows that name another row
 Enforce: a textlint for `try_with_max_field_line` outside `limits.rs` would catch a
 fifth copy. A type for "head budget" is stronger.
 
-## HTTP-006 - `straumr-ws` writes its request line and its fields by hand
-
-*From `http-core`; paths relative to `crates/`.*
-
-`straumr-http-core/src/wire.rs` owns the request line and the field line within
-that crate. `straumr-ws/src/client/request.rs` still writes both itself, and the
-field loops in `server/policy.rs` do the same for a response. That nothing can end
-a line early has to be argued for each of them.
-
-The writers of the core are private because they take unchecked bytes. `straumr-ws`
-needs a public form that only a check can make, in the way of `Section` in
-`straumr-http-core/src/h2/conn/outgoing.rs`, or its requests built by the core.
-Enforce: the lint `http1-line-owner`, extended to `straumr-ws`.
-
 ## HTTP-010 - No place answers what the tunables of the HTTP core are
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -311,15 +297,6 @@ branch in the buffer, two test hooks inside production functions
 the family can call in.
 Enforce: one owner for "zero this" and a textlint on `black_box` in this crate.
 
-## HTTP-039 - `straumr-ws` has its own `OwnedAuthority`
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- `straumr-ws/src/grammar.rs` `Authority<T>` has the fields and the `view` of
-  `OwnedAuthority` here, one for one (`text`, `host: Host<usize>`, `port`,
-  `empty_port`). Two implementations of "store the length of the name and slice
-  again". If the generic text is needed, it belongs into `OwnedAuthority`.
-
 ## HTTP-040 - The server finds out again which method a response answers
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -349,14 +326,6 @@ carries the address, driver, keepalive and deadline. A wrapper that passes the t
 everything on. Offer the deadline race as a free helper for connectors that do not end by themselves.
 
 Enforce: by the signature.
-
-## HTTP-042 - The WebSocket dialer does not ask whether its connector can work
-
-*From `http-client`; paths relative to `crates/`.*
-
-`Connector::check` lets the HTTP client refuse a TLS policy that cannot work when it is built, through a proxy as well.
-`Dialer` in `straumr-ws/src/dial.rs` takes the same connectors and never calls it, so there the mistake shows at the first
-dial. Its constructors return no error today.
 
 ## HTTP-048 - Where name lookups and root loading run is decided by what other crates enable
 
@@ -443,24 +412,6 @@ thread-local, that ranks only rise. The same thread-local answers "is any of our
 asserted in `Calls::drop`, `Cause::drop` and `Guarded::drop`, where foreign code runs.
 
 Enforce: that is the enforcement. A textlint can keep a bare `Mutex<` out of `client/` and `session/`.
-
-## HTTP-062 - HTTP client tests wait for real time
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`tests/driver.rs` has `T = 70 ms` and sleeps for one to three of it in about a dozen places, some to let a
-timer be armed and some to let the client notice something. `until` spins for up to 5 s and returns without a
-word when the condition never came, so the test then fails somewhere else, if at all. The clock is injectable
-and half of the file uses it.
-
-Where the sleep stands for "the pump has seen this", there is no hook for it: nothing tells a test that a
-connection has become idle or has left. The connection number of SHR-005 with an opened and a retired event would
-be that hook.
-
-Repair: `until` should panic with what it waited for. Move the deadline tests to the hand clock.
-
-Enforce: a textlint on `thread::sleep` in the tests of this crate, with a marker for the exceptions, as
-`no-kernel-timeouts` has.
 
 ## HTTP-068 - Nothing answers what the tunables of the server are
 
@@ -652,29 +603,6 @@ and redacts its own cause.
 Enforcement: yes. A private trait `Ours` implemented by each payload type, or one macro
 table that both read. Today a new payload type compiles and is wrong in both.
 
-## HTTP-082 - Three private markers mean "a time ran out"
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`Expired` (`time.rs`), `WireTimeout`
-(`tls/stream.rs`) and `Over` (`straumr-time`), and `handshake_error` translates the second to the
-first. Each has its reason, but which one a new wait should use can only be learnt by
-reading all three. One table in the header of `time.rs` would do. No enforcement.
-
-## HTTP-085 - One bad listener ends all
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-Whatever is not on the list in `retryable_accept` ends the
-accept loop, and with it every other listener of the server. An allow-list is a choice
-that fails hard on whatever a system adds: Linux documents `EPERM` for `accept` when a
-firewall forbids the connection, which is about one peer. Turn it around: only `EBADF`,
-`EINVAL`, `ENOTSOCK` and the like end a listener, anything else backs off, and a
-listener that has ended leaves the others alone and is an event. The existing test
-`linux_retries_pending_errors_and_resource_pressure` has the place for it. The Winsock
-codes there are bare numbers with no names; `windows-sys` is only a dev-dependency, so
-comment each one or pin them in a Windows test.
-
 ## HTTP-086 - The accept loop, admission and drain exist twice
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -695,32 +623,12 @@ drain, cut. `reject` is the same function twice, with the two counters in
   a real rewrite, and the one that would pay most in this scope: findings HTTP-072, HTTP-073, HTTP-077, BUG-041
   and HTTP-085 each have to be fixed twice without it. Enforced by structure.
 
-## HTTP-096 - The scale tests print and hardly check
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`scale_idle` and `scale_idle_blocking` are
-there to say "what idle connections cost", and print RSS and threads without a bound, so a
-thread for each idle connection would pass. They are `#[ignore]`, and no workflow and no
-step of `reference/releasing.md` runs them. The command in the first one's `ignore` text
-matches the second as well, if the filter goes by substring. Either assert (threads far
-below the number of connections) and add them to the release steps, or make them benches
-beside `http-idle`, which already measures an idle fixture.
-
 ## HTTP-097 - `wake_pair` needs a loopback interface on Windows
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
 
 `wake_pair` needs a loopback interface on Windows, and says so by failing `serve`
 with the bare error of a bind or connect. It does try IPv6. Add what it was for.
-
-## HTTP-098 - Socket settings that a host ignores without saying so
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`user_timeout_floor` off Linux, `keepalive` on Unix
-sockets, a keepalive above 32767 s. All are in the rustdoc, none is told at run time. See SHR-011
-and HTTP-089.
 
 ## HTTP-099 - A certificate whose key is in a device cannot be rotated
 
@@ -828,19 +736,6 @@ different per caller; the report should not.
 Enforcement: partly. If `reserve` reports, no caller can forget. That it stays the only
 way to a thread can be held by a textlint on `spawn_named` with its three owners.
 
-## HTTP-104 - Four constructors of the 503
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`sync::unavailable()`, `Unsent::stand_in` (`drive.rs`), `App::request_timeout`
-(`runtime.rs`, with `.close()`), and `BodyError::status` for `NoThread`. They already
-differ: the one in `stand_in` is `decorate`d explicitly since it is made after the
-app, the one of `request_timeout` closes the connection. None offers a `Retry-After`, and
-a caller has no place to add one: the choice is made in four places and exposed in
-none.
-
-Enforcement: the same as in HTTP-102.
-
 ## HTTP-106 - Two mechanisms for one stop
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -921,20 +816,6 @@ injection point, and it is private and used by one test.
 Direction: a `Threads` (and an event sink, and a stop) in one `Driver` or `Host` value
 that every `serve_connection` takes.
 
-## HTTP-115 - Failures around the Unix socket path are swallowed
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-- `SocketFile::drop`: `drop(prepare(&self.path))`. A path that stays behind says nothing.
-  It happens if the server has given up its privileges after the bind, for one.
-- `PathLock::take` returns `None` for "cannot create", "file system has no locks" and
-  "somebody has had it for a second" alike, and the caller goes on without. That is the
-  documented policy. That it happened is worth a diagnostic, since the race it guards
-  against is then open.
-- `PathLock::drop` ignores a failed removal of the lock file.
-
-There is no event for any of this in `straumr-diagnostics`.
-
 ## HTTP-116 - Refusing any `content-encoding` is a rule nobody wrote down
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -986,38 +867,6 @@ log.
 
 Direction: one process-wide counter for ids, or a server number in `Whose`. The offset
 for listeners on both servers.
-
-## HTTP-120 - The diagnostics of the web layer have no test of their own
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-I found no test that names `ServerEvicted`, `ServerRequestTimeout`,
-`ServerPollRegistrationFailed`, `ServerPollWaitFailed` or `ServerPollWorkerSpawnFailed`.
-The observers in
-`tests/runtime.rs` and `tests/conformance.rs` are there for panics and failures.
-
-## HTTP-125 - Smaller findings in the web layer
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-- `reference/error-model.md` says that the driver takes the mark of an expired budget off
-  "whatever a stream returns (`time::of_stream`)". On Tokio only `Inlet::poll_stream` does.
-  `Socket::write`, the flush, the shutdown in `say_goodbye`, and `poll_write` and
-  `poll_flush` of the HTTP/2 `Line` do not. I found no path on which that changes an
-  answer, since only reads lead to a 408, but the document says more than the code does.
-- `sync::Workers` changes its limit through an atomic with `Relaxed`, while
-  `App::max_workers` takes `&mut self`. Either the limit is fixed once the app is shared,
-  and a plain field, or it can change while serving, and the method could say so with
-  `&self`.
-- `Session`'s and `Stream`'s rustdoc explain the order of failures of a parked session
-  in prose that only the tests in `threads.rs` hold. That is fine, but it is one of the
-  places where a table in `reference/` would be easier to keep true.
-- `multipart::Limits` (50 MiB a part, 52 MiB in all) works beside the `BodyLimit` of the
-  route, and the smaller wins without either knowing. `total` has no use unless the route
-  is wider.
-- `Preferences`, `EntityTag` and the range parser are each the only implementation of
-  their rule in the workspace as far as I saw, and `cors::preflight` and `multipart` use
-  the core's `is_token` and `list_members`. `forwarded.rs` is the exception.
 
 ## HTTP-129 - A keepalive on the blocking driver does nothing until three other things are set
 

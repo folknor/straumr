@@ -8,6 +8,7 @@ use super::{
     with_len_u16, with_len_u24,
 };
 use crate::tls::Error;
+use crate::tls::limits::MAX_EXTENSIONS;
 use alloc::vec::Vec;
 
 /// Handshake message type codes.
@@ -104,8 +105,6 @@ pub(crate) fn extensions_fit(extensions: &[RawExtension]) -> bool {
     }
     total <= 0xFFFF
 }
-
-use crate::tls::limits::MAX_EXTENSIONS;
 
 pub(crate) fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExtension>, Error> {
     let mut c = ReadCursor::new(bytes);

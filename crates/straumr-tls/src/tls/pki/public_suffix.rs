@@ -77,14 +77,15 @@ mod tests {
         }
     }
 
-    /// The table's provenance is stated three times: in its generated
-    /// header, in the generator's pin and in the crate's NOTICE. They must
-    /// agree. Regenerating the table itself is not part of the build: the
+    /// The table's provenance is stated twice, in its generated header and in
+    /// the crate's NOTICE. The generator writes both, and they must agree.
+    /// Regenerating the table itself is not part of the build: the
     /// upstream input is not vendored, since the table is already that data
     /// in matchable form, and only the generator's `--check` with the
     /// recorded input compares the two.
     #[test]
-    fn provenance_agrees_with_notice_and_generator() {
+    fn provenance_agrees_with_notice() {
+        // A checkout may turn the line ends into CRLF (Git on Windows does).
         let table = include_str!("public_suffix_list.rs").replace("\r\n", "\n");
         let header = |key: &str| {
             table
@@ -100,19 +101,16 @@ mod tests {
             .collect();
         assert_eq!(header("// Table SHA-256:"), actual);
         let revision = header("// publicsuffix/list revision:");
+        let date = header("// publicsuffix/list date:");
         let digest = header("// Input SHA-256:");
         assert_eq!(revision.len(), 40);
         assert_eq!(digest.len(), 64);
         let notice = include_str!("../../../NOTICE");
         assert!(
-            notice.contains(&format!("commit {revision}")),
-            "NOTICE revision"
+            notice.contains(&format!("commit {revision} of {date},")),
+            "NOTICE revision and date"
         );
         assert!(notice.contains(digest), "NOTICE digest");
-        // A checkout may turn the line ends into CRLF (Git on Windows does).
-        let generator = include_str!("public_suffix_list.py").replace("\r\n", "\n");
-        let pin = format!("\"{digest}\":\n        \"{revision}\"");
-        assert!(generator.contains(&pin), "generator pin");
     }
 
     #[cfg(not(feature = "public-suffix"))]

@@ -6,31 +6,35 @@ matcher in public_suffix.rs are ours. Only the ICANN section is used: a
 wildcard over a private-section suffix (github.io, herokuapp.com) is how
 those operators serve their own subdomains, and browsers accept it.
 
-Pipe the current list in and redirect stdout to the chosen output file:
+Download the list at one commit, and name that commit and its date (UTC):
 
     gh api -H "Accept: application/vnd.github.raw" \
-        repos/publicsuffix/list/contents/public_suffix_list.dat | \
-        python3 -I crates/straumr-tls/src/tls/pki/public_suffix_list.py
+        "repos/publicsuffix/list/contents/public_suffix_list.dat?ref=REVISION" \
+        > public_suffix_list.dat
+    python3 -I crates/straumr-tls/src/tls/pki/public_suffix_list.py \
+        --revision REVISION --date YYYY-MM-DD public_suffix_list.dat
 
-Use `--check public_suffix_list.dat` with the recorded input to verify
-the checked-in table. Nothing is fetched when the crate builds or runs.
-The input is not vendored, so the gate cannot regenerate the table; a test
-in public_suffix.rs holds the header, the pin below and the crate's NOTICE
-to the same revision and digest. A new list updates all three.
+This rewrites the table beside the script and the source lines in the crate's
+NOTICE. Nothing here can tell whether the input is that of the commit, so take
+both from the same download. Use `--check public_suffix_list.dat` with the
+recorded input to verify both files. Nothing is fetched when the crate builds
+or runs. The input is not vendored, so the gate cannot regenerate the table; a
+test in public_suffix.rs holds the header and the NOTICE to the same revision,
+date and digest.
 """
 
 import argparse
+import datetime
 import hashlib
 import pathlib
+import re
 import sys
 
 BEGIN = "// ===BEGIN ICANN DOMAINS==="
 END = "// ===END ICANN DOMAINS==="
-# Pin the provenance to the bytes, including when the input is piped in.
-KNOWN_REVISIONS = {
-    "4354ae7182c0999108c563b45831db34692a7deb5c1721cff458be0be115eb0e":
-        "12c041cdee5e0c1f58bbb79e9b5bb8866d556023",
-}
+TABLE = pathlib.Path(__file__).resolve().with_suffix(".rs")
+NOTICE = TABLE.parents[3] / "NOTICE"
+SOURCE = re.compile(r"(file public_suffix_list\.dat,\n)commit [^,]*, input SHA-256\n[0-9a-f]{64}\.")
 
 
 def ascii_name(rule):
@@ -44,12 +48,33 @@ def ascii_name(rule):
     return ".".join(labels)
 
 
+def recorded(key):
+    """What the header of the checked-in table says."""
+    found = re.search(rf"^// publicsuffix/list {key}: (\S+)$", TABLE.read_text(encoding="utf-8"), re.M)
+    if not found:
+        sys.exit(f"no {key} in the header of {TABLE.name}")
+    return found[1]
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=pathlib.Path, nargs="?")
-    parser.add_argument("--check", action="store_true", help="compare to the checked-in table")
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("input", type=pathlib.Path)
+    parser.add_argument("--check", action="store_true", help="compare with the checked-in files")
+    parser.add_argument("--revision", help="commit of publicsuffix/list that the input is from")
+    parser.add_argument("--date", type=datetime.date.fromisoformat, help="date of that commit")
     args = parser.parse_args()
-    raw = args.input.read_bytes() if args.input else sys.stdin.buffer.read()
+    if args.check:
+        if args.revision or args.date:
+            parser.error("--check takes the revision and the date from the table")
+        revision, date = recorded("revision"), recorded("date")
+    else:
+        if not (args.revision and args.date):
+            parser.error("name the --revision and the --date of the input")
+        revision, date = args.revision, args.date.isoformat()
+        if not re.fullmatch(r"[0-9a-f]{40}", revision):
+            parser.error("the revision is not a full commit hash")
+    raw = args.input.read_bytes()
     text = raw.decode("utf-8")
     lines = text.splitlines()
     notice = []
@@ -92,8 +117,8 @@ def main():
     out.extend(f"{line}\n" for line in notice)
     out.append("//\n")
     digest = hashlib.sha256(raw).hexdigest()
-    if revision := KNOWN_REVISIONS.get(digest):
-        out.append(f"// publicsuffix/list revision: {revision}\n")
+    out.append(f"// publicsuffix/list revision: {revision}\n")
+    out.append(f"// publicsuffix/list date: {date}\n")
     out.append(f"// Input SHA-256: {digest}\n\n")
     out.append(table("EXACT", "Rules that name a public suffix outright.", exact))
     out.append("\n")
@@ -104,12 +129,16 @@ def main():
     header, data = body.split("\n\n", 1)
     checksum = hashlib.sha256(data.encode()).hexdigest()
     generated = f"{header}\n// Table SHA-256: {checksum}\n\n{data}"
-    if args.check:
-        table_path = pathlib.Path(__file__).with_suffix(".rs")
-        if table_path.read_bytes() != generated.encode("utf-8"):
-            sys.exit(f"{table_path.name} differs from the generated table")
-    else:
-        sys.stdout.write(generated)
+    source = rf"\g<1>commit {revision} of {date}, input SHA-256\n{digest}."
+    notice, found = SOURCE.subn(source, NOTICE.read_bytes().decode("utf-8"))
+    if found != 1:
+        sys.exit(f"expected one source of the list in {NOTICE.name}, found {found}")
+    # Every check is behind us, so a refused input changes neither file.
+    for path, text in ((TABLE, generated), (NOTICE, notice)):
+        if not args.check:
+            path.write_bytes(text.encode("utf-8"))
+        elif path.read_bytes() != text.encode("utf-8"):
+            sys.exit(f"{path.name} differs from the generated one")
 
 
 if __name__ == "__main__":

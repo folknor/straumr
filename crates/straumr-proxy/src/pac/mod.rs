@@ -136,7 +136,7 @@ pub(crate) struct Engine {
     #[cfg(windows)]
     auto_logon: bool,
     #[cfg(all(feature = "pac", not(target_os = "macos")))]
-    scripts: script::Cache,
+    scripts: script::cache::Cache,
 }
 impl Engine {
     /// Without one, [`Self::evaluate`] is [`Error::MissingEngine`] for every
@@ -162,7 +162,7 @@ impl Engine {
             #[cfg(windows)]
             auto_logon,
             #[cfg(all(feature = "pac", not(target_os = "macos")))]
-            scripts: script::Cache::new(clock, tuning),
+            scripts: script::cache::Cache::new(clock, tuning),
         }
     }
     #[cfg(all(test, feature = "pac", not(any(windows, target_os = "macos"))))]

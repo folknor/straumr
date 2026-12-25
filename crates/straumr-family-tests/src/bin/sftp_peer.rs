@@ -8,60 +8,60 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
-/// Whatever goes wrong in the test, nothing started here outlives this.
-const LIFE: Duration = Duration::from_secs(20);
+#[path = "../sftp_contract.rs"]
+mod contract;
+use contract::*;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args[..] {
+    let role = Role::parse(&std::env::args().nth(1).unwrap());
+    match role {
         // Says why it fails.
-        ["fail"] => {
-            io::stderr().write_all(b"went wrong\n").unwrap();
-            ExitCode::from(7)
+        Role::Fail => {
+            eprintln!("{FAILURE}");
+            ExitCode::from(EXIT)
         }
         // Says more than a pipe holds and more than is kept.
-        ["flood"] => {
+        Role::Flood => {
             flood();
-            ExitCode::from(7)
+            ExitCode::from(EXIT)
         }
         // Says as much and then serves, in a way.
-        ["chatty"] => {
+        Role::Chatty => {
             flood();
             refuse_everything();
             ExitCode::SUCCESS
         }
         // Fails, and leaves only its stderr to a descendant.
-        ["bequeath"] => {
+        Role::Bequeath => {
             bequeath();
-            io::stderr().write_all(b"went wrong\n").unwrap();
-            ExitCode::from(7)
+            eprintln!("{FAILURE}");
+            ExitCode::from(EXIT)
         }
-        ["late"] => {
+        Role::Late => {
             if wait_for_go() {
-                io::stderr().write_all(b"late\n").unwrap();
+                eprintln!("{LATE}");
             }
             ExitCode::SUCCESS
         }
         // Complains until nobody listens, and answers nothing.
-        ["babble"] => {
+        Role::Babble => {
             // A write can block for ever.
             thread::spawn(|| {
                 thread::sleep(LIFE);
                 std::process::exit(1);
             });
-            let lines = b"\n\n\n\nstill here\n".repeat(1000);
+            let lines = format!("\n\n\n\n{STILL_HERE}\n").into_bytes().repeat(1000);
             while io::stderr().write_all(&lines).is_ok() {}
             ExitCode::SUCCESS
         }
-        ["silent"] => {
+        Role::Silent => {
             thread::sleep(LIFE);
             ExitCode::SUCCESS
         }
         // Leaves its pipes to a descendant that nobody kills.
-        ["parent"] => {
+        Role::Parent => {
             let mut heir = Command::new(std::env::current_exe().unwrap())
-                .arg("heir")
+                .arg(Role::Heir.argument())
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
@@ -70,11 +70,10 @@ fn main() -> ExitCode {
             heir.wait().unwrap();
             ExitCode::SUCCESS
         }
-        ["heir"] => {
+        Role::Heir => {
             heir();
             ExitCode::SUCCESS
         }
-        _ => panic!("unknown role {args:?}"),
     }
 }
 
@@ -84,7 +83,7 @@ fn main() -> ExitCode {
 )]
 fn bequeath() {
     Command::new(std::env::current_exe().unwrap())
-        .arg("late")
+        .arg(Role::Late.argument())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
@@ -93,10 +92,10 @@ fn bequeath() {
 
 fn flood() {
     let mut stderr = io::stderr();
-    for _ in 0..500 {
-        stderr.write_all(&[b'x'; 1000]).unwrap();
+    for _ in 0..CHUNKS {
+        stderr.write_all(&[b'x'; WIDTH]).unwrap();
     }
-    stderr.write_all(b"\r\nfinal\r\n").unwrap();
+    writeln!(stderr, "\r\n{FINAL}\r").unwrap();
 }
 
 /// Opens an SFTP session and finds no file of any name, until its input ends.
@@ -107,7 +106,7 @@ fn refuse_everything() {
         let mut body = vec![0; u32::from_be_bytes(length) as usize];
         io::stdin().read_exact(&mut body).unwrap();
         if body[0] == 1 {
-            stdout.write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).unwrap();
+            stdout.write_all(VERSION).unwrap();
         } else {
             // SSH_FXP_STATUS with SSH_FX_NO_SUCH_FILE and two empty strings.
             stdout.write_all(&[0, 0, 0, 17, 101]).unwrap();
@@ -122,7 +121,7 @@ fn refuse_everything() {
 /// Whether the working directory came to hold `go`.
 fn wait_for_go() -> bool {
     let started = Instant::now();
-    while !Path::new("go").exists() {
+    while !Path::new(GO).exists() {
         if started.elapsed() > LIFE {
             return false;
         }
@@ -139,21 +138,21 @@ fn heir() {
     io::stdin().read_exact(&mut init).unwrap();
     assert_eq!(init, [0, 0, 0, 5, 1, 0, 0, 0, 3]);
     let mut stdout = io::stdout();
-    stdout.write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).unwrap();
+    stdout.write_all(VERSION).unwrap();
     stdout.flush().unwrap();
     if !wait_for_go() {
         return;
     }
     // Longer than the drivers pause between two looks at stderr.
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(HEIR_PAUSE);
     // Once only. A reader stuck in a read would be freed by these bytes, and
     // the next write would find the pipe closed after all.
-    let found = match io::stderr().write_all(b"late") {
+    let found = match io::stderr().write_all(LATE.as_bytes()) {
         Ok(()) => "open".to_owned(),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => "closed".to_owned(),
         Err(error) => format!("unclear: {error:?}"),
     };
     // Whoever sees the file sees all of it.
     fs::write("draft", found).unwrap();
-    fs::rename("draft", "verdict").unwrap();
+    fs::rename("draft", VERDICT).unwrap();
 }

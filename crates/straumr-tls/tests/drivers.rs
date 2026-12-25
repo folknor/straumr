@@ -124,8 +124,8 @@ fn drivers_reject_bad_name_and_dates() {
                 .unwrap(),
         )
         .unwrap();
-        server.feed(&client.pop().unwrap()).unwrap();
-        let e = client.feed(&server.pop().unwrap()).unwrap_err();
+        server.feed(&client.pop()).unwrap();
+        let e = client.feed(&server.pop()).unwrap_err();
         assert!(e.certificate().is_some(), "{e:?}");
     }
 }
@@ -275,15 +275,15 @@ fn drivers_tell_certificate_failures_apart() {
                 .unwrap();
             let mut server = Connection::server(&server);
             let mut client = Connection::client(&client).unwrap();
-            server.feed(&client.pop().unwrap()).unwrap();
-            let got = client.feed(&server.pop().unwrap()).unwrap_err();
+            server.feed(&client.pop()).unwrap();
+            let got = client.feed(&server.pop()).unwrap_err();
             assert_eq!(got, alone);
             let refusal = got.certificate().unwrap();
             assert_eq!(refusal.reason(), &reason);
             assert_eq!(refusal.position(), Some(0));
             assert_eq!(refusal.alert(), alert);
             assert_eq!(
-                server.feed(&client.pop().unwrap()).unwrap_err(),
+                server.feed(&client.pop()).unwrap_err(),
                 Error::AlertReceived(alert),
                 "{reason:?}"
             );
@@ -318,8 +318,8 @@ fn drivers_tell_platform_failures_apart() {
                 .unwrap();
             let mut server = Connection::server(&cfg);
             let mut client = Connection::client(&client).unwrap();
-            server.feed(&client.pop().unwrap()).unwrap();
-            let error = client.feed(&server.pop().unwrap()).unwrap_err();
+            server.feed(&client.pop()).unwrap();
+            let error = client.feed(&server.pop()).unwrap_err();
             let refusal = error.certificate().unwrap();
             assert_eq!((refusal.reason(), refusal.position()), (&reason, Some(0)));
         }
@@ -349,11 +349,11 @@ fn drivers_refuse_plain_text() {
                 Connection::server(&server),
                 Connection::client(&client).unwrap(),
             ] {
-                conn.pop().unwrap();
+                conn.pop();
                 assert_eq!(conn.feed(text.as_bytes()), Err(Error::NotTls));
                 assert_eq!(Error::NotTls.certificate(), None);
                 let alert = [2, AlertDescription::UnexpectedMessage.as_u8()];
-                assert!(conn.pop().unwrap().ends_with(&alert));
+                assert!(conn.pop().ends_with(&alert));
                 assert_eq!(conn.feed(b"more"), Err(Error::InappropriateState));
             }
         }
@@ -385,17 +385,17 @@ fn drivers_tamper() {
         )
         .unwrap();
         for _ in 0..8 {
-            server.feed(&client.pop().unwrap()).unwrap();
-            client.feed(&server.pop().unwrap()).unwrap();
+            server.feed(&client.pop()).unwrap();
+            client.feed(&server.pop()).unwrap();
             if client.is_handshake_complete() && server.is_handshake_complete() {
                 break;
             }
         }
         client.send(b"protected").unwrap();
-        let mut record = client.pop().unwrap();
+        let mut record = client.pop();
         *record.last_mut().unwrap() ^= 1;
         assert!(server.feed(&record).is_err());
-        assert!(server.recv().unwrap().is_empty());
+        assert!(server.recv().is_empty());
     }
 }
 #[cfg(feature = "ureq")]
@@ -590,63 +590,6 @@ fn public_versions() {
             stream.connection().negotiated_cipher_suite_name()
         );
         stream.close().unwrap();
-    }
-}
-
-#[test]
-#[ignore = "release CPU measurement"]
-fn cpu_handshakes() {
-    use straumr_tls::tls::NamedGroup::{Secp256r1, X25519};
-    for (v, suite) in [(TLSv1_2, 0xc02b), (TLSv1_3, 0x1301)] {
-        let suite = straumr_tls::tls::SupportedCipherSuite::from_codepoint(suite).unwrap();
-        let (key, cert, _, roots) = support::identity("p256");
-        let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
-        let policy = ServerPolicy::public()
-            .versions(&[v])
-            .cipher_suites(&[suite])
-            .key_exchange_groups(&[X25519]);
-        let server = ServerConfig::builder(policy, identity).build().unwrap();
-        // P-256 is there for the certificate, which TLS 1.2 checks against it.
-        let policy = ClientPolicy::public()
-            .versions(&[v])
-            .cipher_suites(&[suite])
-            .key_exchange_groups(&[X25519, Secp256r1]);
-        let client = ClientConfig::builder(policy)
-            .roots(roots)
-            .server_name("localhost")
-            .build()
-            .unwrap();
-        let run = || {
-            let mut c = Connection::client(&client).unwrap();
-            let mut s = Connection::server(&server);
-            while !(c.is_handshake_complete() && s.is_handshake_complete()) {
-                let a = c.pop().unwrap();
-                if !a.is_empty() {
-                    assert_eq!(s.feed(&a).unwrap(), a.len());
-                }
-                let b = s.pop().unwrap();
-                if !b.is_empty() {
-                    assert_eq!(c.feed(&b).unwrap(), b.len());
-                }
-                assert!(!a.is_empty() || !b.is_empty());
-            }
-            for peer in [&c, &s] {
-                assert_eq!(peer.negotiated_version(), Some(v));
-                assert_eq!(peer.negotiated_cipher_suite(), Some(suite));
-                assert_eq!(peer.negotiated_group(), Some(X25519));
-            }
-        };
-        run();
-        let start = std::time::Instant::now();
-        let mut count = 0;
-        while start.elapsed() < Duration::from_secs(2) {
-            run();
-            count += 1;
-        }
-        eprintln!(
-            "{v:?} {count} full pairs, {:.1} handshakes/s",
-            f64::from(count) / start.elapsed().as_secs_f64()
-        );
     }
 }
 

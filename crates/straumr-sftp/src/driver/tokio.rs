@@ -297,9 +297,9 @@ impl Transport for Pipes {
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<Result<()>> {
+    ) -> Poll<Result<bool>> {
         if self.poll_deadline(cx, deadline).is_ready() {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(false));
         }
         ready!(self.poll_output(cx, session));
         if self.write.is_none() && !self.finished {
@@ -318,7 +318,7 @@ impl Transport for Pipes {
         if let Some(process) = &mut self.process {
             ready!(process.poll_end(cx, ProcessFailure::has_ended));
         }
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(true))
     }
 
     fn abort(&mut self) {
