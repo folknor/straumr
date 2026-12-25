@@ -16,7 +16,7 @@ use crate::{
     BodyError, BodyFraming, Cancelled, FailureCause, HeadErrors, Http2Error, Method, PeerError,
     Phase,
     exchange::{BLOCK, HeadFailure, UploadState},
-    failure::{CutShort, Failed, departed},
+    failure::{Failed, departed},
     time::Deadline,
 };
 use job::Job;
@@ -93,6 +93,11 @@ pub struct Http2 {
 
 /// Bytes to have ready for the socket at once.
 const OUTPUT: u32 = 64 * 1024;
+/// How much is kept of the uploads that came in whole before their clients have
+/// cancelled them, for the handlers that go on. The engine has given their share
+/// of the connection's window back by then, so nothing else bounds them together.
+/// One alone is always kept: the window of its stream has bounded it.
+const KEPT: usize = 1024 * 1024;
 /// How often one poll of the connection goes round before others get a turn.
 const ROUNDS: usize = 32;
 
@@ -301,22 +306,24 @@ impl Stream<'_> {
     }
     /// The engine has it no more, and whoever works on it is told.
     fn shut(&mut self) {
+        self.close();
+        self.mail.over();
+    }
+    fn close(&mut self) {
         self.open = false;
         (self.head, self.end, self.at) = (None, None, 0);
         self.block = Vec::new();
         self.stall = Stall::default();
-        self.mail.over();
     }
-    /// Whoever reads the body hears why there is no more of it. One that has come
-    /// in whole has not failed.
+    /// The body goes as well. Whoever still reads it hears why, so this comes
+    /// before the work on the request is dropped.
     fn lose(&self, lost: &BodyError) {
-        if !self.complete {
-            self.mail.state.lose(lost.clone());
-        }
+        self.mail.state.lose(lost.clone());
     }
-    /// The client has left it, or all of them, or the connection is over.
-    fn abandon(&mut self, lost: &BodyError, policy: OnDisconnect) {
-        self.lose(lost);
+    /// The client has left it, or all of them, or the connection is over. If the
+    /// work goes on, it can still read an upload that has come in whole, unless
+    /// more than `room` is left of that.
+    fn abandon(&mut self, lost: &BodyError, policy: OnDisconnect, room: Option<usize>) {
         let ends = match policy {
             OnDisconnect::Ignore => false,
             OnDisconnect::EndReply => self.mail.phase() == Phase::Response,
@@ -325,6 +332,12 @@ impl Stream<'_> {
         // Also if the work is let go on. It can end before synchronous code does
         // that it has called.
         self.cut |= self.work.is_some();
+        if self.complete && !ends && self.work.is_some() {
+            self.close();
+            self.mail.leave(room, lost);
+            return;
+        }
+        self.lose(lost);
         self.shut();
         if ends {
             self.halt();
@@ -405,12 +418,13 @@ struct Conn<'a> {
 }
 impl Drop for Conn<'_> {
     fn drop(&mut self) {
-        if !self.streams.values().any(|stream| stream.open) {
+        if self.streams.is_empty() {
             return;
         }
-        // Before the streams go, which ends their bodies as well.
+        // Before the streams go, which ends their bodies as well. Work that goes on
+        // without its stream can have one too.
         if let Some(lost) = self.cut.lost() {
-            for stream in self.streams.values().filter(|stream| stream.open) {
+            for stream in self.streams.values() {
                 stream.lose(&lost);
             }
         }
@@ -502,14 +516,15 @@ impl<'a> Conn<'a> {
     fn turn<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
         if let Err(over) = link.wire().alive() {
             // The time for all of it is up, whatever the policy.
+            self.cfg.on_disconnect = OnDisconnect::EndRequest;
             let phase = self.phase();
-            let over = self.broken(link, over.into(), phase);
-            self.streams.clear();
-            return Turn::Over(over);
+            let failed = self.broken(link, over.into(), phase);
+            self.clear(over);
+            return Turn::Over(failed);
         }
         if !self.evicted && link.poll_evicted(cx).is_ready() {
             self.evicted = true;
-            let _nothing = self.dismiss(self.now(), Failed::wire(CutShort.into()));
+            self.dismiss(self.now());
         }
         if !self.stopped && link.poll_stop(cx).is_ready() {
             self.stopped = true;
@@ -873,6 +888,9 @@ impl<'a> Conn<'a> {
     }
 
     fn reset_by_peer(&mut self, number: u32, cause: ResetCause) {
+        let left = self.streams.values().filter(|stream| !stream.open);
+        let kept: usize = left.map(|stream| stream.mail.held()).sum();
+        let room = (kept > 0).then(|| KEPT.saturating_sub(kept));
         let Some(stream) = self.streams.get_mut(&number) else {
             return;
         };
@@ -887,7 +905,7 @@ impl<'a> Conn<'a> {
             _ => Http2Error::Stream(cause).into(),
         };
         let policy = self.cfg.on_disconnect;
-        let failed = failed.shared(|lost| stream.abandon(lost, policy));
+        let failed = failed.shared(|lost| stream.abandon(lost, policy, room));
         if stream.work.is_none() {
             self.remove(number);
         }
@@ -1238,8 +1256,9 @@ impl<'a> Conn<'a> {
         }
     }
     fn head_timeout(&mut self, now: Instant) {
-        let late = self.dismiss(now, HeadFailure::Timeout.failed());
-        self.whose.failure(Phase::Head, late);
+        self.dismiss(now);
+        self.whose
+            .failure(Phase::Head, HeadFailure::Timeout.failed());
     }
     fn wait<T, L: Link>(&self, link: &mut L, cx: &mut Context<'_>, end: Deadline) -> Turn<T> {
         match link.poll_wait(cx, end) {
@@ -1280,36 +1299,31 @@ impl<'a> Conn<'a> {
     /// End a connection that asks for nothing. If its last reply is a moment old,
     /// the client gets `linger_timeout` to say that it has read it, counted from when
     /// it had nothing else to wait for. That can be still to come: the next head
-    /// can be late while the system has yet to take that reply. Requests that are
-    /// open end with the connection, over what has `ended` it. That is given back.
-    fn dismiss(&mut self, now: Instant, ended: Failed) -> Failed {
+    /// can be late while the system has yet to take that reply, or while requests are
+    /// open. Those go on under their own times: the time for a head is there to
+    /// free a place that nobody uses, and the client may still finish that head, to
+    /// go on with their bodies and windows. That request is refused then.
+    fn dismiss(&mut self, now: Instant) {
         let linger = self.cfg.transport.linger_timeout;
         self.dismissed = true;
         let open = self.streams.values().any(|stream| stream.open);
-        if self.idle.is_none() && !open && self.owed > self.heard {
-            self.drain();
-            return ended;
+        if self.idle.is_none() && (open || self.owed > self.heard) {
+            return self.drain();
         }
         let until = self.idle.map(|since| Deadline::after(since, linger));
         match until.filter(|until| self.owed > self.heard && !until.passed(now)) {
             Some(until) => {
                 self.farewell = Some(self.farewell.map_or(until, |sooner| sooner.min(until)));
                 self.drain();
-                ended
             }
             None => {
-                // A peer without an open request has read its replies, or has
-                // had its time for that. Try the GOAWAY, but do not wait out a
-                // fresh write budget for it. Work that goes on for a cancelled
-                // request keeps the connection from being idle, and changes
-                // nothing here.
-                if !open {
-                    self.farewell = Some(Deadline::at(now));
-                }
+                // The peer has read its replies, or has had its time for that.
+                // Try the GOAWAY, but do not wait out a fresh write budget for
+                // it. Work that goes on for a cancelled request keeps the
+                // connection from being idle, and changes nothing here.
+                self.farewell = Some(Deadline::at(now));
                 self.engine.close(ErrorCode::NO_ERROR);
-                let ended = self.lose(ended);
                 self.finish(Ok(()));
-                ended
             }
         }
     }
@@ -1360,11 +1374,21 @@ impl<'a> Conn<'a> {
         failed.shared(|lost| {
             self.streams.retain(|_, stream| {
                 if stream.open {
-                    stream.abandon(lost, policy);
+                    // What there is of all of them is within the window of the
+                    // connection, and nothing comes after it.
+                    stream.abandon(lost, policy, None);
                 }
                 stream.work.is_some()
             });
         })
+    }
+    /// The time for all of it is `over`, also for work that has lost its stream before.
+    fn clear(&mut self, over: Cancelled) {
+        let lost = BodyError::Io(Arc::new(over.into()));
+        for stream in self.streams.values() {
+            stream.lose(&lost);
+        }
+        self.streams.clear();
     }
     /// The socket has failed, or the client has taken nothing for too long.
     fn cut_off<L: Link>(&mut self, link: &mut L, failed: Failed) -> Over {
@@ -1405,8 +1429,10 @@ impl<'a> Conn<'a> {
 
     /// Wait for the work that goes on without its client.
     fn outlive<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<()> {
-        if self.streams.is_empty() || link.wire().alive().is_err() {
-            self.streams.clear();
+        if let Err(over) = link.wire().alive() {
+            self.clear(over);
+        }
+        if self.streams.is_empty() {
             return Turn::Over(());
         }
         // Nobody is left to be told, but it is not to be woken for that again.

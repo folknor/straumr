@@ -495,7 +495,9 @@ impl UploadState {
     fn record(&self, failure: UploadFailure) -> BodyError {
         let mut flow = self.flow();
         flow.lost |= matches!(failure, UploadFailure::Connection(_));
-        if flow.closed {
+        // Whoever has all of the body has lost nothing with the connection.
+        let whole = flow.read && matches!(failure, UploadFailure::Connection(_));
+        if flow.closed || whole {
             return self.gone();
         }
         let failure = self.failure.get_or_init(|| failure).error().clone();
@@ -794,6 +796,18 @@ mod tests {
                 state.failure(),
                 Some(BodyError::Timeout(UploadLimit::Total))
             ));
+        }
+    }
+
+    /// It is lost all the same for whoever sends the reply.
+    #[test]
+    fn an_upload_that_was_read_does_not_fail_with_its_connection() {
+        for whole in [false, true] {
+            let state = UploadState::wire(BodyFraming::Length(2), Deadline::NEVER, Instant::now);
+            state.delivered(if whole { 2 } else { 1 }).unwrap();
+            state.lose(BodyError::Invariant);
+            assert!(state.lost());
+            assert_eq!(state.failure().is_none(), whole);
         }
     }
 

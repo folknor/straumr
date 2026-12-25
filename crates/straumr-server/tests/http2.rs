@@ -24,7 +24,7 @@ use straumr_http_core::{
 };
 use straumr_server::{
     Admission, BodyError, BodyLimit, Cancelled, FailureCause, FinalStatus, HeadErrors, Http2Error,
-    ListenerEvent, Method, Phase, Response,
+    ListenerEvent, Method, Phase, Response, UploadLimit,
     tls::{Acceptor, Identity},
     web::{App, Body, BodyFilter, Config, Http2, OnDisconnect, Reply, Trailers, blocking, runtime},
 };
@@ -636,8 +636,6 @@ enum Ends {
     Left,
     /// The client takes nothing.
     Slow,
-    /// The next head is not there in time.
-    Late,
     /// `connection_timeout`.
     Time,
     /// `drain_timeout`.
@@ -647,7 +645,6 @@ fn ending(end: Ends) -> impl Fn(&mut Setup) {
     move |setup| match end {
         Ends::Broken | Ends::Left => {}
         Ends::Slow => setup.config.transport.write_timeout = MOMENT,
-        Ends::Late => setup.config.exchange.head_timeouts.head = MOMENT * 2,
         Ends::Time => setup.config.transport.connection_timeout = Some(MOMENT * 3),
         Ends::Drain => {
             setup.admission.drain_timeout = MOMENT;
@@ -667,8 +664,6 @@ fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
             (Ends::Left, OnDisconnect::EndRequest),
             (Ends::Slow, OnDisconnect::EndRequest),
             (Ends::Slow, OnDisconnect::Ignore),
-            (Ends::Late, OnDisconnect::EndRequest),
-            (Ends::Late, OnDisconnect::Ignore),
             (Ends::Time, OnDisconnect::EndRequest),
             (Ends::Drain, OnDisconnect::EndRequest),
         ] {
@@ -696,12 +691,6 @@ fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
                         client.get("/large");
                     }
                 }
-                // HEADERS that others have to follow.
-                Ends::Late => {
-                    let frame = [0, 0, 1, 1, 1, 0, 0, 0, 3, 0x82];
-                    client.io.write_all(&frame).unwrap();
-                    client.io.flush().unwrap();
-                }
                 Ends::Drain => (server.stop)(),
                 Ends::Left | Ends::Time => {}
             }
@@ -721,7 +710,7 @@ fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
                 Ends::Broken => {
                     payload(&error).is_some_and(|fault| cause == FailureCause::Http2(fault))
                 }
-                Ends::Slow | Ends::Late => {
+                Ends::Slow => {
                     error.kind() == io::ErrorKind::TimedOut && cause == FailureCause::Timeout
                 }
                 Ends::Left | Ends::Time | Ends::Drain => {
@@ -735,6 +724,198 @@ fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
                 }
             };
             assert!(same, "{at:?} {end:?} {policy:?}: {error:?} {events:?}");
+        }
+    });
+}
+
+/// The time for a head is about new requests. The client cannot send anything else
+/// before it has finished that one, and goes on with the others then.
+#[test]
+fn a_late_head_ends_no_other_request() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.config.exchange.head_timeouts.head = MOMENT;
+        });
+        let mut client = server.client();
+        let call = client.post("/collect");
+        client.send(call, b"he", false);
+        let parts = RequestParts {
+            method: Method::GET,
+            scheme: Scheme::Https,
+            authority: Authority::parse("localhost").unwrap(),
+            path: OriginForm::parse("/"),
+            fields: &[],
+            marks: RequestMarks::default(),
+        };
+        let late = client.conn.send_request(&parts, true).unwrap();
+        client.got.insert(late.value(), Got::default());
+        let head = client.conn.output().to_vec();
+        client.conn.consume_output(head.len());
+        let (last, begun) = head.split_last().unwrap();
+        client.io.write_all(begun).unwrap();
+        client.io.flush().unwrap();
+        let event = server.event();
+        assert_eq!(failures(&[event]), [(Phase::Head, FailureCause::Timeout)]);
+
+        client.io.write_all(&[*last]).unwrap();
+        client.io.flush().unwrap();
+        let cause = client.wait(late).reset.unwrap();
+        assert!(matches!(cause, ResetCause::Peer(ErrorCode::REFUSED_STREAM)));
+        client.send(call, b"llo", true);
+        assert_eq!(client.wait(call).body, b"5");
+        client.dismissed();
+        let events = server.finish();
+        assert!(events.is_empty(), "{at:?} {events:?}");
+    });
+}
+
+/// With `OnDisconnect::Ignore` a handler has all that its client has sent, whether
+/// it comes to read that before or after the stream has ended.
+#[test]
+fn a_whole_upload_outlives_its_stream() {
+    const SIZE: usize = 200_000;
+    // How many of those there is room for.
+    const KEPT: usize = 5;
+    everywhere(|at| {
+        for (policy, breaks) in [
+            (OnDisconnect::Ignore, false),
+            (OnDisconnect::Ignore, true),
+            (OnDisconnect::EndRequest, false),
+        ] {
+            let begun = Arc::<AtomicUsize>::default();
+            let (tx, read) = mpsc::channel();
+            let (go, gate) = tokio::sync::watch::channel(false);
+            let mut app = app();
+            let begins = Arc::clone(&begun);
+            app.route(Method::POST, "/later", BodyLimit(1 << 20), move |req| {
+                let (tx, mut gate) = (tx.clone(), gate.clone());
+                begins.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    gate.wait_for(|go| *go).await.unwrap();
+                    let body = req.body.collect(BodyLimit(1 << 20)).await;
+                    let same = body.as_ref().map(|body| *body == [7; SIZE]);
+                    tx.send(same.map_err(Clone::clone)).unwrap();
+                    body.map(|_| ok())
+                }
+            });
+            let server = start_with(at, app, |setup| setup.config.on_disconnect = policy);
+            let mut client = server.client();
+            let uploads = if breaks { KEPT } else { KEPT + 2 };
+            let posts: Vec<_> = (1..=uploads)
+                .map(|n| {
+                    let post = client.post("/later");
+                    client.send(post, &[7; SIZE], true);
+                    // The server has all of it once it answers what follows.
+                    let get = client.get("/");
+                    assert_eq!(client.wait(get).status, 200);
+                    reaches(&begun, n);
+                    if !breaks {
+                        client.conn.reset(post, ErrorCode::CANCEL);
+                        client.flush().unwrap();
+                        let [(Phase::Handler, FailureCause::Cancelled(_))] =
+                            failures(&[server.event()])[..]
+                        else {
+                            panic!("{at:?}");
+                        };
+                    }
+                    post
+                })
+                .collect();
+            if breaks {
+                // DATA on stream zero.
+                let frame = [0, 0, 1, 0, 0, 0, 0, 0, 0, 9];
+                client.io.write_all(&frame).unwrap();
+                client.io.flush().unwrap();
+                let [(_, FailureCause::Http2(_))] = failures(&[server.event()])[..] else {
+                    panic!("{at:?}");
+                };
+                // Or the goodbye would fail as well.
+                let mut buf = vec![0; 1 << 16];
+                while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
+                client.io = Box::new(io::Cursor::new(Vec::new()));
+            }
+            go.send_replace(true);
+            if policy == OnDisconnect::EndRequest {
+                assert!(read.recv_timeout(MOMENT).is_err());
+            } else {
+                let mut whole = 0;
+                for _ in &posts {
+                    match read.recv_timeout(TIME).unwrap() {
+                        Ok(same) => {
+                            assert!(same);
+                            whole += 1;
+                        }
+                        Err(BodyError::Io(error)) => {
+                            let cause = payload(&error);
+                            assert_eq!(cause, Some(ResetCause::Peer(ErrorCode::CANCEL)));
+                        }
+                        Err(other) => panic!("{other:?}"),
+                    }
+                }
+                assert_eq!(whole, KEPT, "{at:?} {breaks}");
+            }
+            if !breaks {
+                (server.stop)();
+                client.dismissed();
+            }
+            // What the handlers make of that is not told again.
+            let events = server.finish();
+            assert!(events.is_empty(), "{at:?} {events:?}");
+        }
+    });
+}
+
+/// It is the client that has been silent, whoever has stopped waiting for it.
+#[test]
+fn a_read_that_was_given_up_leaves_the_time_running() {
+    everywhere(|at| {
+        for http2 in [false, true] {
+            let (tx, read) = mpsc::channel();
+            let (go, gate) = tokio::sync::watch::channel(false);
+            let begun = Arc::<AtomicUsize>::default();
+            let count = Arc::clone(&begun);
+            let mut app = App::default();
+            app.route(Method::POST, "/", BodyLimit(100), move |mut req| {
+                let (tx, mut gate) = (tx.clone(), gate.clone());
+                let count = Arc::clone(&count);
+                async move {
+                    let mut buf = [0; 4];
+                    let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut buf);
+                    let first = futures_lite::future::poll_once(read).await;
+                    assert!(first.is_none());
+                    count.fetch_add(1, Ordering::SeqCst);
+                    gate.wait_for(|go| *go).await.unwrap();
+                    let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut buf);
+                    let error = read.await.unwrap_err();
+                    tx.send(BodyError::of(&error).unwrap().clone()).unwrap();
+                    ok()
+                }
+            });
+            let server = start_with(at, app, |setup| {
+                setup.config.upload_timeout = MOMENT;
+            });
+            let kept: Box<dyn std::any::Any> = if http2 {
+                let mut client = server.client();
+                client.post("/");
+                Box::new(client)
+            } else {
+                let mut stream = server.stream(&[b"http/1.1"]);
+                stream
+                    .write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n")
+                    .unwrap();
+                stream.flush().unwrap();
+                Box::new(stream)
+            };
+            reaches(&begun, 1);
+            thread::sleep(MOMENT * 2);
+            go.send_replace(true);
+            let error = read.recv_timeout(TIME).unwrap();
+            assert!(
+                matches!(error, BodyError::Timeout(UploadLimit::Progress)),
+                "{at:?} {http2} {error:?}"
+            );
+            drop(kept);
+            server.finish();
         }
     });
 }

@@ -726,6 +726,40 @@ fn h2_head_budget_ends_when_the_peer_finishes_sending() {
     }
 }
 
+/// The client sends nothing more, and stays. With what was written.
+struct Quiet<L>(L, Vec<u8>);
+impl<L: Link> Link for Quiet<L> {
+    type Wire = L::Wire;
+    fn wire(&mut self) -> &mut Self::Wire {
+        self.0.wire()
+    }
+    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        self.1.extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll_flush(cx)
+    }
+    fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
+        if end.passed(CLOCK.get()) {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.poll_stop(cx)
+    }
+    fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.poll_evicted(cx)
+    }
+    fn release(&mut self) {
+        self.0.release();
+    }
+}
+
 /// Writes are accepted into a transport buffer but have not reached the socket.
 struct Buffered<L>(L);
 impl<L: Link> Link for Buffered<L> {
@@ -965,20 +999,26 @@ fn h2_a_reader_hears_of_a_failure_of_tls() {
     }
 }
 
-/// Its bytes may be thrown away with the stream, but the upload has not failed.
+/// The rest is thrown away, whether all of it was there or not, and the reader is
+/// to know why. The same if its own stream was gone before that.
 #[test]
-fn h2_a_whole_upload_does_not_fail_with_its_connection() {
+fn h2_an_unread_upload_is_lost_with_its_connection() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    for whole in [false, true] {
+    for (whole, cancelled) in [(false, false), (true, false), (true, true)] {
         let mut conn = conn(&app, clocked(), &info, &threads, CLOCK.get());
         let mut link = crate::web::drive::memory_link();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let stream = client.send_request(&parts(Method::POST), false).unwrap();
         client.send_data(stream, b"part", whole).unwrap();
+        if cancelled {
+            client.reset(stream, ErrorCode::CANCEL);
+        }
         conn.input = client.output().to_vec();
         conn.digest(&mut link).unwrap();
         let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
+        assert_eq!(mail.is_over(), cancelled);
+        assert!(mail.state.failure().is_none());
         // The driver is dropped in the middle.
         drop(conn);
         let reason = match mail.state.failure() {
@@ -986,7 +1026,131 @@ fn h2_a_whole_upload_does_not_fail_with_its_connection() {
             None => None,
             other => panic!("{other:?}"),
         };
-        assert_eq!(reason, (!whole).then_some(Cancelled::Forced));
+        assert_eq!(reason, Some(Cancelled::Forced));
+    }
+}
+
+/// An upload that has come in whole outlives its stream, but not without limit.
+#[test]
+fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
+    let clock = Instant::now;
+    let lost = BodyError::Io(Arc::new(io::ErrorKind::ConnectionReset.into()));
+    let mut cx = Context::from_waker(Waker::noop());
+    // What there is room for, what is read before, and whether the rest is lost.
+    for (room, before, gone) in [
+        (None, 0, false),
+        (Some(100), 0, false),
+        (Some(99), 0, true),
+        (Some(99), 1, false),
+        (Some(0), 100, false),
+    ] {
+        let framing = BodyFraming::Length(100);
+        let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, clock));
+        let mail = Mail::new(1, Arc::default(), Arc::clone(&state), clock, Duration::MAX);
+        let mut body = Incoming(Arc::clone(&mail));
+        let mut out = [0; 200];
+        let data: Vec<u8> = (0..100).collect();
+        assert!(mail.deliver(&data, true));
+        if before > 0 {
+            assert!(
+                body.poll_feed(&mut cx, &mut out[..before], false)
+                    .is_ready()
+            );
+        }
+        mail.leave(room, &lost);
+        assert!(mail.is_over());
+        assert_eq!(mail.held(), if gone { 0 } else { 100 - before });
+        // Nobody has asked for the rest yet.
+        assert!(state.failure().is_none() && !state.closed());
+        for rest in [&data[before..], &[]] {
+            let read = body.poll_feed(&mut cx, &mut out, false);
+            if gone {
+                assert!(matches!(read, Poll::Ready(Err(BodyError::Io(_)))));
+            } else {
+                assert!(matches!(read, Poll::Ready(Ok(n)) if out[..n] == *rest));
+            }
+        }
+        assert_eq!(state.failure().is_some(), gone);
+        // Unlike this, which ends the body with the work.
+        mail.over();
+        let read = body.poll_feed(&mut cx, &mut out, false);
+        assert!(matches!(read, Poll::Ready(Err(BodyError::Unavailable))));
+    }
+}
+
+/// The reply comes after the time for a head is up, which stays unfinished.
+#[test]
+fn h2_a_late_head_lets_an_open_request_finish() {
+    for stays in [false, true] {
+        let (answer, answers) = async_channel::bounded::<()>(1);
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), move |_| {
+            let answers = answers.clone();
+            async move {
+                answers.recv().await.unwrap();
+                Response::new(FinalStatus::OK)
+            }
+        });
+        let (info, threads) = (ContextInfo::default(), Threads::shared());
+        let cfg = clocked();
+        let mut conn = conn(&app, cfg, &info, &threads, CLOCK.get());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        let first = client.send_request(&parts(Method::GET), true).unwrap();
+        let late = client.send_request(&parts(Method::GET), true).unwrap();
+        let mut input = client.output().to_vec();
+        client.consume_output(usize::MAX);
+        let last = input.pop().unwrap();
+        conn.input = input;
+        let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
+        let mut turn = |conn: &mut Conn<'_>| conn.poll(&mut cx, |c, cx| c.turn(&mut link, cx));
+        assert!(turn(&mut conn).is_pending());
+
+        later(cfg.exchange.head_timeouts.head);
+        assert!(turn(&mut conn).is_pending());
+        assert!(conn.draining && conn.last.is_none() && conn.farewell.is_none());
+        // Nothing more has a time while the request is open.
+        later(cfg.exchange.head_timeouts.head * 2);
+        if !stays {
+            conn.input.push(last);
+        }
+        assert!(turn(&mut conn).is_pending());
+        assert!(conn.farewell.is_none());
+        answer.try_send(()).unwrap();
+        assert!(turn(&mut conn).is_pending());
+        let end = Deadline::after(CLOCK.get(), cfg.transport.linger_timeout);
+        assert_eq!(conn.farewell, Some(end));
+        assert!(conn.streams.is_empty());
+        later(cfg.transport.linger_timeout);
+        assert!(matches!(
+            turn(&mut conn),
+            Poll::Ready(Over { result: Ok(()), .. })
+        ));
+
+        let mut rest = &link.1[..];
+        let (mut replied, mut refused) = (false, false);
+        while !rest.is_empty() {
+            rest = &rest[client.feed(rest)..];
+            while let Some(event) = client.poll().unwrap() {
+                match event {
+                    Event::Response { stream, status, .. } => {
+                        assert_eq!((stream, status.status.as_u16()), (first, 200));
+                        replied = true;
+                    }
+                    Event::Reset {
+                        stream,
+                        unprocessed,
+                        ..
+                    } => {
+                        assert!(stream == late && unprocessed);
+                        refused = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(replied);
+        assert!(refused || stays);
     }
 }
 

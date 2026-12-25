@@ -103,18 +103,24 @@ struct Inner {
     /// The connection wakes nobody before this unless it is told to.
     armed: Deadline,
     phase: Phase,
-    /// The exchange is over: nothing comes in, and nothing goes out.
+    /// The stream is over: nothing comes in, and nothing goes out.
     over: bool,
 
     data: Vec<u8>,
     at: usize,
     ended: bool,
+    /// Nobody can read it any more.
     unwanted: bool,
+    /// Why there is less of it than came in, if the reader has yet to hear that.
+    lost: Option<BodyError>,
     taken: usize,
     dropped: usize,
     reader: Option<Waker>,
-    /// Since when the reader waits, what it has waited for before that, and what
-    /// has come of it.
+    /// Since when a read has found nothing, what was waited for before that, and
+    /// what has come of it. This goes on until something comes, also if that read
+    /// was given up: a source is not told of that, and cannot tell a reader that is
+    /// gone from one that has yet to be polled again. All that is charged is the
+    /// silence of a client that could have sent. HTTP/1.1 counts in the same way.
     waits: Option<Instant>,
     waited: Duration,
     progress: usize,
@@ -169,6 +175,7 @@ impl Mail {
                 at: 0,
                 ended: false,
                 unwanted: false,
+                lost: None,
                 taken: 0,
                 dropped: 0,
                 reader: None,
@@ -235,7 +242,7 @@ impl Mail {
             inner.waited += now.saturating_duration_since(since);
         }
         inner.ended |= last;
-        let wanted = !(inner.unwanted || inner.over);
+        let wanted = !inner.unwanted;
         if wanted {
             // Not after every read: that would move all that is left each time.
             if inner.at >= inner.data.len() / 2 {
@@ -311,17 +318,44 @@ impl Mail {
         reader.into_iter().chain(writer).for_each(Waker::wake);
         until
     }
-    /// The stream has ended, whatever its request still does. Everybody who
+    /// The stream has ended before its reply, and the work on the request goes on.
+    /// The body has come in whole and stays, unless more is left of it than there
+    /// is `room` for. Then only a read of the rest finds that it is `lost`: whoever
+    /// does not ask for it has no failed upload.
+    pub fn leave(&self, room: Option<usize>, lost: &BodyError) {
+        let mut inner = lock(&self.inner);
+        inner.over = true;
+        let at = std::mem::take(&mut inner.at);
+        inner.data.drain(..at);
+        inner.data.shrink_to_fit();
+        let mut data = Vec::new();
+        if room.is_some_and(|room| inner.data.capacity() > room) {
+            data = std::mem::take(&mut inner.data);
+            inner.lost = Some(lost.clone());
+        }
+        let writer = inner.writer.take();
+        let buffers = (data, std::mem::take(&mut inner.spare), inner.part.take());
+        drop(inner);
+        drop(buffers);
+        writer.into_iter().for_each(Waker::wake);
+    }
+    /// What the body takes up.
+    pub fn held(&self) -> usize {
+        lock(&self.inner).data.capacity()
+    }
+    /// The stream has ended, and so has the body. Everybody who
     /// waits for something is told. Again once the request is gone as well, whose
     /// waker is not to stay here.
     pub fn over(&self) {
         let mut inner = lock(&self.inner);
         inner.over = true;
+        inner.unwanted = true;
         let wakers = [inner.stop_waiting(), inner.writer.take()];
         let buffers = (
             std::mem::take(&mut inner.data),
             std::mem::take(&mut inner.spare),
             inner.part.take(),
+            inner.lost.take(),
         );
         inner.at = 0;
         drop(inner);
@@ -437,13 +471,18 @@ impl Mail {
         let waker = cx.waker().clone();
         let now = (self.clock)();
         let mut inner = lock(&self.inner);
-        if inner.over {
+        if inner.unwanted {
             return Poll::Ready(Err(BodyError::Unavailable));
         }
         // Body checked before entering the feed. Under the same lock as
         // stir, either we see the failure or stir will see our reader.
         if let Some(error) = self.state.failure() {
             return Poll::Ready(Err(error.clone()));
+        }
+        if let Some(lost) = inner.lost.take() {
+            drop(inner);
+            self.state.lose(lost);
+            return Poll::Ready(Err(self.state.gone()));
         }
         let n = out.len().min(inner.data.len() - inner.at);
         if n > 0 {
@@ -486,7 +525,7 @@ impl Mail {
     fn let_go(&self) {
         let mut inner = lock(&self.inner);
         inner.unwanted = true;
-        let data = inner.discard();
+        let data = (inner.discard(), inner.lost.take());
         let reader = inner.stop_waiting();
         if inner.dropped + inner.taken > 0 {
             self.ring(inner);

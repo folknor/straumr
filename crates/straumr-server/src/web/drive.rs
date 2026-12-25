@@ -59,7 +59,10 @@ use straumr_http_core::BodyLength;
 )]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OnDisconnect {
-    /// Nothing. The server finds out when it next has something to send.
+    /// Nothing. The server finds out when it next has something to send. On
+    /// HTTP/2 a handler that goes on can still read all of an upload that had come
+    /// in whole. If a client cancels several of those before they are read, the
+    /// server has room for 1 MiB of them, and the rest of any other is lost.
     #[default]
     Ignore,
     /// Drop the source of a streamed reply while it has nothing to send. An
@@ -92,7 +95,8 @@ pub struct Config {
     /// buffer exceeds it, release its storage and field index too, keeping
     /// only a pending CR. Defaults to zero.
     pub idle_buffer_bytes: usize,
-    /// Time waiting for each 16 KiB of decoded upload progress.
+    /// Time waiting for each 16 KiB of decoded upload progress. It runs from a read
+    /// that finds nothing until more comes, also if that read is given up.
     pub upload_timeout: Duration,
     pub upload_total: Option<Duration>,
     /// Parser events between cooperative yields on the async upload path.
