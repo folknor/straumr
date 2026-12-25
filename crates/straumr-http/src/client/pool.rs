@@ -49,9 +49,7 @@ struct Origin {
     idle_room: Arc<AtomicUsize>,
     connections: Vec<Connection>,
     gates: HashMap<RouteKey, Weak<Gate>>,
-    // A generation ends on checkin or when a watched connection gains
-    // room. Closing the channel wakes every checkout in this generation.
-    change: Option<(async_channel::Sender<()>, async_channel::Receiver<()>)>,
+    waiting: HashMap<RouteKey, Weak<Waiting>>,
     // One clone per outstanding dial. Clones are minted only under the
     // topology lock. Dropping a cancelled dial needs no lock or cleanup task.
     pending: Arc<()>,
@@ -64,7 +62,7 @@ impl Origin {
             idle_room: Arc::new(AtomicUsize::new(max_idle)),
             connections: Vec::new(),
             gates: HashMap::new(),
-            change: None,
+            waiting: HashMap::new(),
             pending: Arc::default(),
         }
     }
@@ -78,6 +76,17 @@ impl Origin {
         let gate = Arc::default();
         self.gates.insert(route.clone(), Arc::downgrade(&gate));
         gate
+    }
+
+    /// The connections of the route have it too.
+    fn waiting(&mut self, route: &RouteKey) -> Arc<Waiting> {
+        if let Some(waiting) = self.waiting.get(route).and_then(Weak::upgrade) {
+            return waiting;
+        }
+        self.waiting.retain(|_, w| w.strong_count() > 0);
+        let waiting = Arc::default();
+        self.waiting.insert(route.clone(), Arc::downgrade(&waiting));
+        waiting
     }
 
     /// The peer chose HTTP/1, whose connections serve one caller each, so there
@@ -94,7 +103,7 @@ impl Origin {
         self.connections
             .iter()
             .filter(|c| c.route == *route)
-            .find_map(|c| c.entry.reserve_at(now, None))
+            .find_map(|c| c.entry.reserve_at(now))
     }
 
     fn dialing(&self) -> usize {
@@ -131,8 +140,8 @@ pub(super) enum Checkout<'a> {
 
 enum Entered<'a> {
     Ahead(Checkout<'a>),
-    /// The gate also pins its origin while it is waited for.
-    Behind(Arc<Gate>, RouteKey),
+    /// The gate also pins its origin while it is waited for, until its dial fails.
+    Behind(Arc<Gate>, RouteKey, Waiter),
 }
 
 // The gate stays locked through checkin so concurrent HTTP/2 callers can
@@ -171,7 +180,8 @@ impl DialTicket<'_> {
             session::spawn(slot, transport, Arc::clone(cfg), home, Arc::clone(clock))?;
         let mut origins = pool.lock()?;
         let origin = origins.get_mut(key).ok_or_else(Error::invariant)?;
-        entry.share_idle_room(Arc::clone(&origin.idle_room));
+        let waiting = origin.waiting(&route);
+        entry.join(Arc::clone(&origin.idle_room), Arc::clone(&waiting));
         origin.connections.push(Connection {
             route,
             protocol,
@@ -180,12 +190,9 @@ impl DialTicket<'_> {
         // Replace the dial with its connection atomically for the host cap.
         drop(pending);
         // Another waiter can take the gate and start another dial before
-        // the rest run. They must watch the new connection as well.
-        let change = origin.change.take();
+        // the rest run. They must see the new connection as well.
         drop(origins);
-        if let Some((tx, _)) = change {
-            tx.close();
-        }
+        drop(waiting.call());
         Ok(reservation)
     }
 
@@ -246,6 +253,8 @@ impl Pool {
         now: Instant,
         evicted: &mut bool,
     ) -> Result<Entered<'a>> {
+        // Declared first, to be dropped without the lock.
+        let waiter;
         let mut origins = self.lock()?;
         let number = self.number(&mut origins);
         if origins.len() >= self.max_origins && !origins.contains_key(key) {
@@ -265,20 +274,23 @@ impl Pool {
         let route = RouteKey(partition, home.id());
         let fell_back = origin.fell_back(&route);
         origin.prune();
+        // Before the look for a place: one that comes free right after it, on a
+        // connection over the idle limit, is then kept for us.
+        let shares = self.shares_dials && !fell_back;
+        waiter = shares.then(|| origin.waiting(&route).join());
         // A place can have come free since somebody had to dial for want of one.
         // Whoever can have it neither waits for that dial nor shares its failure.
         if let Some(reservation) = origin.reserve(&route, now) {
             return Ok(Entered::Ahead(Checkout::Reused(reservation)));
         }
-        let guard = if self.shares_dials && !fell_back {
-            let gate = origin.gate(&route);
-            match gate.try_lock_arc() {
-                Some(guard) => Some(guard),
-                None => return Ok(Entered::Behind(gate, route)),
-            }
-        } else {
-            None
-        };
+        let gate = shares.then(|| origin.gate(&route));
+        let guard = gate.as_ref().and_then(Gate::try_lock_arc);
+        if guard.is_none()
+            && let Some(gate) = gate
+            && let Some(waiter) = waiter
+        {
+            return Ok(Entered::Behind(gate, route, waiter));
+        }
         self.take(key, route, home, guard, now, origins)
             .map(Entered::Ahead)
     }
@@ -289,35 +301,18 @@ impl Pool {
         &self,
         key: &Arc<url::Origin>,
         route: &RouteKey,
+        waiter: &Waiter,
         clock: &dyn Clock,
     ) -> Result<Reservation> {
-        loop {
+        std::future::poll_fn(|cx| {
+            waiter.watch(cx.waker());
             let now = clock.now();
-            let watch = self.lock()?.get_mut(key).map(|origin| {
-                if origin.change.as_ref().is_some_and(|(tx, _)| tx.is_closed()) {
-                    origin.change = None;
-                }
-                let (tx, rx) = origin
-                    .change
-                    .get_or_insert_with(|| async_channel::bounded(1));
-                let place = origin
-                    .connections
-                    .iter()
-                    .filter(|c| c.route == *route)
-                    .find_map(|c| c.entry.reserve_at(now, Some(tx)));
-                // Keep both ends alive while registered. Eviction under
-                // the pool lock must never close a channel and run a waker.
-                (place, tx.clone(), rx.clone())
-            });
-            let Some((place, _keep, watch)) = watch else {
-                // Only a detached, failed gate can outlive its origin.
-                return std::future::pending().await;
-            };
-            if let Some(place) = place {
-                return Ok(place);
-            }
-            let _closed = watch.recv().await;
-        }
+            // Only a detached, failed gate can outlive its origin. If there is
+            // another by now, its connections do not wake us, but that gate will.
+            let place = self.lock()?.get(key).and_then(|o| o.reserve(route, now));
+            place.map_or(Poll::Pending, |place| Poll::Ready(Ok(place)))
+        })
+        .await
     }
 
     /// Nothing starts and no wait ends well past `deadline`. The lock is no
@@ -345,7 +340,9 @@ impl Pool {
         }
         let checkout = match entered? {
             Entered::Ahead(checkout) => checkout,
-            Entered::Behind(gate, route) => {
+            // The waiter stays until this has looked for a place for the last time:
+            // the gate can open as one comes free.
+            Entered::Behind(gate, route, waiter) => {
                 enum Ready {
                     Dial(Guard),
                     Place(Reservation),
@@ -353,7 +350,7 @@ impl Pool {
                 let wait = futures_lite::future::or(
                     async { Ok(Ready::Dial(gate.lock_arc().await)) },
                     async {
-                        self.available(key, &route, deadline.clock().as_ref())
+                        self.available(key, &route, &waiter, deadline.clock().as_ref())
                             .await
                             .map(Ready::Place)
                     },
@@ -800,6 +797,139 @@ mod tests {
         tokio::spawn(async move { drop(held) });
         assert!(matches!(other.await, Ok(Checkout::Reused(_))));
         drop(stalled);
+    }
+
+    /// Another route holds the only idle permit, a connection of this one is in
+    /// use, and somebody dials a second.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_over_the_idle_limit_stays_for_callers_that_wait() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            Takes,
+            GateOpens,
+            DialFails,
+            GivesUp,
+            TimesOut,
+        }
+        use Then::*;
+        for then in [Takes, GateOpens, DialFails, GivesUp, TimesOut] {
+            let mut cfg = Config {
+                protocol: Protocol::Http2,
+                idle_pool: Some(IdlePool {
+                    timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+                    max_per_host: NonZeroUsize::new(1).unwrap(),
+                }),
+                ..Config::default()
+            };
+            cfg.limits.h2_streams = 1;
+            let pool = Pool::new(&cfg);
+            let a = key("a.test");
+            let home = home();
+            let end = deadline();
+            let checkout = |path: &str| Box::pin(pool.checkout(&a, Path(path.into()), &home, &end));
+            let mut held = Vec::new();
+            let mut peers = Vec::new();
+            for path in ["/idle", "/b"] {
+                let Checkout::Dial(ticket) = checkout(path).await.unwrap() else {
+                    panic!()
+                };
+                let (io, peer) = tokio::io::duplex(4096);
+                let transport = Transport::origin(
+                    tokio_util::compat::TokioAsyncReadCompatExt::compat(io),
+                    Protocol::Http2,
+                );
+                held.push(
+                    ticket
+                        .connected(transport, &settings(&cfg), end.clock())
+                        .unwrap(),
+                );
+                peers.push(peer);
+            }
+            let used = held.pop().unwrap();
+            drop(held);
+            let Checkout::Dial(stalled) = checkout("/b").await.unwrap() else {
+                panic!()
+            };
+            let mut waiter = checkout("/b");
+            assert!(poll_once(&mut waiter).await.is_none());
+            let open = || {
+                let origins = pool.lock().unwrap();
+                let connections = &origins.values().next().unwrap().connections;
+                connections.iter().filter(|c| !c.entry.leaving()).count()
+            };
+            // Release from a separate task so success requires a wake.
+            let release = async move { drop(used) };
+            let mut stalled = Some(stalled);
+            let taken = match then {
+                Takes => {
+                    tokio::spawn(release);
+                    waiter.await
+                }
+                GateOpens => {
+                    release.await;
+                    drop(stalled.take());
+                    waiter.await
+                }
+                DialFails => {
+                    release.await;
+                    let error = Error::new(ErrorKind::Connect);
+                    stalled.take().unwrap().failed(error);
+                    waiter.await
+                }
+                GivesUp | TimesOut => {
+                    release.await;
+                    assert_eq!(open(), 2, "it stays while somebody waits");
+                    if then == TimesOut {
+                        tokio::time::advance(Duration::from_secs(2)).await;
+                    }
+                    drop(waiter);
+                    assert_eq!(open(), 1, "nobody needs it any more");
+                    continue;
+                }
+            };
+            assert!(matches!(taken, Ok(Checkout::Reused(_))));
+            assert_eq!(open(), 2);
+            drop(taken);
+            assert_eq!(open(), 1);
+        }
+    }
+
+    /// Callers can wait before there is a connection. The one that is dialed
+    /// then can be free again before any of them has looked.
+    #[tokio::test]
+    async fn a_new_connection_over_the_idle_limit_knows_who_waits() {
+        let cfg = Config {
+            protocol: Protocol::Http2,
+            idle_pool: Some(IdlePool {
+                timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+                max_per_host: NonZeroUsize::new(1).unwrap(),
+            }),
+            ..Config::default()
+        };
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let end = deadline();
+        let checkout = |path: &str| Box::pin(pool.checkout(&a, Path(path.into()), &home, &end));
+        let connected = |dial| {
+            let Checkout::Dial(ticket) = dial else {
+                panic!()
+            };
+            let transport =
+                Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+            ticket
+                .connected(transport, &settings(&cfg), end.clock())
+                .unwrap()
+        };
+        drop(connected(checkout("/idle").await.unwrap()));
+        let dial = checkout("/b").await.unwrap();
+        let mut waiter = checkout("/b");
+        assert!(poll_once(&mut waiter).await.is_none());
+        drop(connected(dial));
+        assert!(matches!(
+            poll_once(waiter).await,
+            Some(Ok(Checkout::Reused(_)))
+        ));
     }
 
     #[tokio::test]

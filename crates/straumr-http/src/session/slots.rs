@@ -16,7 +16,7 @@ use std::{
 /// cannot be undone. A slot that comes back goes to the caller that has waited
 /// longest, and a newcomer cannot take it.
 ///
-/// Locks are taken in the order pool, slots, capacity.
+/// Locks are taken in the order pool, slots, capacity, waiting.
 pub(crate) struct Slots {
     max: usize,
     table: Mutex<Table>,

@@ -6,7 +6,7 @@ use super::*;
 use crate::limits::{BODY_BLOCK, BodyBudget, BodyFailure, DEFAULT_REPRESENTATION_LIMIT};
 use crate::{
     body::Reader,
-    session::{self, Entry, Home, Reservation, Slot, Slots},
+    session::{self, Entry, Home, Reservation, Slot, Slots, Waiter, Waiting},
 };
 #[cfg(feature = "blocking")]
 use futures_lite::future::block_on;
@@ -68,6 +68,10 @@ pub enum SchemePolicy {
 #[derive(Debug, Clone, Copy)]
 pub struct IdlePool {
     pub timeout: NonZeroDuration,
+    /// How many idle connections one origin keeps, whatever route or runtime they
+    /// are for. One that becomes idle beyond that is closed at once, unless a
+    /// request is waiting that could use it. When no more requests wait, it is
+    /// closed if the limit still leaves no room for it.
     pub max_per_host: NonZeroUsize,
 }
 

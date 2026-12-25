@@ -22,12 +22,35 @@ mod home;
 mod http1;
 mod http2;
 mod slots;
+mod waiting;
 
 pub(crate) use home::{Home, HomeId};
 
 use pipe::{Bin, Capacity, Ending, Expiry, Job, Line, Next};
 pub(crate) use pipe::{Entry, Head, Progress, Reservation};
 pub(crate) use slots::{Slot, Slots};
+use waiting::Calls;
+pub(crate) use waiting::{Waiter, Waiting};
+
+/// Calls `act` with all of them, one by one, even if it panics for some. The first
+/// of those panics goes on at the end. Two at a time would end the process.
+fn to_each<T>(all: Vec<T>, act: impl Fn(T)) {
+    let mut first = None;
+    for one in all {
+        let act = std::panic::AssertUnwindSafe(|| act(one));
+        if let Err(panic) = std::panic::catch_unwind(act) {
+            if first.is_none() && !std::thread::panicking() {
+                first = Some(panic);
+            } else {
+                // What it panicked with can panic as well when it is dropped.
+                std::mem::forget(panic);
+            }
+        }
+    }
+    if let Some(panic) = first {
+        std::panic::resume_unwind(panic);
+    }
+}
 
 mod pipe {
     //! Admission to a connection, and a single-producer, single-reader
@@ -69,14 +92,9 @@ mod pipe {
         /// Places that are not free: what admission counts, which also bounds
         /// the bodies callers hold on to.
         used: usize,
-        /// One permit held exactly while idle, shared across all routes of
-        /// the origin. The last caller can retire an excess connection
-        /// without taking the pool lock or waiting for another checkout.
-        idle_room: Option<Arc<AtomicUsize>>,
         max: usize,
-        /// Close outside the lock when callers waiting for a shared dial
-        /// can try this connection again.
-        room: Option<Sender<()>>,
+        /// From checkin on.
+        site: Option<Site>,
         /// Places that need the wire. A complete body still waiting for its
         /// reader does not.
         leases: usize,
@@ -92,11 +110,49 @@ mod pipe {
         /// ended, was refused or was given up.
         goaway: Option<PeerGoAway>,
     }
+    /// What a connection shares with others of its origin. With it, the last
+    /// caller can retire an excess connection without taking the pool lock or
+    /// waiting for another checkout.
+    struct Site {
+        /// The idle permits, shared across all routes of the origin.
+        idle_room: Arc<AtomicUsize>,
+        /// Held only while idle. An idle connection without one is a spare in
+        /// `waiting`, or about to be asked by whoever took it off that list.
+        permit: bool,
+        waiting: Arc<Waiting>,
+        /// The connection itself, to put on that list.
+        cap: Weak<Capacity>,
+    }
+    impl Site {
+        /// Whether the connection, which is idle, may stay open. The answer
+        /// depends on nothing but what is so now, so it can be asked for at any time.
+        fn stay(&mut self) -> bool {
+            if self.permit {
+                return true;
+            }
+            self.permit = self
+                .idle_room
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if self.permit {
+                self.waiting.forget(&self.cap);
+            }
+            self.permit || self.waiting.keep(&self.cap)
+        }
+        fn leave_idle(&mut self) {
+            if std::mem::take(&mut self.permit) {
+                self.idle_room.fetch_add(1, SeqCst);
+            } else {
+                self.waiting.forget(&self.cap);
+            }
+        }
+    }
     impl Shared {
         fn available(&self) -> bool {
             self.state == ConnState::Open && self.used < self.max
         }
-        /// Returns what stage the place was at.
+        /// Returns what stage the place was at. Unless the connection is retired,
+        /// one that comes free takes [`Capacity::release`] before the lock goes.
         fn settle(&mut self, place: &Place, to: Stage) -> Stage {
             let mut stage = place.stage.lock().unwrap_or_else(PoisonError::into_inner);
             let from = std::mem::replace(&mut *stage, to);
@@ -107,14 +163,6 @@ mod pipe {
                     self.drain(reason);
                 }
                 self.used -= 1;
-                if self.idle()
-                    && let Some(room) = &self.idle_room
-                    && room
-                        .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                        .is_err()
-                {
-                    self.state = ConnState::Draining(Retirement::PoolDropped);
-                }
             }
             if from.on_wire() && !to.on_wire() {
                 self.leases -= 1;
@@ -137,11 +185,21 @@ mod pipe {
                 ConnState::Closed(_) => true,
             }
         }
-        fn leave_idle(&self) {
+        fn leave_idle(&mut self) {
             if self.idle()
-                && let Some(room) = &self.idle_room
+                && let Some(site) = &mut self.site
             {
-                room.fetch_add(1, SeqCst);
+                site.leave_idle();
+            }
+        }
+        /// Retires an idle connection that is over the limit and that nobody
+        /// waits for.
+        fn rest(&mut self) {
+            if self.idle()
+                && let Some(site) = &mut self.site
+                && !site.stay()
+            {
+                self.drain(Retirement::PoolDropped);
             }
         }
         fn drain(&mut self, reason: Retirement) {
@@ -221,14 +279,26 @@ mod pipe {
             if let Some(reason) = retire {
                 shared.drain(reason);
             }
-            Self::notify_room(shared);
+            let _released = Self::release(shared);
         }
-        fn notify_room(mut shared: std::sync::MutexGuard<'_, Shared>) {
-            if shared.available()
-                && let Some(room) = shared.room.take()
-            {
-                drop(shared);
-                room.close();
+        /// There may be a free place. Returns whether the connection is leaving, and
+        /// what wakes the callers that wait for a place.
+        fn release(mut shared: std::sync::MutexGuard<'_, Shared>) -> (bool, Calls) {
+            shared.rest();
+            let calls = match &shared.site {
+                Some(site) if shared.available() => site.waiting.call(),
+                _ => Calls::default(),
+            };
+            (shared.leaving(), calls)
+        }
+        /// Somebody no longer waits, for whom this connection may have stayed open.
+        pub(super) fn rest(&self) {
+            let mut shared = self.lock();
+            shared.rest();
+            let leaving = shared.leaving();
+            drop(shared);
+            if leaving {
+                self.wake.wake();
             }
         }
         /// Takes the next request out of the queue. `room`: another head may be
@@ -265,7 +335,7 @@ mod pipe {
             }
             if let Some(error) = refusal {
                 shared.refuse(&job);
-                Self::notify_room(shared);
+                let _released = Self::release(shared);
                 return Next::Refused(job, error);
             }
             shared.settle(job.place(), Stage::Admitted);
@@ -391,19 +461,9 @@ mod pipe {
         }
     }
     impl Drop for Bin {
-        /// One by one: two that panic together would end the process.
         fn drop(&mut self) {
             let bin = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
-            let mut panic = None;
-            for spent in std::mem::take(bin) {
-                let drop = std::panic::AssertUnwindSafe(|| drop(spent));
-                panic = panic.or(std::panic::catch_unwind(drop).err());
-            }
-            if let Some(panic) = panic
-                && !std::thread::panicking()
-            {
-                std::panic::resume_unwind(panic);
-            }
+            to_each(std::mem::take(bin), drop);
         }
     }
     impl ConnState {
@@ -475,7 +535,7 @@ mod pipe {
         fn drop(&mut self) {
             let Place { cap, pipe, .. } = &*self.0;
             let mut withdrawn = None;
-            {
+            let calls = {
                 let mut shared = cap.lock();
                 match shared.settle(&self.0, Stage::Free) {
                     Stage::Waiting => {
@@ -491,18 +551,19 @@ mod pipe {
                         shared.reap = true;
                     }
                     Stage::Read => {
-                        let retiring = shared.leaving();
-                        Capacity::notify_room(shared);
-                        if retiring {
+                        let (leaving, _calls) = Capacity::release(shared);
+                        if leaving {
                             cap.wake.wake();
                         }
                         return;
                     }
                     Stage::Free => return,
                 }
-                Capacity::notify_room(shared);
-            }
+                Capacity::release(shared).1
+            };
+            // The pump comes first: a waker of a caller can panic.
             cap.wake.wake();
+            drop(calls);
             // Last: a reader of the caller's can take its time to drop, or
             // panic.
             drop(withdrawn);
@@ -551,8 +612,13 @@ mod pipe {
             self.cap.leaving()
         }
         /// Installed at checkin while the initial reservation is held.
-        pub fn share_idle_room(&self, room: Arc<AtomicUsize>) {
-            self.cap.lock().idle_room = Some(room);
+        pub fn join(&self, idle_room: Arc<AtomicUsize>, waiting: Arc<Waiting>) {
+            self.cap.lock().site = Some(Site {
+                idle_room,
+                permit: false,
+                waiting,
+                cap: Arc::downgrade(&self.cap),
+            });
         }
         #[cfg(test)]
         pub fn idle(&self) -> bool {
@@ -570,10 +636,9 @@ mod pipe {
         }
         #[cfg(test)]
         pub fn reserve(&self) -> Option<Reservation> {
-            self.reserve_at(Instant::now(), None)
+            self.reserve_at(Instant::now())
         }
-        /// Check and subscribe under the same lock that frees a place.
-        pub fn reserve_at(&self, now: Instant, change: Option<&Sender<()>>) -> Option<Reservation> {
+        pub fn reserve_at(&self, now: Instant) -> Option<Reservation> {
             let mut shared = self.cap.lock();
             if shared.state != ConnState::Open {
                 return None;
@@ -584,13 +649,7 @@ mod pipe {
                 self.cap.wake.wake();
                 return None;
             }
-            if shared.available() {
-                return Some(self.place(&mut shared));
-            }
-            if let Some(change) = change {
-                shared.room = Some(change.clone());
-            }
-            None
+            shared.available().then(|| self.place(&mut shared))
         }
         fn place(&self, shared: &mut Shared) -> Reservation {
             shared.leave_idle();
@@ -2337,7 +2396,7 @@ mod tests {
 
         let room = Arc::new(AtomicUsize::new(1));
         let (mut w, first) = wired(h1);
-        w.entry.share_idle_room(Arc::clone(&room));
+        w.entry.join(Arc::clone(&room), Arc::default());
         drop(first);
         assert_eq!(room.load(SeqCst), 0);
         let next = w.entry.reserve().unwrap();
@@ -2346,7 +2405,7 @@ mod tests {
         w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
         let (_, reader) = call.answer().unwrap();
         let (other, held, _line) = Entry::open(1, None, None);
-        other.share_idle_room(Arc::clone(&room));
+        other.join(Arc::clone(&room), Arc::default());
         drop(held);
         assert!(other.idle());
         let woken = Arc::new(Woken::default());
@@ -3083,7 +3142,7 @@ mod tests {
         assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
 
         // Reserved and dropped between two looks: a new idle period.
-        drop(entry.reserve_at(idle + step, None).unwrap());
+        drop(entry.reserve_at(idle + step).unwrap());
         let idle = idle + step;
         assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
         assert_eq!(s.tick(idle + step).unwrap(), until(idle + timeout));
@@ -3091,9 +3150,7 @@ mod tests {
         // The time is up just as a caller has the connection, and still when
         // its request is queued. The request is served.
         let late = idle + timeout;
-        let reservation = entry
-            .reserve_at(late - Duration::from_nanos(1), None)
-            .unwrap();
+        let reservation = entry.reserve_at(late - Duration::from_nanos(1)).unwrap();
         assert_eq!(s.tick(late).unwrap(), never);
         let mut send = std::pin::pin!(reservation.start(
             Request::get("http://example.test/").unwrap(),
