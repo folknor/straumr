@@ -20,7 +20,7 @@ mod huffman;
 /// Of all the bodies of an input. Several blocks, so that positions wrap.
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_BODIES: usize = 8;
-/// Keeps an input well inside the time that the engine allows it.
+/// Keeps an input well inside [the time limit](straumr_fuzz_engine::INPUT_LIMIT).
 const MAX_PIECES: usize = 20_000;
 /// The most that one block of the encoder holds.
 const BLOCK: usize = 65_535;

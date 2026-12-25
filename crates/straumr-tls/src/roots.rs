@@ -1,3 +1,74 @@
+/// A text that is no fingerprint: one has exactly 64 hexadecimal digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InvalidFingerprint;
+
+impl core::fmt::Display for InvalidFingerprint {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a SHA-256 fingerprint is 64 hexadecimal digits")
+    }
+}
+
+impl core::error::Error for InvalidFingerprint {}
+
+macro_rules! fingerprint {
+    ($name:ident, $description:literal) => {
+        #[doc = $description]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub [u8; 32]);
+
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                for byte in self.0 {
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+        }
+
+        impl core::str::FromStr for $name {
+            type Err = InvalidFingerprint;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                let mut bytes = [0; 32];
+                let digits: &[u8; 64] =
+                    text.as_bytes().try_into().map_err(|_| InvalidFingerprint)?;
+                let digit = |c: u8| {
+                    let value = char::from(c).to_digit(16).ok_or(InvalidFingerprint)?;
+                    u8::try_from(value).map_err(|_| InvalidFingerprint)
+                };
+                for (byte, [high, low]) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
+                    *byte = digit(*high)? << 4 | digit(*low)?;
+                }
+                Ok(Self(bytes))
+            }
+        }
+    };
+}
+
+fingerprint!(
+    CertSha256,
+    "SHA-256 of a DER certificate, written as 64 hex digits."
+);
+fingerprint!(
+    SpkiSha256,
+    "SHA-256 of DER SubjectPublicKeyInfo, written as 64 hex digits."
+);
+
+#[cfg(test)]
+#[test]
+fn fingerprint_hex() {
+    use alloc::string::ToString;
+    let hex = "aB".repeat(32);
+    assert_eq!(hex.parse::<CertSha256>(), Ok(CertSha256([0xab; 32])));
+    assert_eq!(SpkiSha256([0xab; 32]).to_string(), hex.to_lowercase());
+    assert!(hex[..62].parse::<CertSha256>().is_err());
+    assert_eq!(
+        "gg".repeat(32).parse::<SpkiSha256>(),
+        Err(InvalidFingerprint)
+    );
+}
+
 use crate::tls::{ClientConfigBuilder, RootCertStore};
 impl ClientConfigBuilder {
     /// Disables authentication of the peer. Exposes traffic to active interception.
@@ -217,10 +288,12 @@ pub struct SkippedRoot {
 #[cfg(feature = "webpki-roots")]
 impl core::fmt::Display for SkippedRoot {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for byte in crate::hash::sha256(self.der) {
-            write!(f, "{byte:02x}")?;
-        }
-        write!(f, ": {}", self.reason)
+        write!(
+            f,
+            "{}: {}",
+            CertSha256(crate::hash::sha256(self.der)),
+            self.reason
+        )
     }
 }
 
@@ -1268,10 +1341,7 @@ mod tests {
         let mut expected = REFUSED.to_vec();
         for root in &report.skipped {
             let why = why(&root.reason);
-            let print: String = crate::hash::sha256(root.der)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            let print = format!("{}", super::CertSha256(crate::hash::sha256(root.der)));
             let known = expected
                 .iter()
                 .position(|expected| *expected == (print.as_str(), why.as_str()));

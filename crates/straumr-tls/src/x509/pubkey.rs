@@ -26,15 +26,9 @@ impl HashId {
     }
 
     fn from_oid(arcs: &[u64]) -> Option<Self> {
-        if arcs == oid::ID_SHA256 {
-            Some(HashId::Sha256)
-        } else if arcs == oid::ID_SHA384 {
-            Some(HashId::Sha384)
-        } else if arcs == oid::ID_SHA512 {
-            Some(HashId::Sha512)
-        } else {
-            None
-        }
+        [Self::Sha256, Self::Sha384, Self::Sha512]
+            .into_iter()
+            .find(|hash| hash.oid() == arcs)
     }
 }
 

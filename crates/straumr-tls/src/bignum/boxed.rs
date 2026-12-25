@@ -395,6 +395,8 @@ impl BoxedUint {
 
     /// Widening multiply `self * other` (schoolbook).
     pub fn mul(&self, other: &BoxedUint) -> BoxedUint {
+        #[cfg(test)]
+        MULTIPLICATIONS.set(MULTIPLICATIONS.get() + 1);
         let a = &self.limbs;
         let b = &other.limbs;
         let mut out = vec![0 as Limb; a.len() + b.len()];
@@ -771,4 +773,14 @@ mod tests {
         let u = BoxedUint::from_limbs(vec![0x42, 0, 0]);
         assert_eq!(u.to_be_bytes(1), vec![0x42]);
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static MULTIPLICATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn multiplications() -> usize {
+    MULTIPLICATIONS.get()
 }

@@ -2,6 +2,31 @@
 
 use crate::frame::MAX_CONTROL_PAYLOAD;
 
+/// A rejected byte budget and its inclusive bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidLimit {
+    /// Name of the budget.
+    pub name: &'static str,
+    /// Requested number of bytes.
+    pub value: u64,
+    /// Smallest accepted number of bytes.
+    pub min: u64,
+    /// Largest accepted number of bytes.
+    pub max: u64,
+}
+
+impl core::fmt::Display for InvalidLimit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} = {} bytes, expected {}..={}",
+            self.name, self.value, self.min, self.max
+        )
+    }
+}
+
+impl std::error::Error for InvalidLimit {}
+
 /// The size budgets of a connection.
 ///
 /// | Budget | Default | Bounds |
@@ -15,12 +40,9 @@ use crate::frame::MAX_CONTROL_PAYLOAD;
 /// | post-deadline Close search ([`close_search`](Self::close_search)) | 1 MiB | any |
 /// | capacity kept per buffer after use ([`retain`](Self::retain)) | 64 KiB | any |
 ///
-/// Frame and input-buffer setters clamp when called, so every constructed
-/// limit already satisfies the frame and buffer invariants. A message cap
-/// can be smaller than one control-frame payload. To reject invalid inputs,
-/// use [`Self::try_with_max_frame`], [`Self::try_with_send_frame`], and
-/// [`Self::try_with_input_buffer`]. The other setters accept their entire
-/// input range.
+/// Frame and input-buffer setters return [`InvalidLimit`] outside the bounds
+/// above. A message cap can be smaller than one control-frame payload.
+/// The other setters accept their entire input range.
 ///
 /// The incoming budgets are checked from frame headers, before the payload
 /// is read: a frame over the frame budget, or one that would take its
@@ -34,7 +56,7 @@ use crate::frame::MAX_CONTROL_PAYLOAD;
 /// # Examples
 ///
 /// ```
-/// let limits = straumr_ws::Limits::new().with_max_frame(64 * 1024).with_max_message(1 << 20);
+/// let limits = straumr_ws::Limits::new().try_with_max_frame(64 * 1024).unwrap().with_max_message(1 << 20);
 /// assert_eq!(limits.max_frame(), 64 * 1024);
 /// assert_eq!(limits.max_message(), 1 << 20);
 /// ```
@@ -114,36 +136,34 @@ impl Limits {
         }
     }
 
-    /// Sets the largest accepted frame payload. Values below
-    /// [`MAX_CONTROL_PAYLOAD`] are raised to that minimum.
+    /// Sets the largest accepted frame payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidLimit`] below 125 bytes.
     ///
     /// # Examples
     ///
     /// ```
-    /// assert_eq!(straumr_ws::Limits::new().with_max_frame(1).max_frame(), 125);
+    /// let limits = straumr_ws::Limits::new().try_with_max_frame(4096).unwrap();
+    /// assert_eq!(limits.max_frame(), 4096);
     /// ```
-    #[must_use]
-    pub const fn with_max_frame(mut self, bytes: u64) -> Self {
-        self.frame = Some(if bytes < MAX_CONTROL_PAYLOAD as u64 {
-            MAX_CONTROL_PAYLOAD as u64
-        } else {
-            bytes
-        });
-        self
-    }
-
-    /// Sets the incoming frame budget, returning `None` below 125 bytes.
-    #[must_use]
-    pub const fn try_with_max_frame(self, bytes: u64) -> Option<Self> {
+    pub const fn try_with_max_frame(mut self, bytes: u64) -> Result<Self, InvalidLimit> {
         if bytes < MAX_CONTROL_PAYLOAD as u64 {
-            return None;
+            return Err(InvalidLimit {
+                name: "max_frame",
+                value: bytes,
+                min: MAX_CONTROL_PAYLOAD as u64,
+                max: u64::MAX,
+            });
         }
-        Some(self.with_max_frame(bytes))
+        self.frame = Some(bytes);
+        Ok(self)
     }
 
     /// Sets the largest accepted message, summed over its fragments.
     /// The frame limit follows this value (minimum 125) unless explicitly
-    /// set with [`with_max_frame`](Self::with_max_frame), in either order.
+    /// set with [`try_with_max_frame`](Self::try_with_max_frame), in either order.
     ///
     /// A message within this limit still has to arrive in time: for larger ones
     /// raise [`Keepalive::with_message_timeout`](crate::Keepalive::with_message_timeout)
@@ -188,37 +208,30 @@ impl Limits {
         self.message
     }
 
-    /// Sets the largest outgoing frame payload, clamped to at least
-    /// [`MAX_CONTROL_PAYLOAD`]. Larger
-    /// messages are split into frames of this size. The default is 1 MiB.
+    /// Sets the largest outgoing frame payload.
+    /// Larger messages are split into frames of this size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidLimit`] below 125 bytes.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::Limits;
-    ///
-    /// // Accept frames up to 16 MiB, send frames of at most 16 KiB.
-    /// let limits = Limits::new().with_send_frame(16 * 1024);
-    /// assert_eq!((limits.max_frame(), limits.send_frame()), (16 << 20, 16 * 1024));
-    /// assert_eq!(Limits::new().with_send_frame(0).send_frame(), 125);
+    /// let limits = straumr_ws::Limits::new().try_with_send_frame(4096).unwrap();
+    /// assert_eq!(limits.send_frame(), 4096);
     /// ```
-    #[must_use]
-    pub const fn with_send_frame(mut self, bytes: u64) -> Self {
-        self.send_frame = if bytes < MAX_CONTROL_PAYLOAD as u64 {
-            MAX_CONTROL_PAYLOAD as u64
-        } else {
-            bytes
-        };
-        self
-    }
-
-    /// Sets the outgoing frame size, returning `None` below 125 bytes.
-    #[must_use]
-    pub const fn try_with_send_frame(self, bytes: u64) -> Option<Self> {
+    pub const fn try_with_send_frame(mut self, bytes: u64) -> Result<Self, InvalidLimit> {
         if bytes < MAX_CONTROL_PAYLOAD as u64 {
-            return None;
+            return Err(InvalidLimit {
+                name: "send_frame",
+                value: bytes,
+                min: MAX_CONTROL_PAYLOAD as u64,
+                max: u64::MAX,
+            });
         }
-        Some(self.with_send_frame(bytes))
+        self.send_frame = bytes;
+        Ok(self)
     }
 
     /// The largest outgoing frame payload.
@@ -228,7 +241,7 @@ impl Limits {
     /// ```
     /// use straumr_ws::Limits;
     ///
-    /// assert_eq!(Limits::new().with_max_frame(4096).send_frame(), 1 << 20);
+    /// assert_eq!(Limits::new().try_with_max_frame(4096).unwrap().send_frame(), 1 << 20);
     /// ```
     #[must_use]
     pub const fn send_frame(&self) -> u64 {
@@ -272,41 +285,32 @@ impl Limits {
         self.output
     }
 
-    /// Sets the input buffer capacity, clamped to 256 bytes to 1 MiB: how
-    /// much input one [`feed`](crate::Connection::feed) or
-    /// [`read_buf`](crate::Connection::read_buf) takes at most
-    /// ([`feed_all`](crate::Connection::feed_all) holds a larger read until
-    /// it is read). Smaller means less memory per connection and more calls
-    /// per message.
+    /// Sets the input buffer capacity.
+    /// This bounds one [`feed`](crate::Connection::feed) or
+    /// [`read_buf`](crate::Connection::read_buf). [`feed_all`](crate::Connection::feed_all)
+    /// holds a larger read until consumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidLimit`] outside 256 bytes through 1 MiB.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::Limits;
-    ///
-    /// assert_eq!(Limits::new().with_input_buffer(16 * 1024).input_buffer(), 16 * 1024);
-    /// assert_eq!(Limits::new().with_input_buffer(1).input_buffer(), Limits::MIN_INPUT_BUFFER);
+    /// let limits = straumr_ws::Limits::new().try_with_input_buffer(4096).unwrap();
+    /// assert_eq!(limits.input_buffer(), 4096);
     /// ```
-    #[must_use]
-    pub const fn with_input_buffer(mut self, bytes: usize) -> Self {
-        self.input = if bytes < Self::MIN_INPUT_BUFFER {
-            Self::MIN_INPUT_BUFFER
-        } else if bytes > Self::MAX_INPUT_BUFFER {
-            Self::MAX_INPUT_BUFFER
-        } else {
-            bytes
-        };
-        self
-    }
-
-    /// Sets the input buffer size, returning `None` outside the inclusive
-    /// range [`Self::MIN_INPUT_BUFFER`] to [`Self::MAX_INPUT_BUFFER`].
-    #[must_use]
-    pub const fn try_with_input_buffer(self, bytes: usize) -> Option<Self> {
+    pub const fn try_with_input_buffer(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
         if bytes < Self::MIN_INPUT_BUFFER || bytes > Self::MAX_INPUT_BUFFER {
-            return None;
+            return Err(InvalidLimit {
+                name: "input_buffer",
+                value: bytes as u64,
+                min: Self::MIN_INPUT_BUFFER as u64,
+                max: Self::MAX_INPUT_BUFFER as u64,
+            });
         }
-        Some(self.with_input_buffer(bytes))
+        self.input = bytes;
+        Ok(self)
     }
 
     /// The input buffer capacity.
@@ -402,31 +406,37 @@ mod tests {
     use super::Limits;
 
     #[test]
-    fn checked_setters_reject_values_that_would_clamp() {
+    fn restricted_budgets_report_the_value_and_bounds() {
         let limits = Limits::new();
-        assert_eq!(limits.try_with_max_frame(124), None);
-        assert_eq!(limits.try_with_send_frame(124), None);
+        for err in [
+            limits.try_with_max_frame(124).unwrap_err(),
+            limits.try_with_send_frame(124).unwrap_err(),
+        ] {
+            assert_eq!((err.value, err.min, err.max), (124, 125, u64::MAX));
+        }
+        assert_eq!(limits.try_with_max_frame(0).unwrap_err().name, "max_frame");
         assert_eq!(
-            limits.try_with_input_buffer(Limits::MIN_INPUT_BUFFER - 1),
-            None
+            limits.try_with_send_frame(0).unwrap_err().name,
+            "send_frame"
         );
-        assert_eq!(
-            limits.try_with_input_buffer(Limits::MAX_INPUT_BUFFER + 1),
-            None
-        );
+        assert_eq!(limits.try_with_max_frame(125).unwrap().max_frame(), 125);
+        assert_eq!(limits.try_with_send_frame(125).unwrap().send_frame(), 125);
 
-        assert_eq!(
-            limits.try_with_max_frame(125),
-            Some(limits.with_max_frame(125))
-        );
-        assert_eq!(
-            limits.try_with_send_frame(125),
-            Some(limits.with_send_frame(125))
-        );
+        for bytes in [
+            Limits::MIN_INPUT_BUFFER - 1,
+            Limits::MAX_INPUT_BUFFER + 1,
+            usize::MAX,
+        ] {
+            let err = limits.try_with_input_buffer(bytes).unwrap_err();
+            assert_eq!(err.name, "input_buffer");
+            assert_eq!(err.value, bytes as u64);
+            assert_eq!(err.min, Limits::MIN_INPUT_BUFFER as u64);
+            assert_eq!(err.max, Limits::MAX_INPUT_BUFFER as u64);
+        }
         for bytes in [Limits::MIN_INPUT_BUFFER, Limits::MAX_INPUT_BUFFER] {
             assert_eq!(
-                limits.try_with_input_buffer(bytes),
-                Some(limits.with_input_buffer(bytes))
+                limits.try_with_input_buffer(bytes).unwrap().input_buffer(),
+                bytes
             );
         }
     }

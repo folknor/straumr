@@ -4,10 +4,6 @@
 // Test helpers return values most calls drop.
 #![allow(unused_results)]
 
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
-
 use super::*;
 
 fn sid(n: u32) -> StreamId {
@@ -728,7 +724,7 @@ fn only_a_refusal_without_any_head_says_that_nothing_was_done() {
 /// A message is about this layer, and what it stands on is the source.
 #[test]
 fn an_error_that_holds_an_error_names_it_as_its_source() {
-    use core::error::Error;
+    use std::error::Error;
     let peer = crate::PeerError::InvalidTarget;
     let frame = FrameError::ZeroIncrement;
     for (error, cause) in [

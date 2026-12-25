@@ -65,7 +65,8 @@ pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
 #[cfg(feature = "web")]
 pub use failure::Http2Error;
 pub use failure::{
-    BodyError, Cancelled, ConnectionError, ContentError, FailureCause, Format, Phase, UploadLimit,
+    BodyError, Cancelled, ConnectionError, ContentError, FailureCause, Format, ListenerError,
+    Phase, UploadLimit,
 };
 /// The HTTP/2 engine, for the limits of [`web::Http2`] and the reasons in an
 /// [`Http2Error`].
@@ -94,6 +95,7 @@ const _: () = {
     error::<ConnectionError>();
     error::<ContentError>();
     error::<HandoffRefused>();
+    error::<ListenerError>();
     error::<blocking::BufferedFinalRequired>();
     error::<router::RouteError>();
     assert::<ListenerEvent>();

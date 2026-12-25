@@ -12,8 +12,8 @@ use crate::{
     fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
     headers::FieldBlock,
 };
-use alloc::borrow::Cow;
-use core::fmt;
+use std::borrow::Cow;
+use std::fmt;
 
 /// A response for a [`ServerConn`](crate::ServerConn) to send.
 ///
@@ -507,7 +507,7 @@ impl<S: Copy> Response<S> {
     /// assert_eq!(straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).chunked().take_body(), None);
     /// ```
     pub fn take_body(&mut self) -> Option<Cow<'static, [u8]>> {
-        match core::mem::replace(&mut self.body, OutBody::Empty) {
+        match std::mem::replace(&mut self.body, OutBody::Empty) {
             OutBody::Empty => Some(Cow::Borrowed(&[])),
             OutBody::Full(b) => Some(b),
             streamed => {
@@ -552,7 +552,6 @@ impl<S: fmt::Debug> fmt::Debug for Response<S> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::ToString;
 
     use super::*;
 
@@ -673,7 +672,7 @@ mod tests {
         let r = Response::switching_protocols("websocket").header("x", "");
         assert_eq!(r.header_value("connection"), Some(&b"upgrade"[..]));
         assert_eq!(r.header_value("x"), Some(&b""[..]));
-        assert!(alloc::format!("{r:?}").contains("Response"));
+        assert!(format!("{r:?}").contains("Response"));
         assert_eq!(
             Response::switching_protocols("a b").error(),
             Some(UsageError::InvalidHeaderValue)

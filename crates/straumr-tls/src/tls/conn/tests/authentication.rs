@@ -291,7 +291,7 @@ fn stapled_ocsp_good() {
     let mut config = client_config(roots);
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
     let seen = alloc::sync::Arc::new(fixtures::SeenStaple::default());
-    config.options().client_verifier = Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
+    config.options().peer_verifier = Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
 
     let mut crng = HmacDrbg::<Sha256>::fixed(b"ocsp-good-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::fixed(b"ocsp-good-s", b"nonce", &[]);
@@ -451,7 +451,7 @@ fn tls12_stapled_ocsp_good() {
     let mut cfg = client_config12(roots);
     cfg.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
     let seen = alloc::sync::Arc::new(fixtures::SeenStaple::default());
-    cfg.options().client_verifier = Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
+    cfg.options().peer_verifier = Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
 
     let mut crng = HmacDrbg::<Sha256>::fixed(b"tls12-ocsp-good-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::fixed(b"tls12-ocsp-good-s", b"nonce", &[]);
@@ -586,7 +586,7 @@ fn client12_before_the_flight(
     roots.add_der(root_der).unwrap();
     let config = ClientConfig12::trusting(roots).configure(|opts| {
         opts.clock = std::sync::Arc::<ScriptedClock>::clone(clock);
-        opts.client_verifier = Some(std::sync::Arc::<SeenTimes>::clone(verifier));
+        opts.peer_verifier = Some(std::sync::Arc::<SeenTimes>::clone(verifier));
     });
     let mut crng = HmacDrbg::<Sha256>::fixed(b"one-judgement-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::fixed(b"one-judgement-s", b"nonce", &[]);

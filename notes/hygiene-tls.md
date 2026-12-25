@@ -233,38 +233,6 @@ or `reconstruct_precert_tbs`: only the raw extension value is fetched. `from_pkc
 `max_iterations: 1` or so. Enforce: hard. A list of public `from_der`-like functions that the fuzzer must name would do, as a
 script check.
 
-## TLS-010 - Object identifiers live beside the one table
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-*Identifiers beside the table.*
-
-`x509::oid` is called "the one OID table" by `ec/curves.rs` and `ec/x25519.rs`. Beside it:
-
-- `x509/crl.rs` has six constants. `OID_AUTHORITY_KEY_IDENTIFIER` is an exact copy of `oid::AUTHORITY_KEY_IDENTIFIER`; the
-  other five (cRLNumber, deltaCRLIndicator, issuingDistributionPoint, certificateIssuer, invalidityDate) are nowhere else, and
-  since `CrlError::UnsupportedExtension::arcs()` returns them, a caller who wants to ask "was it an IDP?" has no public name
-  for it;
-- `der/pkcs8/pbes2.rs` has six, `ec/parameters.rs` one, `mldsa/encoding.rs` three that the table takes from there;
-- `cert/parse.rs` has the two policy qualifiers inline;
-- `x509/sigalg.rs` has the pkcs-1 arc twice, once as `PKCS1_ARC` and once as `PKCS1`, and four more in functions;
-- `EC_PUBLIC_KEY_OID` in `ec/boxed.rs` and `X25519_OID` in `ec/x25519.rs` are aliases that read the table.
-
-`HashId::oid` and `HashId::from_oid` list the same three pairs in two directions; `CurveId` and `ParameterSet` search a
-list instead, so theirs cannot disagree. Move: all in `x509::oid`, or in `der::oid` since PKCS#8 sits below X.509. Enforce: yes. A
-text rule for `&\[(?:0|1|2), \d+, ` in `src/`, outside the table and tests, like `tls-codepoint-owner`.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*"The one OID table" is not the only one.*
-
-`ec/boxed.rs`, `ec/x25519.rs` and `ec/curves.rs` refer to "the one OID table in
-`crate::x509::oid`". Outside it are the ML-DSA OIDs, owned by
-`mldsa/encoding.rs` and re-exported by the table; `PRIME_FIELD_OID` in
-`ec/parameters.rs`; and the PBES2 set in `der/pkcs8/pbes2.rs`.
-`EC_PUBLIC_KEY_OID` and `X25519_OID` are local second names for table entries.
-
-Either move the arcs into the table or drop the claim. A text rule on
-`&\[(1|2), \d+, \d+` in non-test code outside the table would hold it.
-
 ## TLS-012 - The limits of the TLS crate have several homes, and no page lists them
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -644,29 +612,6 @@ only their attribute types. Enforce: a test like the one that reads every chain 
 `OcspCheckError::Unsuccessful` puts `{status:?}` into its `Display`, so an operator reads a Rust identifier. The other
 enums have sentences.
 
-## TLS-030 - Smaller findings in the X.509 code
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-40. `extension::subject_key_identifier` takes "the contents of the SPKI's BIT STRING" as a bare `&[u8]`. The function that gives
-    these, `Certificate::subject_public_key_bits`, is `pub(crate)`, and `AnyPublicKey` has only `to_spki_der`. Whoever passes that instead gets
-    an identifier that is wrong and looks right. `subject_key_identifier_raw` speaks of "one extracted from the issuer's SKI
-    extension", and there is no accessor for it. Move: take `&AnyPublicKey` or `&Certificate`, add `Certificate::subject_key_identifier()`.
-41. `ocsp.rs::spki_key_bits` and `Certificate::subject_public_key_bits` are the same extraction. The first checks for trailing
-    bytes, the second does not.
-42. `ocsp.rs::read_generalized_time` repeats `time.rs::read_time` with one tag less, and its comment explains the century rule again.
-    `read_time_as(reader, tag)` would do for both.
-43. `Pbes2Params::DEFAULT_ITERATIONS` is documented as the recommendation for HMAC-SHA-256 and is used for that. `KdfChoice` with SHA-512
-    has no default of its own, so a caller has to invent the number.
-44. `loopback_extensions` and its two callers spell the loopback address three times, as text and as octets.
-45. `CrlReason::from_u8`, `OcspResponseStatus::from_u8` and `GeneralNameForm::decode` are inverse tables of a `repr(u8)` enum,
-    written by hand. A macro like the codec's `u16_id!` would keep both directions in one list.
-46. `CertificateRevocationList::from_der` wraps the DER in an `Arc` without its index, reads through it, and takes it out again with
-    `Arc::try_unwrap(..).map_err(|_| Error::Malformed)`, an error for a case that cannot happen. Walking `&[u8]` in free functions needs neither.
-    The comment ("Never published without its index") says what the type could.
-47. `straumr-tls/src/lib.rs` has a crate-wide `#![allow(clippy::chunks_exact_to_as_chunks)]` without a reason.
-    `docs/lints.md` says of exceptions: never on a crate, and always with a reason.
-
 ## TLS-032 - The age of the trust data is recorded nowhere, and nothing asks for a refresh
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -695,18 +640,6 @@ tables to the release procedure.
 Enforce: yes. `scripts/check_release.py` can fail if the recorded date is older than a chosen
 number of days, and compare the locked `webpki-root-certs` with the newest one in the index.
 An ordinary gate should not depend on the calendar.
-
-## TLS-033 - A hand edit of the suffix table passes the gate
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-The table says "@generated, do not edit". The only check of its contents is `--check` with an
-input that is not vendored, which no script or workflow calls. The unit tests check that the
-arrays are sorted and that the header agrees with `NOTICE`. A rule removed by hand, or lost in
-a merge, is not noticed.
-
-Enforce: yes. Have the generator write the SHA-256 of the data below the header, and let the
-existing test recompute it. The crate has `sha256`.
 
 ## TLS-034 - The date on which the default issuer policy has to change is only prose
 
@@ -806,19 +739,6 @@ Enforce: once there is one place, a test that sends each kind of refusal through
 
 Enforce: by the shape of the variants, once they have the fields.
 
-## TLS-040 - A platform error says that memory ran out or that the caller erred, with one sentence
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`PlatformError::operation` is a function name in most cases and a description in others ("the
-server name as a wide string", "reading the path the system chose"). The accessor's rustdoc
-says so. Since it is a `&'static str`, a caller can only compare text.
-
-`wide()` and `filetime()` fail for inputs that belong to this side, a name or a clock, and
-become "the system's certificate check failed at ...". The system was not asked.
-
-Enforce: an enum for the operation, with the cases on our side as variants of their own.
-
 ## TLS-041 - Both platform verifiers begin with the same checks, already in another order
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -842,46 +762,6 @@ hands that to `PathVerifier`. The extras can live beside it, and `supplied` with
 
 Enforce: by that type. A verifier that gets a `&ReferenceName` and a `&Time` cannot forget them.
 The event can then be deleted.
-
-## TLS-044 - How a certificate is shown by its fingerprint is written twice
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`SkippedRoot`'s `Display` and the test `mozilla_bundle` both format a SHA-256 as hex by hand.
-`RootCertStore::distrust_cert_sha256`, `distrust_spki_sha256` and
-`IssuerPolicy::only_private_p256` take a bare `[u8; 32]`, so a hash of a key can be passed where
-that of a certificate is meant. Both compile, and the wrong one silently distrusts nothing.
-
-Repair: `CertSha256` and `SpkiSha256` with `Display` and `FromStr`.
-
-Enforce: by those types.
-
-## TLS-045 - A `CrlStore` can only grow, and growth ends in refusing everybody
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`CrlStore` has `add`, `add_der` and `add_pem`, and nothing that replaces or removes. Unlike
-`RootCertStore::add_anchor`, it takes the same list twice. The rustdoc says the store "is not
-capped" since it comes from the application.
-
-An application that refreshes its lists by adding the newest one to a store it keeps, as the
-API suggests, has this problem:
-
-- Old lists fail on their date before the signature check, so they cost little.
-- Lists that overlap in time, or that were added twice, each cost one of the 64 signature
-  checks, for each issuer key.
-- With more than about 60 current lists for one issuer the search ends in
-  `Limit(Signatures)`, which is final. Every peer below that issuer is refused.
-
-The tests in `issuers.rs` rely on that effect: they add 62 copies of one list. A stapled CRL
-equal to a configured one is also paid for twice (`merged_with`).
-
-Repair: keep, for each issuer, at most the lists that are not byte-equal, and add
-`replace(crl)` or `retain`. By RFC 5280 a higher `cRLNumber` from the same issuer and scope
-supersedes a lower one, but the number is not authenticated until the signature is checked, so
-dropping by number has to wait until then or be the caller's explicit choice.
-
-Enforce: a test that adding a list twice leaves `len()` as it was.
 
 ## TLS-047 - What a stapled response could not tell is lost on a platform path
 
@@ -935,44 +815,6 @@ need, or drop the user set and test with constraints in certificates alone.
 Enforce: a textlint against `#[cfg(test)]` on a parameter or a field in `tls/pki`.
 `CheckTime::Skip` is a third switch of the kind: it turns off validity checks and exists only
 in tests.
-
-## TLS-051 - Blanket lint exceptions hide the next dead item
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-*Blanket lint exceptions that hide the next dead item.*
-
-- `conn/client.rs` puts one `#[expect(dead_code)]` on an entire `impl` of some fifteen accessors. It
-  is satisfied as long as any one is dead, so it says nothing about the others.
-  `protocol_version`, `client_random` and `exporter_master_secret` have no caller at all there, and
-  `client_handshake_traffic_secret` / `server_handshake_traffic_secret` only tests. The doc comments
-  still offer them "for keylogfile output", which goes through `KeyLog`.
-- These return handshake secrets as a plain `Vec<u8>`, which is not wiped, in a crate that otherwise
-  never lets a `Secret` out. So does `exporter_master_secret` in `server.rs`. Test hooks should be
-  `cfg(test)`.
-- `#[allow(unused_imports)]` stands on nine re-exports in `codec/mod.rs` and `crypto/mod.rs`. Some
-  names in them have no user in the engines, going by a search: `extract`, `expand_label_dyn` and
-  `Aead`. `AeadKey` and `lookup_any_suite` have only tests. `docs/lints.md` asks for `expect` with a reason on the narrowest
-  item.
-- `#![allow(unreachable_pub)]` with seven lines of explanation heads `server.rs` and `server12.rs`.
-  That lint is not enabled anywhere in the workspace (`docs/lints.md` says it was left out), and
-  `client.rs` and `client12.rs`, in the same position, have no such line. The items could simply be
-  `pub(crate)`.
-
-Move: split the impl, delete what has no caller, and drop the `allow`s.
-
-Enforceable: extend `tls-no-allow-dead-code` to `unused_imports` and `unreachable_pub`, and require a
-`reason` with `clippy::allow_attributes_without_reason`.
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-*Blanket `allow`s in `pki/mod.rs` that nothing needs.*
-
-Four `#[allow(unused_imports)]` sit on `CrlStore`, `RootCertStore`, `MAX_CERTIFICATE_ENTRIES`
-and the helpers from `verify`. All are used: the first two are public API, the third in
-`codec/certificate.rs`, the last in `conn/peer.rs`, `translate.rs` and `config.rs`.
-`docs/lints.md` asks for `expect` with a reason.
-
-Enforce: widen `tls-no-allow-dead-code` to `unused_imports`, or deny
-`clippy::allow_attributes` where modules do not need the documented exception.
 
 ## TLS-052 - Trust tests take the host as it is
 
@@ -1126,21 +968,6 @@ not `==`.
 
 Move: apply the bound to the message length the peeker has read (`needed`), at once and for all
 configurations, with one constant for "a hello". That refuses early instead of after 64 KiB.
-
-## TLS-067 - The public peeker has no bound, and does not say so
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`peek_client_hello` and `ClientHelloPeeker` are for callers that choose a certificate per connection.
-The loop their docs describe is "read more bytes and call again" on `Ok(None)`. A peer that claims a
-16 MiB hello, or drips one-byte records, gets `Ok(None)` for as long as it likes, and the caller's
-buffer grows by up to 6 bytes for each byte of hello. Our own `ServerSelector` knows this and keeps
-its own bound beside the peeker. An outside caller learns of it from nothing in the rustdoc.
-
-Move: the limit goes into `ClientHelloPeeker::decode`, as in finding TLS-066, with a public error. The
-selector then needs none of its own.
-
-Enforceable: a test that feeds an endless hello to the public type.
 
 ## TLS-068 - Local limits are reported as faults of the message, each in another way
 
@@ -1297,18 +1124,6 @@ engine, and elsewhere by other means. `record_size_limit_negotiated` was forgott
 
 Move: a shell `Engine<V: Version, R: Role>` that owns the record core, `Closed` and the accessors,
 with the role's handlers as the only thing that differs. `Observed` is then implemented once.
-
-## TLS-079 - Two verifier fields, one of which a client must not use
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`EngineCommon` has `certificate_verifier` and `client_verifier`, of the same type. A client engine
-has to use the second, which includes the platform check. The first is set on a client too, by
-`EngineCommon::of`, and holds the caller's verifier without it, or `None`. `judge_server` takes the right one today. One
-that takes the other leaves a client with platform trust unverified, and it compiles.
-
-Move: one field `peer_verifier`, filled by the role in `translate.rs`. The name is not enough: `of`
-should not fill it.
 
 ## TLS-080 - A downgraded client reads its own hello back from bytes
 

@@ -806,9 +806,7 @@ impl ConnectionCore {
         if under_retired_key > 1 {
             traffic.consecutive = 0;
         }
-        if core::mem::take(&mut traffic.asked) && !ku.request_update {
-            self.io.budget.solicited();
-        } else {
+        if !core::mem::take(&mut traffic.asked) || ku.request_update {
             traffic.consecutive = traffic.consecutive.saturating_add(1);
         }
         if traffic.consecutive > MAX_CONSECUTIVE_KEY_UPDATES {
@@ -983,7 +981,17 @@ impl ConnectionCore {
         loop {
             // A complete buffered handshake message takes priority.
             if let Some(msg) = self.pop_handshake() {
-                self.io.budget.control()?;
+                // A refund would come too late at the quiet limit. Match the
+                // entire encoding so a request or malformed reply still counts.
+                let answer = self.traffic.as_ref().is_some_and(|traffic| traffic.asked)
+                    && msg.as_slice()
+                        == (KeyUpdate {
+                            request_update: false,
+                        })
+                        .encode();
+                if !answer {
+                    self.io.budget.control()?;
+                }
                 return Ok(Some(Incoming::Handshake(msg)));
             }
 
@@ -1942,6 +1950,8 @@ mod tests {
             for _ in 0..MAX_QUIET_MESSAGES {
                 take(&mut core, &peer.update(request_update)).unwrap();
             }
+            core.traffic.as_mut().unwrap().asked = true;
+            take(&mut core, &peer.update(false)).unwrap();
             assert!(core.traffic.as_ref().unwrap().consecutive <= MAX_CONSECUTIVE_KEY_UPDATES);
             assert_eq!(
                 take(&mut core, &peer.update(request_update)),

@@ -18,9 +18,7 @@
 use super::Params;
 use super::poly::{self, N, POLYBYTES, Poly};
 #[cfg(target_arch = "x86_64")]
-use crate::cpu::{Avx2, Avx512f};
-#[cfg(target_arch = "x86_64")]
-use crate::hash::keccak_x4::{KeccakXn, LANES, LANES8, MAX_RATE, Permute};
+use crate::hash::keccak_x4::{self, KeccakXn, LANES, LANES8, MAX_RATE, Permute};
 use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
 use crate::{Zeroize, Zeroizing};
 
@@ -99,10 +97,11 @@ fn gen_matrix<const K: usize>(seed: &[u8; 32], transposed: bool) -> [[Poly; K]; 
     {
         // Widest kernel first, then the narrower one mops up what is left; the
         // scalar loop below takes the final `K² mod L` entries.
-        if let Some(kernel) = Avx512f::get() {
+        let (eight, four) = keccak_x4::kernels();
+        if let Some(kernel) = eight {
             done = gen_matrix_batched::<_, K, LANES8>(kernel, seed, transposed, &mut a, done);
         }
-        if let Some(kernel) = Avx2::get() {
+        if let Some(kernel) = four {
             done = gen_matrix_batched::<_, K, LANES>(kernel, seed, transposed, &mut a, done);
         }
     }
@@ -161,13 +160,14 @@ fn fill_noise(seed: &[u8; 32], out: &mut [Poly]) {
     let mut idx = 0;
     #[cfg(target_arch = "x86_64")]
     {
-        if let Some(kernel) = Avx512f::get() {
+        let (eight, four) = keccak_x4::kernels();
+        if let Some(kernel) = eight {
             while let Some(batch) = out[idx..].first_chunk_mut::<LANES8>() {
                 getnoise_xn(kernel, seed, idx as u8, batch);
                 idx += LANES8;
             }
         }
-        if let Some(kernel) = Avx2::get() {
+        if let Some(kernel) = four {
             while let Some(batch) = out[idx..].first_chunk_mut::<LANES>() {
                 getnoise_xn(kernel, seed, idx as u8, batch);
                 idx += LANES;

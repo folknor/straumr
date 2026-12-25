@@ -85,7 +85,7 @@ mod tests {
     /// recorded input compares the two.
     #[test]
     fn provenance_agrees_with_notice_and_generator() {
-        let table = include_str!("public_suffix_list.rs");
+        let table = include_str!("public_suffix_list.rs").replace("\r\n", "\n");
         let header = |key: &str| {
             table
                 .lines()
@@ -93,6 +93,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {key:?} in the table header"))
                 .trim()
         };
+        let (_, data) = table.split_once("\n\n").unwrap();
+        let actual: alloc::string::String = crate::hash::sha256(data.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(header("// Table SHA-256:"), actual);
         let revision = header("// publicsuffix/list revision:");
         let digest = header("// Input SHA-256:");
         assert_eq!(revision.len(), 40);

@@ -108,13 +108,6 @@ pub(super) fn from_crt_components(
     Ok(key)
 }
 
-/// The number of prime factors the key carries: `2` for a two-prime key
-/// (including one imported without its primes), `u ≥ 3` for a
-/// multi-prime key (RFC 8017 §3.2).
-pub(super) fn num_primes(key: &BoxedRsaPrivateKey) -> usize {
-    2 + key.other_primes.len()
-}
-
 /// The CRT parameters `(dP, dQ, qInv)` of RFC 8017 §3.2 -
 /// `d mod (p − 1)`, `d mod (q − 1)` and `q⁻¹ mod p` (OpenSSL's `dmp1`,
 /// `dmq1`, `iqmp`) - as the private operation uses them. `None` for a

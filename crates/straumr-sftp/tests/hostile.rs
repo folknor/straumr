@@ -607,7 +607,7 @@ fn a_failed_sink_leaves_an_exact_checkpoint_and_a_usable_session() {
         .download_with(common::remote("/a"), &mut sink, &options, &mut checkpoint)
         .unwrap_err();
     assert!(matches!(error, Error::Local { .. }), "{error}");
-    assert_eq!(checkpoint.offset, 123_456);
+    assert_eq!(checkpoint.offset(), 123_456);
     assert!(matches!(
         sftp.download_with(common::remote("/b"), &mut sink, &options, &mut checkpoint),
         Err(Error::CheckpointMismatch)
@@ -1293,11 +1293,7 @@ fn until_eof_respects_the_last_representable_offset() {
                 kind => panic!("request {kind}"),
             })
         });
-        let mut checkpoint = DownloadCheckpoint {
-            offset: u64::MAX,
-            path: Some(remote("/a")),
-            ..DownloadCheckpoint::default()
-        };
+        let mut checkpoint = DownloadCheckpoint::resume(remote("/a"), u64::MAX, None, None);
         let options = DownloadOptions {
             length: Length::UntilEof,
             ..DownloadOptions::default()
@@ -1310,7 +1306,7 @@ fn until_eof_respects_the_last_representable_offset() {
             assert!(matches!(result, Err(Error::LimitExceeded(Limit::Offset))));
         }
         assert!(got.is_empty());
-        assert_eq!(checkpoint.offset, u64::MAX);
+        assert_eq!(checkpoint.offset(), u64::MAX);
     }
 }
 

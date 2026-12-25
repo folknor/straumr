@@ -8,7 +8,7 @@
 //! that follows it, and an application names its own fields. The accessors
 //! return the real bytes, for a caller that has decided what to log.
 
-use core::fmt;
+use std::fmt;
 
 use crate::grammar::is_token;
 
@@ -28,7 +28,7 @@ pub(crate) struct Name<'a>(pub(crate) &'a [u8]);
 impl<'a> Name<'a> {
     pub(crate) fn text(&self) -> Option<&'a str> {
         is_token(self.0.strip_prefix(b":").unwrap_or(self.0))
-            .then(|| core::str::from_utf8(self.0).ok())
+            .then(|| std::str::from_utf8(self.0).ok())
             .flatten()
     }
 }
@@ -44,7 +44,6 @@ impl fmt::Debug for Name<'_> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::format;
 
     use super::*;
 

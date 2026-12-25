@@ -92,7 +92,6 @@ pub(crate) fn push_last_chunk_with_trailers<O: Output + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
     #[test]
     fn test_number_formatting() {
         let mut out = Vec::new();

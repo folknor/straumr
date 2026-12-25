@@ -83,7 +83,7 @@ impl Write for Wire {
 /// The four kinds of data message, as a client sends them (masked).
 const KINDS: usize = 4;
 fn frames(rounds: usize) -> Vec<u8> {
-    let mut client = Connection::client();
+    let mut client = Connection::try_client().unwrap();
     let mut wire = Vec::new();
     let small = vec![b'a'; 1000];
     let half = vec![b'b'; 4096];

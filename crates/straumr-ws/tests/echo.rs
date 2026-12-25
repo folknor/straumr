@@ -153,7 +153,7 @@ fn connect(addr: SocketAddr, handshake: &ClientHandshake) -> (Peer, Connection, 
         })
     })
     .unwrap();
-    let mut conn = Connection::client();
+    let mut conn = Connection::try_client().unwrap();
     assert_eq!(conn.feed(&rest), rest.len());
     (stream, conn, selected)
 }
@@ -161,7 +161,8 @@ fn connect(addr: SocketAddr, handshake: &ClientHandshake) -> (Peer, Connection, 
 #[test]
 fn test_echo_localhost_socket_round_trip() {
     let (addr, server) = spawn_server();
-    let handshake = ClientHandshake::new()
+    let handshake = ClientHandshake::try_new()
+        .unwrap()
         .with_protocols(&["chat", "echo"])
         .unwrap()
         .with_origin("http://allowed.example")
@@ -203,7 +204,7 @@ fn test_echo_protocol_error_close_reaches_peer() {
     // A text frame that is not UTF-8: the server must fail the connection
     // with a Close frame carrying 1007, and the peer must receive it.
     let (addr, server) = spawn_server();
-    let (mut stream, mut conn, _) = connect(addr, &ClientHandshake::new());
+    let (mut stream, mut conn, _) = connect(addr, &ClientHandshake::try_new().unwrap());
     // A masked text frame with payload 0xFF (key 0), written past the
     // client connection, which would never send it.
     stream.write_all(&[0x81, 0x81, 0, 0, 0, 0, 0xFF]).unwrap();
@@ -236,7 +237,8 @@ fn test_echo_foreign_origin_refused_by_policy() {
     let (addr, server) = spawn_server();
     let mut stream = Peer::connect(addr, LIMIT);
     let mut request = Vec::new();
-    ClientHandshake::new()
+    ClientHandshake::try_new()
+        .unwrap()
         .with_origin("http://evil.example")
         .unwrap()
         .write_request(&addr.to_string(), "/echo", &mut request)

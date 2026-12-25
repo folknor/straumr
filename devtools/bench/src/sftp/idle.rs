@@ -12,14 +12,16 @@
 //! the window held `live_sessions` sessions and `stderr_threads` workers.
 //!
 //! `--case stop-to-join` starts each server through `sh`, which first
-//! leaves a `sleep --hold` behind holding the stderr pipe's write end, as a
+//! leaves a helper behind holding the stderr pipe's write end, as a
 //! `ProxyCommand` grandchild can. The window closes every session and waits
 //! until no `sftp-process` worker is left, or `--hold` has passed. A worker
 //! that cannot be stopped while stderr is open shows as a window as long as
 //! the hold and `stderr_threads_left` above zero, so a change that strands
 //! the worker cannot pass for one that saves wake-ups.
 
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,9 +34,6 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, threads_nam
 /// process that ends late.
 const WORKER: &str = "sftp-process";
 
-/// Where the holders' process ids go, in the instrument's working directory.
-const HOLDERS: &str = "sftp-idle-holders.pid";
-
 /// Runs `sftp-idle`.
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let case = args.choice("case", &["idle", "stop-to-join"])?;
@@ -45,24 +44,24 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         None => {
             if !straumr_test_support::has_peer("sftp-server") {
                 return Err(
-                    "no sftp-server found; install OpenSSH's sftp-server or pass --sftp_server"
+                    "no sftp-server found; install OpenSSH's sftp-server or pass --sftp-server"
                         .to_owned(),
                 );
             }
             straumr_test_support::require_path("sftp-server")
         }
     };
-    let sessions = args.u64_or("sessions", 16)?;
+    let sessions = args.u64("sessions")?;
     if sessions == 0 {
         return Err("--sessions must be at least 1".to_owned());
     }
     report.put("case", case.as_str());
     report.put("sessions", sessions);
     if case == "idle" {
-        let seconds = args.u64_or("seconds", 60)?;
+        let seconds = args.u64("seconds")?;
         idle(&server, sessions, seconds, report, markers)
     } else {
-        let hold = args.u64_or("hold", 20)?;
+        let hold = args.u64("hold")?;
         stop_to_join(&server, sessions, hold, report, markers)
     }
 }
@@ -145,46 +144,74 @@ fn stop_to_join(
     markers: &Markers,
 ) -> Outcome {
     let mut phases = Phases::start(markers);
-    let holders = PathBuf::from(HOLDERS);
-    std::fs::write(&holders, b"").map_err(|e| format!("{HOLDERS}: {e}"))?;
     let options = options(hold)?;
-    // The sleeper gets /dev/null for stdin and stdout, so only stderr stays
-    // open behind the server, which then replaces the shell.
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    // Each descendant inherits only stderr from the session. Closing the
+    // control sockets releases all holders even on failure or instrument exit.
     let command = || {
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg(r#"(exec sleep "$2") </dev/null >/dev/null & echo $! >> "$3"; exec "$1""#)
+            .arg(
+                r#""$2" stderr-holder --address "$3" --hold "$4" </dev/null >/dev/null & exec "$1""#,
+            )
+            .env_remove("BROKKR_MARKER_FIFO")
             .arg("sftp-idle-holder")
             .arg(server)
-            .arg(hold.to_string())
-            .arg(&holders);
+            .arg(&exe)
+            .arg(address.to_string())
+            .arg(hold.to_string());
         command
     };
-    let opened = open(count, &options, command);
-    let pids = read_pids(&holders);
-    let result = opened.and_then(|sessions| {
-        let pids = pids.clone()?;
-        if pids.len() as u64 != count {
-            return Err(format!(
-                "{} holders started for {count} sessions",
-                pids.len()
-            ));
+    let sessions = open(count, &options, command)?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    let mut holders = Vec::new();
+    while holders.len() as u64 != count {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+                holders.push(stream);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if start.elapsed() >= Duration::from_secs(2) {
+                    return Err(format!(
+                        "{} holders started for {count} sessions",
+                        holders.len()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(format!("waiting for stderr holder: {e}")),
         }
-        measure(sessions, &pids, hold, report, &mut phases)
-    });
-    // Whatever happened, no holder outlives the instrument.
-    if let Ok(pids) = &pids {
-        stop_holders(pids);
     }
-    result?;
+    drop(listener);
+    measure(sessions, &holders, hold, report, &mut phases)?;
+    drop(holders);
     phases.finish(report);
     Ok(())
 }
 
+/// In the server's descendant, keep stderr open until teardown or the hold limit.
+pub(super) fn holder(args: &mut Args) -> Outcome {
+    let address = args.string("address")?;
+    let hold = args.u64("hold")?;
+    let mut socket = TcpStream::connect(address).map_err(|e| e.to_string())?;
+    #[expect(clippy::disallowed_methods, reason = "a failed setup ends the holder")]
+    let set = socket.set_read_timeout(Some(Duration::from_secs(hold))); // held-peer
+    set.map_err(|e| e.to_string())?;
+    match socket.read(&mut [0]) {
+        Ok(_) => Ok(()),
+        Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn measure(
     sessions: Vec<Sftp>,
-    pids: &[String],
+    holders: &[TcpStream],
     hold: u64,
     report: &mut Report,
     phases: &mut Phases<'_>,
@@ -210,7 +237,16 @@ fn measure(
     let joined = opened.elapsed();
     phases.close_window();
 
-    let alive = pids.iter().filter(|pid| running(pid)).count();
+    // No data travels over these sockets. WouldBlock means the writer
+    // still holds its end open, EOF or an error means it has gone.
+    let alive = holders
+        .iter()
+        .filter(|socket| {
+            socket
+                .peek(&mut [0])
+                .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+        })
+        .count();
     report.put("hold_s", hold);
     report.put("close_ms", crate::common::millis(closed));
     report.put("workers_gone_ms", crate::common::millis(joined));
@@ -219,38 +255,4 @@ fn measure(
     // the window may have waited for that rather than for a stop.
     report.put("holders_alive", alive);
     failure.map_or(Ok(()), Err)
-}
-
-/// The holders' process ids, one a line.
-fn read_pids(path: &Path) -> Result<Vec<String>, Failure> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect())
-}
-
-/// Whether the process is there and not a zombie.
-fn running(pid: &str) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .is_some_and(|state| state != "Z" && state != "X")
-    })
-}
-
-/// Ends the holders and waits a little for them to go.
-fn stop_holders(pids: &[String]) {
-    if pids.is_empty() {
-        return;
-    }
-    if let Err(e) = Command::new("kill").args(pids).status() {
-        eprintln!("note: cannot run kill for the stderr holders ({e}); they end after the hold");
-    }
-    let started = Instant::now();
-    while pids.iter().any(|pid| running(pid)) && started.elapsed() < Duration::from_secs(2) {
-        thread::sleep(Duration::from_millis(5));
-    }
 }

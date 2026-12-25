@@ -8,13 +8,11 @@ pub(super) trait Compress<const B: usize>: Clone {
     const LENGTH_BYTES: usize;
     const LENGTH_BIG_ENDIAN: bool = true;
 
-    fn block(state: &mut Self::State, block: &[u8; B]);
-
-    fn blocks(state: &mut Self::State, data: &[u8]) {
-        for block in data.as_chunks::<B>().0 {
-            Self::block(state, block);
-        }
+    fn block(state: &mut Self::State, block: &[u8; B]) {
+        Self::blocks(state, block);
     }
+
+    fn blocks(state: &mut Self::State, data: &[u8]);
 
     fn output(state: &Self::State, out: &mut [u8]);
 }

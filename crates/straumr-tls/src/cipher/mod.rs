@@ -29,18 +29,21 @@ pub(crate) fn aes_gcm_accelerated() -> bool {
 #[cfg(straumr_bench)]
 pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 6] {
     let [aes, ghash, gcm] = aes::bench_kernels();
-    let poly1305 = poly1305::Poly1305::bench_kernel();
+    #[cfg(target_arch = "x86_64")]
+    let stitched = poly1305::Backend::detect().stitching().is_some();
+    #[cfg(not(target_arch = "x86_64"))]
+    let stitched = false;
     [
         aes,
         ghash,
         gcm,
         ("chacha20", chacha20::bench_kernel()),
-        ("poly1305", poly1305),
+        ("poly1305", poly1305::Poly1305::bench_kernel()),
         (
             "chacha20poly1305",
             // The stitched loop takes the same token as Poly1305's IFMA
             // kernel, for messages of 1 KiB and more.
-            if poly1305 == "avx512ifma" {
+            if stitched {
                 "stitched-avx512ifma"
             } else {
                 "two-pass"

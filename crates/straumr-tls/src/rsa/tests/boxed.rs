@@ -5,8 +5,8 @@ use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
 use crate::hash::{Sha1, Sha256};
 use crate::rng::HmacDrbg;
 use crate::rsa::fixtures::{
-    MIN_RSA_KEYGEN_BITS, crt_params, from_crt_components, from_pkcs8_pem_encrypted, num_primes,
-    raw_input_be, raw_private,
+    MIN_RSA_KEYGEN_BITS, crt_params, from_crt_components, from_pkcs8_pem_encrypted, raw_input_be,
+    raw_private,
 };
 use crate::rsa::private_op::{derive_blinder_boxed, fresh_blinding_base, raw_private_crt_blinded};
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
@@ -784,7 +784,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
 /// run the schoolbook product quadratically (~12 s for 2 MB) before the
 /// `prod == n` comparison failed.
 #[test]
-fn from_pkcs1_der_rejects_oversized_primes_quickly() {
+fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
     use crate::der::{encode_integer, encode_sequence};
     let sk = gen_small_key(b"rsa-pkcs1-oversized");
     let be = |v: &BoxedUint| v.to_be_bytes(v.bit_len().div_ceil(8).max(1));
@@ -809,7 +809,7 @@ fn from_pkcs1_der_rejects_oversized_primes_quickly() {
             .concat(),
         )
     };
-    let start = std::time::Instant::now();
+    let before = crate::bignum::multiplications();
     for der in [
         build(&huge, &huge, &be(&sk.d)),
         build(&be(&sk.p), &huge, &be(&sk.d)),
@@ -831,7 +831,6 @@ fn from_pkcs1_der_rejects_oversized_primes_quickly() {
         half = half.add(&BoxedUint::from_u64(1));
     }
     assert!(validate_private_components(n, &[&half, &half]).is_err());
-    assert!(validate_private_components(n, &[&sk.p, &sk.q]).is_ok());
     assert!(
         from_crt_components(
             n.clone(),
@@ -845,7 +844,9 @@ fn from_pkcs1_der_rejects_oversized_primes_quickly() {
         )
         .is_err()
     );
-    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(crate::bignum::multiplications(), before);
+    assert!(validate_private_components(n, &[&sk.p, &sk.q]).is_ok());
+    assert!(crate::bignum::multiplications() > before);
 }
 
 /// RSADH-3: a prime too small for the CRT path (`3`) is rejected at
@@ -1093,7 +1094,7 @@ fn pkcs1_blob(
 fn three_prime_crt_matches_full_width_and_roundtrips() {
     let c = three_prime_components(b"rsa-three-prime-a");
     let key = three_prime_key(&c);
-    assert_eq!(num_primes(&key), 3);
+    assert_eq!(key.num_primes(), 3);
     let crt = key.crt.as_deref().expect("multi-prime CRT parameters");
     assert_eq!(crt.others.len(), 1);
     // The derived coefficient is the RFC 8017 §3.2 `t₃ = (p·q)⁻¹ mod r`
@@ -1121,6 +1122,7 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
     );
 
     let plain = BoxedRsaPrivateKey::from_components(c.n.clone(), c.e.clone(), c.d.clone());
+    assert_eq!(plain.num_primes(), 0);
     assert!(plain.crt.is_none());
     for msg in [&b"three primes"[..], b"", b"garner"] {
         assert_eq!(
@@ -1170,7 +1172,7 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     assert_eq!(der, pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3)], false));
 
     let parsed = BoxedRsaPrivateKey::from_pkcs1_der(&der).unwrap();
-    assert_eq!(num_primes(&parsed), 3);
+    assert_eq!(parsed.num_primes(), 3);
     assert!(
         parsed
             .crt
@@ -1186,7 +1188,7 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
 
     let pkcs8 = key.to_pkcs8_der();
     let parsed = BoxedRsaPrivateKey::from_pkcs8_der(&pkcs8).unwrap();
-    assert_eq!(num_primes(&parsed), 3);
+    assert_eq!(parsed.num_primes(), 3);
     assert_eq!(parsed.to_pkcs8_der(), pkcs8);
     let parsed = BoxedRsaPrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem()).unwrap();
     assert_eq!(parsed.to_pkcs1_der(), der);
@@ -1198,7 +1200,7 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     let der = two.to_pkcs1_der();
     let body = Reader::new(&der).read_tlv(tag::SEQUENCE).unwrap();
     assert_eq!(&body[..3], &[0x02, 0x01, 0x00]);
-    assert_eq!(num_primes(&two), 2);
+    assert_eq!(two.num_primes(), 2);
 }
 
 /// The multi-prime parser rejects: a version that disagrees with the

@@ -18,6 +18,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Maximum byte length produced by mutation.
+pub const MAX_INPUT: usize = 4096;
+/// A target taking longer than this fails the run.
+pub const INPUT_LIMIT: Duration = Duration::from_secs(5);
+/// Longest CLI run per target, in seconds.
+pub const MAX_SECONDS: u64 = 120;
+const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
 /// The counters of each module, as start and length.
 static MODULES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
@@ -79,7 +87,6 @@ impl Rng {
     }
 }
 
-const MAX_LEN: usize = 4096;
 const BYTES: [u8; 16] = [
     0, 1, 2, 8, 9, 10, 125, 126, 127, 128, 0x81, 0x82, 0x88, 0x89, 0xFE, 0xFF,
 ];
@@ -123,7 +130,7 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
             }
         }
     }
-    input.truncate(MAX_LEN);
+    input.truncate(MAX_INPUT);
 }
 
 fn save(directory: &Path, input: &[u8]) -> std::io::Result<String> {
@@ -160,13 +167,19 @@ fn fuzz(
     let corpus_dir = root.join("corpus").join(name);
     let mut queue: Vec<Vec<u8>> = vec![Vec::new()];
     queue.extend(seeds.iter().cloned());
-    if let Ok(entries) = fs::read_dir(&corpus_dir) {
+    let entries = match fs::read_dir(&corpus_dir) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(entries) = entries {
         let mut files = entries.collect::<std::io::Result<Vec<_>>>()?;
         files.sort_by_key(fs::DirEntry::file_name);
         for entry in files {
             queue.push(fs::read(entry.path())?);
         }
     }
+    let initial = queue.len();
     let mut rng = Rng::from_seed(seed);
     let mut corpus: Vec<Vec<u8>> = Vec::new();
     let mut seen = vec![0u8; edges];
@@ -196,7 +209,7 @@ fn fuzz(
         let result = catch_unwind(AssertUnwindSafe(|| target(&input)));
         let took = began.elapsed();
         runs += 1;
-        if result.is_err() || took > Duration::from_secs(5) {
+        if result.is_err() || took > INPUT_LIMIT {
             let path = save(&root.join("artifacts").join(name), &input)?;
             println!("{name}: FAILED after {runs} runs ({took:?}), input in {path}");
             return Ok(false);
@@ -217,7 +230,7 @@ fn fuzz(
         } else if corpus.is_empty() {
             corpus.push(input);
         }
-        if report.elapsed() > Duration::from_secs(60) {
+        if report.elapsed() > REPORT_INTERVAL {
             report = Instant::now();
             let reached = seen.iter().filter(|&&b| b != 0).count();
             println!(
@@ -227,12 +240,22 @@ fn fuzz(
         }
     }
     let reached = seen.iter().filter(|&&b| b != 0).count();
+    let status = run_status(initial, queue.len(), runs);
     println!(
-        "{name}: passed, {runs} runs in {:?}, {} inputs, {reached} of {edges} edges",
+        "{name}: {status}, {runs} runs in {:?}, {} inputs, {reached} of {edges} edges",
         start.elapsed(),
         corpus.len()
     );
     Ok(true)
+}
+
+/// The empty input and built-in seeds follow the disk corpus in replay order.
+fn run_status(initial: usize, left: usize, runs: u64) -> String {
+    if runs <= initial as u64 {
+        format!("time expired, {left} of {initial} initial inputs left, no mutations")
+    } else {
+        "passed".to_owned()
+    }
 }
 
 /// A target: its name, the function that must not panic on any input, the
@@ -276,8 +299,10 @@ pub fn main_in(targets: &[Target], root: &Path) -> std::io::Result<()> {
         [name, seconds] | [name, seconds, _] => {
             let &(name, target, words, seed) = find(name)?;
             let seconds = number(seconds)?;
-            if !(1..=120).contains(&seconds) {
-                return Err(io::Error::other("SECONDS must be between 1 and 120"));
+            if !(1..=MAX_SECONDS).contains(&seconds) {
+                return Err(io::Error::other(format!(
+                    "SECONDS must be between 1 and {MAX_SECONDS}"
+                )));
             }
             let time = Duration::from_secs(seconds);
             let random = match args.get(2) {
@@ -304,8 +329,21 @@ pub fn main_in(targets: &[Target], root: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Rng;
+    use super::{Rng, run_status};
     use std::collections::HashSet;
+
+    #[test]
+    fn expiry_during_replay_or_on_its_last_input() {
+        assert_eq!(
+            run_status(4, 3, 1),
+            "time expired, 3 of 4 initial inputs left, no mutations"
+        );
+        assert_eq!(
+            run_status(4, 0, 4),
+            "time expired, 0 of 4 initial inputs left, no mutations"
+        );
+        assert_eq!(run_status(4, 0, 5), "passed");
+    }
 
     #[test]
     fn consecutive_seeds_give_distinct_nonzero_words() {

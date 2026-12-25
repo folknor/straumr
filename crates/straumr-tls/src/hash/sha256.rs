@@ -98,10 +98,6 @@ impl Compress<64> for Sha256Compression {
 
     const LENGTH_BYTES: usize = 8;
 
-    fn block(state: &mut Self::State, block: &[u8; 64]) {
-        compress256_blocks(state, block);
-    }
-
     fn blocks(state: &mut Self::State, data: &[u8]) {
         compress256_blocks(state, data);
     }
@@ -113,21 +109,7 @@ impl Compress<64> for Sha256Compression {
     }
 }
 
-/// `u32` right-rotation as an explicit shift-or rather than
-/// [`u32::rotate_right`]. In debug builds `rotate_right` lowers to a real
-/// (non-inlined) `core::intrinsics::rotate_right` call, and SHA-256 issues ~440
-/// of them per 64-byte block, so in hash-heavy debug runs the intrinsic call
-/// dominates. The shift-or inlines in debug; release codegen is identical.
-// Intentionally NOT `x.rotate_right(n)`: that lowers to a non-inlined
-// `core::intrinsics::rotate_right` call in debug builds (the whole point here).
-#[inline(always)]
-#[allow(
-    clippy::manual_rotate,
-    reason = "inline the shift pair in debug builds"
-)]
-const fn rotr(x: u32, n: u32) -> u32 {
-    (x >> n) | (x << (32 - n))
-}
+super::rounds::define_rotr!(u32);
 
 /// One SHA-256 round on named state variables, with `$wk = K[t] + W[t]`
 /// already summed. The caller rotates the variable names (see [`rounds8`]), so

@@ -8,6 +8,7 @@ pub mod boxed;
 mod curve25519;
 pub mod curves;
 #[cfg(test)]
+#[path = "tests/ecdh.rs"]
 mod ecdh;
 mod ecdsa;
 mod p256;
@@ -18,6 +19,8 @@ mod weierstrass;
 pub mod x25519;
 
 pub use boxed::{BoxedEcPublicKey, BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaSignature};
+#[cfg(straumr_bench)]
+pub(crate) use curve25519::bench_kernel as x25519_bench_kernel;
 pub use curves::CurveId;
 /// Limbs of the widest prime field any curve here uses (P-521), the bound
 /// every fixed-size curve buffer and the field inversion are sized by.

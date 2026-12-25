@@ -54,8 +54,7 @@ mod rfc_vectors;
 mod table;
 mod tables;
 
-use alloc::vec::Vec;
-use core::fmt;
+use std::fmt;
 
 pub use decoder::Decoder;
 pub use encoder::Encoder;
@@ -128,7 +127,7 @@ impl fmt::Display for HpackError {
     }
 }
 
-impl core::error::Error for HpackError {}
+impl std::error::Error for HpackError {}
 
 /// One field: a name, a value, and whether it must never be put in a
 /// dynamic table (the never-indexed representation, RFC 7541 section
@@ -276,7 +275,7 @@ impl HeaderList {
             // A volatile write is not available without unsafe code; the
             // read-back through `black_box` keeps the stores from being
             // dropped as dead.
-            *b = core::hint::black_box(0);
+            *b = std::hint::black_box(0);
         }
         self.clear();
     }

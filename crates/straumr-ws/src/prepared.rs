@@ -82,7 +82,7 @@ impl PreparedMessage {
     /// ```
     /// use straumr_ws::{Limits, PreparedMessage};
     ///
-    /// let m = PreparedMessage::text_with(&"x".repeat(300), &Limits::new().with_send_frame(200));
+    /// let m = PreparedMessage::text_with(&"x".repeat(300), &Limits::new().try_with_send_frame(200).unwrap());
     /// assert_eq!(m.as_bytes()[0], 0x01); // text, not final
     /// ```
     #[must_use]
@@ -98,7 +98,7 @@ impl PreparedMessage {
     /// ```
     /// use straumr_ws::{Limits, PreparedMessage};
     ///
-    /// let m = PreparedMessage::binary_with(&[0; 250], &Limits::new().with_send_frame(125));
+    /// let m = PreparedMessage::binary_with(&[0; 250], &Limits::new().try_with_send_frame(125).unwrap());
     /// assert_eq!(m.len(), 2 * (2 + 125));
     /// ```
     #[must_use]

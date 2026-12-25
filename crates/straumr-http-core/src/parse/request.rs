@@ -6,7 +6,7 @@ use crate::{
     headers::{find_header, header_values},
     redact::Hidden,
 };
-use core::fmt;
+use std::fmt;
 
 /// A parsed request head, borrowed from the connection's buffer.
 ///
@@ -231,7 +231,7 @@ impl<'a> RequestHead<'a> {
     /// ```
     #[must_use]
     pub fn header_str(&self, name: &str) -> Option<&'a str> {
-        self.header(name).and_then(|v| core::str::from_utf8(v).ok())
+        self.header(name).and_then(|v| std::str::from_utf8(v).ok())
     }
 
     /// The values of every field named `name` (ASCII case-insensitive), in
@@ -308,7 +308,7 @@ impl<'a> RequestHead<'a> {
         self.info
             .authority
             .or(self.info.host)
-            .and_then(|s| core::str::from_utf8(s.get(self.head)).ok())
+            .and_then(|s| std::str::from_utf8(s.get(self.head)).ok())
     }
 
     /// Effective authority when it denotes a concrete endpoint.

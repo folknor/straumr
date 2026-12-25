@@ -39,7 +39,7 @@ changelog = [
   { version = 1, date = 2026-12-21, note = "First version" },
 ]
 params.protocol = { choices = ["h1", "h2"], default = "h1", help = "h1: HTTP/1.1 keep-alive; h2: HTTP/2 with prior knowledge over cleartext" }
-params.connections = { integer = "u32", min = 1, max = 4096, default = "100", help = "idle pooled connections held through the observation" }
+params.connections = { integer = "u32", min = 1, max = 4096, default = "100", help = "idle pooled connections held through the observation. Client and peer each need one descriptor per connection plus overhead" }
 params.seconds = { integer = "u32", min = 1, max = 600, default = "60", help = "the observation, in seconds" }
 params.deadline = { choices = ["no", "yes"], default = "no", help = "yes: one more connection carries a request with a head timeout of half the observation" }
 

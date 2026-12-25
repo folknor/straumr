@@ -2045,7 +2045,7 @@ mod tests {
             let client_cfg = ClientConfig12::trusting(RootCertStore::new()).configure(|opts| {
                 opts.chain_status = crate::tls::config::ChainStatus::Unchecked;
                 if refuses {
-                    opts.client_verifier = Some(Arc::new(Refuses));
+                    opts.peer_verifier = Some(Arc::new(Refuses));
                 }
             });
             let mut client = ClientConnection12::new(client_cfg, loopback(), &mut rng).unwrap();

@@ -25,8 +25,6 @@
 //! # Ok::<(), straumr_http_core::h2::HpackError>(())
 //! ```
 
-use alloc::vec::Vec;
-
 use super::HpackError;
 use super::tables::{CODES, LENGTHS};
 
@@ -44,7 +42,6 @@ struct Canonical {
 
 // Evaluated at compile time only (it initializes a static): an index out
 // of range fails the build, so none of these can panic at run time.
-#[allow(clippy::indexing_slicing)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Canonical table offsets and symbols are bounded by 257 entries"
@@ -87,7 +84,6 @@ static CANON: Canonical = canonical();
 /// the code is 8 bits or shorter; length 0 otherwise.
 // Evaluated at compile time only (it initializes a static): an index out
 // of range fails the build, so none of these can panic at run time.
-#[allow(clippy::indexing_slicing)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Short-table symbols are below 256 and code lengths are at most eight bits"
@@ -249,7 +245,6 @@ fn decode_into(src: &[u8], mut emit: impl FnMut(u8)) -> Result<(), HpackError> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
 
     use super::*;
 

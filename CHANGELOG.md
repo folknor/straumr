@@ -213,7 +213,7 @@ breaking: raise the requirements on all straumr crates together.
   socket is found closed while the blocking server reads an upload, the connection ends as
   with a reset, and the handler does not run.
 - **straumr-ws**: `Limits::with_max_message` raises the frame limit along with it unless
-  `with_max_frame` is called. **Breaking changes**: call
+  `try_with_max_frame` is called. **Breaking changes**: call
   `AcceptPolicy::with_required_protocols` in place of `with_protocols` and
   `require_protocol`. It refuses an empty list, and both refuse repeated names.
   `AcceptPolicy::keepalive` returns a `&Keepalive`. A client that offers more than 64
@@ -267,6 +267,46 @@ breaking: raise the requirements on all straumr crates together.
   names the field of `ProxyConfig`. Added `Resolver::skipped_bypass_source`. Of variables with
   one name the first counts everywhere, also if it is empty. WPAD no longer asks a public
   suffix that the list knows only by an exception below it, such as `kawasaki.jp`.
+- **straumr-tls**: **Breaking changes**: a SHA-256 has a type that says of what it is.
+  `IssuerPolicy::only_private_p256` and `RootCertStore::distrust_cert_sha256` take a
+  `CertSha256` and `distrust_spki_sha256` a `SpkiSha256`. Both parse and print 64 hex digits.
+  `PlatformError::operation` returns a `PlatformOperation` in place of text.
+  `x509::extension::subject_key_identifier` takes the `AnyPublicKey` and returns a `Result`, so
+  that nobody has to cut the key bits out of its encoding.
+- **straumr-tls**: Added `CrlStore::retain` for a refresh that retires old lists. An identical
+  CRL counts once, also if it is stapled. `Certificate::subject_key_identifier` reads the
+  extension, `BoxedRsaPrivateKey::num_primes` tells a key of more than two primes, whose
+  `primes` are not all of them, and `x509::oid` has the identifiers of CRLs and encrypted keys.
+- **straumr-tls**: `peek_client_hello` and `ClientHelloPeeker` give up with `Error::Decode`
+  after 64 KiB of an unfinished hello, as a server for both versions does. They asked for
+  more without end. What follows a complete hello in the same read does not count.
+- **straumr-http**: **Breaking change**: `OriginHost::from_url` gives `None` for a scheme other
+  than `http` and `https`, and `OriginHost::scheme` says which of them it is.
+- **straumr-server**: An accept error that ends a server, on threads or on Tokio, comes as a
+  `ListenerError`, which says which listener it was. The kind is the same, and the system's
+  error with its code is `ListenerError::error` and the source: `raw_os_error()` of what
+  serving returns is `None` now. A blocking listener that finds no memory for a wait tries
+  again after `Admission::accept_retry` instead of ending. **Breaking change**: `Phase` is
+  `#[non_exhaustive]`.
+- **straumr-ws**: **Breaking changes**: what needs randomness says so when it fails. Use
+  `Connection::try_client` in place of `client` and `ClientHandshake::try_new` in place of
+  `new` and `default`. `Connection::client_with_seed` and
+  `ClientHandshake::connection_with_seed` are gone: with an entropy source of your own, use
+  `try_client_with_entropy` and `connection_with_entropy`. The setters `with_max_frame`,
+  `with_send_frame` and `with_input_buffer` of `Limits` are gone as well, since they changed a
+  value out of range without a word. Their `try_` forms return an `InvalidLimit` with the
+  bounds in place of `None`.
+- **straumr-sftp**: **Breaking changes**: the fields of `DownloadCheckpoint` are methods, and
+  `DownloadCheckpoint::resume` makes one from saved numbers. A process that started and whose
+  pipes could not be set up is `Error::Pipes` and not `Error::Spawn`. Messages leave out the
+  middle of a text or path over 120 bytes and say how much that is, and `Error::Unsettled`
+  names a few changes and counts the others. The values have everything.
+- **straumr-diagnostics**: Every event has its level on purpose now: `Warn` is for what an
+  operator should look at, such as a failure of the system's entropy, a proxy marked down or
+  an accept that has to be retried, and what a peer can cause is `Debug`, the timeouts
+  included. The target of the `log` feature is `LOG_TARGET`. **Breaking changes**: removed
+  `Event::TlsKeyLogUnavailable`, which nothing reported. `HttpRetirement` and `ServerPhase` are
+  `#[non_exhaustive]`.
 
 ## 0.0.1 - 2026-12-23
 

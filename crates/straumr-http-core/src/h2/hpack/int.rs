@@ -1,7 +1,5 @@
 //! Prefix integers (RFC 7541 section 5.1).
 
-use alloc::vec::Vec;
-
 use super::HpackError;
 
 /// Bound the size of integers and the length of overlong encodings.
@@ -59,7 +57,6 @@ pub(crate) fn encode(value: usize, n: u8, flags: u8, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
 
     use super::*;
 

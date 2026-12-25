@@ -511,8 +511,11 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
                 return Err(Error::Malformed);
             }
             let units = value
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]));
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_be_bytes);
             for c in char::decode_utf16(units) {
                 f(c.map_err(|_| Error::Malformed)?);
             }
@@ -523,8 +526,8 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
             if !value.len().is_multiple_of(4) {
                 return Err(Error::Malformed);
             }
-            for c in value.chunks_exact(4) {
-                let cp = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+            for &c in value.as_chunks::<4>().0 {
+                let cp = u32::from_be_bytes(c);
                 f(char::from_u32(cp).ok_or(Error::Malformed)?);
             }
         }

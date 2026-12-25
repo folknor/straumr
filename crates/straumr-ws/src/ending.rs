@@ -1149,7 +1149,7 @@ mod tests {
 
     #[test]
     fn failed_client_shuts_down_without_waiting_for_eof() {
-        let mut d = Driver::new(Connection::client_with_seed([1; 32]), CLOSE);
+        let mut d = Driver::new(Connection::try_client().unwrap(), CLOSE);
         let t = &mut Attempts::default();
         assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
         let n = d.conn.output().len();
@@ -1202,7 +1202,7 @@ mod tests {
         let cut = || io::Error::from(io::ErrorKind::UnexpectedEof);
         for client in [false, true] {
             let (conn, close): (_, &[u8]) = if client {
-                (Connection::client_with_seed([1; 32]), &[0x88, 0])
+                (Connection::try_client().unwrap(), &[0x88, 0])
             } else {
                 (Connection::server(), CLOSE)
             };
@@ -1244,7 +1244,7 @@ mod tests {
     #[test]
     fn finish_discards_until_eof_or_expiry_then_shuts_down() {
         for eof in [false, true] {
-            let mut d = Driver::new(Connection::client_with_seed([1; 32]), &[0x88, 0]);
+            let mut d = Driver::new(Connection::try_client().unwrap(), &[0x88, 0]);
             let t = &mut Attempts::default();
             assert!(matches!(d.finish(NOW, t), Err(Request::Write)));
             let n = d.conn.output().len();

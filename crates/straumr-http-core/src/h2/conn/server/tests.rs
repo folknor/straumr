@@ -1,10 +1,6 @@
 // The test client returns itself for chaining; most calls drop it.
 #![allow(unused_results)]
 
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
-
 use super::*;
 use crate::h2::frame::{Priority, Settings};
 
@@ -90,7 +86,7 @@ impl Client {
     }
 
     fn take(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.wire)
+        std::mem::take(&mut self.wire)
     }
 }
 
@@ -815,7 +811,7 @@ fn test_stream_cap_refuses_and_keeps_hpack_in_step() {
     // Only now does the client know that the slot is free.
     assert_eq!(reader.read(&mut conn).len(), 1);
     let mut c2 = Client::bare();
-    c2.enc = core::mem::replace(&mut c.enc, Encoder::new(0));
+    c2.enc = std::mem::replace(&mut c.enc, Encoder::new(0));
     c2.headers(
         5,
         &[
@@ -2228,14 +2224,14 @@ fn test_each_request_event_lends_its_own_section() {
     let mut seen = vec![];
     while let Some(event) = conn.poll().unwrap() {
         seen.push(match event {
-            Event::Request { stream, fields, .. } => alloc::format!(
+            Event::Request { stream, fields, .. } => format!(
                 "{} {} {}",
                 stream.value(),
                 String::from_utf8_lossy(fields.get(":path").unwrap()),
                 fields.len()
             ),
-            Event::Data { stream, .. } => alloc::format!("{} data", stream.value()),
-            Event::Rejected { stream, .. } => alloc::format!("{} rejected", stream.value()),
+            Event::Data { stream, .. } => format!("{} data", stream.value()),
+            Event::Rejected { stream, .. } => format!("{} rejected", stream.value()),
             other => panic!("{other:?}"),
         });
     }
@@ -2767,7 +2763,7 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     let wire = c.get(1, "/a").get(3, "/b").take();
     let mut events = Vec::new();
     for byte in &wire {
-        events.extend(run(&mut conn, core::slice::from_ref(byte)));
+        events.extend(run(&mut conn, std::slice::from_ref(byte)));
         conn.shrink_idle_above(0);
     }
     assert_eq!(events.len(), 2);
@@ -3049,7 +3045,7 @@ fn oversized_trailers_keep_the_limit_in_the_reset() {
     else {
         panic!("{events:?}");
     };
-    let source = core::error::Error::source(cause).unwrap();
+    let source = std::error::Error::source(cause).unwrap();
     assert_eq!(
         source.source().unwrap().downcast_ref::<Rejection>(),
         Some(&Rejection::HeadersTooLarge)

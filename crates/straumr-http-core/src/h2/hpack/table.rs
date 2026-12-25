@@ -15,9 +15,8 @@
 //! inserted. In that moment the buffer holds up to three times the maximum
 //! size, and an insert never allocates once it has reached that.
 
-use alloc::collections::VecDeque;
-use alloc::vec::Vec;
-use core::ops::Range;
+use std::collections::VecDeque;
+use std::ops::Range;
 
 use super::tables::{STATIC, static_names};
 
@@ -63,8 +62,8 @@ pub(crate) struct Table {
 }
 
 /// Shows counts. `bytes` also holds what was evicted and not yet dropped.
-impl core::fmt::Debug for Table {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Table")
             .field("entries", &self.entries.len())
             .field("size", &self.size)

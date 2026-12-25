@@ -1,5 +1,11 @@
 //! One GHASH multiply with PCLMULQDQ, for the partial and length blocks that
 //! never reach the wide kernels.
+//!
+//! The bulk kernel of `clmul_x86` could take these too, but it sets up its table
+//! and handles a tail each time, and what that costs for one block is not
+//! known. The `tls-bulk` bench with an AES-GCM suite and records of a few
+//! bytes decides, under the `westmere` and `sandybridge` masks: this kernel can go
+//! if small records are no slower without it.
 use crate::cpu;
 use core::arch::x86_64::*;
 

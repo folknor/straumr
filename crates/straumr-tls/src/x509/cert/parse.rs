@@ -317,14 +317,21 @@ impl Certificate {
     /// BIT STRING's value content excluding the tag, length, and number-of-
     /// unused-bits octets.
     pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
-        let mut seq = self.tbs_after_algid()?;
-        Name::skip(&mut seq)?; // issuer
-        Validity::decode(&mut seq)?; // validity
-        Name::skip(&mut seq)?; // subject
-        let spki = seq.read_element()?; // full SubjectPublicKeyInfo TLV
-        let mut spki_seq = Reader::only_sequence(spki)?;
-        spki_seq.read_sequence()?; // algid
-        Ok(spki_seq.read_bit_string()?)
+        crate::x509::spki_key_bits(self.spki_der()?)
+    }
+
+    /// The identifier carried by the subjectKeyIdentifier extension, if present.
+    pub fn subject_key_identifier(&self) -> Result<Option<Vec<u8>>, Error> {
+        let mut ski = None;
+        self.walk_extensions(|id, _, value| {
+            if id == oid::SUBJECT_KEY_IDENTIFIER {
+                let mut reader = Reader::new(value);
+                ski = Some(reader.read_octet_string()?.to_vec());
+                reader.finish()?;
+            }
+            Ok(())
+        })?;
+        Ok(ski)
     }
 
     /// Verifies the certificate signature against `issuer`, dispatching on the
@@ -928,7 +935,7 @@ pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
 /// statement and a notice to display. Any other is refused then.
 fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<PolicyOid>, Error> {
     // id-qt-cps and id-qt-unotice.
-    const QUALIFIERS: [&[u64]; 2] = [&[1, 3, 6, 1, 5, 5, 7, 2, 1], &[1, 3, 6, 1, 5, 5, 7, 2, 2]];
+    const QUALIFIERS: [&[u64]; 2] = [oid::CPS_URI, oid::USER_NOTICE];
     let mut oids = Vec::new();
     let mut seq = Reader::only_sequence(value)?;
     // RFC 5280 §4.2.1.4: `certificatePolicies ::= SEQUENCE SIZE
@@ -1469,6 +1476,12 @@ tvee2FY=\n\
         ];
 
         let cert = Certificate::from_pem(CERT_PEM).unwrap();
+        let ski = cert.subject_key_identifier().unwrap().unwrap();
+        let key = cert.subject_public_key().unwrap();
+        assert_eq!(
+            crate::x509::extension::subject_key_identifier(&key).unwrap(),
+            crate::x509::extension::subject_key_identifier_raw(&ski)
+        );
         let spki = cert.spki_der().unwrap();
         // It is a well-formed SPKI TLV (SEQUENCE) that re-parses to the key.
         assert_eq!(spki[0], 0x30, "spki_der starts with the SEQUENCE tag");

@@ -1,7 +1,7 @@
 //! Evaluate each server chain with the current keychain trust settings.
 #![allow(unsafe_code)]
 use super::{
-    Extra, PlatformError,
+    Extra, PlatformError, PlatformOperation,
     macos_decide::{self, Evaluation},
 };
 use crate::tls::{
@@ -91,12 +91,12 @@ unsafe extern "C" {
 struct Owned(NonNull<c_void>);
 
 /// A call that should not fail did. Not a statement about the certificate.
-fn failed(operation: &'static str) -> VerifierError {
+fn failed(operation: PlatformOperation) -> VerifierError {
     PlatformError::failed(operation, None)
 }
 
 /// The same for a call that returns an `OSStatus`.
-fn succeeded(operation: &'static str, status: i32) -> Result<(), VerifierError> {
+fn succeeded(operation: PlatformOperation, status: i32) -> Result<(), VerifierError> {
     if status == 0 {
         Ok(())
     } else {
@@ -117,7 +117,7 @@ impl Owned {
     fn data(bytes: &[u8]) -> Result<Self, VerifierError> {
         // SAFETY: CF copies the bytes from the live slice.
         Self::created(unsafe { CFDataCreate(NULL, bytes.as_ptr(), bytes.len().cast_signed()) })
-            .ok_or_else(|| failed("CFDataCreate"))
+            .ok_or_else(|| failed(PlatformOperation::CFDataCreate))
     }
 
     fn string(text: &str) -> Result<Self, VerifierError> {
@@ -131,7 +131,7 @@ impl Owned {
                 0,
             )
         })
-        .ok_or_else(|| failed("CFStringCreateWithBytes"))
+        .ok_or_else(|| failed(PlatformOperation::CFStringCreateWithBytes))
     }
 
     fn array(items: &[Self]) -> Result<Self, VerifierError> {
@@ -146,7 +146,7 @@ impl Owned {
                 &raw const kCFTypeArrayCallBacks,
             )
         })
-        .ok_or_else(|| failed("CFArrayCreate"))
+        .ok_or_else(|| failed(PlatformOperation::CFArrayCreate))
     }
 }
 
@@ -161,7 +161,8 @@ fn certificate(der: &[u8]) -> Result<Option<Owned>, VerifierError> {
 
 /// A certificate the caller supplied, which was read when it was handed over.
 fn extra_certificate(der: &[u8]) -> Result<Owned, VerifierError> {
-    certificate(der)?.ok_or_else(|| failed("SecCertificateCreateWithData for an extra root"))
+    certificate(der)?
+        .ok_or_else(|| failed(PlatformOperation::SecCertificateCreateWithDataExtraRoot))
 }
 
 fn settings_status(cert: &Owned, domain: u32) -> i32 {
@@ -312,15 +313,15 @@ fn evaluated(trust: &Owned) -> Result<Vec<Vec<u8>>, VerifierError> {
     unsafe {
         let count = SecTrustGetCertificateCount(trust.get());
         if count < 1 {
-            return Err(failed("SecTrustGetCertificateCount"));
+            return Err(failed(PlatformOperation::SecTrustGetCertificateCount));
         }
         (0..count)
             .map(|index| {
                 let cert = SecTrustGetCertificateAtIndex(trust.get(), index);
                 if cert.is_null() {
-                    return Err(failed("SecTrustGetCertificateAtIndex"));
+                    return Err(failed(PlatformOperation::SecTrustGetCertificateAtIndex));
                 }
-                let unread = || failed("SecCertificateCopyData");
+                let unread = || failed(PlatformOperation::SecCertificateCopyData);
                 let data = Owned::created(SecCertificateCopyData(cert)).ok_or_else(unread)?;
                 let length = usize::try_from(CFDataGetLength(data.get())).map_err(|_| unread())?;
                 let bytes = CFDataGetBytePtr(data.get());
@@ -361,7 +362,7 @@ impl PathVerifier for Verifier {
             // All seconds through year 9999 are exactly representable.
             .filter(|secs| *secs <= 253_402_300_799)
             .map(|secs| secs as f64)
-            .ok_or_else(|| failed("the verification time as a CFDate"))?;
+            .ok_or_else(|| failed(PlatformOperation::DateRange))?;
         let leaf = peer.chain.leaf();
         let mut certs = Vec::with_capacity(peer.chain.as_slice().len());
         certs.push(
@@ -380,16 +381,16 @@ impl PathVerifier for Verifier {
         // SAFETY: every call receives live objects of the indicated types.
         unsafe {
             let policy = Owned::created(SecPolicyCreateSSL(1, hostname.get()))
-                .ok_or_else(|| failed("SecPolicyCreateSSL"))?;
+                .ok_or_else(|| failed(PlatformOperation::SecPolicyCreateSSL))?;
             let mut trust = NULL;
             let status = SecTrustCreateWithCertificates(certs.get(), policy.get(), &raw mut trust);
-            succeeded("SecTrustCreateWithCertificates", status)?;
-            let trust =
-                Owned::created(trust).ok_or_else(|| failed("SecTrustCreateWithCertificates"))?;
+            succeeded(PlatformOperation::SecTrustCreateWithCertificates, status)?;
+            let trust = Owned::created(trust)
+                .ok_or_else(|| failed(PlatformOperation::SecTrustCreateWithCertificates))?;
             let date = Owned::created(CFDateCreate(NULL, seconds - 978_307_200.0))
-                .ok_or_else(|| failed("CFDateCreate"))?;
+                .ok_or_else(|| failed(PlatformOperation::CFDateCreate))?;
             succeeded(
-                "SecTrustSetVerifyDate",
+                PlatformOperation::SecTrustSetVerifyDate,
                 SecTrustSetVerifyDate(trust.get(), date.get()),
             )?;
             // One response or an array of them. Which certificate each is about
@@ -401,18 +402,18 @@ impl PathVerifier for Verifier {
             if !staples.is_empty() {
                 let staples = Owned::array(&staples)?;
                 succeeded(
-                    "SecTrustSetOCSPResponse",
+                    PlatformOperation::SecTrustSetOCSPResponse,
                     SecTrustSetOCSPResponse(trust.get(), staples.get()),
                 )?;
             }
             if !anchors.is_empty() {
                 let anchors = Owned::array(&anchors)?;
                 succeeded(
-                    "SecTrustSetAnchorCertificates",
+                    PlatformOperation::SecTrustSetAnchorCertificates,
                     SecTrustSetAnchorCertificates(trust.get(), anchors.get()),
                 )?;
                 succeeded(
-                    "SecTrustSetAnchorCertificatesOnly",
+                    PlatformOperation::SecTrustSetAnchorCertificatesOnly,
                     SecTrustSetAnchorCertificatesOnly(trust.get(), 0),
                 )?;
             }

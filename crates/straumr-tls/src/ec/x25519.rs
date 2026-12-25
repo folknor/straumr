@@ -12,6 +12,7 @@
 use crate::ct::ConstantTimeEq;
 use crate::ec::curve25519::field::{Fe, mask_from_bit};
 use crate::rng::RngCore;
+use crate::x509::oid;
 use crate::zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// An X25519 Diffie-Hellman failure mode. Currently only one: the peer
@@ -73,7 +74,7 @@ fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
     let x1 = Fe::from_bytes(&ub);
 
     #[cfg(target_arch = "x86_64")]
-    let (mut x2, mut z2) = if let Some(isa) = crate::cpu::Avx512IfmaVl::get() {
+    let (mut x2, mut z2) = if let Some(isa) = crate::ec::curve25519::backend() {
         crate::ec::curve25519::ifma::ladder(isa, &k, &x1)
     } else {
         ladder(&k, &x1)
@@ -281,16 +282,12 @@ impl X25519PublicKey {
     }
 }
 
-/// RFC 8410 `id-X25519` algorithm OID (1.3.101.110), from the one OID table
-/// in [`crate::x509::oid`].
-pub(crate) const X25519_OID: &[u64] = crate::x509::oid::ID_X25519;
-
 /// PKCS#8 v1 (RFC 8410) private-key serialization: the `id-X25519` OID and the
 /// raw 32-byte scalar.
 impl X25519PrivateKey {
     /// Encodes the key as a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn to_pkcs8_der(&self) -> alloc::vec::Vec<u8> {
-        crate::der::pkcs8::encode_curve_private_key(X25519_OID, &self.scalar)
+        crate::der::pkcs8::encode_curve_private_key(oid::ID_X25519, &self.scalar)
     }
 
     /// Encodes the key as a PKCS#8 PEM document (`-----BEGIN PRIVATE KEY-----`).
@@ -309,7 +306,7 @@ impl X25519PrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, crate::der::Error> {
-        let key = Self::from_bytes(*info.curve_private_key(X25519_OID)?);
+        let key = Self::from_bytes(*info.curve_private_key(oid::ID_X25519)?);
         if info
             .public_key
             .is_some_and(|bits| bits != key.public_key().as_bytes())
@@ -433,7 +430,7 @@ mod tests {
         // PKCS#8 v2 (RFC 5958) with the OPTIONAL `[1]` publicKey present as a
         // primitive IMPLICIT BIT STRING (tag 0x81), the OpenSSL spelling.
         let version = encode_integer(&[1]);
-        let algid = encode_sequence(&oid_tlv(X25519_OID));
+        let algid = encode_sequence(&oid_tlv(oid::ID_X25519));
         let privkey = encode_octet_string(&encode_octet_string(&scalar));
         let mut pub_bitstring = alloc::vec![0u8]; // 0 unused bits
         pub_bitstring.extend_from_slice(pub_enc.as_bytes());
@@ -459,7 +456,7 @@ mod tests {
         let der = encode_sequence(
             &[
                 encode_integer(&[0]),
-                encode_sequence(&oid_tlv(X25519_OID)),
+                encode_sequence(&oid_tlv(oid::ID_X25519)),
                 privkey,
             ]
             .concat(),

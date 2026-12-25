@@ -2,6 +2,9 @@
 //! echo, Ping and Pong, the closing handshake, a policy refusal, and a
 //! keepalive idle timeout driven by the socket's read timeout.
 
+#[path = "common/masks.rs"]
+mod masks;
+
 use std::{
     net::{TcpListener, TcpStream},
     thread,
@@ -158,7 +161,7 @@ fn test_blocking_idle_timeout_through_read_timeout() {
 #[test]
 fn test_blocking_from_upgraded_large_leftover_taken_in_pieces() {
     // More leftover than one input buffer holds.
-    let mut client = Connection::client_with_seed([5; 32]);
+    let mut client = masks::client([5; 32]);
     for i in 0..200u32 {
         client.send_binary(&vec![(i % 251) as u8; 1000]).unwrap();
     }

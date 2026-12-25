@@ -1,6 +1,6 @@
 //! The client side of an HTTP/1.1 connection, without I/O.
 
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use std::collections::VecDeque;
 
 use crate::{
     CloseReason, HandOff, Headers, Limits, PeerError, Persistence, Progress, Request, ResponseHead,
@@ -145,8 +145,8 @@ pub enum ClientEvent<'a> {
 
 /// Body bytes print as their length: a body can carry credentials that no
 /// field redaction sees (a token in a JSON answer).
-impl core::fmt::Debug for ClientEvent<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for ClientEvent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Response(head) => f.debug_tuple("Response").field(head).finish(),
             Self::Informational(head) => f.debug_tuple("Informational").field(head).finish(),
@@ -577,8 +577,8 @@ impl Default for ClientConn {
     }
 }
 
-impl core::fmt::Debug for ClientConn {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for ClientConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientConn")
             .field("progress", &self.progress())
             .field("buffered", &self.buf.unread().len())
@@ -1730,9 +1730,8 @@ mod tests {
             }
             let mut conn = ClientConn::new();
             conn.send_request(&request, &mut Vec::new()).unwrap();
-            let response = alloc::format!(
-                "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\n{upgrade}\r\n"
-            );
+            let response =
+                format!("HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\n{upgrade}\r\n");
             let _taken = conn.feed(response.as_bytes());
             match conn.poll() {
                 Ok(ClientEvent::Response(r)) => {

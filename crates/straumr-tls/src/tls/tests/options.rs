@@ -2191,7 +2191,8 @@ fn a_handshake_applies_the_issuer_policy() {
     use crate::tls::{ClientAuth, IssuerPolicy};
     let ca = CaFixture::new(b"issuer-policy-ca");
     let (leaf, key) = ca.issue(b"issuer-policy", HOST, 5, &validity());
-    let private = IssuerPolicy::only_private_p256([crate::hash::sha256(&ca.ca_der)]);
+    let private =
+        IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(&ca.ca_der))]);
     let refusal = Error::from(Fault::from(Reason::P256Issuer));
     let told = Error::AlertReceived(AlertDescription::BadCertificate);
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
@@ -2220,7 +2221,7 @@ fn a_handshake_applies_the_issuer_policy() {
         // Somebody else being private helps nobody.
         for strict in [
             IssuerPolicy::refuse_p256(),
-            IssuerPolicy::only_private_p256([crate::hash::sha256(&leaf)]),
+            IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(&leaf))]),
         ] {
             for client in [
                 client(),

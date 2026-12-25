@@ -34,8 +34,7 @@
 
 mod settings;
 
-use alloc::vec::Vec;
-use core::fmt;
+use std::fmt;
 
 pub use settings::{SettingId, SettingValues, Settings, SettingsIter, settings_frame};
 

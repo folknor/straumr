@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod defaults;
 mod policy;
 use straumr_http_core::{self as h1, h2};
 mod pool;
@@ -88,6 +90,7 @@ pub struct IdlePool {
 /// a [`Request`]. Any other value is a limit, however large.
 #[derive(Clone)]
 pub struct Config {
+    /// Default: `ClientLimits::default()`.
     pub limits: crate::ClientLimits,
     /// Every time here runs on this clock, except what the system does by itself
     /// for [`Self::tcp_keepalive`]. Without one it is the driver's own, which
@@ -97,43 +100,64 @@ pub struct Config {
     /// A blocking client needs timers that advance while its thread waits.
     /// Avoid a Tokio runtime's clock here for blocking calls, since the
     /// waiting thread may be the one that has to drive that runtime.
+    /// Default: system clock.
     pub clock: Option<Arc<dyn Clock>>,
+    /// Default: HTTP/1.1.
     pub protocol: Protocol,
     /// Not zero: every request needs a connection.
+    /// Default: 10 s.
     pub connect_timeout: Duration,
+    /// Default: 120 s.
     pub head_timeout: Duration,
+    /// Default: 30 s.
     pub idle_timeout: Duration,
+    /// Default: 600 s.
     pub total_timeout: Duration,
+    /// Default: 1 s.
     pub continue_timeout: Duration,
     /// Idle time before TCP probes the peer. A time the system does not take
     /// fails the dial: Linux takes 1 to 32767 seconds. Unix ignores a fraction
     /// of a second.
+    /// Default: 60 s.
     pub tcp_keepalive: Option<Duration>,
+    /// Default: 30 s.
     pub ping_interval: Option<NonZeroDuration>,
     /// Not zero while `ping_interval` sends any pings.
+    /// Default: 10 s.
     pub ping_timeout: Duration,
     /// Idle connection retention. Set to `None` to disable reuse.
+    /// Default: 60 s, up to 8 idle connections per host.
     pub idle_pool: Option<IdlePool>,
     /// Connections to one origin that wait to be dialed, are being dialed,
     /// take requests or still have one under way. One that is only closing no
     /// longer counts. At least 1.
+    /// Default: 64 across the 256 total connections allowed by default.
     pub max_connections_per_host: usize,
     /// Where a host is dialed, whatever the port in the URL, instead of looking
     /// it up. The host as `Url::host_str` gives it: in lower case, an
     /// international name in its `xn--` form, an IPv6 address in brackets, and
     /// with a final dot only for URLs that have one. No URL has any other, so
     /// that is an invalid setting.
+    /// Default: empty.
     pub addresses: HashMap<String, SocketAddr>,
+    /// Default: direct.
     pub connector: Arc<dyn Connector>,
     /// Override address lookup for direct connections. Address pins take precedence.
+    /// Default: system resolver.
     pub resolver: Option<Arc<dyn Resolver>>,
+    /// Default: manual.
     pub redirects: Redirect,
+    /// Default: any HTTP or HTTPS origin.
     pub scheme_policy: SchemePolicy,
     /// Limit representation bytes before content decoding.
+    /// Default: 2 GiB.
     pub wire_limit: WireBytes,
+    /// Default: enabled.
     pub decode: bool,
     /// Default decoded byte ceiling, overridden by Request::decoded_limit.
+    /// Default: 2 GiB.
     pub body_limit: u64,
+    /// Default: none.
     pub user_agent: Option<HeaderValue>,
 }
 impl std::fmt::Debug for Config {
@@ -182,54 +206,73 @@ impl Config {
             .is_some_and(|interval| straumr_time::limit(interval.get()).is_some());
         // The least a response can have.
         let status = h2::hpack::HeaderField::new(b":status", b"200").size();
-        for (setting, valid) in [
-            ("limits.origins", limits.origins > 0),
-            ("limits.connections", limits.connections > 0),
-            // The shortest URL there is.
-            ("limits.url_bytes", limits.url_bytes >= "http://a/".len()),
-            ("limits.h1_read_ahead", limits.h1_read_ahead > 0),
-            (
-                "limits.h2_response_header_list_size",
-                limits.h2_response_header_list_size as usize >= status,
-            ),
-            (
-                "limits.h2_streams",
-                limits.h2_streams > 0 && u32::try_from(limits.h2_streams).is_ok(),
-            ),
-            (
-                "limits.h2_stream_window",
-                windows.contains(&limits.h2_stream_window),
-            ),
-            (
-                "limits.h2_connection_window",
-                windows.contains(&limits.h2_connection_window),
-            ),
-            (
-                "max_connections_per_host",
-                self.max_connections_per_host > 0,
-            ),
-            // Passed over without a word, the request would go wherever the
-            // name leads.
-            (
-                "addresses",
-                self.addresses.keys().all(|host| is_url_host(host)),
-            ),
-            ("connect_timeout", !self.connect_timeout.is_zero()),
-            // The one pair: together these would end a connection whose
-            // requests are doing well.
-            ("ping_timeout", !(pings && self.ping_timeout.is_zero())),
-        ] {
-            if !valid {
-                return Err(invalid(setting));
-            }
+        // Review zero semantics whenever a limit is added.
+        let crate::ClientLimits {
+            origins: _,
+            request_fields: _,
+            url_bytes: _,
+            request_field_bytes: _,
+            h1_response_head_bytes: _,
+            h1_response_fields: _,
+            interim: _,
+            h2_response_header_list_size: _,
+            h1_read_ahead: _,
+            h2_streams: _,
+            h2_stream_window: _,
+            h2_connection_window: _,
+            attempt_delay: _,
+            dns: _,
+            buffered_body: _,
+            connections: _,
+        } = limits;
+        macro_rules! limit_name {
+            ($field:ident) => {
+                concat!("limits.", stringify!($field))
+            };
         }
-        h1::Limits::new()
+        macro_rules! check {
+            (limits.$field:ident, $valid:expr) => {
+                let valid = $valid;
+                if !valid(limits.$field) {
+                    return Err(invalid(limit_name!($field)));
+                }
+            };
+            ($field:ident, $valid:expr) => {
+                let valid = $valid;
+                if !valid(&self.$field) {
+                    return Err(invalid(stringify!($field)));
+                }
+            };
+        }
+        check!(limits.origins, |n| n > 0);
+        check!(limits.connections, |n| n > 0);
+        check!(limits.url_bytes, |n| n >= "http://a/".len());
+        check!(limits.h1_read_ahead, |n| n > 0);
+        check!(limits.h2_response_header_list_size, |n| n as usize
+            >= status);
+        check!(limits.h2_streams, |n| n > 0 && u32::try_from(n).is_ok());
+        check!(limits.h2_stream_window, |n| windows.contains(&n));
+        check!(limits.h2_connection_window, |n| windows.contains(&n));
+        check!(max_connections_per_host, |n: &usize| *n > 0);
+        // Silently ignoring an invalid pin would let DNS choose the destination.
+        check!(addresses, |pins: &HashMap<String, SocketAddr>| {
+            pins.keys().all(|host| is_url_host(host))
+        });
+        check!(connect_timeout, |timeout: &Duration| !timeout.is_zero());
+        check!(ping_timeout, |timeout: &Duration| !pings
+            || !timeout.is_zero());
+        macro_rules! apply {
+            ($builder:expr, $method:ident, $field:ident) => {
+                $builder
+                    .$method(limits.$field)
+                    .map_err(|_| invalid(limit_name!($field)))
+            };
+        }
+        let head = h1::Limits::new()
             .with_max_body(h1::BodyLimit(u64::MAX))
-            .with_max_interim(limits.interim)
-            .try_with_max_header_bytes(limits.h1_response_head_bytes)
-            .map_err(|_| invalid("limits.h1_response_head_bytes"))?
-            .try_with_max_headers(limits.h1_response_fields)
-            .map_err(|_| invalid("limits.h1_response_fields"))
+            .with_max_interim(limits.interim);
+        let head = apply!(head, try_with_max_header_bytes, h1_response_head_bytes)?;
+        apply!(head, try_with_max_headers, h1_response_fields)
     }
 }
 

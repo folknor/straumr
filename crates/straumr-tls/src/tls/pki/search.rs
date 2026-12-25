@@ -1291,7 +1291,7 @@ mod tests {
         let ca = Certificate::self_signed(&rsa_test_key_b(), &name, &validity(), 2, true).unwrap();
         let mut roots = RootCertStore::new();
         roots.add_der(ca.to_der().to_vec()).unwrap();
-        roots.distrust_cert_sha256(ca.sha256_thumbprint());
+        roots.distrust_cert_sha256(crate::CertSha256(ca.sha256_thumbprint()));
         let crls = CrlStore::new();
         let policy = SignaturePolicy::modern();
         let verifier = Verifier::new(

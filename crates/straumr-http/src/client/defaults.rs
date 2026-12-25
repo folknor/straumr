@@ -1,0 +1,229 @@
+//! Every setting has its default in three places: in the code, in the rustdoc of the field,
+//! and in the table of `docs/timeouts-and-errors.md`. The code is what counts, and the
+//! other two are held to it here, in its words.
+use super::*;
+use crate::ClientLimits;
+
+/// Setting and default.
+type Row = (String, String);
+
+const DOCUMENT: &str = include_str!("../../../../docs/timeouts-and-errors.md");
+
+fn time(time: Duration) -> String {
+    if time.subsec_nanos() == 0 {
+        format!("{} s", time.as_secs())
+    } else {
+        format!("{} ms", time.as_millis())
+    }
+}
+
+fn count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.char_indices() {
+        if i != 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+fn bytes(n: u64) -> String {
+    for (bits, unit) in [(30, "GiB"), (20, "MiB"), (10, "KiB")] {
+        if n >= 1 << bits && n.trailing_zeros() >= bits {
+            return format!("{} {unit}", n >> bits);
+        }
+    }
+    format!("{} bytes", count(n))
+}
+
+/// What the code has. Every field is named, so that a new one is added here.
+fn actual() -> Vec<Row> {
+    let Config {
+        limits,
+        clock,
+        protocol,
+        connect_timeout,
+        head_timeout,
+        idle_timeout,
+        total_timeout,
+        continue_timeout,
+        tcp_keepalive,
+        ping_interval,
+        ping_timeout,
+        idle_pool,
+        max_connections_per_host,
+        addresses,
+        // Nothing tells one connector from another.
+        connector: _,
+        resolver,
+        redirects,
+        scheme_policy,
+        wire_limit,
+        decode,
+        body_limit,
+        user_agent,
+    } = Config::default();
+    let ClientLimits {
+        origins,
+        request_fields,
+        url_bytes,
+        request_field_bytes,
+        h1_response_head_bytes,
+        h1_response_fields,
+        interim,
+        h2_response_header_list_size,
+        h1_read_ahead,
+        h2_streams,
+        h2_stream_window,
+        h2_connection_window,
+        attempt_delay,
+        // The permits of a pool cannot be counted while others use it.
+        dns: _,
+        buffered_body,
+        connections,
+    } = limits;
+    assert!(clock.is_none() && resolver.is_none() && user_agent.is_none());
+    assert!(addresses.is_empty());
+    let protocol = match protocol {
+        Protocol::Http1 => "HTTP/1.1",
+        Protocol::Http2 => "HTTP/2",
+    };
+    let redirects = match redirects {
+        Redirect::Manual => "manual",
+        Redirect::SameOrigin(_) => "same origin",
+        Redirect::Follow(_) => "followed",
+    };
+    let scheme_policy = match scheme_policy {
+        SchemePolicy::Any => "any HTTP or HTTPS origin",
+        SchemePolicy::HttpsOnly => "HTTPS",
+        SchemePolicy::HttpsOrLoopback => "HTTPS or loopback",
+    };
+    let off = || "off".to_owned();
+    let idle_pool = idle_pool.map_or_else(off, |pool| {
+        format!(
+            "{}, up to {} idle connections per host",
+            time(pool.timeout.get()),
+            pool.max_per_host
+        )
+    });
+    let per_host = max_connections_per_host;
+    [
+        ("limits", "`ClientLimits::default()`".to_owned()),
+        ("clock", "system clock".to_owned()),
+        ("protocol", protocol.to_owned()),
+        ("connect_timeout", time(connect_timeout)),
+        ("head_timeout", time(head_timeout)),
+        ("idle_timeout", time(idle_timeout)),
+        ("total_timeout", time(total_timeout)),
+        ("continue_timeout", time(continue_timeout)),
+        ("tcp_keepalive", tcp_keepalive.map_or_else(off, time)),
+        (
+            "ping_interval",
+            ping_interval.map_or_else(off, |interval| time(interval.get())),
+        ),
+        ("ping_timeout", time(ping_timeout)),
+        ("idle_pool", idle_pool),
+        (
+            "max_connections_per_host",
+            format!("{per_host} across the {connections} total connections allowed by default"),
+        ),
+        ("addresses", "empty".to_owned()),
+        ("connector", "direct".to_owned()),
+        ("resolver", "system resolver".to_owned()),
+        ("redirects", redirects.to_owned()),
+        ("scheme_policy", scheme_policy.to_owned()),
+        ("wire_limit", bytes(wire_limit.0)),
+        (
+            "decode",
+            if decode { "enabled" } else { "disabled" }.to_owned(),
+        ),
+        ("body_limit", bytes(body_limit)),
+        ("user_agent", "none".to_owned()),
+        ("limits.origins", count(origins as u64)),
+        ("limits.request_fields", count(request_fields as u64)),
+        ("limits.url_bytes", bytes(url_bytes as u64)),
+        (
+            "limits.request_field_bytes",
+            bytes(request_field_bytes as u64),
+        ),
+        (
+            "limits.h1_response_head_bytes",
+            bytes(h1_response_head_bytes as u64),
+        ),
+        (
+            "limits.h1_response_fields",
+            count(h1_response_fields as u64),
+        ),
+        ("limits.interim", count(interim.into())),
+        (
+            "limits.h2_response_header_list_size",
+            bytes(h2_response_header_list_size.into()),
+        ),
+        ("limits.h1_read_ahead", bytes(h1_read_ahead as u64)),
+        ("limits.h2_streams", count(h2_streams as u64)),
+        ("limits.h2_stream_window", bytes(h2_stream_window.into())),
+        (
+            "limits.h2_connection_window",
+            bytes(h2_connection_window.into()),
+        ),
+        ("limits.attempt_delay", time(attempt_delay)),
+        (
+            "limits.dns",
+            format!("{} shared permits", crate::socket::tuning::DEFAULT_LOOKUPS),
+        ),
+        ("limits.buffered_body", bytes(buffered_body.0)),
+        (
+            "limits.connections",
+            format!("{connections} total, with {per_host} per host by default"),
+        ),
+    ]
+    .map(|(name, default)| (name.to_owned(), default))
+    .into()
+}
+
+/// The table under its heading.
+fn table() -> Vec<Row> {
+    let mut lines = DOCUMENT.lines();
+    assert!(lines.any(|line| line == "### HTTP client defaults"));
+    lines
+        .take_while(|line| !line.starts_with('#'))
+        .filter_map(|line| line.strip_prefix("| `")?.strip_suffix(" |"))
+        .map(|row| {
+            let (name, default) = row.split_once("` | ").unwrap();
+            (name.to_owned(), default.to_owned())
+        })
+        .collect()
+}
+
+/// The fields of a struct, each with what follows `Default:` in its rustdoc.
+fn rustdoc(source: &str, item: &str, prefix: &str) -> Vec<Row> {
+    let mut lines = source.lines();
+    let head = format!("pub struct {item} {{");
+    assert!(lines.any(|line| line == head));
+    let mut rows = Vec::new();
+    let mut default = None;
+    for line in lines.take_while(|line| *line != "}") {
+        let line = line.trim();
+        if let Some(text) = line.strip_prefix("/// Default: ") {
+            default = Some(text.strip_suffix('.').unwrap().to_owned());
+        } else if let Some(field) = line.strip_prefix("pub ") {
+            let (name, _) = field.split_once(':').unwrap();
+            let default = default.take();
+            let default = default.unwrap_or_else(|| panic!("{name} has no default"));
+            rows.push((format!("{prefix}{name}"), default));
+        }
+    }
+    rows
+}
+
+#[test]
+fn documented_defaults_are_those_of_the_code() {
+    let actual = actual();
+    assert_eq!(table(), actual);
+    let mut fields = rustdoc(include_str!("../client.rs"), "Config", "");
+    let limits = include_str!("../limits.rs");
+    fields.extend(rustdoc(limits, "ClientLimits", "limits."));
+    assert_eq!(fields, actual);
+}

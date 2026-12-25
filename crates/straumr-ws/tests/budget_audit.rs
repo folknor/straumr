@@ -20,8 +20,8 @@
 //! buffering and reassembly are exercised in tests/reassembly.rs.
 //!
 //! The scan is textual (the growth calls of `Vec` and `String`, `vec!`,
-//! `format!`, `to_vec`, `to_string`, `collect`) over `src/`, up to each
-//! file's test module.
+//! `format!`, `to_vec`, `to_string`, `collect`) over `src/`, skipping
+//! top-level test items and the out-of-line connection tests.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -67,10 +67,56 @@ const GROWTH: &[&str] = &[
 /// Whether `line` starts a function.
 fn starts_fn(line: &str) -> bool {
     let mut rest = line.trim_start();
-    for prefix in ["pub(crate) ", "pub(super) ", "pub ", "const ", "unsafe "] {
+    for prefix in [
+        "pub(crate) ",
+        "pub(super) ",
+        "pub ",
+        "const ",
+        "async ",
+        "unsafe ",
+    ] {
         rest = rest.strip_prefix(prefix).unwrap_or(rest);
     }
     rest.starts_with("fn ")
+}
+
+/// Top-level test items end at a semicolon or an unindented closing brace.
+/// Resume there so a helper between drivers cannot hide the next driver.
+fn production_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut test_attribute = false;
+    let mut in_test_item = false;
+    text.lines().enumerate().filter(move |&(_, line)| {
+        if in_test_item {
+            in_test_item = line != "}";
+            return false;
+        }
+        if line == "#[cfg(test)]" {
+            test_attribute = true;
+            return false;
+        }
+        if test_attribute {
+            if !line.starts_with("#[") {
+                test_attribute = false;
+                in_test_item = !line.ends_with(';') && !line.ends_with('}');
+            }
+            return false;
+        }
+        true
+    })
+}
+
+#[test]
+fn audit_resumes_after_test_items_and_resets_async_guards() {
+    let source = "#[cfg(test)]\nstruct Helper;\n#[cfg(test)]\nmod tests {\n}\npub async fn run() {";
+    assert_eq!(
+        production_lines(source).last(),
+        Some((5, "pub async fn run() {"))
+    );
+    assert!(starts_fn("    pub(crate) async unsafe fn run() {"));
+    let drivers = include_str!("../src/dial.rs");
+    for driver in ["pub(crate) mod blocking {", "pub(crate) mod tokio {"] {
+        assert!(production_lines(drivers).any(|(_, line)| line == driver));
+    }
 }
 
 /// The guard a `// budget:` note names, if the line is one.
@@ -116,10 +162,7 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
         .collect();
     for (name, text) in &texts {
         let mut guard: Option<&str> = None;
-        for (i, line) in text.lines().enumerate() {
-            if line.starts_with("#[cfg(test)]") {
-                break;
-            }
+        for (i, line) in production_lines(text) {
             if starts_fn(line) {
                 // A formatter writes to a destination supplied by its caller.
                 guard = if line.trim_start().starts_with("fn fmt(")

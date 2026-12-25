@@ -108,7 +108,9 @@ stream and any leftover bytes to `WebSocket::from_upgraded`.
 
 `Limits` bounds per-connection memory. An incoming message may have 16 MiB by
 default (`with_max_message`), in one frame or in many: the frame limit follows
-the message limit unless you set it with `with_max_frame`. A message that is
+the message limit unless you set it with `try_with_max_frame`.
+`try_with_max_frame`, `try_with_send_frame` and `try_with_input_buffer` return
+`InvalidLimit` with the requested value and inclusive bounds on error. A message that is
 still incomplete after 60 s times out (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`,
 checked around reads on the blocking driver), so raise
 `Keepalive::with_message_timeout` as well for large messages on slow

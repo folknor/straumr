@@ -264,15 +264,21 @@ pub(crate) fn pipe_stdio(command: &mut std::process::Command) {
 }
 
 /// Without a file, standard error is a pipe too.
-pub(crate) fn prepare_process(
-    command: &mut std::process::Command,
-    stderr: Option<std::fs::File>,
-) -> impl Fn(std::io::Error) -> crate::Error + use<> {
+pub(crate) fn prepare_process(command: &mut std::process::Command, stderr: Option<std::fs::File>) {
     pipe_stdio(command);
     if let Some(stderr) = stderr {
         command.stderr(stderr);
     }
-    |source| crate::Error::Spawn {
+}
+
+pub(crate) fn spawn_error(source: std::io::Error) -> crate::Error {
+    crate::Error::Spawn {
+        source: source.into(),
+    }
+}
+
+pub(crate) fn pipes_error(source: std::io::Error) -> crate::Error {
+    crate::Error::Pipes {
         source: source.into(),
     }
 }

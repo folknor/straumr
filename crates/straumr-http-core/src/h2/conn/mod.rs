@@ -86,9 +86,7 @@ mod priority;
 mod response;
 pub use response::ResponseHead;
 
-use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::vec::Vec;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind, redact::Hidden};
 use budget::{Bound, Ledger, Paid};
@@ -523,8 +521,8 @@ pub enum ResetCause {
     },
 }
 
-impl core::fmt::Display for ResetCause {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Display for ResetCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Local(error) => write!(
                 f,
@@ -541,8 +539,8 @@ impl core::fmt::Display for ResetCause {
     }
 }
 
-impl core::error::Error for ResetCause {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for ResetCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Local(error) => Some(error),
             _ => None,
@@ -686,8 +684,8 @@ pub enum Event<'a> {
 }
 
 // Every field is named, so that a new one is decided on here.
-impl core::fmt::Debug for Event<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for Event<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Request {
                 stream,
@@ -802,8 +800,8 @@ pub enum SendError {
     GoingAway,
 }
 
-impl core::fmt::Display for SendError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::UnknownStream => "no such open stream",
             Self::OutOfOrder => "message parts out of order",
@@ -818,8 +816,8 @@ impl core::fmt::Display for SendError {
     }
 }
 
-impl core::error::Error for SendError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Field(rule) => Some(rule),
             _ => None,
@@ -889,7 +887,7 @@ struct Closing {
 
 impl<S> Stream<S> {
     fn take_writable(&mut self) -> bool {
-        !self.local_ended && self.send_window > 0 && core::mem::take(&mut self.wants_write)
+        !self.local_ended && self.send_window > 0 && std::mem::take(&mut self.wants_write)
     }
 
     fn data_length(&self, request: bool) -> Option<u64> {
@@ -935,7 +933,7 @@ mod sealed {
     use super::*;
 
     pub trait Sealed: Sized {
-        type StreamState: core::fmt::Debug + Send + Sync;
+        type StreamState: std::fmt::Debug + Send + Sync;
         /// Whether nothing on the stream contradicts a peer that says it did
         /// nothing with the request. Never for a server, which has the request.
         fn untouched(state: &Self::StreamState) -> bool;
@@ -981,7 +979,7 @@ mod sealed {
 }
 
 /// Which side of a connection this is: [`Server`] or [`Client`]. Sealed.
-pub trait Role: sealed::Sealed + core::fmt::Debug + Send + Sync + 'static {
+pub trait Role: sealed::Sealed + std::fmt::Debug + Send + Sync + 'static {
     /// Whether this side opened the connection.
     const CLIENT: bool;
 }
@@ -1085,8 +1083,8 @@ pub struct Connection<R: Role> {
     now: Option<std::time::Instant>,
 }
 
-impl<R: Role> core::fmt::Debug for Connection<R> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl<R: Role> std::fmt::Debug for Connection<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection")
             .field("client", &R::CLIENT)
             .field("state", &self.state)
@@ -1235,8 +1233,8 @@ impl<R: Role> Connection<R> {
             params.push((SettingId::HEADER_TABLE_SIZE, c.header_table_size));
         }
         // Every value was checked by the setters.
-        let _settings_frame_result =
-            frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out);
+        let result = frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out);
+        debug_assert!(result.is_ok(), "{result:?}");
         self.settings_unacked += 1;
         if c.connection_window > frame::INITIAL_WINDOW_SIZE {
             self.write_frame(&Frame::WindowUpdate {
@@ -1267,11 +1265,12 @@ impl<R: Role> Connection<R> {
                 s.recv_window += delta;
             }
             // The value is within the setter's bounds.
-            let _settings_frame_result = frame::settings_frame(
+            let result = frame::settings_frame(
                 &[(SettingId::INITIAL_WINDOW_SIZE, window)],
                 frame::DEFAULT_MAX_FRAME_SIZE,
                 &mut self.out,
             );
+            debug_assert!(result.is_ok(), "{result:?}");
             self.settings_unacked += 1;
         }
         if window > self.config.connection_window {
@@ -1558,7 +1557,7 @@ impl<R: Role> Connection<R> {
     }
 
     fn apply_consume(&mut self) {
-        self.start += core::mem::take(&mut self.pending_consume);
+        self.start += std::mem::take(&mut self.pending_consume);
     }
 
     /// Ends the connection with `kind`: a `GOAWAY` goes out and every later
@@ -1653,9 +1652,9 @@ impl<R: Role> Connection<R> {
 
     fn write_frame(&mut self, f: &Frame<'_>) {
         // Every frame written here is well formed and under the peer's
-        // maximum (16,384 at least); an error would be a bug, and writing
-        // nothing is the safe outcome.
-        let _encode_result = frame::encode(f, self.peer.max_frame_size, &mut self.out);
+        // maximum (16,384 at least). Dropping a frame would desynchronize state.
+        let result = frame::encode(f, self.peer.max_frame_size, &mut self.out);
+        debug_assert!(result.is_ok(), "{result:?}");
     }
 
     /// An answer to the peer (an acknowledgment or a reset), counted
@@ -1846,7 +1845,7 @@ impl<R: Role> Connection<R> {
         }
         // The frame borrows the input while the handler changes the rest of
         // the connection; the handler never touches the input itself.
-        let input = core::mem::take(&mut self.input);
+        let input = std::mem::take(&mut self.input);
         let result = self.frame_step(&input);
         self.input = input;
         result
@@ -2294,7 +2293,7 @@ impl<R: Role> Connection<R> {
         // stay in step with the peer's.
         self.list
             .set_budget(self.config.max_header_list_size as usize);
-        let block = core::mem::take(&mut self.block);
+        let block = std::mem::take(&mut self.block);
         let decoded = self.decoder.decode(&block, &mut self.list);
         self.block = block;
         decoded.map_err(ConnErrorKind::Hpack)?;
@@ -2386,7 +2385,7 @@ impl<R: Role> Connection<R> {
             self.recv_window,
         ) && self.state != State::Closed
         {
-            let inc = core::mem::take(&mut self.unreleased);
+            let inc = std::mem::take(&mut self.unreleased);
             self.recv_window += i64::from(inc);
             self.write_window_update(StreamId::ZERO, inc);
         }
@@ -2404,7 +2403,7 @@ impl<R: Role> Connection<R> {
             && !s.peer_ended
             && self.state != State::Closed
         {
-            let inc = core::mem::take(&mut s.unreleased);
+            let inc = std::mem::take(&mut s.unreleased);
             s.recv_window += i64::from(inc);
             self.write_window_update(stream, inc);
         }
@@ -2490,7 +2489,7 @@ impl<R: Role> Connection<R> {
     /// Returns whether it ended the stream.
     fn write_section(&mut self, stream: StreamId, section: Section<'_>) -> bool {
         let end_stream = section.end_stream();
-        let mut block = core::mem::take(&mut self.outbound);
+        let mut block = std::mem::take(&mut self.outbound);
         block.clear();
         section.encode(&mut self.encoder, &mut block);
         self.write_block(stream, &block, end_stream);

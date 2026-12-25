@@ -93,7 +93,9 @@ impl Ghash {
         let (blocks, tail) = data.split_at(data.len() & !15);
         let x = match &self.0 {
             Engine::Soft(h) => blocks
-                .chunks_exact(16)
+                .as_chunks::<16>()
+                .0
+                .iter()
                 .fold(x, |x, b| soft::gf_mul(x ^ load_block(b), *h)),
             #[cfg(target_arch = "x86_64")]
             Engine::Clmul { tier, table, .. } => hw::hash_blocks(*tier, table, x, blocks),
@@ -227,7 +229,9 @@ mod tests {
                 let blocks = &data[3..3 + 16 * n];
                 let x0 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128 ^ n as u128;
                 let want = blocks
-                    .chunks_exact(16)
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
                     .fold(x0, |x, b| gf_mul(x ^ load_block(b), h));
                 let got = clmul_x86::hash_blocks(t, &table, x0, blocks);
                 assert_eq!(got, want, "{t:?} n={n}");

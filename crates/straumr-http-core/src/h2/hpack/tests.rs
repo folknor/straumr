@@ -1,6 +1,3 @@
-use alloc::vec;
-use alloc::vec::Vec;
-
 use super::rfc_vectors::{C2, C3, C4, C5, C6, Example};
 use super::*;
 
@@ -47,7 +44,7 @@ fn run_sequence(examples: &[Example], max: usize) {
 #[test]
 fn test_rfc_7541_c2_independent_examples() {
     for e in C2 {
-        run_sequence(core::slice::from_ref(e), 4096);
+        run_sequence(std::slice::from_ref(e), 4096);
     }
     // C.2.3 is never indexed, and says so.
     let mut list = HeaderList::new(4096);
@@ -321,7 +318,7 @@ fn test_header_list_wipe_and_debug() {
     Decoder::new(4096)
         .decode(b"\x10\x08password\x06secret", &mut list)
         .unwrap();
-    let shown = alloc::format!("{list:?}");
+    let shown = format!("{list:?}");
     assert!(!shown.contains("secret"), "{shown}");
     assert!(shown.contains("password"));
     list.wipe();

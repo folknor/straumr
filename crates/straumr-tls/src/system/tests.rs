@@ -421,10 +421,17 @@ fn system_filetime() {
         let Err(VerifierError::Unavailable(cause)) = decide::filetime(time) else {
             panic!("no time to check at is no fault of the certificate");
         };
-        std::error::Error::source(&cause).unwrap().to_string()
+        cause
     };
-    assert_eq!(cause(None), Error::NoVerificationTime.to_string());
-    assert!(cause(Some(&Time::utc(1969, 1, 1, 0, 0, 0))).contains("FILETIME"));
+    assert_eq!(
+        std::error::Error::source(&cause(None)).unwrap().to_string(),
+        Error::NoVerificationTime.to_string()
+    );
+    let before = cause(Some(&Time::utc(1969, 1, 1, 0, 0, 0)));
+    let before = std::error::Error::source(&before)
+        .and_then(|cause| cause.downcast_ref::<crate::PlatformError>())
+        .unwrap();
+    assert_eq!(before.operation(), super::PlatformOperation::FileTime);
 }
 
 /// The reason is the same, whoever refuses. The alert can differ, and is each
@@ -450,7 +457,7 @@ fn system_rejections_read_the_same_everywhere() {
 /// A call that failed says which, and is no refusal.
 #[test]
 fn system_failures_name_the_operation() {
-    let error = crate::PlatformError::failed("CertOpenStore", Some(5));
+    let error = crate::PlatformError::failed(super::PlatformOperation::CertOpenStore, Some(5));
     let VerifierError::Unavailable(cause) = &error else {
         panic!("{error:?}");
     };
@@ -458,7 +465,7 @@ fn system_failures_name_the_operation() {
     let cause = cause.downcast_ref::<crate::PlatformError>().unwrap();
     assert_eq!(
         (cause.operation(), cause.code()),
-        ("CertOpenStore", Some(5))
+        (super::PlatformOperation::CertOpenStore, Some(5))
     );
     // Nothing foreign in it, so `Debug` may show it.
     assert!(std::format!("{error:?}").contains("CertOpenStore"));
@@ -1042,7 +1049,7 @@ fn system_judges_the_issuers_of_the_path() {
         }))
     };
     let strict = IssuerPolicy::refuse_p256();
-    let private = |anchor: &[u8]| IssuerPolicy::only_private_p256([sha(anchor)]);
+    let private = |anchor: &[u8]| IssuerPolicy::only_private_p256([crate::CertSha256(sha(anchor))]);
     let unsent = der(root("unsent", &weak, true, usage));
 
     // The server's own certificate, trusted as itself or not, is no issuer.
@@ -1080,12 +1087,18 @@ fn system_judges_the_issuers_of_the_path() {
     let two: [&[&Vec<u8>]; 2] = [&[&leaf, &weak_root], &[&unsent]];
     assert_eq!(judge(&two, &private(&weak_root)), refused(None));
     assert_eq!(judge(&two, &private(&unsent)), refused(Some(1)));
-    let both = IssuerPolicy::only_private_p256([sha(&weak_root), sha(&unsent)]);
+    let both = IssuerPolicy::only_private_p256([
+        crate::CertSha256(sha(&weak_root)),
+        crate::CertSha256(sha(&unsent)),
+    ]);
     assert_eq!(judge(&two, &both), Ok(()));
     // Not even if it goes on with that anchor: the exemption was for the first.
     let two: [&[&Vec<u8>]; 2] = [&[&leaf, &unsent], &[&unsent, &strong_root]];
     assert_eq!(judge(&two, &private(&unsent)), refused(None));
-    let both = IssuerPolicy::only_private_p256([sha(&strong_root), sha(&unsent)]);
+    let both = IssuerPolicy::only_private_p256([
+        crate::CertSha256(sha(&strong_root)),
+        crate::CertSha256(sha(&unsent)),
+    ]);
     assert_eq!(judge(&two, &both), Ok(()));
 
     // What cannot be read could have any key, whatever the rule for P-256 says, also
@@ -1152,7 +1165,8 @@ fn system_applies_the_issuer_policy() {
     let refusal = refusal.unwrap();
     assert_eq!(refusal.reason(), &Reason::P256Issuer);
     assert_eq!(refusal.position(), Some(1));
-    let private = IssuerPolicy::only_private_p256([pki.root.sha256_thumbprint()]);
+    let private =
+        IssuerPolicy::only_private_p256([crate::CertSha256(pki.root.sha256_thumbprint())]);
     assert_eq!(ask(&private, &[&pki.root]), Ok(()));
     // Named, and still not trusted.
     let unknown = ask(&private, &[]).unwrap_err().unwrap();

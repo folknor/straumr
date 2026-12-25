@@ -110,44 +110,60 @@ impl BodyBudget {
 #[derive(Clone, Debug)]
 pub struct ClientLimits {
     /// Origins a client keeps connections for. At least 1.
+    /// Default: 256.
     pub origins: usize,
+    /// Default: 1,024.
     pub request_fields: usize,
     /// Longest request URL, without its fragment. At least 9, the length of
     /// `http://a/`.
+    /// Default: 64 KiB.
     pub url_bytes: usize,
     /// Name and value lengths plus 32 bytes per field, including defaults.
+    /// Default: 64 KiB.
     pub request_field_bytes: usize,
     /// Bytes of the field lines in one HTTP/1.1 response head and of the empty
     /// line after them. The range is that of
     /// [`Limits::try_with_max_header_bytes`](straumr_http_core::Limits::try_with_max_header_bytes).
+    /// Default: 64 KiB.
     pub h1_response_head_bytes: usize,
     /// Fields in one HTTP/1.1 response head. The range is that of
     /// [`Limits::try_with_max_headers`](straumr_http_core::Limits::try_with_max_headers).
+    /// Default: 100.
     pub h1_response_fields: usize,
     /// Maximum informational responses per request on HTTP/1.1 and HTTP/2.
+    /// Default: 16.
     pub interim: u16,
     /// Size of one HTTP/2 response head, counting 32 bytes for each field
     /// beside its name and value. At least 42, which `:status` alone takes.
+    /// Default: 64 KiB.
     pub h2_response_header_list_size: u32,
     /// Bytes of an HTTP/1.1 response body read before the caller asks for them.
     /// At least 1.
+    /// Default: 65,535 bytes.
     pub h1_read_ahead: usize,
     /// Requests at once on one HTTP/2 connection, if the peer allows as many,
     /// in 1..=2^32-1.
+    /// Default: 32.
     pub h2_streams: usize,
     /// Initial HTTP/2 receive windows, each in 65,535..=2^31-1.
+    /// Default: 65,535 bytes.
     pub h2_stream_window: u32,
+    /// Default: 8 MiB.
     pub h2_connection_window: u32,
     /// Delay between concurrent direct address attempts.
+    /// Default: 250 ms.
     pub attempt_delay: std::time::Duration,
     /// Shared OS lookup permits for direct connections.
+    /// Default: 16 shared permits.
     pub dns: crate::socket::DnsPool,
     /// Maximum bytes collected by response buffering helpers.
+    /// Default: 32 MiB.
     pub buffered_body: BufferedBytes,
     /// Maximum simultaneous connections per client. One counts from its dial
     /// until its socket is closed, also while it no longer takes requests. A
     /// request that needs the place of one that is closing waits for it. At
     /// least 1.
+    /// Default: 256 total, with 64 per host by default.
     pub connections: usize,
 }
 

@@ -572,12 +572,13 @@ impl Poller {
             } else {
                 Duration::ZERO
             };
-            if let Err(error) = self.sys.wait(keys, Some(timeout)) {
+            if let Err(error) = self.sys.wait(keys, timeout) {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWaitFailed {
                     kind: error.kind(),
                 });
-                // Nothing a retry would not see again; do not spin. Deadlines
-                // need no readiness, so they are kept meanwhile.
+                // Even a permanent wait failure must leave this worker serving
+                // deadlines and notifications for already parked connections.
+                // Back off to avoid spinning while readiness is unavailable.
                 let Some(timeout) = self.plan(true) else {
                     return;
                 };
@@ -767,10 +768,10 @@ mod sys {
         pub fn ring(&self) {
             self.bell.ring();
         }
-        pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
+        pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
             let mut events = Vec::with_capacity(1024);
-            let timeout = timeout.map(timespec);
-            match epoll::wait(&self.epoll, spare_capacity(&mut events), timeout.as_ref()) {
+            let timeout = timespec(timeout);
+            match epoll::wait(&self.epoll, spare_capacity(&mut events), Some(&timeout)) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -875,13 +876,18 @@ mod sys {
         pub fn ring(&self) {
             self.bell.ring();
         }
-        pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
+        pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
             let mut events = Vec::with_capacity(1024);
-            let timeout = timeout.map(|t| t.min(crate::time::MAX_WAIT));
             // SAFETY: as in `change`.
             #[allow(unsafe_code)]
-            let result =
-                unsafe { kqueue::kevent(&self.kqueue, &[], spare_capacity(&mut events), timeout) };
+            let result = unsafe {
+                kqueue::kevent(
+                    &self.kqueue,
+                    &[],
+                    spare_capacity(&mut events),
+                    Some(timeout),
+                )
+            };
             match result {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
@@ -965,7 +971,7 @@ mod fallback {
         pub fn ring(&self) {
             self.bell.ring();
         }
-        pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
+        pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
             let set: Vec<(u64, Watched)> = {
                 let mut set = self.set();
                 set.waiting = true;
@@ -980,7 +986,7 @@ mod fallback {
             &self,
             set: &[(u64, Watched)],
             keys: &mut Vec<u64>,
-            timeout: Option<Duration>,
+            timeout: Duration,
         ) -> io::Result<()> {
             // Those that cannot be waited for. They are left out of one more
             // poll, a short one that ends when this one would have at most.
@@ -1001,8 +1007,8 @@ mod fallback {
                     }
                     fds.push(socket.poll_fd(flags));
                 }
-                let limit = timeout.map(timespec);
-                match poll(&mut fds, limit.as_ref()) {
+                let limit = timespec(timeout);
+                match poll(&mut fds, Some(&limit)) {
                     Ok(_) | Err(rustix::io::Errno::INTR) => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -1024,8 +1030,7 @@ mod fallback {
                 }
                 drop(fds);
                 held.extend(waiting);
-                let left = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
-                timeout = Some(left.map_or(PACE, |left| left.min(PACE)));
+                timeout = timeout.saturating_sub(start.elapsed()).min(PACE);
             }
         }
     }
@@ -1092,27 +1097,24 @@ mod tests {
                 let mut keys = Vec::new();
                 // Rings and quiet sockets are not reported.
                 sys.ring();
-                sys.wait(&mut keys, Some(Duration::from_millis(20)))
-                    .unwrap();
-                sys.wait(&mut keys, Some(Duration::from_millis(20)))
-                    .unwrap();
+                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
+                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
                 assert!(keys.is_empty(), "{keys:?}");
                 client.write_all(b"x").unwrap();
                 let end = Instant::now() + Duration::from_secs(5);
                 while keys.is_empty() && Instant::now() < end {
-                    sys.wait(&mut keys, Some(Duration::from_secs(1))).unwrap();
+                    sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
                 }
                 assert_eq!(keys, [7]);
                 // Deleted, it stays quiet though its input is unread.
                 sys.delete(&socket, 7, Interest::Input);
                 keys.clear();
-                sys.wait(&mut keys, Some(Duration::from_millis(20)))
-                    .unwrap();
+                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
                 assert!(keys.is_empty(), "{keys:?}");
                 // Added again, it is reported again.
                 sys.add(&socket, 9, Interest::Input).unwrap();
                 while keys.is_empty() && Instant::now() < end {
-                    sys.wait(&mut keys, Some(Duration::from_secs(1))).unwrap();
+                    sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
                 }
                 assert_eq!(keys, [9]);
                 sys.delete(&socket, 9, Interest::Input);
@@ -1125,15 +1127,14 @@ mod tests {
                 sys.add(&socket, 10, Interest::Room).unwrap();
                 sys.ring();
                 for _ in 0..2 {
-                    sys.wait(&mut keys, Some(Duration::from_millis(20)))
-                        .unwrap();
+                    sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
                 }
                 assert!(keys.is_empty(), "{keys:?}");
                 let reading = thread::spawn(move || {
                     std::io::copy(&mut client, &mut std::io::sink()).unwrap();
                 });
                 while keys.is_empty() && Instant::now() < end {
-                    sys.wait(&mut keys, Some(Duration::from_secs(1))).unwrap();
+                    sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
                 }
                 assert_eq!(keys, [10]);
                 sys.delete(&socket, 10, Interest::Room);
@@ -1143,14 +1144,13 @@ mod tests {
                     keys.clear();
                     sys.add(&socket, 11, both).unwrap();
                     while keys.is_empty() && Instant::now() < end {
-                        sys.wait(&mut keys, Some(Duration::from_secs(1))).unwrap();
+                        sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
                     }
                     assert!(keys.contains(&11) && keys.iter().all(|key| *key == 11));
                     sys.delete(&socket, 11, both);
                 }
                 keys.clear();
-                sys.wait(&mut keys, Some(Duration::from_millis(20)))
-                    .unwrap();
+                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
                 assert!(keys.is_empty(), "{keys:?}");
                 socket.shutdown(std::net::Shutdown::Write).unwrap();
                 reading.join().unwrap();
@@ -1179,7 +1179,7 @@ mod tests {
         }
         let mut keys = Vec::new();
         while keys.is_empty() && Instant::now() < end {
-            sys.wait(&mut keys, Some(Duration::from_secs(1))).unwrap();
+            sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
         }
         assert_eq!(keys, [7]);
     }
@@ -1313,7 +1313,7 @@ mod tests {
             let start = Instant::now();
             while keys.is_empty() {
                 assert!(start.elapsed() < LIMIT);
-                poller.sys.wait(&mut keys, Some(LIMIT)).unwrap();
+                poller.sys.wait(&mut keys, LIMIT).unwrap();
             }
             // Another thread claims the task and parks again before the
             // watcher gets to this entry in its batch.
@@ -1771,10 +1771,9 @@ mod tests {
         let (mut peer, socket) = pair();
         sys.add(&socket, 7, Interest::Input).unwrap();
         // The bell has rung for that, so this wait does not last.
-        sys.wait(&mut Vec::new(), Some(Duration::from_secs(5)))
-            .unwrap();
+        sys.wait(&mut Vec::new(), Duration::from_secs(5)).unwrap();
         thread::scope(|scope| {
-            let waiting = scope.spawn(|| sys.wait(&mut Vec::new(), Some(Duration::from_secs(60))));
+            let waiting = scope.spawn(|| sys.wait(&mut Vec::new(), Duration::from_secs(60)));
             while !sys.is_waiting() {
                 assert!(!waiting.is_finished(), "nothing ended it");
                 thread::yield_now();

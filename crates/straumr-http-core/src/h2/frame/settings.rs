@@ -1,8 +1,7 @@
 //! `SETTINGS` (RFC 9113 section 6.5, RFC 8441 section 3, RFC 9218 section
 //! 2.1).
 
-use alloc::vec::Vec;
-use core::fmt;
+use std::fmt;
 
 use super::{
     DEFAULT_MAX_FRAME_SIZE, FrameHeader, FrameType, MAX_FRAME_SIZE_LIMIT, MAX_WINDOW, StreamId,

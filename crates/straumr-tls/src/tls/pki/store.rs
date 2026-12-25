@@ -217,10 +217,10 @@ impl RootCertStore {
     /// either the compressed or the uncompressed point encoding of the
     /// same key matches an entry made with either encoding. Other key
     /// types match the exact SPKI bytes, including algorithm restrictions.
-    pub fn distrust_spki_sha256(&mut self, spki_sha256: [u8; 32]) {
+    pub fn distrust_spki_sha256(&mut self, spki_sha256: crate::SpkiSha256) {
         Arc::make_mut(&mut self.distrusted)
             .spki_sha256
-            .insert(spki_sha256);
+            .insert(spki_sha256.0);
     }
 
     /// Distrusts the one certificate whose DER encoding has this SHA-256
@@ -232,10 +232,10 @@ impl RootCertStore {
     /// the same key, a cross-sign - keeps verifying through that one. Prefer
     /// [`distrust_spki_sha256`](Self::distrust_spki_sha256) when the key
     /// itself is compromised: it also catches re-issued certificates.
-    pub fn distrust_cert_sha256(&mut self, cert_sha256: [u8; 32]) {
+    pub fn distrust_cert_sha256(&mut self, cert_sha256: crate::CertSha256) {
         Arc::make_mut(&mut self.distrusted)
             .cert_sha256
-            .insert(cert_sha256);
+            .insert(cert_sha256.0);
     }
 
     /// Whether the DER certificate `cert_der` is on this store's distrust
@@ -332,8 +332,8 @@ mod tests {
             for der in [&[0x30, 0][..], &[0x30, 1]] {
                 assert!(!store.is_distrusted(der));
             }
-            store.distrust_cert_sha256([1; 32]);
-            store.distrust_spki_sha256([2; 32]);
+            store.distrust_cert_sha256(crate::CertSha256([1; 32]));
+            store.distrust_spki_sha256(crate::SpkiSha256([2; 32]));
         }
     }
 }

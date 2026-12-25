@@ -25,12 +25,12 @@ fn round_key(rk: &impl Schedule, i: usize) -> u128 {
 pub(super) fn sub_layer(s: &mut [u128], inv: bool) {
     debug_assert!(s.len() <= 2);
     let mut w = [0u64; 4];
-    for (pair, &x) in w.chunks_exact_mut(2).zip(s.iter()) {
+    for (pair, &x) in w.as_chunks_mut::<2>().0.iter_mut().zip(s.iter()) {
         pair[0] = x as u64;
         pair[1] = (x >> 64) as u64;
     }
     sub_words(&mut w, inv);
-    for (pair, x) in w.chunks_exact(2).zip(s.iter_mut()) {
+    for (pair, x) in w.as_chunks::<2>().0.iter().zip(s.iter_mut()) {
         *x = pair[0] as u128 | (pair[1] as u128) << 64;
     }
     // `sub_words` is never inlined, so this copy is in memory. What the last
@@ -144,8 +144,8 @@ pub(super) fn decrypt<S: Schedule>(rk: &S, block: &mut [u8; 16]) {
 /// Applies the software cipher to every 16-byte block of `blocks`, two at a
 /// time (one bitsliced S-box evaluation covers both), then the odd one.
 pub(super) fn crypt_blocks<S: Schedule, const INV: bool>(rk: &S, blocks: &mut [u8]) {
-    let mut pairs = blocks.chunks_exact_mut(32);
-    for pair in &mut pairs {
+    let (pairs, odd) = blocks.as_chunks_mut::<32>();
+    for pair in pairs {
         let (a, b) = pair.split_at_mut(16);
         let mut s = [
             u128::from_le_bytes((&*a).try_into().expect("16-byte block")),
@@ -162,8 +162,7 @@ pub(super) fn crypt_blocks<S: Schedule, const INV: bool>(rk: &S, blocks: &mut [u
         // CBC decryption.
         s.zeroize();
     }
-    for block in pairs.into_remainder().chunks_exact_mut(16) {
-        let b: &mut [u8; 16] = block.try_into().expect("16-byte chunk");
+    for b in odd.as_chunks_mut::<16>().0 {
         if INV {
             decrypt(rk, b);
         } else {

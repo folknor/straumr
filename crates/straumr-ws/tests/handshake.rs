@@ -3,11 +3,27 @@
 //! an HTTP layer, the facts a server needs for its policy (Origin, Host,
 //! target), refusals, and RFC 6455's own example.
 
+#[path = "common/masks.rs"]
+mod masks;
+
 use proptest::prelude::*;
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, ConfigError, HeadReader, OriginPolicy, RequestRefusal,
-    ResponseRejected, ServerHandshake, accept_key,
+    ResponseRejected, ServerHandshake, WsError, accept_key,
 };
+
+#[test]
+fn entropy_failure_is_reported_at_construction() {
+    let fail = |_: &mut [u8]| Err(WsError::RandomUnavailable);
+    assert!(matches!(
+        ClientHandshake::try_with_entropy(&fail),
+        Err(WsError::RandomUnavailable)
+    ));
+    assert!(matches!(
+        straumr_ws::Connection::try_client_with_entropy(fail),
+        Err(WsError::RandomUnavailable)
+    ));
+}
 
 #[test]
 fn configured_protocol_lists_match_wire_constraints() {
@@ -716,7 +732,7 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
 #[test]
 fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
     use straumr_http_core::{FieldSpan, Limits, Parsed, parse_request_head};
-    use straumr_ws::{Connection, Upgrade};
+    use straumr_ws::Upgrade;
 
     let mut fields = [FieldSpan::default(); 16];
     let Parsed::Complete { head, .. } =
@@ -748,7 +764,7 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
     let recovered = Upgrade::recover(Box::new(connection)).unwrap();
     assert_eq!(recovered.limits().max_message(), 8192);
     assert!(Upgrade::recover(Box::new(())).is_err());
-    assert!(Upgrade::recover(Box::new(Connection::client_with_seed([7; 32]))).is_err());
+    assert!(Upgrade::recover(Box::new(masks::client([7; 32]))).is_err());
 }
 
 #[test]

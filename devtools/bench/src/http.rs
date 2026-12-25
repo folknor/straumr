@@ -68,14 +68,12 @@ enum Wire {
 }
 
 impl Wire {
-    /// `--protocol h1|h2`, h1 when absent.
+    /// `--protocol h1|h2`.
     fn parse(args: &mut Args) -> Result<Self, Failure> {
-        Ok(
-            match choice_or(args, "protocol", &["h1", "h2"], "h1")?.as_str() {
-                "h2" => Self::H2,
-                _ => Self::H1,
-            },
-        )
+        Ok(match args.choice("protocol", &["h1", "h2"])?.as_str() {
+            "h2" => Self::H2,
+            _ => Self::H1,
+        })
     }
 
     fn name(self) -> &'static str {
@@ -90,21 +88,6 @@ impl Wire {
             Self::H1 => Protocol::Http1,
             Self::H2 => Protocol::Http2,
         }
-    }
-}
-
-/// One of `choices`, or `default` when the flag is absent.
-fn choice_or(
-    args: &mut Args,
-    name: &str,
-    choices: &[&str],
-    default: &str,
-) -> Result<String, Failure> {
-    let value = args.optional(name).unwrap_or_else(|| default.to_owned());
-    if choices.contains(&value.as_str()) {
-        Ok(value)
-    } else {
-        Err(format!("--{name} {value:?}: expected one of {choices:?}"))
     }
 }
 

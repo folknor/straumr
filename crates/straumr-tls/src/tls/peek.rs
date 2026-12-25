@@ -48,6 +48,8 @@ pub struct ClientHelloInfo {
 ///   wants no answer. A `user_canceled` at warning level is passed over, and nothing else:
 ///   the versions differ about the level of that one and about `no_renegotiation`, and
 ///   nobody knows yet which is spoken. A server for one version alone can be more lenient.
+/// - `Err(Error::Decode)` if the declared hello or the records through its
+///   last fragment exceed 64 KiB. Later records do not count.
 /// - `Err(Error::PeerFlood)` - it sent too many of those.
 /// - `Err(_)` - the bytes are not a well-formed TLS client handshake (e.g. the
 ///   first record isn't a handshake record, or the first handshake message
@@ -118,6 +120,7 @@ pub struct ClientHelloPeeker {
 
 impl ClientHelloPeeker {
     /// Inspect a growing buffer with the same outcomes as [peek_client_hello].
+    /// The 64 KiB limit includes record headers through the hello.
     /// Append to the same prefix after each incomplete result. Discard this
     /// peeker after a complete hello or an error.
     pub fn feed(&mut self, buf: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {
@@ -137,7 +140,12 @@ impl ClientHelloPeeker {
     /// zero-length handshake fragment - RFC 8446 §5.1 - or a first message
     /// that isn't a ClientHello), or if they are an alert that ends the connection.
     pub(crate) fn decode(&mut self, buf: &[u8]) -> Result<Option<ClientHello>, Error> {
+        use crate::tls::limits::MAX_HS_PEEK;
+
         loop {
+            if self.scanned > MAX_HS_PEEK {
+                return Err(Error::Decode);
+            }
             if let Some(n) = self.needed
                 && self.handshake.len() >= n
             {
@@ -149,6 +157,9 @@ impl ClientHelloPeeker {
             // encrypted yet, so no record has room for a tag.
             let rest = buf.get(self.scanned..).ok_or(Error::InappropriateState)?;
             let Some(rec) = read_record_with_max(rest, MAX_PLAINTEXT_FRAGMENT)? else {
+                if buf.len() > MAX_HS_PEEK {
+                    return Err(Error::Decode);
+                }
                 return Ok(None);
             };
             // Inside of a handshake message no other record may come (RFC 8446 §5.1).
@@ -192,6 +203,9 @@ impl ClientHelloPeeker {
                 // The record that completed the header may carry bytes of
                 // whatever follows the ClientHello; keep only the message.
                 self.handshake.truncate(needed);
+                if needed > MAX_HS_PEEK {
+                    return Err(Error::Decode);
+                }
                 self.needed = Some(needed);
             }
         }
@@ -228,6 +242,15 @@ mod tests {
             ],
         }
         .encode()
+    }
+
+    #[test]
+    fn oversized_hello_is_rejected_by_both_peekers() {
+        let wire = records(&[hs_type::CLIENT_HELLO, 0xff, 0xff, 0xff], 1);
+        assert_eq!(peek_client_hello(&wire).unwrap_err(), Error::Decode);
+        let mut peeker = ClientHelloPeeker::default();
+        assert_eq!(peeker.feed(&wire[..18]).unwrap(), None);
+        assert_eq!(peeker.feed(&wire).unwrap_err(), Error::Decode);
     }
 
     #[test]

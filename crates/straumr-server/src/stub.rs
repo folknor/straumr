@@ -280,6 +280,12 @@ struct Counts {
     first_unmatched_method: Option<crate::Method>,
 }
 
+impl Counts {
+    fn verified(&self) -> bool {
+        self.incomplete == 0 && self.unmatched == 0 && self.remaining.iter().all(|n| *n == 0)
+    }
+}
+
 /// The number of complete calls retained by the stub by default.
 pub const DEFAULT_RETAINED_CALLS: usize = 64;
 
@@ -372,8 +378,7 @@ impl Stub {
         self.calls.calls.lock().unwrap().clone()
     }
     pub fn verified(&self) -> bool {
-        let counts = self.counts.lock().unwrap();
-        counts.incomplete == 0 && counts.unmatched == 0 && counts.remaining.iter().all(|n| *n == 0)
+        self.counts.lock().unwrap().verified()
     }
 }
 impl Drop for Stub {
@@ -381,7 +386,13 @@ impl Drop for Stub {
         self.stop.shutdown();
         let worker = self.worker.take().unwrap().join();
         // Even a fixture that outlasted drain must finish before verification.
-        self.stop.wait(Duration::MAX);
+        let active = self.stop.wait(Duration::from_secs(10));
+        if active != 0 {
+            eprintln!(
+                "HTTP stub still waiting for {active} connections. Check for blocked fixture callbacks."
+            );
+            self.stop.wait(Duration::MAX);
+        }
         if !thread::panicking() {
             match worker {
                 Ok(Ok(())) => {}
@@ -390,10 +401,8 @@ impl Drop for Stub {
             }
             let counts = self.counts.lock().unwrap();
             assert!(
-                counts.incomplete == 0
-                    && counts.unmatched == 0
-                    && counts.remaining.iter().all(|n| *n == 0),
-                "HTTP stub has {} incomplete calls (first cause {:?}), {} unmatched calls (first method {:?}), and remaining calls (one-based rule, count) {:?}",
+                counts.verified(),
+                "HTTP stub has {} incomplete calls (first cause {:?}), {} unmatched calls (first method {:?}, targets omitted for privacy, inspect Stub::calls() before drop), and remaining calls (one-based rule, count) {:?}",
                 counts.incomplete,
                 counts.incomplete_cause,
                 counts.unmatched,

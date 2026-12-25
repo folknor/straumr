@@ -2,7 +2,7 @@
 #[cfg(feature = "client")]
 pub(crate) mod request;
 pub(crate) mod response;
-use alloc::{borrow::Cow, format, string::String};
+use std::borrow::Cow;
 
 /// How an outgoing message's body is supplied.
 #[derive(Clone, Debug, PartialEq, Eq)]

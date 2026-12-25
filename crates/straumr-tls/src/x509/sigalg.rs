@@ -145,9 +145,8 @@ impl SignatureAlgorithmIdentifier {
 /// pkcs-1 arc (1.2.840.113549.1.1) other than `id-RSASSA-PSS`. These are
 /// the only signature identifiers whose parameters are a `NULL`.
 fn is_pkcs1_v15_oid(oid: &[u64]) -> bool {
-    const PKCS1_ARC: &[u64] = &[1, 2, 840, 113549, 1, 1];
-    oid.len() == PKCS1_ARC.len() + 1
-        && oid[..PKCS1_ARC.len()] == *PKCS1_ARC
+    oid.len() == oid::PKCS1_ARC.len() + 1
+        && oid[..oid::PKCS1_ARC.len()] == *oid::PKCS1_ARC
         && oid != oid::ID_RSASSA_PSS
 }
 
@@ -161,11 +160,6 @@ pub(crate) fn algid_oid(der: &[u8]) -> Result<Vec<u64>, Error> {
 /// SHA-1, in RSASSA-PSS also as the mask. It does not have to be one that this crate can
 /// verify, and one that nobody here has heard of is not broken.
 pub(crate) fn uses_broken_hash(der: &[u8]) -> Result<bool, Error> {
-    const PKCS1: [u64; 6] = [1, 2, 840, 113549, 1, 1];
-    // Those of the OSI implementors' workshop, still found in old certificates.
-    const OIW: [u64; 5] = [1, 3, 14, 3, 2];
-    const DSA_WITH_SHA1: [u64; 6] = [1, 2, 840, 10040, 4, 3];
-    const ECDSA_WITH_SHA1: [u64; 6] = [1, 2, 840, 10045, 4, 1];
     let mut algid = Reader::only_sequence(der)?;
     let oid = parse_oid(algid.read_oid()?)?;
     if oid == oid::ID_RSASSA_PSS {
@@ -178,19 +172,18 @@ pub(crate) fn uses_broken_hash(der: &[u8]) -> Result<bool, Error> {
     }
     algid.finish()?;
     Ok(match oid.split_last() {
-        Some((last, arc)) if *arc == PKCS1 => matches!(last, 2..=5),
-        Some((last, arc)) if *arc == OIW => matches!(last, 2..=4 | 13 | 15 | 27 | 29),
-        _ => oid == DSA_WITH_SHA1 || oid == ECDSA_WITH_SHA1,
+        Some((last, arc)) if arc == oid::PKCS1_ARC => matches!(last, 2..=5),
+        Some((last, arc)) if arc == oid::OIW => matches!(last, 2..=4 | 13 | 15 | 27 | 29),
+        _ => oid == oid::DSA_WITH_SHA1 || oid == oid::ECDSA_WITH_SHA1,
     })
 }
 
 /// A field that is left out stands for SHA-1 (RFC 4055 §3.1).
 fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
-    const DIGESTS: [u64; 5] = [1, 2, 840, 113549, 2];
     let broken = |algid: &[u8]| -> Result<bool, Error> {
         let oid = algid_oid(algid)?;
         Ok(oid == oid::ID_SHA1
-            || matches!(oid.split_last(), Some((2 | 4 | 5, arc)) if *arc == DIGESTS))
+            || matches!(oid.split_last(), Some((2 | 4 | 5, arc)) if arc == oid::DIGESTS))
     };
     let mut field = |number| -> Result<Option<&[u8]>, Error> {
         if params.peek_tag() == Some(tag::context(number)) {

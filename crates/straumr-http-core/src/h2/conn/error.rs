@@ -1,7 +1,7 @@
 //! What the connection refuses: connection errors, requests it rejects on
 //! its own, and calls the application makes out of turn.
 
-use core::fmt;
+use std::fmt;
 
 use crate::h2::error::{ErrorCode, FrameError};
 use crate::h2::frame::{FrameType, StreamId};
@@ -106,8 +106,8 @@ impl fmt::Display for ConnError {
     }
 }
 
-impl core::error::Error for ConnError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for ConnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
             ConnErrorKind::Frame(e) => Some(e),
             ConnErrorKind::Hpack(e) => Some(e),
@@ -250,8 +250,8 @@ pub enum Rejection {
     TooManyInterim,
 }
 
-impl core::fmt::Display for Rejection {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Malformed(_) => "the peer sent a malformed message",
             Self::HeadersTooLarge => "a field section is over the size this side allows",
@@ -261,8 +261,8 @@ impl core::fmt::Display for Rejection {
     }
 }
 
-impl core::error::Error for Rejection {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for Rejection {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Malformed(rule) => Some(rule),
             _ => None,
@@ -330,8 +330,8 @@ pub enum Malformed {
     Protocol,
 }
 
-impl core::fmt::Display for Malformed {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::FieldName => "a field name is not a lowercase token",
             Self::FieldValue => "a field value has a byte or whitespace that is not allowed",
@@ -356,8 +356,8 @@ impl core::fmt::Display for Malformed {
     }
 }
 
-impl core::error::Error for Malformed {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for Malformed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Http(e) => Some(e),
             _ => None,
@@ -383,7 +383,7 @@ impl fmt::Display for PeerGoAway {
     }
 }
 
-impl core::error::Error for PeerGoAway {}
+impl std::error::Error for PeerGoAway {}
 
 /// Why this side reset an open stream for a fault of its peer.
 #[non_exhaustive]
@@ -433,8 +433,8 @@ impl fmt::Display for StreamError {
     }
 }
 
-impl core::error::Error for StreamError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for StreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Frame(error) => Some(error),
             Self::Fields(error) => Some(error),

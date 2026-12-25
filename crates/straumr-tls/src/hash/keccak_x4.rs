@@ -10,6 +10,13 @@
 )]
 use crate::cpu::{Avx2, Avx512f};
 
+/// ML-KEM can consume both widths in one call, then finish scalar.
+/// Probe both independently so an eight-way batch can have a four-way tail.
+/// The bench report asks here as well, so it names what the sampling takes.
+pub(crate) fn kernels() -> (Option<Avx512f>, Option<Avx2>) {
+    (Avx512f::get(), Avx2::get())
+}
+
 /// Streams processed in parallel (AVX2 64-bit lane count).
 pub(crate) const LANES: usize = 4;
 
@@ -370,8 +377,8 @@ impl<K: Permute<L>, const L: usize> KeccakXn<K, L> {
             block[..msg.len()].copy_from_slice(msg);
             block[msg.len()] ^= pad;
             block[rate - 1] ^= 0x80;
-            for (i, chunk) in block[..rate].chunks_exact(8).enumerate() {
-                me.state[L * i + l] = u64::from_le_bytes(chunk.try_into().unwrap());
+            for (i, chunk) in block[..rate].as_chunks::<8>().0.iter().enumerate() {
+                me.state[L * i + l] = u64::from_le_bytes(*chunk);
             }
         }
         crate::zeroize::Zeroize::zeroize(&mut block[..]);
@@ -391,8 +398,13 @@ impl<K: Permute<L>, const L: usize> KeccakXn<K, L> {
             self.permute();
         }
         for (l, lane_out) in out.iter_mut().enumerate() {
-            for (i, chunk) in lane_out[..self.rate].chunks_exact_mut(8).enumerate() {
-                chunk.copy_from_slice(&self.state[L * i + l].to_le_bytes());
+            for (i, chunk) in lane_out[..self.rate]
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                *chunk = self.state[L * i + l].to_le_bytes();
             }
         }
     }

@@ -138,6 +138,49 @@ streams, `blocking::accept_until` and `blocking::connect_until` take an opening
 top of `idle_timeout`. Calling it again replaces the previous deadline; passing
 `Duration::MAX` removes it.
 
+### HTTP client defaults
+
+| Setting | Default |
+| --- | --- |
+| `limits` | `ClientLimits::default()` |
+| `clock` | system clock |
+| `protocol` | HTTP/1.1 |
+| `connect_timeout` | 10 s |
+| `head_timeout` | 120 s |
+| `idle_timeout` | 30 s |
+| `total_timeout` | 600 s |
+| `continue_timeout` | 1 s |
+| `tcp_keepalive` | 60 s |
+| `ping_interval` | 30 s |
+| `ping_timeout` | 10 s |
+| `idle_pool` | 60 s, up to 8 idle connections per host |
+| `max_connections_per_host` | 64 across the 256 total connections allowed by default |
+| `addresses` | empty |
+| `connector` | direct |
+| `resolver` | system resolver |
+| `redirects` | manual |
+| `scheme_policy` | any HTTP or HTTPS origin |
+| `wire_limit` | 2 GiB |
+| `decode` | enabled |
+| `body_limit` | 2 GiB |
+| `user_agent` | none |
+| `limits.origins` | 256 |
+| `limits.request_fields` | 1,024 |
+| `limits.url_bytes` | 64 KiB |
+| `limits.request_field_bytes` | 64 KiB |
+| `limits.h1_response_head_bytes` | 64 KiB |
+| `limits.h1_response_fields` | 100 |
+| `limits.interim` | 16 |
+| `limits.h2_response_header_list_size` | 64 KiB |
+| `limits.h1_read_ahead` | 65,535 bytes |
+| `limits.h2_streams` | 32 |
+| `limits.h2_stream_window` | 65,535 bytes |
+| `limits.h2_connection_window` | 8 MiB |
+| `limits.attempt_delay` | 250 ms |
+| `limits.dns` | 16 shared permits |
+| `limits.buffered_body` | 32 MiB |
+| `limits.connections` | 256 total, with 64 per host by default |
+
 ## Deadlines and clocks
 
 `straumr-time` provides the shared time types:

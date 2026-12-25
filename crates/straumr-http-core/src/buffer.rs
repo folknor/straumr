@@ -24,8 +24,7 @@
 //!   ([`Limits::buffer_capacity`](crate::Limits::buffer_capacity)).
 //! - Growth doubles.
 
-use alloc::vec::Vec;
-use core::ops::Range;
+use std::ops::Range;
 
 /// Smallest allocation, so tiny connections do not reallocate repeatedly.
 const MIN_ALLOC: usize = 4096;
@@ -66,7 +65,7 @@ impl Drop for Buffer {
 /// passed to `black_box` afterwards, so the stores cannot be removed as dead.
 pub(crate) fn zero(bytes: &mut [u8]) {
     bytes.fill(0);
-    let _ = core::hint::black_box(bytes);
+    let _ = std::hint::black_box(bytes);
 }
 
 impl Buffer {
@@ -109,7 +108,7 @@ impl Buffer {
         self.pos = 0;
         self.pin = None;
         self.awaiting = false;
-        core::mem::take(&mut self.data)
+        std::mem::take(&mut self.data)
     }
 
     /// Back to the initial state for a new peer, keeping the allocation
@@ -379,7 +378,7 @@ mod tests {
     #[test]
     fn test_buffer_never_exceeds_cap() {
         let mut b = Buffer::new(10_000);
-        let big = alloc::vec![7u8; 50_000];
+        let big = vec![7u8; 50_000];
         assert_eq!(b.feed(&big), 10_000);
         assert!(b.spare().is_empty());
         assert_eq!(b.unread().len(), 10_000);
@@ -393,7 +392,7 @@ mod tests {
         b.pin_at_pos();
         b.consume(4);
         b.extend_pin_to_pos();
-        let fill = alloc::vec![1u8; 8188];
+        let fill = vec![1u8; 8188];
         assert_eq!(b.feed(&fill), 8188);
         b.consume(8188);
         // Full: the next spare() must compact everything but the pin.

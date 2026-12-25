@@ -165,7 +165,7 @@ pub(super) fn judge_server(
     };
     admit(&key)?;
     run_certificate_verifier(
-        &common.client_verifier,
+        &common.peer_verifier,
         &crate::tls::PeerCertificates {
             chain,
             server_name: name,
@@ -198,7 +198,7 @@ pub(super) fn judge_client(
     };
     let key = verify_client(&trust, chain.as_slice(), &now)?;
     run_certificate_verifier(
-        &common.certificate_verifier,
+        &common.peer_verifier,
         &crate::tls::PeerCertificates {
             chain,
             server_name: None,

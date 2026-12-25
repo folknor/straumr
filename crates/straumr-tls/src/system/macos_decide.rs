@@ -1,5 +1,5 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
-use super::{Extra, PlatformError};
+use super::{Extra, PlatformError, PlatformOperation};
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use crate::x509::Time;
 use alloc::vec::Vec;
@@ -141,7 +141,7 @@ pub(super) fn verdict(
     };
     if let Some(code) = code.filter(|code| OPERATIONAL.contains(code)) {
         return Err(PlatformError::failed(
-            "SecTrustEvaluateWithError",
+            PlatformOperation::SecTrustEvaluateWithError,
             i64::try_from(code).ok(),
         ));
     }
@@ -406,7 +406,7 @@ mod tests {
             || panic!("third evaluation"),
         );
         assert_eq!(said, refused(-67843));
-        let failed = PlatformError::failed("CFStringCreateWithBytes", None);
+        let failed = PlatformError::failed(PlatformOperation::CFStringCreateWithBytes, None);
         assert_eq!(ask(name, true, Err(failed.clone())), Err(failed));
         for code in [None, Some(-67818), Some(-67843)] {
             let first = Not(code);

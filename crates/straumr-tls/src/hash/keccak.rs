@@ -163,8 +163,8 @@ impl Keccak {
     /// a whole number of lanes.
     #[inline]
     fn absorb_block(state: &mut [u64; 25], block: &[u8]) {
-        for (lane, chunk) in state.iter_mut().zip(block.chunks_exact(8)) {
-            *lane ^= u64::from_le_bytes(chunk.try_into().unwrap());
+        for (lane, chunk) in state.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane ^= u64::from_le_bytes(*chunk);
         }
         keccak_p(state);
     }

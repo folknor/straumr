@@ -5,8 +5,8 @@
 //! request can be built in one chained expression; the problem surfaces as
 //! an error when the connection writes it.
 
-use alloc::{borrow::Cow, string::String, vec::Vec};
-use core::fmt;
+use std::borrow::Cow;
+use std::fmt;
 
 use super::{OutBody, body_debug};
 use crate::{

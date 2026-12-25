@@ -731,19 +731,6 @@ Move: one event `ProcessStopFailed { owner, kind }` for both.
 Enforce: nothing mechanical that is worth it. `Child::kill` in `disallowed_methods` for both
 crates would at least make each site give a reason.
 
-## EDGE-052 - The rule that binds a checkpoint to a path is there twice
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`UploadCheckpoint::bind` is a method over private fields. `bind_checkpoint` for downloads is a
-free function in `client.rs` over public ones. A caller can build a `DownloadCheckpoint`
-with an offset and no path, or change `offset` and leave `size`, and gets
-`CheckpointMismatch` or worse a comparison with nothing. `resume(path, offset, created)`
-exists for one and not for the other.
-
-Move: private fields, accessors and `resume` for both.
-Enforce: the privacy.
-
 ## EDGE-053 - The SFTP client reaches for the environment and the working directory
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -842,28 +829,6 @@ Move: nothing can be done for the process, so tell: an event with the count when
 process has not ended some seconds after its kill.
 Enforce: nothing beyond a test of the event.
 
-## EDGE-059 - One SFTP failure can be a log line of hundreds of kilobytes
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`Display` puts foreign text on one line and escapes it, which is right, and never cuts it:
-
-- `Error::Connect`, `HostKey`, `Authentication`, `TimedOut`, `Closed`: the tail of standard
-  error, up to `STDERR_TAIL`, 16 KiB, and each control character grows to several;
-- `Error::Status`: the server's message, up to `MAX_PACKET`, 256 KiB;
-- `Error::UnsafeName`: a name of the same size;
-- `Error::Unsettled`: up to 1024 changes and 1024 uploads, each with its paths.
-
-The third and second are the server's to choose. That the text goes into somebody's log is
-the purpose of the escaping, by the rustdoc of `ForeignText`. The rule is known: what is
-not SFTP is quoted with at most `QUOTED_TEXT`, 120 bytes. It holds at that one site.
-
-Move: `Line` cuts what it prints and says how much was left out, best in the middle, so
-that both ends of ssh's text stay. `Unsettled` names a few and counts the rest.
-`as_bytes()` and the fields have everything.
-Enforce: `ForeignText` is the only way such text gets printed already, so one test on it.
-For `Unsettled` a test with a thousand.
-
 ## EDGE-060 - The moments that matter in an SFTP session have no event
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -916,20 +881,6 @@ Move: an event with the reason, and a shorter default. A minute is the idle limi
 is about a transfer, copied to a moment where nothing is left to transfer.
 Enforce: EDGE-060.
 
-## EDGE-063 - `Error::Spawn` is used after the process has started
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`prepare_process` returns one closure for every failure up to the session. It also wraps a
-failed `io::pipe` for the wake, `fcntl` on the child's ends, `from_std` of Tokio, and "the pipes
-are missing". The rustdoc says so, and `Display` says "cannot start the SFTP process" for all of
-them. Rule 1 of the error model is that a variant names one event. Out of descriptors and
-"no such program" need different answers, and `NotFound` cannot be told apart from the kind
-alone by whoever does not know the list.
-
-Move: `Error::Pipes { source }` for all after the start.
-Enforce: a function for each instead of the closure.
-
 ## EDGE-064 - The end of the connection is an error with an empty payload, made at thirteen places
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -958,18 +909,6 @@ Enforce: that is the enforcement. The panics go.
 
 While there: each of these functions is documented as "Queue the ... operation". They make a
 `Call`. `Session::request` queues it.
-
-## EDGE-067 - `validate` builds a command with a timeout that nobody wants
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`SshConfig::validate` calls `command(SessionTimeout::new(1 s)?)` to get at the rest and
-overwrites the second later. If the second survived somewhere, connects would fail after one.
-`ValidatedSshConfig` is a `SshCommand` with a field that must not be read.
-
-Move: the template is a struct without the timeout, `SshCommand` is that and a timeout, and
-`command` is `validate` and a timeout, which is EDGE-040 again.
-Enforce: the missing field.
 
 ## EDGE-069 - That at most one change waits is a convention
 
@@ -1000,3 +939,18 @@ Three of these are worth doing as one change each:
 3. **A `clippy.toml` for the crate**, as straumr-proxy has one, with `std::env`,
    `File::open`, `thread::sleep`, `tokio::time::sleep` and `Instant::now`. The `workspace`
    script already compares the family's list with that of a crate that has its own.
+
+## EDGE-071 - SFTP errors shorten the caller's own paths, by a limit made for something else
+
+*Paths relative to `crates/straumr-sftp/src/`.*
+
+`Line` in `text.rs` prints at most 120 bytes of a text and leaves out the middle. The number is that of
+`QUOTED_TEXT`, chosen for quoting a server that does not speak SFTP. It is right that output of `ssh`, messages of
+the server and names that it sent are cut, since the other side chooses their length. Paths go through the same code,
+and real ones are often longer than that. The middle can be what tells two files apart, so a log line may no longer
+say which file it was. The error value still has the whole path.
+
+`Line` also cuts at a byte, so a character of several bytes at the cut prints as U+FFFD though the text was valid.
+
+Move: print a path that the caller gave whole, still on one line and escaped. Keep the cut for what the other side
+sent, at a character boundary where there is one. Enforce: a type for each of the two, and a test with a long path.

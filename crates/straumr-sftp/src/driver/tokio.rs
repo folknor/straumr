@@ -484,12 +484,12 @@ impl Sftp {
         login: Option<Login>,
     ) -> Result<Self> {
         let collects = stderr.is_none();
-        let spawn_error = crate::process::prepare_process(&mut command, stderr);
+        crate::process::prepare_process(&mut command, stderr);
         #[cfg(windows)]
         let stderr = if collects {
             // Tokio's Windows process stderr uses a blocking thread. Own
             // the parent pipe directly so the reader can be cancelled.
-            let (reader, writer) = std::io::pipe().map_err(&spawn_error)?;
+            let (reader, writer) = std::io::pipe().map_err(crate::process::pipes_error)?;
             command.stderr(writer);
             Some(stderr::Polled::new(crate::windows_pipe::ProcessStderr(
                 std::fs::File::from(std::os::windows::io::OwnedHandle::from(reader)),
@@ -498,22 +498,26 @@ impl Sftp {
             None
         };
         // From here `child` owns the process: an error or a panic below kills it.
-        let (child, stdio) = child::Child::spawn(command).map_err(&spawn_error)?;
+        let (child, stdio) = child::Child::spawn(command).map_err(crate::process::spawn_error)?;
         #[cfg(test)]
         child::faults::started();
         let (Some(stdin), Some(stdout)) = (stdio.stdin, stdio.stdout) else {
-            return Err(spawn_error(io::Error::other("the pipes are missing")));
+            return Err(crate::process::pipes_error(io::Error::other(
+                "the pipes are missing",
+            )));
         };
-        let stdin = ChildStdin::from_std(stdin).map_err(&spawn_error)?;
-        let stdout = ChildStdout::from_std(stdout).map_err(&spawn_error)?;
+        let stdin = ChildStdin::from_std(stdin).map_err(crate::process::pipes_error)?;
+        let stdout = ChildStdout::from_std(stdout).map_err(crate::process::pipes_error)?;
         #[cfg(not(windows))]
         let stderr = stdio
             .stderr
             .map(::tokio::process::ChildStderr::from_std)
             .transpose()
-            .map_err(&spawn_error)?;
+            .map_err(crate::process::pipes_error)?;
         if collects != stderr.is_some() {
-            return Err(spawn_error(io::Error::other("the stderr pipe is missing")));
+            return Err(crate::process::pipes_error(io::Error::other(
+                "the stderr pipe is missing",
+            )));
         }
         let mut state = ProcessFailure::new(collects, login);
         state.started(Some(child.id()));

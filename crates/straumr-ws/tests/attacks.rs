@@ -212,7 +212,7 @@ fn test_attack_pong_flood_output_stays_empty() {
 
 #[test]
 fn test_attack_close_reason_control_characters_delivered_verbatim() {
-    let mut conn = Connection::client_with_seed([9; 32]);
+    let mut conn = common::masks::client([9; 32]);
     let mut payload = 1000u16.to_be_bytes().to_vec();
     payload.extend_from_slice("bye\n\u{1b}[31mred".as_bytes());
     let _feed_result = conn.feed(&server_frame(0x8, true, &payload));
@@ -347,12 +347,12 @@ fn test_attack_masking_keys_unpredictable_across_connections() {
     };
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..1000 {
-        let mut conn = Connection::client();
+        let mut conn = Connection::try_client().unwrap();
         let _ = seen.insert(key(&mut conn));
     }
     assert!(seen.len() > 990, "{} distinct first keys", seen.len());
-    // No seed or key material in Debug.
-    let conn = Connection::client();
+    // Debug hides the masking batch.
+    let conn = Connection::try_client().unwrap();
     let text = format!("{conn:?}");
     assert!(!text.contains("seed") && !text.contains("pool"), "{text}");
 }
@@ -361,7 +361,7 @@ fn test_attack_masking_keys_unpredictable_across_connections() {
 
 #[test]
 fn test_attack_masked_server_frame_fails_1002() {
-    let mut conn = Connection::client_with_seed([1; 32]);
+    let mut conn = common::masks::client([1; 32]);
     let _feed_result = conn.feed(&client_frame(0x1, true, b"x"));
     assert_eq!(conn.poll().unwrap_err(), WsError::MaskedFrame);
 }
@@ -468,7 +468,7 @@ fn test_attack_compressed_frame_fails_1002_from_its_header() {
     ]
     .concat();
     for opcode in [0x1, 0x2] {
-        for mut conn in [Connection::server(), Connection::client_with_seed([3; 32])] {
+        for mut conn in [Connection::server(), common::masks::client([3; 32])] {
             let masked = conn.role() == straumr_ws::Role::Server;
             let wire = common::raw(0x80 | 0x40 | opcode, masked, &bomb);
             // The header alone is enough: no payload is read or kept.
@@ -518,10 +518,12 @@ fn test_attack_invalid_utf8_fails_1007() {
 fn test_attack_extreme_arguments_never_panic() {
     let mut conn = Connection::server().with_limits(
         Limits::new()
-            .with_max_frame(u64::MAX)
+            .try_with_max_frame(u64::MAX)
+            .unwrap()
             .with_max_message(u64::MAX)
             .with_max_output(0)
-            .with_input_buffer(usize::MAX)
+            .try_with_input_buffer(Limits::MAX_INPUT_BUFFER)
+            .unwrap()
             .with_retain(usize::MAX),
     );
     conn.commit(usize::MAX);

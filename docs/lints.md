@@ -174,6 +174,9 @@ In `brokkr.toml`, all text-only and fast:
   the marker `// measured: per-block wipe` and its reason.
 - `tls-codepoint-owner`: the TLS engines take an extension, suite, group or signature
   scheme by its name in the codec's tables, never by its number.
+- `tls-oid-owner`: an object identifier is declared and encoded by its name in
+  `x509::oid`. The rule knows the ways in which `straumr-tls` writes one down and no other
+  array of numbers. Tests write the arcs out, since they check the table too.
 - `http2-preface-owner` and `http-continue-owner`: the HTTP/2 preface and the
   `100-continue` expectation are spelled in `straumr-http-core` alone.
 - `http1-line-owner`: in `straumr-http-core` a request line and a field line are put

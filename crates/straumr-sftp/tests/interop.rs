@@ -410,7 +410,7 @@ fn transfers_resume_after_the_server_is_killed() {
         "{error}"
     );
     assert!(!sftp.is_usable());
-    assert!(down.offset >= 5_000_000 && down.offset < 20_000_000);
+    assert!(down.offset() >= 5_000_000 && down.offset() < 20_000_000);
 
     let (mut sftp, pid) = start();
     let size = sftp
@@ -480,12 +480,12 @@ fn a_download_does_not_resume_onto_another_version() {
     let path = dir.remote("f");
     fs::write(dir.path("f"), pattern(1000)).unwrap();
     let mut sftp = connect();
-    let mut checkpoint = DownloadCheckpoint {
-        path: Some(path.clone()),
-        offset: 500,
-        size: Some(999),
-        mtime: sftp.stat(&path).unwrap().mtime(),
-    };
+    let mut checkpoint = DownloadCheckpoint::resume(
+        path.clone(),
+        500,
+        Some(999),
+        sftp.stat(&path).unwrap().mtime(),
+    );
     let options = DownloadOptions::default();
     let error = sftp
         .download_with(&path, io::sink(), &options, &mut checkpoint)
@@ -497,7 +497,7 @@ fn a_download_does_not_resume_onto_another_version() {
         ),
         "{error}"
     );
-    assert_eq!(checkpoint.offset, 0);
+    assert_eq!(checkpoint.offset(), 0);
 }
 
 #[test]
@@ -511,11 +511,7 @@ fn a_refused_download_leaves_the_local_file_alone() {
     let mut fresh = DownloadCheckpoint::default();
     sftp.download_file(dir.remote("none"), &local, &options, &mut fresh)
         .unwrap_err();
-    let mut other = DownloadCheckpoint {
-        path: Some(common::remote("/other")),
-        offset: 2,
-        ..DownloadCheckpoint::default()
-    };
+    let mut other = DownloadCheckpoint::resume(common::remote("/other"), 2, None, None);
     sftp.download_file(dir.remote("remote"), &local, &options, &mut other)
         .unwrap_err();
     assert_eq!(fs::read(&local).unwrap(), b"precious");

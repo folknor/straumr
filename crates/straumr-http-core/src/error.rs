@@ -1,5 +1,5 @@
 //! HTTP/1 errors, separated by the direction of the operation.
-use core::fmt;
+use std::fmt;
 
 /// A failure parsing peer input. Close the connection after a parse
 /// failure. A server can first send one [`crate::Response::from_error`].
@@ -215,7 +215,7 @@ impl fmt::Display for PeerError {
         f.write_str(self.message())
     }
 }
-impl core::error::Error for PeerError {}
+impl std::error::Error for PeerError {}
 
 /// A rejected local operation or invalid outgoing message.
 #[non_exhaustive]
@@ -398,7 +398,7 @@ impl fmt::Display for UsageError {
         })
     }
 }
-impl core::error::Error for UsageError {}
+impl std::error::Error for UsageError {}
 
 impl From<UsageError> for std::io::Error {
     fn from(error: UsageError) -> Self {
@@ -537,7 +537,7 @@ mod tests {
     #[test]
     fn display_and_io_source() {
         use std::io::ErrorKind;
-        fn check<E: Copy + Eq + core::error::Error + 'static + Into<std::io::Error>>(
+        fn check<E: Copy + Eq + std::error::Error + 'static + Into<std::io::Error>>(
             e: E,
             kind: ErrorKind,
         ) {

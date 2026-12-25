@@ -166,7 +166,7 @@ impl Connection {
         }
         let engines = &config.engines;
         let name = config.server_name.clone();
-        let blocks = engines.common.client_verifier.as_ref();
+        let blocks = engines.common.peer_verifier.as_ref();
         let engine: Box<dyn SessionEngine> = match engines.plan.versions {
             // When the configuration can do TLS 1.2 and 1.3, the client speaks first and so must offer
             // both versions in one ClientHello and pick the engine from the
@@ -206,7 +206,7 @@ impl Connection {
         let engines = &config.engines;
         let rng = ConfigRng::new(&engines.rng);
         // A client is only judged if it is asked for a certificate.
-        let verifier = engines.common.certificate_verifier.as_ref();
+        let verifier = engines.common.peer_verifier.as_ref();
         let verifier = verifier.filter(|_| engines.common.client_auth.is_some());
         // When the server serves both versions, the engine cannot be
         // chosen from config alone - a 1.2-only client offers no

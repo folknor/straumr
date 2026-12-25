@@ -1,6 +1,6 @@
 """Runs the fuzz targets, one process at a time: run_all.py [SECONDS] [SEED] [TARGET...]
 
-SECONDS is for each target: 10 by default, 120 at most. The fixed executable is
+SECONDS is for each target: 10 by default. The fixed executable is
 `straumr-ws-fuzz`, which lists its registered targets with `--list`. Each run
 uses `brokkr run`, so it waits for the brokkr lock, holds it while it
 fuzzes, and lets others in before the next.

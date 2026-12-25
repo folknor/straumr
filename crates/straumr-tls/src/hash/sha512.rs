@@ -127,10 +127,6 @@ impl Compress<128> for Sha512Compression {
 
     const LENGTH_BYTES: usize = 16;
 
-    fn block(state: &mut Self::State, block: &[u8; 128]) {
-        compress512(state, block);
-    }
-
     fn blocks(state: &mut Self::State, data: &[u8]) {
         compress512_blocks(state, data);
     }
@@ -142,20 +138,7 @@ impl Compress<128> for Sha512Compression {
     }
 }
 
-/// `u64` right-rotation as an explicit shift-or rather than
-/// [`u64::rotate_right`]. In debug builds `rotate_right` lowers to a real
-/// (non-inlined) `core::intrinsics::rotate_right` call; the shift-or inlines,
-/// and release codegen is identical (a `ror`, or BMI2 `rorx` inside the
-/// `bmi2`-enabled x86_64 kernel). (See the SHA-256 `rotr` for the profile.)
-// Intentionally NOT `x.rotate_right(n)` - see the SHA-256 `rotr`.
-#[inline(always)]
-#[allow(
-    clippy::manual_rotate,
-    reason = "inline the shift pair in debug builds"
-)]
-const fn rotr(x: u64, n: u32) -> u64 {
-    (x >> n) | (x << (64 - n))
-}
+super::rounds::define_rotr!(u64);
 
 /// One SHA-512 round on named state variables, with `$wk = K[t] + W[t]`
 /// already summed. Instead of shifting all eight words, the caller rotates the
@@ -198,15 +181,6 @@ macro_rules! round_x86 {
             .wrapping_add($a & ($b ^ $c))
             .wrapping_add(rotr($a, 28) ^ rotr($a, 34) ^ rotr($a, 39));
     };
-}
-
-/// SHA-512 compression function: folds a 128-byte block into the state.
-///
-/// Dispatches like [`compress512_blocks`]; every backend produces identical
-/// state and is constant-time.
-#[inline]
-pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
-    compress512_blocks(h, block);
 }
 
 /// SHA-512 compression of `data`, a whole number of 128-byte blocks.
@@ -293,9 +267,9 @@ pub(super) fn bench_kernel(blocks: usize) -> &'static str {
 pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8]) {
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     let mut w = [0u64; 16];
-    for block in data.chunks_exact(128) {
-        for (word, chunk) in w.iter_mut().zip(block.chunks_exact(8)) {
-            *word = u64::from_be_bytes(chunk.try_into().unwrap());
+    for block in data.as_chunks::<128>().0 {
+        for (word, chunk) in w.iter_mut().zip(block.as_chunks::<8>().0) {
+            *word = u64::from_be_bytes(*chunk);
         }
         let (a0, b0, c0, d0, e0, f0, g0, h0) = (a, b, c, d, e, f, g, h);
 
@@ -860,7 +834,7 @@ mod tests {
             buf.push(0);
         }
         buf.extend_from_slice(&bitlen.to_be_bytes());
-        for chunk in buf.chunks_exact(128) {
+        for chunk in buf.as_chunks::<128>().0 {
             compress512_soft_blocks(&mut h, chunk);
         }
         let mut out = alloc::vec::Vec::new();

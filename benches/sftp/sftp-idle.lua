@@ -12,7 +12,7 @@
 -- live_sessions must equal sessions, and stderr_threads is how many
 -- sftp-process workers the window held.
 --
--- --case stop-to-join starts each server through sh, leaving a sleep that
+-- --case stop-to-join starts each server through sh, leaving a helper that
 -- holds the stderr pipe open for --hold seconds, as a ProxyCommand
 -- grandchild can. The window closes every session and waits for the
 -- workers to go. Read close_ms (the closes) and workers_gone_ms (until no
@@ -46,14 +46,9 @@ function preflight(params)
         end
     end
     if params.case == "stop-to-join" then
-        -- The holder runs as sh -c '(exec sleep N) & ...', and teardown
-        -- ends it with the kill program.
-        local probes = { { "sh", "-c", "exit 0" }, { "sleep", "0", "0" }, { "kill", "-l", "9" } }
-        for _, probe in ipairs(probes) do
-            local p = binary_with({ program = probe[1], deadline = 10 }, probe[2], probe[3])
-            if p.start_error then
-                fail("stop-to-join needs " .. probe[1] .. " on PATH: " .. p.start_error)
-            end
+        local p = binary_with({ program = "sh", deadline = 10 }, "-c", "exit 0")
+        if p.start_error then
+            fail("stop-to-join needs sh on PATH: " .. p.start_error)
         end
     end
 end

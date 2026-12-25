@@ -5,7 +5,7 @@
 #![allow(unsafe_code)]
 
 use super::{
-    Extra, PlatformError,
+    Extra, PlatformError, PlatformOperation,
     decide::{self, Allowed, Answer, Report, code, trust},
     staples,
 };
@@ -55,12 +55,12 @@ const _: () = {
 };
 
 /// A call that should not fail did. Not a statement about the certificate.
-fn failed(operation: &'static str) -> VerifierError {
+fn failed(operation: PlatformOperation) -> VerifierError {
     PlatformError::failed(operation, None)
 }
 
 /// The same, with the reason Windows left behind. Ask before the next call.
-fn last_error(operation: &'static str) -> VerifierError {
+fn last_error(operation: PlatformOperation) -> VerifierError {
     // SAFETY: reads a thread-local value.
     let code = unsafe { error::GetLastError() };
     PlatformError::failed(operation, Some(code.into()))
@@ -127,7 +127,7 @@ pub(super) fn check(
         // Lets the path reach this root. It does not make it trusted.
         store
             .add(&extra.der)?
-            .ok_or_else(|| failed("CertAddEncodedCertificateToStore for an extra root"))?;
+            .ok_or_else(|| failed(PlatformOperation::CertAddEncodedCertificateToStoreExtraRoot))?;
     }
     let path = Path::build(&store, &leaf, &at)?;
     let report = path.report(path.policy(&mut name, Allowed::default())?)?;
@@ -157,7 +157,7 @@ fn size_u32<T>() -> u32 {
 fn length(data: &[u8]) -> Result<u32, VerifierError> {
     data.len()
         .try_into()
-        .map_err(|_| failed("a length as a DWORD"))
+        .map_err(|_| failed(PlatformOperation::Length))
 }
 
 /// A certificate store in memory.
@@ -178,12 +178,12 @@ impl Store {
         };
         NonNull::new(store)
             .map(Self)
-            .ok_or_else(|| last_error("CertOpenStore"))
+            .ok_or_else(|| last_error(PlatformOperation::CertOpenStore))
     }
 
     /// `None` if the encoding is malformed.
     fn add(&self, der: &[u8]) -> Result<Option<Cert>, VerifierError> {
-        const CALL: &str = "CertAddEncodedCertificateToStore";
+        const CALL: PlatformOperation = PlatformOperation::CertAddEncodedCertificateToStore;
         let len = length(der)?;
         let mut cert = ptr::null_mut();
         // SAFETY: the store is open, `der` is valid for `len` bytes and `cert`
@@ -242,7 +242,9 @@ impl Cert {
             )
         };
         if ok == 0 {
-            Err(last_error("CertSetCertificateContextProperty"))
+            Err(last_error(
+                PlatformOperation::CertSetCertificateContextProperty,
+            ))
         } else {
             Ok(())
         }
@@ -296,17 +298,17 @@ impl Path {
             )
         };
         if ok == 0 {
-            return Err(last_error("CertGetCertificateChain"));
+            return Err(last_error(PlatformOperation::CertGetCertificateChain));
         }
         NonNull::new(path)
             .map(Self)
-            .ok_or_else(|| failed("CertGetCertificateChain"))
+            .ok_or_else(|| failed(PlatformOperation::CertGetCertificateChain))
     }
 
     /// The SSL policy for a NUL-terminated name.
     fn policy(&self, name: &mut [u16], allowed: Allowed) -> Result<Answer, VerifierError> {
         if name.last() != Some(&0) {
-            return Err(failed("the server name as a wide string"));
+            return Err(failed(PlatformOperation::ServerName));
         }
         let mut server = HTTPSPolicyCallbackData {
             Anonymous: HTTPSPolicyCallbackData_0 {
@@ -342,7 +344,7 @@ impl Path {
         };
         if ok == 0 {
             // Whether it leaves an error code behind is not documented.
-            Err(failed("CertVerifyCertificateChainPolicy"))
+            Err(failed(PlatformOperation::CertVerifyCertificateChainPolicy))
         } else {
             Ok(Answer::new(
                 status.dwError,
@@ -414,7 +416,7 @@ impl Drop for Path {
 
 /// A path Windows gave that is not laid out as documented.
 fn unread() -> VerifierError {
-    failed("reading the CERT_CHAIN_CONTEXT")
+    failed(PlatformOperation::ReadChain)
 }
 
 /// A copy of the certificate of an element.

@@ -20,6 +20,9 @@
 //! bytes in flight (slow readers take a little at a time), close and
 //! replace the pair, release memory, or advance the clock.
 
+#[path = "common/masks.rs"]
+mod masks;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering},
@@ -93,10 +96,12 @@ const RETAIN: usize = 4096;
 
 fn limits() -> Limits {
     Limits::new()
-        .with_max_frame(MAX_MESSAGE)
+        .try_with_max_frame(MAX_MESSAGE)
+        .unwrap()
         .with_max_message(MAX_MESSAGE)
         .with_max_output(MAX_OUTPUT)
-        .with_input_buffer(INPUT)
+        .try_with_input_buffer(INPUT)
+        .unwrap()
         .with_retain(RETAIN)
 }
 
@@ -116,7 +121,7 @@ fn pair(seed: u64) -> Pair {
     let mut s = [0u8; 32];
     s[..8].copy_from_slice(&seed.to_le_bytes());
     Pair {
-        client: Connection::client_with_seed(s)
+        client: masks::client(s)
             .with_limits(limits())
             .with_keepalive(keepalive()),
         server: Connection::server()

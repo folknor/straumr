@@ -196,7 +196,7 @@ pub struct UploadOptions {
 /// How far a download has come.
 ///
 /// Keep it to resume: give the same value again, with the sink positioned at
-/// `offset`. It is advanced as the sink accepts bytes, so it stays right when
+/// [`offset`](Self::offset). It is advanced as the sink accepts bytes, so it stays right when
 /// an operation times out or its future is dropped. A sink that accepts bytes
 /// before it writes them has to be flushed before that means the file has them.
 ///
@@ -206,15 +206,54 @@ pub struct UploadOptions {
 /// same server and account, is the same version.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadCheckpoint {
+    path: Option<RemotePath>,
+    pub(crate) offset: u64,
+    pub(crate) size: Option<u64>,
+    pub(crate) mtime: Option<u32>,
+}
+
+fn bind_path(bound: &mut Option<RemotePath>, path: &RemotePath) -> Result<()> {
+    if bound.get_or_insert_with(|| path.clone()) != path {
+        return Err(Error::CheckpointMismatch);
+    }
+    Ok(())
+}
+
+impl DownloadCheckpoint {
+    /// Restore a saved checkpoint. The caller vouches for the delivered bytes
+    /// and the original remote attributes.
+    pub fn resume(path: RemotePath, offset: u64, size: Option<u64>, mtime: Option<u32>) -> Self {
+        Self {
+            path: Some(path),
+            offset,
+            size,
+            mtime,
+        }
+    }
+
     /// The remote path. Unset until the first attempt.
-    pub path: Option<RemotePath>,
+    pub fn path(&self) -> Option<&RemotePath> {
+        self.path.as_ref()
+    }
+
     /// Bytes delivered to the sink.
-    pub offset: u64,
-    /// The size of the remote file, as the server first stated it.
-    pub size: Option<u64>,
-    /// The modification time as the server first stated it, in Unix epoch
-    /// seconds.
-    pub mtime: Option<u32>,
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The first reported file size.
+    pub fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    /// The first reported modification time in Unix epoch seconds.
+    pub fn mtime(&self) -> Option<u32> {
+        self.mtime
+    }
+
+    pub(crate) fn bind(&mut self, path: &RemotePath) -> Result<()> {
+        bind_path(&mut self.path, path)
+    }
 }
 
 /// How far an upload has come.
@@ -297,13 +336,12 @@ impl UploadCheckpoint {
     }
 
     pub(crate) fn bind(&mut self, path: &RemotePath, exclusive: bool) -> Result<()> {
-        if self.path.as_ref().is_some_and(|bound| bound != path)
-            || self.exclusive.is_some_and(|bound| bound != exclusive)
+        if self.exclusive.is_some_and(|bound| bound != exclusive)
             || (exclusive && self.offset != 0 && !self.created())
         {
             return Err(Error::CheckpointMismatch);
         }
-        self.path = Some(path.clone());
+        bind_path(&mut self.path, path)?;
         self.exclusive = Some(exclusive);
         Ok(())
     }

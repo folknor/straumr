@@ -217,7 +217,7 @@ impl Connection<Server> {
         };
         let mut joined = Vec::with_capacity(first.value.len() + second.value.len() + 16);
         joined.extend_from_slice(first.value);
-        for f in core::iter::once(second).chain(fields) {
+        for f in std::iter::once(second).chain(fields) {
             joined.push(b',');
             joined.extend_from_slice(f.value);
         }

@@ -68,19 +68,6 @@ needs a public form that only a check can make, in the way of `Section` in
 `straumr-http-core/src/h2/conn/outgoing.rs`, or its requests built by the core.
 Enforce: the lint `http1-line-owner`, extended to `straumr-ws`.
 
-## HTTP-008 - RFC 3986's character sets are written twice
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`build_target` and `is_host_char` in `grammar.rs` each list `sub-delims` and
-`unreserved`. `grammar/class.rs` has a table for exactly this purpose with 32 bits
-per byte, of which four are used. `h2/conn/priority.rs` lists the `tchar` set again
-for its tokens, where `is_tchar(c) || matches!(c, b':' | b'/')` says it, and has an
-own `skip_ows` that spells out SP and HTAB.
-
-Move: `SUB_DELIM` and `UNRESERVED` bits in the class table. See HTTP-030 for the rest
-of that table. Enforce: nothing cheap; the tests over all bytes catch divergence.
-
 ## HTTP-010 - No place answers what the tunables of the HTTP core are
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -212,30 +199,6 @@ Move: `Limit { which: LimitKind, max: usize }`. `LimitKind` exists in `limits.rs
 names every budget, has a `Display` with the setting's name, and is used only for
 wrong settings today. The status follows from it.
 Enforce: the type.
-
-## HTTP-017 - A frame that cannot be written is dropped without a trace
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`Connection::write_frame` ignores the result of `frame::encode`, and `send_preface`
-and `grow_window` that of `settings_frame`. The comment says that an error would be
-a bug "and writing nothing is the safe outcome". It is not for all of them: a
-`HEADERS` that is not written after its block was encoded leaves both HPACK tables
-apart, a lost `RST_STREAM` leaves the peer with a stream we forgot, and
-`settings_unacked` has been raised for `SETTINGS` that never went out, so
-`settings_acked()` stays false and a driver with a deadline ends the connection for
-the wrong reason. No input that does it was found.
-
-The bindings are called `_encode_result` and `_settings_frame_result`. With a plain
-`let _ =` the workspace lint `let_underscore_must_use` would have fired. The lint is
-avoided by a name; the same trick is in `straumr-server` (`_delete_result`,
-`_try_with_result`).
-
-Move: an encoder for frames we build ourselves that cannot fail (the checked
-`encode` is for callers), or at the least `debug_assert!(result.is_ok())`, as
-`refuse_oversized` does for its section, so that the fuzzers see it.
-Enforce: a textlint on `let _\w+_result\b` in `src/`, which is what this spelling is
-only ever used for.
 
 ## HTTP-019 - Error variants of the HTTP core that stand for several mistakes
 
@@ -471,33 +434,6 @@ What would be lost: comparison over random field values, targets and hosts. Chec
 that `prop_reference` covers those, then delete. NOTICE needs no change, since
 adapted code stays.
 
-## HTTP-034 - The byte class table is what is left of a larger one
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`grammar/class.rs`: bits 0, 3, 4 and 14 of a `u32`, a public `Class` type with two
-constants, one behind `cfg(any(test, feature = "client"))`, `contains` only under
-`cfg(test)`, and lint exceptions (`allow(clippy::indexing_slicing)`) for a lint that
-is not on in this workspace. The same `allow` is in `h2/hpack/huffman.rs` twice.
-`docs/lints.md` asks for `expect` with a reason. The target characters have a table
-of their own in `grammar.rs`.
-
-Move: one `u8` table with token, field text, quoted text, hex, target, host, and
-`is_*` functions; HTTP-008 with it.
-Enforce: `clippy::allow_attributes` for this crate would find the stale ones.
-
-## HTTP-035 - `core::` and `alloc::` in a crate that needs `std`
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`extern crate alloc` and `use alloc::vec::Vec` in most files, `core::fmt` beside
-`std::fmt`, while `lib.rs` has no `no_std`, `error.rs` converts to `std::io::Error`,
-`bdp.rs` uses `std::time::Instant`, and `method.rs`, `authority.rs` and `status.rs`
-take `Vec`, `String` and `format!` from the prelude. It suggests to a reader that
-`no_std` is supported or guarded. It is neither.
-
-Move: `std` throughout, or a real `no_std` build with a sweep that holds it.
-
 ## HTTP-037 - A linearity test asserts a ratio of wall-clock times
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -572,78 +508,6 @@ for `TlsPolicy` everything that needs neither a name nor a file. An explicit `pr
 Make the first case unrepresentable: `with_client_policy` belongs to a builder that a factory does not have.
 
 Enforce: the first case by types, the rest by tests of `try_new`.
-
-## HTTP-043 - Setting names are strings beside the fields
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`derive` pairs `"limits.h2_streams"` with `limits.h2_streams` by hand for 14 entries. The string is API: it
-is what `InvalidSetting::setting` gives. A renamed field keeps its old name in the error, and a pasted line
-names the wrong one. The table in `tests/driver.rs` repeats all of the names, so it catches a wrong pairing
-but not a check that is missing for a new field.
-
-Repair: a macro that takes the path once and gives both the value and `stringify!` of it. Better still:
-`NonZeroUsize`, `NonZeroU32` and `NonZeroDuration` for the six settings whose only rule is "not zero".
-`IdlePool` and `Redirect` already do that, `max_connections_per_host` beside them does not.
-
-Enforce: by the macro and the types. A destructuring of `ClientLimits` without `..` in `derive` makes a new
-field fail to compile until somebody has decided about it.
-
-## HTTP-044 - Nothing lists the tunables of the HTTP client or their defaults
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-The defaults live in four places, and each place is a mix of names and literals:
-
-| Where | What |
-|---|---|
-| `limits.rs` | named constants for some; literals in `ClientLimits::default` for `h1_response_fields` 100, `h2_streams` 32, `h2_stream_window`, `h2_connection_window`, `buffered_body`, `connections` 256 |
-| `client.rs`, `Config::default` | literals for four timeouts, the ping pair, the idle pool (60 s, 8), 64 connections per host |
-| `socket/tuning.rs` | keepalive, connect timeout, attempt delay; the 16 DNS permits as a literal inside `DnsPool::default` |
-| at the site | `PORT_TRIES` 3 in `socket/connect.rs`; `FIELD_BLOCK` and `SPARE_CONTINUATIONS` in `session/http2.rs`; the zstd window 24 and the yield after 16 reads in `decode.rs`; the 1 s Windows probe interval in `socket/connect.rs`; the 1 ms rearm timer in `socket/reactor.rs` |
-
-The reader has it worse. No field of `Config` or `ClientLimits` says its default in rustdoc.
-`docs/timeouts-and-errors.md` has the times, `docs/security.md` and the README a few of the sizes. I found no
-document that gives `origins` (256), `connections` (256), `max_connections_per_host` (64),
-`IdlePool::max_per_host` (8), `request_fields` (2048), `url_bytes`, `request_field_bytes`,
-`h1_response_head_bytes`, `h1_response_fields`, `h1_read_ahead`, `wire_limit` or `body_limit` (2 GiB each).
-The last two matter most: a caller who streams to memory has a 2 GiB ceiling and is not told.
-
-`max_connections_per_host` is a pool limit in `Config`, while `connections` and `origins` are pool limits in
-`ClientLimits`. Whoever looks for one does not find the other.
-
-Repair: one module of named defaults for the crate, a "Default:" line on each public field, one table in the
-README or `docs/`. Put the three pool limits into one struct with `IdlePool`.
-
-Enforce: yes. A doctest on `Config` that asserts each default by value fails when a value changes without its
-text. A textlint in the shape of `tls-limits-owner` can keep `const ...: Duration|usize|u32` out of the other
-files.
-
-## HTTP-047 - The scheme of a URL is decided again at nine places, by string
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`"http"` and `"https"` are compared in `client/policy.rs` (`well_formed`, `RequestPolicy::route`, the
-downgrade check), in `transport.rs` (`Tcp::connect_until`, `Target::session`, `Target::origin_session`), in
-`session/http1.rs` (`begin`), in `session/http2.rs` (`begin`), and in `straumr-proxy/src/http.rs`.
-`straumr_http_core::WebScheme` exists and has the ports and the transport kind too.
-
-What an unknown scheme does differs by site:
-
-- `RequestPolicy::route`, `Tcp`, `Target::session`: `InvalidRequest::Scheme`.
-- `H2Engine::begin`: anything but `https` is sent as `http`.
-- `Target::resolve`: `DialError::Local(InvalidInput)` when there is no port, with the comment "Both schemes
-  that get here have one".
-
-`Target::session` checks the scheme and then calls `origin_session`, which checks it once more.
-
-None of this is reachable wrongly through the client, since admission comes first. `Target` and `OriginHost`
-are public, though, so a connector can be handed any scheme.
-
-Repair: `OriginHost` parses the scheme once and gives `WebScheme` and a port that cannot be missing. The
-matches become exhaustive, and the odd error in `resolve` goes away.
-
-Enforce: by the type. A textlint on `scheme() ==|!=` holds the rest.
 
 ## HTTP-048 - Where name lookups and root loading run is decided by what other crates enable
 
@@ -1058,15 +922,6 @@ all of them.
 
 Direction: an event with the listener and the error at the moment of the `break`.
 
-## HTTP-073 - Which listener it was is lost
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`accept_loop` returns the bare `io::Error` of
-`bound.accept()`. A server on port 80, on 443 and on a Unix socket says "Bad file descriptor" and
-no more. The index is in the variable `source` at that very line. The same in the Tokio
-loop, and for `bound.prepare()?`.
-
 ## HTTP-074 - `ServerFailed` omits whose failure it was
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -1183,17 +1038,6 @@ table that both read. Today a new payload type compiles and is wrong in both.
 first. Each has its reason, but which one a new wait should use can only be learnt by
 reading all three. One table in the header of `time.rs` would do. No enforcement.
 
-## HTTP-084 - What `Stub` keeps to itself
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-The panic message in `Drop` says how many calls were
-unmatched and the method of the first, but not that it says nothing of the target on purpose. The target is
-what a test author needs. If rule 6 is the reason, point to `Stub::calls()` in the message.
-And `Drop` waits with `stop.wait(Duration::MAX)`: a rule's closure that hangs makes the test
-hang without a word about what it waits for. The condition for "all is well" is written twice,
-in `verified` and in `Drop`.
-
 ## HTTP-085 - One bad listener ends all
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -1244,20 +1088,6 @@ but `App` and tests. There is no compatibility to keep, so give it the rules of 
 `collection_limit` 1 MiB for 256 connections, with
 a thread each. That is a documented product, but nobody multiplies it for the reader. A sentence
 at `blocking::Config`.
-
-## HTTP-094 - `Debug` of a `ListenerEvent` prints the peer's address
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-prints the peer's IP address, which is personal data in many places, while the diagnostics omit it. The
-rustdoc of `ListenerEvent` should say so, since the README's example is one step from
-logging the whole event.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-- `ListenerEvent`'s `Debug` prints the client's address (`Peer`). The process-wide events
-  leave it out on purpose. Whoever logs the first with `{event:?}` logs personal data.
-  Worth a sentence in the rustdoc.
 
 ## HTTP-096 - The scale tests print and hardly check
 
@@ -1620,15 +1450,6 @@ I found no test that names `ServerEvicted`, `ServerRequestTimeout`,
 The observers in
 `tests/runtime.rs` and `tests/conformance.rs` are there for panics and failures.
 
-## HTTP-121 - `Sys::wait` takes an `Option` that is always `Some`
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`timeout: Option<Duration>` in all three backends of `park.rs`. The one production
-caller passes `Some(timeout)`, and so do the tests. Beside it, the kqueue backend caps
-the time at `MAX_WAIT` itself, and the other two get their cap from `timespec`. `plan`
-has already capped it for all three.
-
 ## HTTP-122 - The same list of eight systems three times in `park.rs`
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -1770,16 +1591,6 @@ on its own page, nor does the client in `connect`. A silent peer keeps the threa
 Move: make the deadline a parameter of the plain functions (`Duration::MAX` or `Cutoff` for never) and drop the
 `_until` pair, so that nobody gets the unbounded one by choosing the shorter name. Enforced by: the signature.
 
-## HTTP-132 - A wrong WebSocket limit is clamped, or refused without a reason
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`with_max_frame(0)` becomes 125 and `with_input_buffer(1 << 30)` becomes 1 MiB, in silence. The `try_with_` twins
-return `Option`, so the caller learns that a value was refused and not the bounds. straumr-http-core has only
-`try_with_`, and its `InvalidLimit` names the limit, the value and the range. straumr-http validates at build. Three
-crates, three answers to a limit that is out of range. Move: use
-`InvalidLimit` or its like here and drop the clamping forms. Enforced by: only one form existing.
-
 ## HTTP-133 - A refusal that straumr-http can read is a protocol error here
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -1882,20 +1693,6 @@ time, while the Tokio tests of the same rules run on a clock moved by hand.
 Move: `Cutoff` in both drivers. `TimedSocket` in straumr-time has to take a clock for that, which is that crate's
 business and would help the HTTP server as well. Enforced by: `disallowed_methods` for `std::time::Instant::now`
 in this crate, as `clippy.toml` does for socket options, with an `expect` on the one default.
-
-## HTTP-146 - The seeded generator lives in production for tests
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`MaskGen::Derived`, a counter mode over SHA-1, is reached through the public `Connection::client_with_seed` and
-`ClientHandshake::connection_with_seed`. In this repository only tests, doc examples and the fuzzer use them. The
-rustdoc spends a paragraph on warning callers off a fixed seed, with examples that use one. The entropy closure does
-the same job since it exists: a test passes one that counts. And as the larger variant of the enum it lies
-inline in every `Connection`, servers included, whose size a test holds under 512 bytes.
-
-These are public items, so no caller here proves nothing. The argument is that `try_client_with_entropy` replaces
-them. Move: remove the variant and both functions, and give the tests a small deterministic closure in `common`. Enforced
-by: their absence.
 
 ## HTTP-147 - The clock and the stream are called with the WebSocket connection locked
 
@@ -2017,14 +1814,3 @@ Two moves take most of the list with them.
    taken by `AcceptPolicy`, `ClientHandshake` and `Dialer` alike, answers BUG-045, BUG-046, BUG-048, HTTP-126, HTTP-128, HTTP-130 to HTTP-134 and HTTP-145.
 2. **A blocking pump that waits until the engine's next deadline.** Then both drivers have the same contract, the keepalive
    works where it is set, and a page of the blocking module text goes away. That answers HTTP-126 and HTTP-129, and HTTP-150 on the way.
-
-## HTTP-155 - The zstd decoder's branches for trailing data look unreachable
-
-*Read from `mzstd`, not proven; paths relative to `crates/straumr-http/src/`.*
-
-`decode.rs` runs `mzstd` in its default mode for concatenated frames. A byte after a complete frame is then the start
-of a next frame, and the body fails as `EndsEarly`, which `tests/diagnostics.rs` shows. That leaves the arm for
-`TrailingData` and the check for input left over after the end with nothing to do.
-
-Fix: decide whether a body may hold several frames. If not, decode one frame, and both branches come alive. If so, remove
-them.

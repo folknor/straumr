@@ -171,7 +171,7 @@ impl Engine for H2Engine {
     fn begin(
         &mut self,
         r: &Request,
-        host: straumr_http_core::Authority<'_>,
+        host: &crate::OriginHost,
     ) -> Result<(StreamId, Option<StreamId>)> {
         let path = request_path(&r.url);
         let empty = r.body.is_empty();
@@ -204,12 +204,8 @@ impl Engine for H2Engine {
             .send_request(
                 &conn::RequestParts {
                     method: r.method.clone(),
-                    scheme: if r.url.scheme() == "https" {
-                        conn::Scheme::Https
-                    } else {
-                        conn::Scheme::Http
-                    },
-                    authority: host,
+                    scheme: host.scheme(),
+                    authority: host.authority(),
                     path: straumr_http_core::OriginForm::parse(path),
                     fields: &fields,
                     marks: conn::RequestMarks {
@@ -540,9 +536,7 @@ mod tests {
         engine
             .begin(
                 &request,
-                OriginHost::from_url(request.url.clone())
-                    .unwrap()
-                    .authority(),
+                &OriginHost::from_url(request.url.clone()).unwrap(),
             )
             .unwrap();
 
@@ -574,7 +568,7 @@ mod tests {
             let request = Request::new(Method::POST, "https://example.com/").unwrap();
             let request = request.body(Body::bytes(b"abc"));
             let host = OriginHost::from_url(request.url.clone()).unwrap();
-            let upload = engine.begin(&request, host.authority()).unwrap().1.unwrap();
+            let upload = engine.begin(&request, &host).unwrap().1.unwrap();
             (engine, upload)
         };
         let invariant = ErrorKind::Local(LocalKind::Invariant);
@@ -618,7 +612,7 @@ mod tests {
             for _ in 0..2 {
                 let request = Request::get("https://example.com/").unwrap();
                 let host = OriginHost::from_url(request.url.clone()).unwrap();
-                engine.begin(&request, host.authority()).unwrap();
+                engine.begin(&request, &host).unwrap();
             }
             let mut wire = Vec::new();
             frame::settings_frame(&[], 16_384, &mut wire).unwrap();
@@ -689,7 +683,7 @@ mod tests {
         let mut engine = H2Engine::new(&cfg, now);
         let request = Request::get("https://example.com/").unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
-        engine.begin(&request, host.authority()).unwrap();
+        engine.begin(&request, &host).unwrap();
 
         // Huffman coding would make this longer, so it goes out as it is.
         let value = vec![b'~'; 900_000];
@@ -754,7 +748,7 @@ mod tests {
             let mut request = Request::get("https://example.com/a?signature=b").unwrap();
             request.never_index_target = never;
             let host = OriginHost::from_url(request.url.clone()).unwrap();
-            engine.begin(&request, host.authority()).unwrap();
+            engine.begin(&request, &host).unwrap();
             let Decoded::Frame {
                 frame: Frame::Headers { fragment, .. },
                 ..

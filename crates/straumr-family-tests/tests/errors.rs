@@ -66,6 +66,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_server::ConnectionError>();
     error::<straumr_server::ContentError>();
     error::<straumr_server::HandoffRefused>();
+    error::<straumr_server::ListenerError>();
     error::<straumr_server::Http2Error>();
     error::<straumr_server::blocking::BufferedFinalRequired>();
     error::<straumr_server::tls::IdentityError>();
@@ -80,6 +81,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<TlsError>();
     error::<CertificateReason>();
     error::<straumr_tls::ExtraRootError>();
+    error::<straumr_tls::InvalidFingerprint>();
     error::<straumr_tls::PlatformError>();
     error::<straumr_tls::RootsError>();
     error::<straumr_tls::SkipReason>();
@@ -109,6 +111,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<ws::Error>();
     error::<ws::HeadReadError<ws::RequestRefusal>>();
     error::<ws::HeadReadError<ws::ResponseRejected>>();
+    error::<ws::InvalidLimit>();
     error::<ws::RequestRefusal>();
     error::<ws::ResponseRejected>();
     error::<ws::UrlError>();

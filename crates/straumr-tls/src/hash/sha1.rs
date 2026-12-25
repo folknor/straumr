@@ -24,32 +24,27 @@ const IV: [u32; 5] = [
 /// hardware backend (the x86 `sha1rnds4` instruction embeds them itself).
 pub(crate) const K1: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6];
 
-/// SHA-1 compression function: folds a 64-byte block into the state.
-///
-/// Dispatches to the hardware SHA-1 instructions (SHA-NI on x86_64, `sha2` on
-/// aarch64) when the CPU supports them, falling back to the portable software
-/// path otherwise. Both produce identical state and are constant-time.
-#[inline]
-pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
-    compress_blocks(state, block);
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) fn backend() -> Option<super::sha_hw::ShaIsa> {
+    super::sha_hw::ShaIsa::get()
 }
 
 /// Compresses `data` (a whole number of 64-byte blocks) into the state.
 ///
 /// Dispatches the entire run to the hardware backend in a single call when
 /// available - the backend keeps the state in registers across all blocks,
-/// avoiding the per-block spill/reload of repeated [`compress`] calls - and
+/// avoiding the per-block spill/reload of repeated single-block calls - and
 /// otherwise loops the software compression.
 #[inline]
 fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
     assert!(data.len().is_multiple_of(64));
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if let Some(isa) = super::sha_hw::ShaIsa::get() {
+    if let Some(isa) = backend() {
         super::sha_hw::compress_sha1_blocks(isa, state, data);
         return;
     }
-    for block in data.chunks_exact(64) {
-        compress_soft(state, block.try_into().unwrap());
+    for block in data.as_chunks::<64>().0 {
+        compress_soft(state, block);
     }
 }
 
@@ -58,8 +53,8 @@ fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
 /// register copies and compiler spills are not covered.
 fn compress_soft(state: &mut [u32; 5], block: &[u8; 64]) {
     let mut w = [0u32; 80];
-    for (word, chunk) in w.iter_mut().take(16).zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes(chunk.try_into().unwrap());
+    for (word, chunk) in w.iter_mut().take(16).zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*chunk);
     }
     for i in 16..80 {
         w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -138,10 +133,6 @@ impl Compress<64> for Sha1Compression {
     type State = [u32; 5];
 
     const LENGTH_BYTES: usize = 8;
-
-    fn block(state: &mut Self::State, block: &[u8; 64]) {
-        compress(state, block);
-    }
 
     fn blocks(state: &mut Self::State, data: &[u8]) {
         compress_blocks(state, data);
@@ -283,8 +274,8 @@ mod tests {
             let mut h_hw = start;
             super::super::sha_hw::compress_sha1_blocks(isa, &mut h_hw, &blocks);
             let mut h_sw = start;
-            for chunk in blocks.chunks_exact(64) {
-                compress_soft(&mut h_sw, chunk.try_into().unwrap());
+            for chunk in blocks.as_chunks::<64>().0 {
+                compress_soft(&mut h_sw, chunk);
             }
             assert_eq!(h_hw, h_sw, "multi-block HW/soft mismatch (n={nblocks})");
         }
@@ -302,12 +293,12 @@ mod tests {
             buf.push(0);
         }
         buf.extend_from_slice(&bitlen.to_be_bytes());
-        for chunk in buf.chunks_exact(64) {
-            compress_soft(&mut h, chunk.try_into().unwrap());
+        for chunk in buf.as_chunks::<64>().0 {
+            compress_soft(&mut h, chunk);
         }
         let mut soft = [0u8; 20];
-        for (o, w) in soft.chunks_exact_mut(4).zip(h.iter()) {
-            o.copy_from_slice(&w.to_be_bytes());
+        for (o, w) in soft.as_chunks_mut::<4>().0.iter_mut().zip(h.iter()) {
+            *o = w.to_be_bytes();
         }
         assert_eq!(hw, soft, "dispatched digest must equal software digest");
     }

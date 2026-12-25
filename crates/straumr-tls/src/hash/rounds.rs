@@ -1,4 +1,4 @@
-//! The round unrolling SHA-256 and SHA-512 share.
+//! Rotation and round unrolling SHA-256 and SHA-512 share.
 
 /// Eight `$round!`s - rounds `$t .. $t + 8`, one full rotation of the
 /// variable names, so the variables hold `a..h` again afterwards. `$wk(t)`
@@ -17,3 +17,19 @@ macro_rules! rounds8 {
     };
 }
 pub(super) use rounds8;
+
+// Keep the shift pair inlined even at opt-level 0, where a call per
+// rotation dominates hash-heavy runs. Both word sizes use the same rule.
+macro_rules! define_rotr {
+    ($word:ty) => {
+        #[inline(always)]
+        #[allow(
+            clippy::manual_rotate,
+            reason = "inline the shift pair in debug builds"
+        )]
+        const fn rotr(x: $word, n: u32) -> $word {
+            (x >> n) | (x << (<$word>::BITS - n))
+        }
+    };
+}
+pub(super) use define_rotr;

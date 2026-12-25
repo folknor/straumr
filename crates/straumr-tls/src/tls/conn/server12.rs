@@ -1,11 +1,3 @@
-// `server12` is a private module whose types are re-exported only as
-// `pub(crate)`, so its `pub` items are intentionally crate-internal: allow
-// `unreachable_pub` module-wide rather than demoting dozens of items. `dead_code`
-// is deliberately NOT allowed here so unused handshake code is caught; the few
-// introspection accessors not yet surfaced through the public connection wrapper
-// carry their own targeted `#[expect(dead_code)]`.
-#![allow(unreachable_pub)]
-
 //! TLS 1.2 server state machine (RFC 5246) - ECDHE-AEAD.
 //!
 //! [`ServerConnection12`] is the server-side mirror of
@@ -585,7 +577,7 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection12<R> {
         if let Some(body) = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS) {
             ext::client_offers_tls13(body)?;
             let tls12 = ProtocolVersion::TLSv1_2.as_u16().to_be_bytes();
-            if !body[1..].chunks_exact(2).any(|v| v == tls12) {
+            if !body[1..].as_chunks::<2>().0.contains(&tls12) {
                 return Err(Error::UnsupportedVersion);
             }
         }

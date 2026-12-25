@@ -19,6 +19,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
     match name {
         "sftp-decode" => Some(sftp_decode(args, report, markers)),
         "sftp-idle" => Some(idle::run(args, report, markers)),
+        "stderr-holder" => Some(idle::holder(args)),
         _ => None,
     }
 }

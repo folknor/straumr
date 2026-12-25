@@ -1268,7 +1268,9 @@ impl Server {
                         }
                         continue;
                     }
-                    Err(e) => break Err(e),
+                    Err(e) => break Err(crate::ListenerError::wrap(
+                        self.listener + index, "accept", e,
+                    )),
                 },
             };
             report!(Diagnostic::ServerAccepted { id, listener });

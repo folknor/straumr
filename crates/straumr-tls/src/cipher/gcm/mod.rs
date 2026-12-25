@@ -85,8 +85,8 @@ impl Gcm {
         let mut ks = [0u8; WINDOW];
         for chunk in buf.chunks_mut(WINDOW) {
             let window = &mut ks[..chunk.len().next_multiple_of(16)];
-            for block in window.chunks_exact_mut(16) {
-                block.copy_from_slice(&counter.0.to_be_bytes());
+            for block in window.as_chunks_mut::<16>().0 {
+                *block = counter.0.to_be_bytes();
                 counter = counter.advance(1);
             }
             self.cipher.encrypt_blocks(window);
@@ -601,7 +601,7 @@ mod tests {
                         fill(n as u64 ^ lo as u64, &mut buf);
                         let input = buf.clone();
                         let mut want = input.clone();
-                        for (i, blk) in want.chunks_exact_mut(16).enumerate() {
+                        for (i, blk) in want.as_chunks_mut::<16>().0.iter_mut().enumerate() {
                             let c = (ctr & !0xffff_ffff) | (lo.wrapping_add(i as u32) as u128);
                             let mut ks = c.to_be_bytes();
                             aes.encrypt_block(&mut ks);
@@ -610,7 +610,9 @@ mod tests {
                         let ct = if encrypt { &want } else { &input };
                         let x0 = 0x5a5a_u128;
                         let want_x = ct
-                            .chunks_exact(16)
+                            .as_chunks::<16>()
+                            .0
+                            .iter()
                             .fold(x0, |x, b| gf_mul(x ^ load_block(b), h));
                         let x = with_schedule!(aes, |rk| fused_x86::gcm_crypt(
                             t,

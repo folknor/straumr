@@ -96,7 +96,7 @@ limits.
   default when an `Origin` header is present (browser-facing servers should set
   both `with_endpoint` and `with_hosts`). `Limits` default to 16 MiB per message
   and a 32 MiB output buffer. A frame may be as large as a message unless
-  `with_max_frame` says otherwise. An incomplete message times out after 60 s
+  `try_with_max_frame` says otherwise. An incomplete message times out after 60 s
   (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), and the wait for the peer's Close after
   5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`). `wss://` fails closed before dialing if no trust roots are
   configured.

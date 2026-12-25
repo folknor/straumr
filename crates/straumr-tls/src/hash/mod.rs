@@ -26,17 +26,17 @@ pub use shake::{Shake128, Shake256, shake128, shake256};
 
 /// The digest and Keccak kernels this process dispatches to, as
 /// (primitive, kernel) pairs, under the active CPU profile (including any
-/// `STRAUMR_TEST_CPU` mask), each from the dispatcher's own probe.
+/// `STRAUMR_TEST_CPU` mask). Keccak reports the widest available ML-KEM lane set.
 #[cfg(straumr_bench)]
 pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 5] {
     #[cfg(target_arch = "x86_64")]
-    let sha1 = if sha_hw::ShaIsa::get().is_some() {
+    let sha1 = if sha1::backend().is_some() {
         "sha-ni"
     } else {
         "scalar"
     };
     #[cfg(target_arch = "aarch64")]
-    let sha1 = if sha_hw::ShaIsa::get().is_some() {
+    let sha1 = if sha1::backend().is_some() {
         "armv8-sha1"
     } else {
         "scalar"
@@ -46,12 +46,10 @@ pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 5] {
     // The multi-lane sponges ML-KEM's matrix and noise sampling use: the
     // widest first, as `mlkem::indcpa` tries them.
     #[cfg(target_arch = "x86_64")]
-    let keccak = if crate::cpu::Avx512f::get().is_some() {
-        "avx512-8way"
-    } else if crate::cpu::Avx2::get().is_some() {
-        "avx2-4way"
-    } else {
-        "scalar"
+    let keccak = match keccak_x4::kernels() {
+        (Some(_), _) => "avx512-8way",
+        (None, Some(_)) => "avx2-4way",
+        (None, None) => "scalar",
     };
     #[cfg(not(target_arch = "x86_64"))]
     let keccak = "scalar";

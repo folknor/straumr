@@ -25,7 +25,6 @@ pub(crate) fn find_byte(needle: u8, hay: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{vec, vec::Vec};
 
     #[test]
     fn test_find_byte_matches_position() {

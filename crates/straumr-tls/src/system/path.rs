@@ -1,7 +1,7 @@
 //! What TLS adds to a platform's verdict: checks of the path it accepted. They
 //! can only turn an accept into a refusal, which is final. No system calls, so
 //! that all of it is tested on any host.
-use super::{PlatformError, staples};
+use super::{PlatformError, PlatformOperation, staples};
 use crate::der::Reader;
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation};
 use crate::tls::pki::is_p256;
@@ -21,10 +21,7 @@ pub(crate) fn judge(
     policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
     if path.is_empty() || path.iter().any(Vec::is_empty) {
-        return Err(PlatformError::failed(
-            "reading the path the system chose",
-            None,
-        ));
+        return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
     }
     let time = peer.verification_time.ok_or(Error::NoVerificationTime)?;
     let revoked = path

@@ -357,21 +357,23 @@ pub fn subject_alt_name(names: &[GeneralName]) -> Extension {
 
 /// `subjectKeyIdentifier` (RFC 5280 §4.2.1.2). Non-critical.
 ///
-/// The key identifier is computed by method 1 of the RFC: SHA-1 over the
-/// contents of the SPKI's BIT STRING (i.e. the public key bits themselves,
-/// **without** the leading unused-bits prefix byte and **without** the outer
-/// SPKI SEQUENCE).
-pub fn subject_key_identifier(spki_bit_string_contents: &[u8]) -> Extension {
-    let hash = Sha1::digest(spki_bit_string_contents);
-    Extension {
-        oid: oid::SUBJECT_KEY_IDENTIFIER.to_vec(),
-        critical: false,
-        value: encode_octet_string(&hash),
-    }
+/// The identifier of `key` is computed by method 1 of the RFC: SHA-1 over the
+/// public key bits alone, without the rest of the `SubjectPublicKeyInfo`.
+///
+/// # Errors
+///
+/// The error of reading those bits back out of the key's own encoding.
+pub fn subject_key_identifier(key: &super::AnyPublicKey) -> Result<Extension, super::Error> {
+    let spki = key.to_spki_der();
+    Ok(identifier_from_bits(super::spki_key_bits(&spki)?))
 }
 
-/// `subjectKeyIdentifier` computed directly from a precomputed 20-byte SKI
-/// (e.g. one extracted from the issuer's SKI extension).
+fn identifier_from_bits(bits: &[u8]) -> Extension {
+    let hash = Sha1::digest(bits);
+    subject_key_identifier_raw(&hash)
+}
+
+/// Wraps an existing identifier such as one read by [`super::Certificate::subject_key_identifier`].
 pub fn subject_key_identifier_raw(ski: &[u8]) -> Extension {
     Extension {
         oid: oid::SUBJECT_KEY_IDENTIFIER.to_vec(),
@@ -711,7 +713,7 @@ mod tests {
     fn ski_matches_rfc5280_method1() {
         // Method 1: SHA-1 over the BIT STRING contents (the SPKI key bits).
         // Sanity: known-answer for the empty input.
-        let ext = subject_key_identifier(b"");
+        let ext = identifier_from_bits(b"");
         // Value is an OCTET STRING wrapping the 20-byte SHA-1 digest.
         assert_eq!(ext.value[0], 0x04);
         assert_eq!(ext.value[1], 20);

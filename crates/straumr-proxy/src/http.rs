@@ -70,15 +70,7 @@ impl HttpConnector {
             shared_out: false,
             mode: Mode::for_request(self.forward, request, target),
         };
-        use straumr_http_core::WebScheme;
-        let secure = match WebScheme::parse(request.origin.url().scheme()) {
-            Some(WebScheme::Http) => false,
-            Some(WebScheme::Https) => true,
-            _ => {
-                let error = Error::Invalid(crate::InvalidInput::TargetScheme);
-                return Err(ConnectError::without_route(error));
-            }
-        };
+        let secure = request.origin.scheme() != straumr_http_core::h2::conn::Scheme::Http;
         // Without TLS its two steps do nothing that the time could run out on.
         let late = || plan.timeout(ConnectStep::OriginTls);
         let (early, spent) = (late(), late());

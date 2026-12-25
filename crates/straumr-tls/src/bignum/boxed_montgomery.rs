@@ -127,6 +127,21 @@ impl Drop for BoxedMontModulus {
 
 impl crate::zeroize::ZeroizeOnDrop for BoxedMontModulus {}
 
+/// The kernel of the exponentiations modulo an RSA-2048 prime in this process, for the
+/// bench instruments: that of a modulus of this width, so what decides is
+/// [`BoxedMontModulus::new`].
+#[cfg(straumr_bench)]
+pub(crate) fn bench_kernel() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let modulus = BoxedUint::from_limbs(vec![Limb::MAX; 1024 / 64]);
+        if BoxedMontModulus::new(&modulus).ifma.is_some() {
+            return "avx512ifma";
+        }
+    }
+    "scalar"
+}
+
 impl BoxedMontModulus {
     /// Builds parameters for an odd `modulus`.
     ///

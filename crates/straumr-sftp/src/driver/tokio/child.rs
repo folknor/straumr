@@ -328,7 +328,7 @@ mod tests {
         ));
         let result = connecting.poll(&mut Context::from_waker(Waker::noop()));
         assert!(
-            matches!(result, Poll::Ready(Err(Error::Spawn { .. }))),
+            matches!(result, Poll::Ready(Err(Error::Pipes { .. }))),
             "{result:?}"
         );
         is_reaped_soon(pid.get().expect("the process has run"));

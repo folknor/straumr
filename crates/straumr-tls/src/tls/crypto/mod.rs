@@ -13,24 +13,20 @@ mod schedule;
 pub(crate) mod sign;
 mod suite;
 
-#[allow(unused_imports)]
-pub(crate) use aead::{
-    AEAD_TAG_LEN, Aead, AeadKey, KEY_UPDATE_SOFT_LIMIT, RecordCrypter, ct_find_last_nonzero,
-};
-#[allow(unused_imports)]
+pub(crate) use aead::{AEAD_TAG_LEN, KEY_UPDATE_SOFT_LIMIT, RecordCrypter};
 pub(crate) use hash::Transcript;
 #[cfg(test)]
 pub(crate) use schedule::HashAlg;
-#[allow(unused_imports)]
 pub(crate) use schedule::{
-    KeySchedule, Secret, expand_label_dyn, extract, finished_verify_data, next_traffic_secret,
-    tls_exporter, verify_finished,
+    KeySchedule, Secret, finished_verify_data, next_traffic_secret, tls_exporter, verify_finished,
 };
-#[allow(unused_imports)]
 pub(crate) use sign::{certificate_verify_content, verify_signature};
 pub use suite::SupportedCipherSuite;
-#[allow(unused_imports)]
 pub(crate) use suite::{
-    AeadAlg, SigKind, SuiteParams, default_suites, lookup as lookup_suite,
-    lookup_any as lookup_any_suite, lookup_tls12,
+    SigKind, SuiteParams, default_suites, lookup as lookup_suite, lookup_tls12,
 };
+
+#[cfg(test)]
+pub(crate) use aead::AeadKey;
+#[cfg(test)]
+pub(crate) use suite::{AeadAlg, lookup_any as lookup_any_suite};

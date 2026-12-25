@@ -10,9 +10,10 @@ pub use authority::{Authority, Host, HostPort, Loopback, Origin, OriginForm, Own
 mod class;
 pub(crate) use class::is_qdtext;
 pub use class::{hex_value, is_tchar};
+use class::{is_host_char, is_target_char};
 
 use crate::{error::PeerError, memchr::find_byte};
-use core::net::Ipv6Addr;
+use std::net::Ipv6Addr;
 
 pub(crate) fn is_scheme(scheme: &[u8]) -> bool {
     scheme.first().is_some_and(u8::is_ascii_alphabetic)
@@ -39,50 +40,6 @@ pub(crate) fn is_scheme(scheme: &[u8]) -> bool {
 #[must_use]
 pub fn is_field_value(s: &[u8]) -> bool {
     check_field_value(s).is_ok()
-}
-
-/// RFC 3986 characters allowed in a request target (`%` is checked apart):
-/// `unreserved / sub-delims / ":" / "@" / "/" / "?"` and the `%` that
-/// introduces a `pct-encoded` triple.
-const fn build_target() -> [bool; 256] {
-    let mut t = [false; 256];
-    let mut b = 0usize;
-    while b < 256 {
-        #[expect(clippy::cast_possible_truncation, reason = "`b` is below 256")]
-        let c = b as u8;
-        t[b] = c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b':'
-                    | b'@'
-                    | b'/'
-                    | b'?'
-                    | b'%'
-            );
-        b += 1;
-    }
-    t
-}
-
-static TARGET: [bool; 256] = build_target();
-
-#[inline]
-fn is_target_char(b: u8) -> bool {
-    TARGET[b as usize]
 }
 
 /// The length of the run of printable ASCII (`0x20` to `0x7e`) at the start
@@ -157,7 +114,7 @@ pub(crate) fn field_value_error(first: u8) -> PeerError {
 #[inline]
 #[cfg(any(test, feature = "client"))]
 pub(crate) fn is_reason(s: &[u8]) -> bool {
-    class::all(s, class::Class::FIELD_TEXT)
+    s.iter().copied().all(class::is_field_text)
 }
 
 /// Whether `s` holds only the characters a request target may: RFC 3986
@@ -249,28 +206,6 @@ pub fn is_host_value(s: &[u8]) -> bool {
     host_ok && port_ok
 }
 
-/// RFC 3986 `unreserved / sub-delims`.
-fn is_host_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'-' | b'.'
-                | b'_'
-                | b'~'
-                | b'!'
-                | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-        )
-}
-
 /// What RFC 3986 section 3.2.2 allows between the brackets of an
 /// `IP-literal`: `IPv6address / IPvFuture`.
 ///
@@ -288,7 +223,7 @@ fn is_ip_literal(inner: &[u8]) -> bool {
             && !address.is_empty()
             && address.iter().all(|&b| b == b':' || is_host_char(b));
     }
-    core::str::from_utf8(inner).is_ok_and(|s| s.parse::<Ipv6Addr>().is_ok())
+    std::str::from_utf8(inner).is_ok_and(|s| s.parse::<Ipv6Addr>().is_ok())
 }
 
 /// Whether every `%` in `host` starts a `%XX` triple.
@@ -540,7 +475,7 @@ pub(crate) fn skip_value(s: &[u8]) -> Option<&[u8]> {
 #[inline]
 #[must_use]
 pub fn is_token(s: &[u8]) -> bool {
-    !s.is_empty() && class::all(s, class::Class::TCHAR)
+    !s.is_empty() && s.iter().copied().all(is_tchar)
 }
 
 /// Whether `b` is optional whitespace: SP or HTAB, nothing else.
@@ -625,7 +560,6 @@ pub(crate) fn protocol_matches(chosen: &[u8], element: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
 
     use super::*;
 
@@ -753,7 +687,7 @@ mod tests {
         fn walk(value: &str) -> Option<Vec<(&str, bool)>> {
             let mut all = Vec::new();
             transfer_codings(value.as_bytes(), &mut 0, |name, params| {
-                all.push((core::str::from_utf8(name).unwrap(), params));
+                all.push((std::str::from_utf8(name).unwrap(), params));
             })
             .then_some(all)
         }

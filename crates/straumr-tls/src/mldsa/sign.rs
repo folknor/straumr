@@ -208,7 +208,7 @@ impl PublicKey {
         let mut acc = Acc::zero();
         let mut bytes = [0; W1_MAX_BYTES];
         let packed = &mut bytes[..p.w_bytes()];
-        for (i, row) in t1.chunks_exact(T1_BYTES).enumerate() {
+        for (i, row) in t1.as_chunks::<T1_BYTES>().0.iter().enumerate() {
             for (j, v) in z.iter().enumerate() {
                 sample::matrix(rho, i, j, &mut entry);
                 acc.add(&entry, v);

@@ -1359,7 +1359,7 @@ trait Engine: Send + 'static {
     fn begin(
         &mut self,
         request: &Request,
-        authority: straumr_http_core::Authority<'_>,
+        authority: &crate::OriginHost,
     ) -> Result<(Self::Key, Option<Self::Upload>)>;
     // `last`: the upload ends with these bytes, once all of them are taken.
     fn send(&mut self, upload: Self::Upload, bytes: &[u8], last: bool) -> Result<usize>;
@@ -1510,7 +1510,7 @@ impl<E: Engine> Session<E> {
     }
     fn admit(&mut self, job: Job, now: Instant) {
         let ahead = self.wire.output().len();
-        let begun = self.wire.begin(&job.req, job.host.authority());
+        let begun = self.wire.begin(&job.req, &job.host);
         // Also after a success, which can be the last one.
         if !self.wire.can_begin() {
             self.cap.drain(Retirement::StreamsExhausted);
@@ -3118,11 +3118,7 @@ mod tests {
         fn limit(&self) -> usize {
             2
         }
-        fn begin(
-            &mut self,
-            _: &Request,
-            _: straumr_http_core::Authority<'_>,
-        ) -> Result<((), Option<()>)> {
+        fn begin(&mut self, _: &Request, _: &crate::OriginHost) -> Result<((), Option<()>)> {
             self.0 = true;
             Ok(((), None))
         }

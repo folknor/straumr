@@ -6,8 +6,8 @@
 //! field is then looked up in it. Reading the options again for every field
 //! would cost fields times options, both of which a client controls.
 
-use alloc::{borrow::Cow, vec::Vec};
-use core::cmp::Ordering;
+use std::borrow::Cow;
+use std::cmp::Ordering;
 
 use crate::{Headers, ListElements, RequestHead};
 
@@ -57,8 +57,8 @@ pub struct HopByHop<'a> {
 }
 
 /// Shows how many names the message listed.
-impl core::fmt::Debug for HopByHop<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for HopByHop<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HopByHop")
             .field("listed", &self.listed.len())
             .finish()

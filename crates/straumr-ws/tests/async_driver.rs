@@ -199,7 +199,7 @@ async fn test_async_every_cut_of_a_transcript() {
                 let conn = if role == 0 {
                     Connection::server()
                 } else {
-                    Connection::client_with_seed([9; 32])
+                    common::masks::client([9; 32])
                 };
                 let (first, second) = wire.split_at(cut);
                 let mut ws = if leftover {
@@ -1525,7 +1525,7 @@ async fn test_async_finish_reports_a_failed_shutdown() {
         s.eof = true;
         s.fail_shutdown = true;
     });
-    let conn = Connection::client_with_seed([1; 32]);
+    let conn = common::masks::client([1; 32]);
     let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
     assert!(next(&mut ws).await.is_close());
     assert!(matches!(ws.finish().await, Err(Error::Io(_))));
@@ -2277,13 +2277,16 @@ async fn feed_admits_exact_wire_size_without_writing() {
     for masked in [false, true] {
         let (stream, _peer) = duplex(1);
         let conn = if masked {
-            Connection::client_with_seed([5; 32])
+            common::masks::client([5; 32])
         } else {
             Connection::server()
         };
         // Empty data, two 125-byte pieces and an empty Pong, plus client masks.
         let limit = 2 + 2 * 127 + 2 + if masked { 4 * 4 } else { 0 };
-        let limits = Limits::new().with_send_frame(125).with_send_ahead(limit);
+        let limits = Limits::new()
+            .try_with_send_frame(125)
+            .unwrap()
+            .with_send_ahead(limit);
         let mut ws = WebSocket::from_upgraded(stream, &[], conn.with_limits(limits));
         ws.feed("").await.unwrap();
         assert!(matches!(

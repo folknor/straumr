@@ -11,8 +11,6 @@ use std::io::{self, Write};
 use straumr_server::web::{App, Compression, Request};
 use straumr_server::{BodyLimit, FinalStatus, Method, Response};
 
-const DEFAULT_REQUESTS: u64 = 2_000;
-
 /// Counts what it is given.
 struct Sink(u64);
 impl Write for Sink {
@@ -28,7 +26,7 @@ impl Write for Sink {
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let path = args.path("body")?;
     let coding = args.choice("coding", &["gzip", "zstd"])?;
-    let requests = args.u64_or("requests", DEFAULT_REQUESTS)?;
+    let requests = args.u64("requests")?;
     if requests == 0 {
         return Err("--requests must be positive".to_owned());
     }

@@ -115,6 +115,8 @@ fn a_refused_coding_is_reported_once_with_its_reason() {
         assert!(events == expected, "{events:?}, expected {expected:?}");
     }
     // Content that is what it says, and content nobody decodes.
+    let frame = b"\x28\xb5\x2f\xfd\x20\0\x01\0\0";
+    assert_eq!(fetch("zstd", &frame.repeat(2)), None);
     assert_eq!(fetch("br", b"\x06"), None);
     assert_eq!(fetch("deflate", b"whatever"), None);
     assert!(EVENTS.lock().unwrap().is_empty());

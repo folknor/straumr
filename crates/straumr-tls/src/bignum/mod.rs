@@ -11,6 +11,8 @@
 //! inversion) is layered on top.
 
 mod boxed;
+#[cfg(test)]
+pub(crate) use boxed::multiplications;
 mod boxed_montgomery;
 #[cfg(target_arch = "x86_64")]
 mod ifma;
@@ -26,6 +28,8 @@ mod uint;
 
 pub use boxed::BoxedUint;
 pub use boxed_montgomery::BoxedMontModulus;
+#[cfg(straumr_bench)]
+pub(crate) use boxed_montgomery::bench_kernel as montgomery_bench_kernel;
 pub use montgomery::MontModulus;
 pub(crate) use montgomery::inv_mod_2_64;
 pub(crate) use mul::mac;

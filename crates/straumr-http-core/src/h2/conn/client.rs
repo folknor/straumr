@@ -232,8 +232,8 @@ pub struct RequestParts<'a> {
 
 /// Shows the method, the scheme, the names of the fields and the marks. The
 /// authority and the path are the target, of which only the lengths are shown.
-impl core::fmt::Debug for RequestParts<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for RequestParts<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             method,
             scheme,

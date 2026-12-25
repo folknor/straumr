@@ -7,7 +7,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Loopback {
     Localhost,
-    Literal(core::net::IpAddr),
+    Literal(std::net::IpAddr),
 }
 
 impl<T: AsRef<str>> Host<T> {
@@ -22,7 +22,7 @@ impl<T: AsRef<str>> Host<T> {
                     .eq_ignore_ascii_case("localhost")
                     .then_some(Loopback::Localhost);
             }
-            Self::V4(ip) => core::net::IpAddr::V4(*ip),
+            Self::V4(ip) => std::net::IpAddr::V4(*ip),
             Self::V6(ip) => ip.to_canonical(),
         };
         ip.is_loopback().then_some(Loopback::Literal(ip))
@@ -87,8 +87,8 @@ impl OwnedAuthority {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct OriginForm<'a>(&'a str);
 /// Shows the length: a path or a query can hold a token.
-impl core::fmt::Debug for OriginForm<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for OriginForm<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         crate::redact::Hidden(self.0.as_bytes()).fmt(f)
     }
 }
@@ -103,8 +103,8 @@ impl<'a> OriginForm<'a> {
 }
 
 use super::{is_host_value, trim_ows};
-use core::net::{Ipv4Addr, Ipv6Addr};
-use core::str::FromStr;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
 /// A host (RFC 3986 section 3.2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +148,7 @@ impl Host<&[u8]> {
     /// standard as addresses, and refusing them removes the disagreement.
     fn parse(s: &[u8]) -> Option<Host<&[u8]>> {
         if let [b'[', inner @ .., b']'] = s {
-            let text = core::str::from_utf8(inner).ok()?;
+            let text = std::str::from_utf8(inner).ok()?;
             return Ipv6Addr::from_str(text).ok().map(Host::V6);
         }
         if s.is_empty() || s.contains(&b'%') {
@@ -165,7 +165,7 @@ impl Host<&[u8]> {
         };
         if numeric {
             // The standard library accepts canonical dotted decimal only.
-            let text = core::str::from_utf8(s).ok()?;
+            let text = std::str::from_utf8(s).ok()?;
             return Ipv4Addr::from_str(text).ok().map(Host::V4);
         }
         Some(Host::Name(s))
@@ -198,10 +198,9 @@ impl<'a> HostPort<'a> {
         let (port, empty_port) = match rest {
             [] => (None, false),
             [b':'] => (None, true),
-            [b':', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => (
-                Some(core::str::from_utf8(digits).ok()?.parse().ok()?),
-                false,
-            ),
+            [b':', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => {
+                (Some(std::str::from_utf8(digits).ok()?.parse().ok()?), false)
+            }
             _ => return None,
         };
         Some(Self {

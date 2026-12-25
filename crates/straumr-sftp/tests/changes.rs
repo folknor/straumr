@@ -1014,7 +1014,7 @@ fn a_download_delivers_what_came_before_the_end() {
             .await;
         assert!(broken(result));
         assert_eq!(got, b"abcdef");
-        assert_eq!(checkpoint.offset, 6);
+        assert_eq!(checkpoint.offset(), 6);
         assert!(matches!(stat(&mut sftp).await, Err(Error::Disconnected)));
     });
 }
@@ -1501,7 +1501,7 @@ fn a_download_that_cannot_be_checked_keeps_its_checkpoint() {
                 ),
                 "{result:?}"
             );
-            assert_eq!((checkpoint.offset, got.len()), (3, 3));
+            assert_eq!((checkpoint.offset(), got.len()), (3, 3));
         }
     });
 }
@@ -1540,14 +1540,14 @@ fn a_short_reply_is_delivered_before_the_last_words() {
     let mut sftp = straumr_sftp::Sftp::from_command(command(), options()).unwrap();
     let (mut got, mut checkpoint) = (Vec::new(), DownloadCheckpoint::default());
     let result = sftp.download_with(remote("/a"), &mut got, &wants, &mut checkpoint);
-    check(result, &got, checkpoint.offset);
+    check(result, &got, checkpoint.offset());
     run(async {
         let mut sftp = Sftp::from_command(command(), options()).await.unwrap();
         let (mut got, mut checkpoint) = (Vec::new(), DownloadCheckpoint::default());
         let result = sftp
             .download_with(remote("/a"), &mut got, &wants, &mut checkpoint)
             .await;
-        check(result, &got, checkpoint.offset);
+        check(result, &got, checkpoint.offset());
     });
 }
 
@@ -1563,12 +1563,7 @@ fn a_server_that_begins_to_say_more_has_changed_no_file() {
         })
         .await;
         for size in [None, Some(6)] {
-            let mut checkpoint = DownloadCheckpoint {
-                path: Some(remote("/a")),
-                offset: 3,
-                size,
-                mtime: None,
-            };
+            let mut checkpoint = DownloadCheckpoint::resume(remote("/a"), 3, size, None);
             let options = DownloadOptions::default();
             let mut got = Vec::new();
             let result = sftp
@@ -1576,7 +1571,7 @@ fn a_server_that_begins_to_say_more_has_changed_no_file() {
                 .await;
             assert_eq!(result.unwrap(), 6);
             assert_eq!(got, b"def");
-            assert_eq!((checkpoint.size, checkpoint.mtime), (Some(6), Some(7)));
+            assert_eq!((checkpoint.size(), checkpoint.mtime()), (Some(6), Some(7)));
         }
     });
 }
@@ -1899,7 +1894,7 @@ fn a_checkpoint_learns_from_an_incomplete_answer() {
             .download_with(remote("/a"), &mut got, &options, &mut checkpoint)
             .await;
         assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
-        assert_eq!((checkpoint.size, checkpoint.mtime), (Some(3), Some(7)));
+        assert_eq!((checkpoint.size(), checkpoint.mtime()), (Some(3), Some(7)));
         let result = sftp
             .download_with(remote("/a"), &mut got, &options, &mut checkpoint)
             .await;

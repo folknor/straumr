@@ -172,7 +172,8 @@ fn test_detach_message_matches_event_both_paths() {
 
 #[test]
 fn test_detach_message_after_feed_refused() {
-    let mut conn = Connection::server().with_limits(Limits::new().with_input_buffer(256));
+    let mut conn =
+        Connection::server().with_limits(Limits::new().try_with_input_buffer(256).unwrap());
     let frame = client_frame(0x2, true, &[5; 100]);
     let _feed_result = conn.feed(&frame);
     assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
@@ -184,14 +185,17 @@ fn test_detach_message_after_feed_refused() {
 
 #[test]
 fn test_prepared_message_broadcast_and_refusals() {
-    let msg = PreparedMessage::text_with(&"x".repeat(300), &Limits::new().with_send_frame(125));
+    let msg = PreparedMessage::text_with(
+        &"x".repeat(300),
+        &Limits::new().try_with_send_frame(125).unwrap(),
+    );
     let mut a = Connection::server();
     let mut b = Connection::server();
     a.send_prepared(&msg).unwrap();
     b.send_prepared(&msg).unwrap();
     assert_eq!(a.output(), b.output());
     // A client reading it gets the whole text.
-    let mut client = Connection::client_with_seed([3; 32]);
+    let mut client = common::masks::client([3; 32]);
     let (events, _) = drive(&mut client, &[a.output()], false);
     assert_eq!(events, [common::Ev::Text("x".repeat(300))]);
     // Refused for a client, during fragments, past the budget.
@@ -285,7 +289,7 @@ fn test_stats_count_both_directions() {
 
 #[test]
 fn test_wipe_zeroes_and_fails() {
-    let mut conn = Connection::client_with_seed([4; 32]);
+    let mut conn = common::masks::client([4; 32]);
     conn.send_text("secret").unwrap();
     let _feed_result = conn.feed(&common::server_frame(0x1, false, b"half a secr"));
     drop(conn.poll());
@@ -349,10 +353,12 @@ fn test_retain_shrinks_buffers_after_burst() {
 
 #[test]
 fn test_input_buffer_limit_bounds_feed() {
-    let mut conn = Connection::server().with_limits(Limits::new().with_input_buffer(256));
+    let mut conn =
+        Connection::server().with_limits(Limits::new().try_with_input_buffer(256).unwrap());
     assert_eq!(conn.feed(&[0x81; 1000]), 256);
     // A 125-byte control frame still fits whole.
-    let mut conn = Connection::server().with_limits(Limits::new().with_input_buffer(1));
+    let mut conn =
+        Connection::server().with_limits(Limits::new().try_with_input_buffer(256).unwrap());
     let ping = client_frame(0x9, true, &[1; 125]);
     let (events, _) = drive(&mut conn, &[&ping], false);
     assert_eq!(events, [common::Ev::Ping(vec![1; 125])]);
@@ -371,14 +377,14 @@ fn exact_fragment_budgets_match_prepared_and_masked_wire() {
         (65_536, 65_662, 14, 2),
     ] {
         let payload = vec![9; len];
-        let limits = Limits::new().with_send_frame(max);
+        let limits = Limits::new().try_with_send_frame(max).unwrap();
         let prepared = PreparedMessage::binary_with(&payload, &limits);
         assert_eq!(prepared.len(), len + headers);
         for masked in [false, true] {
             let expected = len + headers + if masked { count * 4 } else { 0 };
             let endpoint = || {
                 if masked {
-                    Connection::client_with_seed([4; 32])
+                    common::masks::client([4; 32])
                 } else {
                     Connection::server()
                 }
@@ -440,7 +446,7 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
         Ok(())
     })
     .unwrap()
-    .with_limits(Limits::new().with_send_frame(125));
+    .with_limits(Limits::new().try_with_send_frame(125).unwrap());
 
     client.feed_all(&common::server_frame(0x9, true, b"first"));
     assert!(matches!(client.poll(), Ok(Event::Ping(b"first"))));
@@ -519,8 +525,7 @@ fn test_pong_behind_user_frame_kept() {
 fn test_client_full_output_fits_masked_pong_and_close() {
     // A client's masked Pong and Close are 131 bytes each: both must fit
     // above a full output budget.
-    let mut conn =
-        Connection::client_with_seed([7; 32]).with_limits(Limits::new().with_max_output(1000));
+    let mut conn = common::masks::client([7; 32]).with_limits(Limits::new().with_max_output(1000));
     conn.send_binary(&[0; 992]).unwrap();
     assert_eq!(conn.buffered_output(), 1000);
     let mut ping = vec![0x89, 125];

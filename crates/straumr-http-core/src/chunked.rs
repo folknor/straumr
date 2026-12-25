@@ -112,8 +112,8 @@ pub struct ChunkedDecoder {
 }
 
 /// Shows progress and limits; never body bytes.
-impl core::fmt::Debug for ChunkedDecoder {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for ChunkedDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChunkedDecoder")
             .field("total", &self.total)
             .field("done", &self.is_done())
@@ -250,7 +250,6 @@ impl ChunkedDecoder {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
 
     use super::*;
 

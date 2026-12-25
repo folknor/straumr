@@ -10,8 +10,7 @@
 //! caller's slice, with the field records written into a caller's array:
 //! they allocate nothing.
 
-use alloc::vec::Vec;
-use core::fmt;
+use std::fmt;
 
 use crate::{
     FieldSpan, InvalidHead, Limits, PeerError, RequestHead, Span, UsageError,
@@ -809,7 +808,7 @@ mod tests {
         assert_eq!(raw.bytes(), &bytes[..]);
         assert_eq!(raw.start_line().get(raw.bytes()), b"PUT /f?q HTTP/1.0");
         assert_eq!(raw.version().get(raw.bytes()), b"HTTP/1.0");
-        assert!(!alloc::format!("{raw:?}").contains("PUT"));
+        assert!(!format!("{raw:?}").contains("PUT"));
     }
 
     #[test]
@@ -833,7 +832,7 @@ mod tests {
         assert_eq!(view.persistence(), req.persistence());
         assert!(view.headers().eq(req.headers()));
         assert!(view.header_all("via").eq(req.header_all("via")));
-        assert_eq!(alloc::format!("{owned:?}"), alloc::format!("{req:?}"));
+        assert_eq!(format!("{owned:?}"), format!("{req:?}"));
         let (b, f, facts) = owned_parts(input);
         let rebuilt = OwnedRequestHead::from_parts(b, f, facts).unwrap();
         assert_eq!(rebuilt, owned);
@@ -1068,12 +1067,12 @@ mod tests {
                 }
                 Err(_) => assert!(b < 0x20 || b == 0x7f, "{b}"),
             }
-            let text = alloc::format!("x{}y", char::from(b));
+            let text = format!("x{}y", char::from(b));
             if let Ok(head) = build("/", &[("host", b"a"), (&text, b"v")]) {
                 assert!(crate::grammar::is_tchar(b));
                 assert_eq!(head.view().header(&text), Some(&b"v"[..]));
             }
-            let target = alloc::format!("/{text}");
+            let target = format!("/{text}");
             if let Ok(head) = build(&target, &[("host", b"a")]) {
                 assert_eq!(head.view().target(), target);
                 assert_eq!(head.view().headers().len(), 1);
@@ -1130,11 +1129,11 @@ mod tests {
         for path in 0..12 {
             for value in 0..40 {
                 for more in 0..5 {
-                    let target = alloc::format!("/{}", "p".repeat(path));
+                    let target = format!("/{}", "p".repeat(path));
                     let text = "v".repeat(value);
-                    let mut fields = alloc::vec![("host", &b"a"[..]), ("x", text.as_bytes())];
+                    let mut fields = vec![("host", &b"a"[..]), ("x", text.as_bytes())];
                     fields.resize(2 + more, ("y", b""));
-                    let mut wire = alloc::format!("GET {target} HTTP/1.1\r\n").into_bytes();
+                    let mut wire = format!("GET {target} HTTP/1.1\r\n").into_bytes();
                     for (name, value) in &fields {
                         crate::wire::write_field(&mut wire, name, value);
                     }
@@ -1161,7 +1160,7 @@ mod tests {
         for limits in [limits, many] {
             let mut left = limits.max_head_bytes() - b"GET / HTTP/1.1\r\n".len();
             let mut over = false;
-            let endless = core::iter::from_fn(|| {
+            let endless = std::iter::from_fn(|| {
                 assert!(!over, "there is no room for it");
                 let line = b"x: 1\r\n".len();
                 over = left < line;

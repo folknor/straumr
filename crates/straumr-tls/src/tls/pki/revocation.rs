@@ -975,7 +975,7 @@ mod ocsp_tests {
         run(&p.store, &direct).unwrap();
 
         let mut by_cert = p.store.clone();
-        by_cert.distrust_cert_sha256(crate::hash::sha256(responder.to_der()));
+        by_cert.distrust_cert_sha256(crate::CertSha256(crate::hash::sha256(responder.to_der())));
         assert_eq!(
             why(run(&by_cert, &delegated)),
             why_err(stapled(
@@ -987,7 +987,9 @@ mod ocsp_tests {
         run(&by_cert, &direct).unwrap();
 
         let mut by_key = p.store.clone();
-        by_key.distrust_spki_sha256(crate::hash::sha256(responder.spki_der().unwrap()));
+        by_key.distrust_spki_sha256(crate::SpkiSha256(crate::hash::sha256(
+            responder.spki_der().unwrap(),
+        )));
         assert_eq!(
             why(run(&by_key, &delegated)),
             why_err(stapled(
@@ -999,9 +1001,9 @@ mod ocsp_tests {
         run(&by_key, &direct).unwrap();
 
         let mut compressed = p.store.clone();
-        compressed.distrust_spki_sha256(crate::hash::sha256(
+        compressed.distrust_spki_sha256(crate::SpkiSha256(crate::hash::sha256(
             &responder_key.public_key().compressed_spki_der(),
-        ));
+        )));
         assert_eq!(
             why(run(&compressed, &delegated)),
             why(run(&by_key, &delegated))
@@ -1042,10 +1044,12 @@ mod ocsp_tests {
             .unwrap()
             .sign(&root)
             .unwrap();
-        let clean = CrlBuilder::new(&name, now(), Time::utc(2099, 1, 1, 0, 0, 0))
-            .unwrap()
-            .sign(&root)
-            .unwrap();
+        // Identical lists count once, so each needs a number of its own.
+        let clean = |number| {
+            let mut list = CrlBuilder::new(&name, now(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+            list.crl_number(number);
+            list.sign(&root).unwrap()
+        };
         let limit = Err(refused(Reason::Limit(PathLimit::Signatures)));
         for (staple, cost) in [(&direct, 1), (&delegated, 2)] {
             let fits = VERIFY_LIMITS.signatures - 1 - cost;
@@ -1056,8 +1060,8 @@ mod ocsp_tests {
                 (fits + cost, limit.clone()),
             ] {
                 let mut crls = CrlStore::new();
-                for _ in 0..count {
-                    crls.add_der(clean.to_der().to_vec()).unwrap();
+                for number in 0..count {
+                    crls.add(clean(u64::try_from(number).unwrap())).unwrap();
                 }
                 let chain = [der(&p.leaf)];
                 let verdict =
@@ -1072,14 +1076,17 @@ mod ocsp_tests {
     #[test]
     fn a_response_without_a_status_costs_nothing() {
         let p = pki();
-        let clean = crate::x509::CrlBuilder::new(
-            &DistinguishedName::common_name("Stapling Root"),
-            now(),
-            Time::utc(2099, 1, 1, 0, 0, 0),
-        )
-        .unwrap()
-        .sign(&CertSigner::Rsa(&p.root_key))
-        .unwrap();
+        // Identical lists count once, so each needs a number of its own.
+        let clean = |number| {
+            let mut list = crate::x509::CrlBuilder::new(
+                &DistinguishedName::common_name("Stapling Root"),
+                now(),
+                Time::utc(2099, 1, 1, 0, 0, 0),
+            )
+            .unwrap();
+            list.crl_number(number);
+            list.sign(&CertSigner::Rsa(&p.root_key)).unwrap()
+        };
         let try_later = [0x30, 3, 0x0a, 1, 3];
         let unsuccessful = OcspCheckError::Unsuccessful(crate::x509::OcspResponseStatus::TryLater);
         let refusal = stapled(Reason::OcspResponse(OcspRefusal::Check(unsuccessful)), 0, 0);
@@ -1090,8 +1097,8 @@ mod ocsp_tests {
             (fits + 1, refused(Reason::Limit(PathLimit::Signatures))),
         ] {
             let mut crls = CrlStore::new();
-            for _ in 0..count {
-                crls.add_der(clean.to_der().to_vec()).unwrap();
+            for number in 0..count {
+                crls.add(clean(u64::try_from(number).unwrap())).unwrap();
             }
             let policy = SignaturePolicy::modern();
             let chain = [der(&p.leaf)];

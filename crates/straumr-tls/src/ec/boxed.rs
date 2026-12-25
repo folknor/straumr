@@ -11,14 +11,11 @@
 use super::Error;
 use super::curves::{CurveId, with_curve};
 use super::ecdsa::{self, CurveArith};
-
-/// `id-ecPublicKey` (`1.2.840.10045.2.1`) - the PKCS#8 algorithm OID for
-/// elliptic-curve keys, from the one OID table in [`crate::x509::oid`].
-const EC_PUBLIC_KEY_OID: &[u64] = crate::x509::oid::EC_PUBLIC_KEY;
 use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeLess;
 use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngCore, RngError};
+use crate::x509::oid;
 use crate::zeroize::Zeroizing;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -61,46 +58,6 @@ fn in_range(v: &BoxedUint, n: &BoxedUint) -> bool {
     // `Ok`/`Err`, or an RFC 6979 / rejection-sampling decision whose only
     // observable is the (public) retry count.
     super::scalar_in_range(v.ct_is_zero(), v.ct_lt(n))
-}
-
-/// A uniformly random scalar in `[1, n-1]` via rejection sampling.
-///
-/// Reducing a uniform byte string modulo `n` would give some scalars
-/// more preimages than others. Instead reject zero and every sample ≥ n.
-///
-/// Stop after 128 rejected draws. For supported curves, independent uniform
-/// draws are each accepted with probability above 1/2.
-fn random_scalar<R: RngCore>(
-    curve: CurveId,
-    n: &BoxedUint,
-    rng: &mut R,
-) -> Result<BoxedUint, RngError> {
-    let bytes = curve.order_len();
-    // Mask the high byte to `n.bit_len()` bits so the draw is uniform over
-    // `[0, 2^n.bit_len())` rather than `[0, 2^(8*order_len))` - without this
-    // step only about 1 in 128 draws would be accepted on P-521.
-    let nbits = n.bit_len();
-    let high_keep_bits = ((nbits - 1) % 8) + 1;
-    let high_mask = if high_keep_bits == 8 {
-        0xff
-    } else {
-        (1u8 << high_keep_bits) - 1
-    };
-    for _ in 0..128 {
-        let mut buf = Zeroizing::new(vec![0u8; bytes]);
-        rng.try_fill_bytes(&mut buf)?;
-        buf[0] &= high_mask;
-        let candidate = BoxedUint::from_be_bytes(&buf);
-        // The raw bytes are the secret scalar; don't leave them on the heap.
-        // Accept iff 1 ≤ candidate < n; non-short-circuiting `&` so the
-        // candidate's low limbs don't shape the timing of a rejection. The
-        // verdict is public (FIPS 186-5 A.4.2 rejection sampling: only the
-        // retry count, independent of the accepted scalar, is observable).
-        if in_range(&candidate, n) {
-            return Ok(candidate);
-        }
-    }
-    Err(RngError::RetryLimitExceeded)
 }
 
 fn derive_public_key(curve: CurveId, d: &BoxedUint) -> BoxedEcPublicKey {
@@ -180,13 +137,13 @@ impl BoxedEcdsaPrivateKey {
     /// cryptographically secure CSPRNG (see [`CryptoRng`]).
     ///
     /// Returns the entropy source's error on failure.
-    /// Returns [`RngError::RetryLimitExceeded`] if all 128 draws are rejected.
+    /// Returns [`RngError::RetryLimitExceeded`] if all allowed draws are rejected.
     pub fn try_generate<R: RngCore + CryptoRng>(
         curve: CurveId,
         rng: &mut R,
     ) -> Result<Self, RngError> {
         let n = with_curve!(curve, |c| c.order());
-        let d = random_scalar(curve, &n, rng)?;
+        let d = crate::bignum::prime::uniform_below(1, &n, rng)?;
         Ok(Self { curve, d })
     }
 
@@ -490,7 +447,7 @@ impl BoxedEcdsaPrivateKey {
         use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
         let algid = encode_sequence(
             &[
-                oid_tlv(EC_PUBLIC_KEY_OID),
+                oid_tlv(oid::EC_PUBLIC_KEY),
                 self.curve.to_ec_parameters_der(),
             ]
             .concat(),
@@ -536,7 +493,7 @@ impl BoxedEcdsaPrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, Error> {
-        if info.alg_oid != EC_PUBLIC_KEY_OID {
+        if info.alg_oid != oid::EC_PUBLIC_KEY {
             return Err(Error::Malformed);
         }
         let curve = CurveId::from_ec_parameters_der(info.alg_params.ok_or(Error::Malformed)?)?;
@@ -621,59 +578,14 @@ impl BoxedEcdhPrivateKey {
     /// `OsRng` or an HMAC-DRBG seeded from one.
     ///
     /// Returns the entropy source's error on failure.
-    /// Returns [`RngError::RetryLimitExceeded`] if all 128 draws are rejected.
+    /// Returns [`RngError::RetryLimitExceeded`] if all allowed draws are rejected.
     pub fn try_generate<R: RngCore + CryptoRng>(
         curve: CurveId,
         rng: &mut R,
     ) -> Result<Self, RngError> {
         let n = with_curve!(curve, |c| c.order());
-        let d = random_scalar(curve, &n, rng)?;
+        let d = crate::bignum::prime::uniform_below(1, &n, rng)?;
         Ok(Self { curve, d })
-    }
-
-    /// Creates an ECDH private key from a big-endian scalar on `curve`.
-    #[cfg(test)]
-    pub fn from_bytes(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
-        let d = BoxedUint::from_be_bytes(bytes);
-        let n = with_curve!(curve, |c| c.order());
-        if in_range(&d, &n) {
-            Ok(BoxedEcdhPrivateKey { curve, d })
-        } else {
-            Err(Error::InvalidInput)
-        }
-    }
-
-    /// The secret scalar `d`, big-endian, [`CurveId::order_len`] bytes
-    /// wide (zero-padded), in a [`Zeroizing`] buffer - the inverse of
-    /// [`from_bytes`](Self::from_bytes). See
-    /// [`BoxedEcdsaPrivateKey::to_bytes`].
-    #[cfg(test)]
-    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(self.d.to_be_bytes(self.curve.order_len()))
-    }
-
-    /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` carrying an
-    /// `id-ecPublicKey` key - the same document
-    /// [`BoxedEcdsaPrivateKey::from_pkcs8_der`] reads. An EC private key is
-    /// a scalar on a named curve, usable for ECDH as much as for ECDSA; this
-    /// is how a PKCS#8 / PEM key is loaded for key agreement.
-    #[cfg(test)]
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        BoxedEcdsaPrivateKey::from_pkcs8_der(der).map(Self::from)
-    }
-
-    /// Parses an unencrypted PKCS#8 PEM private key
-    /// (`-----BEGIN PRIVATE KEY-----`) for ECDH. See
-    /// [`from_pkcs8_der`](Self::from_pkcs8_der).
-    #[cfg(test)]
-    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
-        BoxedEcdsaPrivateKey::from_pkcs8_pem(pem).map(Self::from)
-    }
-
-    /// The named curve this key lives on.
-    #[cfg(test)]
-    pub fn curve(&self) -> CurveId {
-        self.curve
     }
 
     /// The public key `d * G` to send to the peer.
@@ -695,6 +607,33 @@ impl BoxedEcdhPrivateKey {
 }
 
 #[cfg(test)]
+impl BoxedEcdhPrivateKey {
+    /// Creates an ECDH private key from a big-endian scalar on `curve`.
+    pub(crate) fn from_bytes(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
+        let d = BoxedUint::from_be_bytes(bytes);
+        let n = with_curve!(curve, |c| c.order());
+        if in_range(&d, &n) {
+            Ok(BoxedEcdhPrivateKey { curve, d })
+        } else {
+            Err(Error::InvalidInput)
+        }
+    }
+
+    /// The secret scalar `d`, big-endian, [`CurveId::order_len`] bytes
+    /// wide (zero-padded), in a [`Zeroizing`] buffer - the inverse of
+    /// [`from_bytes`](Self::from_bytes). See
+    /// [`BoxedEcdsaPrivateKey::to_bytes`].
+    pub(crate) fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.d.to_be_bytes(self.curve.order_len()))
+    }
+
+    /// The named curve this key lives on.
+    pub(crate) fn curve(&self) -> CurveId {
+        self.curve
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ec::curves::P256_ENGINE;
@@ -706,14 +645,14 @@ mod tests {
     }
 
     #[test]
-    fn key_generation_rejects_a_stuck_rng_after_128_draws() {
+    fn key_generation_rejects_a_stuck_rng_at_draw_limit() {
         #[derive(Default)]
         struct StuckRng(usize);
 
         impl RngCore for StuckRng {
             fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
                 self.0 += 1;
-                assert!(self.0 <= 128);
+                assert!(self.0 <= crate::bignum::prime::DRAW_LIMIT);
                 dest.fill(0);
                 Ok(())
             }
@@ -726,14 +665,14 @@ mod tests {
             BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).err(),
             Some(RngError::RetryLimitExceeded)
         );
-        assert_eq!(rng.0, 128);
+        assert_eq!(rng.0, crate::bignum::prime::DRAW_LIMIT);
 
         let mut rng = StuckRng::default();
         assert_eq!(
             BoxedEcdhPrivateKey::try_generate(CurveId::P521, &mut rng).err(),
             Some(RngError::RetryLimitExceeded)
         );
-        assert_eq!(rng.0, 128);
+        assert_eq!(rng.0, crate::bignum::prime::DRAW_LIMIT);
     }
 
     // RFC 6979 A.2.5 - P-256, SHA-256, message "sample".
@@ -920,7 +859,7 @@ mod tests {
         };
         for &curve in CurveId::ALL {
             let params = curve.to_ec_parameters_der();
-            let alg = encode_sequence(&[oid_tlv(EC_PUBLIC_KEY_OID), params.clone()].concat());
+            let alg = encode_sequence(&[oid_tlv(oid::EC_PUBLIC_KEY), params.clone()].concat());
             let width = curve.order_len();
             let public = |scalar: u8| {
                 BoxedEcdsaPrivateKey::from_bytes(curve, &[scalar])
@@ -1009,7 +948,7 @@ mod tests {
         let pkcs8 = |inner: Vec<u8>| {
             let algid = encode_sequence(
                 &[
-                    oid_tlv(EC_PUBLIC_KEY_OID),
+                    oid_tlv(oid::EC_PUBLIC_KEY),
                     oid_tlv(CurveId::P256.named_curve_oid()),
                 ]
                 .concat(),

@@ -66,14 +66,6 @@ impl Args {
         text.parse().map_err(|e| format!("--{name} {text:?}: {e}"))
     }
 
-    /// An unsigned integer with a default.
-    pub fn u64_or(&mut self, name: &str, default: u64) -> Result<u64, Failure> {
-        match self.values.remove(name) {
-            None => Ok(default),
-            Some(text) => text.parse().map_err(|e| format!("--{name} {text:?}: {e}")),
-        }
-    }
-
     /// One of `choices`.
     pub fn choice(&mut self, name: &str, choices: &[&str]) -> Result<String, Failure> {
         let value = self.string(name)?;
@@ -103,7 +95,7 @@ pub struct Report {
 impl Report {
     /// Adds one `key=value` line.
     pub fn put(&mut self, key: &str, value: impl std::fmt::Display) {
-        debug_assert!(
+        assert!(
             !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "report key {key:?}"
         );

@@ -113,7 +113,7 @@ impl ChaCha20Poly1305 {
     /// against the counter limit.
     #[cfg(target_arch = "x86_64")]
     fn stitched(&self, mac: &mut Poly1305, nonce: &[u8; 12], buf: &mut [u8], open: bool) -> usize {
-        let Some(isa) = self.backend.ifma else {
+        let Some(isa) = self.backend.stitching() else {
             return 0;
         };
         let (passes, _) = buf.as_chunks_mut::<PASS_BYTES>();

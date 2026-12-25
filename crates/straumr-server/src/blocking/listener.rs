@@ -4,7 +4,7 @@
 use super::endpoint::{Endpoint, Security, Source};
 use super::*;
 use crate::{
-    ListenerEvent, Peer,
+    ListenerError, ListenerEvent, Peer,
     admission::{AdmissionQueue, Demand, Places, Stage},
     time::MAX_WAIT,
 };
@@ -920,8 +920,10 @@ impl Listen {
         run: &Arc<impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static>,
         waiting: &mut AdmissionQueue<Waiting>,
     ) -> io::Result<()> {
-        for bound in &self.sources {
-            bound.prepare()?;
+        for (source, bound) in self.sources.iter().enumerate() {
+            bound
+                .prepare()
+                .map_err(|e| ListenerError::wrap(source, "get ready", e))?;
         }
         let stop = &self.events.stop;
         let mut id = 0u64;
@@ -980,7 +982,7 @@ impl Listen {
                         }
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(ListenerError::wrap(source, "accept", error)),
                 };
                 quiet = false;
                 *retry = crate::admission::AcceptBackoff::default();
@@ -1021,15 +1023,20 @@ impl Listen {
                 use rustix::event::{PollFd, PollFlags, poll};
                 fds.push(PollFd::new(&wake, PollFlags::IN));
                 fds.extend(ready_sources.map(Source::poll_fd));
-                let timeout = timeout.map(super::endpoint::timespec);
-                match poll(&mut fds, timeout.as_ref()) {
+                let limit = timeout.map(super::endpoint::timespec);
+                match poll(&mut fds, limit.as_ref()) {
                     Ok(_) | Err(rustix::io::Errno::INTR) => {}
                     Err(error) => {
                         let error = io::Error::from(error);
                         straumr_diagnostics::report!(
                             straumr_diagnostics::Event::ServerPollWaitFailed { kind: error.kind() }
                         );
-                        return Err(error);
+                        if !retryable_wait(&error) {
+                            return Err(error);
+                        }
+                        let delay = self.admission.accept_retry;
+                        stop.pause(timeout.map_or(delay, |limit| limit.min(delay)));
+                        continue;
                     }
                 }
                 let mut events = [0; 64];
@@ -1147,6 +1154,29 @@ impl Listen {
         }
         None
     }
+}
+
+fn retryable_wait(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock
+    )
+}
+
+#[test]
+fn wait_resource_pressure_and_listener_context() {
+    assert!(retryable_wait(&io::ErrorKind::OutOfMemory.into()));
+    assert!(retryable_wait(&io::ErrorKind::WouldBlock.into()));
+    assert!(!retryable_wait(&io::ErrorKind::InvalidInput.into()));
+    let system = || io::Error::from_raw_os_error(13);
+    let error = ListenerError::wrap(3, "accept", system());
+    assert_eq!(error.kind(), system().kind());
+    assert_eq!(error.to_string(), "listener 3 could not accept");
+    let payload = error.get_ref().unwrap();
+    let payload = payload.downcast_ref::<ListenerError>().unwrap();
+    assert_eq!(payload.listener(), 3);
+    assert_eq!(payload.error().raw_os_error(), Some(13));
+    assert!(std::error::Error::source(payload).is_some());
 }
 
 pub(crate) fn retryable_accept(error: &io::Error) -> bool {

@@ -1323,6 +1323,7 @@ pub(crate) mod tokio {
             ErrorKind::Interrupted,
         ] {
             let mut stream = Stream {
+                // budget: fixed: one error kind in a box
                 io: Box::new(Says(Some(kind))),
                 tls_peer: None,
                 handshake: None,

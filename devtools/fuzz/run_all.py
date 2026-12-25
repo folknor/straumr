@@ -1,6 +1,6 @@
 """Runs the fuzz targets, one process at a time: run_all.py [SECONDS] [SEED] [TARGET...]
 
-SECONDS is for each target: 10 by default, 120 at most. Every target is a
+SECONDS is for each target: 10 by default. Every target is a
 `brokkr run` of its own, so it waits for the brokkr lock, holds it while it
 fuzzes, and lets others in before the next.
 

@@ -62,7 +62,7 @@ fn test_close_server_initiated_completes() {
 
 #[test]
 fn test_client_close_from_server_echoed_masked() {
-    let mut client = Connection::client_with_seed([4; 32]);
+    let mut client = common::masks::client([4; 32]);
     let wire = server_frame(0x8, true, &close_payload(1000, "bye"));
     let (events, out) = drive(&mut client, &[&wire], false);
     assert_eq!(events, [Ev::Close(Some((1000, "bye".into())))]);
@@ -81,7 +81,7 @@ fn test_client_close_from_server_echoed_masked() {
 
 #[test]
 fn buffered_peer_close_survives_eof_until_echo_drains() {
-    let mut client = Connection::client_with_seed([4; 32]);
+    let mut client = common::masks::client([4; 32]);
     let wire = server_frame(0x8, true, &close_payload(1000, ""));
     assert_eq!(client.feed(&wire), wire.len());
     client.feed_eof();
@@ -96,7 +96,7 @@ fn buffered_peer_close_survives_eof_until_echo_drains() {
 
 #[test]
 fn test_close_client_initiated_completes() {
-    let mut client = Connection::client_with_seed([5; 32]);
+    let mut client = common::masks::client([5; 32]);
     let mut server = Connection::server();
     client.close(CloseCode::NORMAL, "done").unwrap();
     let wire = client.output().to_vec();
@@ -193,7 +193,10 @@ fn test_failure_reported_once_then_closed() {
 
 #[test]
 fn protocol_failures_emit_their_close_code() {
-    let small = Limits::new().with_max_frame(1000).with_max_message(2500);
+    let small = Limits::new()
+        .try_with_max_frame(1000)
+        .unwrap()
+        .with_max_message(2500);
     let over = [
         client_frame(0x2, false, &[0; 1000]),
         client_frame(0x0, false, &[0; 1000]),

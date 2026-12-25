@@ -7,8 +7,6 @@
 //! validated when it completes; field positions are stored as offsets from the
 //! start of the head so it can be read back without copying.
 
-use alloc::vec::Vec;
-
 use crate::{
     Limits, PeerError,
     fields::is_trailer_forbidden,
@@ -83,7 +81,7 @@ impl Span {
     /// The method, target or field name that a validated head has here.
     #[inline]
     pub(crate) fn text<'b>(&self, head: &'b [u8]) -> &'b str {
-        core::str::from_utf8(self.get(head)).expect("validated ASCII text")
+        std::str::from_utf8(self.get(head)).expect("validated ASCII text")
     }
 
     /// The span's length in bytes (0 for a reversed span).
@@ -719,7 +717,7 @@ impl UpgradeHeadScan {
 #[cfg(test)]
 #[test]
 fn test_shared_upgrade_scanner_advances_once_per_byte() {
-    let mut wire = alloc::vec::Vec::from(&b"GET / HTTP/1.1\r\n"[..]);
+    let mut wire = Vec::from(&b"GET / HTTP/1.1\r\n"[..]);
     while wire.len() < 16 * 1024 - 40 {
         wire.extend_from_slice(b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
     }
@@ -839,7 +837,6 @@ fn field_name_error(line: &[u8]) -> PeerError {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
 
     use super::*;
 

@@ -32,9 +32,6 @@ pub(crate) const fn frame_len(body: usize) -> usize {
 pub(crate) const MAX_CLOSE_FRAME: usize =
     frame_len(1 + std::mem::size_of::<u32>() + frame_len(MAX_HANDLE));
 
-/// How much of what is not SFTP an error quotes.
-const QUOTED_TEXT: usize = 120;
-
 impl Attrs {
     fn encode(&self, out: &mut RequestBody<'_>) -> Result<()> {
         let mut flags = 0;
@@ -712,7 +709,11 @@ fn message_length(prefix: [u8; PREFIX], rest: &[u8]) -> Result<usize> {
         .iter()
         .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
     {
-        let text = [&prefix, &rest[..rest.len().min(QUOTED_TEXT - PREFIX)]].concat();
+        let text = [
+            &prefix,
+            &rest[..rest.len().min(crate::text::QUOTED_TEXT - PREFIX)],
+        ]
+        .concat();
         return Err(protocol(Violation::NotSftp(ForeignText::new(text))));
     }
     Err(protocol(Violation::MessageLength(u32::from_be_bytes(

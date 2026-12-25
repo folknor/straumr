@@ -284,8 +284,8 @@ fn key_expansion(backend: Backend, key: &[u8], out: &mut [u8]) {
     let total_words = out.len() / 4;
     // At most 60 words (AES-256: 4 × 15).
     let mut w = [0u32; 60];
-    for (wi, k) in w.iter_mut().zip(key.chunks_exact(4)) {
-        *wi = u32::from_le_bytes(k.try_into().expect("4-byte word"));
+    for (wi, k) in w.iter_mut().zip(key.as_chunks::<4>().0) {
+        *wi = u32::from_le_bytes(*k);
     }
 
     let mut rcon = 1u8;
@@ -305,8 +305,8 @@ fn key_expansion(backend: Backend, key: &[u8], out: &mut [u8]) {
         }
         w[i] = w[i - nk] ^ t;
     }
-    for (o, wi) in out.chunks_exact_mut(4).zip(w.iter()) {
-        o.copy_from_slice(&wi.to_le_bytes());
+    for (o, wi) in out.as_chunks_mut::<4>().0.iter_mut().zip(w.iter()) {
+        *o = wi.to_le_bytes();
     }
     // The word array is a second copy of the whole schedule.
     crate::zeroize::Zeroize::zeroize(&mut w);
@@ -344,6 +344,22 @@ mod tests {
     use super::*;
     use crate::test_util::from_hex;
     use soft::{aes_round_soft, inv_mix_columns, inv_shift_rows, sub_layer};
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hardware_wipes_round_keys() {
+        crate::cpu::levels::at_every_level("aes wipes", || {
+            if matches!(detect_backend(), Backend::Software) {
+                return;
+            }
+            let cipher = AesKey::from(Aes256::new(&crate::Zeroizing::new([0u8; 32])));
+            let mut buf = [0u8; 128];
+            let encrypted = crate::cpu::count_wiped(|| cipher.encrypt_blocks(&mut buf));
+            let decrypted = crate::cpu::count_wiped(|| cipher.decrypt_blocks(&mut buf));
+            assert!(encrypted >= 15);
+            assert!(decrypted >= 15);
+        });
+    }
 
     /// A buffer that is not a whole number of blocks is rejected outright
     /// (in release builds too) instead of having its tail skipped.

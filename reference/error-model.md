@@ -33,8 +33,8 @@ knows both. Most faults this model was made for were in such conversions.
 6. **Our errors neither print nor hold a rejected text, URL, credential or parser's
    message.** They say which field broke which rule. The exceptions are numbers; the head
    of a refusal, held for deliberate access and not printed; and in straumr-sftp the paths
-   an operation works on and what a server or `ssh` said, on one line and escaped, since
-   there is no other explanation. A path given as a setting is no exception: the name of the
+   an operation works on and what a server or `ssh` said, on one line, escaped and without the
+   middle if it is long, since there is no other explanation. A path given as a setting is no exception: the name of the
    setting says which it is. This is about what we write. An error of somebody else, such as
    a TLS factory's, is kept as a cause, and `source()` gives it with whatever it says.
 7. **A cause survives until the caller has it.** Nothing rebuilds an error from its kind
@@ -241,7 +241,10 @@ failure, unless it is directly the `BodyError` of the request.
 A driver that serves one connection returns what ended it as a `ConnectionError`. What goes
 wrong besides, and everything in a listener, goes to one `EventSink`. Its channel never waits
 for the receiver: an event without room is dropped and counted. A request holds the channel
-weakly, and work that may outlive its connection strongly.
+weakly, and work that may outlive its connection strongly. Only what a listener
+cannot recover from ends the server, as a `ListenerError`: it names the listener and what that
+could not do, and has the system's own error, with its code, as its source. A failure of the
+wait for all listeners is nobody's in particular and stays the system's error.
 
 A 408 is only for a budget of the driver itself that is marked as such. Any other `TimedOut`
 can be that of a dead connection. Errors with the mark reach the application, which may pass

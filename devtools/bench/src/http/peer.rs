@@ -36,7 +36,7 @@ const MAX_CONNECTIONS: usize = 8192;
 /// Serves until stdin closes.
 pub fn run(args: &mut Args) -> Outcome {
     let wire = Wire::parse(args)?;
-    let send_continue = super::choice_or(args, "continue", &["no", "yes"], "no")? == "yes";
+    let send_continue = args.choice("continue", &["no", "yes"])? == "yes";
     let addr = match wire {
         Wire::H1 => h1()?,
         Wire::H2 => h2(send_continue)?,
@@ -117,8 +117,8 @@ fn h2(send_continue: bool) -> Result<SocketAddr, Failure> {
                 let mut stream = match stream {
                     Ok(stream) => stream,
                     Err(e) => {
-                        eprintln!("note: the HTTP/2 peer could not accept: {e}");
-                        continue;
+                        eprintln!("error: the HTTP/2 peer could not accept: {e}");
+                        std::process::exit(1);
                     }
                 };
                 let spawned = std::thread::Builder::new()
@@ -130,6 +130,7 @@ fn h2(send_continue: bool) -> Result<SocketAddr, Failure> {
                     });
                 if let Err(e) = spawned {
                     eprintln!("error: the HTTP/2 peer cannot start a connection thread: {e}");
+                    std::process::exit(1);
                 }
             }
         })
@@ -216,7 +217,7 @@ fn serve(conn: &mut ServerConn, send_continue: bool) -> Result<(), Failure> {
                 let plan = conn
                     .send_headers(stream, straumr_http_core::status::CONTINUE, &[], false)
                     .map_err(|e| format!("100 Continue: {e}"))?;
-                debug_assert_eq!(plan, ResponsePlan::Interim);
+                assert_eq!(plan, ResponsePlan::Interim);
             }
             Action::Answer(stream) => answer_h2(conn, stream)?,
             Action::Release(stream, n, end) => {
@@ -242,7 +243,7 @@ fn answer_h2(conn: &mut ServerConn, stream: StreamId) -> Result<(), Failure> {
     if plan == ResponsePlan::Ended {
         return Ok(());
     }
-    debug_assert_eq!(plan, ResponsePlan::Body);
+    assert_eq!(plan, ResponsePlan::Body);
     let sent = conn
         .send_data(stream, ANSWER, true)
         .map_err(|e| format!("response body: {e}"))?;

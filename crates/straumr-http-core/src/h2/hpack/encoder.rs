@@ -1,7 +1,5 @@
 //! The HPACK encoder (RFC 7541 sections 4, 6, and 7).
 
-use alloc::vec::Vec;
-
 use super::table::Table;
 use super::{HeaderField, huffman, int};
 

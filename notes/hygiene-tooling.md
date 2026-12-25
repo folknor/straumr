@@ -161,42 +161,6 @@ Disagreement is refused by whichever is narrower, so it costs a run and not a wr
 is useful: it checks what the instrument claims. Keeping them in step: a `straumr-bench describe` that prints its
 choices, compared with the TOML by a script check, or accept it. Not worth more than that.
 
-## TOOL-010 - Constants of the fuzz engine that its users restate
-
-*From `tooling`; paths relative to the repository.*
-
-`MAX_LEN` (4096) in `devtools/fuzz/engine/src/lib.rs` is private. `capped` in `fuzz/src/http1.rs`
-writes 4096 again, and the header of `pq.rs` states it in prose and depends on it. The bound of 120 seconds
-is in `main_in`, and in the docstring of both `run_all.py`. The five seconds that an input may
-take, the 60 seconds between reports and the default seed are unnamed literals in the middle of `fuzz` and
-`main_in`, while `gzip.rs` sizes `MAX_PIECES` to stay "well inside the time that the engine allows".
-
-Fix: `pub const MAX_INPUT`, `INPUT_LIMIT`, `MAX_SECONDS` at the top of the engine, used by the
-targets. The runner need not know the maximum, as the binary refuses it. Enforceable: by the constant.
-
-## TOOL-011 - Every bench has a second set of defaults in the instrument, never used and partly wrong
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed.** The scripts always pass every param, so the fallbacks in the Rust instruments
-are read only by someone who starts the binary by hand, and then they measure something else:
-
-| workload | default in `brokkr.d/` | default in the instrument |
-|---|---|---|
-| `http-send --requests` | 4000000 | `DEFAULT_REQUESTS` = 1000000 |
-| `http-send --protocol` | `h2` | `h1` (`Wire::parse`) |
-| `http-compress --requests` | 5000 | `DEFAULT_REQUESTS` = 2000 |
-
-Others are equal copies: `http-reply` (20000, depth 1, blocking, buffered), `http-idle` (100, 60, no),
-`sftp-idle` (16, 60, 20, in the TOML, in the Lua and in the Rust), `sftp-decode` (`feed` 65536).
-The comment on the `http-send` one explains that it makes a minute at "tens of microseconds", the
-TOML says 15 to 17 us. `Args` in `common.rs` promises that "a misspelt flag never runs a default workload";
-a forgotten one does.
-
-Fix: delete `Args::u64_or`, `Args::optional` for anything but `sftp-server`, and `choice_or`, and make
-all of them required, as the crypto and PKI instruments already do. Enforceable: yes, once the
-functions are gone there is no way to write a default.
-
 ## TOOL-012 - A free-form packet size that no bench can ask for
 
 *From `tooling`; paths relative to the repository.*
@@ -676,14 +640,6 @@ Its one extra is TLS 1.3 with ECDSA P-256 and X25519 alone. Move: a param of `tl
   measurement" (`ec/p256.rs`, `ec/p256_field.rs`, `cipher/mod.rs`, `tests/drivers.rs`): written before the script benches, outside
   brokkr's store, comparable with nothing. The one in `cipher/mod.rs` looks covered by `tls-bulk`; for the field arithmetic
   there is no bench.
-
-## TOOL-034 - `sftp-idle` leaves a file of process numbers behind and kills by it
-
-*From `tooling`; paths relative to the repository.*
-
-`sftp-idle` (`devtools/bench/src/sftp/idle.rs`) writes `sftp-idle-holders.pid` into the current directory and does not remove it. Under brokkr that is the
-iteration's own. Started by hand it is the checkout. It should be a param, or go by a pipe. It then runs
-`kill` on the numbers it reads back.
 
 ## TOOL-035 - What else the tools assume about where they run
 

@@ -380,13 +380,13 @@ mod tests {
                 *b = (x as u8).wrapping_add(j as u8 * 8);
             }
             let mut words = [0u64; 4];
-            for (w, c) in words.iter_mut().zip(bytes.chunks_exact(8)) {
-                *w = u64::from_le_bytes(c.try_into().unwrap());
+            for (w, c) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                *w = u64::from_le_bytes(*c);
             }
             let mut inv = words;
             sub_words(&mut words, false);
             sub_words(&mut inv, true);
-            for ((w, v), c) in words.iter().zip(&inv).zip(bytes.chunks_exact(8)) {
+            for ((w, v), c) in words.iter().zip(&inv).zip(bytes.as_chunks::<8>().0) {
                 for ((o, p), &i) in w.to_le_bytes().iter().zip(v.to_le_bytes()).zip(c) {
                     assert_eq!(*o, sub_byte(i));
                     assert_eq!(p, inv_sub_byte(i));

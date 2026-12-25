@@ -6,8 +6,7 @@ use crate::{
     redact::{Hidden, Name},
     wire::write_field,
 };
-use alloc::vec::Vec;
-use core::{fmt, slice};
+use std::{fmt, slice};
 
 /// The bytes may include a start line and final CRLF on parsed heads.
 /// Only builders append or compact fields, always in canonical wire form.

@@ -88,7 +88,7 @@ fn test_keepalive_idle_timeout_queues_close_1001_once() {
 
 #[test]
 fn test_keepalive_close_timeout_sends_nothing_more() {
-    let mut conn = Connection::client_with_seed([1; 32]).with_keepalive(Keepalive::new());
+    let mut conn = common::masks::client([1; 32]).with_keepalive(Keepalive::new());
     let _on_time_result = conn.on_time(Millis(100));
     conn.close(CloseCode::NORMAL, "").unwrap();
     let _ = drain(&mut conn);
@@ -170,7 +170,7 @@ fn test_should_close_transport_server_after_exchange() {
 
 #[test]
 fn test_should_close_transport_client_waits_for_eof() {
-    let mut conn = Connection::client_with_seed([2; 32]);
+    let mut conn = common::masks::client([2; 32]);
     let _feed_result = conn.feed(&common::server_frame(0x8, true, &1000u16.to_be_bytes()));
     assert!(matches!(conn.poll(), Ok(Event::Close(Some(_)))));
     let _ = drain(&mut conn);

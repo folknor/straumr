@@ -202,10 +202,10 @@ impl Engine for H1Engine {
     fn begin(
         &mut self,
         r: &Request,
-        host: straumr_http_core::Authority<'_>,
+        host: &crate::OriginHost,
     ) -> Result<((), Option<h1::BodyToken>)> {
         let forward = !matches!(self.forward, Forward::Direct);
-        if forward && r.url.scheme() != "http" {
+        if forward && host.scheme() != straumr_http_core::h2::conn::Scheme::Http {
             return Err(Error::invalid(InvalidRequest::Route));
         }
         let empty = r.body.is_empty();
@@ -236,7 +236,8 @@ impl Engine for H1Engine {
         // requests of 15 and 17 us. Part of that is checks any writer needs.
         // Saving the rest takes a second, borrowed input to the core's writer
         // that can undo a partly written head; it was not judged worth that.
-        let mut head = h1::Request::new(r.method.clone(), target).header("host", host.as_str());
+        let mut head =
+            h1::Request::new(r.method.clone(), target).header("host", host.authority().as_str());
         if let Some(prepared) = &prepared {
             head = head.close();
             if let Some(value) = &prepared.header {
@@ -389,7 +390,7 @@ mod tests {
             .body(Body::bytes(b"abc"));
         request.expect_continue = true;
         let host = OriginHost::from_url(request.url.clone()).unwrap();
-        let token = wire.begin(&request, host.authority()).unwrap().1.unwrap();
+        let token = wire.begin(&request, &host).unwrap().1.unwrap();
         let refused = |wire: &mut H1Engine, bytes| {
             let error = wire.send(token, bytes, true).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Invariant));
@@ -476,7 +477,7 @@ mod tests {
             let mut wire = H1Engine::new(&settings, Some(hook));
             let request = Request::get("http://example.com/").unwrap();
             let host = OriginHost::from_url(request.url.clone()).unwrap();
-            wire.begin(&request, host.authority()).unwrap();
+            wire.begin(&request, &host).unwrap();
             let now = Instant::now();
             for step in steps {
                 match step {
@@ -556,7 +557,7 @@ mod tests {
             let mut request = Request::get("http://example.com/").unwrap();
             request.method = method;
             let host = OriginHost::from_url(request.url.clone()).unwrap();
-            let begun = wire.begin(&request, host.authority()).err();
+            let begun = wire.begin(&request, &host).err();
             assert_eq!(begun.as_ref().map(Error::kind), failure, "{end:?}");
             if end == End::NoHead {
                 let error = begun.unwrap();
@@ -579,7 +580,7 @@ mod tests {
 
             let queued = wire.output().to_vec();
             request.method = Method::GET;
-            let again = wire.begin(&request, host.authority()).err().unwrap();
+            let again = wire.begin(&request, &host).err().unwrap();
             assert_eq!(again.kind(), invariant, "{end:?}");
             // The core may refuse it as well, and would be the source then. Here
             // the source is the place where this crate refused it itself.
@@ -608,7 +609,7 @@ mod tests {
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         for sent in [0, 1] {
             let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
-            wire.begin(&request, host.authority()).unwrap();
+            wire.begin(&request, &host).unwrap();
             wire.consume(wire.output().len(), now);
             assert_eq!(wire.feed(ANSWER, false, now).unwrap(), ANSWER.len());
             assert!(matches!(
@@ -617,7 +618,7 @@ mod tests {
             ));
             assert!(wire.response_end(false).unwrap().is_none());
 
-            wire.begin(&request, host.authority()).unwrap();
+            wire.begin(&request, &host).unwrap();
             wire.consume(sent, now);
             let fed = wire.feed(ANSWER, false, now);
             if sent == 0 {

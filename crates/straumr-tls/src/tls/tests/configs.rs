@@ -416,7 +416,11 @@ fn the_private_profile_has_no_exceptions() {
             beyond(PolicySetting::Issuers),
         ),
         (
-            |b| b.issuers(IssuerPolicy::only_private_p256([[7; 32]])),
+            |b| {
+                b.issuers(IssuerPolicy::only_private_p256([crate::CertSha256(
+                    [7; 32],
+                )]))
+            },
             beyond(PolicySetting::Issuers),
         ),
         (

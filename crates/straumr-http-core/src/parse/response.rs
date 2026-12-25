@@ -10,7 +10,7 @@ use crate::{
     headers::{find_header, header_values},
     raw::{Parsed, RawHead, head_len},
 };
-use core::fmt;
+use std::fmt;
 
 /// A parsed response head, borrowed from the client connection's buffer.
 ///
@@ -77,7 +77,7 @@ impl<'a> ResponseHead<'a> {
     /// ```
     #[must_use]
     pub fn reason(&self) -> &'a str {
-        core::str::from_utf8(self.info.reason.get(self.head)).unwrap_or("")
+        std::str::from_utf8(self.info.reason.get(self.head)).unwrap_or("")
     }
 
     /// The protocol version.
@@ -145,7 +145,7 @@ impl<'a> ResponseHead<'a> {
     /// ```
     #[must_use]
     pub fn header_str(&self, name: &str) -> Option<&'a str> {
-        self.header(name).and_then(|v| core::str::from_utf8(v).ok())
+        self.header(name).and_then(|v| std::str::from_utf8(v).ok())
     }
 
     /// The values of every field named `name`, in arrival order. Each
@@ -437,7 +437,6 @@ impl<'a> ParsedResponse<'a> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
 
     use super::*;
 

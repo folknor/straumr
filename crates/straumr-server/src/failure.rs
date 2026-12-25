@@ -401,6 +401,8 @@ impl fmt::Display for ConnectionError {
             Phase::Linger => "the connection was not closed properly",
             Phase::Connection => "the time of the connection was up",
             Phase::Upgrade => "the upgraded connection failed",
+            // `Phase` belongs to straumr-diagnostics and can grow there.
+            _ => "the connection failed",
         })
     }
 }
@@ -412,6 +414,55 @@ impl Error for ConnectionError {
 impl From<ConnectionError> for io::Error {
     fn from(ended: ConnectionError) -> Self {
         ended.error
+    }
+}
+
+/// A listener cannot go on, which ended the server. It is the direct payload of the
+/// [`io::Error`] that serving returns, and has the same kind. The original, with the
+/// code of the operating system, is its source.
+pub struct ListenerError {
+    listener: usize,
+    operation: &'static str,
+    error: io::Error,
+}
+impl ListenerError {
+    /// `operation` completes "could not".
+    pub(crate) fn wrap(listener: usize, operation: &'static str, error: io::Error) -> io::Error {
+        io::Error::new(
+            error.kind(),
+            Self {
+                listener,
+                operation,
+                error,
+            },
+        )
+    }
+    /// Which listener it was, counted as in the [`ListenerEvent`](crate::ListenerEvent)s.
+    pub fn listener(&self) -> usize {
+        self.listener
+    }
+    /// What the listener said, with its `raw_os_error()`.
+    pub fn error(&self) -> &io::Error {
+        &self.error
+    }
+}
+impl fmt::Debug for ListenerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListenerError")
+            .field("listener", &self.listener)
+            .field("operation", &self.operation)
+            .field("error", &Shown(&self.error))
+            .finish()
+    }
+}
+impl fmt::Display for ListenerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "listener {} could not {}", self.listener, self.operation)
+    }
+}
+impl Error for ListenerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
     }
 }
 

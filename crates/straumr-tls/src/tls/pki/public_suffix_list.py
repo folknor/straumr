@@ -100,7 +100,10 @@ def main():
     out.append(table("WILDCARD", "`*.P` rules, as `P`: every child of `P` is a public suffix.", wildcard))
     out.append("\n")
     out.append(table("EXCEPTION", "`!N` rules, as `N`: not a public suffix despite a wildcard.", exception))
-    generated = "".join(out)
+    body = "".join(out)
+    header, data = body.split("\n\n", 1)
+    checksum = hashlib.sha256(data.encode()).hexdigest()
+    generated = f"{header}\n// Table SHA-256: {checksum}\n\n{data}"
     if args.check:
         table_path = pathlib.Path(__file__).with_suffix(".rs")
         if table_path.read_bytes() != generated.encode("utf-8"):

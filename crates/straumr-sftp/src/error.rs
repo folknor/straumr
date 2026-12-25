@@ -743,11 +743,15 @@ pub enum Error {
     RandomUnavailable,
     /// The entropy source generated the destination itself as the temporary name.
     TemporaryNameCollision,
-    /// Starting the configured process or setting up its pipes failed. Which
+    /// Starting the configured process failed. Which
     /// program that was is left out, as is every value in [`InvalidConfig`].
-    /// A process that was running by then is not left to itself: the system has been
-    /// told to kill it.
     Spawn {
+        /// What the system said.
+        source: IoCause,
+    },
+    /// Setting up driver pipes failed. If the child had started, the driver
+    /// requested that it be killed.
+    Pipes {
         /// What the system said.
         source: IoCause,
     },
@@ -969,6 +973,7 @@ impl fmt::Display for Error {
             Error::CheckpointMismatch => f.write_str("the checkpoint does not fit this transfer"),
             Error::NotReady => f.write_str("the SFTP session has not begun yet"),
             Error::Internal(text) => write!(f, "internal SFTP error: {text}"),
+            Error::Pipes { .. } => f.write_str("cannot set up the SFTP pipes"),
             Error::Spawn { .. } => f.write_str("cannot start the SFTP process"),
             Error::Connect(failure) => write!(f, "cannot open an SFTP session: {failure}"),
             Error::HostKey(failure) => write!(f, "host key verification failed: {failure}"),
@@ -1010,12 +1015,19 @@ impl fmt::Display for Error {
             Error::Unsettled { dropped, .. } => {
                 f.write_str("changes of dropped calls were refused, cut off or not confirmed:")?;
                 let mut separator = " ";
-                for change in dropped.changes.iter().filter(|change| !change.is_done()) {
+                let changes = dropped.changes.iter().filter(|change| !change.is_done());
+                let uploads = dropped.uploads.iter().filter(|upload| !upload.is_settled());
+                for change in changes.clone().take(3) {
                     write!(f, "{separator}{}", change.change)?;
                     separator = ", ";
                 }
-                for upload in dropped.uploads.iter().filter(|upload| !upload.is_settled()) {
+                for upload in uploads.clone().take(3) {
                     write!(f, "{separator}atomic upload of {}", upload.path)?;
+                    separator = ", ";
+                }
+                let omitted = changes.skip(3).count() + uploads.skip(3).count();
+                if omitted != 0 {
+                    write!(f, "{separator}{omitted} more")?;
                     separator = ", ";
                 }
                 if dropped.forgotten != 0 {
@@ -1060,6 +1072,7 @@ impl std::error::Error for Error {
             Error::InvalidConfig(invalid) => invalid.source(),
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source }
+            | Error::Pipes { source }
             | Error::Local { source, .. }
             | Error::LocalFile { source, .. } => Some(&**source),
             Error::Connect(failure)
@@ -1090,6 +1103,7 @@ impl From<Error> for io::Error {
             | Error::NotReady => io::ErrorKind::InvalidInput,
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source }
+            | Error::Pipes { source }
             | Error::Local { source, .. }
             | Error::LocalFile { source, .. } => match source.kind() {
                 io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => io::ErrorKind::Other,
@@ -1179,12 +1193,34 @@ mod tests {
     }
 
     #[test]
+    fn unsettled_summarizes_a_thousand_changes() {
+        let mut dropped = DroppedChanges::default();
+        for id in 0..1000 {
+            dropped.changes.push(crate::change::DroppedChange {
+                id,
+                change: Mutation::RemoveFile {
+                    path: RemotePath::new("/file").unwrap(),
+                },
+                outcome: crate::change::Outcome::Stopped,
+            });
+        }
+        let error = Error::Unsettled {
+            dropped,
+            source: None,
+        };
+        let line = error.to_string();
+        assert_eq!(line.matches("/file").count(), 3);
+        assert!(line.ends_with("997 more"));
+    }
+
+    #[test]
     fn a_message_is_one_line_and_does_not_repeat_its_source() {
         let cause = || IoCause::from(io::Error::other("sent1nel\nsecond line"));
         let path = RemotePath::new("/a\nb").unwrap();
         let closed = || Box::new(Error::Closed(failure("ssh said\nthis")));
         let errors = [
             Error::Spawn { source: cause() },
+            Error::Pipes { source: cause() },
             Error::WorkerSpawn {
                 name: "x",
                 source: cause(),

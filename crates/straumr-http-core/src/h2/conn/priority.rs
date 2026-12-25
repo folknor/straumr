@@ -130,7 +130,7 @@ impl<'a> Scan<'a> {
     }
 
     fn skip_ows(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t')) {
+        while self.peek().is_some_and(crate::grammar::is_ows) {
             self.at += 1;
         }
     }
@@ -238,28 +238,8 @@ impl<'a> Scan<'a> {
                 (valid && self.eat(b':')).then_some(Item::Other)
             }
             b'A'..=b'Z' | b'a'..=b'z' | b'*' => {
-                let _ = self.take_while(|c| {
-                    c.is_ascii_alphanumeric()
-                        || matches!(
-                            c,
-                            b'!' | b'#'
-                                | b'$'
-                                | b'%'
-                                | b'&'
-                                | b'\''
-                                | b'*'
-                                | b'+'
-                                | b'-'
-                                | b'.'
-                                | b'^'
-                                | b'_'
-                                | b'`'
-                                | b'|'
-                                | b'~'
-                                | b':'
-                                | b'/'
-                        )
-                });
+                let _ =
+                    self.take_while(|c| crate::grammar::is_tchar(c) || matches!(c, b':' | b'/'));
                 Some(Item::Other)
             }
             _ => None,

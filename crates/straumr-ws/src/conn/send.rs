@@ -1,7 +1,7 @@
 //! Output admission, frame encoding, automatic replies and split sends.
 
 use super::{
-    Connection, Endpoint, Masks, Role,
+    Connection, Endpoint, Role,
     lifecycle::{ClosedBy, InputEnd, Phase},
     memory::WipedVec,
 };
@@ -157,13 +157,10 @@ impl OutputQueue {
     }
 
     fn next_mask(&mut self) -> Result<Option<[u8; 4]>, WsError> {
-        // A client without a key source never sends: an unmasked client
+        // A client whose key source fails does not send: an unmasked client
         // frame is a protocol error, and a predictable key defeats masking.
         match &mut self.endpoint {
-            Endpoint::Client(Masks::Ready(m)) => {
-                m.next_key().map(Some).ok_or(WsError::RandomUnavailable)
-            }
-            Endpoint::Client(Masks::Unavailable) => Err(WsError::RandomUnavailable),
+            Endpoint::Client(m) => m.next_key().map(Some).ok_or(WsError::RandomUnavailable),
             Endpoint::Server => Ok(None),
         }
     }
@@ -360,7 +357,7 @@ impl Writer {
                 .as_deref()
                 .map_or(0, core::mem::size_of_val)
             + match &self.queue.endpoint {
-                Endpoint::Client(Masks::Ready(masks)) => masks.heap(),
+                Endpoint::Client(masks) => masks.heap(),
                 _ => 0,
             }
     }
@@ -372,7 +369,7 @@ impl Writer {
     }
 
     pub(super) fn release_masks(&mut self) {
-        if let Endpoint::Client(Masks::Ready(masks)) = &mut self.queue.endpoint {
+        if let Endpoint::Client(masks) = &mut self.queue.endpoint {
             masks.release();
         }
     }
@@ -482,7 +479,7 @@ impl Writer {
 
     pub(super) fn wipe(&mut self) {
         self.abandon_output();
-        if let Endpoint::Client(Masks::Ready(masks)) = &mut self.queue.endpoint {
+        if let Endpoint::Client(masks) = &mut self.queue.endpoint {
             masks.wipe();
         }
         self.phase.close(ClosedBy::Wiped);
@@ -524,9 +521,6 @@ impl Writer {
     }
 
     fn check_can_send(&self) -> Result<(), WsError> {
-        if matches!(self.queue.endpoint, Endpoint::Client(Masks::Unavailable)) {
-            return Err(WsError::RandomUnavailable);
-        }
         self.phase.check_can_send()
     }
 }

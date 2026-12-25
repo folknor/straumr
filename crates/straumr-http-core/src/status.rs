@@ -1,6 +1,6 @@
 //! HTTP status registry, wire range and operation-specific subsets.
 use crate::method::Kind;
-use core::num::NonZeroU16;
+use std::num::NonZeroU16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Status(NonZeroU16);
@@ -50,8 +50,8 @@ impl Status {
 
 macro_rules! display_code {
     ($name:ident) => {
-        impl core::fmt::Display for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 self.as_u16().fmt(f)
             }
         }
@@ -303,7 +303,6 @@ mod tests {
 
     #[test]
     fn test_status_line_table_matches_the_parts_for_every_code() {
-        use alloc::{format, vec::Vec};
         for code in 100..=599u16 {
             let status = Status::new(code).unwrap();
             let mut out = Vec::new();

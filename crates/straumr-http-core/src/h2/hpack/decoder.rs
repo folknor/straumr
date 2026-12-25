@@ -1,7 +1,6 @@
 //! The HPACK decoder (RFC 7541 sections 3, 4, and 6).
 
-use alloc::vec::Vec;
-use core::ops::Range;
+use std::ops::Range;
 
 use super::table::Table;
 use super::tables::STATIC;
@@ -59,8 +58,8 @@ pub struct Decoder {
 }
 
 /// Shows sizes, and nothing the table holds.
-impl core::fmt::Debug for Decoder {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Decoder")
             .field("table", &self.table)
             .field("max_size", &self.max_size)
@@ -274,7 +273,6 @@ fn resolve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     #[test]
     fn oversized_huffman_literals_bound_scratch_and_keep_table_in_step() {

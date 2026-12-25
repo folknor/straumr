@@ -7,8 +7,7 @@
 //! written here is byte for byte the head `respond` would write for the same
 //! response, with the same validation and framing rules.
 
-use alloc::vec::Vec;
-use core::fmt;
+use std::fmt;
 
 use crate::{
     Response,
@@ -402,7 +401,6 @@ impl ServerConn {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
 
     use super::*;
     use crate::{ServerEvent, UsageError};
@@ -568,10 +566,10 @@ mod tests {
         ] {
             let bare = request.starts_with("HEAD");
             let body = if bare { "" } else { "no" };
-            let expected = alloc::format!(
+            let expected = format!(
                 "HTTP/1.1 426 Upgrade Required\r\ncontent-length: 2\r\n{connection}{NAMED}\r\n{body}"
             );
-            let wire = alloc::format!("{request}GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
+            let wire = format!("{request}GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
 
             let mut conn = conn_after(wire.as_bytes());
             let mut out = Vec::new();

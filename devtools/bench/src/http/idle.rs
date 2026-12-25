@@ -36,7 +36,7 @@
 //! observation, not a ranked wall.
 
 use super::clock::{CountingClock, Timers};
-use super::{HOLD_PATH, Peer, Wire, choice_or, config, finish};
+use super::{HOLD_PATH, Peer, Wire, config, finish};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis, threads_named};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -70,17 +70,17 @@ const MAX_CONNECTIONS: u64 = 4096;
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let wire = Wire::parse(args)?;
-    let connections = args.u64_or("connections", 100)?;
+    let connections = args.u64("connections")?;
     if connections == 0 || connections > MAX_CONNECTIONS {
         return Err(format!(
             "--connections {connections}: 1 to {MAX_CONNECTIONS}"
         ));
     }
-    let seconds = args.u64_or("seconds", 60)?;
+    let seconds = args.u64("seconds")?;
     if seconds == 0 {
         return Err("--seconds must be positive".to_owned());
     }
-    let deadline = choice_or(args, "deadline", &["no", "yes"], "no")? == "yes";
+    let deadline = args.choice("deadline", &["no", "yes"])? == "yes";
     let observation = Duration::from_secs(seconds);
     // The held request takes one of the opened connections.
     let opened = connections + u64::from(deadline);

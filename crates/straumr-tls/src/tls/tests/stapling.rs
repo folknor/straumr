@@ -389,9 +389,11 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
     both.add_der(ca.der()).unwrap();
     // A CA that is distrusted signs nothing that counts.
     let mut by_cert = both.clone();
-    by_cert.distrust_cert_sha256(crate::hash::sha256(&ca.der()));
+    by_cert.distrust_cert_sha256(crate::CertSha256(crate::hash::sha256(&ca.der())));
     let mut by_key = both.clone();
-    by_key.distrust_spki_sha256(crate::hash::sha256(ca.cert.spki_der().unwrap()));
+    by_key.distrust_spki_sha256(crate::SpkiSha256(crate::hash::sha256(
+        ca.cert.spki_der().unwrap(),
+    )));
     let staple = ca.says(&leaf, Says::Good).unwrap();
     for v in [ProtocolVersion::TLSv1_2, V13] {
         for (name, chain, key, roots, asks) in [
@@ -740,10 +742,14 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
 
     // Three certificates and the response, and lists for all the rest. By name the
     // response is about both spellings, and its signature is checked once.
-    let clean = crate::x509::CrlBuilder::new(&root.name, now(), Time::utc(2099, 1, 1, 0, 0, 0))
-        .unwrap()
-        .sign(&CertSigner::Ecdsa(&root.key))
-        .unwrap();
+    // Identical lists count once, so each needs a number of its own.
+    let clean = |number| {
+        let mut list =
+            crate::x509::CrlBuilder::new(&root.name, now(), Time::utc(2099, 1, 1, 0, 0, 0))
+                .unwrap();
+        list.crl_number(number);
+        list.sign(&CertSigner::Ecdsa(&root.key)).unwrap()
+    };
     let chain = vec![der, short.der(), plain.der()];
     let by_name = OcspResponseBuilder::good(&leaf, &plain.cert, now(), None)
         .unwrap()
@@ -760,8 +766,8 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
         ),
     ] {
         let mut crls = crate::tls::CrlStore::new();
-        for _ in 0..lists {
-            crls.add(clean.clone()).unwrap();
+        for number in 0..lists {
+            crls.add(clean(u64::try_from(number).unwrap())).unwrap();
         }
         assert_eq!(connect(client(&roots).crls(crls), &server).0, expected);
     }

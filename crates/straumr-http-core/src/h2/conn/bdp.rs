@@ -71,7 +71,7 @@ impl Bdp {
     /// move to, if the sample earned one.
     pub(super) fn pong(&mut self, now: Instant) -> Option<u32> {
         let sent = self.sent_at.take()?;
-        let bytes = core::mem::take(&mut self.bytes);
+        let bytes = std::mem::take(&mut self.bytes);
         let grown = self.calculate(bytes, now.saturating_duration_since(sent));
         self.next_at = now.checked_add(self.delay);
         grown

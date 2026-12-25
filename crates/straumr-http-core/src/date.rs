@@ -4,7 +4,7 @@
 //! computed here. The fixed layout and cache let both constructors stay `const`.
 
 use crate::grammar::{parse_decimal, trim_ows};
-use core::fmt;
+use std::fmt;
 
 /// A Retry-After value before conversion against the driver's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +247,7 @@ impl HttpDate {
     #[must_use]
     pub fn as_str(&self) -> &str {
         // Built only from ASCII digits, names, and separators.
-        core::str::from_utf8(&self.0).expect("validated ASCII text")
+        std::str::from_utf8(&self.0).expect("validated ASCII text")
     }
 }
 

@@ -214,7 +214,8 @@ fn test_blocking_stream_deadline_ends_the_read() {
     };
     let hs = ClientHandshake::try_new().unwrap().with_limits(
         Limits::new()
-            .with_max_frame(1 << 30)
+            .try_with_max_frame(1 << 30)
+            .unwrap()
             .with_max_message(1 << 30),
     );
     let (mut ws, _) = blocking::connect_with(stream, url.authority(), url.target(), &hs).unwrap();

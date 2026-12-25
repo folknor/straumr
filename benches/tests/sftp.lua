@@ -146,16 +146,16 @@ test("a session that ended during the window fails the idle case", function()
     assert(r.outcome == "failed", r.outcome)
 end)
 
-test("stop-to-join probes its helpers and passes the hold", function()
+test("stop-to-join probes its shell and passes the hold", function()
     local r = run {
         bench = "sftp-idle",
         params = { "--case", "stop-to-join", "--sessions", "4" },
-        preflight_calls = { { exit = 0 }, { exit = 0 }, { exit = 0 } },
+        preflight_calls = { { exit = 0 } },
         calls = { { stderr = "setup_ms=10\nwindow_ms=12\nteardown_ms=10\ncase=stop-to-join\nsessions=4\n"
             .. "hold_s=20\nclose_ms=11\nworkers_gone_ms=12\nstderr_threads_left=0\nholders_alive=4\n" } },
     }
     assert(r.outcome == "completed", r.reason)
-    assert(#r.preflight_calls == 3, #r.preflight_calls)
+    assert(#r.preflight_calls == 1, #r.preflight_calls)
     assert(string.find(r.preflight_calls[1].program, "sh$"), r.preflight_calls[1].program)
     local argv = r.calls[1].argv
     assert(flag(argv, "--case") == "stop-to-join")

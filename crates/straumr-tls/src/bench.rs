@@ -5,19 +5,22 @@
 
 use alloc::vec::Vec;
 
-/// The kernel each accelerated primitive dispatches to in this process, as
-/// (primitive, kernel) pairs, under the active CPU profile and any
-/// `STRAUMR_TEST_CPU` mask. Each pair comes from the dispatcher's own probe,
-/// so it names what a call would run, not what the CPU advertises. Kernels
-/// are for long inputs; short ones may still take a scalar tail.
+/// The kernels selected in this process, as (primitive, kernel) pairs, under the active CPU profile and any
+/// `STRAUMR_TEST_CPU` mask. Names describe long inputs except for the explicit
+/// one-block probe. Short inputs may take a scalar tail.
 ///
 /// Primitives: `aes`, `ghash`, `gcm`, `chacha20`, `poly1305`,
-/// `chacha20poly1305`, `sha1`, `sha256`, `sha512` (also SHA-384) and
-/// `keccak_x4` (ML-KEM's multi-lane SHAKE).
+/// `chacha20poly1305`, `sha1`, `sha256`, `sha512` (also SHA-384),
+/// `sha512_one_block`, `keccak_x4` (the widest available ML-KEM SHAKE
+/// kernel, which needs a full batch of independent inputs), `montgomery`
+/// (exponentiation modulo an RSA-2048 prime) and `x25519`. Each label comes
+/// from the decision that its dispatch makes.
 #[must_use]
 pub fn kernels() -> Vec<(&'static str, &'static str)> {
     let mut all = Vec::new();
     all.extend(crate::cipher::bench_kernels());
     all.extend(crate::hash::bench_kernels());
+    all.push(("montgomery", crate::bignum::montgomery_bench_kernel()));
+    all.push(("x25519", crate::ec::x25519_bench_kernel()));
     all
 }

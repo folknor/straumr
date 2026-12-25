@@ -5,6 +5,7 @@ mod jose;
 pub use jose::{Ps256Signer, Ps256Verifier};
 mod digest_info;
 #[cfg(test)]
+#[path = "tests/fixtures.rs"]
 pub(crate) mod fixtures;
 mod key;
 mod keygen;
@@ -13,8 +14,9 @@ mod private_op;
 mod emsa;
 #[cfg(test)]
 #[path = "tests/encoding.rs"]
-mod encoding;
+mod encoding_tests;
 #[cfg(test)]
+#[path = "tests/pkcs1.rs"]
 mod pkcs1;
 mod pss;
 pub use pss::{PssSalt, PssSpec};

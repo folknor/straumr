@@ -6,6 +6,9 @@
 
 #![cfg(feature = "tokio")]
 
+#[path = "common/masks.rs"]
+mod masks;
+
 use std::{
     collections::VecDeque,
     future::Future,
@@ -171,7 +174,7 @@ fn run(seed: u64) {
     let server_closes = rng.below(2) == 0;
     let sent_to_us: Vec<Message> = script.iter().cloned().collect();
 
-    let mut peer = Connection::client_with_seed([3; 32]);
+    let mut peer = masks::client([3; 32]);
     let mut peer_got = Vec::new();
     let ws = WebSocket::from_upgraded(Stream(Arc::clone(&pipe)), &[], Connection::server());
     let (mut recv, send) = ws.split();

@@ -1324,7 +1324,7 @@ impl<T: Transport> Client<T> {
         checkpoint: &mut DownloadCheckpoint,
     ) -> Res<u64> {
         self.settle().await?;
-        bind_checkpoint(&mut checkpoint.path, checkpoint.offset, path)?;
+        checkpoint.bind(path)?;
         let result = self.download_inner(path, sink, options, checkpoint).await;
         if invalidates(&result) {
             *checkpoint = DownloadCheckpoint::default();
@@ -1423,15 +1423,6 @@ fn advance(offset: u64, by: u64) -> Result<u64> {
     offset
         .checked_add(by)
         .ok_or(Error::LimitExceeded(Limit::Offset))
-}
-
-fn bind_checkpoint(bound: &mut Option<RemotePath>, offset: u64, path: &RemotePath) -> Result<()> {
-    if bound.is_none() && offset == 0 {
-        *bound = Some(path.clone());
-    } else if bound.as_ref() != Some(path) {
-        return Err(Error::CheckpointMismatch);
-    }
-    Ok(())
 }
 
 fn refused(operation: Op, status: &Status, path: &RemotePath) -> Fault {

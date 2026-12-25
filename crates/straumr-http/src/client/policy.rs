@@ -1,6 +1,7 @@
 //! Socket-free decisions for one request and the redirect chain it belongs to.
 use super::*;
-use straumr_http_core::Status;
+use crate::transport::http_scheme;
+use straumr_http_core::{Status, h2::conn::Scheme};
 
 fn can_forward_cross_origin(value: &HeaderValue) -> bool {
     !value.is_sensitive()
@@ -27,9 +28,8 @@ pub(super) struct Admitted {
 /// The URL parser lets targets pass that HTTP does not have, such as one with a
 /// broken percent escape. Found out while the request is written, a connection
 /// would have been made for it, or a redirect given up.
-fn well_formed(url: &Url) -> bool {
-    !matches!(url.scheme(), "http" | "https")
-        || straumr_http_core::OriginForm::parse(session::request_path(url)).is_some()
+fn well_formed(url: &Url, scheme: Option<Scheme>) -> bool {
+    scheme.is_none() || straumr_http_core::OriginForm::parse(session::request_path(url)).is_some()
 }
 
 pub(super) struct RequestPolicy;
@@ -41,9 +41,9 @@ impl RequestPolicy {
         let no_host = || Error::invalid(InvalidRequest::Host);
         let host = url.host_str().ok_or_else(no_host)?;
         let pin = cfg.addresses.get(host).copied();
-        match (url.scheme(), cfg.scheme_policy) {
-            ("https", _) | ("http", SchemePolicy::Any) => Ok(Route::Configured(pin)),
-            ("http", SchemePolicy::HttpsOrLoopback) => {
+        match (endpoint.scheme(), cfg.scheme_policy) {
+            (Scheme::Https, _) | (Scheme::Http, SchemePolicy::Any) => Ok(Route::Configured(pin)),
+            (Scheme::Http, SchemePolicy::HttpsOrLoopback) => {
                 use straumr_http_core::grammar::Loopback;
                 let literal = match endpoint.loopback() {
                     Some(Loopback::Localhost) => None,
@@ -53,19 +53,20 @@ impl RequestPolicy {
                 if pin.is_some_and(|addr| !addr.ip().to_canonical().is_loopback()) {
                     return Err(Error::invalid(InvalidRequest::PinnedAddress));
                 }
-                let port = url.port_or_known_default().ok_or_else(no_host)?;
+                let port = endpoint.port();
                 Ok(Route::Loopback(
                     pin.or_else(|| literal.map(|ip| SocketAddr::new(ip, port))),
                 ))
             }
-            ("http", SchemePolicy::HttpsOnly) => Err(refused()),
+            (Scheme::Http, SchemePolicy::HttpsOnly) => Err(refused()),
             _ => Err(Error::invalid(InvalidRequest::Scheme)),
         }
     }
 
     pub fn admit(mut request: Request, cfg: &Config, left_origin: bool) -> Result<Admitted> {
         request.url.set_fragment(None);
-        if !well_formed(&request.url) {
+        let scheme = http_scheme(&request.url);
+        if !well_formed(&request.url, scheme) {
             return Err(Error::invalid(InvalidRequest::Target));
         }
         if !request.url.username().is_empty() || request.url.password().is_some() {
@@ -85,6 +86,9 @@ impl RequestPolicy {
         }
         if request.url.as_str().len() > cfg.limits.url_bytes {
             return Err(Error::limit(LimitKind::UrlBytes));
+        }
+        if scheme.is_none() {
+            return Err(Error::invalid(InvalidRequest::Scheme));
         }
         let host = OriginHost::from_url(request.url.clone())
             .ok_or_else(|| Error::invalid(InvalidRequest::Host))?;
@@ -228,7 +232,7 @@ impl RedirectPolicy {
             .then(|| location.to_str().ok())
             .flatten()
             .and_then(|text| sent.url.join(text).ok())
-            .filter(well_formed);
+            .filter(|url| well_formed(url, http_scheme(url)));
         let Some(url) = url else {
             return RedirectStep::Refused(RedirectRefusal::InvalidLocation);
         };
@@ -252,7 +256,8 @@ impl RedirectPolicy {
         if self.followed >= cap {
             return RedirectStep::Refused(RedirectRefusal::TooManyRedirects);
         }
-        if sent.url.scheme() == "https" && url.scheme() != "https" {
+        if http_scheme(&sent.url) == Some(Scheme::Https) && http_scheme(&url) != Some(Scheme::Https)
+        {
             return RedirectStep::Refused(RedirectRefusal::Downgrade);
         }
         let mut headers = std::mem::take(&mut head.request_headers);

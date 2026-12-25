@@ -1,6 +1,3 @@
-use alloc::vec;
-use alloc::vec::Vec;
-
 use super::super::{
     Client, ClientConn, Config, Connection, ResponsePlan, Role, Server, ServerConn,
 };

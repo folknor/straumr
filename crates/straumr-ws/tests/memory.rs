@@ -270,7 +270,8 @@ fn test_memory_per_connection_matches_formula() {
     // 7. Allocation failure fails the connection with 1011 instead of
     //    aborting the process (try_reserve on every reassembly growth).
     let limits = Limits::new()
-        .with_max_frame(64 << 20)
+        .try_with_max_frame(64 << 20)
+        .unwrap()
         .with_max_message(64 << 20);
     let mut big = Vec::new();
     frame_into(&mut big, 0x82, &vec![1u8; 8 << 20]);

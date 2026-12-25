@@ -184,7 +184,7 @@ fn platform_verifier_requires_a_name() {
         }
         // A conflicting trust input is refused. A store that only distrusts is one too.
         let mut distrusting = crate::tls::RootCertStore::new();
-        distrusting.distrust_spki_sha256([7; 32]);
+        distrusting.distrust_spki_sha256(crate::SpkiSha256([7; 32]));
         assert_eq!(
             cfg(true)
                 .server_name("tls.example")

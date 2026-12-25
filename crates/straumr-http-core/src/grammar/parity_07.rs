@@ -1,5 +1,4 @@
 //! Parity with the http-net 0.7 grammar.
-use alloc::{vec, vec::Vec};
 
 use super::*;
 
@@ -210,9 +209,14 @@ fn test_classifiers_match_07_tables_for_every_byte() {
         assert_eq!(is_qdtext(b), old::has(b, old::QDTEXT), "qdtext {b:#04x}");
         assert_eq!(class::is_hexdig(b), old::has(b, old::HEX), "hex {b:#04x}");
         assert_eq!(
-            class::Class::FIELD_TEXT.contains(b),
+            class::is_field_text(b),
             old::has(b, old::FIELD),
             "field {b:#04x}"
+        );
+        assert_eq!(
+            is_host_char(b),
+            old::has(b, old::TARGET) && !matches!(b, b':' | b'@' | b'/' | b'?' | b'%'),
+            "host {b:#04x}"
         );
         assert_eq!(
             is_target_char(b),
@@ -343,7 +347,7 @@ fn test_parse_decimal_matches_07_on_edge_cases() {
     let mut p: u64 = 1;
     loop {
         for n in [p - 1, p, p + 1] {
-            cases.push(alloc::format!("{n}").into_bytes());
+            cases.push(format!("{n}").into_bytes());
         }
         match p.checked_mul(10) {
             Some(next) => p = next,
@@ -381,7 +385,7 @@ fn test_parse_decimal_matches_07_on_a_generated_corpus() {
     }
     for _ in 0..200_000 {
         let n = rng.next() >> rng.below(64);
-        let s = alloc::format!("{n}").into_bytes();
+        let s = format!("{n}").into_bytes();
         assert_eq!(parse_decimal(&s), Some(n));
         assert_eq!(parse_decimal(&s), old::parse_decimal(&s));
     }

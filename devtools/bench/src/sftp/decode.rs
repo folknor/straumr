@@ -40,7 +40,7 @@ const CYCLE: usize = 16 * 1024 * 1024;
 
 /// Runs the decoder arm.
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let feed = usize::try_from(args.u64_or("feed", 65_536)?).map_err(|e| e.to_string())?;
+    let feed = usize::try_from(args.u64("feed")?).map_err(|e| e.to_string())?;
     let packet = args.string("packet")?;
     let offset = args.choice("offset", &["aligned", "straddle"])?;
     let bytes = args.u64("bytes")?;

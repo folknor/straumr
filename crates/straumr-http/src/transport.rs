@@ -67,7 +67,19 @@ pub struct Target {
 #[derive(Clone)]
 pub struct OriginHost(Arc<Endpoint>);
 
+use straumr_http_core::{WebScheme, h2::conn::Scheme};
+
+pub(crate) fn http_scheme(url: &Url) -> Option<Scheme> {
+    match WebScheme::parse(url.scheme())? {
+        WebScheme::Http => Some(Scheme::Http),
+        WebScheme::Https => Some(Scheme::Https),
+        _ => None,
+    }
+}
+
 struct Endpoint {
+    scheme: Scheme,
+    port: u16,
     url: Url,
     authority: straumr_http_core::grammar::OwnedAuthority,
 }
@@ -75,7 +87,10 @@ struct Endpoint {
 impl OriginHost {
     /// Bind the authority to this immutable URL before routing. All sessions
     /// and connector attempts for this hop share the same parsed endpoint.
+    /// Returns `None` for schemes other than HTTP and HTTPS or invalid hosts.
     pub fn from_url(url: Url) -> Option<Self> {
+        let scheme = http_scheme(&url)?;
+        let port = url.port_or_known_default()?;
         // Reject a second root label before the TLS layer can independently
         // strip another dot from an already normalized reference name.
         let host = url.host_str()?;
@@ -84,9 +99,21 @@ impl OriginHost {
         }
         let text = &url[url::Position::BeforeHost..url::Position::AfterPort];
         let authority = straumr_http_core::grammar::OwnedAuthority::parse(text.to_owned())?;
-        Some(Self(Arc::new(Endpoint { url, authority })))
+        Some(Self(Arc::new(Endpoint {
+            scheme,
+            port,
+            url,
+            authority,
+        })))
     }
 
+    /// `http` or `https`, as [`Self::from_url`] admits no other.
+    pub fn scheme(&self) -> Scheme {
+        self.0.scheme
+    }
+    pub(crate) fn port(&self) -> u16 {
+        self.0.port
+    }
     pub fn url(&self) -> &Url {
         &self.0.url
     }
@@ -274,7 +301,7 @@ impl Connector for Tcp {
         limits: &'a ClientLimits,
     ) -> ConnectUntil<'a> {
         Box::pin(async move {
-            if target.origin.url().scheme() != "http" {
+            if target.origin.scheme() != Scheme::Http {
                 return Err(Error::invalid(InvalidRequest::Scheme));
             }
             let io = target.dial(resolver, limits).await?;
@@ -394,10 +421,7 @@ impl Target {
     ) -> DialResult<Vec<SocketAddr>> {
         use socket::DialError;
         let host = self.origin.dial_host();
-        let Some(port) = self.origin.url().port_or_known_default() else {
-            // Both schemes that get here have one.
-            return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
-        };
+        let port = self.origin.port();
         let Some(resolver) = resolver else {
             return dns.resolve(host, port, &socket::Waits::default()).await;
         };
@@ -457,16 +481,11 @@ impl Target {
 
     /// As [`Self::origin_session`], with its failures told apart.
     async fn session(&self, policy: &TlsPolicy) -> Result<OriginSession> {
-        match self.origin.url().scheme() {
-            "https" => {}
-            // Nothing to do here, and so nothing that the time can run out on.
-            "http" => {
-                return Ok(OriginSession {
-                    tls: None,
-                    protocol: self.protocol,
-                });
-            }
-            _ => return Err(Error::invalid(InvalidRequest::Scheme)),
+        if self.origin.scheme() == Scheme::Http {
+            return Ok(OriginSession {
+                tls: None,
+                protocol: self.protocol,
+            });
         }
         self.phase(ConnectStage::Tls, async {
             let session = self.origin_session(policy).await;
@@ -497,19 +516,12 @@ impl Target {
     /// deadline to the whole future.
     pub async fn origin_session(&self, policy: &TlsPolicy) -> io::Result<OriginSession> {
         let protocol = self.protocol;
-        let tls = match self.origin.url().scheme() {
-            "http" => None,
-            "https" => {
-                let offer = protocol.alpn_offer();
-                let session = policy.client(self.origin.tls_name(), &offer).await?;
-                Some(Box::new(session))
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    InvalidRequest::Scheme,
-                ));
-            }
+        let tls = if self.origin.scheme() == Scheme::Http {
+            None
+        } else {
+            let offer = protocol.alpn_offer();
+            let session = policy.client(self.origin.tls_name(), &offer).await?;
+            Some(Box::new(session))
         };
         Ok(OriginSession { tls, protocol })
     }
@@ -552,6 +564,13 @@ mod tests {
     use std::sync::Arc;
     #[test]
     fn origin_views_keep_wire_and_dial_identity() {
+        for url in [
+            "ftp://example.test:80/",
+            "ws://example.test/",
+            "wss://example.test/",
+        ] {
+            assert!(OriginHost::from_url(Url::parse(url).unwrap()).is_none());
+        }
         assert!(OriginHost::from_url(Url::parse("https://example.test../").unwrap()).is_none());
         for (url, authority, dial, tls) in [
             (
@@ -730,15 +749,12 @@ mod tests {
         }
     }
 
+    /// No origin has another scheme than the two, so this is all that a connector can
+    /// be asked for and not have.
     #[test]
-    fn unsupported_direct_scheme_is_invalid_before_dial() {
-        let target = target("ftp://example.test");
+    fn plain_tcp_refuses_https_before_the_dial() {
         assert!(matches!(
-            future::block_on(Direct::default().connect(target.clone())),
-            Err(error) if error.kind() == ErrorKind::Invalid
-        ));
-        assert!(matches!(
-            run(&Direct::default(), target),
+            run(&Tcp, target("https://example.test")),
             Err(error) if error.kind() == ErrorKind::Invalid
                 && std::error::Error::source(&error).unwrap().is::<InvalidRequest>()
         ));

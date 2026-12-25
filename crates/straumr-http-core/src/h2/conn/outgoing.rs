@@ -6,8 +6,6 @@
 //! its block begins. A [`Section`] is what has passed: only the constructors
 //! here make one, each with its own kind's rules, and encoding it cannot fail.
 
-use alloc::vec::Vec;
-
 use super::error::Malformed;
 use super::fields::{self, ResponseFraming};
 use super::{RequestMarks, RequestParts, Scheme, SendError, StatusField};

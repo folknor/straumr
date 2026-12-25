@@ -88,7 +88,7 @@ fn reported() -> usize {
 fn end(role: Role) -> (Connection, &'static [u8]) {
     match role {
         Role::Server => (Connection::server(), &[0x88, 0x80, 0, 0, 0, 0]),
-        Role::Client => (Connection::client(), &[0x88, 0]),
+        Role::Client => (Connection::try_client().unwrap(), &[0x88, 0]),
     }
 }
 

@@ -1,5 +1,6 @@
 //! Mutation inputs describe edits to reproducible, full-sized objects.
-//! The engine caps inputs at 4096 bytes. An offset reaches even the last
+//! The engine caps inputs at [`MAX_INPUT`](straumr_fuzz_engine::MAX_INPUT) bytes. An offset
+//! reaches even the last
 //! hint of a 4627-byte signature and the end of an expanded private key.
 use std::sync::{Arc, LazyLock};
 use straumr_fuzz_engine::Target;

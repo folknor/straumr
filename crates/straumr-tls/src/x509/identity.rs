@@ -8,7 +8,8 @@ use crate::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::{CryptoRng, OsRng, RngCore},
 };
-use alloc::{vec, vec::Vec};
+use alloc::{string::ToString, vec, vec::Vec};
+use core::net::Ipv4Addr;
 
 impl Certificate {
     #[cfg(test)]
@@ -51,7 +52,7 @@ impl Certificate {
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
         let cert = Self::self_signed_with_extensions(
             &CertSigner::Ecdsa(&key),
-            &DistinguishedName::common_name("127.0.0.1"),
+            &DistinguishedName::common_name(&Ipv4Addr::LOCALHOST.to_string()),
             validity,
             serial(rng)?,
             &extensions,
@@ -78,7 +79,7 @@ impl Certificate {
     ) -> Result<(Self, PrivateKey), Error> {
         let extensions = loopback_extensions(validity, extra_names)?;
         let key = PrivateKey::try_generate(set, rng).map_err(Error::Entropy)?;
-        let name = DistinguishedName::common_name("127.0.0.1");
+        let name = DistinguishedName::common_name(&Ipv4Addr::LOCALHOST.to_string());
         let prepared = Self::prepare(
             super::SignatureAlgId::MlDsa(set),
             &name,
@@ -109,7 +110,7 @@ fn loopback_extensions(
     if !validity.accepts(&validity.not_before) {
         return Err(Error::Expired);
     }
-    let mut names = vec![GeneralName::IpV4([127, 0, 0, 1])];
+    let mut names = vec![GeneralName::IpV4(Ipv4Addr::LOCALHOST.octets())];
     for name in extra_names {
         let san = match ReferenceName::parse(name).ok_or(Error::NameMismatch)? {
             ReferenceName::Ip(IpAddr::V4(v)) => GeneralName::IpV4(v.octets()),

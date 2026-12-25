@@ -54,12 +54,36 @@ pub(super) struct Poly1305 {
 #[derive(Clone, Copy)]
 pub(super) struct Backend {
     #[cfg(target_arch = "x86_64")]
-    pub(super) ifma: Option<Avx512Ifma>,
+    ifma: Option<Avx512Ifma>,
     #[cfg(target_arch = "x86_64")]
     avx2: Option<Avx2>,
 }
 
+#[cfg(target_arch = "x86_64")]
+enum Kernel {
+    Ifma(Avx512Ifma),
+    Avx2(Avx2),
+}
+
 impl Backend {
+    #[cfg(target_arch = "x86_64")]
+    fn kernel(self, len: usize) -> Option<Kernel> {
+        if len >= ifma::MIN_LEN
+            && let Some(isa) = self.ifma
+        {
+            return Some(Kernel::Ifma(isa));
+        }
+        if len >= simd::MIN_LEN {
+            return self.avx2.map(Kernel::Avx2);
+        }
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn stitching(self) -> Option<Avx512Ifma> {
+        self.ifma
+    }
+
     pub(super) fn detect() -> Self {
         Self {
             #[cfg(target_arch = "x86_64")]
@@ -117,17 +141,12 @@ impl Poly1305 {
         // partial block) falls through to the scalar paths. Control flow
         // depends only on the public message length.
         #[cfg(target_arch = "x86_64")]
-        if data.len() >= ifma::MIN_LEN
-            && let Some(isa) = self.backend.ifma
-        {
+        if let Some(kernel) = self.backend.kernel(data.len()) {
             let (groups, rest) = data.as_chunks::<128>();
-            ifma::blocks(isa, &mut self.st, groups);
-            data = rest;
-        } else if data.len() >= simd::MIN_LEN
-            && let Some(isa) = self.backend.avx2
-        {
-            let (groups, rest) = data.as_chunks::<128>();
-            simd::blocks(isa, &mut self.st, groups);
+            match kernel {
+                Kernel::Ifma(isa) => ifma::blocks(isa, &mut self.st, groups),
+                Kernel::Avx2(isa) => simd::blocks(isa, &mut self.st, groups),
+            }
             data = rest;
         }
 
@@ -153,12 +172,10 @@ impl Poly1305 {
             }
         }
 
-        let mut chunks = data.chunks_exact(16);
-        for chunk in &mut chunks {
-            let block: &[u8; 16] = chunk.try_into().expect("16-byte chunk");
+        let (blocks, rem) = data.as_chunks::<16>();
+        for block in blocks {
             self.st.block(block, true);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buffer[..rem.len()].copy_from_slice(rem);
             self.leftover = rem.len();
@@ -170,10 +187,10 @@ impl Poly1305 {
     #[cfg(straumr_bench)]
     pub(super) fn bench_kernel() -> &'static str {
         #[cfg(target_arch = "x86_64")]
-        if Avx512Ifma::get().is_some() {
-            return "avx512ifma";
-        } else if Avx2::get().is_some() {
-            return "avx2";
+        match Backend::detect().kernel(usize::MAX) {
+            Some(Kernel::Ifma(_)) => return "avx512ifma",
+            Some(Kernel::Avx2(_)) => return "avx2",
+            None => {}
         }
         "scalar"
     }
@@ -335,8 +352,8 @@ mod imp {
             let mut hb = [0u64; 3];
             let mut hc = [0u64; 3];
             let mut hd = [0u64; 3];
-            let mut quads = data.chunks_exact(64);
-            let last = quads.next_back().expect("at least one group");
+            let (quads, _) = data.as_chunks::<64>();
+            let (last, quads) = quads.split_last().expect("at least one group");
             for q in quads {
                 add_block(&mut ha, q[..16].try_into().expect("16 bytes"), true);
                 add_block(&mut hb, q[16..32].try_into().expect("16 bytes"), true);
@@ -381,8 +398,8 @@ mod imp {
             assert!(!data.is_empty() && data.len().is_multiple_of(32));
             let mut ha = self.h;
             let mut hb = [0u64; 3];
-            let mut pairs = data.chunks_exact(32);
-            let last = pairs.next_back().expect("at least one pair");
+            let (pairs, _) = data.as_chunks::<32>();
+            let (last, pairs) = pairs.split_last().expect("at least one pair");
             for pair in pairs {
                 add_block(&mut ha, pair[..16].try_into().expect("16 bytes"), true);
                 add_block(&mut hb, pair[16..].try_into().expect("16 bytes"), true);
@@ -531,6 +548,48 @@ mod imp {
 #[cfg(not(any(target_arch = "x86_64", target_pointer_width = "64")))]
 use radix26 as imp;
 
+// Scalar blocks precompute the wrapped limbs once per key. AVX2 setup
+// multiplies different powers each time and supplies their multiples here.
+#[cfg(any(test, target_arch = "x86_64", not(target_pointer_width = "64")))]
+mod limbs26 {
+    #[inline]
+    pub(super) fn multiply(h: [u64; 5], r: [u32; 5], s: [u32; 4]) -> [u32; 5] {
+        let [h0, h1, h2, h3, h4] = h;
+        let [r0, r1, r2, r3, r4] = r.map(u64::from);
+        let [s1, s2, s3, s4] = s.map(u64::from);
+
+        // h *= r mod 2¹³⁰−5 (schoolbook with the 5·r wrap-around terms)
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+        carry([d0, d1, d2, d3, d4])
+    }
+
+    /// Partial carry propagation back into 26-bit limbs.
+    #[inline]
+    pub(super) fn carry([d0, d1, d2, d3, d4]: [u64; 5]) -> [u32; 5] {
+        let mut c = d0 >> 26;
+        let nh0 = (d0 as u32) & 0x03ff_ffff;
+        let d1 = d1 + c;
+        c = d1 >> 26;
+        let nh1 = (d1 as u32) & 0x03ff_ffff;
+        let d2 = d2 + c;
+        c = d2 >> 26;
+        let nh2 = (d2 as u32) & 0x03ff_ffff;
+        let d3 = d3 + c;
+        c = d3 >> 26;
+        let nh3 = (d3 as u32) & 0x03ff_ffff;
+        let d4 = d4 + c;
+        c = d4 >> 26;
+        let nh4 = (d4 as u32) & 0x03ff_ffff;
+        let nh0 = nh0 as u64 + c * 5;
+        let carry = (nh0 >> 26) as u32;
+        [(nh0 as u32) & 0x03ff_ffff, nh1 + carry, nh2, nh3, nh4]
+    }
+}
+
 /// Radix-2²⁶ polynomial state (poly1305-donna-32): `r` and `h` in five
 /// 26-bit limbs, partial products as `u64`, for targets without a fast
 /// 64×64→128 multiply.
@@ -586,34 +645,7 @@ mod radix26 {
             let h3 = (self.h[3] + (((t2 >> 14) | (t3 << 18)) & 0x03ff_ffff)) as u64;
             let h4 = (self.h[4] + ((t3 >> 8) | hibit)) as u64;
 
-            let [r0, r1, r2, r3, r4] = self.r.map(u64::from);
-            let [s1, s2, s3, s4] = self.s.map(u64::from);
-
-            // h *= r mod 2¹³⁰−5 (schoolbook with the 5·r wrap-around terms)
-            let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
-            let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
-            let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
-            let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
-            let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
-
-            // Partial carry propagation back into 26-bit limbs.
-            let mut c = d0 >> 26;
-            let nh0 = (d0 as u32) & 0x03ff_ffff;
-            let d1 = d1 + c;
-            c = d1 >> 26;
-            let nh1 = (d1 as u32) & 0x03ff_ffff;
-            let d2 = d2 + c;
-            c = d2 >> 26;
-            let nh2 = (d2 as u32) & 0x03ff_ffff;
-            let d3 = d3 + c;
-            c = d3 >> 26;
-            let nh3 = (d3 as u32) & 0x03ff_ffff;
-            let d4 = d4 + c;
-            c = d4 >> 26;
-            let nh4 = (d4 as u32) & 0x03ff_ffff;
-            let nh0 = nh0 as u64 + c * 5;
-            let carry = (nh0 >> 26) as u32;
-            self.h = [(nh0 as u32) & 0x03ff_ffff, nh1 + carry, nh2, nh3, nh4];
+            self.h = super::limbs26::multiply([h0, h1, h2, h3, h4], self.r, self.s);
         }
 
         /// `h mod p`, fully reduced, as a 128-bit value (mod 2¹²⁸).
@@ -1090,33 +1122,8 @@ mod simd {
     /// carry), used to precompute the powers of `r`. Output limbs are below
     /// `2²⁶ + 2⁹`.
     fn mul_mod(a: &[u32; 5], b: &[u32; 5]) -> [u32; 5] {
-        let [a0, a1, a2, a3, a4] = a.map(u64::from);
-        let [b0, b1, b2, b3, b4] = b.map(u64::from);
-        let (s1, s2, s3, s4) = (b1 * 5, b2 * 5, b3 * 5, b4 * 5);
-
-        let d0 = a0 * b0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1;
-        let d1 = a0 * b1 + a1 * b0 + a2 * s4 + a3 * s3 + a4 * s2;
-        let d2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * s4 + a4 * s3;
-        let d3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * s4;
-        let d4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
-
-        let mut c = d0 >> 26;
-        let h0 = (d0 as u32) & 0x03ff_ffff;
-        let d1 = d1 + c;
-        c = d1 >> 26;
-        let h1 = (d1 as u32) & 0x03ff_ffff;
-        let d2 = d2 + c;
-        c = d2 >> 26;
-        let h2 = (d2 as u32) & 0x03ff_ffff;
-        let d3 = d3 + c;
-        c = d3 >> 26;
-        let h3 = (d3 as u32) & 0x03ff_ffff;
-        let d4 = d4 + c;
-        c = d4 >> 26;
-        let h4 = (d4 as u32) & 0x03ff_ffff;
-        let h0 = h0 as u64 + c * 5;
-        let carry = (h0 >> 26) as u32;
-        [(h0 as u32) & 0x03ff_ffff, h1 + carry, h2, h3, h4]
+        let [_, b1, b2, b3, b4] = *b;
+        super::limbs26::multiply(a.map(u64::from), *b, [b1 * 5, b2 * 5, b3 * 5, b4 * 5])
     }
 
     /// Loads four consecutive 16-byte blocks limb-sliced: element `i` of the
@@ -1326,23 +1333,7 @@ mod simd {
         }
 
         // Carry back into lazy 26-bit limbs, then into the scalar state.
-        let mut c = sum[0] >> 26;
-        let h0 = (sum[0] as u32) & 0x03ff_ffff;
-        sum[1] += c;
-        c = sum[1] >> 26;
-        let h1 = (sum[1] as u32) & 0x03ff_ffff;
-        sum[2] += c;
-        c = sum[2] >> 26;
-        let h2 = (sum[2] as u32) & 0x03ff_ffff;
-        sum[3] += c;
-        c = sum[3] >> 26;
-        let h3 = (sum[3] as u32) & 0x03ff_ffff;
-        sum[4] += c;
-        c = sum[4] >> 26;
-        let h4 = (sum[4] as u32) & 0x03ff_ffff;
-        let h0 = h0 as u64 + c * 5;
-        let carry = (h0 >> 26) as u32;
-        st.set_h26([(h0 as u32) & 0x03ff_ffff, h1 + carry, h2, h3, h4]);
+        st.set_h26(super::limbs26::carry(sum));
         cpu::wipe(&mut ha);
         cpu::wipe(&mut hb);
         sum.zeroize();
@@ -1530,6 +1521,22 @@ mod tests {
             p.update(rest);
             assert_eq!(p.finish(), expected, "chunked len={len}");
         }
+    }
+
+    /// The IFMA kernel wipes what it derives from the key as well.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ifma_kernel_wipes_powers_and_chains() {
+        let isa = Avx512Ifma::get();
+        crate::cpu::report_kernel("poly1305", &"ifma wipes powers and chains", isa.is_some());
+        let Some(isa) = isa else { return };
+        let mut st = imp::State::new(&[0xff; 16]);
+        let wiped = crate::cpu::count_wiped(|| {
+            super::ifma::blocks(isa, &mut st, &[[0x55; 128]; 8]);
+        });
+        st.wipe();
+        // Four powers, step and its multiples, four accumulators and fold.
+        assert_eq!(wiped, 4 * 3 + 3 + 2 + 4 * 3 + 3);
     }
 
     /// The AVX2 kernel makes three multipliers of the powers of `r` (r⁸ in

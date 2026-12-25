@@ -5,6 +5,30 @@
 //! certificates from a CA key, and parsing + signature verification, using
 //! RSA, ECDSA and pure ML-DSA.
 
+// Keep DER byte assignments and their inverse together, including reserved gaps.
+macro_rules! byte_enum {
+    ($(#[$attr:meta])* pub enum $name:ident {
+        $($(#[$doc:meta])* $variant:ident = $value:expr,)*
+    }
+    $(#[$method:meta])* $vis:vis fn $decode:ident) => {
+        $(#[$attr])*
+        #[repr(u8)]
+        pub enum $name {
+            $($(#[$doc])* $variant = $value,)*
+        }
+
+        impl $name {
+            $(#[$method])*
+            $vis fn $decode(byte: u8) -> Result<Self, Error> {
+                $(if byte == Self::$variant as u8 {
+                    return Ok(Self::$variant);
+                })*
+                Err(Error::Malformed)
+            }
+        }
+    };
+}
+
 // Issuance is part of the base X.509 API. The server's loopback
 // identity and the certificate builders share the same key types and
 // encoders as verification, with no optional dependency to isolate.
@@ -54,8 +78,74 @@ pub use time::{Time, Validity};
 
 use alloc::vec::Vec;
 
-/// Object identifiers used in certificates, as arc sequences.
+/// The raw `subjectPublicKey` BIT STRING content of a DER
+/// `SubjectPublicKeyInfo` TLV - the bytes an OCSP `issuerKeyHash` is computed
+/// over (RFC 6960 §4.1.1: excluding the tag, length and unused-bits octets).
+/// SKI method 1 hashes the same bytes, including for a newly generated key.
+pub(crate) fn spki_key_bits(spki_der: &[u8]) -> Result<&[u8], Error> {
+    let mut spki = crate::der::Reader::only_sequence(spki_der)?;
+    spki.read_sequence()?; // AlgorithmIdentifier
+    let bits = spki.read_bit_string()?;
+    spki.finish()?;
+    Ok(bits)
+}
+
+/// Object identifiers for certificates, revocation and key formats, as arc sequences.
 pub mod oid {
+    /// `id-ce-cRLNumber` (2.5.29.20) - non-critical monotonic CRL sequence number
+    /// (RFC 5280 §5.2.3). Recognized; carries no policy we must act on.
+    pub const CRL_NUMBER: &[u64] = &[2, 5, 29, 20];
+    /// `id-ce-deltaCRLIndicator` (2.5.29.27) - marks a *delta* CRL and is always
+    /// critical (RFC 5280 §5.2.4). We do not implement delta-CRL processing, so a
+    /// CRL bearing it MUST be rejected rather than silently treated as a base CRL.
+    pub const DELTA_CRL_INDICATOR: &[u64] = &[2, 5, 29, 27];
+    /// `id-ce-issuingDistributionPoint` (2.5.29.28) - scoping extension
+    /// (RFC 5280 §5.2.5). Recognized but not evaluated, so a CRL bearing one is
+    /// refused regardless of its critical bit.
+    pub const ISSUING_DISTRIBUTION_POINT: &[u64] = &[2, 5, 29, 28];
+
+    /// `id-ce-certificateIssuer` (2.5.29.29) - per-entry extension used by
+    /// *indirect* CRLs; always critical (RFC 5280 §5.3.3). We do not implement
+    /// indirect CRLs, so an entry bearing it is refused as unsupported.
+    pub const CERTIFICATE_ISSUER: &[u64] = &[2, 5, 29, 29];
+    /// `id-ce-invalidityDate` (2.5.29.24) - non-critical per-entry hint
+    /// (RFC 5280 §5.3.2). Recognized and ignored.
+    pub const INVALIDITY_DATE: &[u64] = &[2, 5, 29, 24];
+
+    /// `id-PBES2` (RFC 8018 §A.4).
+    pub const PBES2: &[u64] = &[1, 2, 840, 113549, 1, 5, 13];
+    /// `id-PBKDF2` (RFC 8018 §A.2).
+    pub const PBKDF2: &[u64] = &[1, 2, 840, 113549, 1, 5, 12];
+    /// `hmacWithSHA256` (RFC 8018 §B.1.2).
+    pub const HMAC_WITH_SHA256: &[u64] = &[1, 2, 840, 113549, 2, 9];
+    /// `hmacWithSHA512`.
+    pub const HMAC_WITH_SHA512: &[u64] = &[1, 2, 840, 113549, 2, 11];
+    /// `aes256-CBC-PAD` (NIST aes algorithms, RFC 8018 §A.4).
+    pub const AES256_CBC_PAD: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 1, 42];
+    /// `aes256-GCM` (RFC 5084).
+    pub const AES256_GCM: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 1, 46];
+
+    /// `prime-field` (`1.2.840.10045.1.1`), the X9.62 `FieldID` type of a curve
+    /// over `F_p`.
+    pub const PRIME_FIELD: &[u64] = &[1, 2, 840, 10045, 1, 1];
+
+    /// `pkcs-1` (1.2.840.113549.1.1), the arc of the RSA signatures.
+    pub(crate) const PKCS1_ARC: &[u64] = &[1, 2, 840, 113549, 1, 1];
+    /// The arc of the algorithms that the OSI implementors' workshop named
+    /// (1.3.14.3.2), still found in old certificates.
+    pub(crate) const OIW: &[u64] = &[1, 3, 14, 3, 2];
+    /// `id-dsa-with-sha1` (1.2.840.10040.4.3).
+    pub(crate) const DSA_WITH_SHA1: &[u64] = &[1, 2, 840, 10040, 4, 3];
+    /// `ecdsa-with-SHA1` (1.2.840.10045.4.1).
+    pub(crate) const ECDSA_WITH_SHA1: &[u64] = &[1, 2, 840, 10045, 4, 1];
+    /// `digestAlgorithm` of RSA Data Security (1.2.840.113549.2): MD2, MD4 and MD5
+    /// among others.
+    pub(crate) const DIGESTS: &[u64] = &[1, 2, 840, 113549, 2];
+    /// `id-qt-cps` (1.3.6.1.5.5.7.2.1), the qualifier with a pointer to a CPS.
+    pub const CPS_URI: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 2, 1];
+    /// `id-qt-unotice` (1.3.6.1.5.5.7.2.2), the qualifier with a user notice.
+    pub const USER_NOTICE: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 2, 2];
+
     /// `rsaEncryption` (1.2.840.113549.1.1.1).
     pub const RSA_ENCRYPTION: &[u64] = &[1, 2, 840, 113549, 1, 1, 1];
     /// `sha1WithRSAEncryption` (1.2.840.113549.1.1.5). Legacy; in the
@@ -120,11 +210,11 @@ pub mod oid {
     #[cfg(test)]
     pub(crate) const ID_ED448: &[u64] = &[1, 3, 101, 113];
     /// RFC 9881 ML-DSA-44 public keys and signatures.
-    pub const ID_ML_DSA_44: &[u64] = crate::mldsa::ParameterSet::MlDsa44.oid();
+    pub const ID_ML_DSA_44: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 17];
     /// RFC 9881 ML-DSA-65 public keys and signatures.
-    pub const ID_ML_DSA_65: &[u64] = crate::mldsa::ParameterSet::MlDsa65.oid();
+    pub const ID_ML_DSA_65: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
     /// RFC 9881 ML-DSA-87 public keys and signatures.
-    pub const ID_ML_DSA_87: &[u64] = crate::mldsa::ParameterSet::MlDsa87.oid();
+    pub const ID_ML_DSA_87: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 19];
 
     /// `id-at-commonName` (2.5.4.3).
     pub const COMMON_NAME: &[u64] = &[2, 5, 4, 3];

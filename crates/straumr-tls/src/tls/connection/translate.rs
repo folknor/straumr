@@ -140,11 +140,10 @@ impl ClientEngines {
         let common = EngineCommon {
             roots: settings.roots.clone(),
             request_stapled_crl: settings.request_stapled_crl,
-            client_verifier: verifier,
             chain_status: settings.server_auth.chain_status(),
             name_check: settings.server_auth.name_check(),
             identity: identity.map(|id| Arc::new(EngineIdentity::new(id, &signatures))),
-            ..EngineCommon::of(&settings.common, signatures, issuers)
+            ..EngineCommon::of(&settings.common, verifier, signatures, issuers)
         };
         Ok(Self {
             common: Arc::new(common),
@@ -247,11 +246,12 @@ impl ServerEngines {
             issuers,
         } = resolved;
         let identity = Arc::new(EngineIdentity::new(&settings.identity, &signatures));
+        let verifier = settings.common.certificate_verifier.clone();
         let common = Arc::new(EngineCommon {
             client_auth: settings.client_auth.clone(),
             stapled_ocsp_response: settings.stapled_ocsp_response.clone(),
             prefer_client_order: settings.policy.follows_client_order(),
-            ..EngineCommon::of(&settings.common, signatures, issuers)
+            ..EngineCommon::of(&settings.common, verifier, signatures, issuers)
         });
         let tls13 = || {
             let mut config =

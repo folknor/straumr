@@ -99,11 +99,13 @@ impl Scratch {
         };
         loop {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("straumr-{label}-{}-{sequence}", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("str-{:x}-{sequence:x}", std::process::id()));
             match builder.create(&path) {
                 Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    eprintln!("scratch {label}: skipping existing {}", path.display());
+                }
                 Err(error) => panic!(
                     "cannot create test scratch directory {}: {error}",
                     path.display()
@@ -119,7 +121,24 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.0));
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return;
+            }
+            if std::thread::panicking() {
+                use std::io::Write;
+                drop(writeln!(
+                    std::io::stderr(),
+                    "cleanup {}: {error}",
+                    self.0.display()
+                ));
+            } else {
+                panic!(
+                    "cannot remove scratch directory {}: {error}",
+                    self.0.display()
+                );
+            }
+        }
     }
 }
 
@@ -151,4 +170,10 @@ fn scratch_directories_are_isolated_and_removed() {
     drop(first);
     assert!(!path.exists());
     assert!(second.path().is_dir());
+}
+
+#[test]
+fn scratch_label_does_not_consume_socket_path_space() {
+    let scratch = Scratch::new(&"long".repeat(100));
+    assert!(scratch.path().is_dir());
 }

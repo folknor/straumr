@@ -915,8 +915,8 @@ impl Sftp {
         let mut pipes = Pipes::new(timer);
         let keeper = pipes.start_keeper(&tail)?;
         let (reader, writer) = pipes.start_io()?;
-        let spawn_error = crate::process::prepare_process(&mut command, stderr);
-        let child = command.spawn().map_err(&spawn_error)?;
+        crate::process::prepare_process(&mut command, stderr);
+        let child = command.spawn().map_err(crate::process::spawn_error)?;
         tail.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .started(Some(child.id()));
@@ -937,24 +937,28 @@ impl Sftp {
             command.stderr(std::process::Stdio::null());
         }
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
-            return Err(spawn_error(io::Error::other("the pipes are missing")));
+            return Err(crate::process::pipes_error(io::Error::other(
+                "the pipes are missing",
+            )));
         };
         if collects != stderr.is_some() {
-            return Err(spawn_error(io::Error::other("the stderr pipe is missing")));
+            return Err(crate::process::pipes_error(io::Error::other(
+                "the stderr pipe is missing",
+            )));
         }
         #[cfg(unix)]
         let (stdin, stdout, stderr) = {
             // Made after the spawn and close-on-exec, so no child holds it.
-            let (wake, writer) = io::pipe().map_err(&spawn_error)?;
+            let (wake, writer) = io::pipe().map_err(crate::process::pipes_error)?;
             pipes.wake = Some(writer);
             let wake = Arc::new(wake);
             (
-                ChildPipe::new(stdin, &wake).map_err(&spawn_error)?,
-                ChildPipe::new(stdout, &wake).map_err(&spawn_error)?,
+                ChildPipe::new(stdin, &wake).map_err(crate::process::pipes_error)?,
+                ChildPipe::new(stdout, &wake).map_err(crate::process::pipes_error)?,
                 stderr
                     .map(|stderr| ChildPipe::new(stderr, &wake))
                     .transpose()
-                    .map_err(&spawn_error)?,
+                    .map_err(crate::process::pipes_error)?,
             )
         };
         #[cfg(windows)]
@@ -1346,7 +1350,7 @@ mod tests {
             let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
             let mut command = straumr_test_support::require_peer("sleep");
             command.arg("30");
-            let _spawn_error = crate::process::prepare_process(&mut command, file);
+            crate::process::prepare_process(&mut command, file);
             let child = command.spawn().unwrap();
             let pid = rustix::process::Pid::from_child(&child);
             let (wake, writer) = io::pipe().unwrap();

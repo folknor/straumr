@@ -197,8 +197,13 @@ pub(super) fn cbd2(buf: &[u8; 128]) -> Poly {
     let mut p = Poly::zero();
     // Eight coefficients per 32-bit word: a bit-sliced popcount of each
     // 2-bit group (`d` holds the eight (a, b) counts in 4-bit lanes).
-    for (word, out) in buf.chunks_exact(4).zip(p.c.chunks_exact_mut(8)) {
-        let t = u32::from_le_bytes(word.try_into().unwrap());
+    for (word, out) in buf
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(p.c.as_chunks_mut::<8>().0)
+    {
+        let t = u32::from_le_bytes(*word);
         let d = (t & 0x5555_5555) + ((t >> 1) & 0x5555_5555);
         for (j, c) in out.iter_mut().enumerate() {
             let a = ((d >> (4 * j)) & 3) as i16;
@@ -311,7 +316,12 @@ pub(super) fn compress<const D: usize>(p: &Poly, out: &mut [u8]) {
     let mask: u64 = (1u64 << D) - 1;
     // Eight coefficients pack into exactly `D` bytes: accumulate their
     // `D`-bit fields little-endian in a u128 and write the low `D` bytes.
-    for (coeffs, bytes) in p.c.chunks_exact(8).zip(out.chunks_exact_mut(D)) {
+    for (coeffs, bytes) in
+        p.c.as_chunks::<8>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<D>().0)
+    {
         let mut acc: u128 = 0;
         for (j, &c) in coeffs.iter().enumerate() {
             let x = freeze(c) as u64;
@@ -329,7 +339,12 @@ pub(super) fn decompress<const D: usize>(input: &[u8], p: &mut Poly) {
     assert_eq!(input.len(), N * D / 8);
     const { assert!(matches!(D, 4 | 5 | 10 | 11)) };
     let mask: u128 = (1u128 << D) - 1;
-    for (bytes, coeffs) in input.chunks_exact(D).zip(p.c.chunks_exact_mut(8)) {
+    for (bytes, coeffs) in input
+        .as_chunks::<D>()
+        .0
+        .iter()
+        .zip(p.c.as_chunks_mut::<8>().0)
+    {
         let mut le = [0u8; 16];
         le[..D].copy_from_slice(bytes);
         let acc = u128::from_le_bytes(le);

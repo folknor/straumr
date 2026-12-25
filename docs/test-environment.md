@@ -14,7 +14,10 @@ loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 Tests create private scratch directories under the OS temporary directory and
 remove them on scope exit, including during unwinding. Set the platform's
 temporary-directory variable (TMPDIR on Unix) to a writable directory outside
-the checkout and Cargo's target directory when the default is unsuitable.
+the checkout and Cargo's target directory when the default is unsuitable. Keep it
+short: some tests put Unix sockets in there, and the system limits the whole path of a
+socket to about 100 bytes, less on macOS than on Linux. The names of the scratch
+directories and sockets need up to about 50 of them, whatever the test is called.
 
 | Variable | Owner | Meaning |
 |---|---|---|

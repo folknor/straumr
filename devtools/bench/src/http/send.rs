@@ -25,16 +25,11 @@
 //! thread (`Engine::begin`, encoding, decoding the response head) and the
 //! async-io reactor.
 
-use super::{ANSWER, Peer, Wire, choice_or, config, finish};
+use super::{ANSWER, Peer, Wire, config, finish};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use straumr_http::{BlockingClient, Body, HeaderMap, Method, Request};
-
-/// The default request count. On a modern x86 host a loopback request
-/// round trip through the blocking client takes tens of microseconds, so
-/// this is a window of roughly a minute; `--requests` scales it.
-const DEFAULT_REQUESTS: u64 = 1_000_000;
 
 /// Requests sent in setup, once the session is up: the pool, the HPACK
 /// tables and the allocator's free lists settle before the window.
@@ -106,16 +101,16 @@ impl Shape {
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let wire = Wire::parse(args)?;
-    let fields = args.u64_or("headers", 8)?;
+    let fields = args.u64("headers")?;
     if fields > MAX_HEADERS {
         return Err(format!("--headers {fields}: at most {MAX_HEADERS}"));
     }
-    let body = match choice_or(args, "body", &["none", "sized", "expect"], "none")?.as_str() {
+    let body = match args.choice("body", &["none", "sized", "expect"])?.as_str() {
         "sized" => BodyKind::Sized,
         "expect" => BodyKind::Expect,
         _ => BodyKind::None,
     };
-    let requests = args.u64_or("requests", DEFAULT_REQUESTS)?;
+    let requests = args.u64("requests")?;
     if requests == 0 {
         return Err("--requests must be positive".to_owned());
     }

@@ -24,6 +24,9 @@ use std::{
 
 /// Best-effort reports. On a listener the IDs start at one and include
 /// rejected accepts.
+///
+/// Debug output includes peer addresses, which may be personal data. The
+/// process-wide diagnostics omit these addresses.
 #[non_exhaustive]
 pub enum ListenerEvent {
     Rejected {

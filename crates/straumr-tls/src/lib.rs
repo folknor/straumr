@@ -4,7 +4,6 @@
 // it, but every std path is spelled out rather than taken from the prelude.
 #![no_std]
 #![deny(unsafe_code)]
-#![allow(clippy::chunks_exact_to_as_chunks)]
 extern crate alloc;
 #[cfg_attr(test, macro_use)]
 extern crate std;
@@ -54,6 +53,7 @@ mod connector;
 mod roots;
 #[cfg(feature = "ureq")]
 pub use connector::{Secured, TlsConnector, UreqFailure};
+pub use roots::{CertSha256, InvalidFingerprint, SpkiSha256};
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub use roots::{NativeRoots, RootSetting, RootsError, SkipReason, Skipped};
 #[cfg(feature = "webpki-roots")]
@@ -61,7 +61,7 @@ pub use roots::{SkippedRoot, WebpkiRoots};
 #[cfg(feature = "system-trust")]
 mod system;
 #[cfg(feature = "system-trust")]
-pub use system::{ExtraRootError, ExtraRootFault, PlatformError, SystemTrust};
+pub use system::{ExtraRootError, ExtraRootFault, PlatformError, PlatformOperation, SystemTrust};
 
 #[cfg(test)]
 pub(crate) mod test_util {

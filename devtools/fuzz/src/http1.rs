@@ -18,7 +18,7 @@ mod common;
 /// the reference does not model. The engine's own inputs are no longer; a file to
 /// replay can be.
 fn capped(data: &[u8]) -> &[u8] {
-    &data[..data.len().min(4096)]
+    &data[..data.len().min(straumr_fuzz_engine::MAX_INPUT)]
 }
 
 /// One field section, everywhere one can be.

@@ -26,7 +26,8 @@ fn test_reserve_lifted_budgets_capped_at_one_mib() {
     // connection reserve 1 TiB up front (an allocation failure aborts the
     // process). Memory follows the bytes that actually arrive.
     let limits = Limits::new()
-        .with_max_frame(u64::MAX)
+        .try_with_max_frame(u64::MAX)
+        .unwrap()
         .with_max_message(u64::MAX);
     let mut conn = Connection::server().with_limits(limits);
     let mut header = vec![0x82, 0x80 | 127];
@@ -42,15 +43,18 @@ fn implicit_frame_budget_tracks_messages_in_both_directions() {
     let limits = Limits::new().with_max_message(126);
     assert_eq!(limits.max_frame(), 126);
     assert_eq!(limits.with_max_message(1 << 30).max_frame(), 1 << 30);
-    let mut client = Connection::client_with_seed([4; 32]).with_limits(limits);
+    let mut client = common::masks::client([4; 32]).with_limits(limits);
     let mut wire = vec![0x82, 126, 0, 126];
     wire.extend_from_slice(&[7; 126]);
     client.feed_all(&wire);
     assert!(matches!(client.poll(), Ok(Event::Binary(data)) if data == [7; 126]));
 
-    let explicit = Limits::new().with_max_frame(125).with_max_message(126);
-    assert_eq!(explicit, limits.with_max_frame(125));
-    let mut client = Connection::client_with_seed([4; 32]).with_limits(explicit);
+    let explicit = Limits::new()
+        .try_with_max_frame(125)
+        .unwrap()
+        .with_max_message(126);
+    assert_eq!(explicit, limits.try_with_max_frame(125).unwrap());
+    let mut client = common::masks::client([4; 32]).with_limits(explicit);
     client.feed_all(&wire);
     assert_eq!(client.poll().unwrap_err(), WsError::FrameTooLarge);
 }
@@ -119,8 +123,7 @@ fn test_fragment_header_reserves_nothing() {
 /// buffer holds more than a frame header or a control frame.
 #[test]
 fn test_full_input_not_compacted_per_event() {
-    let limits = Limits::new().with_input_buffer(256);
-    let mut conn = Connection::server().with_limits(limits);
+    let mut conn = Connection::server().with_limits(SMALL_BUFFER);
     let mut wire = Vec::new();
     while wire.len() < 600 {
         wire.extend_from_slice(&client_frame(0x2, true, b""));
@@ -151,6 +154,12 @@ fn test_full_input_not_compacted_per_event() {
     assert_eq!(events, wire.len() / 6);
 }
 
+/// Input buffer small enough that a short frame already streams.
+const SMALL_BUFFER: Limits = match Limits::new().try_with_input_buffer(256) {
+    Ok(limits) => limits,
+    Err(_) => panic!("256 is an accepted input buffer size"),
+};
+
 // Streamed text is validated once, with a cut sequence carried into
 // the next chunk. Fail-fast must hold at every cut, and the delivered text
 // must equal the input for every cut.
@@ -158,8 +167,7 @@ fn test_full_input_not_compacted_per_event() {
 fn streamed_text(payload: &[u8], cut: usize) -> Result<Vec<String>, WsError> {
     // One text frame larger than the input buffer, so it streams; the
     // payload's first `cut` bytes arrive in the first read.
-    let limits = Limits::new().with_input_buffer(256);
-    let mut conn = Connection::server().with_limits(limits);
+    let mut conn = Connection::server().with_limits(SMALL_BUFFER);
     let wire = client_frame(0x1, true, payload);
     let header = wire.len() - payload.len();
     let (first, second) = wire.split_at(header + cut);
@@ -200,8 +208,7 @@ fn test_streamed_text_invalid_prefix_fails_before_rest_arrives() {
     let mut payload = vec![b'a'; 300];
     payload.extend_from_slice(&[0xF4, 0x90, 0x80, 0x80]);
     payload.extend_from_slice(&[b'b'; 300]);
-    let limits = Limits::new().with_input_buffer(256);
-    let mut conn = Connection::server().with_limits(limits);
+    let mut conn = Connection::server().with_limits(SMALL_BUFFER);
     let wire = client_frame(0x1, true, &payload);
     let header = wire.len() - payload.len();
     let upto = header + 302; // ... 'a' F4 90 | 80 80 'b' ...
@@ -235,8 +242,7 @@ fn test_streamed_text_truncated_at_end_fails() {
 #[test]
 fn test_streamed_text_detach_moves_without_copy() {
     let text = "κόσμε".repeat(200);
-    let limits = Limits::new().with_input_buffer(256);
-    let mut conn = Connection::server().with_limits(limits);
+    let mut conn = Connection::server().with_limits(SMALL_BUFFER);
     let wire = client_frame(0x1, true, text.as_bytes());
     let mut rest = &wire[..];
     let mut owned = Vec::new();

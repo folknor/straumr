@@ -86,40 +86,29 @@ use crate::signature_registry::SignaturePolicy;
 
 const PEM_LABEL: &str = "OCSP RESPONSE";
 
-/// `OCSPResponseStatus` (RFC 6960 §4.2.1). Only `Successful` carries a
-/// `responseBytes` field; the other variants are diagnostic codes that
-/// indicate the responder refused or could not produce a status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum OcspResponseStatus {
-    /// `successful` (0) - the response body contains a status.
-    Successful = 0,
-    /// `malformedRequest` (1).
-    MalformedRequest = 1,
-    /// `internalError` (2).
-    InternalError = 2,
-    /// `tryLater` (3).
-    TryLater = 3,
-    /// `sigRequired` (5) - value 4 is unassigned per the ASN.1 module.
-    SigRequired = 5,
-    /// `unauthorized` (6).
-    Unauthorized = 6,
-}
+byte_enum! {
+    /// `OCSPResponseStatus` (RFC 6960 §4.2.1). Only `Successful` carries a
+    /// `responseBytes` field; the other variants are diagnostic codes that
+    /// indicate the responder refused or could not produce a status.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum OcspResponseStatus {
+        /// `successful` (0) - the response body contains a status.
+        Successful = 0,
+        /// `malformedRequest` (1).
+        MalformedRequest = 1,
+        /// `internalError` (2).
+        InternalError = 2,
+        /// `tryLater` (3).
+        TryLater = 3,
+        /// `sigRequired` (5) - value 4 is unassigned per the ASN.1 module.
+        SigRequired = 5,
+        /// `unauthorized` (6).
+        Unauthorized = 6,
+    }
 
-impl OcspResponseStatus {
     /// Parses a single-byte ENUMERATED value into an `OcspResponseStatus`.
     /// Rejects values outside `{0,1,2,3,5,6}` (4 is reserved).
-    pub fn from_u8(v: u8) -> Result<Self, Error> {
-        match v {
-            0 => Ok(OcspResponseStatus::Successful),
-            1 => Ok(OcspResponseStatus::MalformedRequest),
-            2 => Ok(OcspResponseStatus::InternalError),
-            3 => Ok(OcspResponseStatus::TryLater),
-            5 => Ok(OcspResponseStatus::SigRequired),
-            6 => Ok(OcspResponseStatus::Unauthorized),
-            _ => Err(Error::Malformed),
-        }
-    }
+    pub fn from_u8
 }
 
 /// The status the responder asserts for a single certificate.
@@ -637,7 +626,7 @@ impl OcspResponse {
             status => return Err(OcspCheckError::Unsuccessful(status)),
         }
         let id = self.responder_id()?;
-        let bits = spki_key_bits(issuer_spki_der)?;
+        let bits = super::spki_key_bits(issuer_spki_der)?;
         let issuer = issuer_names.iter().any(|name| id.names(name, bits));
         let signers: Vec<_> = issuer
             .then_some(None)
@@ -743,7 +732,11 @@ impl OcspResponse {
             }
         }
         let status = self
-            .matching_responses(serial, issuer_name_der, spki_key_bits(issuer_spki_der)?)?
+            .matching_responses(
+                serial,
+                issuer_name_der,
+                super::spki_key_bits(issuer_spki_der)?,
+            )?
             .into_iter()
             .map(|row| check_current(&row, opts).map(|()| row.status))
             .reduce(|kept, next| {
@@ -856,19 +849,9 @@ fn check_current(
     }
 }
 
-/// Reads a `GeneralizedTime` - the only time type RFC 6960 uses - binding the
-/// body to the exact 15-byte `YYYYMMDDHHMMSSZ` form. Without the length
-/// check, a 13-byte UTCTime-shaped body smuggled under the GENERALIZED_TIME
-/// tag would hit the two-digit-year century pivot in the time parser
-/// (which keys off the stored length), letting one blob parse to two
-/// different instants across parsers.
+/// RFC 6960 requires GeneralizedTime even for years representable by UTCTime.
 fn read_generalized_time(r: &mut Reader<'_>) -> Result<Time, Error> {
-    let (t, value) = r.read_any()?;
-    if t != tag::GENERALIZED_TIME || value.len() != 15 {
-        return Err(Error::Malformed);
-    }
-    let s = core::str::from_utf8(value).map_err(|_| Error::Malformed)?;
-    Time::from_repr(s)
+    super::time::read_time_as(r, tag::GENERALIZED_TIME)
 }
 
 /// Reads one `SingleResponse` row.
@@ -1076,19 +1059,6 @@ fn nonce_extension(bytes: &[u8]) -> Extension {
         critical: false,
         value: encode_octet_string(bytes),
     }
-}
-
-/// The raw `subjectPublicKey` BIT STRING content of a DER
-/// `SubjectPublicKeyInfo` TLV - the bytes an OCSP `issuerKeyHash` is computed
-/// over (RFC 6960 §4.1.1: excluding the tag, length and unused-bits octets).
-/// The counterpart of `Certificate::subject_public_key_bits` for an SPKI held
-/// outside a certificate (a trust anchor).
-fn spki_key_bits(spki_der: &[u8]) -> Result<&[u8], Error> {
-    let mut spki = Reader::only_sequence(spki_der)?;
-    spki.read_sequence()?; // AlgorithmIdentifier
-    let bits = spki.read_bit_string()?;
-    spki.finish()?;
-    Ok(bits)
 }
 
 /// Encodes a bare `AlgorithmIdentifier` for an OCSP `CertID.hashAlgorithm`

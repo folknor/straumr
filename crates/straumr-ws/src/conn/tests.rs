@@ -82,7 +82,7 @@ fn test_transport_end_distinguishes_handoff_flush_and_abandonment() {
     assert!(!server.transport_end(Drain::Pending));
     assert!(server.transport_end(Drain::Drained));
 
-    let mut client = Connection::client_with_seed([1; 32]);
+    let mut client = Connection::try_client().unwrap();
     assert_eq!(client.feed(&[0x88, 0]), 2);
     assert!(matches!(client.poll(), Ok(Event::Close(None))));
     client.advance_output(usize::MAX);
@@ -96,7 +96,7 @@ fn test_transport_end_distinguishes_handoff_flush_and_abandonment() {
 
 #[test]
 fn test_write_failure_deadline_while_parsing_buffered_input() {
-    let mut conn = Connection::client_with_seed([1; 32]);
+    let mut conn = Connection::try_client().unwrap();
     conn.send_text("queued").unwrap();
     assert_eq!(conn.feed(&[0x81, 1, b'x']), 3);
     conn.start_ending(Duration::from_millis(42));
@@ -199,7 +199,8 @@ fn test_send_wrong_state_refused() {
 
 #[test]
 fn test_send_over_send_frame_split_into_frames() {
-    let mut conn = Connection::server().with_limits(Limits::new().with_send_frame(200));
+    let mut conn =
+        Connection::server().with_limits(Limits::new().try_with_send_frame(200).unwrap());
     conn.send_binary(&vec![7u8; 450]).unwrap();
     let out = conn.output().to_vec();
     let (h1, n1) = FrameHeader::decode(&out).unwrap().unwrap();
@@ -316,7 +317,7 @@ fn protocol_contract_positive_timers_never_truncate_to_zero() {
 
 #[test]
 fn protocol_contract_prepared_frames_respect_recipient_limit() {
-    let limits = Limits::new().with_send_frame(125);
+    let limits = Limits::new().try_with_send_frame(125).unwrap();
     let mut conn = Connection::server().with_limits(limits);
     let data = [1; 126];
     let large = crate::PreparedMessage::binary(&data);
@@ -344,7 +345,7 @@ fn protocol_contract_only_client_initiates_extension_close() {
         Err(WsError::Refused(CallRefusal::CloseCodeNotSendable))
     );
     assert!(server.output().is_empty());
-    let mut client = Connection::client_with_seed([2; 32]);
+    let mut client = Connection::try_client().unwrap();
     client.close(CloseCode::MANDATORY_EXTENSION, "foo").unwrap();
     server.feed_all(client.output());
     assert!(matches!(server.poll(), Ok(Event::Close(Some(_)))));

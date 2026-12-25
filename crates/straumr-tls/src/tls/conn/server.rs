@@ -1,11 +1,3 @@
-// `server` is a private module whose types are re-exported only as
-// `pub(crate)`, so its `pub` items are intentionally crate-internal: allow
-// `unreachable_pub` module-wide rather than demoting dozens of items. `dead_code`
-// is deliberately NOT allowed here so unused handshake code is caught; the few
-// introspection/control accessors not yet surfaced through the public connection
-// wrapper carry their own targeted `#[expect(dead_code)]`.
-#![allow(unreachable_pub)]
-
 //! The TLS 1.3 server handshake state machine.
 //!
 //! [`ServerConnection`] consumes a `ClientHello`, selects a cipher suite and
@@ -609,9 +601,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
         self.negotiated_sig_scheme
     }
 
-    /// `exporter_master_secret`, exposed for keylogfile output. Available
-    /// once our flight is out.
-    #[cfg_attr(not(test), expect(dead_code))] // not surfaced by the public connection wrapper
+    /// Test whether the exporter secret is available after our flight.
+    #[cfg(test)]
     pub fn exporter_master_secret(&self) -> Option<Vec<u8>> {
         self.exporter_secret.as_ref().map(|s| s.as_slice().to_vec())
     }

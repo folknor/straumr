@@ -20,7 +20,6 @@
 //! timing there, and `chunks_per_reply` reports it. Everything else has one
 //! chunk for each piece, which is checked.
 
-use super::choice_or;
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -29,8 +28,6 @@ use std::time::Duration;
 use straumr_server::web::{App, Reply, blocking, runtime};
 use straumr_server::{BodyLimit, FinalStatus, Method, Response};
 
-/// Under a minute for the slowest kind. The two-byte ones want more.
-const DEFAULT_REQUESTS: u64 = 20_000;
 /// The most `--depth` takes. More could fill both directions, with the client
 /// still writing.
 const MAX_DEPTH: u64 = 64;
@@ -281,19 +278,17 @@ impl Client {
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let driver = choice_or(args, "driver", &["blocking", "tokio"], "blocking")?;
-    let name = args
-        .optional("reply")
-        .unwrap_or_else(|| "buffered".to_owned());
+    let driver = args.choice("driver", &["blocking", "tokio"])?;
+    let name = args.string("reply")?;
     let kind = KINDS
         .iter()
         .find_map(|(known, kind)| (*known == name).then_some(*kind))
         .ok_or_else(|| format!("--reply {name:?}: no such kind"))?;
-    let depth = args.u64_or("depth", 1)?;
+    let depth = args.u64("depth")?;
     if !(1..=MAX_DEPTH).contains(&depth) {
         return Err(format!("--depth {depth}: 1 to {MAX_DEPTH}"));
     }
-    let requests = args.u64_or("requests", DEFAULT_REQUESTS)?;
+    let requests = args.u64("requests")?;
     if requests == 0 {
         return Err("--requests must be positive".to_owned());
     }

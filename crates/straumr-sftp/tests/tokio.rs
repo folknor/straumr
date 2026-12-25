@@ -112,7 +112,7 @@ fn a_dropped_download_resumes_exactly() {
             let path = dir.remote("f");
             let download = sftp.download_with(&path, &mut got, &options, &mut checkpoint);
             let ended = drop_after(times, download).await;
-            assert_eq!(got.len() as u64, checkpoint.offset);
+            assert_eq!(got.len() as u64, checkpoint.offset());
             if ended.is_none() {
                 dropped += 1;
                 sftp.download_with(&path, &mut got, &options, &mut checkpoint)
@@ -691,7 +691,7 @@ fn local_files_resume_and_preserve_unopened_destination() {
         sftp.download_file(&remote, &target, &DownloadOptions::default(), &mut download)
             .await
             .unwrap();
-        download.offset = 3;
+        download = DownloadCheckpoint::resume(remote.clone(), 3, download.size(), download.mtime());
         fs::write(&target, b"abc stale bytes").unwrap();
         sftp.download_file(&remote, &target, &DownloadOptions::default(), &mut download)
             .await
@@ -1190,7 +1190,7 @@ fn a_write_of_a_call_given_up_does_not_land_in_the_next_one() {
             };
             let download = stuck(&clock, download, begun).await;
             give_up(&clock, download, late).await;
-            assert!(checkpoint.offset < content.len() as u64);
+            assert!(checkpoint.offset() < content.len() as u64);
         });
         // Another file by now, in another session, on another runtime.
         let content = vec![b'x'; 100_000];

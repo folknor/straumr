@@ -193,126 +193,6 @@ went on with a zero salt. That deserves its own event, since the other uses mean
 - **`Entropy`** is well carried, but its event is reported at level `Debug`, and the same condition
   has two events, `EntropyUnavailable` and `TlsEntropyUnavailable`.
 
-## SHR-004 - Every new event is a debug event unless somebody remembers
-
-*From `foundations`; paths relative to `crates/`.*
-
-`Event::level` ends in `_ => Level::Debug`. The enum is in the same crate, so the
-match could be exhaustive at no cost, and the compiler would ask the question. The
-wildcard shows:
-
-- `EntropyUnavailable` and `TlsEntropyUnavailable` are Debug: a host without
-  randomness, where a handshake fails or, in `ambient_salt` in
-  `straumr-tls/src/rsa/private_op.rs`, the RSA blinding goes on with a zero salt.
-  `TlsKeyLogUnavailable`, a development aid, is Warn.
-- `SftpWorkerStartFailed`, `ServerPollWorkerSpawnFailed`, `ServerPollWaitFailed`,
-  `ServerPollRegistrationFailed` and `ServerAcceptRetry` (out of descriptors) are Debug.
-  `SftpReadFailed` is Warn.
-- `WsRefusalWriteFailed` is Warn: a best-effort answer to a peer that is gone,
-  which any stranger can cause at will. `ServerFailed` for the same thing is Debug.
-- `HttpPingTimeout` is Warn, `WsIdleTimeout` and `WsCloseTimeout` are Debug.
-- `ServerDrained` with survivors (connections cut off at a stop) is Debug, the
-  same as without.
-
-Write the rule down: Error for a bug, Warn for what an operator has to act on
-(this host, this configuration), Debug for whatever a peer can cause. Then sort
-them. Enforceable: remove the `_` arm. That is the whole fix for the future.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*Severity goes by a wildcard, and entropy failure is `Debug`.*
-
-`Event::level` (`straumr-diagnostics/src/lib.rs`) ends in `_ => Level::Debug`. `TlsEntropyUnavailable` and
-`EntropyUnavailable` fall into it: a host that cannot make random numbers is reported at the level of a
-redirect. `TlsKeyLogFailed`, about a debugging aid, is `Warn`. So is `TlsBundledRootsSkipped`, while
-`TlsExtraRootRejected`, about a root that the caller gave, is `Debug`.
-
-Move: list every variant and drop the wildcard, then set these levels. Inside the defining crate `non_exhaustive`
-does not stand in the way. Enforced by: the compiler, once there is no wildcard
-(`clippy::wildcard_enum_match_arm` on that function keeps it so).
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*Levels do not follow severity.*
-
-In `crates/straumr-diagnostics/src/lib.rs`,
-`Event::level` ends in `_ => Level::Debug`. So these are Debug, and invisible in a normal
-production log:
-  - `ServerAcceptRetry`: no file descriptors left, the server takes nobody.
-  - `ServerPollWaitFailed`: on the callback path this is the end of the server.
-  - `ServerPollWorkerSpawnFailed`, and `ServerFailed` with phase `Spawn`: the host gives no
-    threads.
-  - `ServerRejected`: load is being shed.
-  - `ServerDrained` with survivors, and `ServerStopping { forced: true }`.
-
-  `ServerStubFailed`, which belongs to a test fixture, is Warn.
-  Fix: no wildcard arm. Enforce: `clippy::wildcard_enum_match_arm` on that function, so a
-  new event does not compile until somebody has given it a level.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-*Levels do not separate what needs attention.*
-
-`Event::level` puts everything that is not listed under `Debug`. For this scope that
-covers `ServerFailed` (a handler that returned an error, an internal failure and a
-client that hung up are all `Debug`), `ServerPollWorkerSpawnFailed`,
-`ServerPollWaitFailed`, `ServerPollRegistrationFailed`, `ServerRequestTimeout` and
-`ServerStopping { forced: true }`. By contrast a failed read of `ssh` and a failed stub
-are `Warn`. `ServerFailed` carries no `cause`, so neither a level nor a log filter can
-tell the application's failure from the client's, although `FailureCause` was
-decided right there.
-
-Direction: put a small cause enum into `ServerFailed` and derive the level from it.
-Replace the `_ => Level::Debug` arm with an exhaustive match, so that a new event has
-to choose. The compiler holds that, since `#[non_exhaustive]` does not apply within the
-crate.
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-*Levels.*
-
-`Event::level` in straumr-diagnostics ends in `_ => Level::Debug`, so this crate's
-events are all debug but `ProxyPacFallback`. At `Warn`, the usual level in production,
-nobody hears of:
-
-- `ProxyPasswordRefused`: the password is wrong and is not sent any more.
-- `ProxySettingsRefreshed { succeeded: false }`: every target fails for 30 s.
-- `ProxyPacWorkerQuarantined`: the script hangs, and lookups fail for 30 s.
-- `ProxyBypassEntrySkipped`: internal hosts go to the proxy because of a typo.
-- `ProxyMarkedDown`.
-
-while `HttpPingTimeout` and `TlsBundledRootsSkipped`, which are of the same class or
-below, are warnings. Enforce: drop the wildcard arm, so that a new event does not
-compile without a decision.
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-*Levels do not follow what the event means.*
-
-`Event::level` gives `Warn` to `SftpReadFailed` and `SftpProcessStopFailed`. Everything else
-of this crate is `Debug`: that a thread could not be started, that a temporary file with
-the caller's data stays on the server, that a close was refused, which can be lost data, that
-there is no entropy, and that a new host key was trusted for the first time. The last
-is the one moment in which `AcceptNew` can be deceived. The arm `_ => Debug` decides for
-every new event as well.
-
-Move: these five to `Warn`.
-Enforce: `level` without a wildcard. The enum is `non_exhaustive` only for other crates, so
-the compiler then asks for each new event.
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-*Levels.*
-
-`WsRefusalWriteFailed` is `Warn`, and every scanner that hangs up after its request causes one. `WsIdleTimeout` is
-`Debug`, and it is the loss of a connection that was up. `HttpPingTimeout`, its counterpart, is `Warn`. Turn the
-two around.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*Both events are at `Debug` and carry nothing.*
-
-`Level` puts them in the catch-all `_ => Level::Debug`. Signing with a zero salt
-weakens the blinding to what the key and a counter give (the module docs say
-forked copies then replay each other), so `Warn` fits better.
-
-`TlsBlindingCacheBusy` is the opposite case. It is sent once per signature that
-finds the lock taken, so a busy server with one RSA key emits it constantly for
-something that is normal and handled. A count, or nothing, would serve better.
-
 ## SHR-005 - Events leave out whose they are and what one would need
 
 *From `foundations`; paths relative to `crates/`.*
@@ -450,25 +330,6 @@ to the driver on top has to be decided once, or failures are reported twice.
 Enforced by: the exhaustive match, so that a new `Error` variant does not compile without a class. That an event
 is emitted at all needs a test per driver.
 
-## SHR-007 - Events that nobody reports
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Event::TlsKeyLogUnavailable` is defined, has the level `Warn`, and is reported nowhere in the
-workspace. That a key log is active at all, which breaks the secrecy of all connections of the
-configuration, is no event.
-
-Enforceable: a test in straumr-family-tests or a script that every variant of `Event` occurs in a
-`report!`.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*`TlsKeyLogUnavailable` is never emitted.*
-
-It is declared and has a level in straumr-diagnostics. A search of the whole tree, without `target` and `research`,
-finds no other use. It reads as if a missing key log were reported. Delete it. Nothing outside this
-workspace can receive it, since only our crates emit. Enforced by: a script check that
-every `Event::X` occurs in some `crates/*/src` outside straumr-diagnostics. rustc does not warn about public variants.
-
 ## SHR-008 - The observer cannot be handed in, so each test of an event needs a process
 
 *From `foundations`; paths relative to `crates/`.*
@@ -488,26 +349,6 @@ locks. I did not check that every site does.
 
 Move: a thread-scoped observer for tests (`with_observer(|e| ..., || work)`),
 behind the `observer` feature, and an `Arc<dyn Fn(Event)>` for the global one.
-
-## SHR-009 - Smaller findings in `straumr-diagnostics`
-
-*From `foundations`; paths relative to `crates/`.*
-
-- `HttpRetirement`, `ServerPhase` and `Level` are exhaustive, `Event`,
-  `ProxyRouteFailure`, `ProxySettingsOrigin`, `CertificateRejection` and
-  `CrlRejection` are `#[non_exhaustive]`. The first two are lists that
-  grow, by the look of them. `ServerPhase` is re-exported as `straumr_server::Phase`.
-- `ProxyRouteFailure::Lookup` documents itself as never produced ("Route
-  attempts do not produce them today"). [10]
-- `emit` is public beside `report!`, and calling it from a crate evaluates the
-  payload in builds without diagnostics, which is what the macro is there to
-  avoid. Nobody does. Hide it (`#[doc(hidden)]`) or lint it. 
-- The `log` target `"straumr"` is a literal in `emit` and in `enabled`, and the test has a third.
-  One target for the whole stack also means that an application cannot turn on
-  TLS and leave out the server; `straumr::tls` and so on would cost nothing,
-  since loggers match by prefix.
-- The log line is the `Debug` of the variant. There is no text that says what
-  to do, and renaming a variant changes what operators grep for.
 
 ## SHR-010 - The `Debug` rule for foreign errors is written many times, and the copies disagree
 
@@ -1780,21 +1621,6 @@ PATH searches with the same rules (executable file, `.exe`, absolute). They agre
 today. The production one could be used by nobody else, so that duplicate is
 fine as it is, except that a difference would let a sftp test find an `ssh` that
 the crate would not.
-
-## SHR-038 - `Scratch` drops its own failures and leaves directories behind
-
-*From `foundations`; paths relative to `crates/`.*
-
-- `Scratch::drop` discards the result of `remove_dir_all`. A test that leaves a
-  directory without permissions behind (there are such tests, "unreadable")
-  leaves it in the temporary directory for good and nobody hears. It should fail
-  the test unless it is already panicking.
-- Names are `straumr-LABEL-PID-N` and what exists is passed over, so left-overs
-  of killed runs collect and are never seen.
-- `straumr-server/src/web/local.rs` binds Unix sockets below it. A long
-  `TMPDIR` (macOS has one of some fifty bytes) plus the label can exceed
-  `sun_path`. `docs/test-environment.md` asks for a writable directory and says
-  nothing of its length.
 
 ## SHR-039 - Gaps in the tests across the family
 

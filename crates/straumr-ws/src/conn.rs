@@ -10,7 +10,6 @@ mod timers;
 use crate::frame::ControlPayload;
 use crate::{CloseFrame, Limits, Message, Stats, WsError, keys::MaskGen, message::Hidden};
 use core::fmt;
-use lifecycle::ClosedBy;
 pub(crate) use lifecycle::{Drain, GiveUp};
 use recv::Reader;
 pub use send::Sender;
@@ -157,12 +156,7 @@ pub(crate) enum Polled<T> {
 
 enum Endpoint {
     Server,
-    Client(Masks),
-}
-
-enum Masks {
-    Ready(MaskGen),
-    Unavailable,
+    Client(MaskGen),
 }
 
 impl Endpoint {
@@ -203,7 +197,7 @@ impl Endpoint {
 /// use straumr_ws::{Connection, Event};
 ///
 /// let mut server = Connection::server();
-/// let mut client = Connection::client_with_seed([42; 32]);
+/// let mut client = Connection::try_client().unwrap();
 ///
 /// client.send_text("hello").unwrap();
 /// let wire = client.output().to_vec();
@@ -261,32 +255,7 @@ impl Connection {
         fill: impl Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync + 'static,
     ) -> Result<Self, WsError> {
         let masks = MaskGen::from_source(Some(std::sync::Arc::new(fill)))?;
-        Ok(Self::with_endpoint(Endpoint::Client(Masks::Ready(masks))))
-    }
-
-    /// The client end, with masking keys derived from a seed drawn from the
-    /// operating system's cryptographic random source.
-    ///
-    /// The OS source can fail (a sandbox that filters the system call). This
-    /// constructor then fails closed: the connection is [`State::Closed`]
-    /// and every send returns [`WsError::RandomUnavailable`]; it never
-    /// falls back to a weaker source and never panics. Use
-    /// [`try_client`](Self::try_client) to see the failure up front.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut conn = straumr_ws::Connection::client();
-    /// conn.send_binary(b"x").unwrap();
-    /// assert_eq!(conn.output()[1] & 0x80, 0x80); // masked
-    /// ```
-    #[must_use]
-    pub fn client() -> Self {
-        Self::try_client().unwrap_or_else(|_| {
-            let mut conn = Self::with_endpoint(Endpoint::Client(Masks::Unavailable));
-            conn.writer.phase.close(ClosedBy::Failed);
-            conn
-        })
+        Ok(Self::with_endpoint(Endpoint::Client(masks)))
     }
 
     /// The client end, with masking keys from the operating system's
@@ -306,27 +275,7 @@ impl Connection {
     /// ```
     pub fn try_client() -> Result<Self, WsError> {
         let masks = MaskGen::from_os().ok_or(WsError::RandomUnavailable)?;
-        Ok(Self::with_endpoint(Endpoint::Client(Masks::Ready(masks))))
-    }
-
-    /// The client end, with masking keys derived from a 32-byte secret
-    /// `seed` (for reproducible tests). The seed must be
-    /// unpredictable to the peer: RFC 6455 section 5.3 requires that a
-    /// peer cannot predict masking keys, so take it from a cryptographic
-    /// random source, never from a clock, a counter, or a fixed value.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut a = straumr_ws::Connection::client_with_seed([7; 32]);
-    /// let mut b = straumr_ws::Connection::client_with_seed([7; 32]);
-    /// a.send_text("same").unwrap();
-    /// b.send_text("same").unwrap();
-    /// assert_eq!(a.output(), b.output());
-    /// ```
-    #[must_use]
-    pub fn client_with_seed(seed: [u8; 32]) -> Self {
-        Self::with_endpoint(Endpoint::Client(Masks::Ready(MaskGen::new(seed))))
+        Ok(Self::with_endpoint(Endpoint::Client(masks)))
     }
 
     /// Replaces the limits.
@@ -336,7 +285,7 @@ impl Connection {
     /// ```
     /// use straumr_ws::{Connection, Limits, WsError};
     ///
-    /// let mut conn = Connection::server().with_limits(Limits::new().with_max_frame(128));
+    /// let mut conn = Connection::server().with_limits(Limits::new().try_with_max_frame(128).unwrap());
     /// // A masked binary frame announcing 200 bytes.
     /// assert_eq!(conn.feed(&[0x82, 0xFE, 0x00, 0xC8, 1, 2, 3, 4]), 8);
     /// assert_eq!(conn.poll().unwrap_err(), WsError::FrameTooLarge);
@@ -364,7 +313,7 @@ impl Connection {
     /// # Examples
     ///
     /// ```
-    /// assert_eq!(straumr_ws::Connection::client_with_seed([0; 32]).role(), straumr_ws::Role::Client);
+    /// assert_eq!(straumr_ws::Connection::try_client().unwrap().role(), straumr_ws::Role::Client);
     /// ```
     #[must_use]
     pub fn role(&self) -> Role {
@@ -475,7 +424,7 @@ impl Connection {
     }
 
     /// Overwrites with zeros every buffered byte (input, reassembly,
-    /// output, a pending Pong) and the masking-key seed, then fails the
+    /// output, a pending Pong) and the masking keys, then fails the
     /// connection ([`State::Closed`], nothing more sent): for ejecting a
     /// connection whose messages may carry secrets. Buffers the connection
     /// freed or regrew earlier were zeroed first, so no earlier copy is

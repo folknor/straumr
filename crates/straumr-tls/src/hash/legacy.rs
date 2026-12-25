@@ -142,13 +142,15 @@ macro_rules! digest {
             const LENGTH_BYTES: usize = 8;
             const LENGTH_BIG_ENDIAN: bool = false;
 
-            fn block(state: &mut Self::State, block: &[u8; 64]) {
-                $block(state, block);
+            fn blocks(state: &mut Self::State, data: &[u8]) {
+                for block in data.as_chunks::<64>().0 {
+                    $block(state, block);
+                }
             }
 
             fn output(state: &Self::State, out: &mut [u8]) {
-                for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
-                    chunk.copy_from_slice(&word.to_le_bytes());
+                for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+                    *chunk = word.to_le_bytes();
                 }
             }
         }

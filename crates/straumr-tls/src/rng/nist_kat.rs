@@ -39,11 +39,11 @@ impl NistKatDrbg {
     fn update(&mut self, provided: Option<&[u8; 48]>) {
         let aes = AesKey::from(Aes256::new(&crate::Zeroizing::new(self.key)));
         let mut temp = [0u8; 48];
-        for chunk in temp.chunks_exact_mut(16) {
+        for chunk in temp.as_chunks_mut::<16>().0 {
             self.increment_v();
             let mut block = self.v;
             aes.encrypt_block(&mut block);
-            chunk.copy_from_slice(&block);
+            *chunk = block;
         }
         if let Some(p) = provided {
             for (t, x) in temp.iter_mut().zip(p.iter()) {

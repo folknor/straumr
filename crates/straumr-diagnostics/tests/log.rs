@@ -1,14 +1,14 @@
 #![cfg(feature = "log")]
 
 use std::sync::Mutex;
-use straumr_diagnostics::{Event, emit, enabled};
+use straumr_diagnostics::{Event, LOG_TARGET, emit, enabled};
 
 // Keep the process-wide logger separate from tests that install an observer.
 struct OneLevel(Mutex<Option<log::Level>>);
 
 impl log::Log for OneLevel {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target() == "straumr" && metadata.level() == log::max_level()
+        metadata.target() == LOG_TARGET && metadata.level() == log::max_level()
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -33,8 +33,10 @@ fn each_event_level_can_enable_diagnostics() {
                 line: line!(),
             },
         ),
-        (log::Level::Warn, Event::HttpPingTimeout),
-        (log::Level::Debug, Event::HttpGoAway),
+        (log::Level::Warn, Event::TlsEntropyUnavailable),
+        (log::Level::Debug, Event::HttpPingTimeout),
+        (log::Level::Debug, Event::ServerDrained { survivors: 0 }),
+        (log::Level::Warn, Event::ServerDrained { survivors: 1 }),
     ] {
         log::set_max_level(level.to_level_filter());
         assert!(enabled(), "{level}");

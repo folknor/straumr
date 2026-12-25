@@ -152,7 +152,7 @@ pub struct SshConfig {
 ///
 /// The template may hold credentials in its environment. Its debug output is
 /// redacted, and it should be kept only as long as reconnects are needed.
-pub struct ValidatedSshConfig(SshCommand);
+pub struct ValidatedSshConfig(CommandTemplate);
 
 impl fmt::Debug for ValidatedSshConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -164,9 +164,10 @@ impl ValidatedSshConfig {
     /// Build a fresh command without re-reading the caller's working directory,
     /// environment, or configuration settings.
     pub fn command(&self, connect_timeout: SessionTimeout) -> SshCommand {
-        let mut command = self.0.clone();
-        command.connect_timeout = connect_timeout;
-        command
+        SshCommand {
+            template: self.0.clone(),
+            connect_timeout,
+        }
     }
 }
 
@@ -185,12 +186,17 @@ impl fmt::Debug for SshConfig {
 /// A prepared OpenSSH command with redacted debug output.
 #[derive(Clone)]
 pub struct SshCommand {
+    template: CommandTemplate,
+    connect_timeout: SessionTimeout,
+}
+
+#[derive(Clone)]
+struct CommandTemplate {
     program: OsString,
     args: Vec<OsString>,
     environment: Environment,
     overrides: Vec<(OsString, OsString)>,
     host_key_policy: HostKeyPolicy,
-    connect_timeout: SessionTimeout,
 }
 
 #[derive(Clone)]
@@ -213,19 +219,19 @@ impl SshCommand {
     }
 
     fn render(self, log_verbose: Option<&str>) -> Command {
-        let mut command = Command::new(self.program);
+        let mut command = Command::new(self.template.program);
         if let Some(log_verbose) = log_verbose {
             command.arg("-o").arg(format!("LogVerbose={log_verbose}"));
         }
         connect_timeout_arg(&mut command, self.connect_timeout.get());
-        command.args(self.args);
-        match self.environment {
+        command.args(self.template.args);
+        match self.template.environment {
             Environment::Isolated(vars) | Environment::Snapshot(vars) => {
                 command.env_clear().envs(vars);
             }
             Environment::Inherit => {}
         }
-        command.envs(self.overrides);
+        command.envs(self.template.overrides);
         crate::process::pipe_stdio(&mut command);
         command
     }
@@ -234,9 +240,9 @@ impl SshCommand {
         // A mark holds the program's path, and OpenSSH since 10.0 uses it as part of a
         // format string, so a `%` in it could crash `ssh`. Then nothing may be marked,
         // whatever the caller's configuration says.
-        let new_keys = self.host_key_policy == HostKeyPolicy::AcceptNew;
-        let login =
-            (!self.program.as_encoded_bytes().contains(&b'%')).then(|| Login::new(new_keys));
+        let new_keys = self.template.host_key_policy == HostKeyPolicy::AcceptNew;
+        let login = (!self.template.program.as_encoded_bytes().contains(&b'%'))
+            .then(|| Login::new(new_keys));
         let marks = match &login {
             Some(_) => log_verbose(new_keys),
             None => "none".to_owned(),
@@ -369,7 +375,7 @@ impl SshConfig {
         let mut config = self.clone();
         let program = config.ssh_program();
         config.program = Some(resolve_program(&program)?);
-        let mut command = config.command(SessionTimeout::new(Duration::from_secs(1))?)?;
+        let mut command = config.template()?;
         if matches!(command.environment, Environment::Inherit) {
             command.environment = Environment::Snapshot(std::env::vars_os().collect());
         }
@@ -379,6 +385,13 @@ impl SshConfig {
     /// Check the settings and build the command. Its standard streams are
     /// pipes.
     pub fn command(&self, connect_timeout: SessionTimeout) -> Result<SshCommand> {
+        Ok(SshCommand {
+            template: self.template()?,
+            connect_timeout,
+        })
+    }
+
+    fn template(&self) -> Result<CommandTemplate> {
         check_host(&self.host)?;
         let isolated = matches!(self.config, SshConfigFile::Isolated);
         let mut args = Vec::new();
@@ -509,7 +522,7 @@ impl SshConfig {
         args.extend(["-s", "--", &self.host, "sftp"].map(OsString::from));
         let mut overrides = Vec::new();
         self.set_askpass(&mut overrides, secret, &prompts, isolated)?;
-        Ok(SshCommand {
+        Ok(CommandTemplate {
             program: self.ssh_program().into_os_string(),
             args,
             environment: if isolated {
@@ -519,7 +532,6 @@ impl SshConfig {
             },
             overrides,
             host_key_policy: self.host_key_policy,
-            connect_timeout,
         })
     }
 

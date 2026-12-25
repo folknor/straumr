@@ -1,6 +1,3 @@
-use alloc::vec;
-use alloc::vec::Vec;
-
 use super::*;
 
 fn sid(n: u32) -> StreamId {

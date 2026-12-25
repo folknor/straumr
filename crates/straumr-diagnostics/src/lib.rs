@@ -148,7 +148,6 @@ pub enum Event {
     TlsKeyLogFailed {
         kind: std::io::ErrorKind,
     },
-    TlsKeyLogUnavailable,
     /// One step of a candidate path failed: the certificate at `index` in
     /// the peer's chain did not chain to the anchor (`anchor`) or to the
     /// in-chain issuer it was tried with. Other paths may still succeed.
@@ -200,6 +199,7 @@ pub enum HttpDecodeRejection {
 
 /// First reason a client connection stopped accepting reservations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HttpRetirement {
     ForwardProxy,
     ReuseDisabled,
@@ -216,6 +216,7 @@ pub enum HttpRetirement {
 
 /// The stage of a server connection when its diagnostic occurred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ServerPhase {
     Setup,
     Spawn,
@@ -233,6 +234,12 @@ pub enum ServerPhase {
     Upgrade,
 }
 
+/// The one log target of the whole family, so that a single filter turns the
+/// diagnostics on and [`enabled`] asks the logger about all of them at once.
+/// There is no target for each crate: the name of an [`Event`] begins with its
+/// component, and an observer can select by the event itself.
+pub const LOG_TARGET: &str = "straumr";
+
 /// Severity of a diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -243,21 +250,83 @@ pub enum Level {
 
 impl Event {
     /// Severity used by the log adapter and available to observers.
+    /// Errors indicate bugs or panics. Warnings call for operator attention
+    /// to host resources, configuration or data loss. Routine activity and
+    /// peer-triggered failures stay at debug, including transport timeouts.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn level(self) -> Level {
         match self {
             Self::HttpInvariant { .. } | Self::ServerPanicked { .. } | Self::ServerTaskPanicked => {
                 Level::Error
             }
-            Self::ProxyPacFallback
-            | Self::HttpPingTimeout
-            | Self::SftpReadFailed { .. }
+            Self::ProxySettingsRefreshed { succeeded: false }
+            | Self::ServerDrained { survivors: 1.. }
+            | Self::ServerStopping { forced: true }
+            | Self::ServerFailed {
+                phase: ServerPhase::Spawn,
+                ..
+            }
+            | Self::EntropyUnavailable
+            | Self::ProxyBypassEntrySkipped
+            | Self::ProxyDiscoveryUnavailable
+            | Self::ProxyMarkedDown
+            | Self::ProxyPacFallback
+            | Self::ProxyPacWorkerQuarantined
+            | Self::ProxyPasswordRefused
+            | Self::ProxySettingsHelperMissing
+            | Self::ServerAcceptRetry { .. }
+            | Self::ServerPollRegistrationFailed { .. }
+            | Self::ServerPollWaitFailed { .. }
+            | Self::ServerPollWorkerSpawnFailed { .. }
+            | Self::SftpCloseRefused
+            | Self::SftpHostKeyAccepted
             | Self::SftpProcessStopFailed { .. }
-            | Self::ServerStubFailed { .. }
+            | Self::SftpReadFailed { .. }
+            | Self::SftpUploadTemporaryRetained { .. }
+            | Self::SftpWorkerStartFailed { .. }
             | Self::TlsBundledRootsSkipped { .. }
+            | Self::TlsEntropyUnavailable
+            | Self::TlsExtraRootRejected { .. }
             | Self::TlsKeyLogFailed { .. }
-            | Self::TlsKeyLogUnavailable
-            | Self::WsRefusalWriteFailed { .. } => Level::Warn,
-            _ => Level::Debug,
+            | Self::TlsPlatformNameMissing => Level::Warn,
+            Self::HttpAlternateAddress
+            | Self::HttpConnectionRetired { .. }
+            | Self::HttpDecodeRejected { .. }
+            | Self::HttpDialFailed
+            | Self::HttpDialFailureReused
+            | Self::HttpGoAway
+            | Self::HttpHeadRejected
+            | Self::HttpOriginsEvicted { .. }
+            | Self::HttpPingTimeout
+            | Self::HttpTlsFailed { .. }
+            | Self::HttpRedirect { .. }
+            | Self::ProxyPasswordBackoff
+            | Self::ProxyRouteFailed { .. }
+            | Self::ProxySettingsRefreshed { .. }
+            | Self::ProxySystemSettingsSelected(_)
+            | Self::ProxyWpadCandidateFailed
+            | Self::ServerAccepted { .. }
+            | Self::ServerDrained { .. }
+            | Self::ServerFailed { .. }
+            | Self::ServerEvicted { .. }
+            | Self::ServerLingerLimit { .. }
+            | Self::ServerRejected { .. }
+            | Self::ServerRequestTimeout
+            | Self::ServerStopping { .. }
+            | Self::ServerStubFailed { .. }
+            | Self::ServerStubUnmatched
+            | Self::SftpProcessStopRequested
+            | Self::TlsBlindingCacheBusy
+            | Self::TlsCertificateRejected { .. }
+            | Self::TlsPathVerificationFailed(_)
+            | Self::TlsCrlSkipped(_)
+            | Self::TlsPathRejected { .. }
+            | Self::TlsServerSelected12
+            | Self::TlsWindowsTrustRejected { .. }
+            | Self::WsCloseTimeout
+            | Self::WsIdleTimeout
+            | Self::WsPongSuppressed
+            | Self::WsRefusalWriteFailed { .. } => Level::Debug,
         }
     }
 }
@@ -309,8 +378,7 @@ pub enum ProxyRouteFailure {
     /// A handshake driven against its contract, or one of its invariants
     /// broken.
     Misuse,
-    /// Settings, PAC and lookup failures. Route attempts do not produce them
-    /// today; they come before the routes.
+    /// Settings, PAC and lookup failures mapped by the proxy connector.
     Lookup,
 }
 
@@ -432,14 +500,15 @@ pub fn enabled() -> bool {
     #[cfg(feature = "log")]
     let logging = [log::Level::Debug, log::Level::Warn, log::Level::Error]
         .into_iter()
-        .any(|level| log::log_enabled!(target: "straumr", level));
+        .any(|level| log::log_enabled!(target: LOG_TARGET, level));
     #[cfg(not(feature = "log"))]
     let logging = false;
 
     observer || logging
 }
 
-/// Reports an event from a straumr component.
+/// Implementation entry point for the reporting macro.
+#[doc(hidden)]
 #[inline]
 pub fn emit(event: Event) {
     #[cfg(feature = "observer")]
@@ -453,7 +522,7 @@ pub fn emit(event: Event) {
             Level::Warn => log::Level::Warn,
             Level::Error => log::Level::Error,
         };
-        log::log!(target: "straumr", level, "{event:?}");
+        log::log!(target: LOG_TARGET, level, "{event:?}");
     }
     #[cfg(not(feature = "observer"))]
     let _ = event;

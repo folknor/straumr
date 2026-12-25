@@ -3,11 +3,15 @@
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 
+/// Maximum input bytes quoted in one diagnostic field.
+pub(crate) const QUOTED_TEXT: usize = 120;
+
 /// Text from the server or from `ssh`.
 ///
 /// `Display` puts it on one line: control characters, line breaks and the
 /// characters that turn the direction of writing are escaped, and what is not
-/// UTF-8 is replaced. So it can go into a log or to a terminal, but any of it
+/// UTF-8 is replaced. Beyond 120 bytes the middle is elided with a byte count.
+/// So it can go into a log or to a terminal, but any of it
 /// can still be a lie. The bytes themselves are safe for neither.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ForeignText(Vec<u8>);
@@ -57,11 +61,18 @@ impl PartialEq<&str> for ForeignText {
     }
 }
 
-/// Prints bytes as [`ForeignText`] does.
+/// Prints bytes as [`ForeignText`] does. Paths and names too: the server chooses many of
+/// them, and one can be as long as a packet.
 pub(crate) struct Line<'a>(pub(crate) &'a [u8]);
 
 impl fmt::Display for Line<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.len() > QUOTED_TEXT {
+            let end = QUOTED_TEXT / 2;
+            Line(&self.0[..end]).fmt(f)?;
+            write!(f, "...[{} bytes omitted]...", self.0.len() - QUOTED_TEXT)?;
+            return Line(&self.0[self.0.len() - end..]).fmt(f);
+        }
         for c in String::from_utf8_lossy(self.0).chars() {
             if c.is_control() || breaks_or_turns(c) {
                 write!(f, "{}", c.escape_default())?;
@@ -85,6 +96,17 @@ fn breaks_or_turns(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_messages_keep_both_ends_and_all_original_bytes() {
+        let text = ForeignText::new(format!("start{}end", "\n".repeat(10_000)));
+        let line = text.to_string();
+        assert!(line.starts_with("start"));
+        assert!(line.ends_with("end"));
+        assert!(line.contains("[9888 bytes omitted]"));
+        assert!(!line.contains('\n'));
+        assert_eq!(text.as_bytes().len(), 10_008);
+    }
 
     #[test]
     fn foreign_text_is_one_harmless_line() {

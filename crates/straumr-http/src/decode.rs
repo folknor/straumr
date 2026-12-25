@@ -256,7 +256,6 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
             fault(DecodeError::DictionaryRequired)
         }
         Z::UnexpectedEndOfInput => fault(DecodeError::EndsEarly(coding)),
-        Z::TrailingData { .. } => fault(DecodeError::TrailingData(coding)),
         Z::InvalidData { .. } | Z::ChecksumMismatch { .. } | Z::ContentSizeMismatch { .. } => {
             fault(DecodeError::Corrupt(coding))
         }
@@ -265,7 +264,10 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
         }
         // Streaming output and no session byte limits. The upstream enum is
         // non-exhaustive, so unknown failures also need a fallback.
-        Z::OutputTooSmall { .. }
+        // Concatenated frames are enabled. Only single-frame mode can
+        // report trailing data, and Finished requires the caller's EOF.
+        Z::TrailingData { .. }
+        | Z::OutputTooSmall { .. }
         | Z::InputLimitExceeded { .. }
         | Z::OutputLimitExceeded { .. }
         | Z::InvalidState => Error::invariant().into(),
@@ -288,9 +290,6 @@ impl AsyncRead for Zstd {
         let s = self.get_mut();
         loop {
             if s.finished {
-                if !ready!(Pin::new(&mut s.input).poll_fill_buf(cx))?.is_empty() {
-                    return Poll::Ready(Err(fault(DecodeError::TrailingData(ContentCoding::Zstd))));
-                }
                 return Poll::Ready(Ok(0));
             }
             let flushing = s.flush;

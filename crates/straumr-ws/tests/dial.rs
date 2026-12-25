@@ -172,7 +172,8 @@ fn through(proxy: SocketAddr, origin: TlsPolicy) -> Dialer {
 }
 
 fn request() -> ClientHandshake {
-    ClientHandshake::new()
+    ClientHandshake::try_new()
+        .unwrap()
         .with_protocols(&["jmap"])
         .unwrap()
         .with_header("authorization", b"Bearer t0k3n")
@@ -1013,7 +1014,7 @@ fn test_invalid_requests_dial_nothing() {
     let asked = std::sync::Arc::<_>::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
 
-    let plain = ClientHandshake::new();
+    let plain = ClientHandshake::try_new().unwrap();
     for name in [
         "Proxy-Authorization",
         "Keep-Alive",

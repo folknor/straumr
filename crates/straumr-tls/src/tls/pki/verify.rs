@@ -1851,22 +1851,26 @@ mod tests {
         for (what, s, expected) in [
             (
                 "intermediate key",
-                with(&|s| s.distrust_spki_sha256(sha256(int.spki_der().unwrap()))),
+                with(&|s| {
+                    s.distrust_spki_sha256(crate::SpkiSha256(sha256(int.spki_der().unwrap())));
+                }),
                 Fault::at(candidate.clone(), 1),
             ),
             (
                 "intermediate cert",
-                with(&|s| s.distrust_cert_sha256(sha256(&chain[1]))),
+                with(&|s| s.distrust_cert_sha256(crate::CertSha256(sha256(&chain[1])))),
                 Fault::at(candidate, 1),
             ),
             (
                 "leaf key",
-                with(&|s| s.distrust_spki_sha256(sha256(leaf.spki_der().unwrap()))),
+                with(&|s| {
+                    s.distrust_spki_sha256(crate::SpkiSha256(sha256(leaf.spki_der().unwrap())));
+                }),
                 Fault::at(Reason::Distrusted, 0),
             ),
             (
                 "root key",
-                with(&|s| s.distrust_spki_sha256(root_spki_hash)),
+                with(&|s| s.distrust_spki_sha256(crate::SpkiSha256(root_spki_hash))),
                 Fault::from(Reason::Distrusted),
             ),
         ] {
@@ -1880,14 +1884,14 @@ mod tests {
         // Unrelated entries change nothing; the original store is untouched
         // by the clones above (copy-on-write).
         let s = with(&|s| {
-            s.distrust_spki_sha256([0x11; 32]);
-            s.distrust_cert_sha256([0x22; 32]);
+            s.distrust_spki_sha256(crate::SpkiSha256([0x11; 32]));
+            s.distrust_cert_sha256(crate::CertSha256([0x22; 32]));
         });
         verify_chain_now(&s, &chain).unwrap();
         verify_chain_now(&store, &chain).unwrap();
 
         // `is_distrusted` reports the same thing for a single certificate.
-        let s = with(&|s| s.distrust_cert_sha256(sha256(&chain[1])));
+        let s = with(&|s| s.distrust_cert_sha256(crate::CertSha256(sha256(&chain[1]))));
         assert!(s.is_distrusted(&chain[1]));
         assert!(!s.is_distrusted(&chain[0]));
         assert!(!store.is_distrusted(&chain[1]));
@@ -1925,7 +1929,7 @@ mod tests {
             (root.spki_der.as_slice(), Fault::from(Reason::Distrusted)),
         ] {
             let mut listed = store.clone();
-            listed.distrust_spki_sha256(sha256(&compressed(spki)));
+            listed.distrust_spki_sha256(crate::SpkiSha256(sha256(&compressed(spki))));
             assert_eq!(why(verify_chain_now(&listed, &chain)), fault);
             assert_eq!(listed.has_issuer(), spki != root.spki_der);
             assert_eq!(
@@ -1979,7 +1983,7 @@ mod tests {
             Fault::from(Reason::ExactAnchorRequired)
         );
 
-        listed.distrust_spki_sha256(sha256(&spki));
+        listed.distrust_spki_sha256(crate::SpkiSha256(sha256(&spki)));
         assert!(listed.is_distrusted(&chain[0]));
         assert_eq!(
             why(verify_chain_now(&listed, &chain)),
@@ -2064,7 +2068,7 @@ mod tests {
 
         // Distrusted after it was added.
         let mut s = store.clone();
-        s.distrust_cert_sha256(sha256(&root_der));
+        s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
         assert!(s.is_distrusted(&root_der));
         assert_eq!(
             why(verify_chain_now(&s, &chain)),
@@ -2081,7 +2085,7 @@ mod tests {
 
         // Distrusted before it was added: the order does not matter.
         let mut s = RootCertStore::new();
-        s.distrust_cert_sha256(sha256(&root_der));
+        s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
         s.add_der(root_der.clone()).unwrap();
         assert_eq!(
             why(verify_chain_now(&s, &chain)),
@@ -2093,7 +2097,7 @@ mod tests {
         // the chain, whichever of the two was added first.
         for first_is_distrusted in [true, false] {
             let mut s = RootCertStore::new();
-            s.distrust_cert_sha256(sha256(&root_der));
+            s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
             if first_is_distrusted {
                 s.add_der(root_der.clone()).unwrap();
                 s.add_der(reissued_root_der.clone()).unwrap();

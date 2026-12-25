@@ -7,3 +7,20 @@ pub(crate) mod field;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod ifma;
 pub(crate) mod point;
+
+/// The kernels of the ladder and the comb, which are dispatched alike.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn backend() -> Option<crate::cpu::Avx512IfmaVl> {
+    crate::cpu::Avx512IfmaVl::get()
+}
+
+/// The kernel both take in this process, for the bench instruments.
+#[cfg(straumr_bench)]
+pub(crate) fn bench_kernel() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    if backend().is_some() {
+        return "avx512ifma";
+    }
+    "scalar"
+}

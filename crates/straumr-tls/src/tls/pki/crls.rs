@@ -46,7 +46,8 @@ use crate::x509::{CertificateRevocationList, KeyUsage, KeyUsageBit};
 /// application, and a peer can add at most one stapled CRL to a connection
 /// (the leaf's CRL extension, bounded by the TLS extension length field
 /// and handshake message limit), if the client asked for one. CRL signature checks share the path
-/// verification budget.
+/// verification budget. Identical DER counts once, including staples.
+/// Use [`Self::retain`] to retire old lists when refreshing coverage.
 #[derive(Clone, Default)]
 pub struct CrlStore {
     crls: Arc<Vec<StoredCrl>>,
@@ -111,7 +112,30 @@ impl CrlStore {
         Ok(())
     }
 
+    /// Keeps the lists selected by the application and rebuilds the issuer index.
+    /// A peer's unauthenticated CRL number must never evict a configured list.
+    ///
+    /// An issuer without any list left is no longer checked for revocation, and
+    /// its certificates pass. So add the new list before you retire the old one,
+    /// and keep an expired list that has no successor: it fails closed.
+    pub fn retain(&mut self, mut keep: impl FnMut(&CertificateRevocationList) -> bool) {
+        let mut retained = Self::new();
+        for stored in self.crls.iter() {
+            if keep(&stored.crl) {
+                retained.push(stored.clone());
+            }
+        }
+        *self = retained;
+    }
+
     fn push(&mut self, stored: StoredCrl) {
+        if let Some(indices) = self.by_issuer.get(&stored.issuer)
+            && indices
+                .iter()
+                .any(|&i| self.crls[i].crl.to_der() == stored.crl.to_der())
+        {
+            return;
+        }
         Arc::make_mut(&mut self.by_issuer)
             .entry(stored.issuer.clone())
             .or_default()
@@ -216,7 +240,12 @@ mod tests {
         let mut store = CrlStore::new();
         assert!(store.is_empty());
         store.add_der(crl.to_der().to_vec()).unwrap();
+        store.add(crl.clone()).unwrap();
         assert_eq!(store.len(), 1);
+        let mut merged = store.merged_with(&store);
+        assert_eq!(merged.len(), 1);
+        merged.retain(|_| false);
+        assert!(merged.is_empty());
 
         let dn_der = dn.to_der();
         let Coverage::Lists(lists) = store.coverage(&dn_der, KeyUsage::Absent).unwrap() else {

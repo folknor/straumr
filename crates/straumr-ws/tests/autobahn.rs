@@ -511,7 +511,10 @@ fn cases() -> Vec<Case> {
     }
 
     // 9: limits (frame and message budgets, checked from headers).
-    let small = Limits::new().with_max_frame(1000).with_max_message(2500);
+    let small = Limits::new()
+        .try_with_max_frame(1000)
+        .unwrap()
+        .with_max_message(2500);
     let mut over_frame = fail(
         "9.1 frame over the budget",
         client_frame(0x2, true, &[0; 1001]),
@@ -624,7 +627,7 @@ fn cases() -> Vec<Case> {
 
 fn run(case: &Case, pieces: &[&[u8]]) -> (Vec<Ev>, Vec<(Opcode, Vec<u8>)>) {
     let mut conn = if case.client {
-        Connection::client_with_seed([3; 32])
+        common::masks::client([3; 32])
     } else {
         Connection::server()
     }

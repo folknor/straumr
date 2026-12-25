@@ -78,8 +78,8 @@ pub enum LimitKind {
     InterimBytes,
     PipelineDepth,
 }
-impl core::fmt::Display for LimitKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Display for LimitKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::HeadBytes => "max_head_bytes",
             Self::StartLine => "max_start_line",
@@ -112,8 +112,8 @@ pub struct InvalidLimit {
     pub max: usize,
 }
 
-impl core::fmt::Display for InvalidLimit {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Display for InvalidLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "{} must be in {}..={}, got {}",
@@ -122,7 +122,7 @@ impl core::fmt::Display for InvalidLimit {
     }
 }
 
-impl core::error::Error for InvalidLimit {}
+impl std::error::Error for InvalidLimit {}
 
 /// The most requests a client may have outstanding at once.
 pub(crate) const MAX_PIPELINE_DEPTH: u8 = 32;

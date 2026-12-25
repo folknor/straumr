@@ -151,7 +151,9 @@ impl BlindingCache {
         let base = slot * self.limbs * 2;
         let w = &self.words()[base..base + self.limbs * 2];
         let limbs = w
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| {
                 p[0].load(Ordering::Relaxed) as u64 | ((p[1].load(Ordering::Relaxed) as u64) << 32)
             })
@@ -163,7 +165,7 @@ impl BlindingCache {
         let base = slot * self.limbs * 2;
         let w = &self.words()[base..base + self.limbs * 2];
         let src = v.as_limbs();
-        for (j, p) in w.chunks_exact(2).enumerate() {
+        for (j, p) in w.as_chunks::<2>().0.iter().enumerate() {
             let x = src.get(j).copied().unwrap_or(0);
             p[0].store(x as u32, Ordering::Relaxed);
             p[1].store((x >> 32) as u32, Ordering::Relaxed);
@@ -178,7 +180,7 @@ impl BlindingCache {
             let mask = crate::ct::limb_mask(i.ct_eq(&t));
             let base = first(i) * self.limbs * 2;
             let w = &self.words()[base..base + self.limbs * 2];
-            for (a, p) in acc.iter_mut().zip(w.chunks_exact(2)) {
+            for (a, p) in acc.iter_mut().zip(w.as_chunks::<2>().0) {
                 let x = p[0].load(Ordering::Relaxed) as u64
                     | ((p[1].load(Ordering::Relaxed) as u64) << 32);
                 *a |= x & mask;

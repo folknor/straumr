@@ -27,13 +27,13 @@ pub(crate) struct EngineCommon {
     pub alpn_protocols: Vec<Vec<u8>>,
     pub record_size_limit: Option<RecordSizeLimit>,
     pub key_log: Option<Arc<dyn KeyLog>>,
-    pub certificate_verifier: Option<Arc<dyn CertificateVerifier>>,
     pub client_auth: Option<ClientAuth>,
     pub stapled_ocsp_response: Option<Vec<u8>>,
     pub request_stapled_crl: bool,
     pub require_extended_master_secret: bool,
 
-    pub client_verifier: Option<Arc<dyn CertificateVerifier>>,
+    /// The verifier that this engine asks about its peer, whichever role it has.
+    pub peer_verifier: Option<Arc<dyn CertificateVerifier>>,
     pub chain_status: ChainStatus,
     pub name_check: NameCheck,
     pub identity: Option<Arc<EngineIdentity>>,
@@ -43,7 +43,16 @@ pub(crate) struct EngineCommon {
 impl EngineCommon {
     /// What both roles have. The rest is that of a client or a server with nothing else
     /// set, and for the role to fill in.
-    pub(crate) fn of(common: &Common, signatures: SignaturePolicy, issuers: IssuerPolicy) -> Self {
+    ///
+    /// Each role says which verifier its engine runs. It is an argument, so that none can
+    /// forget it: a client with a platform verifier must not run the callback in `common`,
+    /// and a server without its callback would accept what that refuses.
+    pub(crate) fn of(
+        common: &Common,
+        peer_verifier: Option<Arc<dyn CertificateVerifier>>,
+        signatures: SignaturePolicy,
+        issuers: IssuerPolicy,
+    ) -> Self {
         // Exhaustive, so that no setting is forgotten.
         let Common {
             clock,
@@ -54,7 +63,7 @@ impl EngineCommon {
             record_size_limit,
             require_extended_master_secret,
             key_log,
-            certificate_verifier,
+            certificate_verifier: _,
         } = common;
         Self {
             clock: Arc::clone(clock),
@@ -65,14 +74,13 @@ impl EngineCommon {
             alpn_protocols: alpn_protocols.clone(),
             record_size_limit: *record_size_limit,
             key_log: key_log.clone(),
-            certificate_verifier: certificate_verifier.clone(),
+            peer_verifier,
             require_extended_master_secret: *require_extended_master_secret,
 
             roots: RootCertStore::new(),
             client_auth: None,
             stapled_ocsp_response: None,
             request_stapled_crl: false,
-            client_verifier: None,
             chain_status: ChainStatus::Verified,
             name_check: NameCheck::Required,
             identity: None,
@@ -112,6 +120,7 @@ impl Default for EngineCommon {
     fn default() -> Self {
         Self::of(
             &Common::default(),
+            None,
             SignaturePolicy::modern(),
             IssuerPolicy::default(),
         )

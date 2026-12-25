@@ -4,7 +4,7 @@ use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
 mod connect;
 #[cfg(feature = "blocking")]
 mod reactor;
-mod tuning;
+pub(crate) mod tuning;
 pub use connect::{DialError, Wait, Waits};
 #[cfg(all(unix, feature = "high-level-client"))]
 pub(crate) use connect::{connect_unix, unix_address};

@@ -299,6 +299,21 @@ paths = ["crates/straumr-tls/src/tls/conn/**/*.rs"]
 test_code = "skip"
 message = "keep state derived together in one type and fail with an Error, not a panic on call order"
 
+# Every object identifier is in one table, so that a wrong arc has one place to be and a
+# reader one place to look. This goes by the forms in which one is declared or encoded.
+# An array of numbers anywhere else is none of its business, and tests write arcs out,
+# since they check the table too.
+[[textlint]]
+name = "tls-oid-owner"
+pattern = '&(?:.static )?\[u64\]\s*=\s*&?\[\s*[0-2]\s*,\s*[0-9]|\[u64;[^\]]*\]\s*=\s*\[\s*[12]\s*,\s*[0-9]|\[&(?:.static )?\[u64\];[^\]]*\]\s*=\s*\[\s*&\[|\b(?:oid_tlv|encode_oid_arcs|algorithm_identifier|from_static)\(\s*&\[\s*[0-2]\s*,'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-tls/src/x509/mod.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "add the identifier to crate::x509::oid and use its name"
+
 # A plain store and `black_box` promise nothing, so secrets are wiped with
 # volatile stores. The one exception is measured: `wipe_block` in
 # cipher/chacha20.rs, which runs for each block of the scalar path.

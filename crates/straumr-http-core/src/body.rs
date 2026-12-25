@@ -26,7 +26,7 @@ impl BodyToken {
             UsageError::InvalidState(crate::InvalidState::BodyTokenExhausted);
         #[cfg(target_has_atomic = "64")]
         {
-            use core::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
             NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map(Self)
@@ -499,7 +499,6 @@ impl Encoder {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
 
     use super::*;
 

@@ -56,8 +56,10 @@ impl IssuerPolicy {
     /// path the system chose. Windows can trust that one because of a certificate
     /// trust list, which has a chain of its own with an anchor of its own. Both
     /// have to be named then.
-    pub fn only_private_p256(anchors: impl IntoIterator<Item = [u8; 32]>) -> Self {
-        Self(P256::Private(anchors.into_iter().collect()))
+    pub fn only_private_p256(anchors: impl IntoIterator<Item = crate::CertSha256>) -> Self {
+        Self(P256::Private(
+            anchors.into_iter().map(|hash| hash.0).collect(),
+        ))
     }
 
     /// Refuses them without exception.
@@ -248,7 +250,8 @@ mod tests {
     fn a_private_authority_is_exempt_only_as_the_named_anchor() {
         let leaf = party("leaf", P256);
         let below = |anchor: &[u8], roots: &[Vec<u8>], sent: &[Vec<u8>]| {
-            let private = IssuerPolicy::only_private_p256([crate::hash::sha256(anchor)]);
+            let private =
+                IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(anchor))]);
             judge(&policy(private, roots), sent)
         };
         let (weak, strong) = (party("weak root", P256), party("strong root", P384));
@@ -311,8 +314,8 @@ mod tests {
         // As many CRLs as there may be signatures, for the refused root.
         let (weak, strong) = (party("weak root", P256), party("strong root", P384));
         let mut crls = CrlStore::new();
-        for _ in 0..62 {
-            crls.add_der(weak.crl(None)).unwrap();
+        for serial in 100..162 {
+            crls.add_der(weak.crl(Some(serial))).unwrap();
         }
         let sent = [ca.leaf(&leaf), weak.ca(&ca), strong.ca(&ca)];
         let both = strict(&[weak.root(), strong.root()]).with_crls(crls);
@@ -332,7 +335,9 @@ mod tests {
         let again: Vec<_> = (1..=257)
             .map(|serial| weak.issue(&weak, serial, &[basic_constraints(true, None)]))
             .collect();
-        let private = IssuerPolicy::only_private_p256([crate::hash::sha256(again.last().unwrap())]);
+        let private = IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(
+            again.last().unwrap(),
+        ))]);
         assert_eq!(judge(&policy(private, &again), &[weak.leaf(&leaf)]), Ok(()));
     }
 
@@ -358,7 +363,7 @@ mod tests {
             IssuerPolicy::refuse_p256(),
             // Nor if the good one is exempt: the refused certificate leads there
             // only below the other, which is not.
-            IssuerPolicy::only_private_p256([crate::hash::sha256(&roots[1])]),
+            IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(&roots[1]))]),
         ] {
             assert_eq!(judge(&policy(issuers, &roots), &sent), Ok(()));
         }
@@ -387,8 +392,8 @@ mod tests {
         .unwrap();
         let staples = vec![Some(revoked.to_der().to_vec()); 2];
         let mut crls = CrlStore::new();
-        for _ in 0..62 {
-            crls.add_der(weak.crl(None)).unwrap();
+        for serial in 100..162 {
+            crls.add_der(weak.crl(Some(serial))).unwrap();
         }
         let strict = policy(IssuerPolicy::refuse_p256(), &[weak.root()]).with_crls(crls);
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
@@ -415,7 +420,8 @@ mod tests {
         );
         assert_eq!(strictly(&roots, &sent), Ok(()));
         for root in &roots {
-            let private = IssuerPolicy::only_private_p256([crate::hash::sha256(root)]);
+            let private =
+                IssuerPolicy::only_private_p256([crate::CertSha256(crate::hash::sha256(root))]);
             assert_eq!(judge(&policy(private, &roots), &sent), Ok(()));
         }
     }

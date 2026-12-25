@@ -40,7 +40,6 @@ pub fn is_h2_preface(input: &[u8]) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
 
     use super::*;
 

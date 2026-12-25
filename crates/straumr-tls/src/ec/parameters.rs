@@ -3,13 +3,10 @@
 use super::Error;
 use super::curves::CurveId;
 use super::weierstrass::MAX_LIMBS;
+use crate::x509::oid;
 use alloc::vec::Vec;
 
 type Parameter = crate::bignum::Uint<MAX_LIMBS>;
-
-/// `prime-field` (`1.2.840.10045.1.1`), the X9.62 `FieldID` type of a curve
-/// over `F_p`.
-const PRIME_FIELD_OID: &[u64] = &[1, 2, 840, 10045, 1, 1];
 
 /// `ECParameters` (RFC 5480 §2.1.1 / SEC 1 v2 §C.2): the curve field of an
 /// EC key's `AlgorithmIdentifier` and of a SEC1 `ECPrivateKey`.
@@ -48,7 +45,7 @@ impl CurveId {
         }
         let mut field = seq.read_sequence().map_err(mal)?;
         let field_type = parse_oid(field.read_oid().map_err(mal)?).map_err(mal)?;
-        if field_type.as_slice() != PRIME_FIELD_OID {
+        if field_type.as_slice() != oid::PRIME_FIELD {
             return Err(Error::Malformed);
         }
         // Bound all input widths before constructing bignums.
@@ -223,7 +220,7 @@ mod tests {
         use crate::test_util::from_hex_vec as hex;
         let c = CurveId::P521.params();
         let field =
-            encode_sequence(&[oid_tlv(PRIME_FIELD_OID), encode_integer(&hex(c.p))].concat());
+            encode_sequence(&[oid_tlv(oid::PRIME_FIELD), encode_integer(&hex(c.p))].concat());
         let mut curve = encode_octet_string(&hex(c.a));
         curve.extend(encode_octet_string(b));
         if let Some(bits) = seed {
@@ -291,7 +288,7 @@ mod tests {
         base.resize(1 + 2 * flen, 0);
         let mut body = [
             encode_integer(&[1]),
-            encode_sequence(&[oid_tlv(PRIME_FIELD_OID), encode_integer(p)].concat()),
+            encode_sequence(&[oid_tlv(oid::PRIME_FIELD), encode_integer(p)].concat()),
             encode_sequence(
                 &[
                     encode_octet_string(&alloc::vec![0; flen]),

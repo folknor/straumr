@@ -6,40 +6,25 @@ use alloc::vec::Vec;
 use super::{Error, Name};
 use crate::der::{Reader, tag};
 
-/// GeneralName alternatives, including their required DER constructed bit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum GeneralNameForm {
-    Other = tag::context(0),
-    Email = tag::context_primitive(1),
-    Dns = tag::context_primitive(2),
-    X400 = tag::context(3),
-    Directory = tag::context(4),
-    EdiParty = tag::context(5),
-    Uri = tag::context_primitive(6),
-    Ip = tag::context_primitive(7),
-    RegisteredId = tag::context_primitive(8),
+byte_enum! {
+    /// GeneralName alternatives, including their required DER constructed bit.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum GeneralNameForm {
+        Other = tag::context(0),
+        Email = tag::context_primitive(1),
+        Dns = tag::context_primitive(2),
+        X400 = tag::context(3),
+        Directory = tag::context(4),
+        EdiParty = tag::context(5),
+        Uri = tag::context_primitive(6),
+        Ip = tag::context_primitive(7),
+        RegisteredId = tag::context_primitive(8),
+    }
+
+    pub(super) fn decode
 }
 
 impl GeneralNameForm {
-    pub(super) fn decode(tag: u8) -> Result<Self, Error> {
-        use GeneralNameForm::*;
-        [
-            Other,
-            Email,
-            Dns,
-            X400,
-            Directory,
-            EdiParty,
-            Uri,
-            Ip,
-            RegisteredId,
-        ]
-        .into_iter()
-        .find(|form| *form as u8 == tag)
-        .ok_or(Error::Malformed)
-    }
-
     fn bit(self) -> u16 {
         1 << (self as u8 & 0x1f)
     }

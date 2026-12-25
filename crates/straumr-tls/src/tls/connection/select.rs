@@ -71,7 +71,6 @@ impl ServerSelector {
     fn decide(&mut self) -> Result<Option<bool>, Error> {
         match self.peeker.decode(&self.buffered)? {
             Some(ch) => super::super::peek::client_hello_offers_tls13(&ch).map(Some),
-            None if self.buffered.len() > MAX_HS_PEEK => Err(Error::Decode),
             None => Ok(None),
         }
     }

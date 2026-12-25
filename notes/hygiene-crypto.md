@@ -138,18 +138,6 @@ points others to the same detour. RSA and ECDSA are deterministic here (with the
 `sign_with(rng)`. Enforce: the signature. Otherwise this scope is clean: the clock is always passed in, and nothing reads the
 environment, the working directory or a file.
 
-## CRY-008 - Three kernels have no test that they wipe
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`cpu.rs` states beside `wipe` which arrays a kernel wipes. Two tests count wiped
-vectors (`bulk_kernel_wipes_its_powers`, `avx2_kernel_wipes_its_powers`). There is
-none for the IFMA kernel of Poly1305, for the round keys of AES, or for ChaCha20's
-state, so a wipe that is dropped there goes unnoticed.
-
-Move: `count_wiped` in the level tests demands a minimum for each of them. A lint
-cannot see it.
-
 ## CRY-009 - `Digest::zeroize` does nothing by default, and hashers have no `Drop`
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -172,36 +160,6 @@ Move: make `zeroize` a required method, or give the state types (`MdBuffer`,
 `mlkem/indcpa.rs`, already redundant beside `Drop for KeccakXn`, also goes.
 
 Enforceable: by the type in both variants.
-
-## CRY-012 - The bench report restates the dispatch order that it claims to read
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`bench.rs`, `cipher::bench_kernels` and `hash::bench_kernels` say that each name
-"comes from the dispatcher's own probe, so it cannot drift from what the dispatch
-selects". That holds for AES, GHASH, GCM, SHA-256 and SHA-512, which have one
-`Backend` enum for both. It does not hold for:
-
-- ChaCha20: `bench_kernel` repeats the chain of `xor_ctr32`.
-- Poly1305: `bench_kernel` repeats the chain in `update`.
-- ChaCha20-Poly1305: a comparison of the string `"avx512ifma"`, in another file than
-  `stitched`.
-- Keccak: a chain in `hash/mod.rs` that repeats `mlkem/indcpa.rs`, which has it twice
-  (`gen_matrix`, `fill_noise`).
-- SHA-1: a repeated probe.
-
-A reordered chain would leave the benches naming the wrong kernel for a result that
-is then compared across revisions.
-
-The list is also out of step with itself. The documentation of `kernels` names ten
-primitives. The code returns an eleventh, `sha512_one_block`. The IFMA kernels of
-`bignum` and X25519, which decide the handshake benches, are not reported at all.
-
-Move: a `Backend` enum with one `backend(len)` for each, as in `sha256.rs`, matched
-by both the caller and the report.
-
-Enforceable: mostly by structure. A test under `straumr_bench` could compare the
-report with the kernels that `levels::entered` recorded.
 
 ## CRY-015 - No operator can find out which kernel runs
 
@@ -248,27 +206,6 @@ As a function in `bignum/boxed.rs`, `boxed_montgomery.rs`, `montgomery.rs`,
 `bignum/inverse.rs` has another generator of its own. `lib.rs` has a `test_util`
 for this, with the hex decoders in it. A textlint on the constant
 `9e37_?79b9_?7f4a_?7c15` with one owner would hold it.
-
-## CRY-020 - Small duplicates in the symmetric code
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-- `rotr` in `sha256.rs` and `sha512.rs`, with the same argument about debug builds.
-  `Cargo.toml` now builds this crate with `opt-level = 1` in dev, which may have made
-  the argument moot (not measured).
-- The multiplication mod 2^130 - 5 on 26-bit limbs exists as `radix26::State::block`
-  and as `simd::mul_mod` in `poly1305.rs`, the carry chain a third time at the end of
-  the AVX2 kernel.
-- `clmul_halves` and `reduce` in `gf_mul_x86.rs` are a second GHASH reduction beside
-  the one in `clmul_x86.rs`. `Engine::Clmul` keeps `h` only for it. The table has
-  `H` too, and `ghash_run` with one block computes the same, so the file could go
-  if the single-block cost is acceptable (to be measured).
-- `sha1::compress` and `sha512::compress512` only call their `_blocks` twin. The
-  trait `Compress` could have `block` default to `blocks`.
-- `AeadError::TagMismatch` and the struct `TagMismatch` carry the same text. The
-  struct lives between two functions of `chacha20poly1305.rs`.
-
-Enforceable: no, and not worth a rule.
 
 ## CRY-021 - Every AEAD has a panicking and a fallible form, and the wrong one is used
 
@@ -550,19 +487,6 @@ does it on the scheme. `ec/curves.rs` already solves the same problem for curves
 with `with_curve!`. A `with_digest!` beside `HashId` would leave one. A text rule
 on `HashId::Sha256 =>` outside its owner could hold it, with exceptions for the
 matches that yield data.
-
-## CRY-036 - "Give up after 128 draws" has no name and two owners
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`random_scalar` (`ec/boxed.rs`) and `random_base` (`bignum/prime.rs`) both loop
-`0..128`, mask the top byte to the bit length (written differently), test the
-range and return `RetryLimitExceeded`. The number is repeated in three doc
-comments and three test assertions. The RSA key generator next door names all its
-bounds (`ROUNDS`, `WINDOW`, `WINDOWS`, `PAIRS`).
-
-One `uniform_below(low, n, rng)` in `bignum` would own the sampling and the limit.
-Enforceable by having only one sampler; no lint finds a second one reliably.
 
 ## CRY-038 - The largest RSA modulus has four answers
 
@@ -863,27 +787,6 @@ safe. This boundary is the reason for the second range check (CRY-044), and for 
 `[u8; 66]`-backed or `Uint<9>` scalar with a private constructor would carry the
 validation in the type. A larger change; I note it because three findings come from
 it.
-
-## CRY-074 - Files that look like production code hold only tests
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`rsa/pkcs1.rs` and `rsa/fixtures.rs` look like production files and are
-`cfg(test)`. `ec/ecdh.rs` is only tests, inside a second `cfg(test)`; the ECDH code
-is in `ec/ecdsa.rs`. `rsa/mod.rs` mounts `tests/encoding.rs` as `encoding`, beside
-the production module `codec`. `BoxedEcdhPrivateKey` has five `pub` methods under
-`cfg(test)` between its production ones, so a reader takes for API what users do
-not have. One convention (`mod tests;` in `tests.rs`) would let a script
-check that no other file is all test.
-
-## CRY-075 - A test asserts wall time where it means work
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-- `from_pkcs1_der_rejects_oversized_primes_quickly` (`rsa/tests/boxed.rs`) asserts
-  that debug code finishes in two seconds of wall time. On a loaded machine that is
-  a false alarm. The property is "refused before any multiplication", which could
-  be shown by counting, as `ct::barrier::count_masks` does for barriers.
 
 ## CRY-076 - The OpenSSL version is checked in two ways
 

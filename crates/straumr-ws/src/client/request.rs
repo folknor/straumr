@@ -28,9 +28,7 @@ use crate::{
 /// let (answer, len) = client.verify_head(&response)?.expect("complete");
 /// let straumr_ws::OpeningResponse::Opened { protocol } = answer else { panic!("refused") };
 /// assert_eq!((protocol, len), (None, response.len()));
-/// // The client connection. The seed must come from a cryptographic source;
-/// // `connection` draws one from the OS.
-/// let conn = client.connection_with_seed([7; 32]);
+/// let conn = client.connection().unwrap();
 /// assert_eq!(conn.role(), straumr_ws::Role::Client);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -55,27 +53,6 @@ struct ExtraHeader {
 }
 
 impl ClientHandshake {
-    /// A handshake with a fresh 16-byte nonce from the operating system's
-    /// cryptographic random source.
-    ///
-    /// The OS source can fail (a sandbox that filters the system call). This
-    /// constructor then fails closed: [`write_request`](Self::write_request)
-    /// returns [`ConfigError::MissingNonce`] and writes nothing; it
-    /// never falls back to a predictable nonce and never panics. Use
-    /// [`try_new`](Self::try_new) to see the failure up front.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let a = straumr_ws::ClientHandshake::new();
-    /// let b = straumr_ws::ClientHandshake::new();
-    /// assert_ne!(a.key(), b.key());
-    /// ```
-    #[must_use]
-    pub fn new() -> Self {
-        Self::try_new().unwrap_or_else(|_| Self::template())
-    }
-
     /// A handshake with a fresh nonce from the operating system's
     /// cryptographic random source, or an error when that source fails.
     ///
@@ -152,7 +129,7 @@ impl ClientHandshake {
     /// use straumr_ws::{ClientHandshake, Limits};
     ///
     /// let h = ClientHandshake::with_nonce([0; 16]).with_limits(Limits::new().with_max_message(1 << 30));
-    /// assert_eq!(h.connection_with_seed([1; 32]).limits().max_message(), 1 << 30);
+    /// assert_eq!(h.connection().unwrap().limits().max_message(), 1 << 30);
     /// ```
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -399,25 +376,6 @@ impl ClientHandshake {
             .with_limits(self.limits)
             .with_keepalive(self.keepalive))
     }
-
-    /// As [`connection`](Self::connection) with a caller seed, for
-    /// reproducible tests; a real connection's seed must come from a
-    /// cryptographic source.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::{ClientHandshake, Role};
-    ///
-    /// let conn = ClientHandshake::with_nonce([0; 16]).connection_with_seed([3; 32]);
-    /// assert_eq!(conn.role(), Role::Client);
-    /// ```
-    #[must_use]
-    pub fn connection_with_seed(&self, seed: [u8; 32]) -> Connection {
-        Connection::client_with_seed(seed)
-            .with_limits(self.limits)
-            .with_keepalive(self.keepalive)
-    }
 }
 /// Header names only: extra headers carry credentials (`Authorization`,
 /// `Cookie`).
@@ -432,11 +390,5 @@ impl fmt::Debug for ClientHandshake {
             .field("origin_bytes", &self.origin.as_ref().map(|o| o.0.len()))
             .field("headers", &names)
             .finish_non_exhaustive()
-    }
-}
-
-impl Default for ClientHandshake {
-    fn default() -> Self {
-        Self::new()
     }
 }

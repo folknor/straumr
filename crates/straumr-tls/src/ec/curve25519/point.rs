@@ -167,7 +167,7 @@ fn radix16_signed(scalar: &[u8; 32]) -> [i8; 65] {
 pub(crate) fn mul_base(scalar: &[u8; 32]) -> Point {
     let mut digits = radix16_signed(scalar);
     #[cfg(target_arch = "x86_64")]
-    if let Some(isa) = crate::cpu::Avx512IfmaVl::get() {
+    if let Some(isa) = super::backend() {
         let out = super::ifma::mul_base(isa, &digits);
         digits.zeroize();
         return out;

@@ -4,6 +4,9 @@
 
 mod drivers;
 
+#[path = "../../../crates/straumr-ws/tests/common/masks.rs"]
+mod masks;
+
 use straumr_fuzz_engine::Target;
 
 use std::{
@@ -89,14 +92,17 @@ fn connection(data: &[u8], make: fn(u8) -> Connection) {
     };
     let limits = match select % 3 {
         0 => Limits::new()
-            .with_max_frame(200)
+            .try_with_max_frame(200)
+            .unwrap()
             .with_max_message(500)
             .with_max_output(300)
-            .with_input_buffer(256)
+            .try_with_input_buffer(256)
+            .unwrap()
             .with_retain(0),
         1 => Limits::new(),
         _ => Limits::new()
-            .with_max_frame(u64::MAX)
+            .try_with_max_frame(u64::MAX)
+            .unwrap()
             .with_max_message(u64::MAX)
             .with_max_output(u64::MAX),
     };
@@ -131,7 +137,7 @@ fn connection_server(data: &[u8]) {
 }
 
 fn connection_client(data: &[u8]) {
-    connection(data, |select| Connection::client_with_seed([select; 32]));
+    connection(data, |select| masks::client([select; 32]));
 }
 
 /// A sequence of calls, input, and ticks: a refused call changes nothing, the
@@ -147,7 +153,8 @@ fn connection_api(data: &[u8]) {
     };
     let limits = Limits::new()
         .with_max_output(u64::from(first) * 16)
-        .with_send_frame(130);
+        .try_with_send_frame(130)
+        .unwrap();
     let keepalive = Keepalive::new()
         .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_millis(50)).unwrap())
         .with_idle_timeout(Duration::from_millis(400))
@@ -155,7 +162,7 @@ fn connection_api(data: &[u8]) {
     let mut conn = if first & 1 == 0 {
         Connection::server()
     } else {
-        Connection::client_with_seed([first; 32])
+        masks::client([first; 32])
     }
     .with_limits(limits)
     .with_keepalive(keepalive);

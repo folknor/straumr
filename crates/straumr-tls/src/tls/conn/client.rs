@@ -204,23 +204,12 @@ pub struct ClientConnection {
     sent_client_hello: Vec<u8>,
 }
 
-// Engine-level accessors; `Connection` answers these for callers itself.
-#[expect(
-    dead_code,
-    reason = "engine accessors the public Connection answers on its own"
-)]
 impl ClientConnection {
     /// The negotiated cipher suite's wire identifier (e.g. `0x1301` for
     /// `TLS_AES_128_GCM_SHA256`), available once the `ServerHello` has been
     /// processed.
     pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
         self.suite.map(|s| s.id)
-    }
-
-    /// The negotiated protocol version string (always `"TLSv1.3"` here),
-    /// available once the `ServerHello` has been processed.
-    pub fn protocol_version(&self) -> Option<&'static str> {
-        self.suite.map(|_| "TLSv1.3")
     }
 
     /// The peer's certificate chain in wire order (DER), leaf first. Empty until
@@ -243,6 +232,7 @@ impl ClientConnection {
 
     /// DER bytes of the CRL stapled on the leaf at our request, unjudged
     /// until `CertificateVerify`. `None` when the server did not staple.
+    #[cfg(test)]
     pub fn peer_stapled_crl(&self) -> Option<&[u8]> {
         self.peer_stapled_crl.as_deref()
     }
@@ -287,32 +277,18 @@ impl ClientConnection {
         self.alpn_negotiated.as_deref()
     }
 
-    /// The client random sent in the ClientHello. Exposed for keylogfile
-    /// output (NSS SSLKEYLOGFILE format keys each line by client random).
-    pub fn client_random(&self) -> [u8; 32] {
-        self.client_random
-    }
-
-    /// The negotiated client_handshake_traffic_secret, available after
-    /// `ServerHello` is processed. Intended for keylogfile output.
+    #[cfg(test)]
     pub fn client_handshake_traffic_secret(&self) -> Option<Vec<u8>> {
         self.client_hs_secret
             .as_ref()
             .map(|s| s.as_slice().to_vec())
     }
 
-    /// The negotiated server_handshake_traffic_secret. See
-    /// `client_handshake_traffic_secret`.
+    #[cfg(test)]
     pub fn server_handshake_traffic_secret(&self) -> Option<Vec<u8>> {
         self.hs
             .as_ref()
             .map(|h| h.server_secret.as_slice().to_vec())
-    }
-
-    /// `exporter_master_secret`, available once the server's Finished was
-    /// verified. [`Self::tls_exporter`] waits for the end of the handshake.
-    pub fn exporter_master_secret(&self) -> Option<Vec<u8>> {
-        self.exporter_secret.as_ref().map(|s| s.as_slice().to_vec())
     }
 
     /// TLS 1.3 application-layer Exporter (RFC 8446 §7.5 / RFC 5705).

@@ -1,6 +1,6 @@
 //! Error codes (RFC 9113 section 7) and the errors the frame layer reports.
 
-use core::fmt;
+use std::fmt;
 
 use crate::h2::frame::{FrameType, SettingId, StreamId};
 
@@ -248,11 +248,10 @@ impl fmt::Display for FrameError {
     }
 }
 
-impl core::error::Error for FrameError {}
+impl std::error::Error for FrameError {}
 
 #[cfg(test)]
 mod tests {
-    use alloc::format;
 
     use super::*;
 

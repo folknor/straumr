@@ -80,16 +80,7 @@ fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
 /// so on error the buffer is unchanged.
 #[derive(Clone)]
 pub struct ChaCha20 {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    neon: Option<Neon>,
-    #[cfg(target_arch = "x86_64")]
-    ssse3: Option<Ssse3>,
-    #[cfg(target_arch = "x86_64")]
-    avx: Option<Avx>,
-    #[cfg(target_arch = "x86_64")]
-    avx2: Option<Avx2>,
-    #[cfg(target_arch = "x86_64")]
-    avx512f: Option<Avx512f>,
+    backend: Backend,
     key: Zeroizing<[u32; 8]>,
 }
 
@@ -99,21 +90,12 @@ impl ChaCha20 {
     /// Creates a ChaCha20 cipher from a 32-byte key.
     pub fn new(key: &Zeroizing<[u8; 32]>) -> Self {
         let mut k = Zeroizing::new([0u32; 8]);
-        for (word, chunk) in k.iter_mut().zip(key.chunks_exact(4)) {
-            *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (word, chunk) in k.iter_mut().zip(key.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
         }
         ChaCha20 {
             key: k,
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            neon: Neon::get(),
-            #[cfg(target_arch = "x86_64")]
-            ssse3: Ssse3::get(),
-            #[cfg(target_arch = "x86_64")]
-            avx: Avx::get(),
-            #[cfg(target_arch = "x86_64")]
-            avx2: Avx2::get(),
-            #[cfg(target_arch = "x86_64")]
-            avx512f: Avx512f::get(),
+            backend: Backend::detect(),
         }
     }
 
@@ -123,8 +105,8 @@ impl ChaCha20 {
         s[0..4].copy_from_slice(&CONSTANTS);
         s[4..12].copy_from_slice(&self.key[..]);
         s[12] = counter;
-        for (word, chunk) in s[13..16].iter_mut().zip(nonce.chunks_exact(4)) {
-            *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (word, chunk) in s[13..16].iter_mut().zip(nonce.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
         }
         s
     }
@@ -146,9 +128,9 @@ impl ChaCha20 {
         }
 
         let mut out = [0u8; 64];
-        for (i, chunk) in out.chunks_exact_mut(4).enumerate() {
+        for (i, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let word = s[i].wrapping_add(initial[i]);
-            chunk.copy_from_slice(&word.to_le_bytes());
+            *chunk = word.to_le_bytes();
         }
         // `initial[4..12]` is the key; `s` is the pre-feed-forward state
         // (key-equivalent for this block).
@@ -230,39 +212,19 @@ impl ChaCha20 {
         //
         // The scalar loop is the whole path on every other CPU. Every choice
         // here depends only on the CPU and the public buffer length.
-        #[cfg(target_arch = "x86_64")]
-        let (done, mut block_counter) = if buf.len() > simd512::MAX_TAIL
-            && let Some(isa) = self.avx512f
-        {
-            simd512::apply_keystream(isa, &self.key, nonce, counter, buf)
-        } else if buf.len() > simd::MAX_TAIL
-            && let Some(isa) = self.avx2
-        {
-            simd::apply_keystream(isa, &self.key, nonce, counter, buf)
-        } else if buf.len() > xmm::MAX_TAIL
-            && let Some(isa) = self.avx
-        {
-            xmm::apply_avx(isa, &self.key, nonce, counter, buf)
-        } else if buf.len() > xmm::MAX_TAIL
-            && let Some(isa) = self.ssse3
-        {
-            xmm::apply_ssse3(isa, &self.key, nonce, counter, buf)
-        } else {
-            (0, counter)
+        let (done, mut block_counter) = match self.backend.kernel(buf.len()) {
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512f(isa) => simd512::apply_keystream(isa, &self.key, nonce, counter, buf),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2(isa) => simd::apply_keystream(isa, &self.key, nonce, counter, buf),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx(isa) => xmm::apply_avx(isa, &self.key, nonce, counter, buf),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Ssse3(isa) => xmm::apply_ssse3(isa, &self.key, nonce, counter, buf),
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Kernel::Neon(isa) => neon::apply_keystream(isa, &self.key, nonce, counter, buf),
+            Kernel::Scalar => (0, counter),
         };
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let (done, mut block_counter) = if buf.len() > neon::MAX_TAIL
-            && let Some(isa) = self.neon
-        {
-            neon::apply_keystream(isa, &self.key, nonce, counter, buf)
-        } else {
-            (0, counter)
-        };
-        #[cfg(not(any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", target_feature = "neon")
-        )))]
-        let (done, mut block_counter) = (0, counter);
         for block in buf[done..].chunks_mut(64) {
             let mut ks = self.block(nonce, block_counter);
             for (b, k) in block.iter_mut().zip(ks.iter()) {
@@ -278,21 +240,104 @@ impl ChaCha20 {
 /// active CPU profile.
 #[cfg(straumr_bench)]
 pub(super) fn bench_kernel() -> &'static str {
-    #[cfg(target_arch = "x86_64")]
-    if Avx512f::get().is_some() {
-        return "avx512-16way";
-    } else if Avx2::get().is_some() {
-        return "avx2-8way";
-    } else if Avx::get().is_some() {
-        return "avx-4way";
-    } else if Ssse3::get().is_some() {
-        return "ssse3-4way";
+    match Backend::detect().kernel(usize::MAX) {
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx512f(_) => "avx512-16way",
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx2(_) => "avx2-8way",
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx(_) => "avx-4way",
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Ssse3(_) => "ssse3-4way",
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        Kernel::Neon(_) => "neon-4way",
+        Kernel::Scalar => "scalar",
     }
+}
+
+#[derive(Clone)]
+struct Backend {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    if Neon::get().is_some() {
-        return "neon-4way";
+    neon: Option<Neon>,
+    #[cfg(target_arch = "x86_64")]
+    ssse3: Option<Ssse3>,
+    #[cfg(target_arch = "x86_64")]
+    avx: Option<Avx>,
+    #[cfg(target_arch = "x86_64")]
+    avx2: Option<Avx2>,
+    #[cfg(target_arch = "x86_64")]
+    avx512f: Option<Avx512f>,
+}
+
+enum Kernel {
+    #[cfg(target_arch = "x86_64")]
+    Avx512f(Avx512f),
+    #[cfg(target_arch = "x86_64")]
+    Avx2(Avx2),
+    #[cfg(target_arch = "x86_64")]
+    Avx(Avx),
+    #[cfg(target_arch = "x86_64")]
+    Ssse3(Ssse3),
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    Neon(Neon),
+    Scalar,
+}
+
+impl Backend {
+    fn detect() -> Self {
+        Self {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            neon: Neon::get(),
+            #[cfg(target_arch = "x86_64")]
+            ssse3: Ssse3::get(),
+            #[cfg(target_arch = "x86_64")]
+            avx: Avx::get(),
+            #[cfg(target_arch = "x86_64")]
+            avx2: Avx2::get(),
+            #[cfg(target_arch = "x86_64")]
+            avx512f: Avx512f::get(),
+        }
     }
-    "scalar"
+
+    #[inline]
+    fn kernel(&self, len: usize) -> Kernel {
+        #[cfg(target_arch = "x86_64")]
+        if len > simd512::MAX_TAIL
+            && let Some(isa) = self.avx512f
+        {
+            return Kernel::Avx512f(isa);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len > simd::MAX_TAIL
+            && let Some(isa) = self.avx2
+        {
+            return Kernel::Avx2(isa);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len > xmm::MAX_TAIL
+            && let Some(isa) = self.avx
+        {
+            return Kernel::Avx(isa);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len > xmm::MAX_TAIL
+            && let Some(isa) = self.ssse3
+        {
+            return Kernel::Ssse3(isa);
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if len > neon::MAX_TAIL
+            && let Some(isa) = self.neon
+        {
+            return Kernel::Neon(isa);
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
+        let _ = len;
+        Kernel::Scalar
+    }
 }
 
 /// Whether `len` bytes starting at block `counter` stay within RFC 8439's
@@ -1175,6 +1220,30 @@ mod neon {
 mod tests {
     use super::*;
     use crate::test_util::from_hex;
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    #[test]
+    fn vector_state_is_wiped() {
+        crate::cpu::levels::at_every_level("chacha20 wipes", || {
+            let cipher = ChaCha20::new(&crate::Zeroizing::new([0; 32]));
+            let minimum = match cipher.backend.kernel(192) {
+                #[cfg(target_arch = "x86_64")]
+                Kernel::Avx512f(_) | Kernel::Avx2(_) => 16,
+                #[cfg(target_arch = "x86_64")]
+                Kernel::Avx(_) | Kernel::Ssse3(_) => 32,
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                Kernel::Neon(_) => 32,
+                Kernel::Scalar => return,
+            };
+            // Three blocks force a partial pass on both wide kernels.
+            let mut buf = [0; 192];
+            let wiped = crate::cpu::count_wiped(|| cipher.apply_keystream(&[0; 12], 0, &mut buf));
+            assert!(wiped >= minimum);
+        });
+    }
 
     #[test]
     fn rfc8439_block_function() {

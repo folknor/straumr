@@ -188,19 +188,31 @@ pub(crate) fn miller_rabin_boxed<R: RngCore>(
 /// public. It depends on the highest bits of `n` as a whole and on nothing finer.
 ///
 /// For an `n` of any size that matters about half the draws or more are in range, and
-/// after 128 in a row that are not it gives up.
+/// the sampler gives up at its retry limit.
 fn random_base<R: RngCore>(n_minus_1: &BoxedUint, rng: &mut R) -> Result<BoxedUint, RngError> {
-    // The bit length is public, as that of every modulus is.
-    let bits = n_minus_1.bit_len();
-    let two = BoxedUint::from_u64(2);
+    uniform_below(2, n_minus_1, rng)
+}
+
+pub(crate) const DRAW_LIMIT: usize = 128;
+
+/// Uniform in [low, upper). Mask unused bits before rejection so even a
+/// 521-bit order accepts about half the draws or more. Both comparisons
+/// run before revealing the verdict, independent of the accepted scalar.
+pub(crate) fn uniform_below<R: RngCore>(
+    low: u64,
+    upper: &BoxedUint,
+    rng: &mut R,
+) -> Result<BoxedUint, RngError> {
+    let bits = upper.bit_len();
+    let lower = BoxedUint::from_u64(low);
     let mut bytes = Zeroizing::new(alloc::vec![0u8; bits.div_ceil(8)]);
-    for _ in 0..128 {
+    for _ in 0..DRAW_LIMIT {
         rng.try_fill_bytes(&mut bytes)?;
         if !bits.is_multiple_of(8) {
             bytes[0] &= (1 << (bits % 8)) - 1;
         }
         let base = BoxedUint::from_be_bytes(&bytes);
-        if (!base.ct_lt(&two) & base.ct_lt(n_minus_1)).declassify() {
+        if (!base.ct_lt(&lower) & base.ct_lt(upper)).declassify() {
             return Ok(base);
         }
     }

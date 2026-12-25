@@ -112,6 +112,8 @@ pin of a leaf whose issuer has another name. On every platform it refuses a root
   anywhere in a path (including anchors), matching both compressed and
   uncompressed encodings for EC keys and exact SPKI bytes for other keys.
   `distrust_cert_sha256` refuses one exact certificate by DER SHA-256.
+  Use `SpkiSha256` for a key and `CertSha256` for a certificate. Both parse
+  64 hexadecimal digits and display lowercase hex.
 - **Mutual TLS on `straumr-server`:** with the `tls` feature, pass a
   `straumr_tls::tls::ServerConfig` with `ClientAuth::new(roots, required)` to
   `straumr_server::tls::Acceptor::with_config`. Handlers read verified client
@@ -305,7 +307,11 @@ because an unchecked client always requests OCSP.
 
 CRLs are opt-in per issuer via `CrlStore` (`add_der` / `add_pem`). Unlike path
 building, CRL issuer lookup normalizes names (RFC 5280 §7.1) so string-type,
-case, or spacing differences do not hide a CRL.
+case, or spacing differences do not hide a CRL. Identical DER counts once,
+including a staple matching a configured list. Use `CrlStore::retain` to
+retire obsolete lists during refresh, but only once their successor is in the
+store: an issuer without any list is not checked at all. Distinct current lists
+still share the signature budget with path validation.
 
 - **Accepted CRLs:** only complete CRLs are admitted. Delta CRLs
   (`deltaCRLIndicator`), indirect CRLs (`certificateIssuer`), CRLs carrying
@@ -346,7 +352,7 @@ Set it via `issuers(...)` on a policy or config builder, or
   delegated OCSP responders.
 - `IssuerPolicy::refuse_p256()` allows no exceptions (and is mandatory under
   `private()` and `no_256_bit_authentication()`).
-- `IssuerPolicy::only_private_p256([sha256_fingerprint])` exempts everything
+- `IssuerPolicy::only_private_p256([CertSha256(sha256_fingerprint)])` exempts everything
   below each named trust anchor certificate. Match is by exact certificate
   SHA-256 (not public key), grants no trust on its own, and must be updated if
   the anchor is reissued.

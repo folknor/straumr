@@ -155,7 +155,7 @@ impl From<CloseCode> for u16 {
 /// ```
 /// use straumr_ws::{CloseCode, Connection, Event};
 ///
-/// let mut client = Connection::client_with_seed([7; 32]);
+/// let mut client = Connection::try_client().unwrap();
 /// assert_eq!(client.feed(&[0x88, 0x05, 0x03, 0xE8, b'b', b'y', b'e']), 7);
 /// match client.poll().unwrap() {
 ///     Event::Close(Some(frame)) => {

@@ -1,7 +1,5 @@
 //! The head of a [`Response`] on HTTP/2, by the rules it has on HTTP/1.1.
 
-use alloc::vec::Vec;
-
 use super::{ResponsePlan, SendError, ServerConn};
 use crate::h2::frame::StreamId;
 use crate::h2::hpack::HeaderField;
@@ -73,7 +71,7 @@ impl ResponseHead {
         let announced = response.outgoing_body().announce(kind, status)?;
         let mut fields = FieldBlock::default();
         if let Announced::Length(length) = announced {
-            let digits = alloc::string::ToString::to_string(&length);
+            let digits = length.to_string();
             fields.push("content-length", digits.as_bytes(), usize::MAX)?;
         }
         if !response.has_date {
@@ -84,7 +82,7 @@ impl ResponseHead {
             if name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"upgrade") {
                 continue;
             }
-            let name = core::str::from_utf8(name).map_err(|_| UsageError::InvalidHeaderName)?;
+            let name = std::str::from_utf8(name).map_err(|_| UsageError::InvalidHeaderName)?;
             fields.push(&name.to_ascii_lowercase(), value, usize::MAX)?;
         }
         Ok(Self {
@@ -143,7 +141,6 @@ impl ResponseHead {
 mod tests {
     use super::*;
     use crate::FinalStatus;
-    use alloc::string::String;
 
     fn date() -> HttpDate {
         HttpDate::from_unix_seconds(784_111_777)
@@ -176,7 +173,7 @@ mod tests {
                     let undeclared = Response::new(FinalStatus::new(code).unwrap());
                     let head = ResponseHead::new(&method, &response, &date());
                     let mut one = crate::ServerConn::new();
-                    let request = alloc::format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n");
+                    let request = format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n");
                     assert_eq!(one.feed(request.as_bytes()), request.len());
                     while !matches!(one.poll().unwrap(), crate::ServerEvent::RequestEnd) {}
                     let mut out = Vec::new();

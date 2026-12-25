@@ -20,7 +20,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// The 9.x cases send up to 16 MiB and expect it back, not a limit.
 fn limits() -> Limits {
     Limits::new()
-        .with_max_frame(64 << 20)
+        .try_with_max_frame(64 << 20)
+        .unwrap()
         .with_max_message(64 << 20)
         .with_max_output(64 << 20)
 }

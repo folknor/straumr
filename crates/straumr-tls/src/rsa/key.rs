@@ -483,8 +483,14 @@ impl BoxedRsaPrivateKey {
         &self.public.e
     }
 
-    /// The prime factors `(p, q)`, or `None` for a key built with
+    /// Number of stored factors, zero for a key imported without factors.
+    pub fn num_primes(&self) -> usize {
+        self.primes().map_or(0, |_| 2 + self.other_primes.len())
+    }
+
+    /// The first two prime factors `(p, q)`, or `None` for a key built with
     /// [`from_components`](Self::from_components) (which carries none).
+    /// When [`Self::num_primes`] exceeds two, this pair alone cannot reconstruct the key.
     pub fn primes(&self) -> Option<(&BoxedUint, &BoxedUint)> {
         if self.p.is_zero() || self.q.is_zero() {
             None

@@ -1,7 +1,5 @@
 //! The server side of an HTTP/1.1 connection, without I/O.
 
-use alloc::vec::Vec;
-
 use crate::{
     CloseReason, Headers, HttpDate, Limits, PeerError, Persistence, RequestHead, Response, Span,
     UsageError, Version,
@@ -101,8 +99,8 @@ pub enum ServerEvent<'a> {
 
 /// Body bytes print as their length: a body can carry credentials that no
 /// field redaction sees (a form login, a token).
-impl core::fmt::Debug for ServerEvent<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for ServerEvent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Request(head) => f.debug_tuple("Request").field(head).finish(),
             Self::Body(bytes) => f
@@ -285,8 +283,8 @@ impl Default for ServerConn {
     }
 }
 
-impl core::fmt::Debug for ServerConn {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Debug for ServerConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerConn")
             .field("progress", &self.progress())
             .field("response", &self.resp)
@@ -1857,26 +1855,25 @@ impl HeadSource for ResponseHeadRef<'_> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
 
     use super::*;
 
-    fn events(conn: &mut ServerConn) -> Vec<alloc::string::String> {
+    fn events(conn: &mut ServerConn) -> Vec<String> {
         let mut log = Vec::new();
         loop {
             match conn.poll() {
-                Ok(ServerEvent::Request(r)) => log.push(alloc::format!("req {}", r.target())),
-                Ok(ServerEvent::Body(b)) => log.push(alloc::format!("body {}", b.len())),
+                Ok(ServerEvent::Request(r)) => log.push(format!("req {}", r.target())),
+                Ok(ServerEvent::Body(b)) => log.push(format!("body {}", b.len())),
                 Ok(ServerEvent::RequestEnd) => {
                     log.push("end".into());
                     return log;
                 }
                 Ok(other) => {
-                    log.push(alloc::format!("{other:?}"));
+                    log.push(format!("{other:?}"));
                     return log;
                 }
                 Err(e) => {
-                    log.push(alloc::format!("err {e:?}"));
+                    log.push(format!("err {e:?}"));
                     return log;
                 }
             }
@@ -1909,7 +1906,7 @@ mod tests {
             ("Transfer-Encoding: chunked", "not a chunk\r\n"),
         ] {
             let mut conn = ServerConn::new();
-            let head = alloc::format!("POST /up HTTP/1.1\r\nHost: a\r\n{framing}\r\n\r\n");
+            let head = format!("POST /up HTTP/1.1\r\nHost: a\r\n{framing}\r\n\r\n");
             let _taken = conn.feed(head.as_bytes());
             assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
             let mut out = Vec::new();
@@ -2122,7 +2119,7 @@ mod tests {
         const KIB: usize = 1024;
         let padded = |start: &str, end: &str, len: usize| {
             let pad = len - start.len() - end.len();
-            alloc::format!("{start}{}{end}", "p".repeat(pad))
+            format!("{start}{}{end}", "p".repeat(pad))
         };
         let mut wire = padded("GET /", " HTTP/1.1\r\nHost: a\r\n\r\n", KIB).repeat(31);
         wire.push_str(&padded("POST /", " HTTP/1.1\r\n", 7 * KIB));
@@ -2171,7 +2168,7 @@ mod tests {
     #[test]
     fn test_need_input_always_has_room() {
         let minimal = b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n".repeat(2_000);
-        let long_target = alloc::format!(
+        let long_target = format!(
             "GET /{} HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
             "p".repeat(900_000)
         )
@@ -2183,7 +2180,7 @@ mod tests {
             );
             for _ in 0..30 {
                 long_trailers.extend_from_slice(b"T: ");
-                long_trailers.extend(core::iter::repeat_n(b't', 1000));
+                long_trailers.extend(std::iter::repeat_n(b't', 1000));
                 long_trailers.extend_from_slice(b"\r\n");
             }
             long_trailers.extend_from_slice(b"\r\n");
@@ -2317,9 +2314,8 @@ mod tests {
     }
 
     fn upgrade_request(conn: &mut ServerConn, offer: &str) {
-        let msg = alloc::format!(
-            "GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: {offer}\r\n\r\n"
-        );
+        let msg =
+            format!("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: {offer}\r\n\r\n");
         let _taken = conn.feed(msg.as_bytes());
         assert_eq!(events(conn), vec!["req /", "end"]);
     }
@@ -2399,7 +2395,7 @@ mod tests {
             ("\r\n", PeerError::MissingHost),
             ("Host : a:1\r\n\r\n", PeerError::WhitespaceBeforeColon),
         ] {
-            let wire = alloc::format!("CONNECT a:1 HTTP/1.1\r\n{rest}");
+            let wire = format!("CONNECT a:1 HTTP/1.1\r\n{rest}");
             let mut conn = ServerConn::new();
             assert_eq!(conn.feed(wire.as_bytes()), wire.len());
             assert_eq!(conn.poll().unwrap_err(), error);

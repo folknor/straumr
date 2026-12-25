@@ -1,6 +1,6 @@
 //! What to make of an answer from Windows. No system calls, so that all of it
 //! is tested on any host.
-use super::{Extra, PlatformError};
+use super::{Extra, PlatformError, PlatformOperation};
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, Error, VerifierError};
 use alloc::vec::Vec;
 
@@ -167,7 +167,7 @@ pub(super) fn check_size(chain: &[Vec<u8>]) -> Result<(), CertificateError> {
 pub(super) fn filetime(time: Option<&crate::x509::Time>) -> Result<(u32, u32), VerifierError> {
     const FROM_1601: u64 = 11_644_473_600;
     const TICKS: u64 = 10_000_000;
-    let failed = || PlatformError::failed("the verification time as a FILETIME", None);
+    let failed = || PlatformError::failed(PlatformOperation::FileTime, None);
     let time = time.ok_or(Error::NoVerificationTime)?;
     let unix = time.to_unix_checked().ok_or_else(failed)?;
     let ticks = unix
@@ -184,10 +184,7 @@ pub(super) fn filetime(time: Option<&crate::x509::Time>) -> Result<(u32, u32), V
 /// final dot or a NUL in it is a mistake.
 pub(super) fn wide(name: &str) -> Result<Vec<u16>, VerifierError> {
     if name.is_empty() || name.ends_with('.') || name.contains('\0') {
-        return Err(PlatformError::failed(
-            "the server name as a wide string",
-            None,
-        ));
+        return Err(PlatformError::failed(PlatformOperation::ServerName, None));
     }
     Ok(name.encode_utf16().chain([0]).collect())
 }

@@ -13,8 +13,6 @@
 //! fields arrived never-indexed, so the event that carries the head lends the
 //! decoded section with it.
 
-use alloc::vec::Vec;
-
 use crate::{
     FieldSpan, Limits, OwnedRequestHead, Parsed,
     method::Kind,
@@ -58,7 +56,7 @@ pub(crate) struct Mapped {
     /// Original wire method, before mapping extended CONNECT to GET.
     pub(crate) method: Kind,
     /// An extended `CONNECT`'s `:protocol` (RFC 8441).
-    pub(crate) protocol: Option<alloc::boxed::Box<[u8]>>,
+    pub(crate) protocol: Option<Box<[u8]>>,
 }
 
 use crate::grammar::{HostPort, field_text_run, is_tchar, trim_ows};
@@ -318,7 +316,7 @@ pub(crate) fn map_request(
         } else {
             view.parts().2.method
         },
-        protocol: p.protocol.map(alloc::boxed::Box::from),
+        protocol: p.protocol.map(Box::from),
     })
 }
 
@@ -391,7 +389,7 @@ pub(super) fn check_response(
                 return Err(Malformed::PseudoOrder);
             }
             let digits = f.value.len() == 3 && f.value.iter().all(u8::is_ascii_digit);
-            let value = core::str::from_utf8(f.value)
+            let value = std::str::from_utf8(f.value)
                 .ok()
                 .and_then(|v| v.parse::<u16>().ok())
                 .filter(|v| digits && *v != 101)
@@ -421,7 +419,6 @@ pub(super) fn check_response(
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
 
     use super::*;
     use crate::h2::hpack::{Decoder, Encoder};

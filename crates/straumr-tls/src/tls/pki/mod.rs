@@ -44,7 +44,6 @@ mod store;
 mod test_support;
 mod verify;
 
-#[allow(unused_imports)]
 pub use crls::CrlStore;
 pub(crate) use error::Fault;
 pub use error::{CertificateReason, NameForm, OcspRefusal, PathLimit, StoreError};
@@ -54,14 +53,11 @@ pub(crate) use identity::verify_hostname;
 pub use issuers::IssuerPolicy;
 #[cfg(feature = "system-trust")]
 pub(crate) use issuers::is_p256;
-#[allow(unused_imports)]
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
-#[allow(unused_imports)]
 pub use store::RootCertStore;
 #[cfg(feature = "system-trust")]
 pub(crate) use store::TrustAnchor;
 pub use verify::CertificatePolicy;
-#[allow(unused_imports)]
 pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};
 
 /// Bounds on the unordered peer pool, shared by both verifiers.

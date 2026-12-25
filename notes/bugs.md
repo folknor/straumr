@@ -242,15 +242,6 @@ already different in blinding, CRT and export, so a key with primes could be its
 own type, or `primes: Option<Factors>` inside, in place of `p` and `q` that are
 zero to mean absent, `phi_n_minus_1: Option`, and `crt: Option`.
 
-## BUG-018 - `BoxedRsaPrivateKey::primes` does not tell that a key has more than two
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-- **Multi-prime keys lose primes.** `BoxedRsaPrivateKey::primes` returns `(p, q)`,
-  also for a key with three or more, and nothing public tells that there are others.
-  A caller who rebuilds a key from the accessors gets one that cannot sign. The doc
-  does not mention it. `num_primes` exists for tests only.
-
 ## BUG-020 - A contained panic leaves again when its payload is dropped
 
 *From `foundations`; paths relative to `crates/`.*
@@ -548,24 +539,6 @@ take more than the 3 s of `pac_timeout` together, the settings read is
 of a proxy lookup. Move: one call for all UUIDs, and no reading beyond the first match.
 Check with the nmcli at hand that it takes several.
 
-## BUG-041 - A failed `poll` ends the callback server, and the other server tries again
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*Running out of memory in `accept` is retried, in `poll` it ends the server. Fact.*
-
-`retryable_accept` lists `OutOfMemory`, `NFILE`, `MFILE`, `NOBUFS`. A few lines on, any
-error of `poll` but `INTR` is returned from `accept_loop`, `ENOMEM` included. The poller in
-`web/park.rs` waits and tries again in the same case, with a comment on why. One server
-thus has two answers to one system call. Fix: one `retryable_wait`, with `accept_retry` as the pause.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-*A failed `poll` is fatal in one place and a pause in the other.*
-
-`Poller::watch` reports `ServerPollWaitFailed`, pauses for `poll_retry` and goes on.
-`accept_loop` in `blocking/listener.rs` reports the same event and returns the error,
-which stops the server. Both are the same system call failing for the same reasons in the
-same process.
-
 ## BUG-042 - The clock of a `ShutdownHandle` depends on who calls first
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -610,37 +583,6 @@ the queue as it is when the head comes, and 100 heads can pass it together.
 Direction: count the collecting requests, or their bytes, against the `Concurrency` that
 is already there (a place in the queue before the upload), and correct the sentence.
 Until then `docs/security.md` should have the product.
-
-## BUG-050 - The random source fails, and the caller is told that it forgot a nonce
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`ClientHandshake::new` turns a failure of the operating system's generator into `Self::template()`. The
-first thing that fails then is `write_request`, with `ConfigError::MissingNonce`, "the handshake has no
-opening nonce", which is the error for a mistake of the caller. The real cause was dropped.
-`Connection::client` does the same with a connection that is `Closed` from the start. `Default` for
-`ClientHandshake` calls `new`, so a `..Default::default()` draws entropy.
-
-Both have a `try_` twin that reports. The infallible forms save a `?` and cost an extra state in the engine
-(`Masks::Unavailable`, checked in `next_mask`, `check_can_send` and `Connection::client`). Move: remove
-`ClientHandshake::new`, its `Default` and `Connection::client`, give the short names to the fallible forms, and
-drop `Masks::Unavailable`. Enforced by: their absence.
-
-## BUG-051 - The budget audit does not see the drivers in `src/dial.rs`
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`tests/budget_audit.rs` requires a `// budget:` note at each place that grows the heap, "over `src/`, up to
-each file's test module". It stops at the first line that starts with `#[cfg(test)]`. In `src/dial.rs` that is
-the helper `Says`, which stands above `pub(crate) mod blocking` and `pub(crate) mod tokio`. So the blocking and
-the Tokio stream, both production code, are not scanned at all. The sites there have their notes today, and
-nothing holds them to it.
-
-A second hole: `starts_fn` knows `pub`, `const` and `unsafe` before `fn`, not `async`. An `async fn` without a
-note inherits the guard of the function above it. Move: stop only at `#[cfg(test)]` followed by `mod`, skip the
-single item otherwise, and add `async `. Moving `Says` into the test module does for the first today. Enforced by: a check in
-the audit that it reached the last production item of every file, for instance by requiring that a
-`#[cfg(test)]` which ends the scan is followed by `mod tests`.
 
 ## BUG-053 - Out of memory is a refusal in one WebSocket buffer and an abort in the others
 
@@ -713,19 +655,6 @@ Enforce: by the type of the queue. `Session::close_abandoned` would then be call
 transient handles only. A test beside `a_dropped_file_is_closed_before_the_next_operation`,
 whose file is opened for reading.
 
-## BUG-063 - A fuzz run ends "passed" whether or not it has read its corpus
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed by reading.** The loop is `while start.elapsed() < time`, and the corpus is a queue
-consumed inside it. With slow targets (`gzip` runs each body through two encoders and a decoder, ML-DSA
-builds fixtures first) and ten seconds, a grown corpus may not be through when the time is over.
-The last line says `passed, N runs, M inputs` and not that inputs were left, and no mutation was then tried
-at all. The local corpus of `gzip` is already the largest of the six.
-
-Fix: load the corpus before the clock starts, or report `K of N corpus inputs not reached`. Enforceable: a
-test of the engine with a slow target.
-
 ## BUG-064 - The Autobahn runner drops the reason of every failure
 
 *From `tooling`; paths relative to the repository.*
@@ -744,31 +673,17 @@ Beside it in `all.py`:
 Fix: print the captured output whole when a run fails; catch the timeout and say which run and what the peer returned.
 Enforceable: no, short of a test of the harness against a fake peer.
 
-## BUG-065 - An instrument that shares its result channel with its child
+## BUG-068 - A test of failed uploads over HTTP/2 fails now and then
 
-*From `tooling`; paths relative to the repository.*
+*Seen once in a full gate on 2026-12-25, not reproduced; paths relative to `crates/straumr-server/`.*
 
-The result block is `key=value` lines on stderr, and `Peer::start` gives the loopback peer the same
-stderr. The accept loop of the HTTP/2 peer (`peer.rs`, `h2`) answers a failed `accept` with a `note:` and
-tries again at once. Out of file descriptors, that is an endless loop at full speed, printing. The bench
-`http-idle` allows 4096 connections, and the usual soft limit is 1024 descriptors: the client's openers then
-wait up to `SETUP_TIMEOUT` (two minutes) for connections that are never served, while
-the peer floods the spool. Predicted, not run.
+`a_failed_upload_is_told_if_its_handler_does_not_come_back` in `tests/http2.rs` failed once in the case
+`(Tokio, false) Panics http2=true late=true`, with an event `(Response, Transport)` that it does not expect. The next
+run passed with nothing changed for it.
 
-Fix: the peer ends on an accept error, since the run is over anyway. `straumr-server` has a retry pause
-(`ACCEPT_RETRY`) for the case where it is not. Also check `RLIMIT_NOFILE` or
-say in the param's help what the number needs. Enforceable: no.
+A guess, not checked: the client is dropped while the server still writes its reply to the request that panicked, so
+the reply fails as well and is reported. Whether that is older than the fourth hygiene wave, which changed the HTTP/2
+engine in `straumr-http-core`, is not known either.
 
-Two checks of that peer (`debug_assert_eq!` on the response plan in `serve` and `answer_h2`), and
-the one on the shape of a report key in `Report::put`, are never compiled in: every bench
-builds with `profile = "release"`. Make them real checks.
-
-## BUG-067 - The answer to our own key update can end a connection at the edge of the quiet budget
-
-*Read from the code, not run; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`conn/record13.rs` charges every completed handshake message to the quiet budget and refunds a `KeyUpdate` that
-answers a request of ours. The charge comes first. If exactly the permitted number of quiet messages went before
-it, the answer fails as `PeerFlood`, though `HANDSHAKE.md` and the changelog say that it never counts.
-
-Fix: recognise the answer before it is charged. Enforceable: a test with a full budget and then an answer.
+Move: find out which it is. If the event is right, the test has to allow for it or keep its client until the reply
+has been read. If it is not, the server reports a failure of the client's as its own.

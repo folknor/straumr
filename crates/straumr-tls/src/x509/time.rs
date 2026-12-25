@@ -326,7 +326,15 @@ impl Validity {
 /// RFC 5280 §4.1.2.5 binds each format to its tag, so a mismatched pair -
 /// e.g. a 13-byte body under the GeneralizedTime tag - is rejected up front.
 pub(super) fn read_time(reader: &mut Reader) -> Result<Time, Error> {
-    let (t, value) = reader.read_any()?;
+    let tag = reader.peek_tag().ok_or(Error::Malformed)?;
+    read_time_as(reader, tag)
+}
+
+pub(super) fn read_time_as(reader: &mut Reader, t: u8) -> Result<Time, Error> {
+    let (actual, value) = reader.read_any()?;
+    if actual != t {
+        return Err(Error::Malformed);
+    }
     let expected_len = match t {
         tag::UTC_TIME => 13,
         tag::GENERALIZED_TIME => 15,
@@ -561,6 +569,7 @@ mod tests {
         // RFC 5280 §4.1.2.5 binds the body format to the tag. The correct
         // pairings parse...
         let ok_utc = encode_string(tag::UTC_TIME, "240101000000Z");
+        assert!(read_time_as(&mut Reader::new(&ok_utc), tag::GENERALIZED_TIME).is_err());
         let t = read_time(&mut Reader::new(&ok_utc)).unwrap();
         assert_eq!(t.to_unix_checked(), Some(1_704_067_200)); // 2024-01-01
         let ok_gen = encode_string(tag::GENERALIZED_TIME, "20240101000000Z");
