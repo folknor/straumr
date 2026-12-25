@@ -3805,3 +3805,84 @@ fn a_field_block_may_be_as_large_as_its_limits() {
         })
     );
 }
+
+#[test]
+fn a_single_released_byte_keeps_either_window_moving() {
+    for (config, stream) in [
+        (Config::new().connection_window(65_535), 0),
+        (Config::new().stream_window(65_535), 1),
+    ] {
+        for early in [false, true] {
+            let (mut conn, mut reader) = open(config);
+            let mut c = Client::bare();
+            c.post(1, &[]);
+            for _ in 0..3 {
+                c.data(1, &[0; 16_384], false);
+            }
+            run(&mut conn, &c.take());
+            if early {
+                conn.release(sid(1), 1);
+            }
+            assert!(reader.read(&mut conn).is_empty());
+            run(&mut conn, &c.data(1, &[0; 16_383], false).take());
+            if !early {
+                conn.release(sid(1), 1);
+            }
+            let update = [Out::Window { stream, inc: 1 }];
+            assert_eq!(reader.read(&mut conn), update);
+            run(&mut conn, &c.data(1, b"x", false).take());
+            conn.release(sid(1), 1);
+            assert_eq!(reader.read(&mut conn), update);
+        }
+    }
+}
+
+#[test]
+fn response_ends_retire_in_wire_order_even_when_requests_finish_in_reverse() {
+    for already_sent in [false, true] {
+        let (mut conn, _) = open(Config::new());
+        let mut c = Client::bare();
+        run(&mut conn, &c.post(1, &[]).get(3, "/").take());
+        let end = |conn: &mut ServerConn, id| {
+            assert_eq!(
+                conn.send_headers(sid(id), crate::status::NO_CONTENT, &[], true),
+                Ok(ResponsePlan::Ended)
+            );
+        };
+        end(&mut conn, 1);
+        let first = conn.output().len();
+        end(&mut conn, 3);
+        conn.consume_output(first - usize::from(!already_sent));
+        run(&mut conn, &c.data(1, b"", true).take());
+        assert_eq!(conn.closing.contains(1), !already_sent);
+        if !already_sent {
+            conn.consume_output(1);
+        }
+        assert!(!conn.closing.contains(1));
+        assert!(conn.closing.contains(3));
+        conn.consume_output(usize::MAX);
+        assert_eq!(conn.closing.len(), 0);
+    }
+}
+
+#[test]
+fn a_peer_reset_retires_both_claims_on_a_local_reset() {
+    for sent in [false, true] {
+        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        run(&mut conn, &Client::bare().post(1, &[]).take());
+        conn.reset(sid(1), ErrorCode::CANCEL);
+        let boundary = conn.output().len();
+        conn.consume_output(boundary - usize::from(!sent));
+        assert!(conn.recently_reset(1));
+        assert_eq!(conn.closing.contains(1), !sent);
+        assert!(run(&mut conn, &rst(1)).is_empty());
+        assert!(!conn.recently_reset(1));
+        assert_eq!(conn.closing.len(), 0);
+        assert_eq!(conn.unread_answers.len(), usize::from(!sent));
+        conn.consume_output(1);
+        assert!(conn.unread_answers.is_empty());
+
+        let end = [Ev::Error(ConnErrorKind::ControlFlood)];
+        assert_eq!(run(&mut conn, &rst(1)), end);
+    }
+}

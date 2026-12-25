@@ -2261,7 +2261,7 @@ fn answers_to_cancelled_requests_are_no_flood() {
         }));
         assert_eq!(error_of(&mut c, &wire), None);
     }
-    assert!(c.recent_resets.is_empty());
+    assert_eq!(c.recent_resets.len(), 0);
 }
 
 #[test]
@@ -2390,4 +2390,29 @@ fn a_client_that_ends_sends_nothing_that_had_not_begun() {
             assert_eq!(kept, Some(&goaway[..]), "after {written}");
         }
     }
+}
+
+#[test]
+fn eviction_follows_reset_order_and_keeps_the_highest_forgotten_id() {
+    let mut c = client(Config::new().control_budget(0, 0));
+    for _ in 0..300 {
+        c.send_request(&get("/"), true).unwrap();
+    }
+    for id in (1..600).rev().step_by(2) {
+        c.reset(sid(id), ErrorCode::CANCEL);
+    }
+    c.consume_output(usize::MAX);
+    c.shrink_idle_above(0);
+    for _ in 0..302 {
+        let stream = c.send_request(&get("/"), true).unwrap();
+        c.reset(stream, ErrorCode::CANCEL);
+    }
+    assert_eq!(c.recent_resets.len(), 600);
+    assert_eq!(c.forgotten, 599);
+    assert!(!c.recently_reset(599));
+    assert!(!c.recently_reset(597));
+    assert!(c.recently_reset(595));
+    // A remembered stream below the watermark still has its own allowance.
+    assert_eq!(error_of(&mut c, &data(595, true)), None);
+    assert!(c.recent_resets.get_mut(595).unwrap().ended);
 }

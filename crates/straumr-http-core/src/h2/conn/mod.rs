@@ -81,6 +81,7 @@ use sealed::Step;
 pub use server::ResponsePlan;
 mod error;
 mod fields;
+mod ordered;
 mod outgoing;
 mod priority;
 mod response;
@@ -95,6 +96,7 @@ pub use error::{
 };
 use fields::ResponseFraming;
 pub use fields::{Scheme, StatusField};
+use ordered::Ordered;
 use outgoing::Section;
 pub use priority::PriorityParams;
 
@@ -221,7 +223,9 @@ impl Config {
     /// `SETTINGS_INITIAL_WINDOW_SIZE` (default 256 KiB, at least 65,535 and
     /// at most 2^31 - 1): how much of a request body the peer may send
     /// before the application [releases](ServerConn::release) it. Memory:
-    /// what the application buffers, up to this per stream.
+    /// what the application buffers, up to this per stream. With the
+    /// [adaptive window](Self::adaptive_window) this is the starting size.
+    /// A qualifying sample can raise it for existing and future streams.
     #[must_use]
     pub const fn stream_window(mut self, n: u32) -> Self {
         self.stream_window = clamp(n, frame::INITIAL_WINDOW_SIZE, MAX_WINDOW);
@@ -230,7 +234,8 @@ impl Config {
 
     /// The connection window (default 1 MiB, at least 65,535): the request
     /// body bytes, all streams together, the peer may send before they are
-    /// released.
+    /// released. With the [adaptive window](Self::adaptive_window) this
+    /// is the starting size.
     #[must_use]
     pub const fn connection_window(mut self, n: u32) -> Self {
         self.connection_window = clamp(n, frame::INITIAL_WINDOW_SIZE, MAX_WINDOW);
@@ -652,7 +657,10 @@ fn documented_config_defaults() {
 /// Whether a `WINDOW_UPDATE` for `unreleased` bytes goes out: once they are half
 /// the window, or as much as the peer has `left`. The application can hold on to
 /// more than the other half, and the peer, once it has nothing left, sends
-/// nothing that would lead to an update later.
+/// nothing that would lead to an update later. Even one byte may be the
+/// only release before the reader waits for more data. A minimum increment
+/// would strand it. Exempting an empty window still gives one update per
+/// small read when the peer spends each grant before the next read.
 fn credit_is_due(unreleased: u32, window: u32, left: i64) -> bool {
     unreleased > 0 && (unreleased >= window / 2 || i64::from(unreleased) >= left)
 }
@@ -1049,14 +1057,6 @@ impl Late {
     }
 }
 
-/// A stream that is over for this side, while the peer has yet to read so.
-#[derive(Debug)]
-struct Closing {
-    id: u32,
-    /// Where in all the bytes ever written the frame that says it ends.
-    at: u64,
-}
-
 impl<S> Stream<S> {
     /// Up to `n` bytes that were handed out and are done with: how many of them
     /// were parked, and how many the connection has yet to get back.
@@ -1226,8 +1226,11 @@ pub struct Connection<R: Role> {
     slots: Vec<FieldSpan>,
     limits: Limits,
     streams: BTreeMap<u32, Stream<R::StreamState>>,
-    recent_resets: VecDeque<Late>,
-    /// How many of them are kept.
+    recent_resets: Ordered<Late>,
+    /// Each stream can be reset here only once, so even the last stream ID
+    /// cannot exhaust this sequence.
+    reset_order: u64,
+    /// Maximum number of recent resets to remember.
     late_cap: usize,
     /// The highest stream that had to make room for another one there.
     forgotten: u32,
@@ -1237,7 +1240,7 @@ pub struct Connection<R: Role> {
     /// The field blocks received whole, whatever became of them.
     field_blocks: u64,
     /// Server: these streams still count towards the cap.
-    closing: Vec<Closing>,
+    closing: Ordered<()>,
     last_peer_stream: u32,
     peer: SettingValues,
     settings_unacked: u32,
@@ -1368,14 +1371,15 @@ impl<R: Role> Connection<R> {
                 .request_limits
                 .with_max_body(crate::BodyLimit(u64::MAX)),
             streams: BTreeMap::new(),
-            recent_resets: VecDeque::new(),
+            recent_resets: Ordered::new(),
+            reset_order: 0,
             late_cap: (config.max_concurrent_streams as usize)
                 .saturating_mul(2)
                 .max(256),
             forgotten: 0,
             excluded_window: 0,
             field_blocks: 0,
-            closing: Vec::new(),
+            closing: Ordered::new(),
             last_peer_stream: 0,
             peer: SettingValues::default(),
             settings_unacked: 0,
@@ -1533,7 +1537,9 @@ impl<R: Role> Connection<R> {
         {
             let _ = self.unread_answers.pop_first();
         }
-        self.closing.retain(|c| c.at > consumed);
+        // A response can end before its request does, so streams can enter
+        // this index in a different order from their ends in the output.
+        while self.closing.pop_through(consumed).is_some() {}
     }
 
     /// Where the frame at `at` in the output ends, with the rest of its field
@@ -1605,6 +1611,8 @@ impl<R: Role> Connection<R> {
         if section > retained_bytes {
             self.list = HeaderList::new(section);
         }
+        self.recent_resets.shrink_idle();
+        self.closing.shrink_idle();
         self.decoder.shrink_idle_above(retained_bytes);
         for buffer in [
             &mut self.input,
@@ -1940,13 +1948,18 @@ impl<R: Role> Connection<R> {
         // A client has as many streams as the server allows, which can be more
         // than its own cap, and can give them all up at once.
         let open = self.streams.len().saturating_add(1);
+        // Keep the high-water limit even across idle shrink. Quiet output
+        // says nothing about frames in flight. Earlier eviction would charge
+        // their control budget or make a server reject them. The limit itself
+        // reserves no space and peer resets free records in both indexes.
         self.late_cap = self.late_cap.max(open.saturating_mul(2));
         if self.recent_resets.len() >= self.late_cap
-            && let Some(late) = self.recent_resets.pop_front()
+            && let Some(id) = self.recent_resets.pop_through(u64::MAX)
         {
-            self.forgotten = self.forgotten.max(late.id);
+            self.forgotten = self.forgotten.max(id);
         }
-        self.recent_resets.push_back(late);
+        self.reset_order += 1;
+        self.recent_resets.insert(late.id, self.reset_order, late);
     }
 
     /// Client: whether this side may have reset stream `id`, which is closed,
@@ -1957,7 +1970,7 @@ impl<R: Role> Connection<R> {
     }
 
     fn recently_reset(&self, id: u32) -> bool {
-        self.recent_resets.iter().any(|late| late.id == id)
+        self.recent_resets.contains(id)
     }
 
     /// `DATA` on a stream that is not open. What the peer sent before it read
@@ -1972,7 +1985,7 @@ impl<R: Role> Connection<R> {
             return self.ledger.control();
         }
         let id = stream.value();
-        if let Some(late) = self.recent_resets.iter_mut().find(|late| late.id == id) {
+        if let Some(late) = self.recent_resets.get_mut(id) {
             if late.ended || flow > late.window || (flow == 0 && !end) {
                 return self.ledger.control();
             }
@@ -2000,7 +2013,7 @@ impl<R: Role> Connection<R> {
     /// A field section on a stream that this side gave up.
     fn late_section(&mut self, stream: StreamId, end: bool) -> Result<Paid, Fail> {
         let id = stream.value();
-        if let Some(late) = self.recent_resets.iter_mut().find(|late| late.id == id)
+        if let Some(late) = self.recent_resets.get_mut(id)
             && !late.ended
             && late.sections > 0
         {
@@ -2014,14 +2027,12 @@ impl<R: Role> Connection<R> {
     /// `RST_STREAM` on a stream that is not open. The peer sends one at most.
     fn late_reset(&mut self, stream: StreamId) -> Result<Paid, Fail> {
         let id = stream.value();
-        let late = self.recent_resets.iter().position(|late| late.id == id);
-        let late = late.and_then(|at| self.recent_resets.remove(at));
-        if let Some(at) = self.closing.iter().position(|c| c.id == id) {
+        let late = self.recent_resets.remove(id);
+        if let Some(at) = self.closing.remove(id) {
             // The peer gave the stream up without reading its end, which frees
             // the slot. The response still waits in the output, so from here on
             // it counts as an answer, or this would be the way to pile them up.
-            let closing = self.closing.swap_remove(at);
-            self.count_answer(closing.at)?;
+            self.count_answer(at)?;
         } else if late.is_none() {
             return self.ledger.control();
         }
@@ -2609,10 +2620,7 @@ impl<R: Role> Connection<R> {
     /// this side counts it too.
     fn hold_slot(&mut self, stream: StreamId, at: u64) {
         if !R::CLIENT && at > self.consumed {
-            self.closing.push(Closing {
-                id: stream.value(),
-                at,
-            });
+            self.closing.insert(stream.value(), at, ());
         }
     }
 
