@@ -218,6 +218,15 @@ pub fn millis(d: Duration) -> String {
 /// only: CPU time and context switches over the window come from the
 /// sidecar's window phase, not from the instrument.
 pub fn threads_named(name: &str) -> Result<u64, Failure> {
+    count_threads(|comm| comm == name)
+}
+
+// Linux truncates the numeric suffix of long thread names.
+pub fn threads_with_prefix(prefix: &str) -> Result<u64, Failure> {
+    count_threads(|comm| comm.starts_with(prefix))
+}
+
+fn count_threads(matches: impl Fn(&str) -> bool) -> Result<u64, Failure> {
     let mut count = 0;
     let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?;
     for task in tasks {
@@ -225,7 +234,7 @@ pub fn threads_named(name: &str) -> Result<u64, Failure> {
         let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
             continue; // the thread ended while we looked
         };
-        if comm.trim_end() == name {
+        if matches(comm.trim_end()) {
             count += 1;
         }
     }

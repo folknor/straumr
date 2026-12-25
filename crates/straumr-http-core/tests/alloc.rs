@@ -9,113 +9,15 @@
 //! measurement is running. The counters are per thread, so
 //! allocations made by the test harness on other threads are not counted.
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
-
 use straumr_http_core::{
     BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, FieldSpan, HttpDate, Limits,
     Method, OutgoingBody, Parsed, PeerError, Request, Response, ResponseHeadRef, ServerConn,
     ServerEvent, parse_request_head, parse_response_head,
 };
-
-struct Counting;
-
-/// Per-thread counters: tests run in parallel threads, and each measures
-/// only its own allocations.
-struct Counters {
-    measuring: Cell<bool>,
-    allocations: Cell<usize>,
-    live: Cell<usize>,
-    peak: Cell<usize>,
-}
-
-thread_local! {
-    static COUNTERS: Counters = const {
-        Counters {
-            measuring: Cell::new(false),
-            allocations: Cell::new(0),
-            live: Cell::new(0),
-            peak: Cell::new(0),
-        }
-    };
-}
-
-/// Records an allocation (or growth) of `grown` bytes and a release of
-/// `shrunk` bytes, if this thread is measuring.
-fn record(new_allocation: bool, grown: usize, shrunk: usize) {
-    let _try_with_result = COUNTERS.try_with(|c| {
-        if !c.measuring.get() {
-            return;
-        }
-        if new_allocation {
-            c.allocations.set(c.allocations.get() + 1);
-        }
-        // Frees of memory allocated before the measurement started are not
-        // counted against it, so saturate rather than wrap.
-        let live = (c.live.get() + grown).saturating_sub(shrunk);
-        c.live.set(live);
-        c.peak.set(c.peak.get().max(live));
-    });
-}
-
-// SAFETY: every method forwards to `System` with the caller's arguments
-// unchanged; the counters have no effect on the memory returned.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(true, layout.size(), 0);
-        // SAFETY: forwarded unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(true, layout.size(), 0);
-        // SAFETY: forwarded unchanged.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        record(false, 0, layout.size());
-        // SAFETY: forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record(true, new_size, layout.size());
-        // SAFETY: forwarded unchanged.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+use straumr_test_support::{Counting, Measured, measure};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
-
-/// What one measurement saw.
-#[derive(Debug)]
-struct Measured {
-    allocations: usize,
-    peak_bytes: usize,
-}
-
-/// Runs `f` with counting switched on for this thread.
-fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
-    COUNTERS.with(|c| {
-        c.allocations.set(0);
-        c.live.set(0);
-        c.peak.set(0);
-        c.measuring.set(true);
-    });
-    let value = f();
-    let measured = COUNTERS.with(|c| {
-        c.measuring.set(false);
-        Measured {
-            allocations: c.allocations.get(),
-            peak_bytes: c.peak.get(),
-        }
-    });
-    (value, measured)
-}
 
 #[test]
 fn test_counter_sees_allocations_so_zero_is_not_vacuous() {

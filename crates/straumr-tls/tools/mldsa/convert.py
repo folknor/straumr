@@ -1,6 +1,6 @@
 """Rebuild the vector files from the pinned upstream inputs named in NOTICE.
 
-Run with the rscrypto testdata/mldsa directory as argument. The test harness
+Pass ACVP-Server and Wycheproof checkouts, in that order. The test harness
 reads records of eight header bytes and nine u32 indices into a byte dictionary.
 The dictionary avoids duplicating public keys and nearly identical test groups.
 """
@@ -10,14 +10,16 @@ from pathlib import Path
 import struct
 import sys
 
-root = Path(sys.argv[1])
-out = Path(__file__).parent
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vectors import DATA, checkout, finish, arguments
+
+out = DATA / "mldsa"
 pins = dict(line.split()[::-1] for line in (out / "sources.sha256").read_text().splitlines())
 
 
-def groups(name):
-    data = (root / name).read_bytes()
-    assert hashlib.sha256(data).hexdigest() == pins[name]
+def groups(name, data):
+    if hashlib.sha256(data).hexdigest() != pins[name]:
+        sys.exit(f"{name}: SHA-256 differs from sources.sha256")
     return json.loads(data)["testGroups"]
 
 
@@ -50,23 +52,29 @@ def record(level, op, group, t, result, sk="", pk="", der=""):
     return header, [bytes.fromhex(f) for f in fields] + [ctx, msg, bytes.fromhex(t.get("seed", ""))]
 
 
-def cases():
+def cases(acvp, wycheproof):
     for op, name in enumerate(["keyGen", "sigGen", "sigVer"]):
-        src = groups(f"acvp/{name}-prompt.json")
-        dst = groups(f"acvp/{name}-expectedResults.json")
+        directory = f"gen-val/json-files/ML-DSA-{name}-FIPS204"
+        src = groups(f"acvp/{name}-prompt.json", acvp(f"{directory}/prompt.json"))
+        dst = groups(f"acvp/{name}-expectedResults.json", acvp(f"{directory}/expectedResults.json"))
         for g, answer in zip(src, dst, strict=True):
-            assert g["tgId"] == answer["tgId"]
+            if g["tgId"] != answer["tgId"]:
+                sys.exit(f"{name}: mismatched group IDs")
             level = int(g["parameterSet"][-2:])
             for t, expected in zip(g["tests"], answer["tests"], strict=True):
-                assert t["tcId"] == expected["tcId"]
+                if t["tcId"] != expected["tcId"]:
+                    sys.exit(f"{name}: mismatched case IDs in group {g['tgId']}")
                 t = t | expected
                 yield record(level, op, g["tgId"], t, int(not t.get("testPassed", True)),
                              t.get("sk", ""), t.get("pk", ""))
     for level in [44, 65, 87]:
         for op, name in enumerate(["sign_seed", "sign_noseed", "verify"], 3):
-            for i, g in enumerate(groups(f"wycheproof/mldsa_{level}_{name}_test.json"), 1):
+            file = f"mldsa_{level}_{name}_test.json"
+            data = wycheproof(f"testvectors_v1/{file}")
+            for i, g in enumerate(groups(f"wycheproof/{file}", data), 1):
                 for t in g["tests"]:
-                    assert t["result"] in ("valid", "invalid")
+                    if t["result"] not in ("valid", "invalid"):
+                        sys.exit(f"{file}: unexpected result in case {t['tcId']}")
                     result = 0
                     if t["result"] == "invalid":
                         flags = t["flags"]
@@ -83,26 +91,34 @@ def cases():
                                  g.get("privateKeyPkcs8", g.get("publicKeyDer", "")))
 
 
-def write(name, rows):
+def encode(rows):
     blobs = {}
     records = bytearray()
     for header, fields in rows:
         indices = [blobs.setdefault(b, len(blobs)) for b in fields]
         records.extend(struct.pack("<4B2H9I", *header, *indices))
-    with (out / name).open("wb") as f:
-        f.write(struct.pack("<I", len(blobs)))
-        for b in blobs:
-            f.write(struct.pack("<I", len(b)))
-            f.write(b)
-        f.write(records)
+    result = bytearray(struct.pack("<I", len(blobs)))
+    for blob in blobs:
+        result.extend(struct.pack("<I", len(blob)))
+        result.extend(blob)
+    result.extend(records)
+    return result
 
 
-rows = list(cases())
-write("full.bin", rows)
-# One short case per set/operation/result, including malformed inputs.
-short = {}
-for row in sorted(rows, key=lambda r: sum(map(len, r[1]))):
-    (level, op, mode, result, _, _), _ = row
-    if mode == 0:
-        short.setdefault((level, op, result), row)
-write("sample.bin", short.values())
+def main():
+    args = arguments("acvp", "wycheproof")
+    rows = list(cases(checkout(args.acvp, "ACVP-Server"), checkout(args.wycheproof, "wycheproof")))
+    # One short case per set/operation/result, including malformed inputs.
+    short = {}
+    for row in sorted(rows, key=lambda r: sum(map(len, r[1]))):
+        (level, op, mode, result, _, _), _ = row
+        if mode == 0:
+            short.setdefault((level, op, result), row)
+    finish(out, {"full.bin": encode(rows), "sample.bin": encode(short.values())}, args.check)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, ValueError, OSError) as error:
+        sys.exit(f"ML-DSA conversion failed: {error}")

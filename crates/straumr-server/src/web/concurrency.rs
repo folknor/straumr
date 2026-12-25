@@ -121,7 +121,7 @@ impl Shared {
                     line.kept = false;
                     return;
                 };
-                let left = first.end.left(now).min(MAX_WAIT);
+                let left = first.end.step(now).unwrap_or(MAX_WAIT);
                 let woken = self.empty.wait_timeout(line, left);
                 line = woken.unwrap_or_else(PoisonError::into_inner).0;
             }

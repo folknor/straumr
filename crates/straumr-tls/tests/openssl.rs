@@ -45,7 +45,7 @@ fn accept_addr(peer: &mut Peer) -> std::net::SocketAddr {
     }
 }
 fn bound(s: TcpStream) -> Socket {
-    Socket::new(s, Duration::from_secs(4))
+    Socket::new(s, straumr_test_support::patience())
 }
 
 fn exchange(code: u16, suite: &str, group: &str, kind: &str, scheme: &str) {
@@ -411,7 +411,8 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 break bound(s);
             }
             assert!(
-                peer.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(4)
+                peer.0.try_wait().unwrap().is_none()
+                    && start.elapsed() < straumr_test_support::patience()
             );
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -806,7 +807,7 @@ fn offered_extensions(socket: &Socket) -> Vec<u16> {
                 break &wire[..len];
             }
         }
-        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(start.elapsed() < straumr_test_support::patience());
         std::thread::sleep(Duration::from_millis(5));
     };
     // Record and handshake headers, version, random.
@@ -839,7 +840,10 @@ fn wait_for_early_data(socket: &Socket) {
             let len = usize::from(u16::from_be_bytes([*hi, *lo]));
             rest = body.get(len..).unwrap_or(&[]);
         }
-        assert!(start.elapsed() < Duration::from_secs(4), "no early data");
+        assert!(
+            start.elapsed() < straumr_test_support::patience(),
+            "no early data"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }

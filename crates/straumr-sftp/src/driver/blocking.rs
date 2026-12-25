@@ -23,7 +23,6 @@ use std::process::{Child, Command};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use straumr_time::Deadline;
@@ -42,6 +41,12 @@ use crate::transport::{Blocking, StepError, Transport, checked_read, checked_wri
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
+
+// Names of a `NamedThread`. The sftp-idle bench counts the threads for stderr.
+const READ_THREAD: &str = "read";
+const WRITE_THREAD: &str = "write";
+const PROCESS_THREAD: &str = "stderr";
+const INTERRUPT_THREAD: &str = "intr";
 
 /// What the threads and the caller share. No I/O happens under the lock.
 #[derive(Default)]
@@ -475,8 +480,8 @@ impl Pipes {
     ) -> Result<(SyncSender<R>, SyncSender<W>)> {
         let (reader, writer) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
         Ok((
-            worker("sftp-read", move |read: R| reader.read_loop(read))?,
-            worker("sftp-write", move |write: W| writer.write_loop(write))?,
+            worker(READ_THREAD, move |read: R| reader.read_loop(read))?,
+            worker(WRITE_THREAD, move |write: W| writer.write_loop(write))?,
         ))
     }
 
@@ -485,7 +490,7 @@ impl Pipes {
         let mut collector = Some((Arc::clone(&self.shared), Arc::clone(tail)));
         // Room for all it is ever given, so nobody waits to give it.
         let (keeper, chores) = mpsc::sync_channel(2);
-        spawn("sftp-process", move || {
+        spawn(PROCESS_THREAD, move || {
             for chore in chores {
                 // Whatever comes first, no process that cannot be killed keeps
                 // the session's buffers.
@@ -798,16 +803,11 @@ fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()>
         drop(body);
         Err(io::ErrorKind::WouldBlock.into())
     } else {
-        thread::Builder::new().name(name.to_owned()).spawn(body)
+        straumr_diagnostics::NamedThread::new(name).spawn(body)
     };
-    started.map(drop).map_err(|error| {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpWorkerStartFailed {
-            kind: error.kind()
-        });
-        Error::WorkerSpawn {
-            name,
-            source: error.into(),
-        }
+    started.map(drop).map_err(|error| Error::WorkerSpawn {
+        name,
+        source: error.into(),
     })
 }
 
@@ -1030,7 +1030,7 @@ impl Sftp {
         let (timer, deadline) = begin(&options);
         let mut pipes = Pipes::new(timer);
         if let Some(interrupt) = interrupt {
-            pipes.interrupt = Some(worker("sftp-interrupt", move |()| interrupt())?);
+            pipes.interrupt = Some(worker(INTERRUPT_THREAD, move |()| interrupt())?);
         }
         let (reader, writer) = pipes.start_io().inspect_err(|_| {
             // Before `read` and `write` go: dropping them can wait for the
@@ -1158,14 +1158,7 @@ mod faults {
 /// it cannot hang the others.
 #[cfg(test)]
 fn watched(test: impl FnOnce() + Send + 'static) {
-    let (done, wait) = mpsc::channel();
-    let thread = thread::spawn(move || {
-        test();
-        done.send(()).unwrap();
-    });
-    let waited = wait.recv_timeout(Duration::from_secs(20));
-    assert_ne!(waited, Err(mpsc::RecvTimeoutError::Timeout), "it hangs");
-    thread.join().unwrap();
+    straumr_test_support::watched(straumr_test_support::patience(), test);
 }
 
 #[cfg(test)]
@@ -1260,7 +1253,7 @@ mod thread_tests {
 
     #[test]
     fn the_interrupt_is_called_however_few_threads_there_are_left() {
-        for refused in ["sftp-read", "sftp-write"] {
+        for refused in [READ_THREAD, WRITE_THREAD] {
             watched(move || {
                 faults::refuse(refused);
                 let ends = ends();
@@ -1272,7 +1265,7 @@ mod thread_tests {
                 ends.called.recv().unwrap();
                 assert!(ends.called.recv().is_err(), "called once");
                 assert!(ends.blocked.recv().is_err(), "never used");
-                assert_eq!(faults::asked()[0], "sftp-interrupt");
+                assert_eq!(faults::asked()[0], INTERRUPT_THREAD);
             });
         }
         // Both threads are blocked when the session ends.
@@ -1282,7 +1275,7 @@ mod thread_tests {
             let sftp = Sftp::from_io(ends.read, ends.write, Some(ends.interrupt), options).unwrap();
             assert_eq!(
                 faults::asked(),
-                ["sftp-interrupt", "sftp-read", "sftp-write"]
+                [INTERRUPT_THREAD, READ_THREAD, WRITE_THREAD]
             );
             ends.blocked.recv().unwrap();
             ends.blocked.recv().unwrap();
@@ -1297,16 +1290,16 @@ mod thread_tests {
     #[test]
     fn nothing_is_used_if_the_interrupt_has_no_thread() {
         watched(|| {
-            faults::refuse("sftp-interrupt");
+            faults::refuse(INTERRUPT_THREAD);
             let (sender, called) = mpsc::channel::<()>();
             let interrupt = Box::new(move || sender.send(()).unwrap());
             let result = Sftp::from_io(io::empty(), io::sink(), Some(interrupt), short());
             assert!(
-                matches!(&result, Err(Error::WorkerSpawn { name, .. }) if *name == "sftp-interrupt"),
+                matches!(&result, Err(Error::WorkerSpawn { name, .. }) if *name == INTERRUPT_THREAD),
                 "{result:?}"
             );
             assert!(called.recv().is_err(), "dropped and not called");
-            assert_eq!(faults::asked(), ["sftp-interrupt"]);
+            assert_eq!(faults::asked(), [INTERRUPT_THREAD]);
         });
     }
 
@@ -1350,6 +1343,7 @@ mod thread_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::thread;
 
     /// Without the thread for it the process is not even started, and with it
     /// one that ends late is reaped, whatever the system refuses by then.
@@ -1360,7 +1354,7 @@ mod tests {
 
     fn reaped_without_another_thread() {
         let scratch = straumr_test_support::Scratch::new("sftp-reap");
-        for name in ["sftp-process", "sftp-read", "sftp-write"] {
+        for name in [PROCESS_THREAD, READ_THREAD, WRITE_THREAD] {
             faults::refuse(name);
             // This program is missing, which nobody finds out.
             let result =
@@ -1402,11 +1396,9 @@ mod tests {
             assert!(pipes.stop().is_none());
             assert_eq!(faults::asked(), [""; 0]);
             // A process that has ended can still be asked for until it is reaped.
-            let started = Instant::now();
-            while rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH) {
-                assert!(started.elapsed() < Duration::from_secs(10), "not reaped");
-                thread::sleep(Duration::from_millis(5));
-            }
+            straumr_test_support::eventually("the process to be reaped", || {
+                rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+            });
         }
     }
 

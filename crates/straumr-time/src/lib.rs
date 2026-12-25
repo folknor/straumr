@@ -10,11 +10,14 @@ mod socket;
 #[cfg(feature = "socket")]
 #[doc(hidden)]
 pub mod sockets;
+#[cfg(feature = "tcp")]
+#[doc(hidden)]
+pub mod tcp;
 mod waits;
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
 pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep};
-pub use over::{ended_by, over, poll_stream};
+pub use over::{ended_by, lasting, over, poll_stream};
 #[cfg(feature = "socket")]
 pub use socket::{Socket, TimedSocket};
 pub use waits::{Exchanged, Step, Waits, Watch, exchange, without_waiting};
@@ -38,6 +41,36 @@ pub const fn limit(timeout: Duration) -> Option<Duration> {
         None
     } else {
         Some(timeout)
+    }
+}
+
+/// One bounded wait, including when an indefinite wait needs periodic polling.
+#[must_use]
+pub fn wait_step(left: Duration) -> Duration {
+    left.min(MAX_WAIT)
+}
+
+/// Doubling pauses for polling, with a ceiling chosen by the caller.
+#[derive(Clone, Debug)]
+pub struct Backoff {
+    next: Duration,
+    longest: Duration,
+}
+
+impl Backoff {
+    #[must_use]
+    pub fn new(first: Duration, longest: Duration) -> Self {
+        Self {
+            next: first.min(longest),
+            longest,
+        }
+    }
+
+    #[must_use]
+    pub fn pause(&mut self) -> Duration {
+        let pause = self.next;
+        self.next = pause.saturating_mul(2).min(self.longest);
+        pause
     }
 }
 
@@ -151,6 +184,12 @@ impl Deadline {
         }
     }
 
+    /// One bounded wait, zero after expiry and None for an indefinite wait.
+    #[must_use]
+    pub fn step(self, now: Instant) -> Option<Duration> {
+        self.instant().map(|_| wait_step(self.left(now)))
+    }
+
     /// The instant to arm a timer for, at most [`MAX_WAIT`] ahead of `now`,
     /// or None if there is nothing to arm. Ask again when that instant comes
     /// before the deadline does.
@@ -189,6 +228,15 @@ fn last_instant(start: Instant, beyond: Duration) -> Instant {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pauses_saturate_even_when_doubling_overflows() {
+        let mut pauses = Backoff::new(Duration::from_secs(2), Duration::from_secs(5));
+        let steps = [pauses.pause(), pauses.pause(), pauses.pause()];
+        assert_eq!(steps.map(|d| d.as_secs()), [2, 4, 5]);
+        let mut huge = Backoff::new(Duration::MAX, Duration::MAX);
+        assert_eq!(huge.pause(), Duration::MAX);
+    }
+
     const TICK: Duration = Duration::from_nanos(1);
 
     #[test]
@@ -216,6 +264,7 @@ mod tests {
         assert!(!never.passed(now));
         assert_eq!(never.left(now), Duration::MAX);
         assert_eq!(never.share(now, 3), never);
+        assert_eq!(never.step(now), None);
         assert_eq!(never.wake(now), None);
         // What is left makes the same deadline again.
         assert_eq!(Deadline::after(now, never.left(now)), never);
@@ -245,6 +294,8 @@ mod tests {
         let near = Deadline::after(now, Duration::from_secs(1));
         assert_eq!(near.wake(now), near.instant());
         let far = Deadline::after(now, MAX_WAIT * 2);
+        assert_eq!(far.step(now), Some(MAX_WAIT));
+        assert_eq!(near.step(now + MAX_WAIT), Some(Duration::ZERO));
         assert_eq!(far.wake(now), Some(now + MAX_WAIT));
         assert_eq!(far.wake(now + MAX_WAIT), far.instant());
         // Close to the end of the clock a whole wait does not fit.

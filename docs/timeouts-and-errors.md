@@ -41,7 +41,7 @@ or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off;
 | `continue_timeout` | 1 s | Wait for `100 Continue` when `Request::expect_continue` is set before sending the request body anyway. |
 | `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). Set `ping_interval` to `None` or `Duration::MAX` to disable. |
 | `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. Set `idle_pool` to `None` to disable reuse. |
-| `tcp_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (not on `Config::clock`). `None` or `Duration::MAX` keeps the OS default. |
+| `tcp_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (not on `Config::clock`). `None` or `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
 | `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent direct address attempt. |
 
 While the body reader has buffered bytes to take, the idle limit does not
@@ -498,6 +498,9 @@ Some events say what no error does:
   under way.
 - `ProxyLoginExhausted`: a login can make no further answer for its proxy, which has not
   refused it.
+- `ThreadStartFailed`: the system refused a thread. `name` says which, without the
+  `straumr-` that the names of all threads here begin with. Whatever needed it reports its
+  own failure, or goes on without it.
 - `TlsRsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not
   released. The key is damaged in memory, or the machine miscomputed.
 - `TlsInstalledRootsSkipped`: so many files or entries of the system's trust store could

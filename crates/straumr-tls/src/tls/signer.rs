@@ -299,8 +299,7 @@ fn poll_until_ready(
     let mut now = clock();
     let deadline = straumr_time::Deadline::after(now, limit);
     loop {
-        let wake = deadline.wake(now);
-        match poll(wake.map(|wake| wake.saturating_duration_since(now))) {
+        match poll(deadline.step(now)) {
             Ok(false) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             result => return result,
@@ -418,7 +417,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::time::Instant;
 
-    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    const DAY: Duration = straumr_time::MAX_WAIT;
 
     /// What one scripted poll does after the given time.
     enum Then {

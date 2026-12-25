@@ -14,9 +14,6 @@ use std::{
 };
 use straumr_tls::{Awaited, SignerWait, TlsStream, tls::Connection};
 
-/// How long a read may take unless told otherwise.
-pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// One TLS operation can take many socket operations, and a read can write.
 /// They share two deadlines, so a trickling peer gains nothing. A read that
 /// runs out of time can go on later. A record that was not sent whole in time
@@ -113,7 +110,7 @@ impl Wire {
     /// signer's descriptor for a stop or an eviction, so there is a look for them now and
     /// then. Neither the signer nor the peer goes on once the time is up.
     fn await_signer(&self, signer: &SignerWait<'_>, buf: &mut [u8]) -> io::Result<Awaited> {
-        let mut step = self.may_wait()?.min(MAX_WAIT);
+        let mut step = straumr_time::wait_step(self.may_wait()?);
         if self.slot.is_some() {
             step = step.min(endpoint::SAMPLE);
         }
@@ -329,8 +326,8 @@ impl Stream {
             tls,
             socket,
             info,
-            read: READ_TIMEOUT,
-            write: READ_TIMEOUT,
+            read: crate::time::TAKEN_OVER_TIMEOUT,
+            write: crate::time::TAKEN_OVER_TIMEOUT,
             finished: false,
         })
     }

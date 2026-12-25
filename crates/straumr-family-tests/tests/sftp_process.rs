@@ -122,20 +122,10 @@ fn a_process_that_never_stops_writing_is_given_up_on_time() {
     assert!(started.elapsed() < Duration::from_secs(12));
 }
 
-/// Real time ends the test if a session whose clock stands still never does.
+/// Real time ends the test if a session whose clock stands still never does. That is
+/// longer than a session of these tests may take in real time.
 fn watched(test: impl FnOnce() + Send + 'static) {
-    let (done, wait) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        test();
-        done.send(()).unwrap();
-    });
-    let waited = wait.recv_timeout(Duration::from_secs(40));
-    assert_ne!(
-        waited,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
-        "it hangs"
-    );
-    thread.join().unwrap();
+    straumr_test_support::watched(straumr_test_support::patience() * 4, test);
 }
 
 /// Both drivers, with the standard error of the process in the file `log`.

@@ -16,9 +16,13 @@ all-features = true
 # `TokioClock`, the time of a Tokio runtime.
 tokio = ["dep:tokio"]
 # `TimedSocket`, a socket for blocking code whose timeouts hold.
-socket = ["dep:rustix"]
+socket = ["tcp"]
+# What a dialler and a listener share: the keepalive, and which errors mean that
+# this host has run out of something.
+tcp = ["dep:rustix", "dep:socket2"]
 
 [dependencies]
+socket2 = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true, features = ["event", "net"] }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 

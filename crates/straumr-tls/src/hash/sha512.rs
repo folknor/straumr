@@ -845,12 +845,7 @@ mod tests {
     fn test_bytes(len: usize, seed: u64) -> alloc::vec::Vec<u8> {
         let mut s = seed | 1;
         (0..len)
-            .map(|_| {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                (s >> 24) as u8
-            })
+            .map(|_| (crate::hash::test_rng::xorshift(&mut s) >> 24) as u8)
             .collect()
     }
 
@@ -980,12 +975,7 @@ mod tests {
             }),
         ];
         let mut s = 0x0123_4567_89ab_cdefu64;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
+        let mut next = || crate::hash::test_rng::xorshift(&mut s);
         for &(name, supported, kernel) in kernels {
             if !crate::cpu::report_kernel(
                 "sha512",

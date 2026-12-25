@@ -58,15 +58,21 @@ async fn check(driver: Driver) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let to = listener.local_addr().unwrap();
     let cutoff = Cutoff::after(driver.clock(), Duration::from_secs(30));
-    for keepalive in [None, Some(IDLE)] {
+    // Linux takes no more than the last.
+    let longest = Duration::from_secs(32_767);
+    for (keepalive, set) in [
+        (None, None),
+        (Some(IDLE), Some(IDLE)),
+        (Some(longest + IDLE), Some(longest)),
+    ] {
         let socket = dial(vec![to], driver, keepalive, &cutoff, &Waits::default())
             .await
             .unwrap()
             .into_std()
             .unwrap();
         let on = socket2::SockRef::from(&socket).keepalive().unwrap();
-        assert_eq!(on, keepalive.is_some());
-        if let Some(time) = keepalive {
+        assert_eq!(on, set.is_some());
+        if let Some(time) = set {
             assert_eq!(idle(&socket), time);
         }
     }

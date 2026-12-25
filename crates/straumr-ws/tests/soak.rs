@@ -23,49 +23,14 @@
 #[path = "common/masks.rs"]
 mod masks;
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use straumr_ws::{CloseCode, Connection, Event, Keepalive, Limits, Millis};
 
-struct Counting;
-
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-
-// SAFETY: forwards every call to the system allocator unchanged; the
-// counter never affects the result.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's contract is passed on unchanged.
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            let _ = CURRENT.fetch_add(layout.size(), Ordering::Relaxed);
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: as for `alloc`.
-        unsafe { System.dealloc(ptr, layout) };
-        let _ = CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: as for `alloc`.
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if !p.is_null() {
-            let _ = CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-            let _ = CURRENT.fetch_add(new_size, Ordering::Relaxed);
-        }
-        p
-    }
-}
+use straumr_test_support::Heap;
 
 #[global_allocator]
-static GLOBAL: Counting = Counting;
+static GLOBAL: Heap = Heap::new();
 
 /// xorshift64*: a small deterministic generator for the workload.
 struct Rng(u64);
@@ -159,7 +124,7 @@ fn test_soak_memory_bounded_no_growth() {
     let pairs_n = test_env::soak_pairs();
     let secs = test_env::soak_seconds();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let base = CURRENT.load(Ordering::Relaxed);
+    let base = GLOBAL.current();
     let mut pairs: Vec<Pair> = (0..pairs_n).map(|i| pair(i as u64)).collect();
     let payload = vec![b'x'; usize::try_from(MAX_MESSAGE).unwrap()];
     let started = Instant::now();
@@ -231,7 +196,7 @@ fn test_soak_memory_bounded_no_growth() {
         }
         if last_sample.elapsed() >= Duration::from_secs(1) || samples.is_empty() {
             last_sample = Instant::now();
-            let used = CURRENT.load(Ordering::Relaxed).saturating_sub(base);
+            let used = GLOBAL.current().saturating_sub(base);
             let held: usize = pairs
                 .iter()
                 .map(|p| p.client.memory_in_use() + p.server.memory_in_use())

@@ -195,19 +195,20 @@ impl ProcessFailure {
     }
 }
 
-pub(crate) struct Backoff(Duration);
+pub(crate) struct Backoff(straumr_time::Backoff);
 
 impl Default for Backoff {
     fn default() -> Self {
-        Self(REAP_BACKOFF_INITIAL)
+        Self(straumr_time::Backoff::new(
+            REAP_BACKOFF_INITIAL,
+            REAP_BACKOFF_MAX,
+        ))
     }
 }
 
 impl Backoff {
     pub(crate) fn next(&mut self) -> Duration {
-        let pause = self.0;
-        self.0 = (pause * 2).min(REAP_BACKOFF_MAX);
-        pause
+        self.0.pause()
     }
 }
 

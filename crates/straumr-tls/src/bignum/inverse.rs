@@ -185,12 +185,7 @@ mod tests {
     use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
     use alloc::vec::Vec;
 
-    fn lcg(state: &mut u64) -> u64 {
-        *state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *state ^ (*state >> 29)
-    }
+    use crate::hash::test_rng::lcg;
 
     fn random(state: &mut u64, limbs: usize) -> Vec<u64> {
         (0..limbs).map(|_| lcg(state)).collect()

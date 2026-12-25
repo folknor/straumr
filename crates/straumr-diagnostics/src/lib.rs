@@ -8,10 +8,16 @@
 //! they name is a source file of straumr's own, in [`Event::HttpInvariant`].
 #![forbid(unsafe_code)]
 
+mod thread;
+#[doc(hidden)]
+pub use thread::NamedThread;
+
 /// A diagnostic emitted by a member of the straumr family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
+    /// A request for random bytes failed. The caller may recover, as when
+    /// RSA blinding continues without fresh ambient salt.
     EntropyUnavailable,
     HttpAlternateAddress,
     HttpConnectionRetired {
@@ -118,9 +124,6 @@ pub enum Event {
     ServerPollWaitFailed {
         kind: std::io::ErrorKind,
     },
-    ServerPollWorkerSpawnFailed {
-        kind: std::io::ErrorKind,
-    },
     ServerLingerLimit {
         id: u64,
     },
@@ -165,7 +168,11 @@ pub enum Event {
         /// The client knows the temporary file remains.
         confirmed: bool,
     },
-    SftpWorkerStartFailed {
+    /// The system refused a thread. What needed it fails or goes on without, which its
+    /// own error or event says.
+    ThreadStartFailed {
+        /// The name of the thread, without the `straumr-` that all of them begin with.
+        name: &'static str,
         kind: std::io::ErrorKind,
     },
     TlsBlindingCacheBusy,
@@ -190,7 +197,6 @@ pub enum Event {
     TlsKeyLogEnabled {
         role: TlsRole,
     },
-    TlsEntropyUnavailable,
     TlsExtraRootRejected {
         index: usize,
     },
@@ -389,7 +395,6 @@ impl Event {
             | Self::ServerPathLockUnavailable { .. }
             | Self::ServerPollRegistrationFailed { .. }
             | Self::ServerPollWaitFailed { .. }
-            | Self::ServerPollWorkerSpawnFailed { .. }
             | Self::ServerSocketCleanupFailed { .. }
             | Self::SftpCloseRefused
             | Self::SftpHostKeyAccepted
@@ -397,9 +402,8 @@ impl Event {
             | Self::SftpReadFailed { .. }
             | Self::SftpShutdownTimedOut { .. }
             | Self::SftpUploadTemporaryRetained { .. }
-            | Self::SftpWorkerStartFailed { .. }
+            | Self::ThreadStartFailed { .. }
             | Self::TlsBundledRootsSkipped { .. }
-            | Self::TlsEntropyUnavailable
             | Self::TlsExtraRootRejected { .. }
             | Self::TlsInstalledRootsSkipped { .. }
             | Self::TlsKeyLogEnabled { .. }

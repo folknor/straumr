@@ -6,7 +6,6 @@ use super::*;
 use crate::{
     ListenerError, ListenerEvent, Peer,
     admission::{AdmissionQueue, Demand, Places, Stage},
-    time::MAX_WAIT,
 };
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
@@ -378,11 +377,10 @@ impl ShutdownHandle {
     /// Until something changes. Test and sleep under one lock, which is
     /// released before anybody samples the clock again.
     fn sleep(&self, state: MutexGuard<'_, Registry>, left: Duration) {
-        let left = left.min(MAX_WAIT);
         drop(
             self.0
                 .changed
-                .wait_timeout(state, left)
+                .wait_timeout(state, straumr_time::wait_step(left))
                 .unwrap_or_else(PoisonError::into_inner),
         );
     }
@@ -392,7 +390,9 @@ impl ShutdownHandle {
         let _wait = self
             .0
             .changed
-            .wait_timeout_while(self.lock(), delay.min(MAX_WAIT), |s| !s.stopped())
+            .wait_timeout_while(self.lock(), straumr_time::wait_step(delay), |s| {
+                !s.stopped()
+            })
             .unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -427,7 +427,7 @@ impl StopToken {
         let ShutdownHandle(shared) = &self.0;
         let _wait = shared
             .changed
-            .wait_timeout_while(self.0.lock(), timeout.min(MAX_WAIT), |state| {
+            .wait_timeout_while(self.0.lock(), straumr_time::wait_step(timeout), |state| {
                 !state.stopped() && !woken.load(Ordering::Acquire)
             })
             .unwrap_or_else(PoisonError::into_inner);
@@ -878,7 +878,7 @@ impl Listen {
     /// which may take the slot along to other threads: this one has let go of
     /// it by then. The last to hold it reports a panic, so nobody else may.
     pub fn serve<N: FnOnce()>(
-        self,
+        mut self,
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<usize> {
         let stop = self.events.stop.clone();
@@ -909,7 +909,7 @@ impl Listen {
     }
 
     fn accept<N: FnOnce()>(
-        &self,
+        &mut self,
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<()> {
         let mut waiting = AdmissionQueue::new(self.admission, self.transport.connection_timeout);
@@ -922,7 +922,7 @@ impl Listen {
     }
 
     fn accept_loop<N: FnOnce()>(
-        &self,
+        &mut self,
         run: &Arc<impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static>,
         waiting: &mut AdmissionQueue<Waiting>,
     ) -> io::Result<()> {
@@ -933,18 +933,21 @@ impl Listen {
         }
         let stop = &self.events.stop;
         let mut id = 0u64;
-        // None for a listener that failed for good. It keeps its index.
-        let mut retries =
-            vec![Some(crate::admission::AcceptBackoff::default()); self.sources.len()];
-        let mut live = self.sources.len();
-        let (wake, mut fds) = {
+        // Keep indices stable for queued peers and workers. Unix path
+        // guards stay in behind until the whole set has closed.
+        let mut sources: Vec<_> = std::mem::take(&mut self.sources)
+            .into_iter()
+            .map(|bound| Some((bound, crate::admission::AcceptBackoff::default())))
+            .collect();
+        let mut live = sources.len();
+        let wake = {
             let wake = Arc::new(Bell::new()?);
             *stop
                 .0
                 .accept_wake
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&wake));
-            (wake, Vec::with_capacity(self.sources.len() + 1))
+            wake
         };
         while !stop.lock().stopped() {
             loop {
@@ -971,8 +974,8 @@ impl Listen {
             }
             let mut quiet = true;
             // One peer from each listener in turn, so none starves another.
-            for (source, (bound, state)) in self.sources.iter().zip(&mut retries).enumerate() {
-                let Some(retry) = state else {
+            for (source, state) in sources.iter_mut().enumerate() {
+                let Some((bound, retry)) = state else {
                     continue;
                 };
                 if retry.remaining(stop.now()).is_some() {
@@ -990,13 +993,16 @@ impl Listen {
                         continue;
                     }
                     Err(error) => {
+                        // Close before reporting. Linux shutdown on a clone
+                        // forces EINVAL but already disables connects, so a
+                        // refused connect alone cannot test this drop.
+                        *state = None;
                         self.events.sink.emit(ListenerEvent::AcceptFailed {
                             listener: source,
                             kind: error.kind(),
                         });
                         // One broken socket does not take down the others.
                         // The event says that it is gone.
-                        *state = None;
                         live -= 1;
                         if live == 0 {
                             return Err(ListenerError::wrap(source, "accept", error));
@@ -1027,21 +1033,20 @@ impl Listen {
                 let now = stop.now();
                 let wait = waiting.next_deadline(now);
                 // It may have passed since, which is no wait at all.
-                let next = next.instant().map(|_| next.left(now).min(MAX_WAIT));
-                let backoff = retries
+                let next = next.step(now);
+                let backoff = sources
                     .iter()
                     .flatten()
-                    .filter_map(|retry| retry.remaining(now))
+                    .filter_map(|(_, retry)| retry.remaining(now))
                     .min();
                 let timeout = wait.into_iter().chain(next).chain(backoff).min();
-                let ready_sources = self
-                    .sources
+                let ready_sources = sources
                     .iter()
-                    .zip(&retries)
-                    .filter(|(_, state)| state.is_some_and(|retry| retry.remaining(now).is_none()))
+                    .flatten()
+                    .filter(|(_, retry)| retry.remaining(now).is_none())
                     .map(|(bound, _)| bound);
-                fds.clear();
                 use rustix::event::{PollFd, PollFlags, poll};
+                let mut fds = Vec::with_capacity(live + 1);
                 fds.push(PollFd::new(&wake.0, PollFlags::IN));
                 fds.extend(ready_sources.map(Source::poll_fd));
                 let limit = timeout.map(super::endpoint::timespec);
@@ -1151,7 +1156,7 @@ impl Listen {
             return None;
         }
         let worker = Arc::clone(run);
-        let spawned = crate::spawn_named("straumr-conn", move || {
+        let spawned = straumr_diagnostics::NamedThread::new("conn").spawn(move || {
             // Drop application state before releasing registration on unwind too.
             let slot = Arc::new(slot);
             let worker = worker;
@@ -1323,7 +1328,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
         let state = listener.lock();
         tx.send(None).unwrap();
         // The lock is free again only once it sleeps.
-        listener.sleep(state, MAX_WAIT);
+        listener.sleep(state, straumr_time::MAX_WAIT);
         tx.send(Some(listener.drained())).unwrap();
     });
     let within = Duration::from_secs(5);

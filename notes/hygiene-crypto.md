@@ -155,35 +155,6 @@ use. `kernels()` as it is discloses nothing secret.
 
 Enforceable: not needed beyond the function being there.
 
-## CRY-017 - Test generators are written out again in every file
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-*Seventeen generators for test bytes.*
-
-xorshift is written out in at least these places in the crate: `cipher/aes/mod.rs`
-(`fill`), `cipher/wide_x86.rs` (`fill`, the same function letter for letter),
-`cipher/ghash/mod.rs`, `cipher/poly1305.rs`, `hash/sha1.rs`, `hash/sha256.rs`,
-`hash/sha512.rs` (twice), `hash/sha512_arm.rs`, `hash/keccak_x4.rs`,
-`rng/hmac_drbg.rs`, `rng/host_fill.rs`, and outside the scope
-`bignum/uint.rs`, `bignum/test_support/inverse_oracle.rs`, `tls/crypto/aead.rs`,
-`x509/name.rs` and `rsa/tests/boxed.rs`. `lib.rs` has a `test_util` module where one
-belongs.
-
-`hmac_drbg.rs` also has two textbook references for the same generator, `Ref<D>` in
-one test and `RefDrbg` for SHA-256 in another. The generic one covers both.
-
-Enforceable: a textlint on `<< 13;` outside `test_util`.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*SplitMix64 is implemented ten times.*
-
-As a function in `bignum/boxed.rs`, `boxed_montgomery.rs`, `montgomery.rs`,
-`modpow.rs`, `ifma.rs`, `ec/boxed.rs` and `ec/weierstrass.rs`, as a struct in
-`bignum/safegcd.rs` and `ec/p256_field.rs`, and inline in `ec/x25519.rs`.
-`bignum/inverse.rs` has another generator of its own. `lib.rs` has a `test_util`
-for this, with the hex decoders in it. A textlint on the constant
-`9e37_?79b9_?7f4a_?7c15` with one owner would hold it.
-
 ## CRY-025 - The wide x86 kernels for ECB and CBC serve one private key file
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -282,19 +253,6 @@ become lookups in it. `SignatureAlgId` could be `AlgorithmId` plus PSS parameter
 Enforceable: yes, by type. With the fields in the row, a missing fact does not
 compile. As a first step, remove the `_` arms on `AlgorithmId`;
 `clippy::wildcard_enum_match_arm` on this module would hold that.
-
-## CRY-035 - Matching a `HashId` to its digest type is written out per operation
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-The three-armed `match hash { Sha256 => f::<Sha256>(), ... }` that turns a runtime
-hash into a type is in `BoxedEcdsaPrivateKey::sign_natural` (`ec/boxed.rs`),
-`verify_with_params` (`signature_registry/rsa.rs`), `sign_rsa_pss`
-(`tls/crypto/sign.rs`) and `CertSigner::sign` (`x509/signer.rs`). `sign_rsa_tls12`
-does it on the scheme. `ec/curves.rs` already solves the same problem for curves
-with `with_curve!`. A `with_digest!` beside `HashId` would leave one. A text rule
-on `HashId::Sha256 =>` outside its owner could hold it, with exceptions for the
-matches that yield data.
 
 ## CRY-047 - `MAX_RSA_BITS` cannot be changed
 

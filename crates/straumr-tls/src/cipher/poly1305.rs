@@ -1384,13 +1384,7 @@ mod tests {
         );
     }
 
-    /// Small deterministic PRNG for keys and data (not security relevant).
-    fn xorshift(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
+    use crate::hash::test_rng::xorshift;
 
     /// Independent reference: schoolbook Poly1305 over the crate's
     /// `Uint`-free arithmetic - `u128` limbs are not enough for 2¹³⁰, so

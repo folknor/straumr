@@ -142,6 +142,8 @@ mod tests {
             }
         }
         fn next(&mut self) -> u8 {
+            // This byte stream uses the 32-bit recurrence, with different
+            // shifts from the shared 64-bit test generator.
             let mut x = self.state;
             x ^= x << 13;
             x ^= x >> 17;

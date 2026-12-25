@@ -143,9 +143,8 @@ pub(crate) enum HeadFailure {
     Timeout,
 }
 
-/// The protocol name of HTTP/2 over TLS.
 #[cfg(feature = "tls")]
-pub(crate) const ALPN_H2: &[u8] = b"h2";
+pub(crate) use straumr_tls::ALPN_H2;
 
 /// What a TLS listener offers whose driver speaks both versions. HTTP/1.1 is
 /// always among it: not every driver has the other one, and the TLS crate keeps

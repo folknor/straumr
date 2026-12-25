@@ -156,7 +156,7 @@ impl Table {
         let ends = deferred
             .into_iter()
             .chain(self.timers.first().map(|(at, _)| *at));
-        let retry = Deadline::after(now, retry.min(MAX_WAIT));
+        let retry = Deadline::after(now, straumr_time::wait_step(retry));
         ends.chain(retry.instant()).min().unwrap_or(now)
     }
 }
@@ -204,15 +204,14 @@ impl Poller {
         let poller = Arc::new(Self {
             clock,
             threads,
-            retry: retry.min(MAX_WAIT),
+            retry: straumr_time::wait_step(retry),
             sys: sys::Sys::new()?,
             table: Mutex::default(),
             rung: Rung::default(),
         });
         let watching = std::sync::Arc::<_>::clone(&poller);
         let (closed, closing) = mpsc::channel();
-        crate::spawn_named("straumr-poll", move || watching.run(closed))
-            .inspect_err(spawn_failed)?;
+        straumr_diagnostics::NamedThread::new("poll").spawn(move || watching.run(closed))?;
         let watcher = Watcher {
             poller: Arc::clone(&poller),
             closing,
@@ -355,10 +354,7 @@ impl Poller {
                 thread.run(Box::new(move || task(Reason::Notified)));
                 true
             }
-            Err(error) => {
-                spawn_failed(&error);
-                self.mark(key, same)
-            }
+            Err(_) => self.mark(key, same),
         }
     }
 
@@ -444,10 +440,9 @@ impl Poller {
     /// reads no clock: one that panics would take the job along.
     #[must_use]
     pub fn submit(&self, times: Times, job: Job) -> Option<Job> {
-        let Err((job, error)) = self.threads.submit(job) else {
+        let Err((job, _)) = self.threads.submit(job) else {
             return None;
         };
-        spawn_failed(&error);
         let mut table = self.table();
         if table.closed {
             return Some(job);
@@ -544,8 +539,7 @@ impl Poller {
         let left: Vec<Job> = jobs
             .into_iter()
             .filter_map(|job| {
-                let (job, error) = self.threads.submit(job).err()?;
-                spawn_failed(&error);
+                let (job, _) = self.threads.submit(job).err()?;
                 Some(job)
             })
             .collect();
@@ -663,8 +657,7 @@ fn web_diagnostics_reach_the_observer() {
             const { std::cell::RefCell::new(Vec::new()) };
     }
     set_observer(|event| match event {
-        Event::ServerPollWorkerSpawnFailed { .. }
-        | Event::ServerPollRegistrationFailed { .. }
+        Event::ServerPollRegistrationFailed { .. }
         | Event::ServerPollWaitFailed { .. }
         | Event::ServerPathLockUnavailable { .. }
         | Event::ServerSocketCleanupFailed { .. }
@@ -677,11 +670,9 @@ fn web_diagnostics_reach_the_observer() {
     .expect("only observer in the unit test binary");
     let kind = io::ErrorKind::WouldBlock;
     let error = io::Error::from(kind);
-    spawn_failed(&error);
     registration_failed(42, &error);
     wait_failed(&error);
     let expected = vec![
-        Event::ServerPollWorkerSpawnFailed { kind },
         Event::ServerPollRegistrationFailed { id: 42, kind },
         Event::ServerPollWaitFailed { kind },
     ];
@@ -722,12 +713,6 @@ fn web_diagnostics_reach_the_observer() {
         events
     };
     EVENTS.with(|events| assert_eq!(*events.borrow(), expected));
-}
-
-fn spawn_failed(error: &io::Error) {
-    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWorkerSpawnFailed {
-        kind: error.kind(),
-    });
 }
 
 /// Ends the poller when it is dropped, also by a panic. It waits until everybody

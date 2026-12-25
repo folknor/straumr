@@ -132,6 +132,12 @@ root's list, that the two fuzz packages build and run alike, that the table in
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
 packages) list every package and feature.
 
+The `tls-fixtures` script compares the test data of `straumr-tls` with its list of SHA-256
+sums, and checks that some test names each file. Whether the vectors are those of the
+upstream projects is checked by hand, with the converters that
+`crates/straumr-tls/testdata/README.md` describes. The `script-tests` script runs the tests
+of the scripts themselves.
+
 ## Other platforms
 
 `brokkr check` lints for the host only. Code for another platform is

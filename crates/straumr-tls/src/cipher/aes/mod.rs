@@ -402,17 +402,7 @@ mod tests {
         assert_eq!(block, from_hex::<16>("00112233445566778899aabbccddeeff"));
     }
 
-    /// Deterministic pseudo-random byte fill (xorshift64*) for differential
-    /// tests - no RNG dependency, reproducible.
-    fn fill(seed: u64, out: &mut [u8]) {
-        let mut x = seed | 1;
-        for b in out.iter_mut() {
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            *b = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
-        }
-    }
+    use crate::hash::test_rng::fill;
 
     /// The published answers and the backend comparison at every capability
     /// level, AES instructions without the wide baseline included.

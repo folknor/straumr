@@ -3,6 +3,7 @@ use super::fetch::search;
 use super::*;
 use crate::pac::wpad::Candidate;
 use futures_lite::future::{block_on, poll_once};
+use std::thread;
 
 fn run(body: &str, url: &str) -> Result<String> {
     let text = format!("function FindProxyForURL(url, host) {{ {body} }}");

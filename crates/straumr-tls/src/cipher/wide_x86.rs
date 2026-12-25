@@ -83,17 +83,8 @@ impl Tier {
     }
 }
 
-/// Deterministic test bytes.
 #[cfg(test)]
-pub(super) fn fill(seed: u64, out: &mut [u8]) {
-    let mut x = seed | 1;
-    for b in out.iter_mut() {
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        *b = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
-    }
-}
+pub(super) use crate::hash::test_rng::fill;
 
 mod sealed {
     pub trait Sealed {}

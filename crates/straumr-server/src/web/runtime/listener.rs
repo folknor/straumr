@@ -121,11 +121,10 @@ impl Accepted {
 }
 
 /// Poll in rotation. This task is the sole acceptor, so no socket can sit
-/// outside the admission queue in a listener task or channel. One without a
-/// backoff is retired and never polled again.
+/// outside the admission queue in a listener task or channel. Empty slots
+/// keep the indices of retired listeners.
 pub(super) async fn next_accept<L: Listen>(
-    listeners: &[L],
-    retries: &[Option<AcceptBackoff>],
+    listeners: &[Option<(L, AcceptBackoff)>],
     cursor: &mut usize,
     now: Instant,
 ) -> (usize, io::Result<(L::Stream, Peer)>) {
@@ -133,8 +132,9 @@ pub(super) async fn next_accept<L: Listen>(
         for _ in 0..listeners.len() {
             let index = *cursor;
             *cursor = (index + 1) % listeners.len();
-            if retries[index].is_some_and(|retry| retry.remaining(now).is_none())
-                && let Poll::Ready(result) = listeners[index].poll(cx)
+            if let Some((listener, retry)) = &listeners[index]
+                && retry.remaining(now).is_none()
+                && let Poll::Ready(result) = listener.poll(cx)
             {
                 return Poll::Ready((index, result));
             }

@@ -200,7 +200,8 @@ impl Dial {
     pub fn driver(&self) -> Driver {
         self.means.driver
     }
-    /// The TCP keepalive that is asked for.
+    /// The TCP keepalive that is asked for, with the meaning of
+    /// [`Config::tcp_keepalive`](straumr_http::Config::tcp_keepalive).
     pub fn keepalive(&self) -> Option<Duration> {
         self.means.keepalive
     }

@@ -43,7 +43,7 @@ use crate::{
     Cancelled, ConnectionError, EventSink, ListenerEvent, Phase,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
     failure::{CutShort, Failed, departed, silent},
-    time::{Deadline, MAX_WAIT, expired, left},
+    time::{Deadline, expired, left},
 };
 use futures_lite::FutureExt as _;
 use std::{
@@ -299,9 +299,10 @@ async fn within<T>(
     });
     loop {
         let left = end.left(clock());
-        match timeout(left.min(MAX_WAIT), &mut guarded).await {
+        let step = straumr_time::wait_step(left);
+        match timeout(step, &mut guarded).await {
             Ok(done) => return done,
-            Err(_) if left <= MAX_WAIT => return None,
+            Err(_) if step == left => return None,
             Err(_) => {}
         }
     }
@@ -759,7 +760,7 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin> h2::Link for Line<'_, 'p, S> {
             return Poll::Pending;
         }
         let left = end.left((self.socket.cfg.transport.clocks.monotonic)());
-        let at = tokio::time::Instant::now() + left.min(MAX_WAIT);
+        let at = tokio::time::Instant::now() + straumr_time::wait_step(left);
         let timer = self
             .timer
             .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
@@ -1232,7 +1233,10 @@ impl Server {
         };
         let pending = &mut signal.pending;
         // None for a listener that failed for good. It keeps its index.
-        let mut retries = vec![Some(AcceptBackoff::default()); listeners.len()];
+        let mut listeners: Vec<_> = listeners
+            .into_iter()
+            .map(|listener| Some((listener, AcceptBackoff::default())))
+            .collect();
         let mut live = listeners.len();
         let mut cursor = 0;
         let clock = self.config.transport.clocks.monotonic;
@@ -1240,12 +1244,12 @@ impl Server {
         let result = loop {
             let now = pending.expire(clock, reject);
             let next = pressure.evict(pending.demand(), limit, now);
-            let next = next.instant().map(|_| next.left(clock()).min(MAX_WAIT));
+            let next = next.step(clock());
             let wait = pending.next_deadline(now).into_iter().chain(next).min();
-            let backoff = retries
+            let backoff = listeners
                 .iter()
                 .flatten()
-                .filter_map(|r| r.remaining(now))
+                .filter_map(|(_, retry)| retry.remaining(now))
                 .min();
             let (stream, peer, listener, id, start) = tokio::select! {
                 biased;
@@ -1265,9 +1269,10 @@ impl Server {
                 }
                 _ = pressure.changed.notified() => continue,
                 _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => continue,
-                (index, next) = next_accept(&listeners, &retries, &mut cursor, now) => match next {
+                (index, next) = next_accept(&listeners, &mut cursor, now) => match next {
                     Ok((stream, peer)) => {
-                        retries[index] = Some(AcceptBackoff::default());
+                        let (_, retry) = listeners[index].as_mut().expect("polled listener");
+                        *retry = AcceptBackoff::default();
                         let listener = self.listener + index;
                         let start = (self.config.transport.clocks.monotonic)();
                         id = id.wrapping_add(1);
@@ -1281,7 +1286,7 @@ impl Server {
                         }
                     }
                     Err(e) if crate::blocking::listener::retryable_accept(&e) => {
-                        let retry = retries[index].get_or_insert_default();
+                        let (_, retry) = listeners[index].as_mut().expect("polled listener");
                         if retry.fail(clock(), self.admission.accept_retry) {
                             let listener = self.listener + index;
                             self.events.emit(ListenerEvent::AcceptRetry { listener, error: e });
@@ -1290,10 +1295,13 @@ impl Server {
                     }
                     Err(e) => {
                         let listener = self.listener + index;
+                        // Close before reporting. The Linux test forces EINVAL
+                        // by shutting down a clone, which itself stops connects
+                        // even if the server keeps its descriptor.
+                        listeners[index] = None;
                         self.events.emit(ListenerEvent::AcceptFailed { listener, kind: e.kind() });
                         // One broken socket does not take down the others.
                         // The event says that it is gone.
-                        retries[index] = None;
                         live -= 1;
                         if live == 0 {
                             break Err(crate::ListenerError::wrap(listener, "accept", e));

@@ -76,8 +76,8 @@ impl Home {
         match self {
             #[cfg(feature = "blocking")]
             Self::Thread => {
-                std::thread::Builder::new()
-                    .name(format!("straumr-http-{id}"))
+                straumr_diagnostics::NamedThread::new("http")
+                    .with_id(id)
                     .spawn(move || futures_lite::future::block_on(task))
                     .map_err(|e| Error::with_source(ErrorKind::Local(LocalKind::Thread), e))?;
             }

@@ -8,7 +8,6 @@
 #![cfg(feature = "tokio")]
 
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -25,35 +24,15 @@ use tokio::{
     sync::broadcast,
 };
 
-struct Counting;
-
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
-// SAFETY: every call forwards to the system allocator with the same layout
-// and pointer; the counters never affect the result.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _ = CURRENT.fetch_add(layout.size(), Ordering::Relaxed);
-        let _ = ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the caller's contract for `alloc` is passed on unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let _ = CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-        // SAFETY: as for `alloc`.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
+use straumr_test_support::Heap;
 
 #[global_allocator]
-static GLOBAL: Counting = Counting;
+static GLOBAL: Heap = Heap::new();
 
 const CONNECTIONS: usize = 10_000;
 
 fn heap() -> usize {
-    CURRENT.load(Ordering::Relaxed)
+    GLOBAL.current()
 }
 
 /// Uses both directions of a pipe once. Their buffers, and on some systems
@@ -146,9 +125,9 @@ async fn test_ten_thousand_idle_connections() {
     assert!(idle <= 1536, "{idle} bytes per idle connection");
 
     // Idle means idle: nothing is polled, nothing allocated.
-    let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+    let allocations = GLOBAL.allocations();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let idle_allocations = ALLOCATIONS.load(Ordering::Relaxed) - allocations;
+    let idle_allocations = GLOBAL.allocations() - allocations;
     assert!(idle_allocations < 10, "{idle_allocations} while idle");
 
     let update = PreparedMessage::text(r#"{"type":"entity","id":1}"#);

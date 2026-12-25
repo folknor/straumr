@@ -3,6 +3,7 @@
 use super::{Driver, Socket};
 use crate::Cutoff;
 use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+use straumr_time::tcp::{Keepalive, exhausted};
 
 /// Why a lookup or a dial gave no connection, by whose failure it was. A
 /// caller that chooses between routes needs the difference: only a peer or a
@@ -171,11 +172,6 @@ impl fmt::Debug for Waits {
 #[cfg(unix)]
 mod os {
     use rustix::io::Errno;
-    pub(super) const EXHAUSTED: [i32; 3] = [
-        Errno::MFILE.raw_os_error(),
-        Errno::NFILE.raw_os_error(),
-        Errno::NOBUFS.raw_os_error(),
-    ];
     pub(super) const NO_FAMILY: i32 = Errno::AFNOSUPPORT.raw_os_error();
     /// An interrupted connect goes on by itself, as one in progress does.
     pub(super) const PENDING: [i32; 2] =
@@ -183,17 +179,10 @@ mod os {
 }
 #[cfg(windows)]
 mod os {
-    /// `WSAEMFILE` and `WSAENOBUFS`.
-    pub(super) const EXHAUSTED: [i32; 2] = [10024, 10055];
     /// `WSAEAFNOSUPPORT`.
     pub(super) const NO_FAMILY: i32 = 10047;
     /// `WSAEWOULDBLOCK`.
     pub(super) const PENDING: [i32; 1] = [10035];
-}
-
-fn exhausted(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::OutOfMemory
-        || e.raw_os_error().is_some_and(|n| os::EXHAUSTED.contains(&n))
 }
 
 fn pending(e: &io::Error) -> bool {
@@ -225,9 +214,8 @@ fn settled(socket: &socket2::SockRef<'_>) -> io::Result<Result<socket2::SockAddr
 }
 
 /// The options are set before the connect: with no peer yet, a failure to set
-/// one can only be this side's. A keepalive the system does not take is such a
-/// failure and not adjusted, except that `Duration::MAX` is off as everywhere.
-fn prepare(addr: SocketAddr, keepalive: Option<Duration>) -> Result<socket2::Socket, DialError> {
+/// one can only be this side's.
+fn prepare(addr: SocketAddr, keepalive: Keepalive) -> Result<socket2::Socket, DialError> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::STREAM,
@@ -244,18 +232,7 @@ fn prepare(addr: SocketAddr, keepalive: Option<Duration>) -> Result<socket2::Soc
         socket.set_nonblocking(true)?;
         #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
         socket.set_tcp_nodelay(true)?;
-        if let Some(time) = keepalive.and_then(straumr_time::limit) {
-            let keepalive = socket2::TcpKeepalive::new().with_time(time);
-            // Windows takes the time and the interval between probes together,
-            // and socket2 gives zero for one that is not named. Without a pause
-            // between the probes a distant peer's answer to the first can come
-            // too late to save the connection. One second is the system's
-            // default. Unix keeps its own.
-            #[cfg(windows)]
-            let keepalive = keepalive.with_interval(Duration::from_secs(1));
-            #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
-            socket.set_tcp_keepalive(&keepalive)?;
-        }
+        keepalive.apply(&socket)?;
         Ok(())
     };
     tune().map_err(DialError::Local)?;
@@ -376,7 +353,7 @@ pub(super) async fn connect(
     cutoff: Cutoff,
 ) -> Result<Socket, DialError> {
     with_a_port(&cutoff, || async move {
-        let socket = prepare(addr, keepalive)?;
+        let socket = prepare(addr, Keepalive::new(keepalive))?;
         begin(socket.connect(&addr.into()))?;
         let stream = std::net::TcpStream::from(socket);
         Ok(match reactor {
@@ -449,9 +426,11 @@ mod tests {
         for (keepalive, on) in [
             (None, false),
             (Some(Duration::MAX), false),
+            (Some(Duration::ZERO), true),
+            (Some(Duration::from_secs(40_000)), true),
             (Some(Duration::from_secs(60)), true),
         ] {
-            let socket = prepare(addr, keepalive).unwrap();
+            let socket = prepare(addr, Keepalive::new(keepalive)).unwrap();
             assert_eq!(socket.keepalive().unwrap(), on, "{keepalive:?}");
         }
     }
@@ -479,7 +458,7 @@ mod tests {
         ] {
             assert_eq!(class(DialError::of_system(kind.into())), expected, "{kind}");
         }
-        for code in os::EXHAUSTED {
+        for &code in straumr_time::tcp::EXHAUSTED {
             let e = || io::Error::from_raw_os_error(code);
             assert_eq!(class(DialError::of_system(e())), "local", "{}", e());
             assert_eq!(class(DialError::lookup(e())), "local", "{}", e());
@@ -572,7 +551,7 @@ mod tests {
     #[test]
     fn a_socket_connected_to_itself_is_no_connection() {
         let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let socket = prepare(any, None).unwrap();
+        let socket = prepare(any, Keepalive::new(None)).unwrap();
         socket.set_nonblocking(false).unwrap();
         socket.bind(&any.into()).unwrap();
         let own = socket.local_addr().unwrap();
@@ -583,10 +562,10 @@ mod tests {
         ));
         drop(socket);
         // The port is free at once, without `SO_REUSEADDR`.
-        let server = prepare(any, None).unwrap();
+        let server = prepare(any, Keepalive::new(None)).unwrap();
         server.bind(&own).unwrap();
         server.listen(1).unwrap();
-        let client = prepare(any, None).unwrap();
+        let client = prepare(any, Keepalive::new(None)).unwrap();
         client.set_nonblocking(false).unwrap();
         client.connect(&own).unwrap();
         assert!(check(&(&client).into(), &own).is_ok());

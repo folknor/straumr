@@ -5,80 +5,15 @@
 //! The allocator counts every allocation of the process, so all scenarios
 //! run in one test function, one after another.
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicUsize, Ordering},
-};
-
 use straumr_ws::{
     CloseCode, Connection, Event, Keepalive, Limits, Millis, PreparedMessage, ServerHandshake,
     WsError,
 };
 
-struct Counting;
-
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-/// Allocations larger than this fail (`usize::MAX`: none fail).
-static FAIL_ABOVE: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-// SAFETY: every call forwards to the system allocator with the same layout
-// and pointer; the counters are atomics and never affect the result.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's contract for `alloc` is passed on unchanged.
-        if layout.size() > FAIL_ABOVE.load(Ordering::SeqCst) {
-            return core::ptr::null_mut();
-        }
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            let now = CURRENT.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
-            let _ = PEAK.fetch_max(now, Ordering::SeqCst);
-            let _ = ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: as for `alloc`.
-        unsafe { System.dealloc(ptr, layout) };
-        let _ = CURRENT.fetch_sub(layout.size(), Ordering::SeqCst);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: as for `alloc`.
-        if new_size > FAIL_ABOVE.load(Ordering::SeqCst) {
-            return core::ptr::null_mut();
-        }
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if !p.is_null() {
-            let _ = CURRENT.fetch_sub(layout.size(), Ordering::SeqCst);
-            let now = CURRENT.fetch_add(new_size, Ordering::SeqCst) + new_size;
-            let _ = PEAK.fetch_max(now, Ordering::SeqCst);
-            let _ = ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
-        }
-        p
-    }
-}
+use straumr_test_support::Heap;
 
 #[global_allocator]
-static GLOBAL: Counting = Counting;
-
-/// Starts a measurement: the peak restarts from the current use.
-fn begin() -> usize {
-    let now = CURRENT.load(Ordering::SeqCst);
-    PEAK.store(now, Ordering::SeqCst);
-    now
-}
-
-fn peak_since(base: usize) -> usize {
-    PEAK.load(Ordering::SeqCst).saturating_sub(base)
-}
-
-fn allocations() -> usize {
-    ALLOCATIONS.load(Ordering::SeqCst)
-}
+static GLOBAL: Heap = Heap::new();
 
 mod common;
 
@@ -121,10 +56,10 @@ fn test_memory_per_connection_matches_formula() {
         };
         frame_into(&mut wire, b0, &piece);
     }
-    let base = begin();
+    let base = GLOBAL.begin();
     let mut conn = Connection::server().with_limits(limits);
     assert_eq!(drive(&mut conn, &wire), 1);
-    let peak = peak_since(base);
+    let peak = GLOBAL.peak_since(base);
     let bound = limits.input_buffer() + (4 << 20);
     let regrow = bound + (2 << 20);
     assert!(peak <= regrow, "reassembly peak {peak} > {regrow}");
@@ -135,7 +70,7 @@ fn test_memory_per_connection_matches_formula() {
     //    most twice the budget plus headroom (vector doubling) and the
     //    64 KiB compaction slack.
     let limits = Limits::new().with_max_output(1 << 20);
-    let base = begin();
+    let base = GLOBAL.begin();
     let mut conn = Connection::server().with_limits(limits);
     let chunk = [7u8; 1000];
     let mut sent = 0;
@@ -143,7 +78,7 @@ fn test_memory_per_connection_matches_formula() {
         sent += 1;
     }
     assert!(conn.buffered_output() as u64 <= limits.max_output());
-    let peak = peak_since(base);
+    let peak = GLOBAL.peak_since(base);
     let bound = 2 * ((1 << 20) + usize::try_from(Limits::CONTROL_HEADROOM).unwrap()) + 64 * 1024;
     assert!(
         peak <= bound,
@@ -154,7 +89,7 @@ fn test_memory_per_connection_matches_formula() {
     // 3. Idle after release_memory: no heap held at all.
     let mut small = Vec::new();
     frame_into(&mut small, 0x81, b"hello");
-    let base = begin();
+    let base = GLOBAL.begin();
     let mut conn = Connection::server();
     assert_eq!(drive(&mut conn, &small), 1);
     conn.send_text("reply").unwrap();
@@ -162,7 +97,7 @@ fn test_memory_per_connection_matches_formula() {
     conn.advance_output(n);
     conn.release_memory();
     assert_eq!(conn.memory_in_use(), 0);
-    assert_eq!(CURRENT.load(Ordering::SeqCst), base);
+    assert_eq!(GLOBAL.current(), base);
     drop(conn);
 
     // 4. Steady state: after warm-up, receiving and sending small messages
@@ -181,7 +116,7 @@ fn test_memory_per_connection_matches_formula() {
     }
     let n = conn.output().len();
     conn.advance_output(n);
-    let before = allocations();
+    let before = GLOBAL.allocations();
     for _ in 0..10 {
         let _ = drive(&mut conn, &wire);
         for _ in 0..100 {
@@ -190,7 +125,11 @@ fn test_memory_per_connection_matches_formula() {
         let n = conn.output().len();
         conn.advance_output(n);
     }
-    assert_eq!(allocations() - before, 0, "allocations in steady state");
+    assert_eq!(
+        GLOBAL.allocations() - before,
+        0,
+        "allocations in steady state"
+    );
 
     // 5. The handshake record takes one allocation: a browser's
     //    request, validated from raw bytes, and the 101 written into a
@@ -201,13 +140,17 @@ fn test_memory_per_connection_matches_formula() {
         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: rpc.v1, rpc.v2\r\n\
         Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n";
     let mut response = Vec::with_capacity(512);
-    let before = allocations();
+    let before = GLOBAL.allocations();
     let (handshake, _) = ServerHandshake::from_head(request).unwrap().unwrap();
     straumr_ws::AcceptPolicy::new()
         .check(&handshake)
         .unwrap()
         .write_response(&mut response);
-    assert_eq!(allocations() - before, 1, "allocations per handshake");
+    assert_eq!(
+        GLOBAL.allocations() - before,
+        1,
+        "allocations per handshake"
+    );
     drop(handshake);
 
     // 6. More steady-state paths that allocate nothing once warm:
@@ -231,7 +174,7 @@ fn test_memory_per_connection_matches_formula() {
     }
     let n = conn.output().len();
     conn.advance_output(n);
-    let before = allocations();
+    let before = GLOBAL.allocations();
     for round in 0..10 {
         let _ = drive(&mut conn, &fragments);
         let _on_time_result = conn.on_time(Millis(round));
@@ -242,7 +185,7 @@ fn test_memory_per_connection_matches_formula() {
         conn.advance_output(n);
     }
     assert_eq!(
-        allocations() - before,
+        GLOBAL.allocations() - before,
         0,
         "allocations on fragments, pings, ticks, prepared"
     );
@@ -250,10 +193,14 @@ fn test_memory_per_connection_matches_formula() {
     //    And the Close echo.
     let mut close = Vec::new();
     frame_into(&mut close, 0x88, &[0x03, 0xE8]);
-    let before = allocations();
+    let before = GLOBAL.allocations();
     let _ = drive(&mut conn, &close);
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xE8]);
-    assert_eq!(allocations() - before, 0, "allocations on the Close echo");
+    assert_eq!(
+        GLOBAL.allocations() - before,
+        0,
+        "allocations on the Close echo"
+    );
     drop(conn);
 
     // 7. Allocation failure fails the connection with 1011 instead of
@@ -268,7 +215,7 @@ fn test_memory_per_connection_matches_formula() {
     let mut sender = Connection::server().with_limits(limits.with_max_output(32 << 20));
     sender.send_binary(b"prior").unwrap();
     let previous = sender.output().to_vec();
-    FAIL_ABOVE.store(512 * 1024, Ordering::SeqCst);
+    GLOBAL.fail_above(512 * 1024);
     let refused = sender.send_binary(&big);
     let mut buffered = Connection::server();
     buffered.feed_all(&big);
@@ -280,7 +227,7 @@ fn test_memory_per_connection_matches_formula() {
         rest = &rest[n..];
         result = conn.poll().map(|_| Event::NeedInput);
     }
-    FAIL_ABOVE.store(usize::MAX, Ordering::SeqCst);
+    GLOBAL.fail_above(usize::MAX);
     assert_eq!(input_error, Some(WsError::AllocationFailed));
     assert_eq!(refused, Err(WsError::AllocationFailed));
     assert_eq!(sender.output(), previous);

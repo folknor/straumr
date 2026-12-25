@@ -54,7 +54,7 @@ pub fn no_room_yet(events: PollFlags) -> bool {
 /// days.
 #[must_use]
 pub fn timespec(timeout: Duration) -> Timespec {
-    Timespec::try_from(timeout.min(MAX_WAIT)).expect("the timeout is at most a day")
+    Timespec::try_from(crate::wait_step(timeout)).expect("the timeout is at most a day")
 }
 
 /// The longest wait for room in this socket at a time. After that only another write

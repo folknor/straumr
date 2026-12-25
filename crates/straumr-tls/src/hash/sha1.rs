@@ -229,12 +229,7 @@ mod tests {
         crate::cpu::report_kernel("sha1", &"hardware kernel vs software", isa.is_some());
         let Some(isa) = isa else { return };
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
+        let mut next = || crate::hash::test_rng::xorshift(&mut s);
         for _ in 0..2000 {
             let mut h_sw = IV;
             for (j, v) in h_sw.iter_mut().enumerate() {

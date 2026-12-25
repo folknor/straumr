@@ -1,13 +1,19 @@
-//! Host dependencies, filesystem isolation, connected peers, closed ports and a
-//! clock moved by hand for workspace tests.
-#![forbid(unsafe_code)]
+//! Host dependencies, filesystem isolation, connected peers, closed ports, a
+//! clock moved by hand, hang guards and allocation counts for workspace tests.
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
+mod counting;
+pub use counting::{Counting, Heap, Measured, allocations, live_bytes, measure};
 
 mod clock;
 mod net;
 mod peer;
+mod wait;
 pub use clock::HandClock;
 pub use net::ClosedPort;
 pub use peer::{Peer, accept_until};
+pub use wait::{eventually, guarded, patience, watched};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

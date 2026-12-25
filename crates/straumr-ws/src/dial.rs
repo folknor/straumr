@@ -200,9 +200,8 @@ impl Dialer {
 
     /// Idle time before TCP probes the peer. Not the WebSocket
     /// [`Keepalive`](crate::Keepalive), which the handshake carries.
-    /// `None` and [`Duration::MAX`] disable TCP probes. The direct connector
-    /// sets a finite interval before connecting, so a refusal by the system
-    /// is a local failure. It does not retry with a different interval.
+    /// `None` and [`Duration::MAX`] leave them to the system. Any other time is
+    /// rounded and capped as in [`Config::tcp_keepalive`](straumr_http::Config::tcp_keepalive).
     ///
     /// # Examples
     ///
@@ -259,7 +258,7 @@ impl Dialer {
             .ok_or(DialError::Url(crate::UrlError::Connector))?,
             address: self.address,
             protocol: Protocol::Http1,
-            keepalive: self.keepalive.and_then(straumr_time::limit),
+            keepalive: self.keepalive,
             driver,
             deadline,
             requirement: straumr_http::RouteRequirement::Tunnel,

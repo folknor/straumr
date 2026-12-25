@@ -1,0 +1,137 @@
+//! The process may open nothing more, so no client can make a socket. Every one of them
+//! says that this host has failed, and in the same words. It says nothing about a proxy,
+//! so the route behind that is not tried.
+//!
+//! The limit holds for the whole process, so this file has only the one test.
+#![cfg(target_os = "linux")]
+
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    sync::Arc,
+    thread,
+};
+use straumr_http::{
+    BlockingClient, Client, Config, ConnectStage, ErrorKind, LocalKind, Request, socket,
+};
+use straumr_proxy::{
+    DialStep, DialTarget, Error, HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target,
+};
+use straumr_test_support::{Peer, patience};
+use straumr_ws::{ClientHandshake, DialError, Dialer};
+
+/// Nobody is asked, so it does not matter that nobody listens there.
+const NOBODY: &str = "127.0.0.1:9";
+const LOCAL: ErrorKind = ErrorKind::Local(LocalKind::Socket);
+
+/// What is open stays open.
+fn without_descriptors(work: impl FnOnce()) {
+    let before = getrlimit(Resource::Nofile);
+    let none = Rlimit {
+        current: Some(0),
+        maximum: before.maximum,
+    };
+    setrlimit(Resource::Nofile, none).unwrap();
+    work();
+    setrlimit(Resource::Nofile, before).unwrap();
+}
+
+/// Through a proxy, and directly if that is of no use.
+fn proxied() -> ProxyConnector {
+    let proxy = Proxy::parse(&format!("http://{NOBODY}")).unwrap();
+    ProxyConnector::new(Resolver::routes(vec![Route::Proxy(proxy), Route::Direct]))
+}
+
+/// The reactor behind the blocking drivers opens what it needs with the first request.
+fn start_the_reactor() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = thread::spawn(move || {
+        let mut peer = BufReader::new(Peer::accept(&listener, patience()));
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(peer.read_line(&mut line).unwrap(), 0);
+        }
+        let answer = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        peer.get_mut().write_all(answer).unwrap();
+    });
+    let request = Request::get(&format!("http://{address}/")).unwrap();
+    let response = BlockingClient::new(Config::default()).send(request);
+    assert_eq!(response.unwrap().status, 204);
+    served.join().unwrap();
+}
+
+fn is_local(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Dial {
+            target: DialTarget::Proxy,
+            step: DialStep::Connect,
+            source: socket::DialError::Local(_),
+        }
+    )
+}
+
+#[test]
+fn a_host_without_descriptors_blames_itself() {
+    start_the_reactor();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let get = || Request::get(&format!("http://{NOBODY}/")).unwrap();
+    let through = || Config {
+        connector: Arc::new(HttpConnector::new(proxied())),
+        ..Config::default()
+    };
+    let target = Target::new("smtp", "o.test", 25).unwrap();
+
+    without_descriptors(|| {
+        let direct = [
+            BlockingClient::new(Config::default()).send(get()).err(),
+            runtime.block_on(async { Client::tokio(Config::default()).send(get()).await.err() }),
+        ];
+        for error in direct.map(Option::unwrap) {
+            assert_eq!(error.kind(), LOCAL, "{error:?}");
+            assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+            let source = std::error::Error::source(&error).unwrap();
+            let dialled = source.downcast_ref::<socket::DialError>();
+            assert!(
+                matches!(dialled, Some(socket::DialError::Local(_))),
+                "{error:?}"
+            );
+        }
+        let error = BlockingClient::new(through()).send(get()).err().unwrap();
+        assert_eq!(error.kind(), LOCAL, "{error:?}");
+
+        // However often it is asked: the proxy is not marked as down.
+        let connector = proxied();
+        for _ in 0..2 {
+            let error = connector.connect_blocking(&target).err().unwrap();
+            assert!(is_local(error.error()), "{:?}", error.error());
+            assert!(error.earlier().is_empty());
+        }
+
+        let url = format!("ws://{NOBODY}/");
+        let handshake = ClientHandshake::try_new().unwrap();
+        let connector = Arc::new(HttpConnector::new(proxied()));
+        for dialer in [Dialer::new(), Dialer::new().with_connector(connector)] {
+            let errors = [
+                straumr_ws::blocking::dial(&url, &handshake, &dialer).err(),
+                runtime.block_on(async {
+                    straumr_ws::tokio::dial(&url, &handshake, &dialer)
+                        .await
+                        .err()
+                }),
+            ];
+            for error in errors.map(Option::unwrap) {
+                assert!(
+                    matches!(&error, DialError::Connect(why) if why.kind() == LOCAL),
+                    "{error:?}"
+                );
+            }
+        }
+    });
+}

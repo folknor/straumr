@@ -3,9 +3,8 @@ use std::{
     io::{self, Read, Write},
     net::TcpListener,
     thread,
-    time::Duration,
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
 use straumr_tls::{
     TlsStream,
     tls::{
@@ -31,7 +30,6 @@ fn serving(versions: &[straumr_tls::tls::ProtocolVersion]) -> ServerConfig {
     let policy = ServerPolicy::public().versions(versions);
     ServerConfig::builder(policy, identity).build().unwrap()
 }
-const LIMIT: Duration = Duration::from_secs(5);
 #[test]
 fn drivers_close_and_truncation() {
     for version in [TLSv1_2, TLSv1_3] {
@@ -39,9 +37,11 @@ fn drivers_close_and_truncation() {
             let (listener, cfg, roots) = local();
             let addr = listener.local_addr().unwrap();
             let peer = thread::spawn(move || {
-                let mut s =
-                    TlsStream::new(Peer::accept(&listener, LIMIT), Connection::server(&cfg))
-                        .unwrap();
+                let mut s = TlsStream::new(
+                    Peer::accept(&listener, patience()),
+                    Connection::server(&cfg),
+                )
+                .unwrap();
                 s.write_all(&[5; 40000]).unwrap();
                 if clean {
                     s.close().unwrap();
@@ -54,7 +54,7 @@ fn drivers_close_and_truncation() {
                 .build()
                 .unwrap();
             let mut s = TlsStream::new(
-                Peer::connect(addr, LIMIT),
+                Peer::connect(addr, patience()),
                 Connection::client(&cfg).unwrap(),
             )
             .unwrap();
@@ -83,13 +83,13 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
     let addr = listener.local_addr().unwrap();
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let attacker = thread::spawn(move || {
-        let mut socket = Peer::accept(&listener, LIMIT);
+        let mut socket = Peer::accept(&listener, patience());
         let _ = socket.read(&mut [0; 4096]).unwrap();
         // A plaintext warning-level close_notify record.
         socket.write_all(&[21, 0x03, 0x03, 0, 2, 1, 0]).unwrap();
         socket.flush().unwrap();
         // Keep the socket open until the client has decided.
-        finished.recv_timeout(Duration::from_secs(5)).ok();
+        finished.recv_timeout(patience()).ok();
     });
     let cfg = ClientConfig::builder(ClientPolicy::public())
         .roots(roots)
@@ -97,7 +97,7 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
         .build()
         .unwrap();
     let err = TlsStream::new(
-        Peer::connect(addr, LIMIT),
+        Peer::connect(addr, patience()),
         Connection::client(&cfg).unwrap(),
     )
     .expect_err("an injected close_notify must fail the handshake");
@@ -136,7 +136,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
         let (listener, cfg, _) = local();
         let addr = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
-            let io = Peer::accept(&listener, LIMIT);
+            let io = Peer::accept(&listener, patience());
             let err =
                 TlsStream::new(io, Connection::server(&cfg)).expect_err("untrusted handshake");
             assert!(
@@ -151,7 +151,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
             .server_name("localhost")
             .build()
             .unwrap();
-        let io = Peer::connect(addr, LIMIT);
+        let io = Peer::connect(addr, patience());
         let err = TlsStream::new(io, Connection::client(&client).unwrap())
             .expect_err("empty trust store");
         assert!(
@@ -361,10 +361,13 @@ fn drivers_refuse_plain_text() {
 
     // The server still waits for the peer, so only the first bytes can tell.
     let (listener, cfg, _) = local();
-    let mut plain = Peer::connect(listener.local_addr().unwrap(), LIMIT);
+    let mut plain = Peer::connect(listener.local_addr().unwrap(), patience());
     plain.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-    let error =
-        TlsStream::new(Peer::accept(&listener, LIMIT), Connection::server(&cfg)).unwrap_err();
+    let error = TlsStream::new(
+        Peer::accept(&listener, patience()),
+        Connection::server(&cfg),
+    )
+    .unwrap_err();
     assert_eq!(
         error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
         Some(&Error::NotTls)
@@ -401,6 +404,7 @@ fn drivers_tamper() {
 #[cfg(feature = "ureq")]
 mod http {
     use super::*;
+    use std::time::Duration;
     use straumr_tls::TlsConnector;
     use ureq::{
         Agent,
@@ -476,7 +480,7 @@ mod http {
                 listener.local_addr().unwrap().port()
             );
             let peer = thread::spawn(move || {
-                let mut socket = Peer::accept(&listener, LIMIT);
+                let mut socket = Peer::accept(&listener, patience());
                 if mode == "handshake" {
                     let mut bytes = [0; 5];
                     socket.read_exact(&mut bytes).unwrap();
@@ -574,7 +578,7 @@ fn public_versions() {
             .build()
             .unwrap();
         let mut stream = TlsStream::new(
-            Peer::connect("example.com:443", LIMIT),
+            Peer::connect("example.com:443", patience()),
             Connection::client(&cfg).unwrap(),
         )
         .unwrap();
@@ -602,7 +606,7 @@ fn tokio_starttls_and_truncation() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::time::timeout(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
                 for clean in [false, true] {
                     let (key, cert, _, roots) = support::identity("p384");
@@ -714,9 +718,7 @@ fn tokio_blocking_verifiers_on_both_ends_do_not_wait_for_each_other() {
                 let client = TlsStream::new_async(b, Connection::client(&client).unwrap()).await;
                 (peer.await.unwrap(), client)
             };
-            let (server, client) = tokio::time::timeout(Duration::from_secs(12), ends)
-                .await
-                .unwrap();
+            let (server, client) = tokio::time::timeout(patience(), ends).await.unwrap();
             let served = server.unwrap();
             assert!(served.connection().peer_certificates().is_some());
             client.unwrap();
@@ -778,13 +780,13 @@ fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
             // The other end is there until the first one has ended.
             let peer = tokio::spawn(TlsStream::new_async(io.1, conn));
             let asked = tokio::spawn(TlsStream::new_async(io.0, asked));
-            let ended = tokio::time::timeout(Duration::from_secs(12), asked)
+            let ended = tokio::time::timeout(patience(), asked)
                 .await
                 .expect("the handshake waits for ever");
             let panic = ended.expect_err("it went on").into_panic();
             let asked_on = panic.downcast_ref::<thread::ThreadId>().unwrap();
             assert_eq!(*asked_on != thread::current().id(), blocks);
-            let peer = tokio::time::timeout(Duration::from_secs(12), peer).await;
+            let peer = tokio::time::timeout(patience(), peer).await;
             drop(peer.unwrap().unwrap());
         });
     }
@@ -795,7 +797,10 @@ fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
 #[cfg(feature = "tokio")]
 #[test]
 fn tokio_blocking_verifier_leaves_the_executor_alone() {
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
     use straumr_tls::tls::{CertificateVerifier, PeerCertificates, VerifierError};
     use tokio::io::duplex;
     struct Waits(Mutex<mpsc::Receiver<()>>);
@@ -805,7 +810,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
                 .0
                 .lock()
                 .map_err(|_| VerifierError::unavailable("poisoned"))?;
-            rx.recv_timeout(Duration::from_secs(10))
+            rx.recv_timeout(patience())
                 .map_err(VerifierError::unavailable)
         }
         fn blocks(&self) -> bool {
@@ -844,7 +849,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 tx.send(()).unwrap();
             });
-            tokio::time::timeout(Duration::from_secs(12), TlsStream::new_async(b, client))
+            tokio::time::timeout(patience(), TlsStream::new_async(b, client))
                 .await
                 .unwrap()
                 .unwrap();
@@ -866,7 +871,7 @@ fn tokio_protocol_error_sends_the_alert() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::time::timeout(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
                 let (key, cert, _, roots) = support::identity("p384");
                 let server = ServerConfig::builder(
@@ -943,8 +948,11 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
         let (listener, cfg, roots) = local();
         let addr = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
-            let mut s =
-                TlsStream::new(Peer::accept(&listener, LIMIT), Connection::server(&cfg)).unwrap();
+            let mut s = TlsStream::new(
+                Peer::accept(&listener, patience()),
+                Connection::server(&cfg),
+            )
+            .unwrap();
             s.write_all(&[3; 1000]).unwrap();
             s.close().unwrap();
         });
@@ -955,7 +963,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
             .unwrap();
         let gone = Arc::new(AtomicBool::new(false));
         let transport = Hangup {
-            inner: Peer::connect(addr, LIMIT),
+            inner: Peer::connect(addr, patience()),
             gone: Arc::clone(&gone),
         };
         let mut s = TlsStream::new(transport, Connection::client(&cfg).unwrap()).unwrap();
@@ -984,7 +992,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
             .build()
             .unwrap();
         runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::time::timeout(patience(), async {
                 for version in [TLSv1_2, TLSv1_3] {
                     let (key, cert, _, roots) = support::identity("p384");
                     let server = ServerConfig::builder(
@@ -1078,8 +1086,11 @@ fn drivers_count_accepted_bytes_when_the_flush_fails() {
     let (listener, cfg, roots) = local();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
-        let mut s =
-            TlsStream::new(Peer::accept(&listener, LIMIT), Connection::server(&cfg)).unwrap();
+        let mut s = TlsStream::new(
+            Peer::accept(&listener, patience()),
+            Connection::server(&cfg),
+        )
+        .unwrap();
         let mut got = [0; 5];
         s.read_exact(&mut got).unwrap();
         got
@@ -1090,7 +1101,7 @@ fn drivers_count_accepted_bytes_when_the_flush_fails() {
         .build()
         .unwrap();
     let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let io = FailingFlush::new(Peer::connect(addr, LIMIT), &fail);
+    let io = FailingFlush::new(Peer::connect(addr, patience()), &fail);
     let mut s = TlsStream::new(io, Connection::client(&cfg).unwrap()).unwrap();
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(s.write(b"hello").unwrap(), 5);
@@ -1152,7 +1163,7 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(patience(), async {
             let (key, cert, _, roots) = support::identity("p384");
             let server = ServerConfig::builder(
                 ServerPolicy::public(),

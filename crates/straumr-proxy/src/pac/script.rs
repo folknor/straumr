@@ -23,7 +23,6 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -211,9 +210,8 @@ fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Que
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready) = async_channel::bounded(1);
     let worker_budget = budget.clone();
-    thread::Builder::new()
-        .name("straumr-pac".into())
-        .stack_size(limits::SCRIPT_STACK)
+    straumr_diagnostics::NamedThread::new("pac")
+        .with_stack_size(limits::SCRIPT_STACK)
         .spawn(move || {
             let _slot = slot;
             RUNTIME.set(runtime);
@@ -678,11 +676,8 @@ fn own_address(v6: bool) -> Option<IpAddr> {
         }
     }
 }
-/// Whether the system could not look up a name, where it says so. Unix has a code
-/// only for a failure of its own and not for a name that does not exist. Windows
-/// has one for everything: these are WSAEMFILE and WSAENOBUFS.
+/// Unix reserves raw resolver errors for system failures. Winsock also
+/// assigns codes to missing names, so only count known resource failures there.
 fn lookup_broke(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::OutOfMemory
-        || e.raw_os_error()
-            .is_some_and(|code| !cfg!(windows) || matches!(code, 10024 | 10055))
+    straumr_time::tcp::exhausted(e) || (cfg!(unix) && e.raw_os_error().is_some())
 }

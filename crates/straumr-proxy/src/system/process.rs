@@ -157,16 +157,13 @@ fn supervise(
     let mut alarm = end.alarm();
     let wake = Waker::from(Arc::new(Supervisor(thread::current())));
     let mut context = Context::from_waker(&wake);
-    let mut interval = helper::FIRST_POLL;
+    let mut pauses = straumr_time::Backoff::new(helper::FIRST_POLL, helper::MAX_POLL);
     loop {
         match child.0.try_wait() {
             Ok(Some(status)) => return Ok(Some((out, status))),
             // It can close its output and stay.
             Ok(None) if alarm.poll(&mut context).is_ready() => return Err(Failure::Deadline),
-            Ok(None) => {
-                thread::park_timeout(interval);
-                interval = (interval * 2).min(helper::MAX_POLL);
-            }
+            Ok(None) => thread::park_timeout(pauses.pause()),
             Err(error) => return Err(Failure::Wait(error)),
         }
     }

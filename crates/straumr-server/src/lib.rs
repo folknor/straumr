@@ -328,7 +328,7 @@ impl TcpOptions {
     /// goes by, leaves both to the system.
     #[cfg(feature = "web")]
     pub(crate) const WEB: Self = Self {
-        keepalive: Some(Duration::from_secs(60)),
+        keepalive: Some(straumr_time::tcp::DEFAULT_TCP_KEEPALIVE),
         user_timeout_floor: Some(Duration::from_secs(90)),
     };
 
@@ -361,32 +361,7 @@ impl TcpOptions {
             reason = "`apply` knows what a refusal means"
         )]
         socket.set_tcp_nodelay(true)?;
-        if let Some(idle) = self.keepalive.and_then(straumr_time::limit) {
-            // socket2 truncates to the platform unit. Zero is not a
-            // usable idle time on Linux.
-            let tick = if cfg!(windows) {
-                Duration::from_millis(1)
-            } else {
-                Duration::from_secs(1)
-            };
-            // Linux refuses more, and then every connection would fail over a
-            // setting. A probe that comes sooner does no harm.
-            const LONGEST: Duration = Duration::from_secs(32_767);
-            let idle = socket_timer(idle, tick).min(LONGEST);
-            let keepalive = socket2::TcpKeepalive::new().with_time(idle);
-            // Windows takes the time and the interval between probes together,
-            // and socket2 gives zero for one that is not named. Without a pause
-            // between the probes a distant peer's answer to the first can come
-            // too late to save the connection. One second is the system's
-            // default. Unix keeps its own.
-            #[cfg(windows)]
-            let keepalive = keepalive.with_interval(Duration::from_secs(1));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "`apply` knows what a refusal means"
-            )]
-            socket.set_tcp_keepalive(&keepalive)?;
-        }
+        straumr_time::tcp::Keepalive::new(self.keepalive).apply(socket)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(floor) = self.user_timeout_floor.and_then(straumr_time::limit) {
             // A signed count of milliseconds, where zero is the default.
@@ -414,6 +389,7 @@ fn refused_as_over(error: &std::io::Error) -> bool {
 
 /// Bias the value so socket2's truncation to whole ticks rounds up.
 /// Zero gets the shortest explicit timer, never the kernel default.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn socket_timer(time: Duration, tick: Duration) -> Duration {
     time.max(Duration::from_nanos(1))
         .saturating_add(tick - Duration::from_nanos(1))
@@ -486,13 +462,6 @@ fn tcp_keepalive_rounds_up_to_what_the_kernel_takes() {
             Duration::from_secs(seconds)
         );
     }
-}
-
-fn spawn_named<T: Send + 'static>(
-    name: &str,
-    run: impl FnOnce() -> T + Send + 'static,
-) -> std::io::Result<std::thread::JoinHandle<T>> {
-    std::thread::Builder::new().name(name.into()).spawn(run)
 }
 
 fn invalid_response() -> Response {

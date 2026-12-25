@@ -548,7 +548,7 @@ mod tests {
     #[test]
     fn a_timeout_is_positive_and_at_most_a_day() {
         let tick = Duration::from_nanos(1);
-        let day = Duration::from_secs(86_400);
+        let day = MAX_TIMEOUT;
         for valid in [tick, day] {
             assert_eq!(SessionTimeout::new(valid).unwrap().get(), valid);
         }

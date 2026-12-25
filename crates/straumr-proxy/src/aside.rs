@@ -1,7 +1,7 @@
 //! Calls to the system that nothing interrupts, such as reading a file whose
 //! server is gone.
 use crate::tuning::{NoAnswer, answer};
-use std::{io, thread};
+use std::io;
 use straumr_http::Cutoff;
 
 /// Why there is no result.
@@ -44,7 +44,7 @@ fn spawn<T: Send + 'static>(
 ) -> Result<T, Unanswered> {
     let (tx, rx) = async_channel::bounded(1);
     let until = end.clone();
-    thread::Builder::new()
+    straumr_diagnostics::NamedThread::new("aside")
         .spawn(move || {
             // The thread can get to run late.
             let result = (!until.expired()).then(work);
@@ -118,6 +118,7 @@ mod tests {
     use super::*;
     use std::{
         sync::{Arc, Mutex, mpsc},
+        thread,
         time::{Duration, Instant},
     };
     use straumr_http::{Clock, SystemClock};

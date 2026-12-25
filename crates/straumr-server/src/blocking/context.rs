@@ -116,11 +116,7 @@ impl<'a> Context<'a> {
 
     pub(super) fn wait_slice(&self) -> std::time::Duration {
         if self.monitor {
-            self.driver
-                .config
-                .disconnect_poll_interval
-                .get()
-                .min(crate::time::MAX_WAIT)
+            straumr_time::wait_step(self.driver.config.disconnect_poll_interval.get())
         } else {
             self.driver.io.read_slice()
         }

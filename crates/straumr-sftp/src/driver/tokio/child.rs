@@ -180,6 +180,8 @@ struct Killed(Process);
 #[cfg(unix)]
 impl Drop for Killed {
     fn drop(&mut self) {
+        // Nothing is said of an error here. If the wait has ended with one, its task
+        // reports that and then drops this, so it would be told twice.
         if matches!(look(&self.0), Ok(None)) {
             orphans::adopt(Arc::clone(&self.0));
         }
@@ -191,9 +193,12 @@ impl Drop for Killed {
 mod orphans {
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::thread;
-    use std::time::Duration;
+
+    use straumr_diagnostics::NamedThread;
+    use straumr_time::Backoff;
 
     use super::{Process, look};
+    use crate::limits::{ORPHAN_BACKOFF_MAX, REAP_BACKOFF_INITIAL};
 
     struct Orphans {
         waiting: Vec<Process>,
@@ -223,33 +228,39 @@ mod orphans {
         }
         orphans.reaper = true;
         drop(orphans);
-        let started = thread::Builder::new()
-            .name("sftp-orphans".to_owned())
-            .spawn(run);
-        if let Err(error) = started {
+        if NamedThread::new("orphans").spawn(run).is_err() {
             lock().reaper = false;
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpWorkerStartFailed {
-                kind: error.kind()
-            });
         }
     }
 
     fn run() {
-        let mut pause = Duration::from_millis(1);
+        // Even a kill can take for ever, or be refused.
+        let mut pauses = Backoff::new(REAP_BACKOFF_INITIAL, ORPHAN_BACKOFF_MAX);
         loop {
+            let mut lost = Vec::new();
             let mut orphans = lock();
-            orphans
-                .waiting
-                .retain(|process| matches!(look(process), Ok(None)));
-            if orphans.waiting.is_empty() {
+            orphans.waiting.retain(|process| match look(process) {
+                Ok(exit) => exit.is_none(),
+                // Asking again would say the same: nobody can wait for it any more.
+                Err(error) => {
+                    lost.push(error);
+                    false
+                }
+            });
+            let done = orphans.waiting.is_empty();
+            if done {
                 // Under the same lock: one that comes later gets a new thread.
                 orphans.reaper = false;
+            }
+            // The observer is somebody else's code.
+            drop(orphans);
+            for error in lost {
+                crate::process::report_stop_failure(&error);
+            }
+            if done {
                 return;
             }
-            drop(orphans);
-            thread::sleep(pause);
-            // Even a kill can take for ever, or be refused.
-            pause = (pause * 2).min(Duration::from_secs(1));
+            thread::sleep(pauses.pause());
         }
     }
 }
@@ -284,10 +295,7 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::os::fd::OwnedFd;
     use std::rc::Rc;
-    use std::sync::mpsc;
     use std::task::{Context, Waker};
-    use std::thread;
-    use std::time::{Duration, Instant};
 
     use ::tokio::runtime::Builder;
     use rustix::io::Errno;
@@ -299,11 +307,9 @@ mod tests {
 
     /// One that has ended can still be asked for until it is reaped.
     fn is_reaped_soon(pid: Pid) {
-        let started = Instant::now();
-        while test_kill_process(pid) != Err(Errno::SRCH) {
-            assert!(started.elapsed() < Duration::from_secs(10), "still there");
-            thread::sleep(Duration::from_millis(5));
-        }
+        straumr_test_support::eventually("the process to be reaped", || {
+            test_kill_process(pid) == Err(Errno::SRCH)
+        });
     }
 
     /// No pipe can be registered with a runtime that is gone, and nobody there reaps.
@@ -361,14 +367,13 @@ mod tests {
     /// The time of the runtime stands still, since there is always something to do.
     #[test]
     fn an_end_is_noticed_while_time_is_paused() {
-        let (done, wait) = mpsc::channel();
-        thread::spawn(move || {
+        let exit = straumr_test_support::watched(straumr_test_support::patience(), || {
             let runtime = Builder::new_current_thread()
                 .enable_all()
                 .start_paused(true)
                 .build()
                 .unwrap();
-            let exit = runtime.block_on(async {
+            runtime.block_on(async {
                 ::tokio::spawn(async {
                     loop {
                         ::tokio::task::yield_now().await;
@@ -386,10 +391,8 @@ mod tests {
                 assert!(early.is_pending());
                 drop(input);
                 end.await.unwrap()
-            });
-            done.send(exit).unwrap();
+            })
         });
-        let exit = wait.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(exit.success());
     }
 }

@@ -130,69 +130,6 @@ Enforce: `getrandom::fill` in `disallowed_methods` outside one function of the f
   a caller has to use for each form. A source in `Config` would serve both. Other crates of the family use
   `getrandom` the same way.
 
-## SHR-003 - Two diagnostic events for one entropy failure
-
-*From `foundations`; paths relative to `crates/`.*
-*The same failure has two names.*
-
-`EntropyUnavailable` and `TlsEntropyUnavailable`. The second comes from `ConfigRng`
-and `translate::entropy`, the first from ws, http, sftp, proxy, the server's
-self-signed identity and from inside straumr-tls itself (`ambient_salt`). So the
-prefix does not tell the crate, and an observer that watches for one misses the
-other. `straumr-tls/tests/diagnostics.rs` watches the `Tls` one alone.
-
-Also, who reports is repeated: six sites wrap a source in `inspect_err(|_|
-report!(EntropyUnavailable))`. With one entropy source type (SHR-002) the source
-reports, and a site cannot forget.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*Two events for entropy, and one of them also reports a setting.*
-
-`TlsEntropyUnavailable` comes from `ConfigRng` (`tls/connection/mod.rs`) and `EntropyUnavailable` from
-`ambient_salt` (`rsa/private_op.rs`) in the same crate, and from server, proxy and ws. The names suggest a
-difference in subject, but both can be TLS. Whoever watches for one misses the other.
-`tests/diagnostics.rs` filters for `TlsEntropyUnavailable` alone, so it would not see the
-other one if a draw reported both.
-
-`entropy()` in `tls/connection/translate.rs` also reports `TlsEntropyUnavailable` for
-`ConfigError::MissingEntropySource`. That is a build error which the caller gets in its hand, before
-there is a connection, and nothing was drawn. No other `ConfigError` is an event.
-
-Move: one `EntropyUnavailable`, with a field for the user of the bytes if anybody needs it, and no event for
-the config error. Enforced by: having one variant.
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-*Two diagnostic events for one condition.*
-
-`straumr-diagnostics` has `EntropyUnavailable` and `TlsEntropyUnavailable`. The TLS
-crate emits the second for a connection and the first for RSA blinding, where a
-signature goes on with less protection. An observer cannot tell from the name that
-the first, coming from the TLS crate, means "degraded" and in all other crates
-"refused". Neither has a field that says what the entropy was for, and
-`RngError` is dropped. Each reporting site in ws, http and sftp also writes the
-same `inspect_err` and `report!` by hand.
-
-Move: one event with a purpose and an outcome, reported by the one provider of
-finding SHR-002.
-
-Enforceable: by the enum, once there is one variant.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*Entropy failure is two events, and RSA uses the general one.*
-
-`straumr_diagnostics::Event` has `EntropyUnavailable` and `TlsEntropyUnavailable`.
-The connection code of `straumr-tls` reports the second. `ambient_salt` in
-`rsa/private_op.rs` reports the first, which straumr-http, -ws, -sftp, -proxy and
--server use too. Someone filtering for TLS misses it, and whoever sees it cannot
-tell which component it was. In this case the operation did not fail either: it
-went on with a zero salt. That deserves its own event, since the other uses mean
-"refused". A textlint can require that `straumr-tls` names only `Tls*` events.
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-- **`Entropy`** is well carried, but its event is reported at level `Debug`, and the same condition
-  has two events, `EntropyUnavailable` and `TlsEntropyUnavailable`.
-
 ## SHR-005 - Events leave out whose they are and what one would need
 
 *From `foundations`; paths relative to `crates/`.*
@@ -425,140 +362,6 @@ depend on, and which has `Over` already) that says "`Debug` of this type quotes 
 leaves only the lists. Enforced by: a textlint against `get_ref().is_none()` and `field("kind", &..kind())` outside
 the owner, in the manner of `ct-barrier-owner`. That a list is complete can only be tested: the
 list of public error types in `tests/errors.rs` of straumr-family-tests could be run through it.
-
-## SHR-011 - The TCP keepalive rule exists twice and has diverged
-
-*From `foundations`; paths relative to `crates/`.*
-
-- `straumr-http/src/socket/connect.rs`, `prepare`: hands the duration to
-  socket2 as it is. A time the kernel does not take fails the dial as
-  `DialError::Local`. The rustdoc of `Config::tcp_keepalive` says so (Linux
-  takes 1 to 32767 seconds, Unix drops a fraction).
-- `straumr-server/src/lib.rs`, `TcpOptions::set`: rounds up to a whole tick
-  (`socket_timer`) and clamps to 32767 seconds, with a comment saying why: "Linux
-  refuses more, and then every connection would fail over a setting."
-
-So `Duration::from_millis(500)` works on an accepted socket and fails every dial
-on Linux. The Windows part, one second between probes with a seven-line comment,
-is copied word for word in both. The default of 60 s is written twice as well:
-`straumr_http::socket::DEFAULT_TCP_KEEPALIVE`, which straumr-proxy and straumr-ws
-read, and the literal in `TcpOptions::RUNTIME`.
-
-The client's version is also the "typo fails hours in" case:
-`Config::validate` checks `connect_timeout`, `ping_timeout` and every limit, and
-not `tcp_keepalive`, so a value that no dial can use passes construction. The
-same goes for `Dialer::with_tcp_keepalive` and `ProxyConnector::with_keepalive`,
-whose rustdoc does not mention the range. `Duration::MAX` is mapped to "off" three times on the
-way (`Client::acquire` or `Dialer::prepare`, then `prepare`), because the field
-in `Target` is a bare `Option<Duration>`.
-
-Move: one type, say `straumr_time::sockets::Keepalive`, made from a `Duration`
-once, that holds the rounding, the clamp, `MAX` as off, the Windows interval and
-the default, and that applies itself to a socket. Both crates take that type.
-
-Enforceable: yes. Put `socket2::Socket::set_tcp_keepalive` in no
-`expect(clippy::disallowed_methods)` outside that module: the ban is there
-already, so a textlint for `TcpKeepalive::new` with one excluded file is enough.
-The type makes an unchecked value unrepresentable in `Target`.
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*TCP keepalive: one rule, two implementations. Fact: they disagree.*
-
-`TcpOptions::set` in `lib.rs` rounds up to a whole tick, makes zero the shortest time and
-clamps to 32767 s ("Linux refuses more, and then every connection would fail over a
-setting"). `prepare` in `crates/straumr-http/src/socket/connect.rs` does none of that and
-says so: the same `Duration::ZERO` or ten hours that a server accepts makes every dial of
-a client fail. The Windows part (interval of one second) is copied word for word with its
-comment. The 60 s default is there twice too: `TcpOptions::RUNTIME` here and
-`socket::DEFAULT_TCP_KEEPALIVE` there. Each side documents its choice, but the family has two
-answers to one question, and the client's answer comes at the dial and not from
-`Config::validate`, which does not look at `tcp_keepalive`.
-Fix: a `keepalive(Duration) -> TcpKeepalive` in `straumr_time::sockets`, which already owns
-"what waiting takes on each system", with one policy. Enforce: a textlint that allows
-`TcpKeepalive::new` in that file alone.
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-*A keepalive that the system refuses is found at the first dial.*
-
-`Config::tcp_keepalive` says "A time the system does not take fails the dial: Linux takes 1 to 32767
-seconds". `Config::derive` does not look at it. `tests/driver.rs` pins the outcome: 40,000 seconds gives a
-client that is built without complaint and whose every request fails with `Local(Socket)`. A value in the
-wrong unit is a startup mistake that surfaces as a fault of the host.
-
-Repair: in `derive`, set the option on a fresh socket through `socket::connect::prepare`, and refuse with
-`InvalidSetting("tcp_keepalive")`. That asks the running system and needs no table of ranges. If a client
-must be constructible where no socket can be made, distinguish the failure to make one from the failure to
-set the option.
-
-Enforce: a row in `driver_refuses_a_setting_that_no_request_can_work_with`.
-
-*From `foundations`; paths relative to `crates/`.*
-
-- The same file on keepalive ("`None` or `Duration::MAX` keeps the OS default")
-  leaves out that the client refuses at the dial what the server rounds (SHR-011).
-
-## SHR-012 - A day is spelled in many places, and so is the way to cap by it
-
-*From `foundations`; paths relative to `crates/`.*
-*A day is spelled five times, and the way to cap by it about fifteen.*
-
-`straumr_time::MAX_WAIT` is the owner. Copies:
-
-- `straumr-server/src/tls/stream.rs`, `READ_TIMEOUT`, and
-  `straumr-server/src/web/blocking.rs`, `READ_TIMEOUT`: the same constant with the
-  same meaning (how long a taken-over stream reads unless told otherwise), defined
-  twice in one crate.
-- `straumr-sftp/src/types.rs`, `MAX_TIMEOUT` (86 400): the upper end of a
-  `SessionTimeout`. `docs/timeouts-and-errors.md` calls both "one day" as if it
-  were one rule.
-- Tests: `straumr-http/tests/driver.rs` (`Recorder::check`), the `day` in
-  `straumr-tls/src/tls/signer.rs`.
-
-`Deadline::wake` exists so that nobody writes the cap. It returns an `Instant`,
-while most callers in straumr-server need a `Duration`, so they write
-`end.instant().map(|_| end.left(now).min(MAX_WAIT))` or
-`left.min(MAX_WAIT)`: `admission.rs`, `blocking/listener.rs`, `web/runtime.rs`,
-`web/concurrency.rs`, `web/park.rs`, `tls/stream.rs`, `blocking/context.rs`,
-`blocking/transport.rs`. `straumr-server/src/web/sync.rs` and `straumr-tls/src/tls/signer.rs` do call
-`wake`, and then subtract `now` again.
-
-Move: `Deadline::step(now) -> Option<Duration>` (what is left, at most
-`MAX_WAIT`, `None` for never), use it in all of these, and make `MAX_WAIT` private
-to `straumr-time` except for `straumr-sftp`'s limit, if that is meant to be the same day.
-
-Enforceable: a textlint on `\.min\((?:crate::time::)?MAX_WAIT\)` and on
-`24 \* 60 \* 60|86_400` in `crates/*/src/**` outside `straumr-time`, or simply
-the constant no longer being public.
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*"A day" is spelled three times. Fact: two constants with one name.*
-
-`tls/stream.rs` has `pub(crate) const READ_TIMEOUT = 24 * 60 * 60 s`, `web/blocking.rs`
-has a private `READ_TIMEOUT` of the same value and the same doc comment, and
-`straumr_time::MAX_WAIT` is the same day a third time. They are two halves of one rule
-("the read timeout of a stream that was taken over"), one for TLS and one for plain. If one
-is changed, a session behaves differently over HTTPS. The TLS one is also used as the
-default *write* timeout under a name that says read, while the web stream takes
-`TransportConfig::write_timeout`.
-Fix: one `TAKEN_OVER_TIMEOUT` in `time.rs`, defined as `MAX_WAIT` if that is what it means.
-Enforce: textlint for `24 * 60 * 60` outside `straumr-time`.
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-*A day, twice, and the family's rule for a timeout, a second time.*
-
-`MAX_TIMEOUT` is 86 400 seconds, `straumr_time::MAX_WAIT` is `24 * 60 * 60`, in a crate
-that this one depends on. `devtools/bench/src/sftp/idle.rs` clamps with a third
-`86_400`. Behind the number stands a policy: everywhere else in the family
-`Duration::MAX` means off, and here it is refused, which `docs/timeouts-and-errors.md` has
-to explain twice. Within the crate it differs again. `Sftp::set_deadline` takes any
-duration, `MAX` for off and zero for "at once".
-
-The day is not needed for safety: `Deadline::after` clamps and `Alarm` waits in pieces.
-The one consumer with a bound is `ConnectTimeout`, which `ssh` reads as a C integer.
-
-Move: drop the type for `straumr_time::NonZeroDuration`, take `MAX` for off, leave
-`ConnectTimeout` out of the command line then, and clamp a long one there.
-Enforce: the shared type in the signature.
 
 ## SHR-013 - `run_both` and `contain` are copied between two crates, with relatives in two more
 
@@ -854,23 +657,6 @@ stream, keep `retry` and say why.
 Enforce: a textlint on `ErrorKind::Interrupted` in `src/` outside `transport.rs` and
 `Shared::attempt`.
 
-## SHR-018 - "Not a kind that asks for another try" is spelled five times
-
-*From `foundations`; paths relative to `crates/`.*
-
-`WouldBlock | Interrupted => Other` in `straumr-server/src/failure.rs` (`lasting`),
-`straumr-server/src/web/filter.rs` (`Chain::fail`), `straumr-server/src/web/sync.rs`
-(`terminal`), `straumr-sftp/src/error.rs` (`From<Error> for io::Error`), and
-`straumr-tls/src/connector.rs` (`Wire::write`). The rule is the error model's
-("Streams") and `over` is the version for a stream that has ended. The five agree
-today on the kinds. `TimedOut` is the open question: `over` treats it as "go on",
-sftp passes it through on purpose, the server's two leave it alone without a word.
-
-Move: `straumr_time::lasting(kind)` beside `over`, with the `TimedOut` question
-answered in its rustdoc.
-
-Enforceable: textlint on `WouldBlock \| (io::)?ErrorKind::Interrupted => .*Other`.
-
 ## SHR-019 - What macOS says to an option of a dead socket, three times
 
 *From `foundations`; paths relative to `crates/`.*
@@ -886,69 +672,6 @@ fails there where the server goes on. I cannot tell from reading whether it can.
 Move: one `refused_as_over(&io::Error)` in `straumr_time::sockets`, used by all.
 Enforceable: textlint on `target_vendor = "apple"` near `INVAL`/`InvalidInput`; weak.
 A macOS test that resets a peer and then applies each option is the real one.
-
-## SHR-020 - "This process has run out of something" is classified three times
-
-*From `foundations`; paths relative to `crates/`.*
-
-`straumr-http/src/socket/connect.rs` (`os::EXHAUSTED`, `exhausted`),
-`straumr-server/src/blocking/listener.rs` (the recoverable accept errors),
-`straumr-proxy/src/pac/script.rs` (`lookup_broke`). Each has EMFILE, ENFILE and
-ENOBUFS or 10024 and 10055, and `OutOfMemory`. The Winsock numbers are bare
-literals in three files. They agree today. The accept list has more on top, which
-is its own.
-
-Move: `straumr_time::sockets::exhausted(&io::Error)`. Enforceable: textlint on
-`\b100(24|55)\b` outside the owner (excluding `straumr-tls`, where RFC 10024 is
-cited).
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-*The same Windows error codes, and the same question, in two crates.*
-
-`lookup_broke` in `pac/script.rs` has `10024 | 10055` (WSAEMFILE, WSAENOBUFS);
-`os::EXHAUSTED` in straumr-http's `socket/connect.rs` has the same two, behind
-`DialError::lookup`. Both decide "did the lookup fail on this side?". On Unix they
-already differ: here every raw code counts, there three. The PAC engine also has its own
-`to_socket_addrs` on its own 16 threads (`DNS_WORKERS`) beside straumr-http's `DnsPool`,
-whose shared default is 16 too. One process can thus have 32 blocked resolver threads
-under two limits of the same size with no common owner.
-
-Move: `resolve` in `pac/script.rs` asks `DialError::lookup` and matches `Local`.
-Whether it can share `DnsPool` is a design question: it fails at once without a permit
-where the pool waits.
-
-## SHR-021 - Doubling pauses and waits for a child are written per site
-
-*From `foundations`; paths relative to `crates/`.*
-*Doubling pauses: three small types and one inline.*
-
-`Backoff` in `straumr-tls/src/stream/signing.rs` (50 us to 10 ms), `Backoff` in
-`straumr-sftp/src/process.rs` (1 ms to 50 ms), and inline in
-`straumr-sftp/src/driver/tokio/child.rs`, `orphans::run` (1 ms to 1 s), in the
-file that uses the crate's own `Backoff` a hundred lines above. The proxy's login backoff is
-computed from a count and is another thing.
-
-Move: `straumr_time::Backoff::new(first, longest)`. The upper ends then stand where
-they are chosen. Not enforceable beyond review.
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-*Four ways to wait for a child process.*
-
-- blocking driver: `wait_for_process` asks with `Backoff` (1 ms doubling to 50 ms), and the
-  keeper thread calls `wait`;
-- Tokio driver: `ended`, with the signal of the system and `Backoff`;
-- Tokio driver: `orphans::run`, with its own doubling from 1 ms to 1 s, written inline;
-- straumr-proxy: `HELPER_POLL`, a fixed millisecond, in `system/process.rs`.
-
-The third is a copy of `Backoff` with another end. Its rule for a failed `try_wait` is
-different as well: `retain(... Ok(None))` drops such a process without a word, while the
-others report it.
-
-Move: `Backoff::up_to(max)`, used by all in this crate. The two crates cannot share code
-today, since no published crate that both use is about processes. `system/process.rs` runs
-a helper to its end and reads its output. That is a different job, and I would not force
-the two together. But see EDGE-051.
-Enforce: `thread::sleep` in `disallowed_methods` for this crate, with one `expect`.
 
 ## SHR-022 - How often a wait looks up is chosen per site
 
@@ -1138,84 +861,6 @@ the capacity's lock". Keep the stage inside `Shared`, keyed by a place number, a
 
 Enforce: by the structure.
 
-## SHR-026 - Threads have two naming schemes, or no name
-
-*From `foundations`; paths relative to `crates/`.*
-*Thread names.*
-
-`straumr-http`, `straumr-pac`, `straumr-conn`, `straumr-stub`, `straumr-poll`,
-`straumr-worker`, `straumr-tls-timer`, `straumr-tls-worker`. But `sftp-read`,
-`sftp-write`, `sftp-process`, `sftp-interrupt` and `sftp-orphans` in straumr-sftp, and no name
-in `straumr-proxy/src/aside.rs`, whose threads are the ones that can be left
-behind for hours on a dead file server and that an operator will find in a thread
-list. Also, only sftp and the server's poller report a thread that could not be
-started; `aside`, the PAC worker, `straumr-http/src/session/home.rs`,
-`reactorless.rs` and `Threads::start` leave that to the returned error.
-
-Move: `spawn_named` (`straumr-server/src/lib.rs`) into the shared crate, adding the
-`straumr-` prefix and one diagnostic event. Enforceable: textlint on
-`thread::(Builder::new|spawn)` in `crates/*/src/**` non-test code.
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-*Threads left behind are bounded, but anonymous.*
-
-Every place has its semaphore. But `aside` starts its threads without a name
-(`thread::Builder::new()`), so a process with 60 threads stuck in `open` on a dead mount
-shows 60 times the name of the program. The PAC worker has one (`straumr-pac`). Give
-`aside` a `&'static str`.
-
-## SHR-027 - The names of threads are an interface to tests and benches
-
-*From `tooling`; paths relative to the repository.*
-*The names of the client's and the SFTP driver's threads are copied into the instruments.*
-
-`PUMP = "straumr-http"` in `devtools/bench/src/http/idle.rs` copies a literal of
-`straumr-http/src/session/home.rs`; `WORKER = "sftp-process"` in `sftp/idle.rs` copies one of
-`straumr-sftp/src/driver/blocking.rs`, which a unit test in that file repeats again. Both are how the
-instruments count what is alive.
-
-A rename of the first fails the bench loudly (`live_connections` is compared). A rename of the second does not:
-- `--case stop-to-join` waits until no thread of that name is left. With another name there is none from
-  the start, so the window closes at once and the record says `workers_gone_ms` near zero and
-  `stderr_threads_left = 0`, which is the picture of a perfect result. The module comment says
-  "a change that strands the worker cannot pass for one that saves wake-ups". It can.
-- `--case idle` records `stderr_threads = 0` and passes.
-
-The only sign is a `note:` on stderr from `open`, which the script does not look at. The note's comment
-says that a revision without the worker is to be measured all the same, but the script cannot
-tell the two apart.
-
-Fix: `sftp-idle.lua` fails unless `stderr_threads` equals `sessions`, and the instrument reports the
-workers it saw *before* the window in the stop case. Better, a public constant or a count from the
-library behind `cfg(straumr_bench)`, as `straumr_tls::bench::kernels` does for kernels. Enforceable: by that item
-(the bench stops compiling), or the check in the script plus a contract test.
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-*Names of threads as bare strings, repeated in a bench.*
-
-`"sftp-read"`, `"sftp-write"`, `"sftp-process"` and `"sftp-interrupt"` are literals in
-`driver/blocking.rs`, and are public through `Error::WorkerSpawn::name`. `"sftp-orphans"` is
-in `driver/tokio/child.rs`. The bench `sftp-idle` has `WORKER = "sftp-process"` and counts
-threads by it. After a rename its `stop-to-join` would count no threads left and end at
-once, the very result it exists to distinguish from a fault. It prints a note on standard
-error and exits with success.
-
-Move: a closed enum `Worker` for the field in the error, with the names in one place. The
-bench fails if `open` did not find one worker for each session.
-Enforce: the enum. The copy in the bench is forced, since it reads `/proc`. The failure
-then keeps it in step.
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-*The names of the threads are an interface to the tests.*
-
-`"straumr-worker"` is spelled in `sync.rs`, `tests/runtime.rs` and
-`tests/concurrency.rs`, which counts threads by it. `"straumr-poll"` is spelled in
-`park.rs` and its tests, where a clock panics only on that thread. `workers()` there is used as
-`while workers() > WAITING / 2`, so if the name of the thread changes, the count is zero
-and `routes_share_a_limit_and_wait_without_a_thread` passes without having looked. The
-integration tests cannot see the crate's constants, so the copy needs a guard: assert once
-that a known worker is found.
-
 ## SHR-028 - PEM is split into blocks at many places, by different rules
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -1290,75 +935,6 @@ in `der`, would fix both. Enforceable by the signature, or by a text rule on
 `straumr-tls` takes one block. `RootCertStore::add_pem` there takes one certificate as well, so
 whoever has a bundle of roots has to write the same split again. An iterator over blocks belongs
 in `der/pem.rs`, for both.
-
-## SHR-029 - `h2` as a protocol name has no owner
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*`h2` is spelled in three crates, and `http/1.1` in one.*
-
-`ALPN_HTTP_11` is public in `lib.rs` and used by all. `h2` is `H2` in `tls/config.rs` (`pub(crate)`), `ALPN_H2` in
-`straumr-server/src/exchange.rs`, and a literal in `straumr-http/src/transport.rs`. The TLS crate applies rules of
-its own to that name: `Http2NeedsTls13` and never choosing it on TLS 1.2. Those rules go by equality of bytes, so the copies must agree. They do.
-
-Move: `pub const ALPN_H2` beside the other one. Enforced by: a textlint for `b"h2"` in `crates/*/src` outside `lib.rs`, with `test_code = "skip"`.
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-*`"h2"` has an owner in every crate but none in common.*
-
-`straumr_tls::ALPN_HTTP_11` is public and used by all crates. For HTTP/2 there is a literal in
-`transport.rs`, `ALPN_H2` in `straumr-server/src/exchange.rs`, and a private `H2` in
-`straumr-tls/src/tls/config.rs`, which the TLS crate applies rules to. A protocol name cannot change, so this
-costs only the search.
-
-Repair: `straumr_tls::ALPN_H2` beside the other.
-
-Enforce: a textlint on `b"h2"` in `crates/*/src` with one exception.
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*`h2` as an ALPN name has no public owner.*
-
-`straumr_tls` exports `ALPN_HTTP_11`.
-`h2` is `pub(crate) const H2` in `crates/straumr-tls/src/tls/config.rs`, `ALPN_H2` in
-`exchange.rs`, and a literal in `crates/straumr-http/src/transport.rs`. So a pair of names
-that is always used together has one half exported. Fix: `straumr_tls::ALPN_H2`.
-Enforce: textlint for `b"h2"` in `crates/*/src` with `test_code = "skip"`, as
-`tls-codepoint-owner` does.
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- The ALPN names: `http/1.1` is owned by `straumr-tls` (`ALPN_HTTP_11`), `h2` is
-  spelled in `straumr-tls` (private `H2`), `straumr-server` (`ALPN_H2`) and
-  `straumr-http` (`transport.rs`). The crate with the HTTP/2 engine has no constant
-  for the protocol's name.
-
-## SHR-030 - Default ports and the scheme are written in several crates
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-*Default ports, and three enums for the scheme.*
-
-`scheme.rs` owns `Transport::default_port()`, and `straumr-ws/src/url.rs` uses it.
-`same_authority` in `h2/conn/fields.rs` has its own `80`/`443`, and so does
-`Scheme::default_port` in `straumr-proxy/src/proxy.rs`. That proxy crate already
-uses `WebScheme` and `Transport` in `target.rs`.
-
-Under it are the types. `h2::conn::Scheme { Http, Https }` repeats
-`WebScheme::{Http, Https}`, with its own `as_str`, and `map_request` matches the
-names itself and does not call `WebScheme::parse`. `straumr-http/src/session/http2.rs`
-turns `url.scheme() == "https"` into one and everything else into `Scheme::Http`.
-Admission keeps other schemes out before that, but the branch is an else for
-"not https" where a refusal was owed.
-
-Move: `RequestParts` and `Event::Request` take `Transport`, or a `Scheme` that has
-`From<Transport>` and `transport()`; delete the two port tables.
-Enforce: a textlint for `=> 80|=> 443` outside `scheme.rs`.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*The port 443 is in five crates.*
-
-`TlsConnector::connect` reports `port_u16().unwrap_or(443)`. The same number is in `straumr-http-core` twice (`scheme.rs` and
-`h2/conn/fields.rs`), in `straumr-proxy/src/proxy.rs` and in `straumr-ws/src/url.rs`. straumr-tls depends on none of
-them, and should not for one number, so this copy has to stay. The value cannot change, so nothing needs to keep the copies in step. In
-the crates that do depend on straumr-http-core its `Scheme` should be the one place. Enforced by: not worth a rule here.
 
 ## SHR-031 - Defaults are copied into prose with nothing that compares them
 
@@ -1536,49 +1112,17 @@ Unix seconds, so as not to depend on `straumr-tls`.
 
 Enforce: no, short of review.
 
-## SHR-035 - The patience of tests is chosen per file
-
-*From `foundations`; paths relative to `crates/`.*
-*"Fail rather than hang", per file.*
-
-`watched` in `straumr-family-tests/tests/sftp_process.rs` and again in
-`straumr-sftp/src/driver/blocking.rs`; `guarded` in
-`straumr-family-tests/tests/stuck.rs`; the guard thread in
-`straumr-time/src/socket.rs`; the same in
-`straumr-tls/src/stream/reactorless.rs`. `HandClock::sleep_after` and
-`HandClock::run_out` are themselves without a bound: a sleep that never comes
-hangs the test until nextest's limit, without a word about what it waited for.
-Move: `watched(limit, work)` and `eventually(what, condition)` in test support, and
-use the first inside `sleep_after`. The limits of these waits are a private
-`LIMIT` of 2, 3, 5, 10, 20 or 60 seconds in each file. There is no way to raise them all on a
-slow machine; one constant with an environment variable
-(`STRAUMR_TEST_PATIENCE`) in test support would be one.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-*Guards for time are chosen per test.*
-
-`tests/drivers.rs` has `LIMIT` of 5 s and besides that bare 5, 8, 10 and 12 s. `tests/openssl.rs` has 4 s four times,
-`ureq_projects.rs` a `GUARD` of 3 s and a `DEADLINE` of 250 ms, `reactorless.rs` `LONG` of 10 s. All but the deadlines under
-test mean "long enough that only a hang reaches it". On a loaded CI runner the 3 s and 4 s go first. Move: one constant in
-`straumr-test-support`, used by `Peer` too. Enforced by: a textlint is possible but noisy, since tests also need short times.
-
-## SHR-036 - Nine counting allocators
+## SHR-035 - Many tests still choose their own patience
 
 *From `foundations`; paths relative to `crates/`.*
 
-`GlobalAlloc` is implemented in `tests/alloc.rs` of http-core, sftp and tls,
-`tests/web_alloc.rs` of server and `tests/{connections,memory,read_into,soak,wipe}.rs`
-of ws. Each repeats four `unsafe` forwarding methods. Eight of them count, one
-scans. A `straumr_test_support::Counting` with per-thread counters covers most of
-them; test-support forbids `unsafe` today and would have to scope it to that
-module. It would take eight entries off the unsafe list in `notes/todo.md`.
-Enforceable: textlint on `impl GlobalAlloc` outside test support.
+`straumr_test_support` has `patience()`, set by `STRAUMR_TEST_PATIENCE`, with `watched`, `guarded` and `eventually` on top
+of it. The guards of straumr-tls and the family tests use them. Many tests in straumr-server, straumr-proxy, straumr-sftp,
+straumr-http and straumr-ws still give `recv_timeout` a number of their own where they mean "long enough that only a hang
+reaches it", and a slow machine cannot raise those.
 
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-- Five global allocators in `tests/` (`soak`, `memory`, `read_into`, `connections`, `wipe`), four of them counters
-  that differ in what they count. Four more in other crates. Each is `unsafe` code. `straumr-test-support` could
-  have one counter as a macro or a type, and the list of `unsafe` in `notes/todo.md` would lose most of its test entries.
+Move: go through them, and leave alone each time that is what the test is about. A text rule would be noisy, for the same
+reason.
 
 ## SHR-037 - Host programs are required by some tests and optional in others
 
@@ -1611,10 +1155,3 @@ the crate would not.
 time for its own. A new type has two places to be forgotten in. A search of the sources is not enough, since it does not
 see re-exports and features. Move: an `error!` macro that defines the assertion with the type, or a comparison with the
 output of rustdoc.
-
-## SHR-040 - The error model says that the READMEs show the retry loop, and two do not
-
-*From `foundations`; paths relative to `crates/`.*
-
-- `reference/error-model.md`, rule 5: "The READMEs show the loop". Those of
-  straumr-http, straumr-proxy, straumr-server and straumr-sftp do. straumr-tls and straumr-ws do not.

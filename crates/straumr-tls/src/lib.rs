@@ -43,6 +43,8 @@ struct Readme;
 
 /// ALPN protocol identifier for HTTP/1.1.
 pub const ALPN_HTTP_11: &[u8] = b"http/1.1";
+/// HTTP/2 over TLS. This stack negotiates it only with TLS 1.3.
+pub const ALPN_H2: &[u8] = b"h2";
 pub mod x509;
 mod zeroize;
 pub use zeroize::{SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing};

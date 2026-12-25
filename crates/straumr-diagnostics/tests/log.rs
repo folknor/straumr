@@ -33,7 +33,7 @@ fn each_event_level_can_enable_diagnostics() {
                 line: line!(),
             },
         ),
-        (log::Level::Warn, Event::TlsEntropyUnavailable),
+        (log::Level::Warn, Event::EntropyUnavailable),
         (log::Level::Debug, Event::HttpPingTimeout),
         (log::Level::Debug, Event::ServerDrained { survivors: 0 }),
         (log::Level::Warn, Event::ServerDrained { survivors: 1 }),

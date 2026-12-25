@@ -338,7 +338,7 @@ impl Stub {
             first_unmatched_method: None,
         }));
         let tracker = std::sync::Arc::<_>::clone(&counts);
-        let worker = crate::spawn_named("straumr-stub", move || {
+        let worker = straumr_diagnostics::NamedThread::new("stub").spawn(move || {
             listener
                 .serve(move |slot, origin| {
                     let driver = Driver::new(config, origin.start, Some(slot), Whose::default());

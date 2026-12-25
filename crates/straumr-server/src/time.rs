@@ -14,6 +14,11 @@ use std::{
 };
 pub(crate) use straumr_time::{Deadline, MAX_WAIT};
 
+/// Default budget for a taken-over read and for either direction of a
+/// standalone TLS stream. A web transport supplies its own write budget.
+#[cfg(any(feature = "web", feature = "tls"))]
+pub(crate) const TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;
+
 /// Marks an error as a budget of the driver's that ran out on its own clock.
 /// The system says [`TimedOut`](io::ErrorKind::TimedOut) too, of a connection
 /// that is dead, and nobody is left there to answer.

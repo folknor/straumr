@@ -62,7 +62,7 @@ impl RngCore for ConfigRng {
 impl super::EntropySource for ConfigRng {
     fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
         self.0.try_fill(dest).inspect_err(|_| {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);
+            straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
         })
     }
 }

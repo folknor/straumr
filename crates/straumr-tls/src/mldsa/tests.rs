@@ -4,7 +4,7 @@ use crate::hash::sha256;
 use crate::rng::OsRng;
 use crate::test_util::from_hex;
 use std::fs;
-use straumr_test_support::{Scratch, fixtures, require_peer};
+use straumr_test_support::{Scratch, require_peer};
 const SETS: [ParameterSet; 3] = [
     ParameterSet::MlDsa44,
     ParameterSet::MlDsa65,
@@ -195,29 +195,6 @@ fn rfc9881_encodings() {
             ],
             expected.map(from_hex)
         );
-    }
-}
-
-#[test]
-#[ignore = "requires the local RFC 9881 files in research/rscrypto"]
-fn rfc9881_local() {
-    let root =
-        fixtures(env!("CARGO_MANIFEST_DIR")).join("../../research/rscrypto/testdata/mldsa/rfc9881");
-    for level in [44, 65, 87] {
-        let read = |name: &str| fs::read(root.join(format!("mldsa{level}_{name}.der"))).unwrap();
-        let pk = PublicKey::from_spki_der(&read("spki")).unwrap();
-        for form in ["seed", "expanded", "both"] {
-            let sk = PrivateKey::from_pkcs8_der(&read(&format!("pkcs8_{form}"))).unwrap();
-            assert_eq!(sk.public_key(), &pk);
-        }
-        if level == 44 {
-            for field in ["seed", "tr", "t0"] {
-                assert!(
-                    PrivateKey::from_pkcs8_der(&read(&format!("pkcs8_inconsistent_{field}")))
-                        .is_err()
-                );
-            }
-        }
     }
 }
 

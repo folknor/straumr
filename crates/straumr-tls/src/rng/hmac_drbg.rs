@@ -312,62 +312,63 @@ mod tests {
         assert_eq!(buf, expected);
     }
 
+    struct Ref<D: Digest> {
+        k: D::Output,
+        v: D::Output,
+    }
+    impl<D: Digest> Ref<D> {
+        fn hmac(&self, parts: &[&[u8]]) -> D::Output {
+            let mut m = Hmac::<D>::new(crate::hash::HmacKey::new(self.k.as_ref()));
+            for p in parts {
+                m.update(p);
+            }
+            m.finalize()
+        }
+        fn update(&mut self, provided: &[&[u8]]) {
+            let mut parts = alloc::vec![self.v.as_ref(), &[0x00][..]];
+            parts.extend_from_slice(provided);
+            self.k = self.hmac(&parts);
+            self.v = self.hmac(&[self.v.as_ref()]);
+            if provided.iter().any(|p| !p.is_empty()) {
+                let mut parts = alloc::vec![self.v.as_ref(), &[0x01][..]];
+                parts.extend_from_slice(provided);
+                self.k = self.hmac(&parts);
+                self.v = self.hmac(&[self.v.as_ref()]);
+            }
+        }
+        fn new(entropy: &[u8], nonce: &[u8], pers: &[u8]) -> Self {
+            let mut v = D::zeroed_output();
+            for b in v.as_mut() {
+                *b = 0x01;
+            }
+            let mut r = Ref {
+                k: D::zeroed_output(),
+                v,
+            };
+            r.update(&[entropy, nonce, pers]);
+            r
+        }
+        fn generate(&mut self, out: &mut [u8], additional: &[u8]) {
+            if !additional.is_empty() {
+                self.update(&[additional]);
+            }
+            let mut filled = 0;
+            while filled < out.len() {
+                self.v = self.hmac(&[self.v.as_ref()]);
+                let n = (out.len() - filled).min(self.v.as_ref().len());
+                out[filled..filled + n].copy_from_slice(&self.v.as_ref()[..n]);
+                filled += n;
+            }
+            self.update(&[additional]);
+        }
+    }
+
     /// The generator must equal a plain transcription of SP 800-90A §10.1.2
     /// over `Hmac::new`/`update`/`finalize` (no fast paths), through
     /// instantiate, generate with and without additional input, and reseed -
     /// for SHA-256 (fast short-HMAC path) and SHA-512 (wider block) alike.
     #[test]
     fn matches_textbook_transcription() {
-        struct Ref<D: Digest> {
-            k: D::Output,
-            v: D::Output,
-        }
-        impl<D: Digest> Ref<D> {
-            fn hmac(&self, parts: &[&[u8]]) -> D::Output {
-                let mut m = Hmac::<D>::new(crate::hash::HmacKey::new(self.k.as_ref()));
-                for p in parts {
-                    m.update(p);
-                }
-                m.finalize()
-            }
-            fn update(&mut self, provided: &[&[u8]]) {
-                let mut parts = alloc::vec![self.v.as_ref(), &[0x00][..]];
-                parts.extend_from_slice(provided);
-                self.k = self.hmac(&parts);
-                self.v = self.hmac(&[self.v.as_ref()]);
-                if provided.iter().any(|p| !p.is_empty()) {
-                    let mut parts = alloc::vec![self.v.as_ref(), &[0x01][..]];
-                    parts.extend_from_slice(provided);
-                    self.k = self.hmac(&parts);
-                    self.v = self.hmac(&[self.v.as_ref()]);
-                }
-            }
-            fn new(entropy: &[u8], nonce: &[u8], pers: &[u8]) -> Self {
-                let mut v = D::zeroed_output();
-                for b in v.as_mut() {
-                    *b = 0x01;
-                }
-                let mut r = Ref {
-                    k: D::zeroed_output(),
-                    v,
-                };
-                r.update(&[entropy, nonce, pers]);
-                r
-            }
-            fn generate(&mut self, out: &mut [u8], additional: &[u8]) {
-                if !additional.is_empty() {
-                    self.update(&[additional]);
-                }
-                let mut filled = 0;
-                while filled < out.len() {
-                    self.v = self.hmac(&[self.v.as_ref()]);
-                    let n = (out.len() - filled).min(self.v.as_ref().len());
-                    out[filled..filled + n].copy_from_slice(&self.v.as_ref()[..n]);
-                    filled += n;
-                }
-                self.update(&[additional]);
-            }
-        }
         fn check<D: Digest>() {
             let mut a = HmacDrbg::<D>::new(b"entropy-input-bytes", b"nonce", b"pers").unwrap();
             let mut r = Ref::<D>::new(b"entropy-input-bytes", b"nonce", b"pers");
@@ -485,51 +486,11 @@ mod tests {
         assert_eq!(a.reseed_counter, 2);
     }
 
-    /// The literal SP 800-90A HMAC-DRBG, re-keying `HMAC(K, ·)` from the raw
-    /// key on every call (the implementation the cached-key one replaced),
-    /// as a bit-exact oracle.
-    struct RefDrbg {
-        k: [u8; 32],
-        v: [u8; 32],
-    }
-
-    impl RefDrbg {
-        fn update(&mut self, provided: &[&[u8]]) {
-            for sep in [0u8, 1] {
-                if sep == 1 && provided.iter().all(|p| p.is_empty()) {
-                    break;
-                }
-                let mut mac = Hmac::<Sha256>::new(crate::hash::HmacKey::new(&self.k));
-                mac.update(&self.v);
-                mac.update(&[sep]);
-                for p in provided {
-                    mac.update(p);
-                }
-                self.k = mac.finalize();
-                self.v = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(&self.k), &self.v);
-            }
-        }
-
-        fn generate(&mut self, out: &mut [u8], additional: &[u8]) {
-            if !additional.is_empty() {
-                self.update(&[additional]);
-            }
-            for chunk in out.chunks_mut(32) {
-                self.v = Hmac::<Sha256>::mac(crate::hash::HmacKey::new(&self.k), &self.v);
-                chunk.copy_from_slice(&self.v[..chunk.len()]);
-            }
-            self.update(&[additional]);
-        }
-    }
-
     #[test]
     fn matches_rekeying_reference() {
         let mut x = 0x0123_4567_89ab_cdefu64;
         let mut next = move |bound: u64| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            usize::try_from(x % bound).unwrap()
+            usize::try_from(crate::hash::test_rng::xorshift(&mut x) % bound).unwrap()
         };
         let mut bytes = [0u8; 200];
         for (i, b) in bytes.iter_mut().enumerate() {
@@ -540,11 +501,7 @@ mod tests {
             let mut d =
                 HmacDrbg::<Sha256>::new(&bytes[..e], &bytes[50..50 + n], &bytes[100..100 + p])
                     .unwrap();
-            let mut r = RefDrbg {
-                k: [0; 32],
-                v: [1; 32],
-            };
-            r.update(&[&bytes[..e], &bytes[50..50 + n], &bytes[100..100 + p]]);
+            let mut r = Ref::<Sha256>::new(&bytes[..e], &bytes[50..50 + n], &bytes[100..100 + p]);
             for _ in 0..4 {
                 let len = next(130);
                 let add = &bytes[next(100)..][..next(3) * 17];

@@ -103,6 +103,21 @@ To run behind `straumr-server` or another HTTP server, validate the upgrade
 with `AcceptPolicy` and `ServerHandshake::from_request`, then hand the upgraded
 stream and any leftover bytes to `WebSocket::from_upgraded`.
 
+## Errors
+
+Each error describes one layer. Walk its sources to print the full chain.
+
+```rust
+fn report(error: &dyn std::error::Error) {
+    eprintln!("{error}");
+    let mut next = error.source();
+    while let Some(cause) = next {
+        eprintln!("caused by {cause}");
+        next = cause.source();
+    }
+}
+```
+
 ## Limits
 
 `Limits` bounds per-connection memory. An incoming message may have 16 MiB by

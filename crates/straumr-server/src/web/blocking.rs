@@ -359,7 +359,7 @@ impl Worker {
         let _unwinding = Unwinding(slot);
         let mut stream = Stream {
             link,
-            read: READ_TIMEOUT,
+            read: crate::time::TAKEN_OVER_TIMEOUT,
             write: self.config.transport.write_timeout,
             told: false,
             read_slice,
@@ -712,9 +712,6 @@ impl Crowd {
         true
     }
 }
-
-/// How long a read of a connection taken over may take unless told otherwise.
-const READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Runs a connection on whatever thread it has. Any wait parks it, and the
 /// thread goes: one for the socket says so with an [`Ask`], and anything else is

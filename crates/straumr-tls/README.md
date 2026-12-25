@@ -150,6 +150,19 @@ TLS error and `transport_error(&e)` extracts an underlying transport error.
 `position()`, while `Error::VerifierUnavailable` reports that verification
 could not run rather than that the certificate was refused.
 
+To print the full chain, walk the sources.
+
+```rust
+fn report(error: &dyn std::error::Error) {
+    eprintln!("{error}");
+    let mut next = error.source();
+    while let Some(cause) = next {
+        eprintln!("caused by {cause}");
+        next = cause.source();
+    }
+}
+```
+
 ## Using with `ureq`
 
 Enable the `ureq` feature (which turns off `ureq`'s default features; enable

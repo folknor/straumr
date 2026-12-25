@@ -277,8 +277,7 @@ impl ClientSettings {
     }
 }
 
-/// HTTP/2. In TLS 1.2 it has demands of its own (RFC 9113 section 9.2).
-pub(crate) const H2: &[u8] = b"h2";
+pub(crate) use crate::ALPN_H2 as H2;
 
 /// What a server was asked to be.
 #[derive(Clone)]

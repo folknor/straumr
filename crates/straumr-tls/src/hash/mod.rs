@@ -16,6 +16,8 @@ mod sha512_arm;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod sha_hw;
 mod shake;
+#[cfg(test)]
+pub(crate) mod test_rng;
 
 pub use hmac::{Hmac, HmacKey, HmacSha256};
 pub use sha1::{Sha1, sha1};
@@ -72,6 +74,27 @@ pub enum HashId {
     /// SHA-512.
     Sha512,
 }
+
+/// Bind the concrete SHA-2 type for a runtime digest identity.
+macro_rules! with_digest {
+    ($hash:expr, $digest:ident => $body:expr) => {
+        match $hash {
+            $crate::hash::HashId::Sha256 => {
+                type $digest = $crate::hash::Sha256;
+                $body
+            }
+            $crate::hash::HashId::Sha384 => {
+                type $digest = $crate::hash::Sha384;
+                $body
+            }
+            $crate::hash::HashId::Sha512 => {
+                type $digest = $crate::hash::Sha512;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_digest;
 
 /// Associates a concrete digest with its registry identity.
 pub trait IdentifiedDigest: Digest {

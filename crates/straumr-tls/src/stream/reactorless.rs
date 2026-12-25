@@ -153,11 +153,7 @@ fn schedule(at: Instant, pause: Promise<()>) -> io::Result<()> {
         // A thread that could not be started now may start for the next pause.
         let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
         if !*started {
-            drop(
-                std::thread::Builder::new()
-                    .name("straumr-tls-timer".into())
-                    .spawn(run_timers)?,
-            );
+            drop(straumr_diagnostics::NamedThread::new("timer").spawn(run_timers)?);
             *started = true;
         }
     }
@@ -190,8 +186,7 @@ pub(super) struct Worker(std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>);
 impl Worker {
     pub(super) fn new() -> io::Result<Self> {
         let (jobs, queue) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        std::thread::Builder::new()
-            .name("straumr-tls-worker".into())
+        straumr_diagnostics::NamedThread::new("tls-job")
             // A waker that panics may have queued the next job before it did.
             .spawn(move || queue.into_iter().for_each(contain))?;
         Ok(Worker(jobs))
@@ -251,6 +246,7 @@ mod tests {
     use std::sync::mpsc;
     use std::task::Wake;
     use std::time::Duration;
+    use straumr_test_support::{patience, watched};
 
     struct Unpark(std::thread::Thread);
     impl Wake for Unpark {
@@ -285,20 +281,6 @@ mod tests {
         assert_eq!(block_on(worker.run(|| "again")).unwrap(), "again");
     }
 
-    const LONG: Duration = Duration::from_secs(10);
-
-    /// Runs `test` on a thread of its own, since what it looks for can be a wait
-    /// without an end.
-    fn in_time<T: Send + 'static>(test: impl FnOnce() -> T + Send + 'static) -> T {
-        let (done, outcome) = mpsc::channel();
-        std::thread::spawn(move || {
-            let outcome = catch_unwind(AssertUnwindSafe(test));
-            done.send(outcome.map_err(drop)).unwrap();
-        });
-        let outcome = outcome.recv_timeout(LONG).expect("it waits for ever");
-        outcome.expect("it panicked")
-    }
-
     /// An executor that polls its only task right inside `wake`.
     struct Inline(Mutex<Option<Task>>);
     type Task = core::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>>;
@@ -319,7 +301,7 @@ mod tests {
     /// worker another job there. In the end it lets go of it there as well.
     #[test]
     fn an_executor_that_polls_inside_wake_gets_its_outcomes() {
-        in_time(|| {
+        watched(patience(), || {
             let (go, gate) = mpsc::channel::<()>();
             let (done, seen) = mpsc::channel();
             let task = async move {
@@ -353,7 +335,7 @@ mod tests {
     /// worker is there for the next one.
     #[test]
     fn the_panic_of_a_job_goes_on_where_it_is_awaited() {
-        in_time(|| {
+        watched(patience(), || {
             let worker = Worker::new().unwrap();
             let (go, gate) = mpsc::channel::<()>();
             let (woken, wakes) = mpsc::channel();
@@ -387,7 +369,7 @@ mod tests {
     /// Nobody claims the outcome, on whichever thread it then ends.
     #[test]
     fn an_abandoned_outcome_that_panics_harms_nobody() {
-        in_time(|| {
+        watched(patience(), || {
             let worker = Worker::new().unwrap();
             let mut cx = Context::from_waker(Waker::noop());
             let (dropped, drops) = mpsc::channel();
@@ -424,7 +406,7 @@ mod tests {
                 std::panic::panic_any(Bomb(self.0.clone()));
             }
         }
-        in_time(|| {
+        watched(patience(), || {
             let (called, calls) = mpsc::channel();
             let waker = Arc::new(Panics(called)).into();
             let mut cx = Context::from_waker(&waker);
@@ -497,7 +479,7 @@ mod tests {
         use std::io::Read;
         use std::os::unix::net::UnixStream;
         let (device, peer) = UnixStream::pair().unwrap();
-        let mut peer = straumr_test_support::Peer::new(peer, LONG);
+        let mut peer = straumr_test_support::Peer::new(peer, patience());
         let readiness = crate::tls::Readiness::new(device.into());
         let worker = Worker::new().unwrap();
         {

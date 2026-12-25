@@ -16,6 +16,9 @@ pub(crate) const SEND_BUFFER: usize = 4 * 1024 * 1024;
 pub(crate) const STDERR_TAIL: usize = 16 * 1024;
 pub(crate) const REAP_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
 pub(crate) const REAP_BACKOFF_MAX: Duration = Duration::from_millis(50);
+/// For killed processes that no session waits for any more.
+#[cfg(all(unix, feature = "tokio"))]
+pub(crate) const ORPHAN_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 /// `ssh` never writes a longer line, so one that is longer is not looked at.
 pub(crate) const LINE_MAX: usize = 1024;

@@ -98,10 +98,7 @@ fn issuer_unknown(refusal: &CertificateError) -> bool {
 }
 
 fn entropy(common: &Common) -> Result<Arc<dyn EntropySource>, ConfigError> {
-    common.rng.clone().ok_or_else(|| {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);
-        ConfigError::MissingEntropySource
-    })
+    common.rng.clone().ok_or(ConfigError::MissingEntropySource)
 }
 
 /// What every connection of a [`ClientConfig`](super::super::ClientConfig) is made from.

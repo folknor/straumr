@@ -24,15 +24,18 @@ left out. A file that lost groups that way records the converted count as
 
 Usage:
     git clone https://github.com/C2SP/wycheproof <checkout>
-    python3 tools/wycheproof/convert.py <checkout> testdata/wycheproof
+    git -C <checkout> checkout <commit-from-NOTICE>
+    python3 tools/wycheproof/convert.py <checkout> [--check]
 
 Run it from the crate root. Add a file to `INCLUDE` when the crate gains the
 primitive, then cover it in the matching `src/wycheproof/` module.
 """
 import json
-import os
-import subprocess
+from pathlib import Path
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vectors import DATA, PIN, arguments, checkout, finish
 
 # Upstream `<stem>_test.json` files the crate implements a primitive for.
 INCLUDE = [
@@ -129,10 +132,8 @@ def fields_to_line(tag, fields):
     return " ".join(parts)
 
 
-def convert(path, out_path, commit):
-    with open(path) as f:
-        doc = json.load(f)
-    name = os.path.basename(path)
+def convert(name, data):
+    doc = json.loads(data)
     body = []
     kept = 0
     for group in doc["testGroups"]:
@@ -151,22 +152,24 @@ def convert(path, out_path, commit):
     if kept != total:
         count = f"numberOfTests={kept} originalNumberOfTests={total}"
     header = (
-        f"# wycheproof {name} commit={commit} algorithm={doc.get('algorithm', '')} "
+        f"# wycheproof {name} commit={PIN} algorithm={doc.get('algorithm', '')} "
         f"schema={doc.get('schema', '')} {count}"
     )
-    with open(out_path, "w") as f:
-        f.write("\n".join([header] + body) + "\n")
+    return ("\n".join([header] + body) + "\n").encode()
 
 
 def main():
-    src, dst = sys.argv[1], sys.argv[2]
-    commit = subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"]).decode().strip()
-    vec = os.path.join(src, "testvectors_v1")
-    os.makedirs(dst, exist_ok=True)
+    args = arguments("wycheproof")
+    read = checkout(args.wycheproof, "wycheproof")
+    files = {}
     for stem in INCLUDE:
-        convert(os.path.join(vec, stem + "_test.json"), os.path.join(dst, stem + ".txt"), commit)
-    print(f"converted {len(INCLUDE)} files at wycheproof {commit}")
+        name = stem + "_test.json"
+        files[stem + ".txt"] = convert(name, read("testvectors_v1/" + name))
+    finish(DATA / "wycheproof", files, args.check)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (KeyError, ValueError, OSError) as error:
+        sys.exit(f"Wycheproof conversion failed: {error}")

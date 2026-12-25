@@ -1,7 +1,4 @@
-use crate::{
-    Admission,
-    time::{Deadline, MAX_WAIT},
-};
+use crate::{Admission, time::Deadline};
 use std::{
     collections::{HashMap, VecDeque},
     time::{Duration, Instant},
@@ -21,7 +18,7 @@ impl AcceptBackoff {
     /// Return whether this is the first failure since a successful accept.
     /// The delay is a pause and no timeout, so there is always another try.
     pub(crate) fn fail(&mut self, now: Instant, delay: Duration) -> bool {
-        let until = Deadline::after(now, delay.min(MAX_WAIT));
+        let until = Deadline::after(now, straumr_time::wait_step(delay));
         self.retry.replace(until).is_none()
     }
 }
@@ -72,7 +69,7 @@ impl<T> AdmissionQueue<T> {
     /// day at most. None if nobody waits or there is no limit.
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Duration> {
         let end = self.waiting.front()?.0;
-        end.instant().map(|_| end.left(now).min(MAX_WAIT))
+        end.step(now)
     }
 
     /// Releasing a socket and reporting its rejection can take time. Check
@@ -300,6 +297,7 @@ impl<W> Places<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::MAX_WAIT;
 
     #[test]
     fn queue_is_bounded_fifo_and_expires_at_deadline() {

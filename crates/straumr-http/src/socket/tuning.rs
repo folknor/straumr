@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-pub const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+pub use straumr_time::tcp::DEFAULT_TCP_KEEPALIVE;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 pub(crate) const DEFAULT_LOOKUPS: usize = 16;

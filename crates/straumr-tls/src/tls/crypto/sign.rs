@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 use crate::ec::CurveId;
-use crate::hash::{HashId, Sha256, Sha384, Sha512};
+use crate::hash::{HashId, Sha256};
 use crate::rng::{CryptoRng, RngCore};
 use crate::rsa::{BoxedRsaPrivateKey, Mgf1Scheme, PssSalt, PssSpec};
 use crate::signature_registry::{
@@ -75,17 +75,9 @@ fn sign_rsa_pss<R: RngCore + CryptoRng>(
     rng: &mut R,
 ) -> Result<Vec<u8>, Error> {
     let hash = rsa_pss_digest(scheme).ok_or(Error::UnsupportedKeyType)?;
-    match hash {
-        HashId::Sha256 => {
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(key, content, rng)
-        }
-        HashId::Sha384 => {
-            PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest).sign(key, content, rng)
-        }
-        HashId::Sha512 => {
-            PssSpec::<Mgf1Scheme<Sha512>>::new(PssSalt::Digest).sign(key, content, rng)
-        }
-    }
+    crate::hash::with_digest!(hash, D => {
+        PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).sign(key, content, rng)
+    })
     .map_err(|error| match error {
         crate::rsa::Error::Entropy(error) => Error::Entropy(error),
         crate::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
@@ -119,17 +111,19 @@ fn sign_rsa_tls12<R: RngCore + CryptoRng>(
     content: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>, Error> {
-    match scheme {
-        SignatureScheme::RSA_PKCS1_SHA256 => key.sign_pkcs1v15_with_rng::<Sha256, _>(content, rng),
-        SignatureScheme::RSA_PKCS1_SHA384 => key.sign_pkcs1v15_with_rng::<Sha384, _>(content, rng),
-        SignatureScheme::RSA_PKCS1_SHA512 => key.sign_pkcs1v15_with_rng::<Sha512, _>(content, rng),
+    let hash = match scheme {
+        SignatureScheme::RSA_PKCS1_SHA256 => HashId::Sha256,
+        SignatureScheme::RSA_PKCS1_SHA384 => HashId::Sha384,
+        SignatureScheme::RSA_PKCS1_SHA512 => HashId::Sha512,
         _ => return sign_rsa_pss(key, scheme, content, rng),
-    }
-    .map_err(|error| match error {
-        crate::rsa::Error::Entropy(error) => Error::Entropy(error),
-        crate::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
-        _ => Error::HandshakeFailure,
-    })
+    };
+    crate::hash::with_digest!(hash, D => key.sign_pkcs1v15_with_rng::<D, _>(content, rng)).map_err(
+        |error| match error {
+            crate::rsa::Error::Entropy(error) => Error::Entropy(error),
+            crate::rsa::Error::InvalidKey => Error::OwnSignatureInvalid,
+            _ => Error::HandshakeFailure,
+        },
+    )
 }
 
 /// The client borrows the configured entropy source only while creating
@@ -401,7 +395,7 @@ pub(crate) fn key_fits_ecdhe_ecdsa(key: &AnyPublicKey) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::{Digest, Sha256};
+    use crate::hash::{Digest, Sha256, Sha384};
     use crate::test_util::from_hex_vec;
     use crate::x509::Certificate;
 

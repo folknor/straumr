@@ -169,12 +169,7 @@ impl BoxedEcdsaPrivateKey {
 
     /// Sign with the digest selected by this curve.
     pub fn sign_natural(&self, msg: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
-        use crate::hash::{HashId, Sha256, Sha384, Sha512};
-        match self.curve.natural_hash() {
-            HashId::Sha256 => self.sign::<Sha256>(msg),
-            HashId::Sha384 => self.sign::<Sha384>(msg),
-            HashId::Sha512 => self.sign::<Sha512>(msg),
-        }
+        crate::hash::with_digest!(self.curve.natural_hash(), D => self.sign::<D>(msg))
     }
 
     /// Signs `msg`, hashing with `D` and deriving the nonce per RFC 6979.
@@ -1135,13 +1130,7 @@ x2dqVh/sT12MnE=\n\
         );
     }
 
-    fn splitmix64(state: &mut u64) -> u64 {
-        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
+    use crate::hash::test_rng::splitmix64;
 
     fn rand_bytes(state: &mut u64, len: usize) -> Vec<u8> {
         (0..len).map(|_| splitmix64(state) as u8).collect()

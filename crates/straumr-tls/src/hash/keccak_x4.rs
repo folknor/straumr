@@ -426,13 +426,7 @@ mod tests {
     use crate::cpu::report_kernel;
     use crate::hash::keccak::keccak_p;
 
-    /// A tiny xorshift for reproducible pseudo-random test states.
-    fn xorshift(s: &mut u64) -> u64 {
-        *s ^= *s << 13;
-        *s ^= *s >> 7;
-        *s ^= *s << 17;
-        *s
-    }
+    use crate::hash::test_rng::xorshift;
 
     /// Each multi-way kernel must match as many independent scalar
     /// permutations, over random states.

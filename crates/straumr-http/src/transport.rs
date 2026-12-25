@@ -15,7 +15,7 @@ impl Protocol {
     const fn alpn(self) -> &'static [u8] {
         match self {
             Self::Http1 => straumr_tls::ALPN_HTTP_11,
-            Self::Http2 => b"h2",
+            Self::Http2 => straumr_tls::ALPN_H2,
         }
     }
     fn offers(self) -> &'static [Self] {
@@ -68,14 +68,10 @@ pub struct Target {
 #[derive(Clone)]
 pub struct OriginHost(Arc<Endpoint>);
 
-use straumr_http_core::{WebScheme, h2::conn::Scheme};
+use straumr_http_core::h2::conn::Scheme;
 
 pub(crate) fn http_scheme(url: &Url) -> Option<Scheme> {
-    match WebScheme::parse(url.scheme())? {
-        WebScheme::Http => Some(Scheme::Http),
-        WebScheme::Https => Some(Scheme::Https),
-        _ => None,
-    }
+    Scheme::parse(url.scheme())
 }
 
 struct Endpoint {

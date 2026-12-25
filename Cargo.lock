@@ -1571,6 +1571,7 @@ dependencies = [
  "httparse",
  "proptest",
  "straumr-diagnostics",
+ "straumr-test-support",
 ]
 
 [[package]]
@@ -1652,6 +1653,7 @@ version = "0.0.1"
 dependencies = [
  "futures-lite",
  "rustix",
+ "socket2",
  "tokio",
 ]
 

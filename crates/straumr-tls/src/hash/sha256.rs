@@ -530,12 +530,7 @@ mod tests {
             kernel!("avx", crate::cpu::Avx, xmm::compress_blocks_avx),
         ];
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
+        let mut next = || crate::hash::test_rng::xorshift(&mut s);
         for &(name, supported, kernel) in kernels {
             if !crate::cpu::report_kernel(
                 "sha256",

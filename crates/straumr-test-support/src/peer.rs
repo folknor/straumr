@@ -217,11 +217,10 @@ mod tests {
         let error = accept_until(&listener, Instant::now()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let peer = Peer::accept_within(&listener, Duration::from_secs(5));
+        let peer = Peer::accept_within(&listener, crate::patience());
         assert_eq!(peer.peer_addr().unwrap(), client.local_addr().unwrap());
     }
 
-    const LIMIT: Duration = Duration::from_secs(5);
     const SHORT: Duration = Duration::from_millis(20);
 
     fn silent<S: Family>(peer: &mut Peer<S>) {
@@ -234,8 +233,8 @@ mod tests {
     #[test]
     fn a_clone_has_the_timeouts_of_the_moment() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut near = Peer::connect(listener.local_addr().unwrap(), LIMIT);
-        let mut far = Peer::accept(&listener, LIMIT);
+        let mut near = Peer::connect(listener.local_addr().unwrap(), crate::patience());
+        let mut far = Peer::accept(&listener, crate::patience());
         near.set_read_timeout(Some(SHORT));
         let mut clone = near.try_clone().unwrap();
         near.set_read_timeout(None);
@@ -256,8 +255,8 @@ mod tests {
     #[test]
     fn timeouts_can_be_set_when_the_other_end_has_gone() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let far = Peer::connect_to_reset(listener.local_addr().unwrap(), LIMIT);
-        let mut near = Peer::accept(&listener, LIMIT);
+        let far = Peer::connect_to_reset(listener.local_addr().unwrap(), crate::patience());
+        let mut near = Peer::accept(&listener, crate::patience());
         drop(far);
         let error = near.read(&mut [0]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ConnectionReset);
@@ -268,7 +267,7 @@ mod tests {
         {
             let (near, far) = UnixStream::pair().unwrap();
             drop(far);
-            let mut near = Peer::new(near, LIMIT);
+            let mut near = Peer::new(near, crate::patience());
             near.set_read_timeout(Some(SHORT));
             assert_eq!(near.read(&mut [0]).unwrap(), 0);
         }
@@ -277,7 +276,8 @@ mod tests {
     #[test]
     fn a_small_buffer_fills() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let _near = Peer::connect_with_buffer(listener.local_addr().unwrap(), 1 << 16, LIMIT);
+        let address = listener.local_addr().unwrap();
+        let _near = Peer::connect_with_buffer(address, 1 << 16, crate::patience());
         let mut far = Peer::accept(&listener, SHORT);
         let full = io::copy(&mut io::repeat(0), &mut far).unwrap_err();
         assert_eq!(full.kind(), ErrorKind::WouldBlock);

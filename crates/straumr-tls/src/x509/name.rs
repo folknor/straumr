@@ -638,12 +638,7 @@ mod tests {
             }
         };
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
+        let mut next = move || crate::hash::test_rng::xorshift(&mut x);
         for der in &names {
             agree(der);
             for i in 0..der.len() {

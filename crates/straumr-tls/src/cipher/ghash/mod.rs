@@ -162,12 +162,7 @@ mod tests {
         );
         let Some(isa) = isa else { return };
         let mut s = 0x1234_5678_9abc_def0u64;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
+        let mut next = || crate::hash::test_rng::xorshift(&mut s);
         // Edge cases plus randomized coverage.
         let edges: [u128; 4] = [0, 1, u128::MAX, 1u128 << 127];
         for &x in &edges {

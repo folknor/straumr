@@ -786,7 +786,7 @@ pub enum Error {
     },
     /// A named SFTP driver thread could not be started.
     WorkerSpawn {
-        /// Name of the driver thread.
+        /// Name of the driver thread, which the system shows as `straumr-<name>`.
         name: &'static str,
         /// The thread creation error.
         source: IoCause,
@@ -999,7 +999,7 @@ impl fmt::Display for Error {
                 f.write_str("temporary upload name collides with its destination")
             }
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
-            Error::WorkerSpawn { name, .. } => write!(f, "cannot start the thread {name}"),
+            Error::WorkerSpawn { name, .. } => write!(f, "cannot start the {name} thread"),
             Error::ForeignHandle => f.write_str("the file belongs to another session"),
             Error::CheckpointMismatch => f.write_str("the checkpoint does not fit this transfer"),
             Error::NotReady => f.write_str("the SFTP session has not begun yet"),
@@ -1152,10 +1152,7 @@ impl From<Error> for io::Error {
             | Error::Spawn { source, .. }
             | Error::Pipes { source }
             | Error::Local { source, .. }
-            | Error::LocalFile { source, .. } => match source.kind() {
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => io::ErrorKind::Other,
-                kind => kind,
-            },
+            | Error::LocalFile { source, .. } => straumr_time::lasting(source.kind()),
             Error::Authentication(_) => io::ErrorKind::PermissionDenied,
             Error::TimedOut { .. } => io::ErrorKind::TimedOut,
             Error::Closed(_) => io::ErrorKind::ConnectionAborted,

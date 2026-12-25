@@ -183,10 +183,7 @@ mod tests {
         let mut s = 0x0123_4567_89ab_cdefu64;
         for _ in 0..1000 {
             check(core::array::from_fn(|_| {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                s
+                crate::hash::test_rng::xorshift(&mut s)
             }));
         }
     }

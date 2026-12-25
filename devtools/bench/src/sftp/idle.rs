@@ -4,7 +4,7 @@
 //! `--case idle` opens `--sessions` sessions with
 //! `Sftp::from_command(sftp-server)`, then makes no call for `--seconds`.
 //! `sftp-server` keeps its stderr open while it lives, so each session's
-//! `sftp-process` worker stays in its read-or-wait loop the whole window. The
+//! `straumr-stderr` worker stays in its read-or-wait loop the whole window. The
 //! idle timeout only runs while a call waits, so it never ends an idle
 //! session; it is set past the run anyway. The result is what the window
 //! cost, read from the sidecar's WINDOW_START..WINDOW_END phase
@@ -14,7 +14,7 @@
 //! `--case stop-to-join` starts each server through `sh`, which first
 //! leaves a helper behind holding the stderr pipe's write end, as a
 //! `ProxyCommand` grandchild can. The window closes every session and waits
-//! until no `sftp-process` worker is left, or `--hold` has passed. A worker
+//! until no `straumr-stderr` worker is left, or `--hold` has passed. A worker
 //! that cannot be stopped while stderr is open shows as a window as long as
 //! the hold and `stderr_threads_left` above zero, so a change that strands
 //! the worker cannot pass for one that saves wake-ups.
@@ -32,7 +32,7 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, threads_nam
 
 /// The blocking driver's name for the stderr worker, which afterwards waits for a
 /// process that ends late.
-const WORKER: &str = "sftp-process";
+const WORKER: &str = "straumr-stderr";
 
 /// Runs `sftp-idle`.
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
@@ -81,14 +81,13 @@ fn options(seconds: u64) -> Result<SessionOptions, Failure> {
     })
 }
 
-/// Opens `count` sessions over `command()`, and notes when they do not run
-/// one stderr worker each.
+/// Opens `count` sessions over `command()`, and fails unless they run one
+/// stderr worker each.
 fn open(
     count: u64,
     options: &SessionOptions,
     command: impl Fn() -> Command,
 ) -> Result<Vec<Sftp>, Failure> {
-    let before = threads_named(WORKER)?;
     let mut sessions = Vec::new();
     for n in 0..count {
         let sftp = Sftp::from_command(command(), options.clone())
@@ -96,11 +95,10 @@ fn open(
         sessions.push(sftp);
     }
     let workers = threads_named(WORKER)?;
-    // A revision without the worker is still measured, on the process's
-    // window phase; this says why it then runs no workers.
-    let started = workers.saturating_sub(before);
-    if started != count {
-        eprintln!("note: {count} sessions run {started} {WORKER} threads, not one each");
+    if workers != count {
+        return Err(format!(
+            "expected {count} {WORKER} threads, found {workers}"
+        ));
     }
     Ok(sessions)
 }
@@ -221,7 +219,12 @@ fn measure(
     phases: &mut Phases<'_>,
 ) -> Outcome {
     let baseline = threads_named(WORKER)?;
-    let before = baseline.saturating_sub(sessions.len() as u64);
+    if baseline != sessions.len() as u64 {
+        return Err(format!(
+            "expected one {WORKER} thread per session, found {baseline}"
+        ));
+    }
+    report.put("stderr_threads", baseline);
     let limit = Duration::from_secs(hold);
 
     phases.open_window();
@@ -233,10 +236,10 @@ fn measure(
         }
     }
     let closed = opened.elapsed();
-    let mut left = threads_named(WORKER)?.saturating_sub(before);
+    let mut left = threads_named(WORKER)?;
     while left > 0 && opened.elapsed() < limit {
         thread::sleep(Duration::from_millis(1));
-        left = threads_named(WORKER)?.saturating_sub(before);
+        left = threads_named(WORKER)?;
     }
     let joined = opened.elapsed();
     phases.close_window();

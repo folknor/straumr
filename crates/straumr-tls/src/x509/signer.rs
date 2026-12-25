@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::{AnyPublicKey, Error, PssRestriction, algorithm_identifier, oid};
 use crate::der::{encode_sequence, oid_tlv};
 use crate::ec::BoxedEcdsaPrivateKey;
-use crate::hash::{Digest, HashId, Sha256, Sha384, Sha512};
+use crate::hash::{Digest, HashId, Sha256};
 
 use crate::rsa::BoxedRsaPrivateKey;
 
@@ -188,11 +188,9 @@ impl CertSigner<'_> {
     pub(crate) fn sign(&self, tbs: &[u8]) -> Result<Vec<u8>, Error> {
         match self {
             CertSigner::Rsa(k) => Ok(k.sign_pkcs1v15::<Sha256>(tbs)?),
-            CertSigner::RsaPss(k, hash) => match hash {
-                HashId::Sha256 => sign_pss_deterministic::<Sha256>(k, tbs),
-                HashId::Sha384 => sign_pss_deterministic::<Sha384>(k, tbs),
-                HashId::Sha512 => sign_pss_deterministic::<Sha512>(k, tbs),
-            },
+            CertSigner::RsaPss(k, hash) => {
+                crate::hash::with_digest!(*hash, D => sign_pss_deterministic::<D>(k, tbs))
+            }
             Self::MlDsa(k) => k
                 .try_sign(&mut crate::rng::OsRng, tbs)
                 .map_err(Error::Entropy),

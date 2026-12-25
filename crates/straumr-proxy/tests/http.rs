@@ -414,35 +414,6 @@ mod whose_tls {
         nobody_asked(&listener);
     }
 
-    /// The same failure as on the direct path, under the same name: Linux takes
-    /// no such keepalive.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_socket_that_cannot_be_set_up_is_this_hosts_failure() {
-        use straumr_proxy::{DialError, DialStep, DialTarget};
-        let (listener, addr) = unasked();
-        let c = ProxyConnector::new(explicit(&format!("http://{addr}")));
-        let error = BlockingClient::new(Config {
-            connector: Arc::new(HttpConnector::new(c)),
-            tcp_keepalive: Some(std::time::Duration::from_secs(40_000)),
-            ..Config::default()
-        })
-        .send(Request::get("http://o.test/").unwrap())
-        .err()
-        .unwrap();
-        let local = ErrorKind::Local(straumr_http::LocalKind::Socket);
-        assert_eq!(error.kind(), local, "{error:?}");
-        assert!(matches!(
-            own(&error),
-            Some(Error::Dial {
-                target: DialTarget::Proxy,
-                step: DialStep::Connect,
-                source: DialError::Local(_),
-            })
-        ));
-        nobody_asked(&listener);
-    }
-
     /// It logs in with what it gets through another proxy, and passes on what goes
     /// wrong there.
     struct Elsewhere;

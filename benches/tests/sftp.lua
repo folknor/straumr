@@ -125,6 +125,16 @@ test("the idle case observes sixteen sessions for a minute", function()
     assert(r.record.child.stderr_threads == 16)
 end)
 
+test("idle rejects missing stderr workers", function()
+    local block = string.gsub(IDLE_BLOCK, "stderr_threads=16", "stderr_threads=0")
+    local r = run {
+        bench = "sftp-idle",
+        params = {},
+        calls = { { stderr = block } },
+    }
+    assert(r.outcome == "failed", r.outcome)
+end)
+
 test("a missing sftp-server refuses the run before the build", function()
     local r = run {
         bench = "sftp-idle",
@@ -152,7 +162,7 @@ test("stop-to-join probes its shell and passes the hold", function()
         params = { "--case", "stop-to-join", "--sessions", "4" },
         preflight_calls = { { exit = 0 } },
         calls = { { stderr = "setup_ms=10\nwindow_ms=12\nteardown_ms=10\ncase=stop-to-join\nsessions=4\n"
-            .. "hold_s=20\nclose_ms=11\nworkers_gone_ms=12\nstderr_threads_left=0\nholders_alive=4\n" } },
+            .. "stderr_threads=4\nhold_s=20\nclose_ms=11\nworkers_gone_ms=12\nstderr_threads_left=0\nholders_alive=4\n" } },
     }
     assert(r.outcome == "completed", r.reason)
     assert(#r.preflight_calls == 1, #r.preflight_calls)

@@ -9,7 +9,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
 use straumr_tls::{
     TlsConnector, TlsStream, UreqFailure,
     tls::{
@@ -29,14 +29,13 @@ use ureq::{
     },
 };
 
-const GUARD: Duration = Duration::from_secs(3);
 const DEADLINE: Duration = Duration::from_millis(250);
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
 fn config() -> ConfigBuilder<ureq::typestate::AgentScope> {
     Agent::config_builder()
         .proxy(None)
-        .timeout_global(Some(GUARD))
+        .timeout_global(Some(patience()))
         .http_status_as_error(false)
 }
 
@@ -75,7 +74,7 @@ fn observed(tls: TlsConnector) -> (TlsConnector, Seen) {
 }
 
 fn accept(listener: &TcpListener) -> Peer {
-    Peer::accept_within(listener, GUARD)
+    Peer::accept_within(listener, patience())
 }
 
 fn secure(socket: Peer, config: &ServerConfig) -> io::Result<TlsStream<Peer>> {
@@ -299,7 +298,7 @@ fn ureq_projects_streams() {
             .peek(&mut [0; 1])
             .expect_err("body arrived before 100");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        socket.set_read_timeout(Some(GUARD));
+        socket.set_read_timeout(Some(patience()));
         tls.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
         let mut part = [0; CHUNK.len()];
         for _ in 0..4 {
@@ -521,7 +520,7 @@ fn ureq_sends_no_body_over_a_stream_that_ended_in_the_wait_for_a_100() {
         assert!(tls.read(&mut [0; 1]).is_err());
     });
     let client = Agent::with_parts(
-        config().timeout_await_100(Some(GUARD)).build(),
+        config().timeout_await_100(Some(patience())).build(),
         ().chain(TcpConnector::default())
             .chain(Sticky(told))
             .chain(trusting(roots)),
@@ -580,7 +579,7 @@ fn ureq_projects_gzip() {
         .into_reader()
         .read_to_end(&mut bytes)
         .unwrap();
-    let expected: &[u8] = if advertised.recv_timeout(GUARD).unwrap() {
+    let expected: &[u8] = if advertised.recv_timeout(patience()).unwrap() {
         b"hello from gzip"
     } else {
         GZIP
@@ -760,7 +759,7 @@ fn ureq_does_not_take_a_cut_behind_a_100_for_the_end_of_a_body() {
         tls.read_exact(&mut body).unwrap();
         assert_eq!(&body, b"body");
     });
-    let config = config().timeout_await_100(Some(GUARD)).build();
+    let config = config().timeout_await_100(Some(patience())).build();
     let request = agent(config, trusting(roots))
         .post(&url)
         .header("expect", "100-continue");
@@ -1274,7 +1273,7 @@ fn ureq_shutdown_ends_the_wait_for_a_proxy() {
     let client = trusting(roots).agent(config().proxy(Some(proxy("http", &url))).build());
     let stopper = client.clone();
     let stop = thread::spawn(move || {
-        waits.recv_timeout(GUARD).unwrap();
+        waits.recv_timeout(patience()).unwrap();
         stopper.shutdown();
     });
     let error = client.get("https://localhost/").call().unwrap_err();
@@ -1463,7 +1462,7 @@ fn ureq_projects_transport_timeouts() {
                 let mut socket = accept(listener);
                 if handshake {
                     socket.read_exact(&mut [0; 5]).unwrap();
-                    let _recv_timeout_result = stalled.recv_timeout(GUARD);
+                    let _recv_timeout_result = stalled.recv_timeout(patience());
                 } else {
                     let mut tls = secure(socket, cfg).unwrap();
                     head(&mut tls);
@@ -1475,7 +1474,7 @@ fn ureq_projects_transport_timeouts() {
                         tls.write_all(b"k").unwrap();
                         tls.close().unwrap();
                     } else {
-                        let _recv_timeout_result = stalled.recv_timeout(GUARD);
+                        let _recv_timeout_result = stalled.recv_timeout(patience());
                     }
                 }
             });
@@ -1486,7 +1485,7 @@ fn ureq_projects_transport_timeouts() {
                 .timeout_global(Some(if reason == Timeout::Global {
                     DEADLINE
                 } else {
-                    GUARD
+                    patience()
                 }))
                 .build();
             let client = Agent::with_parts(

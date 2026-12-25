@@ -638,7 +638,9 @@ mod tests {
         let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
         near.set_write_timeout(None);
         far.write_all(b"x").unwrap();
-        // A wrong wait would be for ever.
+        // A wrong wait would be for ever. The guard is written out here: with
+        // straumr-test-support, which depends on this crate, the tests would be linked
+        // with a second build of it, whose types are not these.
         let clone = near.get_ref().try_clone().unwrap();
         let (done, end) = std::sync::mpsc::channel::<()>();
         let guard = thread::spawn(move || {

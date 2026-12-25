@@ -584,13 +584,7 @@ mod tests {
     #[test]
     fn base_comb_matches_ladder() {
         let mut st = 0x25519_u64;
-        let mut next = || {
-            st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = st;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
+        let mut next = || crate::hash::test_rng::splitmix64(&mut st);
         let mut cases = [[0u8; 32]; 68];
         cases[1] = [0xff; 32];
         cases[2][0] = 7;

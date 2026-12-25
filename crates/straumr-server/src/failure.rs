@@ -7,6 +7,7 @@ use std::{error::Error, fmt, io, sync::Arc};
 pub use straumr_diagnostics::ServerPhase as Phase;
 #[cfg(feature = "web")]
 use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
+use straumr_time::lasting;
 
 /// Why a request body could not be had. It is the direct payload of every
 /// [`io::Error`] that reading a [`web::Body`](crate::web::Body) gives, see
@@ -686,14 +687,6 @@ impl Error for Silent {}
 pub(crate) fn silent() -> Failed {
     let error = io::Error::new(io::ErrorKind::TimedOut, Silent);
     Failed::new(FailureCause::Application, error)
-}
-
-/// Not one of the kinds that ask for another try.
-fn lasting(kind: io::ErrorKind) -> io::ErrorKind {
-    match kind {
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => io::ErrorKind::Other,
-        kind => kind,
-    }
 }
 
 /// An error that one side reports, while the other, which can lose or replace

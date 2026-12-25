@@ -5,7 +5,7 @@
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, mpsc},
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -21,7 +21,6 @@ use straumr_tls::{
 use straumr_ws::{ClientHandshake, Keepalive, Message, blocking::WebSocket};
 
 const IDLE: Duration = Duration::from_secs(60);
-const LIMIT: Duration = Duration::from_secs(10);
 const WRITE: Duration = Duration::from_millis(50);
 const BLOCK: usize = 60_000;
 
@@ -46,22 +45,15 @@ fn configs() -> (ClientConfig, ServerConfig) {
 fn sockets() -> (TimedSocket, Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let server = Peer::accept(&listener, LIMIT);
+    let server = Peer::accept(&listener, straumr_test_support::patience());
     (TimedSocket::new(client).unwrap(), server)
 }
 
 /// Does `work` and shuts `socket` down if that takes too long. The client has no read
 /// timeout, so a wrong wait would be for ever.
 fn guarded(socket: TcpStream, work: impl FnOnce()) {
-    let (done, end) = mpsc::channel::<()>();
-    let guard = thread::spawn(move || {
-        if end.recv_timeout(LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-            socket.shutdown(std::net::Shutdown::Both).unwrap();
-        }
-    });
-    work();
-    drop(done);
-    guard.join().unwrap();
+    let shut = move || socket.shutdown(std::net::Shutdown::Both).unwrap();
+    straumr_test_support::guarded(shut, work);
 }
 
 /// One TLS session over what is already there.

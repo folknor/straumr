@@ -25,7 +25,7 @@ tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio","dep:
 
 [dependencies]
 straumr-diagnostics.workspace = true
-straumr-time = { workspace = true, optional = true }
+straumr-time = { workspace = true, optional = true, features = ["tcp"] }
 straumr-tls = { workspace = true, features = ["futures-io"] }
 straumr-http-core = { workspace = true, optional = true, features = ["client"] }
 async-io = { workspace = true, optional = true }

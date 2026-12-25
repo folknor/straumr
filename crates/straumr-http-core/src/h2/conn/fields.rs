@@ -36,14 +36,42 @@ pub enum Scheme {
     Https,
 }
 
+impl From<crate::Transport> for Scheme {
+    fn from(transport: crate::Transport) -> Self {
+        match transport {
+            crate::Transport::Plain => Self::Http,
+            crate::Transport::Tls => Self::Https,
+        }
+    }
+}
+
 impl Scheme {
+    /// Parse an HTTP scheme, excluding WebSocket URL schemes.
+    pub fn parse(name: &str) -> Option<Self> {
+        match crate::WebScheme::parse(name)? {
+            scheme @ (crate::WebScheme::Http | crate::WebScheme::Https) => {
+                Some(scheme.transport().into())
+            }
+            crate::WebScheme::Ws | crate::WebScheme::Wss => None,
+        }
+    }
+
+    const fn web_scheme(self) -> crate::WebScheme {
+        match self {
+            Self::Http => crate::WebScheme::Http,
+            Self::Https => crate::WebScheme::Https,
+        }
+    }
+
+    /// The transport used by this scheme.
+    pub const fn transport(self) -> crate::Transport {
+        self.web_scheme().transport()
+    }
+
     /// The scheme's name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Http => "http",
-            Self::Https => "https",
-        }
+        self.web_scheme().as_str()
     }
 }
 
@@ -155,10 +183,7 @@ fn same_authority(authority: &[u8], host: &[u8], scheme: Option<Scheme>) -> bool
     let (Some(a), Some(h)) = (HostPort::parse(authority), HostPort::parse(host)) else {
         return false;
     };
-    let default_port = scheme.map(|s| match s {
-        Scheme::Http => 80,
-        Scheme::Https => 443,
-    });
+    let default_port = scheme.map(|s| s.transport().default_port());
     a.host.eq_ignore_ascii_case(&h.host) && a.port.or(default_port) == h.port.or(default_port)
 }
 
@@ -231,11 +256,9 @@ pub(crate) fn map_request(
         }
         None
     } else {
-        match p.scheme.ok_or(Malformed::MissingPseudo)? {
-            s if s.eq_ignore_ascii_case(b"https") => Some(Scheme::Https),
-            s if s.eq_ignore_ascii_case(b"http") => Some(Scheme::Http),
-            _ => return Err(Malformed::Scheme),
-        }
+        let name = p.scheme.ok_or(Malformed::MissingPseudo)?;
+        let name = core::str::from_utf8(name).map_err(|_| Malformed::Scheme)?;
+        Some(Scheme::parse(name).ok_or(Malformed::Scheme)?)
     };
     let target = if connect {
         p.authority.unwrap_or_default()
@@ -456,6 +479,17 @@ mod tests {
         let mut v = BASE.to_vec();
         v.extend_from_slice(extra);
         v
+    }
+
+    #[test]
+    fn test_http_schemes_round_trip_through_transport() {
+        for scheme in [Scheme::Http, Scheme::Https] {
+            assert_eq!(Scheme::from(scheme.transport()), scheme);
+            assert_eq!(Scheme::parse(scheme.as_str()), Some(scheme));
+        }
+        for name in ["ws", "WSS", "ftp"] {
+            assert_eq!(Scheme::parse(name), None);
+        }
     }
 
     #[test]

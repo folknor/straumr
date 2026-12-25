@@ -68,7 +68,7 @@ fn the_observer_hears_of_failed_draws_key_logs_and_skipped_roots() {
     straumr_diagnostics::set_observer(|event| {
         if matches!(
             event,
-            Event::TlsEntropyUnavailable
+            Event::EntropyUnavailable
                 | Event::TlsKeyLogEnabled { .. }
                 | Event::TlsInstalledRootsSkipped { .. }
         ) {

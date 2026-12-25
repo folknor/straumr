@@ -96,7 +96,8 @@ https://sourceware.org/git/valgrind.git commit b50f9a09ca65cc983c934bd0f50059304
 BSD-style terms for those headers in LICENSES/Valgrind-headers. The Rust
 transcription uses just the shadow-memory requests and running-state probe.
 
-ML-DSA vectors in testdata/mldsa, converted 2026-12-22 by convert.py.
+ML-DSA vectors in testdata/mldsa, converted 2026-12-22 by the
+converter that is now tools/mldsa/convert.py.
 Inputs via https://github.com/loadingalias/rscrypto at
 3b17f007e27ca92d01eff0e17652ebe23d97e583, testdata/mldsa, data only.
 The National Institute of Standards and Technology (NIST) supplies the

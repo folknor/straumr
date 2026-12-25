@@ -116,9 +116,10 @@ pub struct Config {
     pub total_timeout: Duration,
     /// Default: 1 s.
     pub continue_timeout: Duration,
-    /// Idle time before TCP probes the peer. A time the system does not take
-    /// fails the dial: Linux takes 1 to 32767 seconds. Unix ignores a fraction
-    /// of a second.
+    /// Idle time before TCP probes the peer. `None` and [`Duration::MAX`] leave it
+    /// to the system. Rounded up to a positive whole second on Unix or
+    /// millisecond on Windows, and down to 32767 seconds, a little over nine
+    /// hours, since Linux takes no more.
     /// Default: 60 s.
     pub tcp_keepalive: Option<Duration>,
     /// Default: 30 s.
@@ -486,7 +487,7 @@ impl Client {
                 Route::Configured(addr) | Route::Loopback(addr) => addr,
             },
             protocol: cfg.protocol,
-            keepalive: cfg.tcp_keepalive.and_then(straumr_time::limit),
+            keepalive: cfg.tcp_keepalive,
             driver: self.driver,
             requirement: RouteRequirement::Any,
         };

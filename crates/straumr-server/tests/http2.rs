@@ -284,11 +284,17 @@ impl Client {
     fn on(&self, stream: StreamId) -> &Got {
         &self.got[&stream.value()]
     }
+    fn receive(&mut self) -> io::Result<()> {
+        self.read_events()?;
+        // Whether the server still listens is its own business.
+        drop(self.flush());
+        Ok(())
+    }
     #[expect(
         clippy::unwrap_in_result,
         reason = "only the end of the connection is for the test to judge"
     )]
-    fn receive(&mut self) -> io::Result<()> {
+    fn read_events(&mut self) -> io::Result<()> {
         assert!(!self.eof, "the server has left: {:?}", self.goaway);
         let mut buf = [0; 16 * 1024];
         let n = self.io.read(&mut buf)?;
@@ -343,8 +349,6 @@ impl Client {
                 break;
             }
         }
-        // Whether the server still listens is its own business.
-        drop(self.flush());
         Ok(())
     }
     fn until(&mut self, done: impl Fn(&Self) -> bool) {
@@ -1377,6 +1381,48 @@ fn a_client_that_takes_nothing_is_cut_off() {
         );
         let events = server.finish();
         assert!(events.is_empty(), "{events:?}");
+    });
+}
+
+/// A request already sent can arrive after drain starts. Hold the PING
+/// acknowledgement behind it, as it would be on the wire in that race.
+#[test]
+fn a_stop_refuses_a_late_request_while_an_earlier_one_finishes() {
+    everywhere(|at| {
+        let server = start(at, app());
+        let mut client = server.client();
+        let call = client.post("/echo");
+        client.send(call, b"before", false);
+        client.until(|client| client.on(call).body.len() == 6);
+        let parts = RequestParts {
+            method: Method::GET,
+            scheme: Scheme::Https,
+            authority: Authority::parse("localhost").unwrap(),
+            path: OriginForm::parse("/large"),
+            fields: &[],
+            marks: RequestMarks::default(),
+        };
+        let late = client.conn.send_request(&parts, true).unwrap();
+        client.got.insert(late.value(), Got::default());
+        let head = client.conn.output().to_vec();
+        client.conn.consume_output(head.len());
+        (server.stop)();
+        while client.goaway.is_none() {
+            client.read_events().unwrap();
+        }
+        client.io.write_all(&head).unwrap();
+        client.flush().unwrap();
+        let got = client.wait(late);
+        assert_eq!(got.status, 0);
+        assert!(got.body.is_empty());
+        assert!(matches!(
+            got.reset,
+            Some(ResetCause::Peer(ErrorCode::REFUSED_STREAM))
+        ));
+        client.send(call, b" after", true);
+        assert_eq!(client.wait(call).body, b"before after");
+        client.dismissed();
+        assert!(server.finish().is_empty());
     });
 }
 

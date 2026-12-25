@@ -79,8 +79,8 @@ impl Scheme {
     }
     pub fn default_port(self) -> u16 {
         match self {
-            Self::Http => 80,
-            Self::Https => 443,
+            Self::Http => straumr_http_core::Transport::Plain.default_port(),
+            Self::Https => straumr_http_core::Transport::Tls.default_port(),
             _ => 1080,
         }
     }

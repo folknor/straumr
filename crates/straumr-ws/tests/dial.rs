@@ -1109,26 +1109,6 @@ fn test_every_dial_sends_a_fresh_nonce() {
     assert!(a != b && a != own && b != own);
 }
 
-/// A setting that this host does not take is this host's failure on either way:
-/// Linux has no keepalive of so many seconds.
-#[cfg(target_os = "linux")]
-#[test]
-fn test_a_local_failure_has_one_name() {
-    let (proxy, log) = proxy();
-    let (_, policy) = identity(&[]);
-    for dialer in [Dialer::new(), through(proxy, policy)] {
-        let dialer = dialer.with_tcp_keepalive(Some(Duration::from_secs(40_000)));
-        fails("ws://127.0.0.1:9/", &request(), &dialer, |e| {
-            let local = straumr_http::ErrorKind::Local(straumr_http::LocalKind::Socket);
-            assert!(
-                matches!(e, DialError::Connect(error) if error.kind() == local),
-                "{e:?}"
-            );
-        });
-    }
-    assert!(log.lock().unwrap().is_empty());
-}
-
 /// Each says something of its own, and the rest is in the source.
 #[test]
 fn test_a_dial_error_does_not_repeat_its_source() {

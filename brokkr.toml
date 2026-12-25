@@ -56,7 +56,7 @@ features = [
     "straumr-server/files", "straumr-server/compression",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-time/socket", "straumr-time/tokio",
+    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -108,7 +108,7 @@ features = [
     "straumr-server/files", "straumr-server/compression",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-time/socket", "straumr-time/tokio",
+    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -441,7 +441,7 @@ features = [
     "blocking", "client", "compression", "dial", "files", "form", "futures-io",
     "high-level-client", "http-connector", "json", "legacy-digests", "log",
     "multipart", "native-roots", "observer", "pac", "public-suffix", "socket", "stub",
-    "system-trust", "tls", "tokio", "ureq", "web", "webpki-roots",
+    "system-trust", "tcp", "tls", "tokio", "ureq", "web", "webpki-roots",
 ]
 
 # The shape the script benches build (brokkr.d/benches.toml), with the CPU
@@ -502,7 +502,7 @@ features = [
     "straumr-server/files", "straumr-server/compression",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-time/socket", "straumr-time/tokio",
+    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -561,7 +561,7 @@ features = [
     "straumr-server/files", "straumr-server/compression",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-time/socket", "straumr-time/tokio",
+    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -600,6 +600,20 @@ stage = "pre-test"
 name = "ci-required-tests"
 command = "python3 -IB scripts/ci_required_tests.py --check-sources"
 expect = "ci test names ok"
+match = "last-line"
+stage = "pre-test"
+
+[[script_check]]
+name = "tls-fixtures"
+command = "python3 -IB scripts/check_vectors.py"
+expect = "tls fixtures ok"
+match = "last-line"
+stage = "pre-test"
+
+[[script_check]]
+name = "script-tests"
+command = "python3 -IB scripts/tests/test_checks.py"
+expect = "script tests ok"
 match = "last-line"
 stage = "pre-test"
 
@@ -664,7 +678,7 @@ name = "test-environment-owners"
 pattern = '"STRAUMR_[A-Z_]+"'
 require_live_paths = true
 paths = ["crates/**/*.rs"]
-exclude = ["crates/straumr-test-support/src/lib.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-ws/tests/support/test_env.rs"]
+exclude = ["crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/wait.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-ws/tests/support/test_env.rs"]
 message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
 
 # CI lists what a run has skipped, and goes by how such a line begins. One helper writes
@@ -685,6 +699,19 @@ require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-diagnostics/src/lib.rs"]
 message = "route library diagnostics through straumr-diagnostics"
+
+# Whoever looks at a process sees by the name which threads are ours and what each is for, and
+# a thread that the system refuses is one event, whichever crate asked for it. The threads of
+# tests and doctests are their own.
+[[textlint]]
+name = "thread-start-owner"
+pattern = '\bthread::(?:Builder|spawn|scope)\b'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-diagnostics/src/thread.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**"]
+region = "code"
+test_code = "skip"
+message = "start it with straumr_diagnostics::NamedThread, under a name that no other thread has"
 
 # The client takes its clock from its configuration, so a test moves one by hand and waits
 # for what it needs to have happened. A sleep makes it slow, and wrong on a machine that is

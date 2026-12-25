@@ -36,7 +36,7 @@
 
 use super::clock::{CountingClock, Timers};
 use super::{HOLD_PATH, Peer, Wire, config, finish};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis, threads_named};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis, threads_with_prefix};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Barrier};
@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use straumr_http::{BlockingClient, ClientLimits, ErrorKind, IdlePool, NonZeroDuration, Request};
 
 /// The session pump's thread name, which counts live connections.
-const PUMP: &str = "straumr-http";
+const PUMP: &str = "straumr-http-";
 
 /// Set `total_timeout` to the former periodic wake interval's lower bound.
 const TOTAL: Duration = Duration::from_secs(1);
@@ -129,7 +129,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         None
     };
     std::thread::sleep(SETTLE);
-    let live = threads_named(PUMP)?;
+    let live = threads_with_prefix(PUMP)?;
     let timers_before = timers.snapshot();
 
     phases.open_window();
@@ -137,7 +137,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let window = phases.close_window();
 
     let timers_window = timers.snapshot().since(timers_before);
-    let live_after = threads_named(PUMP)?;
+    let live_after = threads_with_prefix(PUMP)?;
     let dialed_total = dialed.load(Relaxed);
     let held = hold.map(Hold::finish).transpose()?;
     drop(client);
@@ -145,7 +145,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut left = live_after;
     while left > 0 && shutdown.elapsed() < SHUTDOWN_LIMIT {
         std::thread::sleep(Duration::from_millis(1));
-        left = threads_named(PUMP)?;
+        left = threads_with_prefix(PUMP)?;
     }
     let shutdown_time = shutdown.elapsed();
     drop(peer);

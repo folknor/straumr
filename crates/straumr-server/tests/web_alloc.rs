@@ -2,123 +2,17 @@
 //!
 //! Each test pins a buffer the web layer reuses rather than allocating per
 //! request, so a change that brings the allocation back fails here. The
-//! counters are per thread, as in `upstream_alloc.rs`.
+//! counters are per thread.
 #![cfg(feature = "web")]
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
-
 use straumr_server::BLOCK;
-
-struct Counting;
+use straumr_test_support::{Counting, measure};
 
 /// A block of an upload, as `a_packet_goes_back_to_be_filled_again` sends it.
 const PACKET: usize = 512;
 
-struct Counters {
-    measuring: Cell<bool>,
-    allocations: Cell<usize>,
-    /// Those that could hold a [`PACKET`].
-    large: Cell<usize>,
-    /// Those that could hold a [`BLOCK`].
-    blocks: Cell<usize>,
-    live: Cell<usize>,
-    peak: Cell<usize>,
-}
-
-thread_local! {
-    static COUNTERS: Counters = const {
-        Counters {
-            measuring: Cell::new(false),
-            allocations: Cell::new(0),
-            large: Cell::new(0),
-            blocks: Cell::new(0),
-            live: Cell::new(0),
-            peak: Cell::new(0),
-        }
-    };
-}
-
-fn record(new_allocation: bool, grown: usize, shrunk: usize) {
-    let _try_with_result = COUNTERS.try_with(|c| {
-        if !c.measuring.get() {
-            return;
-        }
-        if new_allocation {
-            c.allocations.set(c.allocations.get() + 1);
-            c.large.set(c.large.get() + usize::from(grown >= PACKET));
-            c.blocks.set(c.blocks.get() + usize::from(grown >= BLOCK));
-        }
-        let live = (c.live.get() + grown).saturating_sub(shrunk);
-        c.live.set(live);
-        c.peak.set(c.peak.get().max(live));
-    });
-}
-
-// SAFETY: every method forwards to `System` with the caller's arguments
-// unchanged; the counters have no effect on the memory returned.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(true, layout.size(), 0);
-        // SAFETY: forwarded unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(true, layout.size(), 0);
-        // SAFETY: forwarded unchanged.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        record(false, 0, layout.size());
-        // SAFETY: forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record(true, new_size, layout.size());
-        // SAFETY: forwarded unchanged.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
 #[global_allocator]
 static GLOBAL: Counting = Counting;
-
-#[derive(Debug)]
-struct Measured {
-    allocations: usize,
-    large: usize,
-    blocks: usize,
-    #[cfg(feature = "compression")]
-    peak_bytes: usize,
-}
-
-fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
-    COUNTERS.with(|c| {
-        c.allocations.set(0);
-        c.large.set(0);
-        c.blocks.set(0);
-        c.live.set(0);
-        c.peak.set(0);
-        c.measuring.set(true);
-    });
-    let value = f();
-    let measured = COUNTERS.with(|c| {
-        c.measuring.set(false);
-        Measured {
-            allocations: c.allocations.get(),
-            large: c.large.get(),
-            blocks: c.blocks.get(),
-            #[cfg(feature = "compression")]
-            peak_bytes: c.peak.get(),
-        }
-    });
-    (value, measured)
-}
 
 #[cfg(feature = "compression")]
 mod compression {
@@ -202,6 +96,7 @@ mod drive {
         use futures_lite::future::poll_once;
         use std::time::Duration;
         use straumr_server::{FinalStatus, Method, web::runtime::serve_connection};
+        use straumr_test_support::live_bytes as live;
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
         let mut app = App::default();
@@ -234,7 +129,6 @@ mod drive {
             peer.write_all(get).await.unwrap();
             assert!(poll_once(&mut serving).await.is_none());
             // Half a block leaves room for small allocations in the runtime.
-            let live = || super::COUNTERS.with(|c| c.live.get());
             let warm = live();
             for bytes in [b"\r\n".as_slice(), b"\r"] {
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -305,9 +199,9 @@ mod drive {
             m
         };
         let (few, many) = (run(10), run(40));
-        assert!(few.blocks > 0, "no block allocations observed");
+        assert!(few.at_least(BLOCK) > 0, "no block allocations observed");
         // The output collected here has to double twice more.
-        let more = many.blocks - few.blocks;
+        let more = many.at_least(BLOCK) - few.at_least(BLOCK);
         assert!(
             more < 4,
             "{more} more for 30 more replies ({few:?}, {many:?})"
@@ -460,7 +354,7 @@ mod drive {
         let ((few, some), (many, whole)) = (run(32), run(64));
         // Some are split, where the parser's buffer ends.
         assert!(whole - some >= 16, "{some} and {whole} came whole");
-        let more = many.large.saturating_sub(few.large);
+        let more = many.at_least(PACKET).saturating_sub(few.at_least(PACKET));
         assert!(
             more < 4,
             "{more} more for 32 more packets ({few:?}, {many:?})"

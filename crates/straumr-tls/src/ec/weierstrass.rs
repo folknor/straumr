@@ -1164,13 +1164,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    pub(super) fn splitmix64(state: &mut u64) -> u64 {
-        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
+    use crate::hash::test_rng::splitmix64;
 
     /// A random non-zero residue below `m`.
     fn rand_below(m: &BoxedUint, st: &mut u64) -> BoxedUint {

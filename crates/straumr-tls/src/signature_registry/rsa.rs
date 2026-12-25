@@ -168,11 +168,9 @@ macro_rules! rsa_pss_entry {
                     return Err(Error::UnsupportedAlgorithm);
                 }
                 let salt = PssSalt::Exact(usize::try_from(p.salt_len).map_err(|_| Error::Malformed)?);
-                match p.mgf1_hash {
-                    HashId::Sha256 => verify_pss::<$digest, Sha256>(key, $rsae, salt, message, signature),
-                    HashId::Sha384 => verify_pss::<$digest, Sha384>(key, $rsae, salt, message, signature),
-                    HashId::Sha512 => verify_pss::<$digest, Sha512>(key, $rsae, salt, message, signature),
-                }
+                crate::hash::with_digest!(p.mgf1_hash, M => {
+                    verify_pss::<$digest, M>(key, $rsae, salt, message, signature)
+                })
             }
         }
     };

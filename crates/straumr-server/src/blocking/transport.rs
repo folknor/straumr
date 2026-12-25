@@ -247,7 +247,7 @@ impl Conn {
 
     /// The longest a read may go without looking at anything else.
     pub(crate) fn read_slice(&self) -> Duration {
-        self.config.read_slice.get().min(MAX_WAIT)
+        straumr_time::wait_step(self.config.read_slice.get())
     }
 
     pub(crate) fn write_deadline(&self) -> Deadline {

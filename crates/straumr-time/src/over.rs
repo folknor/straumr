@@ -4,6 +4,17 @@ use std::{
     task::{Context, Poll},
 };
 
+/// Report a failure of an operation that cannot be repeated. Preserve
+/// TimedOut so callers can diagnose the timeout. Use [`over`] when even a
+/// timeout would invite another attempt on a stream that has ended.
+#[must_use]
+pub fn lasting(kind: ErrorKind) -> ErrorKind {
+    match kind {
+        ErrorKind::WouldBlock | ErrorKind::Interrupted => ErrorKind::Other,
+        kind => kind,
+    }
+}
+
 /// What is said of a stream that a timeout has ended, in place of the timeout.
 struct Over(io::Error);
 
@@ -97,6 +108,13 @@ mod tests {
         },
         task::{Wake, Waker},
     };
+
+    #[test]
+    fn lasting_preserves_a_timeout() {
+        assert_eq!(lasting(ErrorKind::TimedOut), ErrorKind::TimedOut);
+        assert_eq!(lasting(ErrorKind::Interrupted), ErrorKind::Other);
+        assert_eq!(lasting(ErrorKind::WouldBlock), ErrorKind::Other);
+    }
 
     #[test]
     fn only_an_interrupted_poll_asks_for_a_retry() {

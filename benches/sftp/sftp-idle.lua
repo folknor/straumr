@@ -10,13 +10,13 @@
 -- x seconds for the wake-ups per idle session-second (avg_cores and
 -- nonvol_cs_delta beside it). The record checks the workload:
 -- live_sessions must equal sessions, and stderr_threads is how many
--- sftp-process workers the window held.
+-- straumr-stderr workers the window held.
 --
 -- --case stop-to-join starts each server through sh, leaving a helper that
 -- holds the stderr pipe open for --hold seconds, as a ProxyCommand
 -- grandchild can. The window closes every session and waits for the
 -- workers to go. Read close_ms (the closes) and workers_gone_ms (until no
--- sftp-process thread is left). A worker that a held stderr strands shows
+-- straumr-stderr thread is left). A worker that a held stderr strands shows
 -- as workers_gone_ms near the hold and stderr_threads_left above zero;
 -- holders_alive below sessions means a holder ended early, and the wait
 -- may have been for that. Compare idle wins only with a stop-to-join run
@@ -67,12 +67,15 @@ function bench(params)
     else
         args.hold = params.hold or "20"
         required = { "window_ms", "sessions", "close_ms", "workers_gone_ms",
-            "stderr_threads_left", "holders_alive" }
+            "stderr_threads", "stderr_threads_left", "holders_alive" }
     end
     local r = binary_with(result.options(), "sftp-idle", args):ok()
     local child = result.parse(r, required)
     if child.live_sessions ~= nil and child.live_sessions ~= child.sessions then
         fail("sessions ended during the window")
+    end
+    if child.stderr_threads ~= child.sessions then
+        fail("expected one stderr worker per session")
     end
     record.child = child
 end

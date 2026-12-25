@@ -152,10 +152,7 @@ impl Chain {
         Ok(())
     }
     fn fail(&mut self, kind: io::ErrorKind) {
-        self.failed = Some(match kind {
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => io::ErrorKind::Other,
-            kind => kind,
-        });
+        self.failed = Some(straumr_time::lasting(kind));
     }
     /// What a call that fails has put into `out` goes nowhere.
     fn guard(

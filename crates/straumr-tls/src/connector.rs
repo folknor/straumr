@@ -298,11 +298,13 @@ impl Write for Wire {
     /// A transport of ureq is given a block whole and cannot say how much of
     /// it is gone, so no failure of its can be made up for by a second try.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf).map_err(|error| match error.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => {
-                io::Error::other(Error::Io(error))
+        self.0.write(buf).map_err(|error| {
+            let kind = straumr_time::lasting(error.kind());
+            if kind == error.kind() {
+                error
+            } else {
+                io::Error::new(kind, Error::Io(error))
             }
-            _ => error,
         })
     }
     fn flush(&mut self) -> io::Result<()> {

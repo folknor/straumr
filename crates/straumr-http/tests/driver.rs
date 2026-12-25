@@ -170,8 +170,10 @@ impl Recorder {
     fn check(&self, timeout: Duration) {
         let armed = self.armed.lock().unwrap();
         assert_eq!(armed.is_empty(), timeout == Duration::MAX, "{armed:?}");
-        let day = Duration::from_secs(24 * 60 * 60);
-        assert!(armed.iter().all(|ahead| *ahead <= day), "{armed:?}");
+        assert!(
+            armed.iter().all(|ahead| *ahead <= straumr_time::MAX_WAIT),
+            "{armed:?}"
+        );
     }
 }
 impl Clock for Recorder {
@@ -3143,21 +3145,16 @@ fn a_resolver_says_whose_failure_it_was() {
     }
 }
 
-/// Linux takes no such keepalive, which is no fault of the server's.
-#[cfg(target_os = "linux")]
+/// Linux would refuse so many seconds, so the longest it takes is set.
 #[test]
-fn a_socket_that_cannot_be_set_up_is_this_hosts_failure() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let error = BlockingClient::new(Config {
+fn a_keepalive_of_any_length_works() {
+    let cfg = Config {
         tcp_keepalive: Some(Duration::from_secs(40_000)),
         ..setup()
-    })
-    .send(Request::get(&format!("http://{}/", listener.local_addr().unwrap())).unwrap())
-    .err()
-    .unwrap();
-    assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Socket));
-    assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
-    assert!(matches!(dialled(&error), socket::DialError::Local(_)));
+    };
+    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let body = exchange(cfg, |s| s.write_all(answer).unwrap()).unwrap();
+    assert_eq!(body, b"ok");
 }
 
 /// Each setting is refused by itself, for both protocols, by its name. The

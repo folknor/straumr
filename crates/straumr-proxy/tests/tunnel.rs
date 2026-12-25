@@ -319,58 +319,6 @@ fn an_unusable_proxy_tls_policy_never_falls_through() {
     );
 }
 
-/// Linux takes a keepalive idle time of 1 to 32767 whole seconds. One outside
-/// that is a setting that cannot be used: nobody is dialled, neither the
-/// proxy nor the origin behind its back, however often it is asked.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_socket_option_that_fails_never_falls_through() {
-    // Never accepted from: a dial would sit in the backlog.
-    let quiet = || {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        (listener, addr)
-    };
-    let local = |e: &Error| {
-        matches!(
-            e,
-            Error::Dial {
-                target: DialTarget::Proxy,
-                step: DialStep::Connect,
-                source: DialError::Local(_),
-            }
-        )
-    };
-    for idle in [
-        Duration::from_millis(500),
-        Duration::from_secs(32_768),
-        // Only the maximum itself is off.
-        Duration::MAX - Duration::from_nanos(1),
-    ] {
-        for scheme in ["http", "socks5"] {
-            let ((proxy, proxy_addr), (origin, origin_addr)) = (quiet(), quiet());
-            let c = through(&[&format!("{scheme}://{proxy_addr}"), "direct"])
-                .with_keepalive(Some(idle))
-                .with_timeout(Duration::MAX);
-            for _ in 0..2 {
-                let e = why(c.connect_blocking(&at(origin_addr)));
-                assert!(local(&e), "{e:?}");
-                let e = why(block_on(c.connect(&at(origin_addr))));
-                assert!(local(&e), "{e:?}");
-            }
-            for (who, listener) in [("origin", origin), ("proxy", proxy)] {
-                let dialled = listener.accept().map(|(_, from)| from);
-                assert_eq!(
-                    dialled.as_ref().map_err(std::io::Error::kind).unwrap_err(),
-                    std::io::ErrorKind::WouldBlock,
-                    "{who} was dialled with a keepalive of {idle:?}"
-                );
-            }
-        }
-    }
-}
-
 /// The deadline is judged by what it interrupted. A verifier still checking
 /// the proxy's certificate is work on this side, after the proxy answered:
 /// final. A proxy that accepted and then said nothing never answered: the

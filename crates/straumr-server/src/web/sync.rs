@@ -277,7 +277,7 @@ impl Threads {
         let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         let pool = Arc::downgrade(&self.0);
-        crate::spawn_named("straumr-worker", move || {
+        straumr_diagnostics::NamedThread::new("worker").spawn(move || {
             Self::work(&pool, id, &rx);
         })?;
         Ok(Worker { id, tx })
@@ -299,9 +299,9 @@ impl Threads {
         // A reservation lasts until its owner sends a job or gives it back.
         let mut until = Deadline::NEVER;
         loop {
-            let next = match until.wake(Instant::now()) {
+            let next = match until.step(Instant::now()) {
                 None => jobs.recv().map_err(Into::into),
-                Some(at) => jobs.recv_timeout(at.saturating_duration_since(Instant::now())),
+                Some(step) => jobs.recv_timeout(step),
             };
             match next {
                 Ok(Message::Run(Work {
@@ -535,12 +535,14 @@ fn perform<T, W>(
 /// may not return these two kinds, which would call for another try. The cause
 /// stays the same, since a [`NoWorker`] is recognised by it.
 pub(super) fn terminal(error: io::Error) -> io::Error {
-    match error.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted if error.get_ref().is_some() => {
-            io::Error::other(error.into_inner().expect("just seen"))
-        }
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => io::Error::other(error),
-        _ => error,
+    let kind = straumr_time::lasting(error.kind());
+    if kind == error.kind() {
+        return error;
+    }
+    if error.get_ref().is_some() {
+        io::Error::new(kind, error.into_inner().expect("just seen"))
+    } else {
+        io::Error::new(kind, error)
     }
 }
 /// The outcome of a body's producer, read as the end of the body.
@@ -928,7 +930,7 @@ impl ContextInfo {
             let mut cx = Context::from_waker(&waker);
             let mut stopped = std::pin::pin!(shutdown.wait_for(|flag| *flag));
             loop {
-                let left = end.left(clock());
+                let left = end.step(clock()).unwrap_or(crate::time::MAX_WAIT);
                 if left.is_zero() || self.stopping() {
                     return self.stopping();
                 }
@@ -943,7 +945,7 @@ impl ContextInfo {
                 }
                 match &self.stop {
                     Some(stop) => stop.wait_or(left, &waiting.woken),
-                    None => std::thread::park_timeout(left.min(crate::time::MAX_WAIT)),
+                    None => std::thread::park_timeout(left),
                 }
             }
             return self.wait_blocking(end);
@@ -961,7 +963,7 @@ impl ContextInfo {
             return stop.wait(end.left(clock()));
         }
         loop {
-            let left = end.left(clock()).min(crate::time::MAX_WAIT);
+            let left = end.step(clock()).unwrap_or(crate::time::MAX_WAIT);
             if left.is_zero() {
                 break;
             }
