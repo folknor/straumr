@@ -172,9 +172,14 @@ fn incomplete_response_at_eof_and_failed_refusal_write() {
     let err = blocking::connect_with(stream, "example.com", "/", &handshake).unwrap_err();
     assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
 
-    // A fixed-size cursor has no room for the refusal once the head was read.
-    let mut bad = *b"POST / HTTP/1.1\r\nHost: a\r\n\r\n";
-    let result = blocking::accept(Cursor::new(&mut bad[..]));
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .unwrap();
+    let stream = TimedSocket::new(listener.accept().unwrap().0).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let result = blocking::accept(stream);
     assert!(matches!(
         result,
         Err(Error::Request(straumr_ws::RequestRefusal::NotGet))
@@ -337,7 +342,7 @@ fn an_opening_by_a_deadline_passes_over_the_timeouts() {
     let server = thread::spawn(move || {
         let stream = listener.accept().unwrap().0;
         thread::sleep(Duration::from_millis(50));
-        blocking::accept(stream).unwrap()
+        blocking::accept(TimedSocket::new(stream).unwrap()).unwrap()
     });
     let mut client = TimedSocket::new(client).unwrap();
     client.set_read_timeout(Some(Duration::ZERO));

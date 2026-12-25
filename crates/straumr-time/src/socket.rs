@@ -12,13 +12,13 @@ use std::os::unix::net::UnixStream;
 use std::{
     fmt,
     io::{self, ErrorKind, Read, Write},
-    net::TcpStream,
+    net::{Shutdown, TcpStream},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
 mod family {
-    use super::{Duration, io};
+    use super::{Duration, Shutdown, io};
     use rustix::fd::AsFd;
 
     pub trait Family: AsFd + 'static {
@@ -30,6 +30,7 @@ mod family {
         fn timeouts(&self) -> io::Result<[Option<Duration>; 2]>;
         fn read(&self, buf: &mut [u8]) -> io::Result<usize>;
         fn write(&self, data: &[u8]) -> io::Result<usize>;
+        fn shutdown(&self, how: Shutdown) -> io::Result<()>;
     }
 }
 use family::Family;
@@ -58,6 +59,9 @@ macro_rules! family {
             }
             fn write(&self, data: &[u8]) -> io::Result<usize> {
                 Write::write(&mut &*self, data)
+            }
+            fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+                self.shutdown(how)
             }
         }
     };
@@ -163,6 +167,13 @@ impl<S: Socket> TimedSocket<S> {
     #[must_use]
     pub fn get_ref(&self) -> &S {
         &self.socket
+    }
+
+    /// Ends one direction or both, for every clone of the socket. After
+    /// [`Shutdown::Write`] the peer reads the end, and what it still sends can be read. It
+    /// goes past any TLS above, which has a goodbye of its own to say first.
+    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        Family::shutdown(&*self.socket, how)
     }
 
     #[must_use]
@@ -638,7 +649,7 @@ mod tests {
         });
         near.set_write_timeout(None);
         near.write_all(b"the end").unwrap();
-        near.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
+        near.shutdown(Shutdown::Write).unwrap();
         let all = reader.join().unwrap();
         assert_eq!(all.len(), sent + 7);
         assert!(

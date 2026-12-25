@@ -14,7 +14,8 @@ use std::{
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, Keepalive, Message, OriginPolicy,
-    OwnedCloseFrame, RequestRefusal, WsError, blocking,
+    OwnedCloseFrame, RequestRefusal, WsError,
+    blocking::{self, TimedSocket},
 };
 
 fn listener() -> (TcpListener, String) {
@@ -28,7 +29,7 @@ fn test_blocking_echo_round_trip_and_close() {
     let (l, addr) = listener();
     let server = thread::spawn(move || {
         let (stream, _) = l.accept().unwrap();
-        let mut ws = blocking::accept(stream).unwrap();
+        let mut ws = blocking::accept(TimedSocket::new(stream).unwrap()).unwrap();
         let mut seen = Vec::new();
         loop {
             match ws.read() {
@@ -81,7 +82,7 @@ fn test_blocking_foreign_origin_refused_403() {
     let (l, addr) = listener();
     let server = thread::spawn(move || {
         let (stream, _) = l.accept().unwrap();
-        blocking::accept(stream).map(|_| ())
+        blocking::accept(TimedSocket::new(stream).unwrap()).map(|_| ())
     });
     let stream = TcpStream::connect(&addr).unwrap();
     let hs = ClientHandshake::try_new()
@@ -108,6 +109,7 @@ fn test_blocking_policy_selects_protocol() {
             .with_origins(OriginPolicy::any_origin())
             .with_protocols(&["rpc.v2", "rpc.v1"])
             .unwrap();
+        let stream = TimedSocket::new(stream).unwrap();
         let (_ws, request) = blocking::accept_with(stream, &policy).unwrap();
         request.target().to_string()
     });
@@ -127,7 +129,7 @@ fn test_blocking_policy_selects_protocol() {
 fn test_blocking_idle_timeout_through_read_timeout() {
     let (l, addr) = listener();
     let server = thread::spawn(move || {
-        let stream = straumr_test_support::Peer::accept(&l, None);
+        let stream = TimedSocket::new(l.accept().unwrap().0).unwrap();
         let policy = AcceptPolicy::new()
             .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_millis(150)));
         let (mut ws, _) = blocking::accept_with(stream, &policy).unwrap();

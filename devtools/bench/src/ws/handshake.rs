@@ -19,6 +19,9 @@
 //! client takes its nonce from a constant instead of the system, so that the
 //! answer can be made in advance as a whole. Its masking keys still come from
 //! the system, as they do for every client that opens a connection.
+//!
+//! The blocking server takes nothing but a socket, or TLS over one, so there is no
+//! `--transport memory` for it. Tokio's runs the same opening in memory.
 
 use super::peer::{self, Peer};
 use super::shape::Side;
@@ -326,6 +329,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = args.choice("driver", &["blocking", "tokio"])?;
     let transport = args.choice("transport", &["tcp", "memory"])?;
 
+    if plan.side == Side::Server && driver == "blocking" && transport == "memory" {
+        return Err("the blocking server accepts on a socket only: use --transport tcp".to_owned());
+    }
+
     let mut phases = Phases::start(markers);
     let work = Work {
         plan,
@@ -344,9 +351,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let took = if driver == "blocking" {
         if let Some(peer) = &peer {
             let socket = peer::timed(peer.dial()?).map_err(|e| e.to_string())?;
-            work.blocking(socket, &mut phases)?
+            if plan.side == Side::Server {
+                work.blocking(socket, &mut phases, Work::accept)?
+            } else {
+                work.blocking(socket, &mut phases, Work::connect)?
+            }
         } else {
-            work.blocking(Memory::new(plan)?, &mut phases)?
+            work.blocking(Memory::new(plan)?, &mut phases, Work::connect)?
         }
     } else {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -391,10 +402,34 @@ struct Work {
 }
 
 impl Work {
+    fn accept<S: blocking::Punctual>(
+        &self,
+        stream: S,
+        _: &[&str],
+    ) -> Result<blocking::WebSocket<S>, Failure> {
+        let (ws, request) =
+            blocking::accept_with(stream, &self.policy).map_err(|e| e.to_string())?;
+        self.asked(request.target())?;
+        Ok(ws)
+    }
+
+    fn connect<S: Read + Write>(
+        &self,
+        stream: S,
+        offers: &[&str],
+    ) -> Result<blocking::WebSocket<S>, Failure> {
+        let handshake = Plan::client(offers, self.nonce)?;
+        let (ws, protocol) =
+            blocking::connect_with(stream, HOST, PATH, &handshake).map_err(|e| e.to_string())?;
+        self.selected(protocol.as_deref())?;
+        Ok(ws)
+    }
+
     fn blocking<S: Read + Write>(
         &self,
         mut stream: S,
         phases: &mut Phases<'_>,
+        open: impl Fn(&Self, S, &[&str]) -> Result<blocking::WebSocket<S>, Failure>,
     ) -> Result<Duration, Failure> {
         let warmup = self.plan.warmup();
         let offers = self.plan.offered();
@@ -403,19 +438,7 @@ impl Work {
             if i == warmup {
                 phases.open_window();
             }
-            let ws = if self.plan.side == Side::Server {
-                let (ws, request) =
-                    blocking::accept_with(stream, &self.policy).map_err(|e| e.to_string())?;
-                self.asked(request.target())?;
-                ws
-            } else {
-                let handshake = Plan::client(&offers, self.nonce)?;
-                let (ws, protocol) = blocking::connect_with(stream, HOST, PATH, &handshake)
-                    .map_err(|e| e.to_string())?;
-                self.selected(protocol.as_deref())?;
-                ws
-            };
-            stream = ws.into_inner();
+            stream = open(self, stream, &offers)?.into_inner();
         }
         Ok(phases.close_window())
     }
@@ -549,8 +572,16 @@ mod tests {
             // The memory checks each head, and the work what comes of it.
             let markers = Markers::open();
             let mut phases = Phases::start(&markers);
-            work.blocking(Memory::new(plan).unwrap(), &mut phases)
-                .unwrap();
+            let memory = Memory::new(plan).unwrap();
+            if side == Side::Client {
+                work.blocking(memory, &mut phases, Work::connect).unwrap();
+            } else {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                runtime.block_on(work.tokio(memory, &mut phases)).unwrap();
+            }
         }
     }
 }

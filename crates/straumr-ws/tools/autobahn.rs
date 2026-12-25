@@ -42,7 +42,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn blocking_echo(mut ws: blocking::WebSocket<TcpStream>) {
+fn blocking_echo<S: std::io::Read + std::io::Write>(mut ws: blocking::WebSocket<S>) {
     while let Ok(message) = ws.read() {
         if message.is_data() && ws.send(&message).is_err() {
             break;
@@ -62,6 +62,9 @@ fn blocking_server(port: u16) -> Result<()> {
         drop(stream.set_nodelay(true));
         let policy = policy.clone();
         let _ = thread::spawn(move || {
+            let Ok(stream) = blocking::TimedSocket::new(stream) else {
+                return;
+            };
             if let Ok((ws, _)) = blocking::accept_with(stream, &policy) {
                 blocking_echo(ws);
             }

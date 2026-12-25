@@ -39,16 +39,17 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Opening handshakes of a WebSocket server or client, one after another over one stream"
-version = 1
+version = 2
 date = 2026-12-25
 changelog = [
+  { version = 2, date = 2026-12-25, note = "No blocking server in memory: it accepts on a socket only" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "the driver that accepts or connects" }
 params.side = { choices = ["server", "client"], default = "server", help = "the measured end" }
 params.entries = { integer = "u32", min = 0, max = 1024, default = "0", help = "server: this many hosts, origins and subprotocols in the policy, the last of each matching; 0: the default policy" }
 params.offers = { integer = "u32", min = 0, max = 64, default = "2", help = "subprotocols the client offers, the last one known to the server" }
-params.transport = { choices = ["tcp", "memory"], default = "tcp", help = "tcp: a peer process over loopback; memory: no socket and no peer" }
+params.transport = { choices = ["tcp", "memory"], default = "tcp", help = "tcp: a peer process over loopback; memory: no socket and no peer, not for the blocking server" }
 params.handshakes = { integer = "u64", min = 1, default = "1000000", help = "handshakes in the window (11 to 14 us each over tcp in calibration, 2 to 4 in memory, where ten million make a steady run)" }
 
 [bench.ws-blocking-idle]

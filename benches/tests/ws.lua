@@ -152,6 +152,7 @@ test("ws-handshake selects nothing without lists and refuses them for a client",
     local some = run_one("ws-handshake", params, block(HANDSHAKE, { entries = "0" }))
     assert(some.outcome == "failed", some.outcome)
     refused("ws-handshake", { "--side", "client", "--entries", "1" }, "--entries")
+    refused("ws-handshake", { "--transport", "memory" }, "socket only")
 end)
 
 local IDLE = {

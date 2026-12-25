@@ -19,7 +19,7 @@ use straumr_time::TimedSocket;
 /// and then. Here timeouts are kept beside the socket, and what really is an option is
 /// set before there is a peer.
 ///
-/// The socket below is non-blocking and so cannot be had. For a call that goes past a
+/// The socket below is non-blocking and so can only be had as a [`TimedSocket`]. For a call that goes past a
 /// timeout, [`WouldBlock`](io::ErrorKind::WouldBlock) is the error on every system.
 #[derive(Debug)]
 pub struct Peer<S = TcpStream>(TimedSocket<S>);
@@ -29,16 +29,12 @@ mod family {
 
     pub trait Family: straumr_time::Socket + Sized {
         fn try_clone(&self) -> io::Result<Self>;
-        fn shutdown(&self, how: Shutdown) -> io::Result<()>;
     }
     macro_rules! family {
         ($socket:ty) => {
             impl Family for $socket {
                 fn try_clone(&self) -> io::Result<Self> {
                     self.try_clone()
-                }
-                fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-                    self.shutdown(how)
                 }
             }
         };
@@ -61,6 +57,11 @@ impl<S: Family> Peer<S> {
         Self(socket)
     }
 
+    /// For what takes only that.
+    pub fn into_timed(self) -> TimedSocket<S> {
+        self.0
+    }
+
     pub fn set_read_timeout(&mut self, limit: Option<Duration>) {
         self.0.set_read_timeout(limit);
     }
@@ -78,7 +79,7 @@ impl<S: Family> Peer<S> {
     }
 
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        self.0.get_ref().shutdown(how)
+        self.0.shutdown(how)
     }
 }
 

@@ -133,7 +133,7 @@ use crate::{
     error::{Error, WsError},
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
-    opening::{self, OpeningIo},
+    opening::{self, OpeningIo, RefusingIo, Unopened},
     prepared::PreparedMessage,
 };
 
@@ -869,6 +869,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
     }
 }
 
+impl<S: AsyncRead + AsyncWrite + Unpin> RefusingIo for TokioIo<'_, S> {
+    fn poll_end_output(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0).poll_shutdown(cx)
+    }
+
+    fn poll_discard(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
+        self.poll_read(cx, chunk)
+    }
+}
+
 /// Accepts a WebSocket on `stream` with the default policy
 /// ([`AcceptPolicy::new`]: same-origin): reads the request head, writes the
 /// `101` or the refusal, and returns the connection.
@@ -880,10 +890,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
 /// These four run on the clock of the runtime they are called in, and panic outside
 /// one. [`accept_until`] and [`connect_until`] run on that of their deadline.
 ///
+/// After a refusal this shuts `stream` down and throws away what still comes, until the
+/// client closes too. Otherwise the system could reset the connection, and the client might
+/// lose the refusal. That takes a second and a mebibyte at most, both within the
+/// time for the opening. A client that goes on sending past that can still see a reset, and so
+/// can any if this future is dropped before it is done.
+///
 /// # Errors
 ///
 /// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over;
-/// [`Error::Request`] after attempting to write the refusal.
+/// [`Error::Request`] after attempting to write the refusal, also if the time ran out over
+/// that.
 ///
 /// # Examples
 ///
@@ -933,7 +950,29 @@ where
     accept_until(stream, policy, &by_default()).await
 }
 
-async fn accept_on<S>(
+/// Accepts an upgrade within one absolute deadline, including the reply. The
+/// connection goes on with the clock of the deadline.
+///
+/// # Errors
+///
+/// Returns an I/O timeout if the deadline elapses, or an error from [`accept_with`].
+///
+/// # Examples
+///
+/// ```
+/// use std::{sync::Arc, time::Duration};
+/// use straumr_ws::{AcceptPolicy, Cutoff, tokio as ws};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let (_silent, server) = tokio::io::duplex(1024);
+/// let clock = Arc::new(ws::TokioClock::current());
+/// let deadline = Cutoff::after(clock, Duration::from_millis(10));
+/// let accepted = ws::accept_until(server, &AcceptPolicy::new(), &deadline).await;
+/// assert!(accepted.unwrap_err().is_timeout());
+/// # }
+/// ```
+pub async fn accept_until<S>(
     mut stream: S,
     policy: &AcceptPolicy,
     deadline: &Cutoff,
@@ -941,7 +980,32 @@ async fn accept_on<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let accepted = opening::accept(&mut TokioIo(&mut stream, deadline), policy).await?;
+    let late = || io::Error::from(io::ErrorKind::TimedOut);
+    // Only this race decides what the caller hears. A refusal that came out of it stands,
+    // whatever becomes of the time after that.
+    let opened = {
+        let mut io = TokioIo(&mut stream, deadline);
+        let opening = pin!(opening::accept(&mut io, policy));
+        deadline.race(opening, Unopened::Failed(late())).await
+    };
+    let accepted = match opened {
+        Ok(accepted) => accepted,
+        Err(Unopened::Failed(error)) => return Err(error.into()),
+        Err(Unopened::Refused(refused, response)) => {
+            let mut io = TokioIo(&mut stream, deadline);
+            let sent = deadline.race(opening::send(&mut io, &response), late());
+            if opening::told(&sent.await) {
+                let end = deadline.within(crate::tuning::GOODBYE_TIME);
+                let mut io = TokioIo(&mut stream, &end);
+                let goodbye = async {
+                    opening::goodbye(&mut io).await;
+                    Ok(())
+                };
+                let _late: Result<(), ()> = end.race(goodbye, ()).await;
+            }
+            return Err(Error::Request(refused));
+        }
+    };
     let ws = WebSocket::from_upgraded_with_clock(
         stream,
         &[],
@@ -1020,41 +1084,6 @@ where
     let ws =
         WebSocket::from_upgraded_with_clock(stream, &[], connection, Arc::clone(deadline.clock()));
     Ok((ws, protocol))
-}
-
-/// Accepts an upgrade within one absolute deadline, including the reply. The
-/// connection goes on with the clock of the deadline.
-///
-/// # Errors
-///
-/// Returns an I/O timeout if the deadline elapses, or an error from [`accept_with`].
-///
-/// # Examples
-///
-/// ```
-/// use std::{sync::Arc, time::Duration};
-/// use straumr_ws::{AcceptPolicy, Cutoff, tokio as ws};
-///
-/// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() {
-/// let (_silent, server) = tokio::io::duplex(1024);
-/// let clock = Arc::new(ws::TokioClock::current());
-/// let deadline = Cutoff::after(clock, Duration::from_millis(10));
-/// let accepted = ws::accept_until(server, &AcceptPolicy::new(), &deadline).await;
-/// assert!(accepted.unwrap_err().is_timeout());
-/// # }
-/// ```
-pub async fn accept_until<S>(
-    stream: S,
-    policy: &AcceptPolicy,
-    deadline: &Cutoff,
-) -> Result<(WebSocket<S>, ServerHandshake), Error>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    // Pinned here, since `race` has room for its work twice, as argument and as local.
-    let opening = pin!(accept_on(stream, policy, deadline));
-    deadline.race(opening, too_late()).await
 }
 
 /// Opens a client handshake within one absolute deadline. The connection goes

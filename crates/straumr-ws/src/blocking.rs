@@ -95,7 +95,8 @@
 //! [idle timeout](crate::Keepalive::with_idle_timeout).
 //!
 //! The opening handshake has [`OPENING_TIMEOUT`](crate::OPENING_TIMEOUT) on the same terms, or the
-//! time given to [`accept_until`] and [`connect_until`], which take only streams that keep to it.
+//! time given to [`accept_until`] and [`connect_until`]. Those two, [`accept`] and [`accept_with`]
+//! take only streams that keep to it, see [`Punctual`].
 //!
 //! The time is that of `std::time::Instant`, unless the connection was given another clock. That
 //! one has to go on together with the clock of the stream, or the timers come late.
@@ -147,7 +148,7 @@ use crate::{
     error::{Error, WsError, is_timeout},
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
-    opening::{self, OpeningIo},
+    opening::{self, OpeningIo, RefusingIo, Unopened},
 };
 
 #[cfg(feature = "dial")]
@@ -163,7 +164,17 @@ struct By<'a, S> {
     write: Operation,
 }
 
-impl<S> By<'_, S> {
+impl<'a, S> By<'a, S> {
+    fn new(stream: &'a mut S, end: Instant, alone: bool) -> Self {
+        Self {
+            stream,
+            end,
+            alone,
+            read: Operation::default(),
+            write: Operation::default(),
+        }
+    }
+
     fn in_time(&self) -> io::Result<()> {
         if Instant::now() >= self.end {
             return Err(io::ErrorKind::TimedOut.into());
@@ -211,16 +222,69 @@ impl<S: Read + Write> OpeningIo for By<'_, S> {
     }
 }
 
-/// The streams that [`accept_until`] and [`connect_until`] can hold to a deadline: a
-/// [`TimedSocket`], and a blocking `TlsStream` over one. Nobody else can implement this,
-/// since a stream that waits on in spite of the deadline would go unnoticed.
+impl<S: Punctual> RefusingIo for By<'_, S> {
+    fn poll_end_output(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The peer has the refusal without it, so its failure or a timeout is no reason to
+        // leave out the end of the socket, which waits for nobody.
+        let _said = self.call(Way::Write, S::say_goodbye);
+        Poll::Ready(self.stream.shut_output())
+    }
+
+    fn poll_discard(&mut self, _: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
+        self.call(Way::Read, |stream| stream.discard(chunk))
+    }
+}
+
+/// The streams that can be held to a deadline: a [`TimedSocket`], and a blocking `TlsStream`
+/// over one. A server needs one to [`accept`], and to end a connection that it has refused.
+/// A client needs one for [`connect_until`]. Nobody else can implement this, since a stream
+/// that waits on in spite of the deadline would go unnoticed.
+///
+/// For any other stream there are [`Acceptor`](crate::Acceptor) and
+/// [`WebSocket::from_upgraded`].
+#[diagnostic::on_unimplemented(
+    message = "nothing holds `{Self}` to a deadline",
+    note = "put the socket into a `TimedSocket`, and any TLS over that"
+)]
 pub trait Punctual: Read + Write + sealed::Sealed {}
 mod sealed {
-    pub trait Sealed {}
+    use super::{Read, Socket, TimedSocket, TlsStream, io};
+
+    pub trait Sealed {
+        /// Ends the output of each TLS layer. After a `WouldBlock` it can be called again.
+        fn say_goodbye(&mut self) -> io::Result<()>;
+        /// Ends that of the socket.
+        fn shut_output(&self) -> io::Result<()>;
+        /// Reads from the socket itself, past any TLS, which is of no use after that.
+        fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize>;
+    }
+
+    impl<S: Socket> Sealed for TimedSocket<S> {
+        fn say_goodbye(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn shut_output(&self) -> io::Result<()> {
+            self.shutdown(std::net::Shutdown::Write)
+        }
+        fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+            self.read(chunk)
+        }
+    }
+
+    impl<S: super::Punctual> Sealed for TlsStream<S> {
+        fn say_goodbye(&mut self) -> io::Result<()> {
+            self.close()?;
+            self.get_mut().say_goodbye()
+        }
+        fn shut_output(&self) -> io::Result<()> {
+            self.get_ref().shut_output()
+        }
+        fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+            self.get_mut().discard(chunk)
+        }
+    }
 }
-impl<S: Socket> sealed::Sealed for TimedSocket<S> {}
 impl<S: Socket> Punctual for TimedSocket<S> {}
-impl<S: Punctual> sealed::Sealed for TlsStream<S> {}
 impl<S: Punctual> Punctual for TlsStream<S> {}
 
 // The operations of `By` always complete on the first poll, and it has no
@@ -242,20 +306,21 @@ fn complete<T>(work: impl Future<Output = T>) -> T {
 /// other time. A timeout of the stream that is shorter still ends it. If the time is over
 /// nothing more is sent, but a `101` can have gone out, so the stream is of no use then.
 ///
-/// A [`TimedSocket`] keeps to that, also under a blocking `TlsStream`, and so does any
-/// transport that asks its `straumr_time::Waits`. **A bare `TcpStream` does not**: the time is
-/// looked at between its calls, and a peer that says nothing holds this one for as long as
-/// the socket waits. Put it into a `TimedSocket`.
+/// After a refusal this ends the output and throws away what still comes, until the client
+/// closes too. Otherwise the system could reset the connection, and the client might lose
+/// the refusal. That takes a second and a mebibyte at most, both within the time for the
+/// opening. A client that goes on sending past that can still see a reset.
 ///
 /// # Errors
 ///
 /// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over;
-/// [`Error::Request`] after attempting to write the refusal.
+/// [`Error::Request`] after attempting to write the refusal, also if the time ran out over
+/// that.
 ///
 /// # Examples
 ///
 /// See the [module](self).
-pub fn accept<S: Read + Write>(stream: S) -> Result<WebSocket<S>, Error> {
+pub fn accept<S: Punctual>(stream: S) -> Result<WebSocket<S>, Error> {
     accept_with(stream, &AcceptPolicy::new()).map(|(ws, _)| ws)
 }
 
@@ -288,7 +353,7 @@ pub fn accept<S: Read + Write>(stream: S) -> Result<WebSocket<S>, Error> {
 /// # client.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn accept_with<S: Read + Write>(
+pub fn accept_with<S: Punctual>(
     stream: S,
     policy: &AcceptPolicy,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
@@ -303,7 +368,8 @@ fn by_default() -> Instant {
 /// stream play no part and are as they were afterwards. Once this has seen that `deadline`
 /// has passed it sends nothing more. What it was sending then can still arrive, also if
 /// the opening fails for that. If it fails, the stream is dropped, and clones of its socket
-/// stay open and non-blocking: see [`TimedSocket`].
+/// stay open and non-blocking: see [`TimedSocket`]. After a refusal the output is shut down for them
+/// as well.
 ///
 /// # Errors
 ///
@@ -332,15 +398,29 @@ pub fn accept_until<S: Punctual>(
     accept_by(stream, policy, deadline, true)
 }
 
-fn accept_by<S: Read + Write>(
+fn accept_by<S: Punctual>(
     mut stream: S,
     policy: &AcceptPolicy,
     end: Instant,
     alone: bool,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
-    let accepted = by(&mut stream, end, alone, |opening| {
-        complete(opening::accept(opening, policy))
-    })?;
+    let mut opening = By::new(&mut stream, end, alone);
+    let accepted = match complete(opening::accept(&mut opening, policy)) {
+        Ok(accepted) => {
+            // The time can run out behind the last write.
+            opening.in_time()?;
+            accepted
+        }
+        Err(Unopened::Failed(error)) => return Err(error.into()),
+        Err(Unopened::Refused(refused, response)) => {
+            let sent = complete(opening::send(&mut opening, &response));
+            if opening::told(&sent.and_then(|()| opening.in_time())) {
+                opening.end = end.min(Instant::now() + crate::tuning::GOODBYE_TIME);
+                complete(opening::goodbye(&mut opening));
+            }
+            return Err(Error::Request(refused));
+        }
+    };
     let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
     Ok((ws, accepted.handshake))
 }
@@ -351,13 +431,7 @@ fn by<S, T>(
     alone: bool,
     handshake: impl FnOnce(&mut By<'_, S>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let mut opening = By {
-        stream,
-        end,
-        alone,
-        read: Operation::default(),
-        write: Operation::default(),
-    };
+    let mut opening = By::new(stream, end, alone);
     let value = handshake(&mut opening)?;
     // The time can run out behind the last read or write.
     opening.in_time()?;
@@ -384,7 +458,7 @@ fn by<S, T>(
 /// # let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
 /// # let addr = listener.local_addr()?.to_string();
 /// # let server = std::thread::spawn(move || {
-/// #     let mut ws = blocking::accept(listener.accept().unwrap().0).unwrap();
+/// #     let mut ws = blocking::accept(TimedSocket::new(listener.accept().unwrap().0).unwrap()).unwrap();
 /// #     while let Ok(message) = ws.read() {
 /// #         if message.is_data() {
 /// #             ws.send(&message).unwrap();
@@ -425,7 +499,7 @@ pub fn connect<S: Read + Write>(stream: S, host: &str, path: &str) -> Result<Web
 /// # let addr = listener.local_addr()?.to_string();
 /// # let server = std::thread::spawn(move || {
 /// #     let policy = AcceptPolicy::new().with_protocols(&["rpc.v2"]).unwrap();
-/// #     blocking::accept_with(listener.accept().unwrap().0, &policy).unwrap();
+/// #     blocking::accept_with(TimedSocket::new(listener.accept().unwrap().0).unwrap(), &policy).unwrap();
 /// # });
 /// let hs = ClientHandshake::try_new()?.with_protocols(&["rpc.v2"])?.with_header("authorization", b"Bearer t")?;
 /// let stream = TimedSocket::new(TcpStream::connect(&addr)?)?;
@@ -1132,14 +1206,12 @@ mod tests {
             Err(Error::Closed)
         });
         assert!(matches!(error, Err(Error::Closed)));
-        // Nothing comes, and the socket itself would wait for ever.
-        let soon = Instant::now() + Duration::from_millis(20);
-        let error = by(&mut socket, soon, false, |opening| {
-            complete(opening::accept(opening, &AcceptPolicy::new())).map(drop)
-        });
-        assert!(error.unwrap_err().is_timeout());
-        assert!(Instant::now() >= soon);
         let hour = Instant::now() + Duration::from_secs(3600);
         assert_eq!(by(&mut socket, hour, true, |_| Ok(1)).unwrap(), 1);
+        // Nothing comes, and the socket itself would wait for ever.
+        let soon = Instant::now() + Duration::from_millis(20);
+        let error = accept_by(socket, &AcceptPolicy::new(), soon, false);
+        assert!(error.unwrap_err().is_timeout());
+        assert!(Instant::now() >= soon);
     }
 }

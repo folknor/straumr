@@ -76,17 +76,20 @@ fn read_head(s: &mut impl Read) -> Vec<u8> {
 }
 
 /// Says which target was asked for, then echoes.
-fn echo<S: Read + Write>(stream: S) {
+fn echo_on<S: blocking::Punctual>(stream: S) -> Option<S> {
     let policy = AcceptPolicy::new().with_protocols(&["jmap"]).unwrap();
-    let Ok((mut ws, request)) = blocking::accept_with(stream, &policy) else {
-        return;
-    };
+    let (mut ws, request) = blocking::accept_with(stream, &policy).ok()?;
     drop(ws.send_text(request.target()));
     while let Ok(message) = ws.read() {
         if message.is_data() && ws.send(&message).is_err() {
-            return;
+            break;
         }
     }
+    Some(ws.into_inner())
+}
+
+fn echo(peer: Peer) {
+    drop(echo_on(peer.into_timed()));
 }
 
 /// A server certificate for localhost and the policy that trusts only it.
@@ -120,12 +123,13 @@ fn secure_echo() -> (SocketAddr, TlsPolicy) {
     // Prefers HTTP/2, which a client must not have offered.
     let (config, policy) = identity(&[b"h2", b"http/1.1"]);
     let addr = serve(move |s| {
-        if let Ok(mut s) = TlsStream::new(s, Connection::server(&config)) {
+        if let Ok(s) = TlsStream::new(s.into_timed(), Connection::server(&config)) {
             assert_eq!(s.connection().alpn_selected(), Some(&b"http/1.1"[..]));
-            echo(&mut s);
             // The WebSocket Close completes the upgrade protocol. The TLS
             // peer also needs close_notify before the TCP stream goes away.
-            s.close().unwrap();
+            if let Some(mut s) = echo_on(s) {
+                s.close().unwrap();
+            }
         }
     });
     (addr, policy)
@@ -621,8 +625,8 @@ fn test_an_upgrade_cut_off_over_tls_keeps_its_owner() {
 fn test_finish_accepts_an_end_without_close_notify() {
     let (config, policy) = identity(&[b"http/1.1"]);
     let addr = serve(move |s| {
-        if let Ok(mut s) = TlsStream::new(s, Connection::server(&config)) {
-            echo(&mut s);
+        if let Ok(s) = TlsStream::new(s.into_timed(), Connection::server(&config)) {
+            drop(echo_on(s));
         }
     });
     let url = format!("wss://localhost:{}/", addr.port());
@@ -1126,7 +1130,7 @@ fn test_a_dial_error_does_not_repeat_its_source() {
 
 /// Takes a stream, reads nothing until asked to, and answers once it has all of the
 /// messages.
-fn answers_late<S: Read + Write>(stream: S, go: &mpsc::Receiver<usize>) {
+fn answers_late<S: blocking::Punctual>(stream: S, go: &mpsc::Receiver<usize>) {
     let policy = AcceptPolicy::new().with_protocols(&["jmap"]).unwrap();
     let mut ws = blocking::accept_with(stream, &policy).unwrap().0;
     for _ in 0..go.recv().unwrap() {
@@ -1147,7 +1151,7 @@ fn test_a_dialled_read_sends_what_is_stuck() {
         let told = Mutex::new(told);
         let config = config.clone();
         let addr = serve(move |s| {
-            let told = told.lock().unwrap();
+            let (s, told) = (s.into_timed(), told.lock().unwrap());
             if secure {
                 let tls = TlsStream::new(s, Connection::server(&config)).unwrap();
                 answers_late(tls, &told);

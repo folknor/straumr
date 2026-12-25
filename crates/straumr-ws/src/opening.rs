@@ -9,7 +9,10 @@ use std::{
 
 use straumr_time::Cutoff;
 
-use crate::{AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error};
+use crate::{
+    AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error,
+    RequestRefusal,
+};
 
 /// The time that `accept`, `accept_with`, `connect` and `connect_with` have for the whole
 /// opening handshake, in both drivers. Their `_until` forms take any other.
@@ -32,6 +35,27 @@ pub(crate) trait OpeningIo {
     #[cfg(feature = "tokio")]
     fn on_tokio(&self) -> bool {
         false
+    }
+}
+
+/// What a server needs besides to end a connection that it has refused.
+pub(crate) trait RefusingIo: OpeningIo {
+    /// Ends the output. Reading goes on.
+    fn poll_end_output(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    /// Reads what nobody wants. Zero is the end.
+    fn poll_discard(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>>;
+}
+
+/// Why there is no connection for a request.
+pub(crate) enum Unopened {
+    /// With the response that is still to be [sent](send).
+    Refused(RequestRefusal, Vec<u8>),
+    Failed(io::Error),
+}
+
+impl From<io::Error> for Unopened {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
     }
 }
 
@@ -90,7 +114,7 @@ async fn receive<T>(
 pub(crate) async fn accept(
     io: &mut impl OpeningIo,
     policy: &AcceptPolicy,
-) -> Result<Accepted, Error> {
+) -> Result<Accepted, Unopened> {
     let mut acceptor = Acceptor::with_policy(policy.clone());
     let mut bytes = crate::conn::memory::WipedVec::default();
     let answer = receive(io, &ReadMode::Wait, |chunk| {
@@ -111,16 +135,58 @@ pub(crate) async fn accept(
             send(io, &accepted.response).await?;
             Ok(accepted)
         }
-        Err((refused, response)) => {
-            // The refusal takes precedence over a failed best-effort write.
-            if let Err(error) = send(io, &response).await {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::WsRefusalWriteFailed {
-                    kind: error.kind()
-                });
-            }
-            Err(Error::Request(refused))
-        }
+        Err((refused, response)) => Err(Unopened::Refused(refused, response)),
     }
+}
+
+/// Whether a refusal went out. The refusal is the error that matters, so a failure to say
+/// it is only reported.
+pub(crate) fn told(sent: &io::Result<()>) -> bool {
+    if let Err(error) = sent {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::WsRefusalWriteFailed {
+            kind: error.kind()
+        });
+    }
+    sent.is_ok()
+}
+
+/// Ends a connection behind a refusal that went out in full. If input is left when a socket
+/// is closed, or still comes after that, the system answers with a reset, and the client may
+/// not get to read the refusal. So the output ends first, and what comes is thrown away
+/// until the client closes too.
+///
+/// It follows every refusal: that nothing was left by the last read says nothing about what is
+/// on its way. After a failed write it must not run, since the end of the output can
+/// send what a stream still holds.
+pub(crate) async fn goodbye(io: &mut impl RefusingIo) {
+    // Whether or not the client hears of the end, it can have the refusal.
+    let _ended = poll_fn(|cx| {
+        let mut calls = 0;
+        loop {
+            ready!(permit(io, cx, &mut calls));
+            match ready!(io.poll_end_output(cx)) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                result => return Poll::Ready(result),
+            }
+        }
+    })
+    .await;
+    let mut left = crate::tuning::GOODBYE_BYTES;
+    poll_fn(|cx| {
+        let mut chunk = [0; crate::tuning::STACK_READ];
+        let mut calls = 0;
+        while left > 0 {
+            ready!(permit(io, cx, &mut calls));
+            let room = left.min(chunk.len());
+            match ready!(io.poll_discard(cx, &mut chunk[..room])) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Ok(0) | Err(_) => break,
+                Ok(n) => left = left.saturating_sub(n),
+            }
+        }
+        Poll::Ready(())
+    })
+    .await;
 }
 
 pub(crate) async fn connect(
@@ -180,7 +246,7 @@ pub(crate) async fn drive_client(
     }
 }
 
-async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Result<()> {
+pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Result<()> {
     use io::ErrorKind;
 
     poll_fn(|cx| {

@@ -299,6 +299,15 @@ impl core::error::Error for WsError {
 /// [`response_fields`](RequestRefusal::response_fields)), then
 /// close the connection.
 ///
+/// # Ending the connection
+///
+/// Do not just close the socket behind the response. If input is left in it, as behind a head that
+/// was too large, or if some still comes, the system answers with a reset, and the client may not
+/// get to read the refusal. Shut the write side down once the response is out, with the
+/// close_notify of TLS before that, and then read and throw away until the client closes too, for
+/// a limited time and number of bytes. The drivers of this crate do so, and so does straumr-server
+/// where it finds input unread.
+///
 /// # Examples
 ///
 /// ```
@@ -441,8 +450,8 @@ impl RequestRefusal {
 
     /// Appends the complete HTTP response refusing the request: the
     /// [`status`](Self::status) line, upgrade and supported version for an
-    /// unsupported version, an empty body, and `connection: close`. Close
-    /// the connection after writing it.
+    /// unsupported version, an empty body, and `connection: close`.
+    /// [End the connection](Self#ending-the-connection) after writing it.
     ///
     /// # Examples
     ///

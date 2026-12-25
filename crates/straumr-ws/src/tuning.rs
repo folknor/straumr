@@ -4,6 +4,10 @@
 pub(crate) const TURN: usize = 64;
 /// Stack buffer for opening and idle reads.
 pub(crate) const STACK_READ: usize = 4096;
+/// How long to wait for a refused client to close, and how much to throw away of what
+/// it still sends. As much as straumr-server does by default.
+pub(crate) const GOODBYE_TIME: core::time::Duration = core::time::Duration::from_secs(1);
+pub(crate) const GOODBYE_BYTES: usize = 1024 * 1024;
 /// Offered names across all subprotocol fields.
 pub(crate) const MAX_PROTOCOLS: usize = 64;
 /// The largest head accepted, request line and fields together.

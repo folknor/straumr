@@ -717,7 +717,10 @@ pub(crate) mod blocking {
     /// # let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     /// # let addr = listener.local_addr()?;
     /// # let server = std::thread::spawn(move || {
-    /// #     let mut ws = blocking::accept(listener.accept().unwrap().0).unwrap();
+    /// #     let mut ws = blocking::accept(
+    /// #         blocking::TimedSocket::new(listener.accept().unwrap().0).unwrap(),
+    /// #     )
+    /// #     .unwrap();
     /// #     ws.send_text("hello").unwrap();
     /// # });
     /// let url = format!("ws://{addr}/devtools/page/1");

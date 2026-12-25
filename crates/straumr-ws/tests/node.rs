@@ -27,7 +27,7 @@ fn client() -> (Child, TcpStream) {
 #[test]
 fn blocking_echo() {
     let (mut child, stream) = client();
-    let mut ws = straumr_ws::blocking::accept(Peer::new(stream, LIMIT)).unwrap();
+    let mut ws = straumr_ws::blocking::accept(Peer::new(stream, LIMIT).into_timed()).unwrap();
     loop {
         match ws.read() {
             Ok(message) if message.is_data() => ws.send(&message).unwrap(),

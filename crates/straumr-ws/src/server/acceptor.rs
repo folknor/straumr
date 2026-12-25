@@ -5,7 +5,8 @@ use crate::{AcceptPolicy, Connection, HeadReadError, HeadReader, RequestRefusal,
 /// A 426 also advertises the WebSocket upgrade and supported version.
 /// For refusals a server decides itself: 403 by policy, 429 for a rate
 /// limit, 503 when shedding load. (A [`RequestRefusal`] writes its own
-/// with [`RequestRefusal::write_response`].)
+/// with [`RequestRefusal::write_response`].) How to close behind it is said
+/// [there](RequestRefusal#ending-the-connection).
 ///
 /// # Examples
 ///
@@ -81,7 +82,7 @@ impl core::fmt::Debug for Accepted {
 ///
 /// Every [`RequestRefusal`] of [`ServerHandshake::from_head`], plus
 /// [`RequestRefusal::OriginRefused`]. Answer with
-/// [`RequestRefusal::write_response`] and close the transport.
+/// [`RequestRefusal::write_response`] and [end the connection](RequestRefusal#ending-the-connection).
 ///
 /// # Examples
 ///

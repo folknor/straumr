@@ -197,7 +197,7 @@ fn test_blocking_stream_deadline_ends_the_read() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let mut ws = blocking::accept(listener.accept().unwrap().0).unwrap();
+        let mut ws = blocking::accept(Peer::accept(&listener, None).into_timed()).unwrap();
         assert_eq!(ws.read().unwrap(), Message::text("one"));
         // Half of the answer, then nothing until the client speaks again.
         let reply = server_frame(0x1, true, &[b'r'; 300]);
