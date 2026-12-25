@@ -26,7 +26,7 @@ function bench(params, keys)
         bits = keys.bits,
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "modulus_bits" })
+    local child = result.parse(r, { "window_ms", "count", "modulus_bits" }, keys)
     if child.count ~= tonumber(count) then
         fail("the instrument ran " .. tostring(child.count) .. " calls, not " .. tostring(count))
     end
@@ -34,4 +34,5 @@ function bench(params, keys)
         fail("the key has " .. tostring(child.modulus_bits) .. " bits, not " .. keys.bits)
     end
     record.child = child
+    result.per_op(child, child.count)
 end

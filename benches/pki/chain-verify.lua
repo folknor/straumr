@@ -54,7 +54,7 @@ function bench(params, keys)
         manifest = params.manifest.file,
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "fixture", "outcome" })
+    local child = result.parse(r, { "window_ms", "count", "fixture", "outcome" }, keys)
     if child.count ~= tonumber(count) then
         fail("the instrument ran " .. tostring(child.count) .. " calls, not " .. tostring(count))
     end
@@ -62,4 +62,5 @@ function bench(params, keys)
         fail("the chain ended " .. tostring(child.outcome) .. ", not verified")
     end
     record.child = child
+    result.per_op(child, child.count)
 end

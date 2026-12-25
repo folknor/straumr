@@ -9,14 +9,23 @@
 -- for that size. Compare runs with the same size and count. The child's
 -- wall time determines the rank. record.child.window_ms covers the loop alone.
 --
+-- 5k-random and 5k-reasons are lists as on the web, under P-384 authorities:
+-- random serials of 16 bytes in random order, and in the second a reason on
+-- each entry, which is all that tells the two apart. The others have small
+-- serials in order, no entry extensions and P-256 authorities.
+--
 -- record.child carries count, crl_entries and crl_bytes.
 --
 --   brokkr bench crl-ingest --size 100k
+--   brokkr bench crl-ingest --size 5k-random,5k-reasons
 --   brokkr bench --rounds 4 --commit HEAD~1 --commit HEAD crl-ingest --size all
 
 local result = require("result")
 
-local DEFAULT_COUNT = { ["1k"] = 600000, ["10k"] = 60000, ["100k"] = 7000 }
+local DEFAULT_COUNT = {
+    ["1k"] = 600000, ["10k"] = 60000, ["100k"] = 7000,
+    ["5k-random"] = 39000, ["5k-reasons"] = 24000,
+}
 
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[keys.size]
@@ -27,7 +36,7 @@ function bench(params, keys)
         crl = params.crl.file,
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "crl_entries", "crl_bytes" })
+    local child = result.parse(r, { "window_ms", "count", "crl_entries", "crl_bytes" }, keys)
     if child.count ~= tonumber(count) then
         fail("the instrument ran " .. tostring(child.count) .. " loads, not " .. tostring(count))
     end
@@ -35,4 +44,5 @@ function bench(params, keys)
         fail("the CRL lists no entries")
     end
     record.child = child
+    result.per_op(child, child.count)
 end

@@ -15,6 +15,11 @@ license.workspace = true
 name = "straumr-bench"
 path = "src/main.rs"
 
+[features]
+# The engine for PAC scripts. It takes long to build, so only the benches that
+# run a script turn it on (`features` in brokkr.d/benches-proxy.toml).
+pac = ["straumr-proxy/pac"]
+
 [dependencies]
 straumr-tls = { workspace = true, features = ["webpki-roots", "native-roots", "tokio", "futures-io"] }
 straumr-http = { workspace = true, features = ["blocking", "high-level-client", "tokio"] }
@@ -23,10 +28,24 @@ straumr-server = { workspace = true, features = ["stub", "web", "tokio", "compre
 straumr-proxy = { workspace = true, features = ["http-connector", "tokio"] }
 straumr-sftp = { workspace = true, features = ["tokio"] }
 straumr-ws = { workspace = true, features = ["tokio", "dial"] }
+# The traits of straumr-tls's third driver, and a timer with a descriptor as a signing device.
+futures-io.workspace = true
+rustix = { workspace = true, features = ["time"] }
+# A listener with room for one connection, whose next caller hears nothing.
+socket2.workspace = true
 # Runs the server's Tokio driver.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "rt", "time", "sync", "io-util"] }
+# The traits of a reply's asynchronous source.
+futures-lite.workspace = true
+# The roots compiled into straumr-tls, for the digest that roots-load checks.
+webpki-root-certs.workspace = true
 # Finds the installed peers the SFTP workloads run (sftp-server).
 straumr-test-support.workspace = true
+
+# The load on the web servers: CPUs for each side, and the evictions a server tells of.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["thread"] }
+straumr-diagnostics = { workspace = true, features = ["observer"] }
 
 [lints]
 workspace = true

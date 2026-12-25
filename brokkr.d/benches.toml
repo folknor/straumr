@@ -30,10 +30,30 @@
 # observation time, they run one iteration, and their result is the record
 # and the window phase.
 #
-# Benches measure time only. Per-phase CPU, context switches, faults and I/O
-# come from `brokkr sidecar UUID` over the WINDOW_START..WINDOW_END phase
-# (avg_cores, vol_cs_delta, nonvol_cs_delta, majflt_delta, disk_*_kb;
+# A ranked bench measures time only. Per-phase CPU, context switches, faults
+# and I/O come from `brokkr sidecar UUID` over the WINDOW_START..WINDOW_END
+# phase (avg_cores, vol_cs_delta, nonvol_cs_delta, majflt_delta, disk_*_kb;
 # `brokkr man measure`), never from a special build.
+#
+# Allocations do take a build of their own, so that counting them costs the
+# timed runs nothing: `--build allocations` runs any bench with an allocator
+# that counts (devtools/bench/src/alloc.rs), and record.child then has, for the
+# window alone and for all threads of the instrument,
+#   window_allocations       new blocks
+#   window_reallocations     blocks that got another size
+#   window_allocated_bytes   bytes asked for; a new size counts in full
+#   window_peak_bytes        the most live at once, above the window's start
+#   window_retained_bytes    live at the end less at the start, maybe negative
+# The wall of such a run says nothing. `build` is part of what runs pair on, so
+# they pair only with each other. The counts hardly depend on how much work the
+# window has once it is divided out, so give a small --count and one iteration.
+# A script that knows its unit of work gives it to result.per_op, which fills
+# record.kv with allocations_per_op, bytes_per_op and so on:
+#   brokkr bench --rounds 1 --commit A --commit B NAME --build allocations ...
+#   brokkr results --invocation ID --metric kv.allocations_per_op
+# What the instrument allocates in the window itself counts, and so does a peer
+# in the same process. A revision from before the recipe cannot count, and its
+# run fails if the script gives result.parse its keys, as every script should.
 #
 # Builds. Every bench takes `build`, spliced into its rustflags from
 # [data.build]:
@@ -44,6 +64,7 @@
 #                                straumr_bench, which lets the
 #                                STRAUMR_TEST_CPU mask apply and the kernel
 #                                report exist
+#   build allocations            native, with the allocator that counts
 # Each recipe builds in a target dir of its own, so none of these flags ever
 # reaches the gate's builds.
 
@@ -53,6 +74,7 @@ bench_tests = "../benches/tests"
 
 [data.build]
 native = ["--cfg", "straumr_bench", "-Ctarget-cpu=native"]
+allocations = ["--cfg", "straumr_bench", "--cfg", "straumr_bench_allocations", "-Ctarget-cpu=native"]
 sandybridge = ["--cfg", "straumr_bench", "-Ctarget-cpu=sandybridge"]
 # The Sandy Bridge build also takes that CPU's tuning: LLVM writes scalar
 # rotates as `shld`, cheap there and slow on AMD, which skews a masked run of
@@ -62,4 +84,4 @@ sandybridge = ["--cfg", "straumr_bench", "-Ctarget-cpu=sandybridge"]
 x86-64 = ["--cfg", "straumr_bench", "-Ctarget-cpu=x86-64"]
 
 [bench_params.build]
-build = { from = "data.build", default = "native", help = "compile for this CPU (native), Sandy Bridge (sandybridge) or the generic x86-64 baseline (x86-64)" }
+build = { from = "data.build", default = "native", help = "compile for this CPU (native), Sandy Bridge (sandybridge) or the generic x86-64 baseline (x86-64), or count allocations instead of timing (allocations)" }

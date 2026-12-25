@@ -48,6 +48,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
+    "straumr-bench/pac",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
@@ -100,6 +101,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
+    "straumr-bench/pac",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
@@ -494,6 +496,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
+    "straumr-bench/pac",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
@@ -553,6 +556,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
+    "straumr-bench/pac",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",

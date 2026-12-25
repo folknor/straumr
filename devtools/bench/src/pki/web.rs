@@ -1,0 +1,185 @@
+//! `web-verify`: a server's certificates as on the public web, with or without
+//! a stapled OCSP response.
+//!
+//! Only a handshake hands out what the server stapled, so there is one in
+//! memory, before the window. Its certificate verifier is this instrument, and
+//! the window is inside the verifier's call: N times
+//! `PeerCertificates::verify_server_with`, which judges path, name and staple as
+//! the built-in verification does, and remembers nothing from one call to the
+//! next. The built-in one has judged the same certificates just before.
+
+use super::{Manifest, key_name, load_key, refuse_p256};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
+use std::hint::black_box;
+use std::sync::{Arc, Mutex, PoisonError};
+use straumr_tls::tls::{
+    CertificateError, CertificatePolicy, CertificateReason, CertificateVerifier, ClientConfig,
+    ClientPolicy, Connection, Error, Identity, IssuerPolicy, PeerCertificates, RootCertStore,
+    ServerConfig, ServerPolicy, SigningKey, VerifierError,
+};
+use straumr_tls::x509::{AnyPrivateKey, Certificate, Time};
+
+pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -> Outcome {
+    let phases = Phases::start(markers);
+    let root = read_fixture(&args.path("root")?)?;
+    let intermediate = read_fixture(&args.path("intermediate")?)?;
+    let leaf = read_fixture(&args.path("leaf")?)?;
+    let key = load_key(&args.path("key")?)?;
+    let manifest = Manifest::read(&args.path("manifest")?)?;
+    let staple_name = args.choice("staple", &["none", "issuer", "delegated"])?;
+    let staple = match staple_name.as_str() {
+        "none" => None,
+        _ => Some(read_fixture(&args.path("ocsp")?)?),
+    };
+    let revoked = read_fixture(&args.path("revoked")?)?;
+    let count = args.u64("count")?;
+
+    let issuer = Certificate::parse_der(&intermediate).map_err(|e| format!("issuer: {e:?}"))?;
+    let issuer_key = issuer
+        .subject_public_key()
+        .map_err(|e| format!("issuer: {e:?}"))?;
+    let names = Certificate::parse_der(&leaf)
+        .and_then(|leaf| leaf.subject_alt_names())
+        .map_err(|e| format!("leaf: {e:?}"))?
+        .len();
+    let staple_bytes = staple.as_ref().map_or(0, Vec::len);
+    let chain_bytes = leaf.len() + intermediate.len();
+
+    let mut roots = RootCertStore::new();
+    roots.add_der(root).map_err(|e| format!("root: {e:?}"))?;
+    let key = match key {
+        AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
+        AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
+        _ => return Err("the leaf's key is neither RSA nor ECDSA".to_owned()),
+    };
+    let server = Server {
+        identity: Identity::new(vec![leaf, intermediate], key)
+            .map_err(|e| format!("identity: {e:?}"))?,
+        roots,
+        hostname: manifest.get("hostname")?.to_owned(),
+        time: manifest.time()?,
+    };
+
+    // The other verdict first: a staple is judged, and says what it should.
+    match server.handshake(Some(revoked), None)? {
+        Err(e) if reason(&e) == Some(&CertificateReason::Revoked) => {}
+        other => return Err(format!("a revoked leaf ended {other:?}")),
+    }
+
+    let window = Arc::new(Window {
+        policy: refuse_p256(CertificatePolicy::new(server.roots.clone())),
+        staple: staple.clone(),
+        count,
+        state: Mutex::new(State::Ready(phases)),
+    });
+    let verifier: Arc<dyn CertificateVerifier> = Arc::<Window>::clone(&window);
+    server
+        .handshake(staple, Some(verifier))?
+        .map_err(|e| format!("expected verified, got {e:?}"))?;
+    match window.replace(State::Running) {
+        State::Closed(phases) => phases.finish(report),
+        _ => return Err("the handshake never asked the verifier".to_owned()),
+    }
+    report.put("count", count);
+    report.put("outcome", "verified");
+    report.put("staple", staple_name);
+    report.put("staple_bytes", staple_bytes);
+    report.put("dns_names", names);
+    report.put("chain_bytes", chain_bytes);
+    report.put("issuer_key", key_name(&issuer_key));
+    Ok(())
+}
+
+fn reason(error: &Error) -> Option<&CertificateReason> {
+    error.certificate().map(CertificateError::reason)
+}
+
+/// Where the phases are. The verifier may use them once.
+enum State {
+    Ready(Phases<'static>),
+    Running,
+    Closed(Phases<'static>),
+}
+
+struct Window {
+    policy: CertificatePolicy,
+    staple: Option<Vec<u8>>,
+    count: u64,
+    state: Mutex<State>,
+}
+
+impl Window {
+    fn replace(&self, state: State) -> State {
+        let mut held = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut held, state)
+    }
+}
+
+impl CertificateVerifier for Window {
+    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+        let wrong = |what: &str| VerifierError::unavailable(std::io::Error::other(what.to_owned()));
+        if peer.ocsp_response(0) != self.staple.as_deref() || peer.ocsp_response(1).is_some() {
+            return Err(wrong(
+                "the handshake has other staples than the server sent",
+            ));
+        }
+        let State::Ready(mut phases) = self.replace(State::Running) else {
+            return Err(wrong("the verifier was asked twice"));
+        };
+        phases.open_window();
+        for _ in 0..self.count {
+            black_box(peer).verify_server_with(&self.policy)?;
+        }
+        phases.close_window();
+        self.replace(State::Closed(phases));
+        Ok(())
+    }
+}
+
+struct Server {
+    identity: Identity,
+    roots: RootCertStore,
+    hostname: String,
+    time: Time,
+}
+
+impl Server {
+    /// A handshake with this server. The outer error is the instrument's.
+    fn handshake(
+        &self,
+        staple: Option<Vec<u8>>,
+        verifier: Option<Arc<dyn CertificateVerifier>>,
+    ) -> Result<Result<(), Error>, Failure> {
+        let mut server = ServerConfig::builder(ServerPolicy::public(), self.identity.clone());
+        if let Some(staple) = staple {
+            server = server.stapled_ocsp_response(staple);
+        }
+        let server = server.build().map_err(|e| format!("server: {e:?}"))?;
+        let mut client = ClientConfig::builder(ClientPolicy::public())
+            .issuers(IssuerPolicy::refuse_p256())
+            .roots(self.roots.clone())
+            .server_name(&self.hostname)
+            .verification_time(self.time.clone());
+        if let Some(verifier) = verifier {
+            client = client.certificate_verifier(verifier);
+        }
+        let client = client.build().map_err(|e| format!("client: {e:?}"))?;
+        let mut client = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
+        let mut server = Connection::server(&server);
+        let mut wire = Vec::new();
+        while !(client.is_handshake_complete() && server.is_handshake_complete()) {
+            wire.clear();
+            let sent = client.pop_into(&mut wire);
+            server.feed(&wire).map_err(|e| format!("server: {e:?}"))?;
+            wire.clear();
+            let received = server.pop_into(&mut wire);
+            if let Err(e) = client.feed(&wire) {
+                return Ok(Err(e));
+            }
+            if sent == 0 && received == 0 {
+                return Err("the handshake stalled".to_owned());
+            }
+        }
+        Ok(Ok(()))
+    }
+}

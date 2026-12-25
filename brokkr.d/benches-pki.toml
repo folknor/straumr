@@ -1,4 +1,9 @@
-# -- pki: path verification, CRLs and RSA keys
+# -- pki: path verification, certificates, CRLs, OCSP responses, roots and keys
+#
+# chain-verify and crl-verify measure the search and the revocation check on
+# certificates with little in them. web-verify is the same work as a client does
+# it on the web. x509-parse is the reading alone, roots-load and key-load what a
+# program does first, and cert-issue the writing side.
 #
 # Measure building the serial index separately from verifying against it.
 # The alternate chain revisits a signature check with a cached issuer key
@@ -8,10 +13,13 @@
 # devtools/bench/fixtures. See devtools/bench/src/fixtures.rs for the
 # generator and the separately supplied RSA keys. Each input is a file
 # parameter so brokkr can digest it and pair runs on identical inputs.
-# Both verification benches take the hostname and time from manifest.json.
+# The verification benches take the hostname and time from manifest.json.
 #
 # The CRL loads and chain verifications must give the expected result in
 # setup and on every iteration. RSA checks the modulus size in setup.
+# Every verification says itself whether issuers may have P-256 keys, so the
+# default of the crate can change under these benches: the first CRL and chain
+# fixtures have such issuers and accept them, all others refuse them.
 # --count overrides the script's fixed default for the chosen inputs.
 
 # CRL fixtures, by entry count: the root, the intermediate that issues the
@@ -54,6 +62,34 @@ file = "devtools/bench/fixtures/pki/crl-100k/manifest.json"
 file = "devtools/bench/fixtures/pki/crl-100k/leaf.der"
 [data.fixtures.pki.crl.100k.leaf.revoked]
 file = "devtools/bench/fixtures/pki/crl-100k/leaf-revoked.der"
+
+# The same under P-384 authorities, with random serials of 16 bytes in random
+# order. The two differ only by the reason that each entry of the second has.
+[data.fixtures.pki.crl.5k-random.root.der]
+file = "devtools/bench/fixtures/pki/crl-5k-random/root.der"
+[data.fixtures.pki.crl.5k-random.intermediate.der]
+file = "devtools/bench/fixtures/pki/crl-5k-random/intermediate.der"
+[data.fixtures.pki.crl.5k-random.crl.der]
+file = "devtools/bench/fixtures/pki/crl-5k-random/crl.der"
+[data.fixtures.pki.crl.5k-random.manifest.json]
+file = "devtools/bench/fixtures/pki/crl-5k-random/manifest.json"
+[data.fixtures.pki.crl.5k-random.leaf.absent]
+file = "devtools/bench/fixtures/pki/crl-5k-random/leaf.der"
+[data.fixtures.pki.crl.5k-random.leaf.revoked]
+file = "devtools/bench/fixtures/pki/crl-5k-random/leaf-revoked.der"
+
+[data.fixtures.pki.crl.5k-reasons.root.der]
+file = "devtools/bench/fixtures/pki/crl-5k-reasons/root.der"
+[data.fixtures.pki.crl.5k-reasons.intermediate.der]
+file = "devtools/bench/fixtures/pki/crl-5k-reasons/intermediate.der"
+[data.fixtures.pki.crl.5k-reasons.crl.der]
+file = "devtools/bench/fixtures/pki/crl-5k-reasons/crl.der"
+[data.fixtures.pki.crl.5k-reasons.manifest.json]
+file = "devtools/bench/fixtures/pki/crl-5k-reasons/manifest.json"
+[data.fixtures.pki.crl.5k-reasons.leaf.absent]
+file = "devtools/bench/fixtures/pki/crl-5k-reasons/leaf.der"
+[data.fixtures.pki.crl.5k-reasons.leaf.revoked]
+file = "devtools/bench/fixtures/pki/crl-5k-reasons/leaf-revoked.der"
 
 # Chain fixtures, by shape and key type: trust anchors, the chain leaf
 # first, the CRLs (an empty file when there are none), each a concatenation
@@ -111,6 +147,120 @@ file = "devtools/bench/fixtures/pki/chain-crl-covered/chain.der"
 file = "devtools/bench/fixtures/pki/chain-crl-covered/crls.der"
 [data.fixtures.pki.chain.crl-covered.ecdsa.manifest.json]
 file = "devtools/bench/fixtures/pki/chain-crl-covered/manifest.json"
+
+# Certificates as on the public web, by the kind of their keys: the authorities,
+# the leaf's key, and for each set of names the leaf, the responses that can be
+# stapled to it and the one that says it is revoked. No staple is a table without
+# a file.
+[data.fixtures.pki.web.p384.root.der]
+file = "devtools/bench/fixtures/pki/web-p384/root.der"
+[data.fixtures.pki.web.p384.intermediate.der]
+file = "devtools/bench/fixtures/pki/web-p384/intermediate.der"
+[data.fixtures.pki.web.p384.key.p8]
+file = "devtools/bench/fixtures/pki/web-p384/leaf-key.p8"
+[data.fixtures.pki.web.p384.manifest.json]
+file = "devtools/bench/fixtures/pki/web-p384/manifest.json"
+[data.fixtures.pki.web.p384.names.few.leaf.der]
+file = "devtools/bench/fixtures/pki/web-p384/leaf-few.der"
+[data.fixtures.pki.web.p384.names.few.revoked.der]
+file = "devtools/bench/fixtures/pki/web-p384/ocsp-few-revoked.der"
+[data.fixtures.pki.web.p384.names.few.staple.none]
+[data.fixtures.pki.web.p384.names.few.staple.issuer]
+file = "devtools/bench/fixtures/pki/web-p384/ocsp-few-issuer.der"
+[data.fixtures.pki.web.p384.names.few.staple.delegated]
+file = "devtools/bench/fixtures/pki/web-p384/ocsp-few-delegated.der"
+[data.fixtures.pki.web.p384.names.many.leaf.der]
+file = "devtools/bench/fixtures/pki/web-p384/leaf-many.der"
+[data.fixtures.pki.web.p384.names.many.revoked.der]
+file = "devtools/bench/fixtures/pki/web-p384/ocsp-many-revoked.der"
+[data.fixtures.pki.web.p384.names.many.staple.none]
+[data.fixtures.pki.web.p384.names.many.staple.issuer]
+file = "devtools/bench/fixtures/pki/web-p384/ocsp-many-issuer.der"
+[data.fixtures.pki.web.p384.names.many.staple.delegated]
+file = "devtools/bench/fixtures/pki/web-p384/ocsp-many-delegated.der"
+
+[data.fixtures.pki.web.rsa.root.der]
+file = "devtools/bench/fixtures/pki/web-rsa/root.der"
+[data.fixtures.pki.web.rsa.intermediate.der]
+file = "devtools/bench/fixtures/pki/web-rsa/intermediate.der"
+[data.fixtures.pki.web.rsa.key.p8]
+file = "devtools/bench/fixtures/pki/web-rsa/leaf-key.p8"
+[data.fixtures.pki.web.rsa.manifest.json]
+file = "devtools/bench/fixtures/pki/web-rsa/manifest.json"
+[data.fixtures.pki.web.rsa.names.few.leaf.der]
+file = "devtools/bench/fixtures/pki/web-rsa/leaf-few.der"
+[data.fixtures.pki.web.rsa.names.few.revoked.der]
+file = "devtools/bench/fixtures/pki/web-rsa/ocsp-few-revoked.der"
+[data.fixtures.pki.web.rsa.names.few.staple.none]
+[data.fixtures.pki.web.rsa.names.few.staple.issuer]
+file = "devtools/bench/fixtures/pki/web-rsa/ocsp-few-issuer.der"
+[data.fixtures.pki.web.rsa.names.few.staple.delegated]
+file = "devtools/bench/fixtures/pki/web-rsa/ocsp-few-delegated.der"
+[data.fixtures.pki.web.rsa.names.many.leaf.der]
+file = "devtools/bench/fixtures/pki/web-rsa/leaf-many.der"
+[data.fixtures.pki.web.rsa.names.many.revoked.der]
+file = "devtools/bench/fixtures/pki/web-rsa/ocsp-many-revoked.der"
+[data.fixtures.pki.web.rsa.names.many.staple.none]
+[data.fixtures.pki.web.rsa.names.many.staple.issuer]
+file = "devtools/bench/fixtures/pki/web-rsa/ocsp-many-issuer.der"
+[data.fixtures.pki.web.rsa.names.many.staple.delegated]
+file = "devtools/bench/fixtures/pki/web-rsa/ocsp-many-delegated.der"
+
+# What x509-parse reads, by its case.
+[data.fixtures.pki.parse.cert-leaf.input.der]
+file = "devtools/bench/fixtures/pki/web-p384/leaf-few.der"
+[data.fixtures.pki.parse.cert-leaf-many.input.der]
+file = "devtools/bench/fixtures/pki/web-p384/leaf-many.der"
+[data.fixtures.pki.parse.cert-issuer-p384.input.der]
+file = "devtools/bench/fixtures/pki/web-p384/intermediate.der"
+[data.fixtures.pki.parse.cert-issuer-rsa.input.der]
+file = "devtools/bench/fixtures/pki/web-rsa/intermediate.der"
+[data.fixtures.pki.parse.cert-leaf-read.input.der]
+file = "devtools/bench/fixtures/pki/web-p384/leaf-few.der"
+[data.fixtures.pki.parse.cert-leaf-many-read.input.der]
+file = "devtools/bench/fixtures/pki/web-p384/leaf-many.der"
+[data.fixtures.pki.parse.crl.input.der]
+file = "devtools/bench/fixtures/pki/crl-5k-reasons/crl.der"
+[data.fixtures.pki.parse.ocsp.input.der]
+file = "devtools/bench/fixtures/pki/web-p384/ocsp-few-issuer.der"
+[data.fixtures.pki.parse.ocsp-delegated.input.der]
+file = "devtools/bench/fixtures/pki/web-p384/ocsp-few-delegated.der"
+
+# Roots, by where roots-load gets them from. The compiled-in ones have no file,
+# only a manifest that says which they are.
+[data.fixtures.pki.roots.bundled.manifest.json]
+file = "devtools/bench/fixtures/pki/roots-bundled/manifest.json"
+[data.fixtures.pki.roots.bundled.bundle.none]
+[data.fixtures.pki.roots.pem.manifest.json]
+file = "devtools/bench/fixtures/pki/roots/manifest.json"
+[data.fixtures.pki.roots.pem.bundle.pem]
+file = "devtools/bench/fixtures/pki/roots/bundle.pem"
+[data.fixtures.pki.roots.directory.manifest.json]
+file = "devtools/bench/fixtures/pki/roots/manifest.json"
+[data.fixtures.pki.roots.directory.bundle.pem]
+file = "devtools/bench/fixtures/pki/roots/bundle.pem"
+
+# Private keys, PKCS#8 DER: those of the TLS leaves, and the same encrypted.
+[data.fixtures.pki.key.ecdsa-p256.plain.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf-key.p8"
+[data.fixtures.pki.key.ecdsa-p256.encrypted.p8]
+file = "devtools/bench/fixtures/pki/keys/ecdsa-p256.p8e"
+[data.fixtures.pki.key.ecdsa-p384.plain.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf-key.p8"
+[data.fixtures.pki.key.ecdsa-p384.encrypted.p8]
+file = "devtools/bench/fixtures/pki/keys/ecdsa-p384.p8e"
+[data.fixtures.pki.key.rsa2048.plain.p8]
+file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
+[data.fixtures.pki.key.rsa2048.encrypted.p8]
+file = "devtools/bench/fixtures/pki/keys/rsa2048.p8e"
+[data.fixtures.pki.key.rsa3072.plain.p8]
+file = "devtools/bench/fixtures/tls/rsa3072/leaf-key.p8"
+[data.fixtures.pki.key.rsa3072.encrypted.p8]
+file = "devtools/bench/fixtures/pki/keys/rsa3072.p8e"
+[data.fixtures.pki.key.mldsa65.plain.p8]
+file = "devtools/bench/fixtures/tls/mldsa65/leaf-key.p8"
+[data.fixtures.pki.key.mldsa65.encrypted.p8]
+file = "devtools/bench/fixtures/pki/keys/mldsa65.p8e"
 
 # RSA private keys, PKCS#1 PEM, by modulus bits.
 [data.fixtures.rsa.2048.pem]
@@ -193,3 +343,95 @@ rustflags = [{ from_param = "build" }]
 params.bits = { from = "data.fixtures.rsa", default = "2048", help = "the key's modulus bits" }
 params.key = { from = "data.fixtures.rsa.{bits}", default_only = true, help = "the PKCS#1 PEM key (bound from bits)" }
 params.count = { integer = "u64", min = 1, help = "public_key calls in the window (defaults by modulus size)" }
+
+[bench.web-verify]
+script_file = "../benches/pki/web-verify.lua"
+description = "Verify a server chain shaped as on the public web, with 10 extensions a leaf and an OCSP staple or none"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "Added: verify_server_with inside the verifier of one handshake, over committed chains without P-256 issuers" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+params.kind = { from = "data.fixtures.pki.web", default = "p384", help = "p384 (P-384 authorities, P-256 leaf) or rsa (4096, 3072 and 2048 bits)" }
+params.names = { from = "data.fixtures.pki.web.{kind}.names", default = "few", help = "the leaf's DNS names: few (3) or many (100, some wildcards); the last one matches" }
+params.staple = { from = "data.fixtures.pki.web.{kind}.names.{names}.staple", default = "issuer", help = "the stapled response: none, issuer (signed by the intermediate) or delegated (by a responder with a certificate)" }
+params.root = { from = "data.fixtures.pki.web.{kind}.root", default_only = true, help = "the trust anchor (bound from kind)" }
+params.intermediate = { from = "data.fixtures.pki.web.{kind}.intermediate", default_only = true, help = "the issuer, sent after the leaf (bound from kind)" }
+params.key = { from = "data.fixtures.pki.web.{kind}.key", default_only = true, help = "the leaf's key, for the handshake in setup (bound from kind)" }
+params.manifest = { from = "data.fixtures.pki.web.{kind}.manifest", default_only = true, help = "the hostname and the verification instant (bound from kind)" }
+params.leaf = { from = "data.fixtures.pki.web.{kind}.names.{names}.leaf", default_only = true, help = "the server's certificate (bound from kind and names)" }
+params.revoked = { from = "data.fixtures.pki.web.{kind}.names.{names}.revoked", default_only = true, help = "a response that must fail, tried once in setup (bound from kind and names)" }
+params.count = { integer = "u64", min = 1, help = "verifications in the window (defaults by kind and staple)" }
+
+[bench.x509-parse]
+script_file = "../benches/pki/x509-parse.lua"
+description = "Read a certificate, a CRL or an OCSP response without checking a signature"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "Added: strict decodes and reads through the accessors, over the web fixtures" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+params.case = { from = "data.fixtures.pki.parse", default = "cert-leaf", help = "the object, and for a leaf whether it is decoded or read with the accessors (-read)" }
+params.input = { from = "data.fixtures.pki.parse.{case}.input", default_only = true, help = "the DER (bound from case)" }
+params.count = { integer = "u64", min = 1, help = "reads in the window (defaults by case)" }
+
+[bench.roots-load]
+script_file = "../benches/pki/roots-load.lua"
+description = "Fill a RootCertStore from the compiled-in roots, a PEM bundle or a hashed directory"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "Added: add_webpki_roots and add_native_roots_from on a new store each time" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+params.source = { from = "data.fixtures.pki.roots", default = "bundled", help = "bundled (Mozilla's, compiled in), pem (a file of 120) or directory (the same, a file each)" }
+params.manifest = { from = "data.fixtures.pki.roots.{source}.manifest", default_only = true, help = "how many roots, and for the compiled-in ones which (bound from source)" }
+params.bundle = { from = "data.fixtures.pki.roots.{source}.bundle", default_only = true, help = "the PEM bundle, none for the compiled-in roots (bound from source)" }
+params.count = { integer = "u64", min = 1, help = "loads in the window (defaults by source)" }
+
+[bench.key-load]
+script_file = "../benches/pki/key-load.lua"
+description = "Load a private key from PKCS#8 with AnyPrivateKey::from_pkcs8_der, plain or encrypted"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "Added: the keys of the TLS fixtures, and the same under PBES2" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+params.key = { from = "data.fixtures.pki.key", default = "ecdsa-p384", help = "the kind of key" }
+params.plain = { from = "data.fixtures.pki.key.{key}.plain", default_only = true, help = "the key, PKCS#8 (bound from key)" }
+params.encrypted = { from = "data.fixtures.pki.key.{key}.encrypted", default_only = true, help = "the same key, encrypted (bound from key)" }
+params.form = { choices = ["plain", "encrypted"], default = "plain", help = "which of the two files to load; encrypted is mostly PBKDF2, but for RSA" }
+params.count = { integer = "u64", min = 1, help = "loads in the window (defaults by key and form)" }
+
+[bench.cert-issue]
+script_file = "../benches/pki/cert-issue.lua"
+description = "Issue a server certificate with 10 extensions, or encode it without signing"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "Added: issue_with_extensions and prepare, over the leaf of web-verify" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+params.key = { from = "data.fixtures.pki.key", default = "ecdsa-p384", help = "the kind of key that signs" }
+params.plain = { from = "data.fixtures.pki.key.{key}.plain", default_only = true, help = "the key, PKCS#8 (bound from key)" }
+params.template = { from = "data.fixtures.pki.web.p384.names.few.leaf", default_only = true, help = "the certificate whose contents are issued" }
+params.work = { choices = ["issue", "prepare"], default = "issue", help = "issue (encode and sign) or prepare (encode)" }
+params.count = { integer = "u64", min = 1, help = "certificates in the window (defaults by key and work)" }

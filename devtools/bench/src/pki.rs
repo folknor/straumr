@@ -17,6 +17,9 @@
 //! * `chain-verify`: `--roots --chain --crls --manifest PATH --count N`.
 //!   N `verify_server_chain` calls of a chain fixture (concatenated DER
 //!   files), each expected to verify.
+//! * `web-verify` ([`web`]), `x509-parse` ([`parse`]), `roots-load`,
+//!   `key-load` and `cert-issue` ([`load`]): the same subjects with inputs that
+//!   are shaped as on the public web.
 //! * `rsa-public-key`: `--key PATH --bits B --count N`. N calls of
 //!   `BoxedRsaPrivateKey::public_key` on a key loaded before the window,
 //!   each result passed through `black_box` and dropped inside the loop.
@@ -24,25 +27,80 @@
 //! CRL loads and chain verifications must give the expected result once
 //! before the window and on every call inside it. The RSA instrument
 //! checks the private key's modulus size before opening the window.
+//!
+//! Which keys issuers may have is said for every verification and never left to
+//! the crate's default, which will refuse P-256 one day: `accept_p256` where the
+//! fixture has such issuers, `refuse_p256` where it has none.
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::path::Path;
+use straumr_tls::ec::CurveId;
+use straumr_tls::mldsa::ParameterSet;
 use straumr_tls::rsa::BoxedRsaPrivateKey;
 use straumr_tls::tls::{
-    CertificatePolicy, CertificateReason, CrlStore, Error, ReferenceName, RootCertStore,
+    CertificatePolicy, CertificateReason, CrlStore, Error, IssuerPolicy, ReferenceName,
+    RootCertStore,
 };
-use straumr_tls::x509::{Certificate, CertificateRevocationList, Time};
+use straumr_tls::x509::{
+    AnyPrivateKey, AnyPublicKey, Certificate, CertificateRevocationList, Pkcs8ReadOptions, Time,
+};
 
-/// This family's subcommands.
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
+mod load;
+mod parse;
+mod web;
+
+/// This family's subcommands. The verifier of `web-verify` keeps the markers.
+pub fn run(
+    name: &str,
+    args: &mut Args,
+    report: &mut Report,
+    markers: &'static Markers,
+) -> Option<Outcome> {
     match name {
         "crl-ingest" => Some(crl_ingest(args, report, markers)),
         "crl-verify" => Some(crl_verify(args, report, markers)),
         "chain-verify" => Some(chain_verify(args, report, markers)),
         "rsa-public-key" => Some(rsa_public_key(args, report, markers)),
+        "web-verify" => Some(web::verify(args, report, markers)),
+        "x509-parse" => Some(parse::parse(args, report, markers)),
+        "roots-load" => Some(load::roots(args, report, markers)),
+        "key-load" => Some(load::key(args, report, markers)),
+        "cert-issue" => Some(load::issue(args, report, markers)),
         _ => None,
+    }
+}
+
+fn refuse_p256(policy: CertificatePolicy) -> CertificatePolicy {
+    policy.with_issuer_policy(IssuerPolicy::refuse_p256())
+}
+
+fn accept_p256(policy: CertificatePolicy) -> CertificatePolicy {
+    policy.with_issuer_policy(IssuerPolicy::accept_p256())
+}
+
+fn load_key(path: &Path) -> Result<AnyPrivateKey, Failure> {
+    AnyPrivateKey::from_pkcs8_der(&read_fixture(path)?, Pkcs8ReadOptions::new())
+        .map_err(|e| format!("{}: {e:?}", path.display()))
+}
+
+/// The kind of a key as the TLS fixtures spell it: `ecdsa-p384`, `rsa3072`.
+fn key_name(key: &AnyPublicKey) -> String {
+    match key {
+        AnyPublicKey::Rsa(key) => format!("rsa{}", key.modulus().bit_len()),
+        AnyPublicKey::Ecdsa(key) => match key.curve() {
+            CurveId::P256 => "ecdsa-p256".to_owned(),
+            CurveId::P384 => "ecdsa-p384".to_owned(),
+            CurveId::P521 => "ecdsa-p521".to_owned(),
+            other => format!("{other:?}"),
+        },
+        AnyPublicKey::MlDsa(key) => match key.parameter_set() {
+            ParameterSet::MlDsa44 => "mldsa44".to_owned(),
+            ParameterSet::MlDsa65 => "mldsa65".to_owned(),
+            ParameterSet::MlDsa87 => "mldsa87".to_owned(),
+        },
+        _ => "other".to_owned(),
     }
 }
 
@@ -145,6 +203,12 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     crls.add_der(crl.clone())
         .map_err(|e| format!("crl: {e:?}"))?;
     let policy = CertificatePolicy::new(roots).with_crls(crls);
+    // The manifests of the first fixtures, which have P-256 issuers, say nothing.
+    let policy = match manifest.fields.get("p256_issuers").map(String::as_str) {
+        None => accept_p256(policy),
+        Some("refused") => refuse_p256(policy),
+        Some(other) => return Err(format!("the manifest has p256_issuers {other:?}")),
+    };
     let time = manifest.time()?;
     let name = manifest.hostname()?;
     let chain = vec![leaf, intermediate];
@@ -222,7 +286,7 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
         crls.add_der(der.clone())
             .map_err(|e| format!("crl: {e:?}"))?;
     }
-    let policy = CertificatePolicy::new(roots).with_crls(crls);
+    let policy = accept_p256(CertificatePolicy::new(roots).with_crls(crls));
     let time = manifest.time()?;
     let name = manifest.hostname()?;
     check_once(&policy, &chain, &name, &time, Result::is_ok, "verified")?;

@@ -3,15 +3,26 @@
 -- so every line of it is the block's.
 --
 --   local result = require("result")
---   local child = result.parse(r, { "window_ms", "records" })
+--   local child = result.parse(r, { "window_ms", "records" }, keys)
 --   record.child = child
+--   result.per_op(child, child.records)
 --
 -- A value that reads as a number becomes one; anything else stays text. A
 -- key given twice, or a required key missing, fails the iteration.
+--
+-- `keys` is the second argument of bench(). With it, a run of the allocations
+-- build fails if the instrument counted nothing, as one of a revision from
+-- before that build does, whose wall would otherwise rank beside the others.
 
 local M = {}
 
-function M.parse(r, required)
+-- What an instrument reports of its window in the allocations build.
+local COUNTED = {
+    "window_allocations", "window_reallocations", "window_allocated_bytes",
+    "window_peak_bytes", "window_retained_bytes",
+}
+
+function M.parse(r, required, keys)
     local child = {}
     -- stderr_tail is the whole of stderr when there was no more than a MiB,
     -- and the block is the last thing an instrument prints.
@@ -34,7 +45,35 @@ function M.parse(r, required)
             fail("the instrument printed no " .. key)
         end
     end
+    if keys ~= nil and keys.build == "allocations" then
+        for _, key in ipairs(COUNTED) do
+            if type(child[key]) ~= "number" then
+                fail("the instrument printed no " .. key .. " in the allocations build;"
+                    .. " this revision may be older than the counting allocator")
+            end
+        end
+    end
     return child
+end
+
+-- The allocations of a window that did `ops` operations, for each of them, in
+-- record.kv, where `brokkr results --metric kv.NAME` finds them. What was live
+-- is no sum over the operations, so it stays a figure of the window. A child
+-- that counted nothing leaves record.kv alone.
+function M.per_op(child, ops)
+    if child.window_allocations == nil then
+        return
+    end
+    if type(ops) ~= "number" or ops <= 0 then
+        fail("per_op needs the number of operations, not " .. tostring(ops))
+    end
+    local kv = record.kv or {}
+    kv.allocations_per_op = child.window_allocations / ops
+    kv.reallocations_per_op = child.window_reallocations / ops
+    kv.bytes_per_op = child.window_allocated_bytes / ops
+    kv.peak_bytes = child.window_peak_bytes
+    kv.retained_bytes = child.window_retained_bytes
+    record.kv = kv
 end
 
 -- The instrument's options, for binary_with: the measured child, with the

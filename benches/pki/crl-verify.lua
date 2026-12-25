@@ -13,6 +13,12 @@
 -- for that size. Compare runs with the same size, case and count. The child's
 -- wall time determines the rank. record.child.window_ms covers the loop alone.
 --
+-- 5k-random and 5k-reasons are lists as on the web, under P-384 authorities:
+-- random serials of 16 bytes in random order, and in the second a reason on
+-- each entry, which is all that tells the two apart. The others have small
+-- serials in order, no entry extensions and P-256 authorities.
+-- The policy says itself whether P-256 issuers are accepted, as the fixture has them.
+--
 -- record.child carries count, case, outcome, crl_entries, crl_bytes,
 -- leaf_listed and verification_time.
 --
@@ -20,7 +26,10 @@
 
 local result = require("result")
 
-local DEFAULT_COUNT = { ["1k"] = 230000, ["10k"] = 70000, ["100k"] = 7700 }
+local DEFAULT_COUNT = {
+    ["1k"] = 230000, ["10k"] = 70000, ["100k"] = 7700,
+    ["5k-random"] = 15000, ["5k-reasons"] = 15000,
+}
 local OUTCOME = { absent = "verified", revoked = "certificate_revoked" }
 
 function bench(params, keys)
@@ -37,7 +46,7 @@ function bench(params, keys)
         case = keys.case,
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "case", "outcome", "crl_entries" })
+    local child = result.parse(r, { "window_ms", "count", "case", "outcome", "crl_entries" }, keys)
     if child.count ~= tonumber(count) then
         fail("the instrument ran " .. tostring(child.count) .. " calls, not " .. tostring(count))
     end
@@ -49,4 +58,5 @@ function bench(params, keys)
             .. ", not " .. OUTCOME[keys.case])
     end
     record.child = child
+    result.per_op(child, child.count)
 end

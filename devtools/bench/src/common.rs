@@ -4,7 +4,17 @@
 //! The result block is `key=value` lines on stderr, one key once, which the
 //! bench script parses into `record`. Diagnostics never take that shape:
 //! they carry prose and a `note:` or `error:` prefix.
+//!
+//! Allocations. In the `allocations` build recipe (`brokkr bench NAME --build
+//! allocations`) a [`Phases`] also counts what the process allocates in its
+//! window and reports `window_allocations`, `window_reallocations`,
+//! `window_allocated_bytes`, `window_peak_bytes` and `window_retained_bytes`
+//! ([`Allocated`] says what each is). An instrument has nothing to do for it
+//! but open and close its window, and no other build counts anything. All
+//! threads count, so a peer that runs in the same process does too, and so does
+//! what the instrument itself allocates between the two calls.
 
+use crate::alloc::{self, Allocated};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write as _;
@@ -165,6 +175,8 @@ pub struct Phases<'a> {
     started: Instant,
     window: Option<Instant>,
     window_len: Option<Duration>,
+    /// What the window allocated, in a build that counts.
+    allocated: Option<Allocated>,
 }
 
 impl<'a> Phases<'a> {
@@ -176,6 +188,7 @@ impl<'a> Phases<'a> {
             started: Instant::now(),
             window: None,
             window_len: None,
+            allocated: None,
         }
     }
 
@@ -183,6 +196,9 @@ impl<'a> Phases<'a> {
     pub fn open_window(&mut self) {
         self.markers.mark("SETUP_END");
         self.markers.mark("WINDOW_START");
+        if alloc::COUNTING {
+            alloc::open_window();
+        }
         self.window = Some(Instant::now());
     }
 
@@ -190,6 +206,9 @@ impl<'a> Phases<'a> {
     pub fn close_window(&mut self) -> Duration {
         let opened = self.window.expect("the window was opened");
         let len = opened.elapsed();
+        if alloc::COUNTING {
+            self.allocated = Some(alloc::close_window());
+        }
         self.markers.mark("WINDOW_END");
         self.markers.mark("TEARDOWN_START");
         self.window_len = Some(len);
@@ -197,7 +216,8 @@ impl<'a> Phases<'a> {
     }
 
     /// Ends teardown and puts `setup_ms`, `window_ms` and `teardown_ms` (with
-    /// microsecond fractions) into `report`.
+    /// microsecond fractions) into `report`, and in a build that counts them the
+    /// window's allocations.
     pub fn finish(self, report: &mut Report) {
         let opened = self.window.expect("the window was opened");
         let window = self.window_len.expect("the window was closed");
@@ -206,6 +226,13 @@ impl<'a> Phases<'a> {
         report.put("setup_ms", millis(opened - self.started));
         report.put("window_ms", millis(window));
         report.put("teardown_ms", millis(teardown));
+        if let Some(allocated) = self.allocated {
+            report.put("window_allocations", allocated.allocations);
+            report.put("window_reallocations", allocated.reallocations);
+            report.put("window_allocated_bytes", allocated.bytes);
+            report.put("window_peak_bytes", allocated.peak_bytes);
+            report.put("window_retained_bytes", allocated.retained_bytes);
+        }
     }
 }
 

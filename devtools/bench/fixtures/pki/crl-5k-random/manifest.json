@@ -1,0 +1,7 @@
+{
+  "verification_time": "2026-06-01T00:00:00Z",
+  "hostname": "api.eu.shop.example",
+  "crl_entries": "5000",
+  "entries_with_reason": "0",
+  "p256_issuers": "refused"
+}
