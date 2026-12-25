@@ -38,41 +38,33 @@ only notes such a qualifier, and `CaRole::check_critical_extensions` refuses the
 fault elsewhere in the certificate, but `Certificate::parse_der` would then accept it, so every reader of
 decoded certificates has to be gone through first. From reading, not run.
 
+## STR-913 - On Windows and macOS the limits that an extra root sets itself are left to the system
+
+A root given to `SystemTrust::with_extra_roots` can limit the certificates below it, by name constraints, an extended
+key usage, a path length or limits on policies. Where a `RootCertStore` holds it, the built-in search enforces them
+(`PathState::anchor` in `straumr-tls/src/tls/pki/search.rs`). On the platform paths, `Extra` in `system/mod.rs` does not
+keep them, and `system::judge` (`system/path.rs`) reads none of them. They rest on CryptoAPI and Security.framework, and
+whether each applies the limits of a root that the caller supplied has not been checked. If one does not, a server
+outside the names that a private root allows itself is accepted there and refused on Linux. It takes a caller who installs
+such a root and an issuer below it that breaks its limits. Move: first a test with a constrained extra root on Windows and
+macOS (CI). A check of our own, if one is needed, cannot go by the last certificate of the path being an extra root: the
+system may trust that root by itself, and macOS leaves out an extra root that has keychain settings. It has to know that
+the extra root is what supplied the trust. From reading, not run.
+
+## STR-914 - An extra root that the system cannot read fails handshakes and not the constructor
+
+`SystemTrust::with_extra_roots` reads a root with this crate's parser only. On Windows, `check` in
+`straumr-tls/src/system/windows.rs` adds every extra root to a store on each handshake, and one that CryptoAPI calls
+malformed is a `PlatformError`, so no server can be reached, those that Windows trusts by itself included. On macOS
+`extra_certificate` (`macos.rs`) does the same for the roots that can matter to the server. It fails closed. It takes a
+certificate on which the two parsers disagree, and none is known. Move: have the system read each root once in the
+constructor, and report it as an `ExtraRootError`. From reading, not run.
+
 ## HTTP
 
 ## SFTP
 
 ## Server
-
-## STR-885 - An expired budget of one connection can pass for that of another
-
-`Expired` in `straumr-server/src/time.rs` marks an error as a budget of the server's own that ran out, and
-`exchange::phase_timeout` goes by it alone. The type is private, but errors that carry it reach the
-application: a read timeout of an upgraded `web::blocking::Stream` keeps it (`for_application`), and
-so does a `ConnectionError` made into an `io::Error`. If a stream of the caller's, given to one
-of the `serve_connection` functions or returned by the accept hook of `tcp_with`, returns such an error from
-its own read, the server takes it for its own timeout. A half-sent head is answered with a 408, and an upload is a
-`BodyError::Timeout`, although the stream has failed and no budget here was up. It takes an
-application that passes the error of one connection on through the stream of another, such as a tunnel
-over an upgraded connection. Move: take the mark off, or wrap the error, where a read of the
-stream returns it, in `Conn::read_unless` (`blocking/transport.rs`) and `Inlet::poll_stream`
-(`web/runtime.rs`). The crate's own TLS and outbox streams give marked errors of their own on purpose and
-must keep them. From reading, not reproduced.
-
-## STR-902 - The server has a socket of its own that does what `TimedSocket` does
-
-`straumr-server/src/blocking/endpoint.rs`, with `retry` in `time.rs`, and `straumr-time/src/socket.rs` each have a
-socket that is non-blocking for as long as it is held, waits with `poll`, turns lingering off and hands Windows 64 KiB at a time.
-The constants and their reasons are there twice, and the two have begun to differ. `TimedSocket` waits for room on a
-`UnixStream` in steps of 100 ms, because Linux does not tell whoever waits there that the write side was shut down, or that the peer
-reads no more. The server waits in one piece for up to its write timeout, although the
-documentation of its `Socket` says that shutting a clone down ends whatever the driver waits for. That takes a Unix
-socket whose peer has stopped reading, and a `shutdown(Write)` through a clone. The server's own stop shuts both sides and is not
-known to have this. The other way round, only the server handles the end of the peer's input on Windows, which ends a wait for
-room at once (`no_room_yet`), where `TimedSocket` pauses instead. An `EAGAIN` of `poll` itself is no fault in the server: `retry` asks
-again. Move: one set of waits and constants in straumr-time, for both. The server needs its own clock, a look at the
-stop between waits, and the registrations of its poller, so the loop itself may have to stay. If they stay apart, take the steps for a Unix socket over. From
-reading, not reproduced.
 
 ## STR-908 - The HTTP/1.1 drivers for Tokio and memory tell a body's reader nothing of an impossible parser state
 
@@ -82,6 +74,19 @@ A reader on another thread then gets `BodyError::Unavailable`, which says that t
 was refused at its head. The blocking server records `BodyError::Invariant` for the same thing (`Upload::astray` in
 `web/blocking.rs`). It takes a bug of ours elsewhere. Move: record `BodyError::Invariant` there too, and keep the
 listener's cause `Internal`, which `lose_wire` would not. From reading, not reproduced.
+
+## STR-916 - The Tokio servers do not notice that a Unix socket will never have room again
+
+Linux tells nobody who waits for room in a Unix stream socket that its write side was shut down, or that the peer has
+shut down reading and keeps the socket open. Tokio's `UnixStream` waits for readiness and tries no write before it, so
+`Socket::write` and `Line::poll_write` in `straumr-server/src/web/runtime.rs` hear of it only when a timeout ends the
+wait, and so does a session's own write to the stream that an upgrade hands it. With `write_timeout` at `Duration::MAX`
+and no `connection_timeout` nothing ends the server's wait, and the connection keeps its place for as long as the peer
+keeps the socket. It takes a Unix listener (`Listener::Unix` or `runtime::Local`), both limits off, output that does not
+fit into the socket, and a peer that calls `shutdown(Read)` without closing. With the default timeouts the wait ends in
+time, and only the reason told is the timeout and not the broken pipe. The blocking servers and
+`straumr_time::TimedSocket` try again every 100 ms for this. Move: the same retry in the Tokio driver, which has to get
+past Tokio's cached readiness, since a poll alone makes no system call. From reading, not reproduced on Tokio.
 
 ## Channels, locks and wakes
 

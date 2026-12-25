@@ -139,6 +139,11 @@ code of their own, which is not listed here.
   could decide for FTP targets alone and the system for all others. To settle too:
   whether KDE's exceptions still hold when its mode 4 names this variable.
 
+- **An event reason of its own for the idle limit.** straumr-http reports a connection
+  closed for `IdlePool::max_per_host` with `HttpRetirement::PoolDropped`, the reason it
+  also gives for one evicted to make room and for one that goes with the pool. A variant
+  of its own in straumr-diagnostics would show that `max_per_host` is too low for the load.
+
 ## Settled: leave as it is
 
 - **TLS without resumption, pre-shared keys, early data, raw public keys and
