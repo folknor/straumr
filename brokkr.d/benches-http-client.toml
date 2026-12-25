@@ -1,1 +1,190 @@
 # -- http-client: the client with large bodies, concurrent callers and new connections
+#
+# Each drives straumr_http's BlockingClient or its Tokio Client against an
+# origin that the instrument starts as a process of its own, so CPU time and
+# context switches of the window are the client's. That origin is written out in
+# devtools/bench/src/http_client/ and shares no protocol code with the crates
+# but TLS, so its counts of frames (peer_*) are those of the client under test.
+# What each bench measures and how to read it is in its script's header.
+#
+# `--driver tokio` is a runtime with four worker threads, `tokio-current` one
+# on a single thread.
+
+[bench_params.http_client]
+driver = { choices = ["blocking", "tokio", "tokio-current"], default = "blocking", help = "BlockingClient on the callers' own threads, or Client on a runtime with four threads or with one" }
+
+[bench_params.http_client_wire]
+protocol = { choices = ["h1", "h2"], default = "h2", help = "HTTP/1.1 or HTTP/2" }
+tls = { choices = ["no", "yes"], default = "no", help = "no: cleartext, HTTP/2 with prior knowledge; yes: TLS, the protocol by ALPN" }
+
+# The same megabyte of JSON in each coding: gzip -n -6, brotli at quality 5 and
+# zstd -3, about what servers use for answers they make on the fly.
+[data.http_decode.identity]
+file = "devtools/bench/fixtures/json/roads.json"
+[data.http_decode.gzip]
+file = "benches/http-client/fixtures/roads.json.gz"
+[data.http_decode.br]
+file = "benches/http-client/fixtures/roads.json.br"
+[data.http_decode.zstd]
+file = "benches/http-client/fixtures/roads.json.zst"
+
+[bench.http-body]
+script_file = "../benches/http-client/http-body.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+rustflags = [{ from_param = "build" }]
+description = "Large bodies one after another, down or up, by body size, read size and pace of the application"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.direction = { choices = ["down", "up"], default = "down", help = "down: response bodies; up: request bodies" }
+params.size = { integer = "u64", min = 1, max = 1073741824, default = "16777216", help = "bytes in each body" }
+params.total = { integer = "u64", min = 1, default = "17179869184", help = "bytes in all, a multiple of size" }
+params.read = { integer = "u32", min = 0, max = 1048576, default = "16384", help = "bytes the application takes or gives at a time; 0: the calls that take a body whole" }
+params.pause-us = { integer = "u32", min = 0, max = 1000000, default = "0", help = "what the application sleeps for each of those pieces, in microseconds and what the timer adds" }
+params.length = { choices = ["known", "unknown"], default = "known", help = "with a content-length, or chunked (HTTP/1.1) and without one (HTTP/2)" }
+params.peer-window = { integer = "u32", min = 1, max = 16777216, default = "1048576", help = "the stream window the origin gives an HTTP/2 upload; it returns credit at half of it" }
+
+[bench.http-decode]
+script_file = "../benches/http-client/http-decode.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+rustflags = [{ from_param = "build" }]
+description = "One megabyte of JSON after another in gzip, br, zstd or no coding, decoded by the client"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.coding = { from = "data.http_decode", default = "gzip", help = "the content coding" }
+params.plain = { from = "data.fixtures.json", default = "roads", help = "what it decodes to" }
+params.read = { integer = "u32", min = 1, max = 1048576, default = "16384", help = "bytes the application takes at a time" }
+params.requests = { integer = "u64", min = 1, default = "5000", help = "answers in the window" }
+
+[bench.http-callers]
+script_file = "../benches/http-client/http-callers.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+rustflags = [{ from_param = "build" }]
+description = "Concurrent callers on one client, with a connection each or waiting for few places"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.callers = { integer = "u32", min = 1, max = 1024, default = "64", help = "callers that share the client, on a thread or as a task each" }
+params.streams = { integer = "u32", min = 1, max = 1000, default = "32", help = "requests at once on one HTTP/2 connection (limits.h2_streams, whose default is 32)" }
+params.idle = { integer = "u32", min = 1, max = 1024, default = "8", help = "idle connections kept (idle_pool.max_per_host, whose default is 8)" }
+params.dial = { choices = ["free", "stalled"], default = "free", help = "free: the client opens what it needs; stalled (h2): a second dial never comes back, so that all callers share the streams of one connection" }
+params.size = { integer = "u64", min = 1, max = 16777216, default = "1024", help = "bytes in each answer" }
+params.requests = { integer = "u64", min = 1, default = "1000000", help = "requests in the window, all callers together" }
+
+[bench.http-burst]
+script_file = "../benches/http-client/http-burst.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+rustflags = [{ from_param = "build" }]
+description = "Bursts of simultaneous requests with pauses, and the connections dialed for them"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.callers = { integer = "u32", min = 1, max = 1024, default = "32", help = "requests in each burst" }
+params.streams = { integer = "u32", min = 1, max = 1000, default = "32", help = "requests at once on one HTTP/2 connection (limits.h2_streams)" }
+params.idle = { integer = "u32", min = 1, max = 1024, default = "8", help = "idle connections kept (idle_pool.max_per_host, whose default is 8)" }
+params.bursts = { integer = "u64", min = 1, default = "1000", help = "bursts in the window" }
+params.pause-ms = { integer = "u32", min = 0, max = 50000, default = "10", help = "between two of them; the client drops idle connections after 60 s" }
+
+[bench.http-cancel]
+script_file = "../benches/http-client/http-cancel.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+rustflags = [{ from_param = "build" }]
+description = "Exchanges given up by the caller or reset by either side, with frames that come too late"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.end = { choices = ["head", "early", "reset", "fault"], default = "head", help = "head: the caller drops the answer behind its head; early (Tokio): it drops the request before any answer; reset: the origin resets the stream; fault: it sends more than its content-length" }
+params.callers = { integer = "u32", min = 1, max = 32, default = "16", help = "at once, on one HTTP/2 connection" }
+params.complete = { integer = "u32", min = 0, max = 1000, default = "0", help = "whole exchanges behind each of them" }
+params.size = { integer = "u32", min = 1, max = 65535, default = "16384", help = "bytes of body before the end" }
+params.late = { integer = "u32", min = 0, max = 63, default = "0", help = "DATA frames of 1 KiB sent on each stream that the client has reset" }
+params.lag = { integer = "u32", min = 0, max = 100000, default = "0", help = "further resets before that; from 256 on the client has forgotten the stream" }
+params.requests = { integer = "u64", min = 1, default = "500000", help = "exchanges that are ended, all callers together; for early a multiple of callers" }
+
+[bench.http-fields]
+script_file = "../benches/http-client/http-fields.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+rustflags = [{ from_param = "build" }]
+description = "Small answers with many fields whose values do not repeat"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.fields = { integer = "u32", min = 1, max = 90, default = "40", help = "fields in each answer beside the content-length" }
+params.value-bytes = { integer = "u32", min = 16, max = 512, default = "48", help = "bytes in each value" }
+params.huffman = { choices = ["yes", "no"], default = "yes", help = "HTTP/2: names and values in Huffman coding" }
+params.index = { choices = ["yes", "no"], default = "yes", help = "HTTP/2: the fields go into the client's dynamic table" }
+params.requests = { integer = "u64", min = 1, default = "200000", help = "requests in the window" }
+
+[bench.http-connect]
+script_file = "../benches/http-client/http-connect.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+rustflags = [{ from_param = "build" }]
+description = "A new connection for every request, by lookup, TLS, protocol and client"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.lookup = { choices = ["pinned", "custom", "system"], default = "pinned", help = "where localhost gets its address: Config::addresses, a Resolver that answers at once, or the system" }
+params.client = { choices = ["shared", "fresh"], default = "shared", help = "one client for all, or a new one for each connection" }
+params.callers = { integer = "u32", min = 1, max = 256, default = "1", help = "connections being opened at once" }
+params.connections = { integer = "u64", min = 1, default = "20000", help = "connections in the window, all callers together" }
+
+[bench.http-client-new]
+script_file = "../benches/http-client/http-client-new.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "http_client"]
+rustflags = [{ from_param = "build" }]
+description = "Make and drop clients, with the check of their TLS policy"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.trust = { choices = ["default", "mozilla", "unchecked"], default = "default", help = "TlsPolicy::default, whose roots are not loaded yet, the bundled roots, or no verification" }
+params.clients = { integer = "u64", min = 1, default = "2000000", help = "clients in the window" }
+
+[bench.http-stale]
+script_file = "../benches/http-client/http-stale.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "http_client"]
+rustflags = [{ from_param = "build" }]
+description = "Requests on connections that the server has given up without a word"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.protocol = { choices = ["h1", "h2"], default = "h1", help = "HTTP/1.1 or HTTP/2, in cleartext" }
+params.close = { choices = ["unanswered", "behind"], default = "unanswered", help = "unanswered: the server closes when the request too many comes in; behind: right behind the last answer" }
+params.after = { integer = "u32", min = 1, max = 1000000, default = "10", help = "answers on each connection" }
+params.requests = { integer = "u64", min = 1, default = "200000", help = "requests in the window" }

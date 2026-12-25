@@ -1,0 +1,118 @@
+-- http-cancel: --requests exchanges that end before their answer does, by
+-- --callers at once on one client, each followed by --complete whole ones. The
+-- result is the measured child's wall, and p50_us and p99_us are of the ended
+-- exchanges alone.
+--
+--   head    the caller drops the answer when it has the head. The body never
+--           ends, so the client resets the stream (HTTP/2) or gives up the
+--           connection (HTTP/1.1, one dial each)
+--   early   the caller drops the request, once the origin has it and before any
+--           answer. In rounds of all callers. Tokio only
+--   reset   the origin resets the stream behind --size bytes of body
+--   fault   the origin sends a byte more than its content-length. The client
+--           resets the stream and charges the peer's reset budget: 200 in a
+--           row, and 4 more for each whole answer. One too many ends the
+--           connection
+--
+-- What lies on the wire when the client resets a stream arrives afterwards. The
+-- client keeps a record of its last 256 resets for that and searches it for
+-- every such frame. --late sends that many DATA frames on each stream after its
+-- reset was read, --lag only after so many further ones on the connection. With
+-- 256 or more the record is gone and each frame costs control budget, 1000 in a
+-- row with 10 more for each request and each DATA frame that is not late. peer_late_old counts the
+-- frames that were sent that late, peer_late_pending those never sent. A frame
+-- not counted as old may have been so by the time the client read it.
+--
+-- Look at window_dials, which counts the connections that a budget ended, and at
+-- exchanges_lost, what ended in another way than meant because of it.
+-- peer_goaways_error counts those that the client explained with a GOAWAY. To compare the budgets take --callers 1, where the whole exchange of
+-- --complete 1 is on the connection of the fault before it.
+--
+-- Over HTTP/1.1 keep --requests at 25000: the client can open some 28000
+-- connections a second to one port and no more.
+--
+-- The checks: all exchanges were made; the origin read a reset for each one that
+-- the client had to end; without late frames and faults no connection was lost;
+-- and the client answered one more whole exchange after all.
+--
+--   brokkr bench http-cancel --late 0,16
+--   brokkr bench http-cancel --late 40 --lag 0,300 --requests 100000
+--   brokkr bench http-cancel --end fault --callers 1 --complete 0,1 --requests 100000
+--   brokkr bench http-cancel --end early --driver tokio
+
+local result = require("result")
+
+local REQUIRED = {
+    "setup_ms", "window_ms", "teardown_ms", "driver", "protocol", "end", "requests", "ended",
+    "completed", "exchanges_lost", "p50_us", "p99_us", "window_dials", "peer_resets",
+    "peer_goaways_error", "peer_late_sent", "peer_late_old", "peer_late_pending",
+}
+
+function validate(params)
+    local kind, late = params["end"], tonumber(params.late)
+    if params.protocol == "h1" and (kind ~= "head" or late > 0) then
+        fail("HTTP/1.1 has no streams to reset: --end head without --late")
+    end
+    if kind == "early" then
+        if params.driver == "blocking" then
+            fail("a blocking caller cannot drop a request: --end early needs a Tokio driver")
+        end
+        if tonumber(params.requests) % tonumber(params.callers) ~= 0 then
+            fail("--end early goes in rounds: --requests has to be a multiple of --callers")
+        end
+        if params.complete ~= "0" then
+            fail("--end early goes in rounds without --complete")
+        end
+    end
+    if late > 0 and kind ~= "head" and kind ~= "early" then
+        fail("--late goes with --end head or early")
+    end
+    if tonumber(params.size) + 1024 * late > 65535 then
+        fail("--size and 1 KiB for each of --late have to fit in 65535 bytes")
+    end
+end
+
+function bench(params, keys)
+    local r = binary_with(result.options(nil), "http-cancel", {
+        driver = params.driver,
+        protocol = params.protocol,
+        tls = params.tls,
+        root = params.root.file,
+        leaf = params.leaf.file,
+        key = params.key.file,
+        ["end"] = params["end"],
+        callers = params.callers,
+        complete = params.complete,
+        size = params.size,
+        late = params.late,
+        lag = params.lag,
+        requests = params.requests,
+    }):ok()
+    local child = result.parse(r, REQUIRED, keys)
+    local requests, late = tonumber(params.requests), tonumber(params.late)
+    if child["end"] ~= params["end"] or child.requests ~= requests then
+        fail("the child ended " .. tostring(child.requests) .. " exchanges, not " .. params.requests)
+    end
+    if params.protocol == "h1" then
+        if child.window_dials < requests - 1 then
+            fail("a connection was used again after its answer was given up")
+        end
+    elseif child.ended < 0.8 * requests then
+        fail("only " .. tostring(child.ended) .. " exchanges ended as they were meant to")
+    elseif params["end"] ~= "fault" and (late == 0 or params.lag == "0") then
+        if child.window_dials ~= 0 or child.exchanges_lost ~= 0 then
+            fail("the client lost its connection though nothing is charged to the origin: "
+                .. tostring(child.window_dials) .. " dials")
+        end
+        local resets = requests
+        if params["end"] == "reset" then resets = 0 end
+        if child.peer_resets ~= resets then
+            fail("the origin read " .. tostring(child.peer_resets) .. " resets, not " .. tostring(resets))
+        end
+        if child.peer_late_sent + child.peer_late_pending ~= requests * late then
+            fail("the origin sent " .. tostring(child.peer_late_sent) .. " late frames")
+        end
+    end
+    record.child = child
+    result.per_op(child, requests)
+end
