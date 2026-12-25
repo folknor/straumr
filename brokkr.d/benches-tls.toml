@@ -1,1 +1,94 @@
 # -- tls: TLS through the stream drivers, and idle connections
+#
+# The straumr-bench tls instruments (devtools/bench/src/tls_stream.rs). They run
+# TlsStream, as applications do, where the tls benches of the crypto family run
+# the session alone. The driver is the question and not the cipher, so they
+# build for this CPU by default and take no CPU mask. What each measures and
+# how to read it is in its script's header comment.
+#
+# The server is one of the committed identities (tls_identity, in
+# benches-crypto.toml). A client that authenticates needs a certificate for it,
+# which those are not: benches/tls/client has one, made by the script beside it.
+
+[data.tls_client.root.der]
+file = "benches/tls/client/root.der"
+[data.tls_client.leaf.der]
+file = "benches/tls/client/leaf.der"
+[data.tls_client.key.p8]
+file = "benches/tls/client/leaf-key.p8"
+
+# Certificates that have nothing to do with the leaf, sent after it for their size.
+[data.tls_extra.ecdsa-5]
+file = "devtools/bench/fixtures/pki/chain-linear-4-ecdsa/chain.der"
+[data.tls_extra.rsa-9]
+file = "devtools/bench/fixtures/pki/chain-linear-8-rsa/chain.der"
+
+[bench_params.tls_client]
+client-root = { from = "data.tls_client.root", default_only = true, help = "the CA certificate of the client's leaf" }
+client-leaf = { from = "data.tls_client.leaf", default_only = true, help = "the client's certificate" }
+client-key = { from = "data.tls_client.key", default_only = true, help = "its PKCS#8 key" }
+
+[bench.tls-stream]
+script_file = "../benches/tls/tls-stream.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity"]
+rustflags = [{ from_param = "build" }]
+description = "Application data through a TlsStream at each end, by driver, transport, and size of the reads and writes"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.driver = { choices = ["blocking", "tokio", "futures-io"], default = "blocking", help = "the traits both streams are used through" }
+params.transport = { choices = ["memory", "choppy", "tcp"], default = "memory", help = "memory: a pipe on one thread; choppy: the same, but no call moves more than 4 KiB and every other one says it would block; tcp: loopback with a thread or task for each end" }
+params.flow = { choices = ["upload", "download", "echo", "duplex"], default = "upload", help = "upload: the client writes, the server reads; download: the reverse; echo: each write comes back before the next; duplex: both directions at once over split streams (tokio, memory or tcp)" }
+params.write-bytes = { integer = "u32", min = 1, max = 1048576, default = "16384", help = "bytes the application writes at a time; every 16384 or less make a record" }
+params.read-bytes = { integer = "u32", min = 1, max = 1048576, default = "16384", help = "the buffer the application reads into" }
+params.bytes = { integer = "u64", min = 1, help = "plaintext bytes in each direction the flow has, a multiple of write-bytes; unset, the script's default for a window of about 15 s" }
+
+[bench.tls-connect]
+script_file = "../benches/tls/tls-connect.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity", "tls_client"]
+rustflags = [{ from_param = "build" }]
+description = "TLS 1.3 handshakes through the constructors of TlsStream, with signers and certificate checks that take their time"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.driver = { choices = ["blocking", "tokio", "futures-io"], default = "tokio", help = "the constructor: new, new_async or new_futures" }
+params.side = { choices = ["client", "server"], default = "server", help = "which end the driver is; the other is a session in its transport" }
+params.client-auth = { choices = ["no", "yes"], default = "no", help = "whether the server asks for a certificate; keep it the same on both sides of a comparison. Needed for a signer at a client and for a blocking verifier at a server" }
+params.signer = { choices = ["in-process", "polled", "descriptor"], default = "in-process", help = "the driver's key: in this process, or a device that takes wait-us, which has to be asked again (SignerPause) or has a descriptor to wait on" }
+params.verifier = { choices = ["built-in", "blocking"], default = "built-in", help = "blocking: after the built-in check, one that blocks its thread for wait-us" }
+params.wait-us = { integer = "u32", min = 0, max = 1000000, default = "1000", help = "how long the device and the check take, each" }
+params.concurrent = { integer = "u32", min = 1, max = 1024, default = "1", help = "handshakes at once: a thread each (blocking), or tasks on up to four threads. As many as count is one burst" }
+params.count = { integer = "u32", min = 1, help = "handshakes in the window; unset, the script's default for a window of about 15 s" }
+params.abandoned = { integer = "u32", min = 0, max = 1024, default = "0", help = "handshakes given up beforehand whose checks stay stuck through the window (asynchronous driver, blocking verifier)" }
+
+[bench.tls-idle]
+script_file = "../benches/tls/tls-idle.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "tls_identity", "tls_client"]
+rustflags = [{ from_param = "build" }]
+# A fixed observation, not a ranked wall: one iteration, and its record is
+# the result.
+iterations = 1
+description = "Memory that one end of many established, idle TLS connections holds"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.side = { choices = ["client", "server"], default = "server", help = "the end whose memory is measured; the others are in another process" }
+params.protocol = { choices = ["tls13", "tls12"], default = "tls13", help = "the version of all connections" }
+params.client-auth = { choices = ["no", "yes"], default = "no", help = "whether the clients have a certificate, which the server then holds" }
+params.extra = { from = "data.tls_extra", help = "certificates sent after the leaf by whoever has one; unset, none" }
+params.history = { choices = ["none", "sent", "received", "both", "unread"], default = "none", help = "what the measured end did after the handshake: nothing, one full record written, one read, both, or one read but for its last byte" }
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "tokio: a read of each connection is pending, unless history is unread" }
+params.connections = { integer = "u32", min = 4, max = 100000, default = "4000", help = "connections held at the end" }
+params.seconds = { integer = "u32", min = 1, max = 600, default = "5", help = "how long they are left alone" }
