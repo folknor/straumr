@@ -38,7 +38,7 @@ pub use ssh::{
 pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;
 pub use types::{
-    DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
-    Publication, RemoteFile, SessionOptions, SessionTimeout, UploadCheckpoint, UploadMode,
-    UploadOptions,
+    ChunkSize, DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
+    Publication, RemoteFile, SessionOptions, SessionTimeout, TransferLimits, TransferWindow,
+    UploadCheckpoint, UploadMode, UploadOptions,
 };

@@ -129,8 +129,7 @@ impl Wire {
         }
         #[cfg(unix)]
         if let SignerWait::Descriptor(readiness) = signer {
-            // As `Readiness::wait` does.
-            fds.push(PollFd::new(*readiness, PollFlags::IN | PollFlags::PRI));
+            fds.push(readiness.poll_fd());
         }
         #[cfg(not(unix))]
         if let SignerWait::Descriptor(_) = signer {

@@ -91,7 +91,7 @@ reasons! {
         SocketPath => "the path of the Unix socket cannot be the name of one",
         /// A Tokio client was polled outside a runtime.
         Runtime => "the client requires a current Tokio runtime",
-        /// See [`BlockingClient::send_within`](crate::BlockingClient::send_within).
+        /// See [`Client::send_within`](crate::Client::send_within).
         Clock => "the cutoff is not on the clock of the client",
         /// A forward proxy where the request needs a tunnel, or HTTP/2 where it
         /// needs HTTP/1.1.

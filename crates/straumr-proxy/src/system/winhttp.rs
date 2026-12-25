@@ -5,7 +5,10 @@ use super::{
     SystemSettings, wide,
     wininet::{self, InternetOptions},
 };
-use crate::{Error, Proxy, Result, Route, Scheme, Target, pac::Pac};
+use crate::{
+    Error, Proxy, Result, Route, Scheme, Target,
+    pac::{Pac, Source},
+};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -139,14 +142,14 @@ pub(crate) struct Session {
 unsafe impl Send for Session {}
 // SAFETY: as above.
 unsafe impl Sync for Session {}
-fn start_error() -> Error {
+fn start_error(source: &Source) -> Error {
     // SAFETY: called immediately after a failed WinHTTP call on this thread.
     let code = unsafe { GetLastError() };
-    Error::NativePac(crate::NativePacFailure::WinHttpStart(code))
+    source.native_failure(crate::NativePacFailure::WinHttpStart(code))
 }
 
 impl Session {
-    pub fn new(timeout: Duration) -> Result<Self> {
+    pub fn new(timeout: Duration, source: &Source) -> Result<Self> {
         let agent = wide("straumr-proxy");
         // SAFETY: `agent` outlives the call and the null pointers are what
         // this access type asks for.
@@ -160,7 +163,7 @@ impl Session {
             )
         };
         if handle.is_null() {
-            return Err(start_error());
+            return Err(start_error(source));
         }
         let handle = Handle(handle);
         // Zero is no limit to WinHTTP, so it stands for one that is off and
@@ -171,7 +174,7 @@ impl Session {
         });
         // SAFETY: the handle is open.
         if unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) } == 0 {
-            return Err(start_error());
+            return Err(start_error(source));
         }
         Ok(Self { handle })
     }
@@ -179,12 +182,15 @@ impl Session {
     /// user, and WinHTTP stops caching it.
     pub fn evaluate(
         &self,
-        url: Option<&str>,
+        source: &Source,
         target: &Target,
         auto_logon: bool,
         budget: &straumr_http::Cutoff,
     ) -> Result<Pac> {
-        let url = url.map(wide);
+        let url = match source {
+            Source::Location(url) => Some(wide(url)),
+            _ => None,
+        };
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {
             dwFlags: WINHTTP_AUTOPROXY_AUTO_DETECT,
             dwAutoDetectFlags: WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A,
@@ -207,7 +213,7 @@ impl Session {
             | ERROR_WINHTTP_CANNOT_CONNECT
             | ERROR_WINHTTP_CONNECTION_ERROR => Ok(Pac::Unreachable),
             // ERROR_WINHTTP_TIMEOUT and ERROR_WINHTTP_LOGIN_FAILURE among them.
-            code => Err(Error::NativePac(crate::NativePacFailure::WinHttp(code))),
+            code => Err(source.native_failure(crate::NativePacFailure::WinHttp(code))),
         };
         let mut resolver = ptr::null_mut();
         // SAFETY: the session is open and `resolver` is valid for writes.
@@ -223,7 +229,7 @@ impl Session {
         // WINHTTP_INVALID_STATUS_CALLBACK is -1. Without the callback the
         // lookup would look like a server that cannot be reached.
         if old.is_some_and(|f| f as usize == usize::MAX) {
-            return Err(start_error());
+            return Err(start_error(source));
         }
 
         let (tx, rx) = async_channel::bounded(1);
@@ -248,12 +254,10 @@ impl Session {
         }
         match answer {
             Err(crate::tuning::NoAnswer::Expired) => {
-                return Err(Error::NativePac(crate::NativePacFailure::WinHttpWait));
+                return Err(source.native_failure(crate::NativePacFailure::WinHttpWait));
             }
             Err(crate::tuning::NoAnswer::Gone) => {
-                return Err(Error::NativePac(
-                    crate::NativePacFailure::WinHttpCallbackLost,
-                ));
+                return Err(source.native_failure(crate::NativePacFailure::WinHttpCallbackLost));
             }
             Ok(0) => {}
             Ok(code) => return failed(code),
@@ -268,13 +272,13 @@ impl Session {
         if code != 0 {
             return failed(code);
         }
-        let routes: Vec<_> = (0..result.cEntries as usize)
+        let entries = (0..result.cEntries as usize)
             // SAFETY: the array holds that many entries until it is freed.
-            .map(|i| unsafe { route(&*result.pEntries.add(i)) })
-            .collect();
+            .map(|i| unsafe { route(&*result.pEntries.add(i)) });
+        let routes = crate::pac::collect(entries);
         // SAFETY: the result came from WinHttpGetProxyResult and is freed once.
         unsafe { WinHttpFreeProxyResult(&mut result) };
-        crate::pac::collect(routes).map(Pac::Routes)
+        routes.map(Pac::Routes)
     }
 }
 /// # Safety

@@ -40,12 +40,11 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// The window replaces the older multiply-always ladder, which spent two
     /// Montgomery multiplies per exponent *bit*. At `W = 4` a `b`-bit exponent
     /// costs `b` squarings plus `b/4` multiplies instead of `b` plus `b`, i.e.
-    /// about 1.6x fewer multiplies, which is the dominant cost in RSA and DH.
+    /// about 1.6x fewer multiplies, which is the dominant cost in RSA.
     ///
     /// The table is `2^W` values of `Uint<LIMBS>` on the stack -
     /// `16 * LIMBS * 8` bytes, so 4 KiB for a 2048-bit modulus and 16 KiB for
-    /// an 8192-bit one. That matters on small no-`alloc` targets; the window is
-    /// a compile-time constant here so it can be lowered if it ever needs to be.
+    /// an 8192-bit one.
     pub fn pow(
         &self,
         base: &Uint<LIMBS>,

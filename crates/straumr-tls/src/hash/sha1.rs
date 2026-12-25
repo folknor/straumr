@@ -1,8 +1,7 @@
 //! SHA-1 (FIPS 180-4).
 //!
 //! Cryptographically broken for collision resistance (SHAttered); provided for
-//! interoperability (TLS PRF legacy, Git, HMAC-SHA1, etc.). Avoid for new
-//! signature schemes.
+//! interoperability. Avoid for new signature schemes.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"

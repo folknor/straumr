@@ -33,8 +33,9 @@ knows both. Most faults this model was made for were in such conversions.
 6. **Our errors neither print nor hold a rejected text, URL, credential or parser's
    message.** They say which field broke which rule. The exceptions are numbers; the head
    of a refusal, held for deliberate access and not printed; and in straumr-sftp the paths
-   an operation works on and what a server or `ssh` said, on one line, escaped and without the
-   middle if it is long, since there is no other explanation. A path given as a setting is no exception: the name of the
+   an operation works on and what a server or `ssh` said, on one line and escaped, since there
+   is no other explanation. The caller's paths are whole. What the other side said, names of
+   files included, loses its middle if it is long. A path given as a setting is no exception: the name of the
    setting says which it is. This is about what we write. An error of somebody else, such as
    a TLS factory's, is kept as a cause, and `source()` gives it with whatever it says.
 7. **A cause survives until the caller has it.** Nothing rebuilds an error from its kind

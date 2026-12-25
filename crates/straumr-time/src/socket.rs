@@ -236,10 +236,6 @@ impl<S: Socket> TimedSocket<S> {
 struct BothWays<S>(Weak<S>);
 
 impl<S: Socket> Watch for BothWays<S> {
-    fn left(&self, end: Deadline) -> Duration {
-        end.left(Instant::now())
-    }
-
     fn wait(&self, end: Deadline) -> io::Result<()> {
         // Without the socket the next step says what there is to say.
         let Some(socket) = self.0.upgrade() else {

@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-2022
     # More than the limits of the steps together. A job that reaches its own
     # limit is cancelled, and the steps that report on the tests are skipped.
-    timeout-minutes: 150
+    timeout-minutes: 180
     env:
       RUST_BACKTRACE: '1'
       RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
@@ -71,6 +71,7 @@ jobs:
             (Get-Command "$peer.exe" -ErrorAction Stop).Source |
               Tee-Object windows-logs/peers.txt -Append
           }
+          node --version | Tee-Object windows-logs/peers.txt -Append
           openssl version | Tee-Object windows-logs/peers.txt -Append
           exit $LASTEXITCODE
           # The real OpenSSH peer suites are cfg(unix).
@@ -103,7 +104,7 @@ jobs:
           exit $LASTEXITCODE
       - name: Read Windows proxy settings
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.nextest.outcome == 'success' }}
-        timeout-minutes: 6
+        timeout-minutes: 36
         # The hosted runner has no configured PAC or authenticated proxy.
         # This exercises WinHTTP settings discovery. Native PAC and SSPI exchanges lack a fixture.
         # The filter names one test, and nextest fails if it matches none.

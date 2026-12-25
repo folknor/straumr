@@ -111,7 +111,10 @@ fn actual() -> Vec<Row> {
     let per_host = max_connections_per_host;
     [
         ("limits", "`ClientLimits::default()`".to_owned()),
-        ("clock", "system clock".to_owned()),
+        (
+            "clock",
+            "system clock for blocking, current runtime clock for Tokio".to_owned(),
+        ),
         ("protocol", protocol.to_owned()),
         ("connect_timeout", time(connect_timeout)),
         ("head_timeout", time(head_timeout)),

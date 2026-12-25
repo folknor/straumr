@@ -672,8 +672,13 @@ impl ProxyConnector {
             None => target.clone(),
         };
         let mut earlier = Vec::new();
-        for (index, route) in routes.iter().enumerate() {
-            let share = plan.share(routes.len() - index);
+        let Some((mut route, mut remaining)) = routes.split_first() else {
+            return Err(ConnectError::without_route(Error::Internal(
+                crate::Invariant::EmptyPlan,
+            )));
+        };
+        loop {
+            let share = plan.share(remaining.len() + 1);
             // Without time a route is not tried, so it has not failed either.
             let now = plan.end.clock().now();
             if share.end.end().passed(now) {
@@ -699,23 +704,24 @@ impl ProxyConnector {
                 let (Failure::Retry(error) | Failure::Final(error)) = failure;
                 return Err(ConnectError::new(error, None, Arc::new(earlier)));
             }
-            straumr_diagnostics::report!(route_failure(matches!(route, Route::Proxy(_)), error));
+            if let Some(event) = route_failure(matches!(route, Route::Proxy(_)), error) {
+                straumr_diagnostics::report!(event);
+            }
             let taken = RouteTaken::from(route);
-            match failure {
-                Failure::Retry(error) if index + 1 < routes.len() => {
+            match (failure, remaining.split_first()) {
+                (Failure::Retry(error), Some((next, rest))) => {
+                    route = next;
+                    remaining = rest;
                     earlier.push(FailedRoute {
                         route: taken,
                         error,
                     });
                 }
-                Failure::Retry(error) | Failure::Final(error) => {
+                (Failure::Retry(error) | Failure::Final(error), _) => {
                     return Err(ConnectError::new(error, Some(taken), Arc::new(earlier)));
                 }
             }
         }
-        // A resolver gives at least one.
-        let error = Error::Invalid(crate::InvalidInput::EmptyRouteList);
-        Err(ConnectError::without_route(error))
     }
 
     async fn attempt(
@@ -814,13 +820,16 @@ impl ProxyConnector {
             Some(permit) => permit.nonces(),
             None => self.shared.logins.nonces(proxy),
         };
-        for (index, target) in targets.iter().enumerate() {
-            let left = targets.len() - index - 1;
+        let Some((mut target, mut remaining)) = targets.split_first() else {
+            return Err(Error::Internal(crate::Invariant::EmptyPlan));
+        };
+        let mut first = true;
+        loop {
             // Before the request is made: that can use up a Digest nonce count.
             attempt.start(ConnectStep::Login)?;
             // The connection before gave up its turn, and the proxy can ask this one
             // for the password.
-            if index > 0 && permit.as_ref().is_some_and(|p| !p.has_turn()) {
+            if !first && permit.as_ref().is_some_and(|p| !p.has_turn()) {
                 permit = self.admit(proxy).await?;
                 attempt.start(ConnectStep::Login)?;
             }
@@ -844,22 +853,27 @@ impl ProxyConnector {
                     Err(e) => break Err(e),
                 }
             };
-            match result {
+            match (result, remaining.split_first()) {
                 // Version 4 has one code for everything, which says too little.
-                Err(Error::Socks(
-                    reply @ SocksReply::V5(
-                        Socks5Reply::NetworkUnreachable
-                        | Socks5Reply::HostUnreachable
-                        | Socks5Reply::ConnectionRefused
-                        | Socks5Reply::TtlExpired,
-                    ),
-                )) if left > 0 => {
+                (
+                    Err(Error::Socks(
+                        reply @ SocksReply::V5(
+                            Socks5Reply::NetworkUnreachable
+                            | Socks5Reply::HostUnreachable
+                            | Socks5Reply::ConnectionRefused
+                            | Socks5Reply::TtlExpired,
+                        ),
+                    )),
+                    Some((next, rest)),
+                ) => {
+                    first = false;
+                    target = next;
+                    remaining = rest;
                     seen.refusal.get_or_insert(Error::Socks(reply));
                 }
-                result => return result.map(|io| (io, None)),
+                (result, _) => return result.map(|io| (io, None)),
             }
         }
-        Err(Error::Invalid(crate::InvalidInput::TargetHost))
     }
     /// A stream to the proxy itself.
     async fn reach(&self, proxy: &Proxy, means: Means, seen: &AttemptProgress) -> Result<Inner> {
@@ -1408,7 +1422,7 @@ impl io::Write for BlockingTunnel {
     }
 }
 
-fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
+fn route_failure(proxied: bool, error: &Error) -> Option<straumr_diagnostics::Event> {
     use straumr_diagnostics::{Event, ProxyRouteFailure as Cause};
     let cause = match error {
         Error::Dial { target, source, .. } => match (source, target) {
@@ -1431,11 +1445,10 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
             Cause::Io(straumr_time::ended_by(error).unwrap_or(error).kind())
         }
         Error::Timeout { .. } => Cause::Timeout,
-        Error::OriginTls(_) => Cause::OriginTls,
         Error::ProxyTls { fault, .. } => Cause::ProxyTls {
             certificate: *fault == crate::ProxyTlsFault::Certificate,
         },
-        Error::ProxyTlsSetup(_) | Error::OriginTlsSetup(_) => Cause::Invalid,
+        Error::ProxyTlsSetup(_) => Cause::Invalid,
         Error::AuthenticationRequired
         | Error::DigestCountExhausted
         | Error::AuthenticationRejected { .. }
@@ -1453,7 +1466,11 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         Error::LoginCapacity => Cause::LoginCapacity,
         Error::Entropy(_) => Cause::Entropy,
         Error::Misuse(_) | Error::Internal(_) => Cause::Misuse,
-        Error::InvalidEnvironment(_)
+        // Discovery precedes the first attempt. Only the HTTP connector sets
+        // up origin TLS, after the connector has selected its route.
+        Error::OriginTls(_)
+        | Error::OriginTlsSetup(_)
+        | Error::InvalidEnvironment(_)
         | Error::InvalidSystemSettings(_)
         | Error::SettingsProgram { .. }
         | Error::KdeSettings(_)
@@ -1461,11 +1478,10 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         | Error::SystemRead(_)
         | Error::WinHttpSettings(_)
         | Error::Script(_)
-        | Error::NativePac(_)
         | Error::PacLookup { .. }
-        | Error::MissingEngine => Cause::Lookup,
+        | Error::MissingEngine => return None,
     };
-    Event::ProxyRouteFailed { proxied, cause }
+    Some(Event::ProxyRouteFailed { proxied, cause })
 }
 
 #[cfg(test)]
@@ -1751,9 +1767,11 @@ mod tests {
         use straumr_diagnostics::{Event, ProxyRouteFailure as Cause};
         let kind = io::ErrorKind::Other;
         let cause = |error: &Error| match route_failure(true, error) {
-            Event::ProxyRouteFailed { cause, .. } => cause,
+            Some(Event::ProxyRouteFailed { cause, .. }) => cause,
             event => panic!("{event:?}"),
         };
+        assert!(route_failure(false, &Error::MissingEngine).is_none());
+        assert!(route_failure(false, &Error::OriginTls(io::Error::other("tls"))).is_none());
         for (dialled, proxy, origin) in [
             (
                 DialError::Unreachable as fn(_) -> _,

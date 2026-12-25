@@ -160,7 +160,7 @@ impl OutputQueue {
         // A client whose key source fails does not send: an unmasked client
         // frame is a protocol error, and a predictable key defeats masking.
         match &mut self.endpoint {
-            Endpoint::Client(m) => m.next_key().map(Some).ok_or(WsError::RandomUnavailable),
+            Endpoint::Client(m) => m.next_key().map(Some).map_err(WsError::RandomUnavailable),
             Endpoint::Server => Ok(None),
         }
     }
@@ -381,11 +381,14 @@ impl Writer {
     pub(super) fn queue_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
         self.queue
             .queue_pong(payload)
-            .map_err(|_| self.reply_mask_failed())
+            .map_err(|error| self.reply_mask_failed(error))
     }
 
-    pub(super) fn reply_mask_failed(&mut self) -> WsError {
-        self.fail(WsError::ReplyMaskUnavailable)
+    pub(super) fn reply_mask_failed(&mut self, error: WsError) -> WsError {
+        match error {
+            WsError::RandomUnavailable(cause) => self.fail(WsError::ReplyMaskUnavailable(cause)),
+            other => self.fail(other),
+        }
     }
 
     /// Ends the protocol. A Pong still waiting to be written goes no further:

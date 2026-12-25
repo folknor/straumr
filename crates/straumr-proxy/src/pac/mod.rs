@@ -32,6 +32,7 @@ pub(crate) enum Pac {
 /// Read what `FindProxyForURL` returned. An empty answer means direct. Entries
 /// that cannot be used are passed over, but an answer is an error when nothing
 /// is left or when passing over them would make it start with a direct route.
+/// Only the first 32 usable routes share the connection budget.
 pub fn parse_pac_result(text: &str) -> Result<Vec<Route>> {
     if text.trim().is_empty() {
         return Ok(vec![Route::Direct]);
@@ -41,6 +42,7 @@ pub fn parse_pac_result(text: &str) -> Result<Vec<Route>> {
 }
 /// None stands for an entry that cannot be used.
 pub(crate) fn collect(entries: impl IntoIterator<Item = Option<Route>>) -> Result<Vec<Route>> {
+    const MAX_ROUTES: usize = 32;
     const UNUSABLE: Error = Error::Script(crate::ScriptFailure::UnusableAnswer);
     let mut skipped = false;
     let mut routes = Vec::new();
@@ -48,7 +50,12 @@ pub(crate) fn collect(entries: impl IntoIterator<Item = Option<Route>>) -> Resul
         match entry {
             None => skipped = true,
             Some(Route::Direct) if skipped && routes.is_empty() => return Err(UNUSABLE),
-            Some(route) => routes.push(route),
+            Some(route) => {
+                routes.push(route);
+                if routes.len() == MAX_ROUTES {
+                    break;
+                }
+            }
         }
     }
     if routes.is_empty() {
@@ -106,10 +113,14 @@ impl Source {
         Error::PacLookup { discovery, cause }
     }
 
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn native_failure(&self, why: crate::NativePacFailure) -> Error {
+        self.failure(crate::PacFailureCause::Native(why))
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     fn native_error(&self, error: Error) -> Error {
         match error {
-            Error::NativePac(why) => self.failure(crate::PacFailureCause::Native(why)),
             // The native engine ran the script; its answer was unusable.
             Error::Script(why) => self.failure(crate::PacFailureCause::Evaluate(why)),
             other => other,
@@ -177,10 +188,7 @@ impl Engine {
         // Only the script engine sees the individual WPAD candidates.
         #[cfg(windows)]
         if !matches!(source, Source::Text(_)) {
-            let url = match source {
-                Source::Location(url) => Some(url.clone()),
-                _ => None,
-            };
+            let asked = source.clone();
             let (this, target) = (Arc::clone(self), target.clone());
             let ask = move |budget: &straumr_http::Cutoff| {
                 let session = match this.session.get() {
@@ -188,11 +196,11 @@ impl Engine {
                     None => {
                         // Only success is kept. Of several first callers one
                         // session wins, and the others are closed here.
-                        let opened = crate::system::winhttp::Session::new(this.timeout)?;
+                        let opened = crate::system::winhttp::Session::new(this.timeout, &asked)?;
                         this.session.get_or_init(|| opened)
                     }
                 };
-                session.evaluate(url.as_deref(), &target, this.auto_logon, budget)
+                session.evaluate(&asked, &target, this.auto_logon, budget)
             };
             return runner
                 .claim()
@@ -240,6 +248,14 @@ mod tests {
         ] {
             assert!(parse_pac_result(&format!("PROXY {invalid}:80; DIRECT")).is_err());
         }
+    }
+
+    #[test]
+    fn long_answers_keep_the_first_usable_routes() {
+        let text = format!("{}DIRECT", "bad; PROXY p.test:80;".repeat(500));
+        let routes = parse_pac_result(&text).unwrap();
+        assert_eq!(routes.len(), 32);
+        assert!(routes.iter().all(|route| matches!(route, Route::Proxy(_))));
     }
 
     #[test]

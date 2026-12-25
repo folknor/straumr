@@ -524,7 +524,7 @@ mod tests {
     use crate::bignum::BoxedUint;
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
-    // F4: RSAVP1 step 1 (`s < n`) + strict PSS leading-octet check.
+    // RSAVP1 step 1 (`s < n`) + strict PSS leading-octet check.
     // ----------------------------------------------------------------------
 
     // These run on the embedded test key, parsed from a PEM fixture (`der`).

@@ -180,18 +180,20 @@ impl PacScript {
         if budget.expired() {
             return Err(Error::Script(crate::ScriptFailure::BudgetSpent));
         }
-        if let Worker::Stuck(until) = &*worker {
-            if !until.expired() {
-                return Err(Error::Script(crate::ScriptFailure::Quarantined));
+        let tx = match &*worker {
+            Worker::Running(tx) => tx.clone(),
+            Worker::Stuck(until) => {
+                if !until.expired() {
+                    return Err(Error::Script(crate::ScriptFailure::Quarantined));
+                }
+                let tx = start(
+                    std::sync::Arc::<_>::clone(&self.text),
+                    &budget,
+                    self.runtime.clone(),
+                )?;
+                *worker = Worker::Running(tx.clone());
+                tx
             }
-            *worker = Worker::Running(start(
-                std::sync::Arc::<_>::clone(&self.text),
-                &budget,
-                self.runtime.clone(),
-            )?);
-        }
-        let Worker::Running(tx) = &*worker else {
-            return Err(Error::Script(crate::ScriptFailure::Stopped));
         };
         let (reply, rx) = async_channel::bounded(1);
         let wait_budget = budget.clone();
@@ -710,26 +712,57 @@ enum Loaded {
     /// No way to the script, or none on this network.
     Unreachable,
     Failed(Cause),
-    /// The time was up, and part of it had gone to something else, such as the
-    /// first reading of the settings. Or there was no thread for a read. Neither
-    /// says anything about the script, so whoever asks next tries again.
+    /// A local resource limit or a shortened deadline says nothing about
+    /// the script, so whoever asks next tries again.
     Hurried(Cause),
 }
+#[cfg(any(test, not(target_os = "macos")))]
+impl Cause {
+    fn is_about_source(&self, whole: bool) -> bool {
+        use crate::{PacFetchFailure as Fetch, WpadFailure as Discovery};
+        match self {
+            Self::Fetch(Fetch::ReaderCapacity | Fetch::ReaderStart)
+            | Self::Discovery(Discovery::ReaderCapacity | Discovery::ReaderStart)
+            | Self::Evaluate(
+                ScriptFailure::WorkerCapacity
+                | ScriptFailure::WorkerStart
+                | ScriptFailure::Limit
+                | ScriptFailure::BudgetSpent
+                | ScriptFailure::CacheCapacity,
+            ) => false,
+            Self::Fetch(Fetch::Deadline)
+            | Self::Discovery(Discovery::LeaseDeadline | Discovery::DomainDeadline)
+            | Self::Evaluate(ScriptFailure::LoadTimeout) => whole,
+            Self::Fetch(
+                Fetch::Location
+                | Fetch::FileUnreadable
+                | Fetch::TooLong
+                | Fetch::Redirect
+                | Fetch::Failed
+                | Fetch::Refused,
+            )
+            | Self::Discovery(Discovery::Lease | Discovery::Domain)
+            | Self::Evaluate(
+                ScriptFailure::TooLong
+                | ScriptFailure::Quarantined
+                | ScriptFailure::NoAnswer
+                | ScriptFailure::Engine
+                | ScriptFailure::DoesNotLoad
+                | ScriptFailure::Threw
+                | ScriptFailure::NotText
+                | ScriptFailure::UnusableAnswer,
+            )
+            | Self::Native(_)
+            | Self::Unreachable => true,
+        }
+    }
+}
+
 #[cfg(any(test, not(target_os = "macos")))]
 impl Loaded {
     fn on(self, whole: bool) -> Self {
         match self {
-            Self::Failed(
-                why @ (Cause::Fetch(crate::PacFetchFailure::ReaderCapacity)
-                | Cause::Discovery(crate::WpadFailure::ReaderCapacity)),
-            ) => Self::Hurried(why),
-            Self::Failed(
-                why @ (Cause::Fetch(crate::PacFetchFailure::Deadline)
-                | Cause::Discovery(
-                    crate::WpadFailure::LeaseDeadline | crate::WpadFailure::DomainDeadline,
-                )
-                | Cause::Evaluate(ScriptFailure::LoadTimeout)),
-            ) if !whole => Self::Hurried(why),
+            Self::Failed(why) if !why.is_about_source(whole) => Self::Hurried(why),
             loaded => loaded,
         }
     }
@@ -1131,9 +1164,8 @@ fn read_file(
         Ok(Err(Unread::TooLong)) => Err(TooLong),
         Err(Unanswered::Capacity) => Err(ReaderCapacity),
         Ok(Err(Unread::Expired)) | Err(Unanswered::Expired) => Err(Deadline),
-        Ok(Err(Unread::Failed(_))) | Err(Unanswered::Gone | Unanswered::Start(_)) => {
-            Err(FileUnreadable)
-        }
+        Ok(Err(Unread::Failed(_))) | Err(Unanswered::Gone) => Err(FileUnreadable),
+        Err(Unanswered::Start(_)) => Err(crate::PacFetchFailure::ReaderStart),
     }
 }
 
@@ -1957,10 +1989,15 @@ mod tests {
             assert!(matches!(late().on(false), Loaded::Hurried(_)));
             assert!(matches!(late().on(true), Loaded::Failed(_)));
         }
-        // Nobody looked for the script, however much time there was.
+        // A local limit says nothing about the source, even on a full budget.
         for why in [
             Cause::Fetch(crate::PacFetchFailure::ReaderCapacity),
             Cause::Discovery(crate::WpadFailure::ReaderCapacity),
+            Cause::Discovery(crate::WpadFailure::ReaderStart),
+            Cause::Fetch(crate::PacFetchFailure::ReaderStart),
+            Cause::Evaluate(ScriptFailure::WorkerCapacity),
+            Cause::Evaluate(ScriptFailure::WorkerStart),
+            Cause::Evaluate(ScriptFailure::Limit),
         ] {
             assert!(matches!(Loaded::Failed(why).on(true), Loaded::Hurried(_)));
         }

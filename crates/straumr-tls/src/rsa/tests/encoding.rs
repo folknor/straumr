@@ -500,7 +500,7 @@ fn private_parser_enforces_min_bits() {
     ));
 }
 
-/// BN-9: `d = 0` and `d ≥ n` are rejected by the private
+/// `d = 0` and `d ≥ n` are rejected by the private
 /// parser; the genuine `d` still parses.
 #[test]
 fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
@@ -533,7 +533,7 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
     ));
 }
 
-/// BN-6: a 2000-bit public exponent (`< n`, odd) is rejected by the
+/// A 2000-bit public exponent (`< n`, odd) is rejected by the
 /// public parser.
 #[test]
 fn from_pkcs1_der_rejects_oversized_exponent() {

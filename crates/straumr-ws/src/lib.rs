@@ -81,8 +81,8 @@
 //! What a peer sends cannot grow memory past the budgets: reassembly grows
 //! with the bytes that arrive, never with the length a header claims, and a
 //! message that stops arriving times out ([`Keepalive`], [`Keepalive::DEFAULT_MESSAGE_TIMEOUT`] by default).
-//! An idle connection holds no buffers at all
-//! ([`Connection::release_memory`]; the async driver does this by itself).
+//! Both drivers free unused buffers on quiet reads. A client retains its
+//! masking batch until [`Connection::release_memory`] frees it too.
 //!
 //! There are no extensions. A server rejects malformed offers and declines
 //! valid ones by omission. A client fails a server that accepts one.
@@ -126,7 +126,7 @@ mod url;
 struct Readme;
 
 /// HTTP types used by the handshake adapters.
-pub use straumr_http_core::{Method, RefusalStatus, Status};
+pub use straumr_http_core::{Method, PeerError, RefusalStatus, Status};
 
 pub use client::{ClientHandshake, ClientOpening, Opened, OpeningResponse};
 pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};
@@ -134,8 +134,8 @@ pub use conn::{Connection, Event, Role, Sender, State};
 #[cfg(feature = "dial")]
 pub use dial::{DialError, Dialer, Stage};
 pub use error::{
-    CallRefusal, ConfigError, Error, HeadReadError, RequestRefusal, ResponseRejected, UrlError,
-    WsError,
+    CallRefusal, ConfigError, EntropyError, Error, HeadReadError, RequestRefusal, ResponseRejected,
+    UrlError, WsError,
 };
 pub use head::{HeadReader, Refusal};
 pub use keepalive::{Keepalive, Millis, Tick};

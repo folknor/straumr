@@ -9,7 +9,7 @@ Without SEED, or with "-" for it, each target draws a fresh one and prints it as
 
 Fuzzing takes a whole core. Do not run it beside other work on the machine, and
 do not start the binary itself to get around the lock. Corpora are kept in
-corpus/ under this workspace, so short runs add up. Corpus and artifacts are
+corpus/ under this package, so short runs add up. Corpus and artifacts are
 local generated data. Save them separately before cleaning untracked files.
 
 Exit status 1 if a target failed; its input is then in artifacts/TARGET.

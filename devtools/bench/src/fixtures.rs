@@ -344,15 +344,9 @@ fn crl_fixture(dir: &Path, size: &str, entries: u64) -> Result<u64, Failure> {
     n += write(dir, "leaf-revoked.der", revoked.to_der())?;
     n += write(dir, "crl.der", &list)?;
     let text = manifest(&[
-        ("fixture", format!("crl-{size}")),
         ("verification_time", VERIFY_AT.to_owned()),
         ("hostname", HOST.to_owned()),
         ("crl_entries", entries.to_string()),
-        ("leaf_serial", format!("{LEAF_SERIAL:#x}")),
-        ("leaf_revoked_serial", format!("{REVOKED_SERIAL:#x}")),
-        ("revoked_entry_position", "last".to_owned()),
-        ("expect_absent", "verified".to_owned()),
-        ("expect_revoked", "certificate_revoked".to_owned()),
     ]);
     n += write(dir, "manifest.json", text.as_bytes())?;
     Ok(n)
@@ -503,7 +497,6 @@ fn crl_covered_fixture(dir: &Path) -> Result<u64, Failure> {
             ("cert_signatures_per_verify", "3".to_owned()),
             ("crl_signatures_per_verify", "3".to_owned()),
             ("memo_hits_per_verify", "0".to_owned()),
-            ("crl_entries_each", "16".to_owned()),
         ],
     )
 }

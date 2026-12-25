@@ -56,10 +56,10 @@ impl Slots {
         let mut table = self.lock();
         let free = table.held.len() < self.max;
         if !free {
-            let leaving = table.held.values().flatten().filter(|c| c.leaving());
-            if leaving.count() <= table.queue.len() {
-                return None;
-            }
+            // Leaving is irreversible. Stop as soon as one more departure
+            // than queued callers is certain, even in a very large pool.
+            let mut leaving = table.held.values().flatten().filter(|c| c.leaving());
+            leaving.nth(table.queue.len())?;
         }
         table.last += 1;
         let id = table.last;
@@ -77,6 +77,11 @@ impl Slots {
 }
 
 impl Slot {
+    #[cfg(feature = "blocking")]
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn granted(&self) -> bool {
         self.slots.lock().held.contains_key(&self.id)
     }

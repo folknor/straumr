@@ -340,7 +340,7 @@ mod tests {
         );
     }
 
-    /// F6: the parameters of the non-PSS identifiers are validated, not
+    /// The parameters of the non-PSS identifiers are validated, not
     /// skipped - `NULL` only after a PKCS#1 v1.5 OID, nothing after any
     /// other, and never anything beyond that.
     #[test]

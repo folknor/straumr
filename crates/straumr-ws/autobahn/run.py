@@ -19,7 +19,7 @@ compression, and `wstest` calls them UNIMPLEMENTED for such a peer.
 CASES is the suite's `autobahntestsuite/autobahntestsuite/case` directory.
 Exit status 1 unless every case is OK
 or INFORMATIONAL in both behavior and close behavior; results that are not OK
-are printed. `examples/autobahn.rs` is the peer.
+are printed. `tools/autobahn.rs` is the peer.
 """
 
 import asyncio

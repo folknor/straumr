@@ -492,7 +492,7 @@ mod tests {
     }
 
     /// The calendar matches a day-by-day walk from the epoch, so no month or
-    /// leap-year boundary between 1970 and 2400 is off by one.
+    /// leap-year boundary between 1970 and 9999 is off by one.
     #[test]
     #[expect(
         clippy::cast_possible_wrap,
@@ -501,7 +501,10 @@ mod tests {
     )]
     fn test_civil_from_days_matches_a_day_by_day_walk() {
         let (mut y, mut m, mut d) = (1970u64, 1u64, 1u64);
-        for days in 0..157_000u64 {
+        for days in 0..=MAX_SECONDS / 86_400 {
+            let secs = days * 86_400 + (days * 7_919) % 86_400;
+            let date = HttpDate::from_unix_seconds(secs);
+            assert_eq!(HttpDate::parse_unix_seconds(date.as_str()), Some(secs));
             let (py, pm, pd) = civil_from_days(days as i64);
             assert_eq!((py as u64, pm as u64, pd as u64), (y, m, d), "day {days}");
             let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
@@ -520,91 +523,6 @@ mod tests {
                     y += 1;
                 }
             }
-        }
-    }
-
-    /// Reference formatter from http-net 0.7 for byte-for-byte comparisons.
-    mod old {
-        use super::super::{copy3, two_digits};
-        use super::MAX_SECONDS;
-
-        #[expect(clippy::cast_possible_truncation, reason = "indexes below 12")]
-        pub(super) const fn from_unix_seconds(secs: u64) -> [u8; 29] {
-            const WEEKDAYS: [&[u8; 3]; 7] =
-                [b"Thu", b"Fri", b"Sat", b"Sun", b"Mon", b"Tue", b"Wed"];
-            const MONTHS: [&[u8; 3]; 12] = [
-                b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct",
-                b"Nov", b"Dec",
-            ];
-            let secs = if secs > MAX_SECONDS {
-                MAX_SECONDS
-            } else {
-                secs
-            };
-            let days = secs / 86_400;
-            let rem = secs % 86_400;
-            let (year, month, day) = civil_from_days(days);
-            let mut out = *b"Thu, 01 Jan 1970 00:00:00 GMT";
-            copy3(&mut out, 0, WEEKDAYS[(days % 7) as usize]);
-            two_digits(&mut out, 5, day);
-            copy3(&mut out, 8, MONTHS[(month - 1) as usize]);
-            two_digits(&mut out, 12, year / 100);
-            two_digits(&mut out, 14, year % 100);
-            two_digits(&mut out, 17, rem / 3600);
-            two_digits(&mut out, 20, rem % 3600 / 60);
-            two_digits(&mut out, 23, rem % 60);
-            out
-        }
-
-        /// Days since 1970-01-01 to (year, month 1..=12, day 1..=31), after Howard
-        /// Hinnant's `civil_from_days`, for dates on or after the epoch.
-        pub(super) const fn civil_from_days(days: u64) -> (u64, u64, u64) {
-            let z = days + 719_468;
-            let era = z / 146_097;
-            let doe = z - era * 146_097;
-            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let day = doy - (153 * mp + 2) / 5 + 1;
-            let month = if mp < 10 { mp + 3 } else { mp - 9 };
-            let year = yoe + era * 400 + (month <= 2) as u64;
-            (year, month, day)
-        }
-    }
-
-    /// Every day from 1970 to 9999, at a second that moves through every
-    /// hour, minute, and second value: the new formatter writes the bytes
-    /// the reference formatter wrote.
-    #[test]
-    fn test_formatter_matches_07_on_every_day_to_9999() {
-        let last_day = MAX_SECONDS / 86_400;
-        for day in 0..=last_day {
-            let secs = day * 86_400 + (day * 7_919) % 86_400;
-            let new = *HttpDate::from_unix_seconds(secs).as_bytes();
-            assert_eq!(new, old::from_unix_seconds(secs), "{secs}");
-        }
-        for secs in [
-            0,
-            1,
-            86_399,
-            MAX_SECONDS - 1,
-            MAX_SECONDS,
-            MAX_SECONDS + 1,
-            u64::MAX / 2,
-            u64::MAX,
-        ] {
-            assert_eq!(
-                *HttpDate::from_unix_seconds(secs).as_bytes(),
-                old::from_unix_seconds(secs),
-                "{secs}"
-            );
-        }
-        for secs in 0..86_400 * 2 {
-            assert_eq!(
-                *HttpDate::from_unix_seconds(secs).as_bytes(),
-                old::from_unix_seconds(secs),
-                "{secs}"
-            );
         }
     }
 

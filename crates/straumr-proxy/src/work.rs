@@ -22,7 +22,6 @@ static LOOKUPS: Semaphore = Semaphore::new(LOOKUP_CAPACITY);
 #[derive(Clone)]
 pub(crate) struct Allowance {
     clock: Arc<dyn Clock>,
-    #[cfg(all(feature = "pac", any(test, not(target_os = "macos"))))]
     all: Duration,
     left: Duration,
 }
@@ -31,13 +30,11 @@ impl Allowance {
     pub(crate) fn new(clock: Arc<dyn Clock>, all: Duration) -> Self {
         Self {
             clock,
-            #[cfg(all(feature = "pac", any(test, not(target_os = "macos"))))]
             all,
             left: all,
         }
     }
     /// Whether nothing was spent yet.
-    #[cfg(all(feature = "pac", any(test, not(target_os = "macos"))))]
     pub(crate) fn is_whole(&self) -> bool {
         self.left == self.all
     }

@@ -13,8 +13,15 @@ use crate::{Headers, ListElements, RequestHead};
 
 use crate::fields::is_standard_hop_by_hop;
 
+#[cfg(all(test, feature = "client"))]
+std::thread_local! {
+    static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// ASCII case-insensitive order, for the sorted option list.
 fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
+    #[cfg(all(test, feature = "client"))]
+    COMPARISONS.with(|count| count.set(count.get() + 1));
     a.iter()
         .map(u8::to_ascii_lowercase)
         .cmp(b.iter().map(u8::to_ascii_lowercase))
@@ -159,6 +166,51 @@ impl<'a> RequestHead<'a> {
 #[cfg(test)]
 mod tests {
     use crate::{ServerConn, ServerEvent};
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_forward_from_bounds_connection_option_comparisons() {
+        use std::fmt::Write;
+
+        use super::COMPARISONS;
+        use crate::{Limits, Request};
+
+        let sizes = [(1_000, 0usize), (8_000, 0), (250, 500), (2_000, 4_000)];
+        for (fields, options) in sizes {
+            let limits = Limits::new()
+                .try_with_max_headers(20_000)
+                .unwrap()
+                .try_with_max_header_bytes(1 << 20)
+                .unwrap()
+                .try_with_max_field_line(64 * 1024)
+                .unwrap();
+            let mut wire = String::from("GET / HTTP/1.1\r\nHost: a\r\n");
+            if options > 0 {
+                let names: Vec<_> = (0..options).map(|i| format!("o{i}")).collect();
+                wire.push_str("Connection: ");
+                wire.push_str(&names.join(","));
+                wire.push_str("\r\n");
+            }
+            for i in 0..fields {
+                write!(wire, "x{i:05}: v\r\n").unwrap();
+            }
+            wire.push_str("\r\n");
+            let mut conn = ServerConn::with_limits(limits);
+            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+            let Ok(ServerEvent::Request(head)) = conn.poll() else {
+                panic!("request");
+            };
+            COMPARISONS.with(|count| count.set(0));
+            let request = Request::forward_from(&head);
+            assert!(request.header_value("x00000").is_some());
+            // Allow sorting plus one binary search per field, including Host
+            // and Connection. A scan of all options per field exceeds this.
+            let comparisons = COMPARISONS.with(std::cell::Cell::get);
+            let depth = options.checked_ilog2().map_or(0, |n| n as usize + 1);
+            assert!(comparisons >= fields * usize::from(options > 0));
+            assert!(comparisons <= (4 * options + fields + 2) * (depth + 1));
+        }
+    }
 
     #[test]
     fn test_hop_by_hop_is_the_fixed_set_and_every_connection_option() {

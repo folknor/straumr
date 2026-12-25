@@ -102,10 +102,7 @@ pub struct BoxedMontModulus {
 }
 
 // The modulus may be a secret prime (RSA CRT), so never format the limbs:
-// the derived `Debug` printed `n` (= p or q) and `r2` into any log line that
-// formatted a key-bearing struct. The impl is kept - dropping the trait would
-// be a breaking change for downstream code that derives `Debug` on a type
-// holding one.
+// derived Debug would expose the prime and its Montgomery parameters.
 impl core::fmt::Debug for BoxedMontModulus {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("BoxedMontModulus")
@@ -221,8 +218,7 @@ impl BoxedMontModulus {
     ///
     /// Constant time in `n`: the only branches are on `limbs` and on the
     /// bit length of `n`, both public by the width convention documented at
-    /// [`BoxedUint::significant_limbs`] (the bit length is declassified for
-    /// the taint harness below); every doubling and squaring is the
+    /// [`BoxedUint::significant_limbs`]. Every doubling and squaring is the
     /// masked-select arithmetic used everywhere else.
     fn compute_r2(&self) -> Vec<Limb> {
         let l = self.limbs;
@@ -427,9 +423,8 @@ impl BoxedMontModulus {
     /// bit. The RSA case (`d < n`) is exactly `self.limbs`; a wider exponent
     /// keeps every bit rather than being silently truncated to
     /// `exp mod 2^(64·self.limbs)`. A caller whose secret exponent has a
-    /// smaller public bound (a DH exponent of `priv_bits`, a DSA nonce below
-    /// `q`) should use [`pow_bits`](Self::pow_bits) instead of paying for the
-    /// padding.
+    /// smaller public bound should use [`pow_bits`](Self::pow_bits) to skip
+    /// the padding.
     pub fn pow(
         &self,
         base: &BoxedUint,
@@ -442,8 +437,8 @@ impl BoxedMontModulus {
     }
 
     /// Computes `base^exp mod n` in constant time for a secret `exp` known to
-    /// be below `2^bits`, where `bits` is a **public** bound (the width of the
-    /// group order, a configured exponent size): the ladder runs
+    /// be below `2^bits`, where `bits` is a **public** bound (for example,
+    /// the key width). The ladder runs
     /// `⌈bits/4⌉` windows, independent of the exponent's value. Bits of `exp`
     /// at or above `bits` are ignored, so the bound must hold - `exp < 2^bits`
     /// is the caller's precondition.
@@ -669,7 +664,7 @@ impl BoxedMontModulus {
     /// exponent's actual bit length rather than the modulus width.
     ///
     /// Variable time in `exp` only - **`exp` must be public** (an RSA public
-    /// exponent, a DSA verification scalar, a group order); never call it
+    /// exponent, a group order); never call it
     /// with a secret exponent, use [`pow`](Self::pow) /
     /// [`pow_bits`](Self::pow_bits) for those. The sequence of squarings and
     /// multiplications, and the table entry each multiply reads, are
@@ -1105,7 +1100,7 @@ mod tests {
     fn mont_sqr_matches_mont_mul() {
         // Differential: the dedicated squaring must produce bit-identical
         // output to the general multiply with both operands equal, across
-        // every limb width the RSA/DH paths use, random odd moduli, random
+        // every limb width the RSA paths use, random odd moduli, random
         // residues, and the edge values 0, 1, n-1, and all-limbs-set
         // (reduced). Both routines require inputs < n.
         let mut rng: u64 = 0x5EED_CAFE_F00D_D00D;

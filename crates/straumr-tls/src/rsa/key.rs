@@ -113,12 +113,8 @@ impl Clone for BoxedRsaPrivateKey {
     }
 }
 
-// Manual impl instead of `#[derive(Debug)]`: the derive printed `d`, `p`,
-// `q`, `phi_n_minus_1`, the CRT parameters, and the blinding seed - a whole
-// private key leaked into any log line that formats the struct. Only the
-// public half is shown. (Kept as an impl rather than dropped entirely:
-// removing the trait bound would be a breaking change for downstream code
-// that formats key-bearing containers.)
+// Show only the public key. Derived Debug would expose the private exponent,
+// primes, CRT parameters and blinding seed.
 impl core::fmt::Debug for BoxedRsaPrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("BoxedRsaPrivateKey")

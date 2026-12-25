@@ -42,6 +42,10 @@ fn ctr_add<V: Lanes>(isa: V::Cpu, c: V, d: V) -> V {
 
 /// One group of `N` counter vectors: keystream from `c` (advanced past the
 /// group), XORed into the `N · L` blocks at `p`.
+///
+/// # Safety
+/// `1 <= N <= G`. Provide exclusive read/write access to `16 * N * V::L`
+/// bytes at `p` in one allocation.
 #[inline(always)]
 unsafe fn ctr_group<V: Lanes, S: Schedule, const N: usize>(
     isa: V::Cpu,
@@ -49,25 +53,26 @@ unsafe fn ctr_group<V: Lanes, S: Schedule, const N: usize>(
     c: &mut V,
     p: *mut u8,
 ) {
-    unsafe {
-        // A local array: kept in registers, not pinned to a stack slot.
-        let mut b = [V::zero(isa); G];
-        let b = &mut b;
-        for (j, x) in b[..N].iter_mut().enumerate() {
-            *x = if j == 0 {
-                *c
-            } else {
-                ctr_add::<V>(isa, *c, inc(isa, j * V::L))
-            };
+    // A local array: kept in registers, not pinned to a stack slot.
+    let mut b = [V::zero(isa); G];
+    let b = &mut b;
+    for (j, x) in b[..N].iter_mut().enumerate() {
+        *x = if j == 0 {
+            *c
+        } else {
+            ctr_add::<V>(isa, *c, inc(isa, j * V::L))
+        };
+    }
+    *c = ctr_add::<V>(isa, *c, inc(isa, N * V::L));
+    {
+        for x in &mut b[..N] {
+            *x = x.bswap(isa);
         }
-        *c = ctr_add::<V>(isa, *c, inc(isa, N * V::L));
-        {
-            for x in &mut b[..N] {
-                *x = x.bswap(isa);
-            }
-        }
-        encrypt_n::<V, S, N>(isa, b, k);
-        for (j, x) in b[..N].iter().enumerate() {
+    }
+    encrypt_n::<V, S, N>(isa, b, k);
+    for (j, x) in b[..N].iter().enumerate() {
+        // SAFETY: j is below the group size. This vector is exclusively writable and readable.
+        unsafe {
             let q = p.add(16 * V::L * j);
             V::load(q).xor(isa, *x).store(q);
         }
@@ -77,6 +82,9 @@ unsafe fn ctr_group<V: Lanes, S: Schedule, const N: usize>(
 /// CTR over the `n` whole blocks at `p` with `V` vectors, then the 128-bit
 /// form for what is left below one vector. `c` is the first counter in the
 /// register form. Returns the counter after the last block.
+///
+/// # Safety
+/// `p` must be exclusively readable and writable for `16 * n` bytes in one allocation.
 #[inline(always)]
 unsafe fn ctr_run<V: Lanes, S: Schedule>(
     isa: V::Cpu,
@@ -85,6 +93,8 @@ unsafe fn ctr_run<V: Lanes, S: Schedule>(
     mut p: *mut u8,
     mut n: usize,
 ) -> __m128i {
+    // SAFETY: Each group checks its block count against the remaining n before
+    // advancing by that many blocks. The scalar tail uses one block per lane.
     unsafe {
         let l = V::L;
         let mut next = c;
@@ -137,6 +147,10 @@ unsafe fn ctr_run<V: Lanes, S: Schedule>(
 /// of the `G` vectors at `hsrc` - the previous group's ciphertext when
 /// encrypting, this group's when decrypting - so the AES units and the
 /// carry-less multiplier work at the same time.
+///
+/// # Safety
+/// `hsrc` must be readable and `io` exclusively readable and writable for
+/// `16 * G * V::L` bytes each. They may coincide. All hash reads precede stores.
 #[inline(always)]
 #[allow(
     clippy::too_many_arguments,
@@ -152,44 +166,46 @@ unsafe fn gcm_group<V: Lanes, S: Schedule>(
     hsrc: *const u8,
     io: *mut u8,
 ) {
-    unsafe {
-        // A local array: kept in registers, not pinned to a stack slot.
-        let mut b = [V::zero(isa); G];
-        let b = &mut b;
-        let l = V::L;
-        for (j, x) in b.iter_mut().enumerate() {
-            *x = if j == 0 {
-                *c
-            } else {
-                ctr_add::<V>(isa, *c, inc(isa, j * l))
-            };
-        }
-        *c = ctr_add::<V>(isa, *c, inc(isa, G * l));
+    // A local array: kept in registers, not pinned to a stack slot.
+    let mut b = [V::zero(isa); G];
+    let b = &mut b;
+    let l = V::L;
+    for (j, x) in b.iter_mut().enumerate() {
+        *x = if j == 0 {
+            *c
+        } else {
+            ctr_add::<V>(isa, *c, inc(isa, j * l))
+        };
+    }
+    *c = ctr_add::<V>(isa, *c, inc(isa, G * l));
+    for x in b.iter_mut() {
+        *x = x.bswap(isa).xor(isa, k[0]);
+    }
+    let mut acc = Acc::<V>::new(isa);
+    // NR − 1 ≥ 9 middle rounds: one GHASH vector after each of the
+    // first G.
+    for (r, kr) in k.iter().enumerate().take(S::NR).skip(1) {
         for x in b.iter_mut() {
-            *x = x.bswap(isa).xor(isa, k[0]);
+            *x = x.enc(isa, *kr);
         }
-        let mut acc = Acc::<V>::new(isa);
-        // NR − 1 ≥ 9 middle rounds: one GHASH vector after each of the
-        // first G.
-        for (r, kr) in k.iter().enumerate().take(S::NR).skip(1) {
-            for x in b.iter_mut() {
-                *x = x.enc(isa, *kr);
+        if r <= G {
+            let j = r - 1;
+            // SAFETY: j is below the group size, so vector j fits in the supplied range.
+            let mut d = unsafe { load_data::<V>(isa, hsrc.add(16 * l * j)) };
+            if j == 0 {
+                d = d.xor(isa, V::lane0(isa, *a));
             }
-            if r <= G {
-                let j = r - 1;
-                let mut d = load_data::<V>(isa, hsrc.add(16 * l * j));
-                if j == 0 {
-                    d = d.xor(isa, V::lane0(isa, *a));
-                }
-                acc.mul(isa, d, hp[j], hk[j]);
-            }
-            round_fence();
+            acc.mul(isa, d, hp[j], hk[j]);
         }
-        for x in b.iter_mut() {
-            *x = x.enc_last(isa, k[S::NR]);
-        }
-        *a = acc.reduce(isa);
-        for (j, x) in b.iter().enumerate() {
+        round_fence();
+    }
+    for x in b.iter_mut() {
+        *x = x.enc_last(isa, k[S::NR]);
+    }
+    *a = acc.reduce(isa);
+    for (j, x) in b.iter().enumerate() {
+        // SAFETY: j is below the group size. This vector is exclusively writable and readable.
+        unsafe {
             let q = io.add(16 * l * j);
             V::load(q).xor(isa, *x).store(q);
         }

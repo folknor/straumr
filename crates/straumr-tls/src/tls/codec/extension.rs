@@ -253,7 +253,6 @@ pub(crate) fn parse_alpn(body: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
 
 /// `ec_point_formats` (RFC 4492 §5.1.2). Offers/answers `[uncompressed (0)]`,
 /// which is required by some TLS 1.2 peers when ECDHE is in use.
-// Used by the TLS 1.2 client/server in a follow-up commit.
 pub(crate) fn ec_point_formats() -> RawExtension {
     let mut body = Vec::new();
     with_len_u8(&mut body, |b| b.push(0)); // uncompressed
@@ -262,7 +261,6 @@ pub(crate) fn ec_point_formats() -> RawExtension {
 
 /// Parses an `ec_point_formats` extension body into the list of point-format
 /// bytes the peer supports.
-// Used by the TLS 1.2 client/server in a follow-up commit.
 pub(crate) fn parse_ec_point_formats(body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut c = ReadCursor::new(body);
     let list = c.vec_u8()?;
@@ -786,7 +784,7 @@ mod tests {
         }
     }
 
-    /// TLS-CORE-7(b) - `supported_versions` is exactly one length-prefixed
+    /// `supported_versions` is exactly one length-prefixed
     /// list; trailing bytes are a malformed extension, not padding.
     #[test]
     fn client_offers_tls13_rejects_trailing_bytes() {

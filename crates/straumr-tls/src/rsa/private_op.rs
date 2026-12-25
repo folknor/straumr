@@ -407,9 +407,7 @@ impl core::fmt::Debug for BoxedRsaCrt {
 
 /// Derives the CRT parameters from the prime factors, or `None` when the key
 /// has no (usable) primes. `qInv` is computed as `q^(p−2) mod p` through the
-/// constant-time Montgomery ladder rather than `inv_mod_boxed` (whose binary
-/// GCD is variable-time in its operands - fine for the one-time DER export,
-/// not for something derived on every key parse); likewise each multi-prime
+/// constant-time Montgomery ladder. Likewise, each multi-prime
 /// coefficient `tᵢ = (r₁ ⋯ rᵢ₋₁)^(rᵢ−2) mod rᵢ`. Degenerate primes (even,
 /// tiny, or equal) yield `None`; a key whose primes merely *lie* (wrong
 /// factors for `n`) still gets parameters, and the check in

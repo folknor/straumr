@@ -248,7 +248,7 @@ fn test_attack_http_bytes_after_upgrade_fail_1002() {
     ));
 }
 
-// T-12: frame flood. Work per poll is bounded by the buffered bytes (FR-53).
+// T-12: frame flood. Work per poll is bounded by the buffered bytes.
 
 #[test]
 fn test_attack_frame_flood_empty_continuations_delivered_once() {

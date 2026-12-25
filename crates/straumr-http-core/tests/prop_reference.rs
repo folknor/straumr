@@ -224,6 +224,31 @@ proptest! {
         let _ = agreed(&mutate(&seeds.concat(), &ops));
     }
 
+    #[test]
+    fn prop_target_host_and_value_agree_with_reference(
+        target in proptest::collection::vec(any::<u8>(), 0..32),
+        host in proptest::collection::vec(any::<u8>(), 0..32),
+        value in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        for (path, authority, field) in [
+            (target.as_slice(), &b"a"[..], &b"v"[..]),
+            (b"/", host.as_slice(), b"v"),
+            (b"/", b"a", value.as_slice()),
+        ] {
+            let wire = [
+                &b"GET /"[..],
+                path,
+                b" HTTP/1.1\r\nHost: ",
+                authority,
+                b"\r\nX: ",
+                field,
+                b"\r\n\r\n",
+            ]
+            .concat();
+            let _ = agreed(&wire);
+        }
+    }
+
     /// Every parser of a field section reads one the way the reference does.
     #[test]
     fn prop_field_sections_agree_everywhere(

@@ -131,15 +131,9 @@ fn payloads(name: &str) -> Result<Vec<usize>, Failure> {
             64 * 1024,
         ],
         _ => {
-            let size: usize = name.parse().map_err(|_| {
-                format!("--packet {name:?}: expected small, chunk, large, max, mix or a size")
-            })?;
-            if size > MAX_PAYLOAD {
-                return Err(format!(
-                    "--packet {size}: a DATA payload fits at most {MAX_PAYLOAD} bytes"
-                ));
-            }
-            vec![size]
+            return Err(format!(
+                "--packet {name:?}: expected small, chunk, large, max or mix"
+            ));
         }
     };
     Ok(sizes)

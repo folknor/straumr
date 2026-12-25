@@ -393,8 +393,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// construction. They are public by convention - an RSA prime's size is
     /// fixed by the key size, a Miller-Rabin candidate's by the generator -
     /// the same "widths are public" rule `BoxedUint::significant_limbs`
-    /// follows. This `const fn` cannot declassify its scan for the taint
-    /// harness, so it is for public moduli; the RSA primes' contexts are
+    /// follows. Use public moduli here. RSA prime contexts are
     /// built by the runtime-sized key.
     pub const fn new(modulus: Uint<LIMBS>) -> Self {
         let n = modulus.as_limbs();
@@ -426,9 +425,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// Montgomery kernel. (`mont_mul` rather than `mont_sqr` so this stays
     /// `const`.)
     const fn with_shape(modulus: Uint<LIMBS>, s: usize, bits: usize) -> Self {
-        // Oddness is asserted by the two constructors (`new` directly,
-        // `new_secret` on a declassified bit) so this shared body never
-        // branches on the modulus value.
+        // The constructor checks oddness before computing the inverse.
         let n_prime = inv_mod_2_64(modulus.as_limbs()[0]).wrapping_neg();
         let mut m = MontModulus {
             modulus,

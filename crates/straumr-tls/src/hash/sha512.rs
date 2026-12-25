@@ -309,8 +309,7 @@ pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8]) {
 
 /// x86_64 SHA-512: vectorised message schedule, BMI2 (`rorx`) scalar rounds.
 ///
-/// Blocks go two at a time (the layout of OpenSSL's
-/// `sha512_block_data_order_avx2`): each `__m256i` holds two consecutive
+/// Blocks go two at a time. Each `__m256i` holds two consecutive
 /// schedule words of the first block in its low 128-bit lane and the same two
 /// words of the second block in the high lane, so one vector step extends both
 /// schedules by two words (`σ1` needs `W[t-2]`, which is never one of the two
@@ -860,7 +859,7 @@ mod tests {
 
     /// One-shot and streamed digests of `data` through the dispatched path
     /// (whatever this CPU selects) must equal the portable reference, for all
-    /// four variants. Streaming uses odd chunk sizes so that blocks straddle
+    /// variants. Streaming uses odd chunk sizes so that blocks straddle
     /// `update` calls and the bulk path sees both even and odd block counts.
     fn check_all_variants(data: &[u8]) {
         fn streamed<D: Digest>(data: &[u8], chunks: &[usize]) -> alloc::vec::Vec<u8> {

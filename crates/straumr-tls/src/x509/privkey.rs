@@ -388,7 +388,7 @@ mod tests {
         ));
     }
 
-    /// OpenSSL 3.x interop (same fixtures as the EC PKCS#8 issue #24): load the
+    /// OpenSSL 3.x interop: load the
     /// plaintext and PBES2 (PBKDF2-SHA256/AES-256-CBC) P-256 keys through the
     /// generic entry point.
     #[test]

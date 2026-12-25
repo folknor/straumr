@@ -544,5 +544,5 @@ const TARGETS: &[Target] = &[
 
 fn main() -> std::io::Result<()> {
     let targets = [TARGETS, http1::TARGETS, pq::TARGETS, gzip::TARGETS].concat();
-    straumr_fuzz_engine::main_in(&targets, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+    straumr_fuzz_engine::main(&targets, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
 }

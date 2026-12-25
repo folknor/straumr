@@ -101,9 +101,8 @@ file directly.
 
 ## Timeouts and errors
 
-`SessionOptions` configures `connect_timeout` (default 30 s), `idle_timeout`
-(60 s), `shutdown_timeout` (60 s), `last_words_timeout` (2 s), transfer
-`chunk_size` / `window`, and an optional `Clock`. Each `SessionTimeout` must be
+See [`SessionOptions`](https://docs.rs/straumr-sftp/latest/straumr_sftp/struct.SessionOptions.html)
+for timeout, transfer, listing and clock defaults. Each `SessionTimeout` must be
 positive and at most one day. `set_deadline` bounds all subsequent work on a
 session.
 

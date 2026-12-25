@@ -63,7 +63,7 @@
 //! ```
 //!
 //! See [`OcspResponse`] for the read API and [`OcspResponseBuilder`] for the
-//! (test-side) builder used to generate fixtures.
+//! builder for a single certificate status.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -142,11 +142,7 @@ pub struct OcspSingleResponse {
     /// Hash of the certificate's `issuer` **`Name` TLV** - tag and length octets
     /// included (RFC 6960 §4.1.1).
     ///
-    /// The hash input is the complete DER `Name` element, which is what
-    /// OpenSSL and every deployed responder compute; an earlier version of
-    /// this comment claimed the tag and length were excluded, but the code
-    /// (see `OcspHash` / [`OcspResponse::find_response_for`]) has always
-    /// hashed the full TLV and is the correct side of that discrepancy.
+    /// Hash the complete DER `Name` element, including its tag and length.
     ///
     /// Note that no round-trip test can catch a "fix" in the other direction:
     /// this crate's own [`OcspResponseBuilder`] would simply hash the shorter
@@ -221,7 +217,7 @@ pub(crate) struct Embedded<'a> {
 struct BasicParts<'a> {
     /// Raw `tbsResponseData` TLV - what the signature covers.
     tbs: &'a [u8],
-    /// Outer signature algorithm OID arcs.
+    /// DER of the outer signature AlgorithmIdentifier, including parameters.
     sig_algid: &'a [u8],
     /// Signature bits (no unused-bits octet).
     signature: &'a [u8],
@@ -323,10 +319,15 @@ impl core::error::Error for OcspCheckError {
 /// responder validity.
 /// The nonce is optional. The maximum age has a default.
 ///
-/// ```ignore
-/// let opts = OcspCheckOptions::new(&policy, &now)
-///     .with_nonce(&request_nonce);
-/// let status = resp.check_for_cert_with_options(&leaf, &issuer, &opts)?;
+/// ```no_run
+/// use straumr_tls::signature_registry::SignaturePolicy;
+/// use straumr_tls::x509::{Certificate, OcspCheckOptions, OcspResponse, Time};
+///
+/// # fn check(resp: &OcspResponse, leaf: &Certificate, issuer: &Certificate,
+/// #          policy: &SignaturePolicy, now: &Time, nonce: &[u8]) {
+/// let opts = OcspCheckOptions::new(policy, now).with_nonce(nonce);
+/// let _status = resp.check_for_cert_with_options(leaf, issuer, &opts).unwrap();
+/// # }
 /// ```
 #[derive(Clone)]
 pub struct OcspCheckOptions<'a> {
@@ -1073,8 +1074,7 @@ fn ocsp_hash_algid(arcs: &[u64]) -> Vec<u8> {
 // -- Builder ------------------------------------------------------------------
 
 /// Builds a signed `OCSPResponse` carrying a single response for one
-/// `(issuer, leaf)` pair. Test-only - production responders are operated
-/// out-of-band by the CA and emit DER blobs we just relay.
+/// `(issuer, leaf)` pair. The response can be signed locally or with an external key.
 #[derive(Clone, Debug)]
 pub struct OcspResponseBuilder {
     id: CertId,
@@ -1668,7 +1668,7 @@ mod tests {
         resp.verify_signature_with(&signer.public_key()).unwrap();
     }
 
-    // Finding 2 (RFC 6960 §4.1.1): issuerNameHash must be the hash of the FULL
+    // RFC 6960 §4.1.1: issuerNameHash must be the hash of the FULL
     // DER `Name` TLV (tag + length + content), matching what OpenSSL / Let's
     // Encrypt emit - NOT the hash of just the SEQUENCE content. This pins the
     // emitted hash to the conformant value so a regression back to hashing the
@@ -1945,7 +1945,7 @@ mod tests {
         }
     }
 
-    // Finding 3: a delegated OCSP responder must be an end-entity, not a CA. A
+    // A delegated OCSP responder must be an end-entity, not a CA. A
     // cert with basicConstraints CA:TRUE that also carries id-kp-OCSPSigning
     // must be rejected as a delegated responder - a sub-CA must not double as a
     // status responder.
@@ -2101,7 +2101,7 @@ mod tests {
         );
     }
 
-    // F5: a delegated responder cert must be inside its own validity window at
+    // A delegated responder cert must be inside its own validity window at
     // `now`. An attacker holding the key of an expired-but-once-valid
     // OCSPSigning cert could otherwise mint a forged "good" status forever.
     #[test]
@@ -2454,7 +2454,7 @@ mod tests {
         }
     }
 
-    /// MEDIUM: RFC 6960 inherits the X.509 §4.2 rule that an unrecognized
+    /// RFC 6960 inherits the X.509 §4.2 rule that an unrecognized
     /// CRITICAL extension MUST cause rejection. `archive-cutoff` scopes a
     /// `good` to archived information about an already-expired certificate;
     /// dropping it launders a qualified assertion into an unqualified one.
@@ -2894,7 +2894,7 @@ mod tests {
         }
     }
 
-    // Revocation-path signature-downgrade gate (MEDIUM): the BasicOCSPResponse
+    // Revocation-path signature-downgrade gate: the BasicOCSPResponse
     // signature must be gated by the same SignaturePolicy the chain is. A
     // policy that does not permit the staple's signature algorithm must reject
     // the response even when the signature itself is cryptographically valid -

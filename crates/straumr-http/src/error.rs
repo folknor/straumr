@@ -111,8 +111,8 @@ pub enum LocalKind {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ErrorKind {
-    /// The request or the configuration cannot be used. The source says why, an
-    /// [`InvalidRequest`](crate::InvalidRequest), an
+    /// The request, configuration or connector-provided route cannot be used.
+    /// The source says why, an [`InvalidRequest`](crate::InvalidRequest), an
     /// [`InvalidSetting`](crate::InvalidSetting) or a
     /// [`ReservedHeader`](crate::ReservedHeader) for most.
     Invalid,

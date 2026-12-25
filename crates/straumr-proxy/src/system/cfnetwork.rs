@@ -189,47 +189,46 @@ unsafe fn text(value: Ref) -> Option<String> {
         .flatten()
 }
 
-/// The routes of an answer. None is an entry that cannot be used.
+/// Decode the usable prefix while the array is live.
 ///
 /// # Safety
 /// `list` is a live CFArray of proxy dictionaries.
-unsafe fn routes(list: Ref) -> Vec<Option<Route>> {
+unsafe fn routes(list: Ref) -> Result<Vec<Route>> {
     // SAFETY: values are borrowed from `list` and used while it lives. The
     // keys and types are constants of CFNetwork.
     unsafe {
-        (0..CFArrayGetCount(list))
-            .map(|i| {
-                let entry = CFArrayGetValueAtIndex(list, i);
-                let kind = CFDictionaryGetValue(entry, kCFProxyTypeKey);
-                let is = |other| !kind.is_null() && CFEqual(kind, other) != 0;
-                if is(kCFProxyTypeNone) {
-                    return Some(Route::Direct);
-                }
-                let word = if is(kCFProxyTypeHTTP) {
-                    "http"
-                } else if is(kCFProxyTypeHTTPS) {
-                    "https"
-                } else if is(kCFProxyTypeSOCKS) {
-                    "socks"
-                } else {
-                    return None;
-                };
-                let scheme = Scheme::from_vocabulary(word, Vocabulary::CfNetwork)?;
-                let mut port = 0i32;
-                let number = CFDictionaryGetValue(entry, kCFProxyPortNumberKey);
-                if !number.is_null()
-                    && CFNumberGetValue(number, SINT32, ptr::from_mut(&mut port).cast()) == 0
-                {
-                    return None;
-                }
-                let port = match u16::try_from(port).ok()? {
-                    0 => scheme.default_port(),
-                    port => port,
-                };
-                let host = text(CFDictionaryGetValue(entry, kCFProxyHostNameKey))?;
-                Proxy::new(scheme, &host, port).ok().map(Route::Proxy)
-            })
-            .collect()
+        let entries = (0..CFArrayGetCount(list)).map(|i| {
+            let entry = CFArrayGetValueAtIndex(list, i);
+            let kind = CFDictionaryGetValue(entry, kCFProxyTypeKey);
+            let is = |other| !kind.is_null() && CFEqual(kind, other) != 0;
+            if is(kCFProxyTypeNone) {
+                return Some(Route::Direct);
+            }
+            let word = if is(kCFProxyTypeHTTP) {
+                "http"
+            } else if is(kCFProxyTypeHTTPS) {
+                "https"
+            } else if is(kCFProxyTypeSOCKS) {
+                "socks"
+            } else {
+                return None;
+            };
+            let scheme = Scheme::from_vocabulary(word, Vocabulary::CfNetwork)?;
+            let mut port = 0i32;
+            let number = CFDictionaryGetValue(entry, kCFProxyPortNumberKey);
+            if !number.is_null()
+                && CFNumberGetValue(number, SINT32, ptr::from_mut(&mut port).cast()) == 0
+            {
+                return None;
+            }
+            let port = match u16::try_from(port).ok()? {
+                0 => scheme.default_port(),
+                port => port,
+            };
+            let host = text(CFDictionaryGetValue(entry, kCFProxyHostNameKey))?;
+            Proxy::new(scheme, &host, port).ok().map(Route::Proxy)
+        });
+        crate::pac::collect(entries)
     }
 }
 
@@ -432,15 +431,15 @@ static EVALUATIONS: async_lock::Semaphore =
 /// this happens on a thread that may be left behind. As a thread of its own it has
 /// no other run loop sources either.
 fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> Result<Outcome> {
-    let failed = |why| Error::NativePac(why);
-    let (source, asked, until) = (source.clone(), target.native_pac_url(), budget.clone());
+    let (script_source, asked, until) = (source.clone(), target.native_pac_url(), budget.clone());
     let asked = aside(budget, &EVALUATIONS, move |_slot| {
+        let failed = |why| script_source.native_failure(why);
         let location = |location: &str| {
             url(location)
                 .map(|url| (CFNetworkExecuteProxyAutoConfigurationURL as Execute, url))
                 .ok_or(failed(NativePacFailure::ScriptLocation))
         };
-        let (execute, script) = match &source {
+        let (execute, script) = match &script_source {
             Source::Detect => location(&native_pac::discovered(&settings()?)?)?,
             Source::Location(script) => location(script)?,
             Source::Text(script) => (
@@ -457,6 +456,7 @@ fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> R
         // SAFETY: each function is paired above with a script of its kind.
         Ok(unsafe { run(execute, &script, &target, &until) })
     });
+    let failed = |why| source.native_failure(why);
     match asked {
         Ok(outcome) => outcome,
         Err(Unanswered::Capacity) => Err(failed(NativePacFailure::CfNetworkCapacity)),
@@ -582,7 +582,10 @@ mod tests {
         let (said, answer) = ask(&location(&server), "http://a.example/", LONG);
         let told = matches!(
             answer,
-            Err(Error::NativePac(NativePacFailure::CfNetwork { .. }) | Error::Script(_))
+            Err(Error::PacLookup {
+                cause: crate::PacFailureCause::Native(NativePacFailure::CfNetwork { .. }),
+                ..
+            } | Error::Script(_))
         );
         assert!(told, "{said}");
     }
@@ -652,7 +655,10 @@ mod tests {
         assert!(
             matches!(
                 answer,
-                Err(Error::NativePac(NativePacFailure::CfNetworkWait))
+                Err(Error::PacLookup {
+                    cause: crate::PacFailureCause::Native(NativePacFailure::CfNetworkWait),
+                    ..
+                })
             ),
             "{said}"
         );
@@ -686,7 +692,10 @@ mod tests {
         assert!(
             matches!(
                 answer,
-                Err(Error::NativePac(NativePacFailure::CfNetworkWait))
+                Err(Error::PacLookup {
+                    cause: crate::PacFailureCause::Native(NativePacFailure::CfNetworkWait),
+                    ..
+                })
             ),
             "{said}"
         );
@@ -760,10 +769,10 @@ mod tests {
         };
         // SAFETY: the list is a live array of proxy dictionaries.
         let routes = unsafe { routes(list.0) };
-        let way = match routes.as_slice() {
-            [Some(Route::Direct)] => "direct",
+        let way = match routes.as_deref() {
+            Ok([Route::Direct]) => "direct",
             // What follows is for when the proxy cannot be reached.
-            [Some(first), ..] if first == proxy => "proxy",
+            Ok([first, ..]) if first == proxy => "proxy",
             _ => "unclear",
         };
         (way, format!("{routes:?} from {}", description(&list)))

@@ -9,7 +9,7 @@ use crate::{
 use straumr_http::{
     ClientLimits, Connect, ConnectStage, ConnectUntil, Connector, Cutoff, Deadline, Dispatch,
     Error as HttpError, ErrorKind, ForwardExchange, ForwardProxy, LocalKind, PreparedForward,
-    Protocol, TlsPeer, Transport,
+    TlsPeer, Transport, TransportRoute,
 };
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
@@ -97,10 +97,9 @@ impl HttpConnector {
         if let Some(login) = forward {
             return Ok(Transport {
                 io: Box::new(login.watch(tunnel)),
-                protocol: Protocol::Http1,
                 tls_peer,
                 origin_handshake: None,
-                forward: Some(Box::new(Ready {
+                route: TransportRoute::Forward(Box::new(Ready {
                     login,
                     call: Call {
                         routes: self.routes.clone(),
@@ -293,7 +292,6 @@ fn http_kind(error: &Error) -> ErrorKind {
         | Error::SystemRead(_)
         | Error::WinHttpSettings(_)
         | Error::Script(_)
-        | Error::NativePac(_)
         | Error::PacLookup { .. }
         | Error::MissingEngine => ErrorKind::Proxy,
     }

@@ -6,7 +6,7 @@ use std::{fmt, io};
 use crate::RemotePath;
 use crate::change::{DroppedChanges, Mutation};
 use crate::proto::{Extension, StatusCode};
-use crate::text::{ForeignText, Line};
+use crate::text::{ForeignText, WholeLine};
 
 /// A request to the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -321,8 +321,11 @@ pub enum Limit {
         /// Maximum entries, excluding dot entries.
         limit: usize,
     },
-    /// Fixed memory budget for directory listings.
-    ListingBytes,
+    /// Byte budget for directory listings.
+    ListingBytes {
+        /// Maximum accounted bytes.
+        limit: usize,
+    },
     /// Ordinary request slots.
     Outstanding,
     /// Abandoned handle close reserve.
@@ -340,7 +343,9 @@ impl fmt::Display for Limit {
             Self::MaxEntries { limit } => {
                 write!(f, "too many entries in a directory (limit {limit})")
             }
-            Self::ListingBytes => f.write_str("directory listing exceeds its byte budget"),
+            Self::ListingBytes { limit } => {
+                write!(f, "directory listing exceeds {limit} bytes")
+            }
             Self::Outstanding => f.write_str("too many outstanding requests"),
             Self::Cleanup => f.write_str("too many handles to clean up"),
             Self::RequestTooLong => f.write_str("the request is too long"),
@@ -1055,7 +1060,7 @@ impl fmt::Display for Error {
             Error::LocalFile {
                 path, operation, ..
             } => {
-                let path = Line(path.as_os_str().as_encoded_bytes());
+                let path = WholeLine(path.as_os_str().as_encoded_bytes());
                 write!(f, "{operation} {path} failed")
             }
             Error::CommitUnknown { temporary, .. } => write!(

@@ -258,17 +258,17 @@ end)
 
 -- mlkem
 
-test("mlkem passes op, parameter set and count", function()
+test("mlkem passes op and count", function()
     local r = run {
         bench = "mlkem", params = { "--op", "decapsulate", "--count", "1000" },
         calls = { { stderr = with_phases({
-            "op=decapsulate", "param_set=ml-kem-768", "kernel_keccak_x4=scalar", "count=1000", "fold=17",
+            "op=decapsulate", "kernel_keccak_x4=scalar", "count=1000", "fold=17",
         }) } },
     }
     assert(r.outcome == "completed", r.reason)
     local f = flags(r.calls[1].argv)
     assert(r.calls[1].argv[1] == "mlkem", r.calls[1].argv[1])
-    assert(f.op == "decapsulate" and f["param-set"] == "ml-kem-768" and f.count == "1000", "wrong argv")
+    assert(f.op == "decapsulate" and f["param-set"] == nil and f.count == "1000", "wrong argv")
     assert(r.record.child.kernel_keccak_x4 == "scalar", tostring(r.record.child.kernel_keccak_x4))
 end)
 
@@ -276,7 +276,7 @@ test("mlkem fails a child that ran another count", function()
     local r = run {
         bench = "mlkem", params = { "--count", "1000" },
         calls = { { stderr = with_phases({
-            "op=keygen", "param_set=ml-kem-768", "kernel_keccak_x4=scalar", "count=999", "fold=0",
+            "op=keygen", "kernel_keccak_x4=scalar", "count=999", "fold=0",
         }) } },
     }
     assert(r.outcome == "failed", r.outcome)
@@ -297,6 +297,7 @@ test("ct-eq passes length, equality and count", function()
     }
     assert(r.outcome == "completed", r.reason)
     local f = flags(r.calls[1].argv)
+    assert((r.calls[1].env or {}).STRAUMR_TEST_CPU == nil, "unexpected mask")
     assert(r.calls[1].argv[1] == "ct-eq", r.calls[1].argv[1])
     assert(f.len == "47" and f.equal == "no" and f.count == "1000", "wrong argv")
     assert(r.record.child.matched == 0, tostring(r.record.child.matched))

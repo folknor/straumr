@@ -224,6 +224,11 @@ pub(crate) enum Scan {
     Done(usize),
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SEARCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Finds the end of the CRLF-terminated line starting at `line_start`: the
 /// index of its CR. `budget` bounds the line length including CRLF, and
 /// nothing past it is looked at. The search resumes at `*scan`, which moves
@@ -239,6 +244,8 @@ pub(crate) fn find_line(
     let limit = line_start.saturating_add(budget);
     let from = (*scan).max(line_start);
     let hay = msg.get(from..msg.len().min(limit)).unwrap_or(&[]);
+    #[cfg(test)]
+    SEARCH_BYTES.with(|count| count.set(count.get() + hay.len()));
     match find_byte(b'\n', hay) {
         Some(i) => {
             let lf = from + i;
@@ -1158,16 +1165,21 @@ mod tests {
 
     #[test]
     fn test_scanner_resumes_without_rescanning() {
-        let msg = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        let mut msg = b"GET / HTTP/1.1\r\nHost: ".to_vec();
+        msg.extend_from_slice(&[b'a'; 4096]);
+        msg.extend_from_slice(b"\r\n\r\n");
         let mut s = HeadScanner::new();
+        SEARCH_BYTES.with(|count| count.set(0));
         for end in 1..msg.len() {
             assert!(matches!(
                 s.advance(&msg[..end], &Limits::new(), HeadKind::Bounded, true),
                 Ok(Scan::Partial)
             ));
+            // Only the newly arrived byte can enter the LF search.
+            SEARCH_BYTES.with(|count| assert_eq!(count.get(), end));
         }
         assert!(matches!(
-            s.advance(msg, &Limits::new(), HeadKind::Bounded, true),
+            s.advance(&msg, &Limits::new(), HeadKind::Bounded, true),
             Ok(Scan::Done(n)) if n == msg.len()
         ));
         assert_eq!(s.fields.len(), 1);

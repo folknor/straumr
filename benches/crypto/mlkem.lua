@@ -21,11 +21,10 @@ local result = require("result")
 function bench(params)
     local r = binary_with(result.options(params.mask), "mlkem", {
         op = params.op,
-        ["param-set"] = params["param-set"],
         count = params.count,
     }):ok()
     local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "op", "param_set", "count", "fold",
+        "setup_ms", "window_ms", "teardown_ms", "op", "count", "fold",
         "kernel_keccak_x4",
     })
     if child.op ~= params.op then

@@ -2,7 +2,7 @@
 //! themselves, so that it is tested on every host.
 use super::macos::Settings;
 use crate::{
-    Error, NativeErrorDomain, NativePacFailure, Result, Route,
+    NativeErrorDomain, NativePacFailure, Result, Route,
     pac::{Pac, Source},
 };
 
@@ -19,7 +19,8 @@ pub(super) fn discovered(settings: &Settings) -> Result<String> {
     let on = settings.on("ProxyAutoDiscoveryEnable") && settings.on("ProxyAutoConfigEnable");
     match settings.text("ProxyAutoConfigURLString") {
         Some(location) if on => {
-            let location = location.ok_or(Error::NativePac(NativePacFailure::ScriptLocation))?;
+            let location =
+                location.ok_or(Source::Detect.native_failure(NativePacFailure::ScriptLocation))?;
             let location = location.trim();
             Ok(if location.is_empty() {
                 WELL_KNOWN.into()
@@ -34,8 +35,8 @@ pub(super) fn discovered(settings: &Settings) -> Result<String> {
 /// How one evaluation ended.
 #[derive(Debug)]
 pub(super) enum Outcome {
-    /// What the script answered. None is an entry that cannot be used.
-    Answered(Vec<Option<Route>>),
+    /// The bounded answer decoded while the native array was live.
+    Answered(Result<Vec<Route>>),
     Failed {
         domain: String,
         code: isize,
@@ -53,7 +54,7 @@ pub(super) enum Outcome {
 /// for a script that cannot be loaded and for one that cannot be run.
 pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
     let failure = match outcome {
-        Outcome::Answered(routes) => return crate::pac::collect(routes).map(Pac::Routes),
+        Outcome::Answered(routes) => return routes.map(Pac::Routes),
         Outcome::Failed { domain, code } => {
             let domain = match domain.as_str() {
                 "NSURLErrorDomain" => NativeErrorDomain::Url,
@@ -68,7 +69,7 @@ pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
         Outcome::Silent => NativePacFailure::NoCfNetworkAnswer,
         Outcome::Expired => NativePacFailure::CfNetworkWait,
     };
-    Err(Error::NativePac(failure))
+    Err(source.native_failure(failure))
 }
 
 fn unreachable(domain: NativeErrorDomain, code: isize) -> bool {
@@ -95,7 +96,7 @@ mod tests {
         tests::{of, text},
     };
     use super::*;
-    use crate::ScriptFailure;
+    use crate::{Error, PacFailureCause, ScriptFailure};
 
     fn named() -> Source {
         Source::Location("http://w/p".into())
@@ -128,7 +129,10 @@ mod tests {
         }
         assert!(matches!(
             ask(true, true, Some(Value::Other)),
-            Err(Error::NativePac(NativePacFailure::ScriptLocation))
+            Err(Error::PacLookup {
+                cause: PacFailureCause::Native(NativePacFailure::ScriptLocation),
+                ..
+            })
         ));
         assert_eq!(discovered(&Settings::default()).unwrap(), WELL_KNOWN);
     }
@@ -172,7 +176,11 @@ mod tests {
                 };
                 match judge(failed, &source) {
                     Ok(Pac::Unreachable) => assert!(expected, "{source:?} {domain} {code}"),
-                    Err(Error::NativePac(NativePacFailure::CfNetwork { code: told, .. })) => {
+                    Err(Error::PacLookup {
+                        cause:
+                            PacFailureCause::Native(NativePacFailure::CfNetwork { code: told, .. }),
+                        ..
+                    }) => {
                         assert!(!expected, "{source:?} {domain} {code}");
                         assert_eq!(told, code);
                     }
@@ -182,11 +190,17 @@ mod tests {
         }
         assert!(matches!(
             judge(Outcome::Silent, &named()),
-            Err(Error::NativePac(NativePacFailure::NoCfNetworkAnswer))
+            Err(Error::PacLookup {
+                cause: PacFailureCause::Native(NativePacFailure::NoCfNetworkAnswer),
+                ..
+            })
         ));
         assert!(matches!(
             judge(Outcome::Expired, &named()),
-            Err(Error::NativePac(NativePacFailure::CfNetworkWait))
+            Err(Error::PacLookup {
+                cause: PacFailureCause::Native(NativePacFailure::CfNetworkWait),
+                ..
+            })
         ));
     }
 
@@ -194,12 +208,12 @@ mod tests {
     fn an_answer_without_a_usable_route_is_an_error() {
         for routes in [vec![], vec![None], vec![None, Some(Route::Direct)]] {
             assert!(matches!(
-                judge(Outcome::Answered(routes), &named()),
+                judge(Outcome::Answered(crate::pac::collect(routes)), &named()),
                 Err(Error::Script(ScriptFailure::UnusableAnswer))
             ));
         }
         assert!(matches!(
-            judge(Outcome::Answered(vec![Some(Route::Direct), None]), &named()),
+            judge(Outcome::Answered(crate::pac::collect([Some(Route::Direct), None])), &named()),
             Ok(Pac::Routes(routes)) if routes == [Route::Direct]
         ));
     }

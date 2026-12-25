@@ -516,7 +516,6 @@ fn seed(base: u8, i: u64) -> [u8; 32] {
 
 fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let op = args.choice("op", &["keygen", "encapsulate", "decapsulate"])?;
-    let param_set = args.choice("param-set", &["ml-kem-768"])?;
     let count = args.u64("count")?;
     if count == 0 {
         return Err("--count must be positive".to_owned());
@@ -530,7 +529,6 @@ fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err("decapsulation did not recover the shared secret".to_owned());
     }
     report.put("op", op.as_str());
-    report.put("param_set", param_set.as_str());
     put_kernels(report);
 
     let mut fold = 0u8;
@@ -593,7 +591,6 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     report.put("len", len_arg);
     report.put("equal", if equal { "yes" } else { "no" });
-    put_kernels(report);
 
     let mut matched = 0u64;
     let mut p = 0;

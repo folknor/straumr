@@ -5,6 +5,43 @@ use std::{fmt, io, sync::Arc};
 
 use crate::{close::CloseCode, message::MessageKind};
 
+/// Failure to fill a nonce or masking batch. A custom source can return
+/// [`Self::Unavailable`] or preserve a provider failure with [`Self::Provider`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntropyError {
+    /// The source supplied no further information.
+    Unavailable,
+    /// The random provider reported an error.
+    Provider(getrandom::Error),
+}
+
+impl core::hash::Hash for EntropyError {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::hash::Hash::hash(&core::mem::discriminant(self), state);
+        if let Self::Provider(error) = self {
+            core::hash::Hash::hash(&error.raw_os_error(), state);
+        }
+    }
+}
+
+impl fmt::Display for EntropyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("entropy source unavailable"),
+            Self::Provider(_) => f.write_str("random provider failed"),
+        }
+    }
+}
+
+impl core::error::Error for EntropyError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Provider(error) => Some(error),
+            Self::Unavailable => None,
+        }
+    }
+}
+
 /// Why a WebSocket operation was refused without changing the connection.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -39,7 +76,9 @@ pub enum CallRefusal {
 impl fmt::Display for CallRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ControlTooLong => f.write_str("control frame payload over 125 bytes"),
+            Self::ControlTooLong => {
+                f.write_str("cannot send a control frame payload over 125 bytes")
+            }
             Self::CloseCodeNotSendable => {
                 f.write_str("close code may not be sent by this endpoint")
             }
@@ -96,8 +135,7 @@ pub enum WsError {
     /// A control frame (close, ping, pong) without FIN. Close code 1002.
     FragmentedControl,
     /// A received control frame with a payload over 125 bytes. Close code
-    /// 1002. (The frame codec, [`FrameHeader::encode`](crate::frame::FrameHeader::encode),
-    /// also reports it for a header it refuses to write.)
+    /// 1002. Encoding an oversized control returns [`CallRefusal::ControlTooLong`].
     ControlTooLong,
     /// A payload length not in its shortest encoding, or a 64-bit length
     /// with the most significant bit set. Close code 1002.
@@ -132,13 +170,13 @@ pub enum WsError {
     UnexpectedEof,
     /// A call was refused without changing the connection.
     Refused(CallRefusal),
-    /// The client's random source failed during setup or a send. The
+    /// The random source failed during opening, setup or a send. The
     /// operation queued nothing.
-    RandomUnavailable,
+    RandomUnavailable(EntropyError),
     /// A mandatory reply could not be masked. The connection failed
     /// without a Close frame (abnormal closure, 1006). Flush what was
     /// queued before, then close the transport.
-    ReplyMaskUnavailable,
+    ReplyMaskUnavailable(EntropyError),
     /// Refused: the send would take the pending output over
     /// [`Limits::max_output`](crate::Limits::max_output). Nothing was
     /// queued. Write the output and retry once
@@ -198,12 +236,12 @@ impl WsError {
             | Self::InvalidCloseCode => Some(CloseCode::PROTOCOL_ERROR),
             Self::InvalidUtf8 => Some(CloseCode::INVALID_PAYLOAD),
             Self::FrameTooLarge | Self::MessageTooLarge => Some(CloseCode::MESSAGE_TOO_BIG),
-            Self::UnexpectedEof | Self::ReplyMaskUnavailable => Some(CloseCode::ABNORMAL),
+            Self::UnexpectedEof | Self::ReplyMaskUnavailable(_) => Some(CloseCode::ABNORMAL),
             Self::IdleTimeout => Some(CloseCode::GOING_AWAY),
             Self::CloseTimeout => Some(CloseCode::ABNORMAL),
             Self::MessageTimeout => Some(CloseCode::POLICY_VIOLATION),
             Self::AllocationFailed => Some(CloseCode::INTERNAL_ERROR),
-            Self::Refused(_) | Self::RandomUnavailable | Self::OutputFull => None,
+            Self::Refused(_) | Self::RandomUnavailable(_) | Self::OutputFull => None,
         }
     }
 }
@@ -214,7 +252,7 @@ impl fmt::Display for WsError {
             Self::ReservedBits => "reserved bits set, and no extension was negotiated",
             Self::ReservedOpcode => "reserved opcode",
             Self::FragmentedControl => "fragmented control frame",
-            Self::ControlTooLong => "control frame payload over 125 bytes",
+            Self::ControlTooLong => "received a control frame payload over 125 bytes",
             Self::InvalidLength => "payload length not minimally encoded or over 2^63",
             Self::UnmaskedFrame => "unmasked frame from a client",
             Self::MaskedFrame => "masked frame from a server",
@@ -227,8 +265,10 @@ impl fmt::Display for WsError {
             Self::InvalidCloseCode => "close status code not allowed on the wire",
             Self::UnexpectedEof => "transport closed without a closing handshake",
             Self::Refused(reason) => return fmt::Display::fmt(reason, f),
-            Self::RandomUnavailable => "could not obtain masking keys",
-            Self::ReplyMaskUnavailable => "could not mask a mandatory reply",
+            Self::RandomUnavailable(_) => {
+                "could not obtain random bytes for a nonce or masking key"
+            }
+            Self::ReplyMaskUnavailable(_) => "could not mask a mandatory reply",
             Self::OutputFull => "the send would exceed the output budget",
             Self::IdleTimeout => "no input within the idle timeout",
             Self::CloseTimeout => "the connection did not finish closing within the close timeout",
@@ -239,7 +279,14 @@ impl fmt::Display for WsError {
     }
 }
 
-impl core::error::Error for WsError {}
+impl core::error::Error for WsError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::RandomUnavailable(error) | Self::ReplyMaskUnavailable(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Why an opening handshake was refused.
 ///
@@ -264,12 +311,10 @@ impl core::error::Error for WsError {}
 pub enum RequestRefusal {
     /// The request method is not `GET`.
     NotGet,
-    /// The head is not strict HTTP/1.1: a bad request line (only
-    /// `HTTP/1.1` is accepted), a bare CR or LF, a malformed field line, a
-    /// `Sec-WebSocket-Extensions` offer that is empty or not well formed, or
-    /// (from [`from_request`](crate::ServerHandshake::from_request)) a
-    /// target outside the accepted origin-form grammar.
+    /// The HTTP version, target form or extension offer violates opening rules.
     MalformedHead,
+    /// HTTP parsing failed before the WebSocket rules could be checked.
+    HttpHead(straumr_http_core::PeerError),
     /// The raw head, retained text or reconstructed fields exceeded the
     /// opening budget. Answered with 431.
     HeadTooLarge,
@@ -310,7 +355,10 @@ impl fmt::Display for RequestRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotGet => f.write_str("the opening handshake must be a GET request"),
-            Self::MalformedHead => f.write_str("the HTTP head is not well-formed HTTP/1.1"),
+            Self::HttpHead(error) => f.write_str(error.message()),
+            Self::MalformedHead => {
+                f.write_str("the HTTP version, target form or extension offer is not acceptable")
+            }
             Self::HeadTooLarge => f.write_str("the HTTP head exceeds the opening byte budget"),
             Self::InvalidHost => f.write_str("missing, repeated, or invalid Host"),
             Self::InvalidOrigin => f.write_str("repeated or invalid Origin"),
@@ -341,6 +389,8 @@ impl fmt::Display for RequestRefusal {
     }
 }
 
+/// `HttpHead` prints the rule itself, so it is no source as well: whoever prints
+/// the whole chain would read it twice.
 impl core::error::Error for RequestRefusal {}
 
 impl RequestRefusal {
@@ -359,9 +409,13 @@ impl RequestRefusal {
     pub const fn status(&self) -> straumr_http_core::RefusalStatus {
         match self {
             Self::UnsupportedVersion => straumr_http_core::RefusalStatus::UPGRADE_REQUIRED,
+            Self::HttpHead(error) if crate::head::exceeds_budget(*error) => {
+                straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE
+            }
             Self::HeadTooLarge => straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE,
             Self::OriginRefused | Self::HostRefused => straumr_http_core::RefusalStatus::FORBIDDEN,
             Self::NotGet
+            | Self::HttpHead(_)
             | Self::MalformedHead
             | Self::InvalidHost
             | Self::InvalidOrigin
@@ -406,8 +460,10 @@ impl RequestRefusal {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResponseRejected {
-    /// Malformed HTTP/1.1 response head.
+    /// The response version is not exactly HTTP/1.1.
     MalformedHead,
+    /// HTTP parsing failed before the WebSocket rules could be checked.
+    HttpHead(straumr_http_core::PeerError),
     /// Response heads exceeded the opening byte budget.
     HeadTooLarge,
     /// The combined `Upgrade` value is not exactly `websocket` (ignoring case).
@@ -429,7 +485,8 @@ pub enum ResponseRejected {
 impl fmt::Display for ResponseRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MalformedHead => f.write_str("the HTTP head is not well-formed HTTP/1.1"),
+            Self::HttpHead(error) => f.write_str(error.message()),
+            Self::MalformedHead => f.write_str("the response is not HTTP/1.1"),
             Self::HeadTooLarge => f.write_str("the HTTP head exceeds the opening byte budget"),
             Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
             Self::MissingConnectionUpgrade => f.write_str("missing `Connection: upgrade`"),
@@ -445,6 +502,7 @@ impl fmt::Display for ResponseRejected {
     }
 }
 
+/// As for [`RequestRefusal`], the rule in `HttpHead` is the message, not a source.
 impl core::error::Error for ResponseRejected {}
 
 /// Invalid handshake options or response writer arguments.
@@ -489,15 +547,47 @@ impl core::error::Error for ConfigError {}
 pub enum UrlError {
     /// URL scheme must be ws or wss.
     InvalidScheme,
-    /// The WebSocket URL contains an invalid authority or request target.
-    InvalidUrl,
+    /// Expected `://` after the WebSocket scheme.
+    MissingSeparator,
+    /// Invalid characters in the WebSocket scheme.
+    MalformedScheme,
+    /// Percent-encode spaces, controls and non-ASCII bytes.
+    NonVisible,
+    /// WebSocket URLs cannot contain a fragment.
+    Fragment,
+    /// Send credentials in a request header instead of URL userinfo.
+    UserInfo,
+    /// WebSocket URL requires a host.
+    MissingHost,
+    /// Invalid host or IP literal.
+    InvalidAuthority,
+    /// A nonempty port must be decimal and fit in 16 bits.
+    InvalidPort,
+    /// Invalid WebSocket path or query.
+    InvalidTarget,
+    /// Expected two hexadecimal digits after %.
+    InvalidEscape,
+    /// Could not construct the HTTP connector URL.
+    Connector,
 }
 
 impl fmt::Display for UrlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidScheme => f.write_str("URL scheme must be ws or wss"),
-            Self::InvalidUrl => f.write_str("invalid WebSocket URL"),
+            Self::MissingSeparator => f.write_str("expected :// after the WebSocket scheme"),
+            Self::MalformedScheme => f.write_str("invalid characters in the WebSocket scheme"),
+            Self::NonVisible => f.write_str("percent-encode spaces, controls and non-ASCII bytes"),
+            Self::Fragment => f.write_str("WebSocket URLs cannot contain a fragment"),
+            Self::UserInfo => {
+                f.write_str("send credentials in a request header instead of URL userinfo")
+            }
+            Self::MissingHost => f.write_str("WebSocket URL requires a host"),
+            Self::InvalidAuthority => f.write_str("invalid WebSocket host or IP literal"),
+            Self::InvalidPort => f.write_str("expected a decimal port from 0 to 65535"),
+            Self::InvalidTarget => f.write_str("invalid WebSocket path or query"),
+            Self::InvalidEscape => f.write_str("expected two hexadecimal digits after %"),
+            Self::Connector => f.write_str("could not construct the HTTP connector URL"),
         }
     }
 }

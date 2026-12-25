@@ -267,13 +267,9 @@ pub type Target = (
     &'static [u8],
 );
 
+/// Runs from the package root supplied by the caller for corpus and artifact paths.
 /// `BINARY TARGET SECONDS [SEED]`, or `BINARY replay TARGET FILE`.
-pub fn main(targets: &[Target]) -> std::io::Result<()> {
-    main_in(targets, Path::new("."))
-}
-
-/// Runs the CLI with corpus and artifact paths anchored at `root`.
-pub fn main_in(targets: &[Target], root: &Path) -> std::io::Result<()> {
+pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
     use std::io;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();

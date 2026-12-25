@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use super::{OutBody, body_debug};
+use super::OutBody;
 use crate::{
     BodyFraming, HeaderValues, ListElements, Method, RequestHead, UsageError,
     fields::{check_request_field, check_upgrade_protocol},
@@ -418,7 +418,7 @@ impl Request {
     ///
     /// `protocol` is a token or a `name/version` product token; anything
     /// else is refused with [`UsageError::InvalidHeaderValue`]. `h2c` is
-    /// refused with [`UsageError::UpgradeNotOffered`]: RFC 9113 section 3.1
+    /// refused with [`UsageError::DeprecatedProtocol`]: RFC 9113 section 3.1
     /// deprecates the HTTP/2 upgrade.
     ///
     /// # Examples
@@ -432,7 +432,7 @@ impl Request {
     /// let h2c = Request::get("/").header("host", "a").upgrade("h2c");
     /// assert_eq!(
     ///     ClientConn::new().send_request(&h2c, &mut Vec::new()),
-    ///     Err(UsageError::UpgradeNotOffered)
+    ///     Err(UsageError::DeprecatedProtocol)
     /// );
     /// ```
     #[must_use]
@@ -527,7 +527,7 @@ impl fmt::Debug for Request {
             .field("method", &self.method)
             .field("target", &Hidden(self.target.as_bytes()))
             .field("fields", &self.fields)
-            .field("body", &body_debug(&self.body))
+            .field("body", &self.body)
             .field("error", &self.error)
             .finish()
     }
@@ -581,7 +581,7 @@ mod tests {
     fn test_upgrade_refuses_h2c_and_takes_product_tokens() {
         assert_eq!(
             Request::get("/").upgrade("h2c").error(),
-            Some(UsageError::UpgradeNotOffered)
+            Some(UsageError::DeprecatedProtocol)
         );
         assert!(Request::get("/").upgrade("websocket/13").upgrade);
     }

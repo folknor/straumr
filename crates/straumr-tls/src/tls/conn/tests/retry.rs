@@ -506,7 +506,7 @@ fn hello_retry_request_immutability_violation() {
     assert!(matches!(err, crate::tls::Error::IllegalParameter));
 }
 
-/// TLS-CORE-7(c) - RFC 8446 §4.1.4: a HelloRetryRequest MUST NOT select
+/// RFC 8446 §4.1.4: a HelloRetryRequest MUST NOT select
 /// a group the ClientHello already carried a `key_share` for; the client
 /// MUST abort with `illegal_parameter` instead of re-sending a share the
 /// server already had.

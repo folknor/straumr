@@ -110,7 +110,7 @@ impl<E> HeadReader<E> {
 // a separate allowance for field names, separators and unretained fields.
 pub(crate) const MAX_PARTS: usize = 2 * MAX_HEAD;
 
-fn exceeds_budget(error: PeerError) -> bool {
+pub(crate) const fn exceeds_budget(error: PeerError) -> bool {
     matches!(
         error,
         PeerError::HeadersTooLarge
@@ -130,16 +130,20 @@ pub(crate) fn request_error(error: PeerError) -> RequestRefusal {
         | PeerError::UnsupportedTransferEncoding
         | PeerError::TransferEncodingInHttp10
         | PeerError::BodyTooLarge => RequestRefusal::UnexpectedBody,
-        e if exceeds_budget(e) => RequestRefusal::HeadTooLarge,
-        _ => RequestRefusal::MalformedHead,
+        // The limits of one line are that of the whole head here.
+        PeerError::HeadersTooLarge | PeerError::StartLineTooLong | PeerError::FieldLineTooLong => {
+            RequestRefusal::HeadTooLarge
+        }
+        _ => RequestRefusal::HttpHead(error),
     }
 }
 
 pub(crate) fn response_error(error: PeerError) -> ResponseRejected {
-    if exceeds_budget(error) {
-        ResponseRejected::HeadTooLarge
-    } else {
-        ResponseRejected::MalformedHead
+    match error {
+        PeerError::HeadersTooLarge | PeerError::StartLineTooLong | PeerError::FieldLineTooLong => {
+            ResponseRejected::HeadTooLarge
+        }
+        _ => ResponseRejected::HttpHead(error),
     }
 }
 

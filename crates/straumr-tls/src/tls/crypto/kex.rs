@@ -8,7 +8,7 @@ fn point_len(curve: CurveId) -> usize {
 }
 
 /// Parses a peer's ECDHE share as an uncompressed point on `curve`
-/// (RFC 8446 §4.2.8.2), validating it as described in the module docs.
+/// (RFC 8446 §4.2.8.2), checking its form, length and curve membership.
 pub(crate) fn peer_point(curve: CurveId, bytes: &[u8]) -> Result<BoxedEcPublicKey, Error> {
     // `from_sec1` also decodes the compressed forms (`0x02`/`0x03`), which
     // TLS 1.3 does not allow: pin the form and the length first.

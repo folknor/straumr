@@ -162,7 +162,11 @@ defaults for the others.
   flow-control windows: on the server 256 KiB per request (`stream_window`) and
   1 MiB per connection (`connection_window`). The client starts with 64 KiB and
   8 MiB (`ClientLimits::h2_stream_window` and `h2_connection_window`) and can
-  raise each to 16 MiB on a fast connection.
+  raise each to 16 MiB on a fast connection. Across 256 live HTTP/2 connections
+  (the default client limit), that permits 4 GiB of unread flow-controlled data
+  if all windows grow fully and readers stall. This excludes completed bodies
+  retained after connections close, decoding buffers and other overhead.
+  Lower `ClientLimits::connections` to reduce the aggregate window budget.
 - **Uploads that outlive their requests**: with `OnDisconnect::Ignore` a handler can
   still read an upload that had arrived in full when its client cancelled, which gives
   the client that part of the connection's window back. The server keeps up

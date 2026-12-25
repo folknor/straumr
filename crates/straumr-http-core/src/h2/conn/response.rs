@@ -66,7 +66,7 @@ impl ResponseHead {
         }
         let kind = response_kind(Kind::from(method), status);
         if matches!(kind, ResponseKind::HandOff(_)) {
-            return Err(UsageError::InvalidState(InvalidState::IncompleteUpgrade));
+            return Err(UsageError::InvalidState(InvalidState::Http2HandOff));
         }
         let announced = response.outgoing_body().announce(kind, status)?;
         let mut fields = FieldBlock::default();
@@ -281,7 +281,7 @@ mod tests {
             let refused = ResponseHead::new(&method, &response, &date()).unwrap_err();
             assert_eq!(
                 refused,
-                UsageError::InvalidState(InvalidState::IncompleteUpgrade)
+                UsageError::InvalidState(InvalidState::Http2HandOff)
             );
         }
         let own = Response::new(FinalStatus::OK).header("Date", "x");

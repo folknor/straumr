@@ -37,16 +37,23 @@ impl Awaited {
 /// The pauses for a signer that reports no readiness handle, so that the handshake can
 /// only ask again. Backs off from a short first pause so that a fast device
 /// is not slowed down and a slow one (a remote HSM) does not cost a core.
-#[derive(Default)]
-pub(super) struct Backoff {
+///
+/// The drivers here use it themselves. It is for a loop of your own over
+/// [`Connection::drive`](crate::tls::Connection::drive), with a new one for each
+/// handshake.
+#[derive(Clone, Debug, Default)]
+pub struct SignerPause {
     next: Duration,
 }
 
-impl Backoff {
+impl SignerPause {
     const FIRST: Duration = Duration::from_micros(50);
     const LONGEST: Duration = Duration::from_millis(10);
 
-    pub(super) fn pause(&mut self) -> Duration {
+    /// How long to wait before the signer is asked again: 50 microseconds at first, and
+    /// twice as long each time up to 10 milliseconds. This does not wait itself.
+    #[must_use]
+    pub fn pause(&mut self) -> Duration {
         self.next = (self.next * 2).clamp(Self::FIRST, Self::LONGEST);
         self.next
     }

@@ -162,9 +162,7 @@ impl<D: Digest> HmacDrbg<D> {
     /// sequence of maximum-size requests - the K/V state ratchets through
     /// the standard update step between chunks (and the reseed counter
     /// advances once per chunk), so no single request exceeds the bound.
-    /// `additional` input is mixed into the first chunk only. Requests of
-    /// at most 65_536 bytes produce byte-identical output to previous
-    /// releases.
+    /// `additional` input is mixed into the first chunk only.
     ///
     /// # Errors
     /// [`RngError::ReseedRequired`], with `out` untouched, when the requests
@@ -478,8 +476,7 @@ mod tests {
         assert_eq!(a.reseed_counter, 3); // instantiated at 1, +2 requests
     }
 
-    /// Requests at or below the cap are a single request - output and
-    /// counter behaviour are unchanged from previous releases.
+    /// Requests at or below the cap are a single request.
     #[test]
     fn at_cap_fill_is_single_request() {
         let mut a = HmacDrbg::<Sha256>::new(b"entropy", b"nonce", &[]).unwrap();

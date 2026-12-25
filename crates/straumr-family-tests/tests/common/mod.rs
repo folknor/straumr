@@ -10,28 +10,7 @@ use straumr_test_support::Peer;
 
 pub const LIMIT: Duration = Duration::from_secs(5);
 
-pub fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<TcpStream> {
-    listener.set_nonblocking(true)?;
-    loop {
-        match listener.accept() {
-            Ok((socket, _)) => {
-                socket.set_nonblocking(false)?;
-                return Ok(socket);
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "test peer did not connect",
-                    ));
-                }
-                thread::sleep(remaining.min(Duration::from_millis(1)));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
+pub use straumr_test_support::accept_until;
 
 fn allow_disconnect(result: io::Result<()>) -> io::Result<()> {
     match result {

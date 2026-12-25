@@ -112,6 +112,10 @@ fn leases(end: &straumr_http::Cutoff) -> Result<Vec<String>, WpadFailure> {
             cause: SettingsProgramFailure::ReaderCapacity,
             ..
         }) => Err(WpadFailure::ReaderCapacity),
+        Err(Error::SettingsProgram {
+            cause: SettingsProgramFailure::WorkerStart(_),
+            ..
+        }) => Err(WpadFailure::ReaderStart),
         Err(_) => Err(WpadFailure::Lease),
     }
 }
@@ -181,7 +185,8 @@ fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> 
         Err(match why {
             Unanswered::Capacity => WpadFailure::ReaderCapacity,
             Unanswered::Expired => WpadFailure::DomainDeadline,
-            Unanswered::Gone | Unanswered::Start(_) => WpadFailure::Domain,
+            Unanswered::Gone => WpadFailure::Domain,
+            Unanswered::Start(_) => WpadFailure::ReaderStart,
         })
     })
 }

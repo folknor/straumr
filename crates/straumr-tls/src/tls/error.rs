@@ -3,7 +3,7 @@
 /// The wire severity of a TLS alert. TLS 1.3 infers severity from the description.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[repr(u8)]
-pub enum AlertLevel {
+pub(crate) enum AlertLevel {
     /// Warning (1).
     Warning = 1,
     /// Fatal (2).
@@ -12,11 +12,11 @@ pub enum AlertLevel {
 
 /// A TLS alert as carried on the wire.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct Alert {
+pub(crate) struct Alert {
     /// The encoded severity.
-    pub level: AlertLevel,
+    pub(crate) level: AlertLevel,
     /// The alert description.
-    pub description: AlertDescription,
+    pub(crate) description: AlertDescription,
 }
 
 /// TLS alert description codes (RFC 8446 §6).
@@ -383,7 +383,7 @@ pub enum Error {
     /// The signing key cannot produce a handshake signature for this version.
     UnsupportedKeyType,
     /// The local signer cannot sign under the requested IANA scheme.
-    UnsupportedSignatureScheme(u16),
+    UnsupportedSignatureScheme(crate::signature_registry::SignatureScheme),
     /// TLS 1.2 peer did not negotiate RFC 7627.
     ExtendedMasterSecretRequired,
     /// The next record would take buffered plaintext past 4 MiB.
@@ -457,7 +457,7 @@ impl core::fmt::Display for Error {
                 f.write_str("the handshake waits for a signature that the caller has to provide")
             }
             Error::UnsupportedSignatureScheme(scheme) => {
-                write!(f, "signing key cannot sign under scheme {scheme:#06x}")
+                write!(f, "signing key cannot sign under scheme {scheme}")
             }
             Error::UnsupportedKeyType => {
                 f.write_str("signing key has no TLS signature scheme for this protocol version")
@@ -651,7 +651,18 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::{AlertDescription as A, Error};
+    use crate::signature_registry::SignatureScheme;
     use crate::tls::pki::{CertificateReason as Reason, OcspRefusal, PathLimit};
+
+    #[test]
+    fn unsupported_scheme_names_known_codes() {
+        use alloc::string::ToString;
+
+        let known = Error::UnsupportedSignatureScheme(SignatureScheme::RSA_PSS_RSAE_SHA256);
+        assert!(known.to_string().ends_with("RSA_PSS_RSAE_SHA256 (0x0804)"));
+        let unknown = Error::UnsupportedSignatureScheme(SignatureScheme(0xffff));
+        assert!(unknown.to_string().ends_with("0xffff"));
+    }
 
     #[test]
     fn shared_failure_alerts() {
@@ -664,7 +675,10 @@ mod tests {
             (Error::UnsupportedKeyType, 80),
             (Error::OwnSignatureInvalid, 80),
             (Error::ManualSignatureRequired, 80),
-            (Error::UnsupportedSignatureScheme(0xffff), 80),
+            (
+                Error::UnsupportedSignatureScheme(SignatureScheme(0xffff)),
+                80,
+            ),
             (Error::InappropriateFallback, 86),
             (Error::MissingExtension, 109),
             (Error::UnsupportedExtension, 110),

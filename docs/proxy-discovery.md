@@ -49,7 +49,8 @@ resolver with `Resolver::explicit(&ProxyConfig)`, `Resolver::pac_url`,
 `Resolver::builder()` to supply a custom environment (`environment`), disable
 system reads (`system(false)`), inject `SystemSettings` (`settings` or
 `settings_reader`), control settings caching (`refresh`, default 60 seconds;
-`settings_failure_ttl`, default 30 seconds), change PAC fallback
+`settings_failure_ttl`, default 30 seconds, though a local shortage of readers or
+threads is tried again at once), change PAC fallback
 (`pac_failure`), or add default credentials (`login`).
 
 ## Environment variables and `NO_PROXY`
@@ -300,9 +301,15 @@ Scripts never receive userinfo, query strings, or fragments. For secure schemes
 
 `FindProxyForURL` returns a semicolon-separated list of `DIRECT`, `PROXY`,
 `HTTP`, `HTTPS`, `SOCKS` / `SOCKS4` (`socks4`), and `SOCKS5` (`socks5h`)
-entries. Unusable entries are skipped, except an answer with nothing usable
-left-or where skipping an earlier entry would leave `DIRECT` first-fails with
-`ScriptFailure::UnusableAnswer`.
+entries. At most 32 routes of an answer are used, the first ones that can be, whichever
+engine ran the script. They share the time for the connection. The resolver skips unusable
+entries. It reports `ScriptFailure::UnusableAnswer` if none remain or skipping an earlier
+entry would put `DIRECT` first.
+
+A failure of the script or its source is remembered for `PacTuning::failure_ttl`. One that
+says nothing about them is not, and the next lookup tries again at once: no free reader or
+worker, a thread that could not start, a deadline that other work had already used part
+of, or a limit reached while the script was loaded (`ScriptFailure::Limit`).
 
 ### How the engines differ
 

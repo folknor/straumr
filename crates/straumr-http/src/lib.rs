@@ -99,7 +99,7 @@ pub use transport::Unix;
 pub use transport::{
     Connect, ConnectUntil, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, OriginHost,
     OriginSession, PreparedForward, Protocol, Resolve, Resolver, RouteRequirement, Target, Tcp,
-    Transport,
+    Transport, TransportRoute,
 };
 #[cfg(all(
     feature = "high-level-client",

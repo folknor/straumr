@@ -817,9 +817,8 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// Recovers the affine point `(x, y)` with the requested Y parity from a
     /// compressed x-coordinate (`x < p`), or `None` if `x` is not on the
     /// curve. The root of `rhs = x³ + a·x + b` is `rhs^((p+1)/4)` when
-    /// the modulus is 3 mod 4. Verify the root before selecting its parity.
-    /// (`y² == rhs`, which also rejects an `x` that is not a valid abscissa)
-    /// and the root of the requested parity is returned (`p − y` flips it).
+    /// the modulus is 3 mod 4. Check `y² == rhs` to reject invalid abscissas,
+    /// then choose the requested parity (`p − y` flips it).
     /// The x-coordinate of a public key is not secret, so the variable-time
     /// pieces are fine.
     pub(crate) fn decompress(&self, x: &Uint<L>, y_odd: bool) -> Option<(Uint<L>, Uint<L>)> {

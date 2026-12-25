@@ -41,7 +41,6 @@ fn rk(rk: &impl Schedule, i: usize) -> __m128i {
 }
 
 /// One bare AES round (AESENC): `MixColumns(ShiftRows(SubBytes(state))) ⊕ rk`.
-/// The AEGIS/AEZ round primitive.
 #[target_feature(enable = "aes,sse2")]
 #[cfg(test)]
 fn aes_round_kernel(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {

@@ -50,7 +50,7 @@ fn key_update_client_initiated_round_trip() {
     assert_eq!(client.take_received_plaintext(), b"after-server");
 }
 
-/// Finding: every `KeyUpdate(update_requested)` got its own reply.
+/// Every `KeyUpdate(update_requested)` got its own reply.
 /// RFC 8446 §4.6.3 only obliges one KeyUpdate before our next
 /// application record, and a peer interleaving an empty
 /// `application_data` record before each request (which resets the
@@ -159,7 +159,7 @@ fn rejects_illegal_key_update_byte() {
     assert!(matches!(err, crate::tls::Error::IllegalParameter));
 }
 
-/// MEDIUM 2(a) - an unbounded `KeyUpdate` flood is amplification: each
+/// An unbounded `KeyUpdate` flood is amplification: each
 /// inbound `update_requested` makes us derive two secrets, run an AEAD
 /// key schedule and queue a reply the peer never has to read. Past a
 /// small bound the connection must fail rather than keep answering.
@@ -398,7 +398,7 @@ fn a_request_waits_for_the_one_before_it() {
     );
 }
 
-/// MEDIUM 4 - the write side used to drop records silently once the
+/// The write side used to drop records silently once the
 /// per-key sequence cap was hit. It must now rekey itself before that
 /// point (RFC 8446 §5.5) so a long-lived connection keeps transmitting.
 #[test]
@@ -432,7 +432,7 @@ fn write_side_rekeys_before_the_per_key_record_cap() {
     );
 }
 
-/// MEDIUM 4 - with rekeying impossible (the cap already reached), a send
+/// With rekeying impossible (the cap already reached), a send
 /// must report the failure instead of returning `Ok(())` for bytes that
 /// never left the process.
 #[test]

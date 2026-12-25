@@ -181,8 +181,8 @@ impl Connector for Dialer {
 
 /// The client settings both client workloads start from: `wire`, dials counted
 /// into `dialed`, no content decoding (the peer sends none, and the
-/// decoder's setup is not what either finding is about), and no HTTP/2
-/// keepalive ping, which would add frames and wakes neither finding names.
+/// decoder's setup is not what either workload measures), and no HTTP/2
+/// keepalive ping, which would add frames and wakes of its own.
 fn config(wire: Wire, dialed: &Arc<AtomicU64>) -> Config {
     Config {
         protocol: wire.protocol(),

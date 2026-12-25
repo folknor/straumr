@@ -41,9 +41,8 @@ pub use connection::{Connection, HandshakeInfo, SignatureRequest, Step};
 pub use crypto::SupportedCipherSuite;
 #[cfg(feature = "ureq")]
 pub(crate) use error::ClientFault;
-pub use error::{
-    Alert, AlertDescription, AlertLevel, Error, Negotiated, OfferRefused, RetryRequest,
-};
+pub(crate) use error::{Alert, AlertLevel};
+pub use error::{AlertDescription, Error, Negotiated, OfferRefused, RetryRequest};
 pub use groups::{NamedGroup, PrivateExchange};
 pub use identity::{Identity, SigningKey};
 pub use keylog::KeyLog;
@@ -57,4 +56,5 @@ pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, Serv
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::LocalSigner;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure};
-pub use version::{ContentType, ProtocolVersion};
+pub(crate) use version::ContentType;
+pub use version::ProtocolVersion;

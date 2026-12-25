@@ -811,7 +811,7 @@ mod ocsp_tests {
         c.to_der().to_vec()
     }
 
-    /// PKI-1: a leaf issued by a stored root is sent as `[leaf, bogus]` with
+    /// A leaf issued by a stored root is sent as `[leaf, bogus]` with
     /// a `good` staple signed by `bogus` and a `CertID` over `bogus`. The
     /// chain verifies (the leaf anchors directly; `bogus` is discarded), and
     /// the staple must be evaluated against the ROOT, which it does not name as
@@ -2032,7 +2032,7 @@ mod tests {
         }
     }
 
-    /// H-4 - RFC 5280 §5.1.1.2: weak CRL signature algorithms must be
+    /// RFC 5280 §5.1.1.2: weak CRL signature algorithms must be
     /// gated by the same `SignaturePolicy` that gates the certificate
     /// path. A CRL signed with SHA-1-RSA under `SignaturePolicy::modern()`
     /// is not usable, so it neither revokes nor vouches. Under an explicit

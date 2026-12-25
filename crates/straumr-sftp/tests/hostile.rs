@@ -260,6 +260,39 @@ fn both_sides_writing_at_once_do_not_deadlock() {
 }
 
 #[test]
+fn transfer_limits_without_an_extension() {
+    let options = SessionOptions {
+        chunk_size: straumr_sftp::ChunkSize::new(128 * 1024).unwrap(),
+        ..quick()
+    };
+    let sftp = answering(options, &[], |r| panic!("request {}", r.kind));
+    let limits = sftp.transfer_limits();
+    assert_eq!((limits.read_bytes, limits.write_bytes), (32768, 32768));
+    assert_eq!(limits.requests, 64);
+}
+
+#[test]
+fn listing_budget_includes_the_filename() {
+    let limit = size_of::<straumr_sftp::DirEntry>();
+    let options = SessionOptions {
+        max_listing_bytes: limit,
+        ..quick()
+    };
+    let mut sftp = answering(options, &[], |r| {
+        Some(match r.kind {
+            OPENDIR => handle(r.id, b"d"),
+            READDIR => names(r.id, &[b"a"]),
+            _ => status(r.id, StatusCode::Ok.as_raw()),
+        })
+    });
+    assert!(matches!(
+        sftp.read_dir(common::remote("/")),
+        Err(Error::LimitExceeded(Limit::ListingBytes { limit: n })) if n == limit
+    ));
+    assert!(sftp.is_usable());
+}
+
+#[test]
 fn an_endless_listing_is_cut_off() {
     const ENTRIES: [[&[u8]; 2]; 2] = [[b"a", b"b"], [b".", b".."]];
     for entries in &ENTRIES {
@@ -370,7 +403,9 @@ fn text_in_an_error_is_made_safe_to_print() {
             .bytes(b"");
         Some(body.message(straumr_sftp::proto::kinds::STATUS))
     });
-    let error = sftp.stat(common::remote("/a\nb")).unwrap_err();
+    let path = format!("/a\nb{}", "x".repeat(160));
+    let error = sftp.stat(common::remote(&path)).unwrap_err();
+    assert!(error.to_string().contains(&path.replace('\n', "\\n")));
     assert!(error.is_permission_denied());
     assert!(!error.to_string().contains(char::is_control), "{error}");
 }
@@ -890,7 +925,7 @@ fn a_connection_lost_during_the_rename_is_an_unknown_outcome() {
 fn write_at_checks_the_whole_range_before_sending_any_chunk() {
     let mut sftp = answering(
         SessionOptions {
-            chunk_size: std::num::NonZeroU32::MIN,
+            chunk_size: straumr_sftp::ChunkSize::new(1).unwrap(),
             ..quick()
         },
         &[],

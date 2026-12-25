@@ -178,6 +178,15 @@ fn client(connector: HttpConnector) -> BlockingClient {
 fn get(url: &str) -> Request {
     Request::get(url).unwrap()
 }
+/// What a driver does with a connection that forwards, for `http://o.test/`.
+fn authorize(
+    route: straumr_http::TransportRoute,
+) -> straumr_http::Result<straumr_http::PreparedForward> {
+    let straumr_http::TransportRoute::Forward(proxy) = route else {
+        panic!("it leads to the origin");
+    };
+    proxy.authorize(&straumr_http::Method::GET, "http://o.test/")
+}
 fn own(error: &straumr_http::Error) -> &Error {
     let source = std::error::Error::source(error).unwrap();
     let source = source.downcast_ref::<straumr_proxy::ConnectError>();
@@ -256,7 +265,7 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
             requirement: straumr_http::RouteRequirement::Any,
         })
     };
-    let Transport { forward, io, .. } = block_on(poll_once(connect()))
+    let Transport { route, io, .. } = block_on(poll_once(connect()))
         .expect("it waits for nobody")
         .unwrap();
     assert_eq!(fake.dialled().len(), 1);
@@ -264,12 +273,7 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     assert!(block_on(poll_once(&mut waiting)).is_none());
     assert!(fake.dialled().is_empty());
 
-    let authorize = |forward: Option<Box<dyn straumr_http::ForwardProxy>>| {
-        forward
-            .unwrap()
-            .authorize(&straumr_http::Method::GET, "http://o.test/")
-    };
-    let error = authorize(forward).err().unwrap();
+    let error = authorize(route).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
     assert!(matches!(own(&error), Error::Entropy(_)));
     let next = block_on(poll_once(&mut waiting)).expect("still waits");
@@ -277,7 +281,7 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     drop(io);
 
     source.0.store(true, SeqCst);
-    let header = authorize(next.unwrap().forward).unwrap().header.unwrap();
+    let header = authorize(next.unwrap().route).unwrap().header.unwrap();
     let header = header.to_str().unwrap();
     assert!(header.starts_with("Digest ") && header.contains("nc=00000001"));
 }
@@ -359,13 +363,8 @@ fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
                 requirement: straumr_http::RouteRequirement::Any,
             })
         };
-        let Transport {
-            forward, mut io, ..
-        } = block_on(poll_once(connect())).unwrap().unwrap();
-        let prepared = forward
-            .unwrap()
-            .authorize(&straumr_http::Method::GET, "http://o.test/");
-        let mut prepared = prepared.unwrap();
+        let Transport { route, mut io, .. } = block_on(poll_once(connect())).unwrap().unwrap();
+        let mut prepared = authorize(route).unwrap();
         assert_eq!(prepared.header.is_some(), login == basic, "{case}");
         prepared.exchange.before_write().unwrap();
         for step in writes {

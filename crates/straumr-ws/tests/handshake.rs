@@ -8,20 +8,22 @@ mod masks;
 
 use proptest::prelude::*;
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, ConfigError, HeadReader, OriginPolicy, RequestRefusal,
-    ResponseRejected, ServerHandshake, WsError, accept_key,
+    AcceptPolicy, ClientHandshake, ConfigError, HeadReader, OriginPolicy, PeerError,
+    RequestRefusal, ResponseRejected, ServerHandshake, WsError, accept_key,
 };
 
 #[test]
 fn entropy_failure_is_reported_at_construction() {
-    let fail = |_: &mut [u8]| Err(WsError::RandomUnavailable);
+    let provider = getrandom::Error::new_custom(42);
+    let cause = straumr_ws::EntropyError::Provider(provider);
+    let fail = move |_: &mut [u8]| Err(cause);
     assert!(matches!(
         ClientHandshake::try_with_entropy(&fail),
-        Err(WsError::RandomUnavailable)
+        Err(WsError::RandomUnavailable(error)) if error == cause
     ));
     assert!(matches!(
         straumr_ws::Connection::try_client_with_entropy(fail),
-        Err(WsError::RandomUnavailable)
+        Err(WsError::RandomUnavailable(error)) if error == cause
     ));
 }
 
@@ -216,17 +218,18 @@ fn test_from_head_malformed_heads_refused() {
         b"\r\n\nGET /chat HTTP/1.1\r\nHost: a\r\n\r\n",
         b"\r\n GET /chat HTTP/1.1\r\nHost: a\r\n\r\n",
     ] {
-        assert_eq!(
-            ServerHandshake::from_head(bad),
-            Err(RequestRefusal::MalformedHead),
-            "{:?}",
-            String::from_utf8_lossy(bad)
+        assert!(
+            matches!(
+                ServerHandshake::from_head(bad),
+                Err(RequestRefusal::MalformedHead | RequestRefusal::HttpHead(_))
+            ),
+            "{bad:?}"
         );
     }
     // A bare LF is refused as soon as it arrives, not after 16 KiB.
     assert_eq!(
         ServerHandshake::from_head(b"GET / HTTP/1.1\n"),
-        Err(RequestRefusal::MalformedHead)
+        Err(RequestRefusal::HttpHead(PeerError::BareLf))
     );
 }
 
@@ -274,11 +277,11 @@ fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
     let client = ClientHandshake::with_nonce(*b"the sample nonce");
     assert_eq!(
         client.verify_head(b"\r\n"),
-        Err(ResponseRejected::MalformedHead)
+        Err(ResponseRejected::HttpHead(PeerError::InvalidStartLine))
     );
     assert_eq!(
         client.verify_head(b"HTTP/1.1 103 E\r\n\r\n\r\n"),
-        Err(ResponseRejected::MalformedHead)
+        Err(ResponseRejected::HttpHead(PeerError::InvalidStartLine))
     );
 }
 
@@ -291,6 +294,9 @@ fn test_head_over_budget_refused_431() {
         Err(RequestRefusal::HeadTooLarge)
     );
     assert_eq!(RequestRefusal::HeadTooLarge.status(), 431);
+    let fields = RequestRefusal::HttpHead(PeerError::TooManyHeaders);
+    assert_eq!(fields.status(), 431);
+    assert_eq!(fields.to_string(), PeerError::TooManyHeaders.to_string());
     big.truncate(ServerHandshake::MAX_HEAD - 1);
     assert_eq!(ServerHandshake::from_head(&big), Ok(None));
 }
@@ -384,7 +390,7 @@ fn test_client_verify_head_bad_responses_refused() {
     );
     assert_eq!(
         client.verify_head(b"HTTP/1.1 1O1 OK\r\n\r\n"),
-        Err(ResponseRejected::MalformedHead)
+        Err(ResponseRejected::HttpHead(PeerError::InvalidStatus))
     );
     for bad in [
         "http://a b",
@@ -815,7 +821,7 @@ fn core_target_rules_apply_to_urls_writers_and_external_headers() {
         assert!(straumr_ws::WsUrl::parse(&format!("ws://a{target}")).is_err());
         assert_eq!(
             ServerHandshake::from_request(&straumr_ws::Method::GET, target, base_fields()),
-            Err(RequestRefusal::MalformedHead)
+            Err(RequestRefusal::HttpHead(PeerError::InvalidTarget))
         );
     }
     for status in [0, 99, 600, 999] {
@@ -823,7 +829,7 @@ fn core_target_rules_apply_to_urls_writers_and_external_headers() {
         let wire = format!("HTTP/1.1 {status:03} Bad\r\n\r\n");
         assert_eq!(
             client.verify_head(wire.as_bytes()),
-            Err(ResponseRejected::MalformedHead)
+            Err(ResponseRejected::HttpHead(PeerError::InvalidStatus))
         );
     }
     for (name, value, expected) in [
@@ -833,8 +839,16 @@ fn core_target_rules_apply_to_urls_writers_and_external_headers() {
             b"00001",
             Err(RequestRefusal::UnexpectedBody),
         ),
-        ("X", b"x\r\nHost: y", Err(RequestRefusal::MalformedHead)),
-        ("Host ", b"x", Err(RequestRefusal::MalformedHead)),
+        (
+            "X",
+            b"x\r\nHost: y",
+            Err(RequestRefusal::HttpHead(PeerError::BareCr)),
+        ),
+        (
+            "Host ",
+            b"x",
+            Err(RequestRefusal::HttpHead(PeerError::InvalidHeaderName)),
+        ),
     ] {
         let mut fields = base_fields();
         fields.push((name, value));
@@ -861,16 +875,18 @@ fn request(target: &str, extra: &str) -> Vec<u8> {
 fn test_server_target_origin_form_only() {
     // An absolute-form target carries its own authority, which would
     // override the Host the policy checked.
-    for target in [
-        "http://evil.example/chat",
-        "//evil.example/chat",
-        "*",
-        "chat",
+    let form = RequestRefusal::MalformedHead;
+    let syntax = RequestRefusal::HttpHead(PeerError::InvalidTarget);
+    for (target, refusal) in [
+        ("http://evil.example/chat", form),
+        ("//evil.example/chat", form),
+        ("*", syntax),
+        ("chat", syntax),
     ] {
         let head = request(target, "");
         assert_eq!(
             ServerHandshake::from_head(&head).err(),
-            Some(RequestRefusal::MalformedHead),
+            Some(refusal),
             "{target}"
         );
     }

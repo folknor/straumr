@@ -2,7 +2,7 @@
 
 use super::headers::unique;
 use crate::{Method, RequestHead};
-use straumr_http_core::HttpDate;
+use straumr_http_core::{Hidden, HttpDate};
 
 /// An HTTP entity tag, borrowing its opaque bytes without the quotes.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -16,7 +16,7 @@ impl std::fmt::Debug for EntityTag<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EntityTag")
             .field("weak", &self.weak)
-            .field("opaque", &format_args!("<{} bytes>", self.opaque.len()))
+            .field("opaque", &Hidden(self.opaque))
             .finish()
     }
 }

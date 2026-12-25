@@ -127,8 +127,8 @@ impl<D: Digest> Hmac<D> {
     }
 
     /// The tag over the concatenation of `parts` under this keyed state,
-    /// leaving `self` untouched (the keyed-once, MAC-many shape of HKDF,
-    /// HMAC-DRBG and KBKDF). Takes the digest's raw-compression short-message
+    /// leaving `self` untouched (the keyed-once, MAC-many shape of HKDF
+    /// and HMAC-DRBG). Takes the digest's raw-compression short-message
     /// path ([`Digest::hmac_short`]) when the message fits one padded block,
     /// which also skips cloning and wiping a second pair of hashers; else
     /// clones the keyed state and streams.

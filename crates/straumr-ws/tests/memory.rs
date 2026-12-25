@@ -203,7 +203,7 @@ fn test_memory_per_connection_matches_formula() {
     }
     assert_eq!(allocations() - before, 0, "allocations in steady state");
 
-    // 5. The handshake record takes one allocation (FR-11): a browser's
+    // 5. The handshake record takes one allocation: a browser's
     //    request, validated from raw bytes, and the 101 written into a
     //    buffer that already has room.
     let request: &[u8] = b"GET /chat HTTP/1.1\r\nHost: 127.0.0.1:53817\r\nConnection: Upgrade\r\n\

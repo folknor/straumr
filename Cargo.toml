@@ -76,12 +76,10 @@ rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/folknor/straumr"
 
-# The lint policy a member inherits through `[lints] workspace = true`. A
-# crate opts in once it is clean; docs/lints.md lists which have. The clippy list
-# is the one the owner's other workspaces share; docs/lints.md says where each
-# entry comes from and how an exception is written. `unsafe_code` is not here:
-# each crate's lib.rs sets it, and the crates that need unsafe scope it module
-# by module.
+# The lint policy a member inherits through `[lints] workspace = true`. Every
+# member must inherit it. docs/lints.md says what is left out and why, and how
+# an exception is written. `unsafe_code` is not here: each crate's lib.rs sets
+# it, and the crates that need unsafe scope it module by module.
 [workspace.lints.rust]
 # An `#[expect]` whose lint no longer fires is a stale exception.
 unfulfilled_lint_expectations = "deny"

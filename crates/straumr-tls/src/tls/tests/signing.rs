@@ -270,7 +270,7 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
             signer
                 .start_sign(SignatureScheme(scheme), b"message", &Unavailable)
                 .err(),
-            Some(Error::UnsupportedSignatureScheme(scheme))
+            Some(Error::UnsupportedSignatureScheme(SignatureScheme(scheme)))
         );
     }
     assert_eq!(

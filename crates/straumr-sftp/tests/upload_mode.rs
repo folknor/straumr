@@ -397,8 +397,9 @@ fn an_exclusive_atomic_upload_needs_no_extension() {
 mod openssh {
     use std::fs;
     use std::io::{self, Read};
-    use std::num::NonZeroUsize;
     use std::os::unix::fs::PermissionsExt;
+
+    use straumr_sftp::TransferWindow;
 
     use super::common::{Scratch, quick, sftp_server};
     use straumr_sftp::{
@@ -411,7 +412,7 @@ mod openssh {
         // With one write at a time, the first has its answer before the source is
         // asked for more than the second.
         let options = SessionOptions {
-            window: NonZeroUsize::MIN,
+            window: TransferWindow::new(1).unwrap(),
             ..quick()
         };
         Sftp::from_command(command, options).unwrap()

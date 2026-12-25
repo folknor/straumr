@@ -89,32 +89,41 @@ fn decrypt_n<V: Lanes, S: Schedule, const N: usize>(isa: V::Cpu, b: &mut [V; G],
 
 // --- ECB ----------------------------------------------------------------------
 
+/// Applies the forward (or with `DEC` the inverse) cipher to one group of `N`
+/// vectors at `p` in place.
+///
+/// # Safety
+/// `1 <= N <= G`. Provide exclusive read/write access to `16 * N * V::L`
+/// bytes at `p` in one allocation.
 #[inline(always)]
 unsafe fn ecb_group<V: Lanes, S: Schedule, const DEC: bool, const N: usize>(
     isa: V::Cpu,
     k: &[V; 15],
     p: *mut u8,
 ) {
-    unsafe {
-        // A local array: kept in registers, not pinned to a stack slot.
-        let mut b = [V::zero(isa); G];
-        let b = &mut b;
-        for (j, x) in b[..N].iter_mut().enumerate() {
-            *x = V::load(p.add(16 * V::L * j));
-        }
-        if DEC {
-            decrypt_n::<V, S, N>(isa, b, k);
-        } else {
-            encrypt_n::<V, S, N>(isa, b, k);
-        }
-        for (j, x) in b[..N].iter().enumerate() {
-            x.store(p.add(16 * V::L * j));
-        }
+    // A local array: kept in registers, not pinned to a stack slot.
+    let mut b = [V::zero(isa); G];
+    let b = &mut b;
+    for (j, x) in b[..N].iter_mut().enumerate() {
+        // SAFETY: j is below the group size, so vector j fits in the supplied range.
+        *x = unsafe { V::load(p.add(16 * V::L * j)) };
+    }
+    if DEC {
+        decrypt_n::<V, S, N>(isa, b, k);
+    } else {
+        encrypt_n::<V, S, N>(isa, b, k);
+    }
+    for (j, x) in b[..N].iter().enumerate() {
+        // SAFETY: j is below the group size, so vector j fits in the supplied range.
+        unsafe { x.store(p.add(16 * V::L * j)) };
     }
 }
 
 /// Applies the forward (or with `DEC` the inverse) cipher to the `n` blocks
 /// at `p` in place, `V`-vector groups first, then single blocks.
+///
+/// # Safety
+/// `p` must be exclusively readable and writable for `16 * n` bytes in one allocation.
 #[inline(always)]
 unsafe fn ecb_run<V: Lanes, S: Schedule, const DEC: bool>(
     isa: V::Cpu,
@@ -122,6 +131,8 @@ unsafe fn ecb_run<V: Lanes, S: Schedule, const DEC: bool>(
     mut p: *mut u8,
     mut n: usize,
 ) -> (*mut u8, usize) {
+    // SAFETY: Each group checks its block count against the remaining n before
+    // advancing by that many blocks. The scalar tail uses one block per lane.
     unsafe {
         let mut k = if DEC {
             dec_keys::<V, S>(isa, rk)
@@ -209,6 +220,10 @@ fn cbc_encrypt_kernel<S: Schedule>(isa: WideXmm, rk: &S, iv: &mut [u8; 16], buf:
 /// One CBC-decrypt group of `N` vectors at `p`; `last` is the ciphertext
 /// block before the group (the IV for the first) and becomes the group's
 /// last ciphertext block.
+///
+/// # Safety
+/// `1 <= N <= G`. Provide exclusive read/write access to `16 * N * V::L`
+/// bytes at `p` in one allocation.
 #[inline(always)]
 unsafe fn cbc_dec_group<V: Lanes, S: Schedule, const N: usize>(
     isa: V::Cpu,
@@ -216,30 +231,37 @@ unsafe fn cbc_dec_group<V: Lanes, S: Schedule, const N: usize>(
     last: &mut __m128i,
     p: *mut u8,
 ) {
-    unsafe {
-        // A local array: kept in registers, not pinned to a stack slot.
-        let mut b = [V::zero(isa); G];
-        let b = &mut b;
-        let l = V::L;
-        for (j, x) in b[..N].iter_mut().enumerate() {
-            *x = V::load(p.add(16 * l * j));
-        }
-        let prev0 = V::shift_in(isa, *last, b[0]);
-        let next_last = cpu::load::<__m128i>(p.add(16 * (N * l - 1)));
-        decrypt_n::<V, S, N>(isa, b, k);
-        // All chaining XORs read the (still intact) ciphertext before any
-        // plaintext is stored over it.
-        b[0] = b[0].xor(isa, prev0);
-        for (j, x) in b[..N].iter_mut().enumerate().skip(1) {
-            *x = x.xor(isa, V::load(p.add(16 * l * j - 16)));
-        }
-        for (j, x) in b[..N].iter().enumerate() {
-            x.store(p.add(16 * l * j));
-        }
-        *last = next_last;
+    // A local array: kept in registers, not pinned to a stack slot.
+    let mut b = [V::zero(isa); G];
+    let b = &mut b;
+    let l = V::L;
+    for (j, x) in b[..N].iter_mut().enumerate() {
+        // SAFETY: j is below the group size, so vector j fits in the supplied range.
+        *x = unsafe { V::load(p.add(16 * l * j)) };
     }
+    let prev0 = V::shift_in(isa, *last, b[0]);
+    // SAFETY: The nonempty group ends with this 16-byte block.
+    let next_last = unsafe { cpu::load::<__m128i>(p.add(16 * (N * l - 1))) };
+    decrypt_n::<V, S, N>(isa, b, k);
+    // All chaining XORs read the (still intact) ciphertext before any
+    // plaintext is stored over it.
+    b[0] = b[0].xor(isa, prev0);
+    for (j, x) in b[..N].iter_mut().enumerate().skip(1) {
+        // SAFETY: j starts at one, so shifting the load back one block stays in range.
+        *x = unsafe { x.xor(isa, V::load(p.add(16 * l * j - 16))) };
+    }
+    for (j, x) in b[..N].iter().enumerate() {
+        // SAFETY: j is below the group size, so vector j fits in the supplied range.
+        unsafe { x.store(p.add(16 * l * j)) };
+    }
+    *last = next_last;
 }
 
+/// Decrypts the `n` blocks at `p` in place, `V`-vector groups first. `last` chains
+/// them, as for [`cbc_dec_group`].
+///
+/// # Safety
+/// `p` must be exclusively readable and writable for `16 * n` bytes in one allocation.
 #[inline(always)]
 unsafe fn cbc_dec_run<V: Lanes, S: Schedule>(
     isa: V::Cpu,
@@ -248,6 +270,8 @@ unsafe fn cbc_dec_run<V: Lanes, S: Schedule>(
     mut p: *mut u8,
     mut n: usize,
 ) -> (*mut u8, usize) {
+    // SAFETY: Each group checks its block count against the remaining n before
+    // advancing by that many blocks. The scalar tail uses one block per lane.
     unsafe {
         let l = V::L;
         let mut k = dec_keys::<V, S>(isa, rk);

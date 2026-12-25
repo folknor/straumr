@@ -179,3 +179,14 @@ fn test_blocking_from_upgraded_large_leftover_taken_in_pieces() {
         );
     }
 }
+
+#[test]
+fn quiet_read_releases_idle_buffers() {
+    let (listener, address) = listener();
+    let _peer = TcpStream::connect(address).unwrap();
+    let mut socket = straumr_test_support::Peer::accept_within(&listener, Duration::from_secs(5));
+    socket.set_read_timeout(Some(Duration::from_millis(10)));
+    let mut ws = blocking::WebSocket::from_upgraded(socket, &[], Connection::server());
+    assert!(ws.read().unwrap_err().is_timeout());
+    assert_eq!(ws.connection().memory_in_use(), 0);
+}

@@ -125,7 +125,7 @@ impl Writer {
     pub(super) fn peer_close(&mut self, code: Option<CloseCode>) -> Result<(), WsError> {
         if self.phase.state() == State::Open {
             self.queue_close(code, "")
-                .map_err(|_| self.reply_mask_failed())?;
+                .map_err(|error| self.reply_mask_failed(error))?;
         }
         self.end(ClosedBy::PeerClose);
         Ok(())

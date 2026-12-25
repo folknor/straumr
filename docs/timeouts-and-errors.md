@@ -57,8 +57,9 @@ Those that wait fail with `ErrorKind::ConnectionClosed`, with the `IdleTimeout` 
 go on under their own timeouts.
 
 To bound a call by an outer deadline, pass a `Cutoff` to
-`BlockingClient::send_within` on blocking clients, or use `Cutoff::race` on
-Tokio.
+`BlockingClient::send_within` or `Client::send_within`. Both preserve dispatch
+evidence on timeout. On Tokio, obtain one clock with `Driver::Tokio.clock()`
+and clone that same Arc for `Config::clock` and the cutoff.
 
 ### `straumr-server`
 
@@ -119,7 +120,7 @@ streams, `blocking::accept_until` and `blocking::connect_until` take an opening
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
-| `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. |
+| `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. A read that failed for want of a reader or a thread is tried again at once. |
 | `PacTuning` (`pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s, `script_ttl` 300 s, `failure_ttl` 30 s | Timeouts and cache lifetimes for the portable PAC engine; any field may be `Duration::MAX`. |
 
 ### `straumr-sftp`
@@ -143,7 +144,7 @@ top of `idle_timeout`. Calling it again replaces the previous deadline; passing
 | Setting | Default |
 | --- | --- |
 | `limits` | `ClientLimits::default()` |
-| `clock` | system clock |
+| `clock` | system clock for blocking, current runtime clock for Tokio |
 | `protocol` | HTTP/1.1 |
 | `connect_timeout` | 10 s |
 | `head_timeout` | 120 s |
@@ -197,10 +198,10 @@ top of `idle_timeout`. Calling it again replaces the previous deadline; passing
   blocked; do not pass a Tokio runtime's clock to a blocking client or session.
 - **`Cutoff`** pairs a `Deadline` with its `Arc<dyn Clock>` so deadlines cross
   between crates and tasks without mixing clocks (`Cutoff::after`, `within`,
-  `share`, `race`). `BlockingClient::send_within` requires a `Cutoff` built on
-  the client's exact `Arc<dyn Clock>` (`Config::clock`, or
-  `Driver::Blocking.clock()` when unset); a different clock fails with
-  `ErrorKind::Invalid`.
+  `share`, `race`). Both HTTP `send_within` methods require a `Cutoff` built on
+  the client's exact `Arc<dyn Clock>`. Use `Config::clock` explicitly on Tokio.
+  Blocking clients default to `Driver::Blocking.clock()`. A different clock
+  fails with `ErrorKind::Invalid`.
 
 Each crate plugs into clocks at its configuration boundary: `straumr-http` via
 `Config::clock`, `straumr-proxy` via `ResolverBuilder::clock` and

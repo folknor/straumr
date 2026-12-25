@@ -352,7 +352,7 @@ fn tls12_finished_mismatch_is_decrypt_error() {
     assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
 }
 
-/// LOW 6 - RFC 5246 §7.4.4 permits exactly one `CertificateRequest`. The
+/// RFC 5246 §7.4.4 permits exactly one `CertificateRequest`. The
 /// TLS 1.2 client used to accept repeats without a state transition,
 /// appending each to a transcript that buffers forever with no total cap:
 /// a server could grow the client's heap 1:1 with what it sent,

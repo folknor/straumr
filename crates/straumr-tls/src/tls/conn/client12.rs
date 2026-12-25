@@ -968,7 +968,7 @@ impl ClientConnection12 {
             // the connection MUST abort if EMS is required (the
             // default). Without EMS the master secret is not bound to
             // the handshake transcript, opening the triple-handshake
-            // family of cross-protocol attacks (TLS-3 audit finding).
+            // family of cross-protocol attacks.
             if self.config.common.require_extended_master_secret {
                 return Err(Error::ExtendedMasterSecretRequired);
             }
@@ -1664,7 +1664,7 @@ mod tests {
         ));
     }
 
-    /// TLS-3 regression (RFC 7627 §5.3): when `require_ems = true` (the
+    /// RFC 7627 §5.3: when `require_ems = true` (the
     /// default) and the client offered EMS (always, per RFC 7627 §5.1),
     /// a ServerHello that omits the `extended_master_secret` echo is
     /// rejected with `HandshakeFailure`. Without EMS the master secret
@@ -1692,7 +1692,7 @@ mod tests {
         ));
     }
 
-    /// TLS-3 follow-up: with `with_require_ems(false)` the client accepts
+    /// With `with_require_ems(false)` the client accepts
     /// a legacy server that doesn't echo EMS - the SH parses past the
     /// EMS check and fails later for unrelated reasons (no Certificate
     /// emitted, etc.). We assert only that the SH itself is accepted by

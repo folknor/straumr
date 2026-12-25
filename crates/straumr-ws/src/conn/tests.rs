@@ -409,7 +409,9 @@ fn client_with_one_batch() -> Connection {
     let first = std::sync::atomic::AtomicBool::new(true);
     Connection::try_client_with_entropy(move |buf| {
         if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            return Err(WsError::RandomUnavailable);
+            return Err(crate::EntropyError::Provider(getrandom::Error::new_custom(
+                9,
+            )));
         }
         buf.fill(1);
         Ok(())
@@ -495,7 +497,12 @@ fn protocol_contract_automatic_mask_failure_is_terminal() {
         conn.release_memory();
         conn.feed_all(&[opcode, 0]);
         let error = conn.poll().unwrap_err();
-        assert_eq!(error, WsError::ReplyMaskUnavailable);
+        assert_eq!(
+            error,
+            WsError::ReplyMaskUnavailable(crate::EntropyError::Provider(
+                getrandom::Error::new_custom(9)
+            ))
+        );
         assert_eq!(error.close_code(), Some(CloseCode::ABNORMAL));
         assert!(conn.output().is_empty());
         assert!(conn.should_close_transport());

@@ -1,9 +1,8 @@
 //! Minimal ASN.1 DER (Distinguished Encoding Rules) reader and writer.
 //!
-//! Covers the subset needed for cryptographic key and certificate encoding:
-//! `INTEGER`, `BIT STRING`, `OCTET STRING`, `NULL`, `OBJECT IDENTIFIER`, and
-//! `SEQUENCE`. The [`Reader`] borrows its input and does not
-//! allocate; the encoding helpers return `Vec`s.
+//! Reads and writes key and certificate fields, including integers, booleans,
+//! strings, object identifiers, sequences and sets. The [`Reader`] borrows
+//! its input. Encoding helpers return owned buffers.
 
 mod oid;
 mod pem;

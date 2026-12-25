@@ -82,7 +82,7 @@ impl<V: Lanes> Acc<V> {
 /// The `n` power vectors (and their Karatsuba halves) for a chunk of `m`
 /// blocks: vector `j` holds `htab[HTAB_LEN − m + j·L ..]`.
 #[inline(always)]
-pub(in crate::cipher) unsafe fn load_powers<V: Lanes>(
+pub(in crate::cipher) fn load_powers<V: Lanes>(
     isa: V::Cpu,
     htab: &HTable,
     m: usize,
@@ -90,28 +90,32 @@ pub(in crate::cipher) unsafe fn load_powers<V: Lanes>(
     hp: &mut [V; G],
     hk: &mut [V; G],
 ) {
-    debug_assert!(m <= HTAB_LEN && n * V::L <= m && n <= G);
-    unsafe {
-        let base = htab.as_ptr().add(HTAB_LEN - m) as *const u8;
-        for j in 0..n {
-            let h = V::load(base.add(16 * V::L * j));
-            hp[j] = h;
-            hk[j] = h.xor(isa, h.swap64(isa));
-        }
+    assert!(m <= HTAB_LEN && n <= G && n * V::L <= m);
+    let base = htab[HTAB_LEN - m..].as_ptr().cast::<u8>();
+    for j in 0..n {
+        // SAFETY: vector j ends at (j + 1) * V::L <= m blocks from base.
+        let h = unsafe { V::load(base.add(16 * V::L * j)) };
+        hp[j] = h;
+        hk[j] = h.xor(isa, h.swap64(isa));
     }
 }
 
 /// Byte-reverse each GHASH block for the reflected representation.
+///
+/// # Safety
+/// `p` must be readable for `16 * V::L` bytes.
 #[inline(always)]
 pub(in crate::cipher) unsafe fn load_data<V: Lanes>(isa: V::Cpu, p: *const u8) -> V {
-    unsafe {
-        let v = V::load(p);
-        v.bswap(isa)
-    }
+    // SAFETY: The caller provides one full unaligned vector.
+    let v = unsafe { V::load(p) };
+    v.bswap(isa)
 }
 
 /// Folds the `n · L` blocks at `p` into `a` with one reduction, using the
 /// powers in `hp`/`hk` (from [`load_powers`] for exactly `n · L` blocks).
+///
+/// # Safety
+/// `1 <= n <= G`. Provide `16 * n * V::L` readable bytes at `p` in one allocation.
 #[inline(always)]
 pub(in crate::cipher) unsafe fn ghash_chunk<V: Lanes>(
     isa: V::Cpu,
@@ -121,22 +125,24 @@ pub(in crate::cipher) unsafe fn ghash_chunk<V: Lanes>(
     p: *const u8,
     n: usize,
 ) -> __m128i {
-    unsafe {
-        let mut acc = Acc::<V>::new(isa);
-        for j in 0..n {
-            let mut d = load_data::<V>(isa, p.add(16 * V::L * j));
-            if j == 0 {
-                d = d.xor(isa, V::lane0(isa, a));
-            }
-            acc.mul(isa, d, hp[j], hk[j]);
+    let mut acc = Acc::<V>::new(isa);
+    for j in 0..n {
+        // SAFETY: j is below the group size, so vector j fits in the supplied range.
+        let mut d = unsafe { load_data::<V>(isa, p.add(16 * V::L * j)) };
+        if j == 0 {
+            d = d.xor(isa, V::lane0(isa, a));
         }
-        acc.reduce(isa)
+        acc.mul(isa, d, hp[j], hk[j]);
     }
+    acc.reduce(isa)
 }
 
 /// GHASH over the `n` blocks at `p`: full chunks of `G · L` blocks,
 /// then one chunk of the whole vectors left, then (narrower `V` only) the
 /// last `< L` blocks in 128-bit form.
+///
+/// # Safety
+/// `p` must be readable for `16 * n` bytes in one allocation.
 #[inline(always)]
 pub(in crate::cipher) unsafe fn ghash_run<V: Lanes>(
     isa: V::Cpu,
@@ -145,6 +151,8 @@ pub(in crate::cipher) unsafe fn ghash_run<V: Lanes>(
     mut p: *const u8,
     mut n: usize,
 ) -> __m128i {
+    // SAFETY: Each group checks its block count against the remaining n before
+    // advancing by that many blocks. The scalar tail uses one block per lane.
     unsafe {
         let l = V::L;
         let mut hp = [V::zero(isa); G];
@@ -266,6 +274,18 @@ pub(super) fn hash_blocks(t: Tier, htab: &HTable, x: u128, data: &[u8]) -> u128 
         Tier::Xmm(isa) => xmm::ghash(isa, htab, x, data),
         Tier::Ymm(isa) => ymm::ghash(isa, htab, x, data),
         Tier::Zmm(isa) => zmm::ghash(isa, htab, x, data),
+    }
+}
+
+#[test]
+fn powers_reject_short_table_suffix() {
+    if let Some(isa) = WideXmm::get() {
+        let result = std::panic::catch_unwind(|| {
+            let mut hp = [Xmm::zero(isa); G];
+            let mut hk = [Xmm::zero(isa); G];
+            load_powers(isa, &[0; HTAB_LEN], 1, 2, &mut hp, &mut hk);
+        });
+        assert!(result.is_err());
     }
 }
 

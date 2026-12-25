@@ -135,7 +135,44 @@ enum Kind {
     System(Box<System>),
 }
 type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
-type SettingsRead = Flight<std::result::Result<Option<SystemSettings>, Arc<Error>>>;
+type SettingsRead = Flight<Reading>;
+
+struct Reading {
+    result: std::result::Result<Option<SystemSettings>, Arc<Error>>,
+    ttl: Option<Duration>,
+}
+
+fn cache_settings_error(error: &Error, whole: bool) -> bool {
+    use crate::{
+        MacOsSettingsFailure as Mac, SettingsFileFailure as File, SettingsProgramFailure as Program,
+    };
+    match error {
+        Error::SettingsProgram { cause, .. } => match cause {
+            Program::ReaderCapacity | Program::WorkerStart(_) | Program::Stopped => false,
+            Program::Deadline => whole,
+            Program::Spawn(_)
+            | Program::MissingOutput
+            | Program::ReadOutput
+            | Program::Wait
+            | Program::OutputLimit
+            | Program::InvalidUtf8
+            | Program::Exit(_) => true,
+        },
+        Error::KdeSettings(cause) => match cause {
+            File::ReaderCapacity | File::WorkerStart(_) | File::Stopped => false,
+            File::Deadline => whole,
+            File::Read(_) | File::TooLong | File::InvalidUtf8 => true,
+        },
+        Error::MacOsSettings(cause) => match cause {
+            Mac::ReaderCapacity | Mac::WorkerStart | Mac::Stopped => false,
+            Mac::Deadline => whole,
+            Mac::Store(_) | Mac::Unreadable => true,
+        },
+        Error::SystemRead(inner) => cache_settings_error(inner, whole),
+        // A custom reader can return any other error.
+        _ => true,
+    }
+}
 
 struct System {
     /// `NO_PROXY` holds for the system's proxies too.
@@ -367,17 +404,10 @@ impl Resolver {
         let entry = {
             let now = self.0.clock.now();
             let mut read = crate::util::lock(&system.read);
-            if read.done().is_some_and(|(at, result)| {
-                let ttl = if result.is_err() {
-                    Some(
-                        system
-                            .refresh
-                            .map_or(system.failure_ttl, |r| r.min(system.failure_ttl)),
-                    )
-                } else {
-                    system.refresh
-                };
-                ttl.is_some_and(|ttl| now.saturating_duration_since(at) >= ttl)
+            if read.done().is_some_and(|(at, reading)| {
+                reading
+                    .ttl
+                    .is_some_and(|ttl| now.saturating_duration_since(at) >= ttl)
             }) {
                 expired = Some(std::mem::take(&mut *read));
             }
@@ -385,14 +415,24 @@ impl Resolver {
         };
         drop(expired);
         let reader = Arc::clone(&system.reader);
+        let whole = time.is_whole();
+        let refresh = system.refresh;
+        let failure_ttl = system.failure_ttl;
         let read = entry.join(runner, time, move |end| {
             let result = reader(end).map_err(Arc::new);
             straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySettingsRefreshed {
                 succeeded: result.is_ok()
             });
-            result
+            let ttl = match &result {
+                Ok(_) => refresh,
+                Err(error) if cache_settings_error(error, whole) => {
+                    Some(refresh.map_or(failure_ttl, |r| r.min(failure_ttl)))
+                }
+                Err(_) => Some(Duration::ZERO),
+            };
+            Reading { result, ttl }
         });
-        match read.await {
+        match &read.await.result {
             Ok(settings) => Ok(settings.clone()),
             Err(error) => Err(Error::SystemRead(Arc::clone(error))),
         }
@@ -576,7 +616,8 @@ impl ResolverBuilder {
         self.refresh = refresh;
         self
     }
-    /// Maximum cache lifetime of a failed system settings read.
+    /// Maximum cache lifetime of a failed system settings read. A shortage of
+    /// readers or a worker that failed to start allows an immediate retry.
     pub fn settings_failure_ttl(mut self, ttl: Duration) -> Self {
         self.failure_ttl = ttl;
         self
@@ -955,6 +996,35 @@ mod tests {
                 "http://proxy:80"
             );
         }
+    }
+
+    #[test]
+    fn a_short_deadline_is_only_shared_with_the_current_readers() {
+        let late = Error::MacOsSettings(crate::MacOsSettingsFailure::Deadline);
+        assert!(!cache_settings_error(&late, false));
+        assert!(cache_settings_error(&late, true));
+        let start = Error::KdeSettings(crate::SettingsFileFailure::WorkerStart(
+            std::io::Error::other("thread"),
+        ));
+        assert!(!cache_settings_error(&start, true));
+    }
+
+    #[test]
+    fn a_busy_reader_does_not_poison_the_settings_cache() {
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let resolver = Resolver::builder()
+            .environment([("", ""); 0])
+            .settings_reader(move |_| {
+                if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    return Err(Error::KdeSettings(
+                        crate::SettingsFileFailure::ReaderCapacity,
+                    ));
+                }
+                Ok(None)
+            })
+            .build();
+        assert!(resolver.settings().is_err());
+        assert!(resolver.settings().is_ok());
     }
 
     #[test]

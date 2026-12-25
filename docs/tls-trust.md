@@ -34,8 +34,8 @@ the skipped count on the first call to `mozilla()`.
 
 ### `native-roots`
 
-`RootCertStore::native()` and `add_native_roots()` load roots the way OpenSSL
-and Go do on Unix:
+`RootCertStore::native()` and `add_native_roots()` load roots from Unix bundle files
+and hash directories:
 
 1. `SSL_CERT_FILE`, or else the first readable bundle file from the standard
    Linux, BSD, and macOS paths (such as `/etc/ssl/certs/ca-certificates.crt` or

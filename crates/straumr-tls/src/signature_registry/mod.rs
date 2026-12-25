@@ -1,13 +1,7 @@
 //! A registry of digital-signature algorithms, and a whitelist policy
 //! controlling which algorithms a verifier accepts.
 //!
-//! `straumr-tls`'s X.509 chain validation and TLS 1.3 `CertificateVerify` paths
-//! used to each carry a hand-rolled `match` on the algorithm identifier (an
-//! OID for X.509, a `SignatureScheme` code point for TLS). The two switches
-//! duplicated dispatch logic and only handled the subset they were wired for.
-//!
-//! This module replaces both with a single static table - `ALGORITHMS` - of
-//! `SignatureAlgorithm` trait objects. Each entry knows
+//! The static table `ALGORITHMS` holds `SignatureAlgorithm` trait objects. Each entry knows
 //!   * a closed identifier with a stable spelling (e.g. `AlgorithmId::EcdsaP256Sha256`) for policy
 //!     whitelisting,
 //!   * the X.509 `AlgorithmIdentifier` OIDs it matches (a single algorithm
@@ -15,9 +9,7 @@
 //!   * a `verify(key, message, signature)` method over an already-parsed
 //!     [`AnyPublicKey`]. Registry entries never parse SPKI.
 //!
-//! The slice is small (≈10-20 entries) and linear scans cost a few nanoseconds
-//! - dwarfed by the actual asymmetric verification. There is no `HashMap`, no
-//!   `OnceLock`, no init order: the registry is `&'static`.
+//! Lookups scan the static slice linearly.
 //!
 //! What a TLS `SignatureScheme` stands for depends on the version, and is answered in
 //! one place, [`find_by_tls_scheme`], for what is offered and what is checked alike.

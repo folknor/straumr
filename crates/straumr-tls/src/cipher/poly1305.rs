@@ -2,7 +2,7 @@
 //!
 //! Poly1305 evaluates a polynomial in the secret evaluation point `r` modulo
 //! the prime `2¹³⁰ − 5`, then adds the secret pad `s` modulo `2¹²⁸`. The
-//! 130-bit arithmetic is carried in the "donna" limb layouts: three 44-bit
+//! 130-bit arithmetic is carried in two limb layouts: three 44-bit
 //! limbs with `u128` products on 64-bit targets (including x86-64 with
 //! 32-bit pointers), five 26-bit limbs with `u64` products elsewhere.
 //! Both use a branchless final reduction without table lookups.
@@ -241,7 +241,7 @@ impl Drop for Poly1305 {
     }
 }
 
-/// Radix-2⁴⁴ polynomial state (poly1305-donna-64): `r` and `h` in three
+/// Radix-2⁴⁴ polynomial state: `r` and `h` in three
 /// limbs of 44, 44 and 42 bits, partial products as `u128`. Limbs are kept
 /// lazily reduced - a multiplication leaves `h0 < 2⁴⁴`, `h1 < 2⁴⁴ + 2⁹`,
 /// `h2 < 2⁴²`, and the sum of four stripes and a message block stays under
@@ -590,7 +590,7 @@ mod limbs26 {
     }
 }
 
-/// Radix-2²⁶ polynomial state (poly1305-donna-32): `r` and `h` in five
+/// Radix-2²⁶ polynomial state: `r` and `h` in five
 /// 26-bit limbs, partial products as `u64`, for targets without a fast
 /// 64×64→128 multiply.
 #[cfg(any(test, not(any(target_arch = "x86_64", target_pointer_width = "64"))))]
@@ -1087,7 +1087,7 @@ pub(super) mod ifma {
 }
 
 /// AVX2 multi-block Poly1305 polynomial evaluation (x86_64),
-/// poly1305-donna-AVX2 / Goll-Gueron style. Four consecutive 16-byte blocks
+/// Goll-Gueron style. Four consecutive 16-byte blocks
 /// are held limb-sliced in `__m256i` vectors (one 26-bit limb per 64-bit
 /// lane, so `vpmuludq` produces the full 64-bit partial products); two such
 /// stripes advance in lockstep by the parallel-Horner identity

@@ -1,5 +1,5 @@
 use std::{collections::HashMap, fmt};
-use straumr_http_core::grammar::hex_value;
+use straumr_http_core::{Hidden, grammar::hex_value};
 
 /// Raw path captures keyed by their route parameter names.
 #[derive(Default)]
@@ -38,7 +38,7 @@ pub struct RawPath<'a>(&'a str);
 /// Shows the length: a path can hold a token, that of a reset link for one.
 impl fmt::Debug for RawPath<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<{} bytes>", self.0.len())
+        Hidden(self.0.as_bytes()).fmt(f)
     }
 }
 

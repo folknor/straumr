@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
-use crate::text::Line;
+use crate::text::{Line, WholeLine};
 use crate::{Error, ForeignText, Result};
 
 /// A nonempty remote path without NULs. No text conversion or normalization
@@ -109,7 +109,7 @@ impl RemotePath {
 
 impl fmt::Display for RemotePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Line(self.as_bytes()).fmt(f)
+        WholeLine(self.as_bytes()).fmt(f)
     }
 }
 

@@ -96,8 +96,7 @@ fn ecdh_spki(file: &TestFile) {
     });
 }
 
-// Raw SEC1 peer points (uncompressed and compressed). The secp224r1 file's
-// compressed point is the `p ≡ 1 (mod 4)` Tonelli-Shanks decompression.
+// Raw SEC1 peer points (uncompressed and compressed).
 per_curve! {ecdh_ecpoint:
     ecdh_ecpoint_secp256r1 => "ecdh_secp256r1_ecpoint";
     ecdh_ecpoint_secp384r1 => "ecdh_secp384r1_ecpoint";
@@ -141,8 +140,8 @@ fn sec1(x: &[u8], y: &[u8]) -> Vec<u8> {
 /// the public API only: the generator must be on the curve and equal `1·G`,
 /// `n` must be out of range for a scalar while `n − 1` is in range with
 /// `(n − 1)·G = −G = (gx, p − gy)`, which pins `p`, `n`, `G` and - through
-/// the on-curve test and the scalar multiplication - `a` and `b`. Under
-/// `x509` the named-curve OID is pinned too, via a hand-built SPKI.
+/// the on-curve test and the scalar multiplication - `a` and `b`. The
+/// named-curve OID is pinned too, via a hand-built SPKI.
 #[test]
 fn ec_prime_order_curves() {
     check("ec_prime_order_curves", |_, case| {

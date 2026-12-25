@@ -1,9 +1,7 @@
 # Lints and conventions
 
 What `brokkr check` holds the tree to beyond compiling and passing its tests,
-where each rule came from, and how to write an exception. The policy is the
-one the owner's other brokkr workspaces (bifrost, natle, mogwai, piners,
-brokkr itself) share, plus what straumr needs on its own.
+why each rule is there, and how to write an exception.
 
 ## The clippy and rustc lints
 
@@ -13,28 +11,24 @@ crate inherits it with `[lints] workspace = true`. The
 enforces workspace lint inheritance for every member. Run
 `brokkr clippy -p <crate> --all-features` to inspect a crate's diagnostics.
 
-The clippy list is the house list: the style, error-handling, async-safety,
-type-safety and no-placeholder groups that bifrost, natle and brokkr deny,
-with `regex_creation_in_loops`, `needless_pass_by_value` and
-`let_underscore_must_use` that brokkr, mogwai and piners add. The cast lints
+The clippy list has groups for style, error handling, async safety, type
+safety and placeholders. The cast lints
 (`cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`) matter
 most here: a length that silently wraps in a parser is a protocol bug.
 `unfulfilled_lint_expectations` is denied for the workspace, so a stale `#[expect]` fails.
 
 Left out, on purpose:
 
-- mogwai and piners also deny `match_same_arms`, `redundant_else`,
-  `unnested_or_patterns` and `map_unwrap_or`. Two of five workspaces is a
-  project choice, not the house standard.
-- brokkr denies `unwrap_used`, `expect_used`, `panic`, `too_many_lines` and
-  `cognitive_complexity`. That is a binary's policy; a library crate's tests
-  and its proven-infallible internals are written with them.
-- mogwai and piners deny `unreachable_pub`, `rust_2018_idioms` and friends at
-  the rustc level, and the rustdoc link lints with them. The rustdoc lints do
-  nothing without a rustdoc phase in the check, which costs check time
-  (`check-time.md`); they are not adopted until that is measured.
-- natle's `print_stdout` and `print_stderr` guard its logging owner. Straumr
-  routes event logging through the optional adapter in `straumr-diagnostics`.
+- `match_same_arms`, `redundant_else`, `unnested_or_patterns` and
+  `map_unwrap_or` are matters of taste.
+- `unwrap_used`, `expect_used`, `panic`, `too_many_lines` and
+  `cognitive_complexity` suit a binary. A library's tests and its
+  proven-infallible internals are written with what they forbid.
+- The rustdoc link lints do nothing without a rustdoc phase in the check, which
+  costs check time (`check-time.md`). They are not adopted until that is measured.
+  `brokkr check --script release` builds the documentation with warnings denied.
+- `print_stdout` and `print_stderr`: event logging goes through the optional
+  adapter in `straumr-diagnostics`, which `diagnostic-facade-owner` guards.
 
 ## Options of connected sockets
 
@@ -117,9 +111,14 @@ organization settings apply only when running cargo-deny. A new dependency with 
 is added to `allow` only after reading its licence, with the crate named in a
 comment if only one crate needs it.
 
-The separate `workspace` script checks dependency inheritance, production
+The `workspace` script compares dependency examples with the family version and
+the README and CI toolchains with the minimum Rust version. It checks that the
+workflows agree on nextest, that each job outlasts its combined step budgets
+and that each nextest run has time to report after its global timeout.
+
+It also checks dependency inheritance, production
 features that mention dev-only dependencies, that Tokio is optional in every published
-crate and no default feature turns it on, that a crate's own `clippy.toml` has the
+crate and no default feature turns it on even through sibling features, that a crate's own `clippy.toml` has the
 root's list, and that the sweeps with every
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
 packages) list every package and feature.
@@ -148,7 +147,7 @@ In `brokkr.toml`, all text-only and fast:
   dashes, ellipses or invisible characters in source or docs.
 - `docs-cite-no-line-numbers`: docs cite a file and a symbol, never a file
   with a line number after a colon, since line numbers drift.
-- `durable-text-never-cites-notes`: code, docs and manifests never point into
+- `durable-text-never-cites-notes`: code, docs, manifests, workflows and bench scripts never point into
   the transient findings folder; they carry the context inline instead.
 - `build-scripts-set-no-rustc-env`: a changing build-script env recompiles
   the package graph on every check.
@@ -195,14 +194,33 @@ In `brokkr.toml`, all text-only and fast:
   `straumr-tls` cfg, doc or README names a Cargo feature the crate does not
   declare. The crate was cut from a larger one whose features its prose kept
   describing.
+- `no-audit-labels`: a comment does not carry the number that some old review gave
+  its subject, since nobody can look it up. The rule knows the forms that were found
+  here. The numbers in `straumr-ws`'s `tests/attacks.rs` are its own.
+- `no-module-wide-casts`: the scope that [Writing an exception](#writing-an-exception)
+  refuses to the parsers of `straumr-tls` and `straumr-sftp`.
+- `doc-examples-compile`: no Rust example in a crate is marked `ignore`. One that cannot
+  run here is `no_run`, and what is no Rust says so, such as `text`.
+- `test-trust-owner`: a test that needs some `SystemTrust` takes it from
+  `tests/support/trust.rs` of `straumr-tls`, which needs no installed roots where trust
+  comes from files. One that is about the machine's trust, or about what the constructor
+  refuses, ends the line in `// machine trust`.
+- `tls-evidence` (a script check, `scripts/check_tls_evidence.py`): each path and test that
+  the conformance table in `straumr-tls`'s `HANDSHAKE.md` names is in the crate.
 
-Not adopted: natle's and piners' no-shouting family. straumr quotes RFC 2119
-requirement keywords (MUST, SHOULD, MUST NOT) throughout, and in a protocol
-stack those capitals are the specification's, not emphasis.
+Not adopted:
+
+- A rule against emphasis in capitals. straumr quotes RFC 2119 requirement keywords (MUST,
+  SHOULD, MUST NOT) throughout, and in a protocol stack those capitals are the
+  specification's.
+- A rule that `<{} bytes>`, which stands for hidden text, is formatted only by
+  `Hidden` in `straumr-http-core` and its counterpart in `straumr-sftp`. It would find
+  only a copy that prints the same. What does harm, a type that prints the text itself or
+  its length in some other form, it cannot see. The redaction tests look at the output.
 
 ## Formatting
 
-`rustfmt` defaults, as in every other workspace; there is no `rustfmt.toml`.
+`rustfmt` defaults; there is no `rustfmt.toml`.
 Run `brokkr fmt` before committing.
 
 ## Package file inventory
@@ -210,7 +228,9 @@ Run `brokkr fmt` before committing.
 `brokkr check --script package-files` compares Cargo's release file lists
 with the README, the other Markdown files, notices and licences of each crate, and its
 copies of `LICENSE-MIT` and `LICENSE-APACHE` with those at the root. Every published crate
-has to have these, and nothing that belongs to the repository alone. The workspace
+has to have a README and the two licences. `NOTICE` and `LICENSES/` are for a crate with
+borrowed work, and one without has neither. Nothing that belongs to the repository alone
+may be in a package. The workspace
 check also requires dated copyright notices from copied licence texts to appear
 in each crate's `NOTICE`.
 

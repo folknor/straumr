@@ -672,18 +672,3 @@ Beside it in `all.py`:
 
 Fix: print the captured output whole when a run fails; catch the timeout and say which run and what the peer returned.
 Enforceable: no, short of a test of the harness against a fake peer.
-
-## BUG-068 - A test of failed uploads over HTTP/2 fails now and then
-
-*Seen once in a full gate on 2026-12-25, not reproduced; paths relative to `crates/straumr-server/`.*
-
-`a_failed_upload_is_told_if_its_handler_does_not_come_back` in `tests/http2.rs` failed once in the case
-`(Tokio, false) Panics http2=true late=true`, with an event `(Response, Transport)` that it does not expect. The next
-run passed with nothing changed for it.
-
-A guess, not checked: the client is dropped while the server still writes its reply to the request that panicked, so
-the reply fails as well and is reported. Whether that is older than the fourth hygiene wave, which changed the HTTP/2
-engine in `straumr-http-core`, is not known either.
-
-Move: find out which it is. If the event is right, the test has to allow for it or keep its client until the reply
-has been read. If it is not, the server reports a failure of the client's as its own.

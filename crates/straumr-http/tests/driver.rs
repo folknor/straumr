@@ -2003,7 +2003,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
                     return Err(error);
                 }
                 let mut transport = Tcp.connect(target).await?;
-                transport.forward = Some(Box::new(Foreign(error, at)));
+                transport.route = TransportRoute::Forward(Box::new(Foreign(error, at)));
                 Ok(transport)
             })
         }
@@ -2308,7 +2308,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
                 return Tcp.connect(target);
             }
             let mut transport = Transport::origin(OneByte(*self), Protocol::Http1);
-            transport.forward = Some(Box::new(*self));
+            transport.route = TransportRoute::Forward(Box::new(*self));
             Box::pin(async move { Ok(transport) })
         }
     }
@@ -2664,7 +2664,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
             let login = Route(std::sync::Arc::<_>::clone(&self.0));
             Box::pin(async move {
                 let mut stream = Tcp.connect(target).await?;
-                stream.forward = Some(Box::new(login));
+                stream.route = TransportRoute::Forward(Box::new(login));
                 Ok(stream)
             })
         }

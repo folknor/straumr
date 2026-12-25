@@ -2,10 +2,10 @@
 #[cfg(feature = "client")]
 pub(crate) mod request;
 pub(crate) mod response;
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt};
 
 /// How an outgoing message's body is supplied.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum OutBody {
     /// Nothing was said of one, so there is none.
     Empty,
@@ -29,11 +29,13 @@ impl OutBody {
     }
 }
 
-pub(crate) fn body_debug(body: &OutBody) -> String {
-    match body {
-        OutBody::Empty => "none".into(),
-        OutBody::Full(b) => format!("{} bytes", b.len()),
-        OutBody::Length(n) => format!("streamed, {n} bytes"),
-        OutBody::Chunked => "streamed, chunked".into(),
+impl fmt::Debug for OutBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("none"),
+            Self::Full(b) => write!(f, "{:?}", crate::Hidden(b)),
+            Self::Length(n) => write!(f, "streamed, {n} bytes"),
+            Self::Chunked => f.write_str("streamed, chunked"),
+        }
     }
 }

@@ -359,7 +359,7 @@ examples and the code responsible for each rule.
 | Nobody who has said goodbye during the handshake sends more of it | `conn/common.rs`, `conn/record12.rs` | `tls12_no_flight_follows_an_early_close_notify`, `a_goodbye_withdraws_the_request` |
 | [Secrets are forgotten](https://www.rfc-editor.org/rfc/rfc8446.html#section-6) with a connection that failed, whoever noticed | `connection/session.rs`, `../stream/failure.rs` | `a_failed_handshake_leaves_no_engine`, `a_connection_that_fails_later_keeps_what_was_settled`, `a_stream_that_failed_and_is_over_has_no_secrets_left`, `a_blocking_transport_that_panics_ends_both_directions`, `a_goodbye_after_a_failed_read_needs_no_secrets_once_it_is_said` |
 | Nothing goes to a peer that has ended the connection with an alert | `connection/mod.rs` | `a_client_that_gives_up_early_is_heard_and_sent_nothing`, `an_alert_of_the_peer_drops_what_was_queued` |
-| Ed25519 authenticates nobody | `signature_registry/`, `conn/peer.rs`, `crypto/sign.rs` | `ed25519_is_refused_from_either_role`, `openssl_ed25519_identities_find_no_scheme`, `verifiers_refuse_by_cause` |
+| Ed25519 authenticates nobody | `../signature_registry/`, `conn/peer.rs`, `crypto/sign.rs` | `ed25519_is_refused_from_either_role`, `openssl_ed25519_identities_find_no_scheme`, `verifiers_refuse_by_cause` |
 
 Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that
 supports X25519MLKEM768, SecP384r1MLKEM1024, the EMS switch and `s_server -status_all` (3.6). The local peers exchange data

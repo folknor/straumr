@@ -161,7 +161,7 @@ fn large_feed_is_terminal_on_error_and_preserves_authenticated_prefix() {
     }
 }
 
-/// TLS-CORE-5 - the deferred server used to re-parse its whole peek
+/// The deferred server used to re-parse its whole peek
 /// buffer from offset 0 on every `feed`, so a ClientHello chopped into
 /// one-byte-payload records and delivered a byte at a time cost
 /// O(records²) header parses before it resolved. The peeker keeps a

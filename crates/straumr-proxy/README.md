@@ -21,8 +21,7 @@ let client = BlockingClient::new(Config {
     connector: Arc::new(HttpConnector::new(proxies)),
     ..Config::default()
 });
-let page = client.send(Request::get("https://example.com/")?)?.text()?;
-# drop(page);
+let _page = client.send(Request::get("https://example.com/")?)?.text()?;
 # Ok(())
 # }
 # fn main() {}

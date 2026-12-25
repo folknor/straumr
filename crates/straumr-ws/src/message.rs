@@ -3,16 +3,9 @@
 
 use std::{fmt, string::String, vec::Vec};
 
+use straumr_http_core::Hidden;
+
 use crate::{close::OwnedCloseFrame, frame::ControlPayload};
-
-/// Shows the length of what the peers tell each other. It is not for a log.
-pub(crate) struct Hidden<'a>(pub(crate) &'a [u8]);
-
-impl fmt::Debug for Hidden<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<{} bytes>", self.0.len())
-    }
-}
 
 /// An owned message, as the drivers send and receive it.
 /// [`Event`](crate::Event) is the borrowed, zero-copy form.

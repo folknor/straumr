@@ -305,7 +305,7 @@ mod tests {
     }
 
     /// The incomplete-buffer path must not re-copy every buffered fragment on
-    /// each call (finding: quadratic re-parse). Feeding a long prefix of a
+    /// each call, which is quadratic. Feeding a long prefix of a
     /// heavily-fragmented ClientHello one record at a time - the pattern the
     /// version-auto server front end produces - has to stay fast; before the
     /// pre-scan this loop copied O(n²) bytes.
@@ -333,7 +333,7 @@ mod tests {
         }
     }
 
-    /// TLS-CORE-5 - RFC 8446 §5.1: zero-length handshake fragments MUST NOT
+    /// RFC 8446 §5.1: zero-length handshake fragments MUST NOT
     /// be sent; a peer that emits them is only spending our parse budget.
     #[test]
     fn zero_length_handshake_fragment_is_rejected() {
@@ -353,7 +353,7 @@ mod tests {
         ));
     }
 
-    /// TLS-CORE-5 - the incremental peeker must parse each record exactly
+    /// The incremental peeker must parse each record exactly
     /// once no matter how the transport segments the bytes. A ClientHello
     /// padded to a few thousand bytes, chopped into one-byte-payload records
     /// and delivered one byte at a time used to be re-scanned from offset 0

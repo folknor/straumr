@@ -362,6 +362,13 @@ mod tests {
         x509::{Certificate, Time, Validity},
     };
 
+    #[cfg(feature = "system-trust")]
+    mod trust {
+        use straumr_tls::SystemTrust;
+
+        include!("../../straumr-tls/tests/support/trust.rs");
+    }
+
     fn refusal(e: &io::Error) -> Option<AlertDescription> {
         Some(Error::of(e)?.certificate()?.alert())
     }
@@ -694,7 +701,7 @@ mod tests {
             roots(),
             TlsPolicy::dangerously_accept_invalid_certificates(),
             #[cfg(feature = "system-trust")]
-            TlsPolicy::with_system_trust(straumr_tls::SystemTrust::new().unwrap()),
+            TlsPolicy::with_system_trust(trust::test_trust([])),
         ] {
             assert_eq!(config(&policy).unwrap().offer().groups.len(), 4);
             let narrow = policy.with_client_policy(ClientPolicy::public().hybrid_only());
@@ -735,7 +742,7 @@ mod tests {
     #[cfg(feature = "system-trust")]
     #[test]
     fn system_trust_refuses_a_stranger() {
-        let trust = straumr_tls::SystemTrust::new().unwrap();
+        let trust = trust::test_trust([]);
         let (client, _) = connect(&TlsPolicy::with_system_trust(trust), &[], async {});
         let e = client.unwrap_err();
         assert_eq!(refusal(&e), Some(AlertDescription::UnknownCa));

@@ -183,18 +183,19 @@ Contributions require agreeing to the short [Contributor License Agreement](CLA.
 
 ## Acknowledgements
 
-Straumr builds on code and data from these projects. Each crate's `NOTICE`
-file says what was taken, from which commit, and what was changed; upstream
-license texts are in each crate's `LICENSES/`.
+Straumr builds on code and data from these projects. The `NOTICE` file of each
+crate that uses them says what was taken, from which commit, and what was changed; upstream
+license texts are in its `LICENSES/`.
 
 | Project | License | Used in |
 | --- | --- | --- |
 | [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-tls: crypto, TLS, X.509, and ML-DSA base |
+| [BearSSL](https://www.bearssl.org/), Thomas Pornin | MIT | straumr-tls: circuit of the constant-time AES S-box |
 | [PuTTY](https://www.chiark.greenend.org.uk/~sgtatham/putty/), Simon Tatham | MIT | straumr-tls: SHA-512 with AArch64 instructions |
 | [ureq](https://github.com/algesten/ureq), Martin Algesten | MIT | straumr-tls: ureq connector |
 | [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), 1Password | MIT | straumr-tls: Windows certificate verification |
 | [Valgrind](https://sourceware.org/git/valgrind.git) headers, Julian Seward | BSD-style | straumr-tls: constant-time test harness |
-| [http-net](https://github.com/jamesgober/http-net), [parse-net](https://github.com/jamesgober/parse-net), [h2-net](https://github.com/jamesgober/h2-net), [ws-net](https://github.com/jamesgober/ws-net), James Gober | MIT OR Apache-2.0 | straumr-http-core, straumr-http, straumr-ws |
+| [http-net](https://github.com/jamesgober/http-net), [parse-net](https://github.com/jamesgober/parse-net), [h2-net](https://github.com/jamesgober/h2-net), [ws-net](https://github.com/jamesgober/ws-net), James Gober | MIT OR Apache-2.0 | straumr-http-core, straumr-ws |
 | [serve-net](https://github.com/jamesgober/serve-net), [web-net](https://github.com/jamesgober/web-net), [net-io](https://github.com/jamesgober/net-io), [compress-lib](https://github.com/jamesgober/compress-lib), James Gober | MIT | straumr-server |
 | [rama](https://github.com/plabayo/rama), Glen Henri J. De Cauwsemaecker (and hyper, Sean McArthur) | MIT | straumr-http-core, straumr-proxy, straumr-server |
 | [coqui-proxy](https://github.com/Boriken-Dev/coqui-proxy), jose-pr | MIT OR Apache-2.0 | straumr-proxy |

@@ -440,7 +440,7 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     let draws = AtomicUsize::new(0);
     let mut client = Connection::try_client_with_entropy(move |bytes| {
         if draws.fetch_add(1, Ordering::Relaxed) == 1 {
-            return Err(WsError::RandomUnavailable);
+            return Err(straumr_ws::EntropyError::Unavailable);
         }
         bytes.fill(7);
         Ok(())
@@ -455,7 +455,9 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     // batch while writing, after 255 fragments are already in the queue.
     assert_eq!(
         client.send_binary(&[0; 256 * 125]),
-        Err(WsError::RandomUnavailable)
+        Err(WsError::RandomUnavailable(
+            straumr_ws::EntropyError::Unavailable
+        ))
     );
     assert_eq!(client.output(), before);
     assert_eq!(client.stats().messages_out, 0);

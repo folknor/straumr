@@ -302,7 +302,7 @@ mod avx2 {
 }
 
 /// Parallel one-shot Keccak sponges over short (single-block) inputs, squeezed
-/// a rate block at a time - the shape of the FIPS 203/204/205 expansion XOFs
+/// a rate block at a time - the shape of the ML-KEM matrix expansion
 /// (`SHAKE(seed ‖ indices)` squeezed until rejection sampling finishes).
 ///
 /// Generic over the lane count and the capability `K` that permutes that many

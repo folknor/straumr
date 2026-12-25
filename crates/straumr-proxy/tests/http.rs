@@ -150,13 +150,12 @@ fn origin_certificates_and_address_overrides() {
         other,
         TlsPolicy::with_roots(straumr_tls::tls::RootCertStore::mozilla()),
     ];
-    // The default also wants the installed roots where `native-roots` is on.
-    // Windows has no bundle of them, and then no handshake begins.
+    // The default also wants the installed roots where `native-roots` is on. Windows
+    // has no bundle of them, nor has every other host, and then no handshake begins.
     match TlsPolicy::configured() {
         Ok(_) => untrusting.push(TlsPolicy::default()),
         Err(missing) => {
-            let expected = cfg!(windows) && missing.kind() == std::io::ErrorKind::NotFound;
-            assert!(expected, "{missing}");
+            assert_eq!(missing.kind(), std::io::ErrorKind::NotFound, "{missing}");
             let error = refused(TlsPolicy::default());
             assert_eq!(error.kind(), straumr_http::ErrorKind::TlsSetup);
             assert_eq!(cause(&error), (std::io::ErrorKind::NotFound, false));
@@ -188,6 +187,13 @@ fn origin_certificates_and_address_overrides() {
     assert_eq!(page.unwrap(), "origin");
     assert!(contains(&proxy_log, &format!("CONNECT {https} ")));
 }
+#[cfg(feature = "system-trust")]
+mod trust {
+    use straumr_tls::SystemTrust;
+
+    include!("../../straumr-tls/tests/support/trust.rs");
+}
+
 /// The forwarded `system-trust` feature: the machine does not know the test
 /// origin's certificate, so a tunnelled request to it is refused.
 #[cfg(feature = "system-trust")]
@@ -195,7 +201,7 @@ fn origin_certificates_and_address_overrides() {
 fn system_trust_refuses_a_private_origin() {
     let (https, log, _) = https_origin();
     let (addr, _) = proxy(Rules::default());
-    let trust = straumr_tls::SystemTrust::new().unwrap();
+    let trust = trust::test_trust([]);
     let c = client(
         ProxyConnector::new(explicit(&format!("http://{addr}")))
             .with_origin_tls(TlsPolicy::with_system_trust(trust)),

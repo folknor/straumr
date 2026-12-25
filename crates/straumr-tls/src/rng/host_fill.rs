@@ -121,9 +121,6 @@ fn fill_one(chunk: &mut [u8], host: &mut impl FnMut(&mut [u8]) -> i32) -> Result
     }
 }
 
-// The mock host records every request length in a `Vec`, and two of the cases
-// need buffers larger than `MAX_CHUNK` (64 KiB) to cross a chunk boundary at
-// all, so the tests - not the module under test - need a heap.
 #[cfg(test)]
 mod tests {
     use super::*;

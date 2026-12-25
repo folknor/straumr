@@ -46,7 +46,7 @@ pub enum Error {
     KdeSettings(SettingsFileFailure),
     /// System Configuration of macOS did not give its proxy settings.
     MacOsSettings(MacOsSettingsFailure),
-    /// A cached system settings read failure.
+    /// A shared system settings read failure.
     SystemRead(std::sync::Arc<Error>),
     /// WinHTTP could not return the current user's proxy configuration.
     WinHttpSettings(u32),
@@ -124,14 +124,13 @@ pub enum Error {
     Protocol(ProxyViolation),
     /// A sans-IO `Handshake` was driven in a way its contract forbids.
     Misuse(Misuse),
-    /// An internal invariant of the handshake did not hold. A bug here.
+    /// An internal invariant of the connector or handshake did not hold. A bug here.
     Internal(Invariant),
     /// The proxy closed the connection during the handshake.
     Closed,
-    /// A PAC script could not be loaded, failed, or named nothing usable.
+    /// A standalone `PacScript` failed or `parse_pac_result` found no usable route.
+    /// Resolver lookups report script failures through [`Self::PacLookup`].
     Script(ScriptFailure),
-    /// The system PAC engine (WinHTTP or CFNetwork) failed.
-    NativePac(NativePacFailure),
     /// A PAC lookup failed, with its discovery source and redacted cause.
     PacLookup {
         discovery: PacDiscovery,
@@ -191,7 +190,6 @@ impl Error {
             | Self::Misuse(_)
             | Self::Internal(_)
             | Self::Script(_)
-            | Self::NativePac(_)
             | Self::PacLookup { .. }
             | Self::MissingEngine => false,
         }
@@ -445,8 +443,9 @@ reasons! {
 }
 
 reasons! {
-    /// Handshake states that should be impossible.
+    /// Internal states that should be impossible.
     Invariant {
+        EmptyPlan => "no route or address to try",
         HttpEvent => "unexpected HTTP client event",
         HttpInput => "HTTP client did not accept the requested input",
         LoginPlan => "a login step without its login",
@@ -463,7 +462,6 @@ reasons! {
         Quarantined => "the script is set aside after hanging",
         /// The script did not answer in time, and is now set aside.
         NoAnswer => "the script takes too long",
-        Stopped => "the script stopped",
         LoadTimeout => "the script takes too long to load",
         WorkerCapacity => "script worker capacity exhausted",
         WorkerStart => "the thread for the script could not be started",
@@ -484,6 +482,7 @@ reasons! {
 reasons! {
     /// Why discovery could not find out where this network has its PAC script.
     WpadFailure {
+        ReaderStart => "the discovery reader could not start",
         LeaseDeadline => "the DHCP lease was not read in time",
         Lease => "the DHCP lease cannot be read",
         DomainDeadline => "the domain of this host was not read in time",
@@ -496,6 +495,7 @@ reasons! {
 reasons! {
     /// Why a PAC script could not be fetched.
     PacFetchFailure {
+        ReaderStart => "the script reader could not start",
         Deadline => "the fetch deadline expired",
         Location => "script location",
         FileUnreadable => "the script file cannot be read",
@@ -816,7 +816,6 @@ impl fmt::Debug for Error {
             Self::Internal(what) => one(f, "Internal", what),
             Self::Closed => f.write_str("Closed"),
             Self::Script(what) => one(f, "Script", what),
-            Self::NativePac(what) => one(f, "NativePac", what),
             Self::PacLookup { discovery, cause } => f
                 .debug_struct("PacLookup")
                 .field("discovery", discovery)
@@ -887,6 +886,7 @@ impl fmt::Display for Error {
             Self::Socks(reply) => write!(f, "the proxy refused the tunnel ({reply})"),
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
             Self::Misuse(what) => write!(f, "proxy handshake misuse: {what}"),
+            Self::Internal(Invariant::EmptyPlan) => f.write_str("proxy connector bug: empty plan"),
             Self::Internal(what) => write!(f, "proxy handshake bug: {what}"),
             Self::Closed => f.write_str("the proxy closed the connection during setup"),
             Self::PacLookup { discovery, .. } => f.write_str(match discovery {
@@ -895,7 +895,6 @@ impl fmt::Display for Error {
                 PacDiscovery::Wpad => "discovery of a PAC script gave no route",
             }),
             Self::Script(what) => write!(f, "proxy auto-configuration failed: {what}"),
-            Self::NativePac(what) => write!(f, "proxy auto-configuration failed: {what}"),
             Self::MissingEngine => {
                 f.write_str("the settings name a PAC script and the pac feature is off")
             }
@@ -947,7 +946,6 @@ impl std::error::Error for Error {
             | Self::Internal(_)
             | Self::Closed
             | Self::Script(_)
-            | Self::NativePac(_)
             | Self::MissingEngine => None,
         }
     }
@@ -988,7 +986,6 @@ impl Error {
             | Self::Entropy(_)
             | Self::Internal(_)
             | Self::Script(_)
-            | Self::NativePac(_)
             | Self::PacLookup { .. } => io::ErrorKind::Other,
         }
     }

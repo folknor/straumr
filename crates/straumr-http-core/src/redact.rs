@@ -13,7 +13,7 @@ use std::fmt;
 use crate::grammar::is_token;
 
 /// Text or bytes of a message, shown as their length.
-pub(crate) struct Hidden<'a>(pub(crate) &'a [u8]);
+pub struct Hidden<'a>(pub &'a [u8]);
 
 impl fmt::Debug for Hidden<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

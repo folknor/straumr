@@ -58,7 +58,8 @@ pub struct Target {
     /// with the clock that all of them are judged by.
     pub deadline: Cutoff,
     /// The stream will carry more than HTTP, such as a WebSocket after its
-    /// upgrade. A proxy has to tunnel it, so `Transport::forward` stays empty.
+    /// upgrade. A proxy has to tunnel it, so the answer is no
+    /// [`TransportRoute::Forward`].
     pub requirement: RouteRequirement,
 }
 /// URL host views for HTTP, DNS and certificate matching. The wire
@@ -199,20 +200,33 @@ pub trait ForwardExchange: Send {
         asked: Dispatch,
     ) -> Result<()>;
 }
-pub struct Transport {
-    /// Set if `io` leads to a proxy that forwards, and not to the origin. Then the
-    /// connection is for a single request in absolute form, prepared with this.
-    /// Whoever takes it out has to see that `io` is not used for anything else
-    /// afterwards, whether or not that request is ever sent: with `None` here it
-    /// looks like a connection to the origin. Taking the `Transport` apart by value
-    /// is the safe way.
+/// Whom [`Transport::io`] leads to, and what is spoken there.
+pub enum TransportRoute {
+    /// To the origin itself, also through a tunnel.
+    Origin(Protocol),
+    /// To a proxy that forwards. The connection is for a single request in absolute
+    /// form, prepared with this. Such a request is always HTTP/1.1.
+    ///
+    /// Whoever takes the proxy out has to see that the stream is not used for anything
+    /// else afterwards, whether or not that request is ever sent. Taking the
+    /// `Transport` apart by value is the way.
     ///
     /// A connector that puts a stream of its own around the `io` of another's `Transport`
     /// and keeps this may not take bytes there that the stream inside has not taken: how
     /// far the request came decides what an answer says about its credentials.
-    pub forward: Option<Box<dyn ForwardProxy>>,
+    Forward(Box<dyn ForwardProxy>),
+}
+impl TransportRoute {
+    pub const fn protocol(&self) -> Protocol {
+        match self {
+            Self::Origin(protocol) => *protocol,
+            Self::Forward(_) => Protocol::Http1,
+        }
+    }
+}
+pub struct Transport {
+    pub route: TransportRoute,
     pub io: Box<dyn Duplex>,
-    pub protocol: Protocol,
     /// Whose TLS it is that `io` runs itself, so that an error with a
     /// [`tls::Error`](straumr_tls::tls::Error) as its payload is about that peer:
     /// the proxy's, if a plain HTTP connection goes through an `https` proxy.
@@ -405,9 +419,8 @@ impl Transport {
     /// [`tls_peer`](Self::tls_peer) and [`origin_handshake`](Self::origin_handshake).
     pub fn origin(io: impl Duplex + 'static, protocol: Protocol) -> Self {
         Self {
+            route: TransportRoute::Origin(protocol),
             io: Box::new(io),
-            protocol,
-            forward: None,
             tls_peer: None,
             origin_handshake: None,
         }

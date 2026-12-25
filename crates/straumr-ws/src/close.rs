@@ -1,7 +1,7 @@
 //! Close status codes (RFC 6455 section 7.4 and the IANA registry).
 
-use crate::message::Hidden;
 use core::fmt;
+use straumr_http_core::Hidden;
 
 /// A Close frame status code.
 ///

@@ -820,7 +820,7 @@ async fn third_write(
     reply: impl Fn(u32) -> Option<Vec<u8>> + Send + Clone + 'static,
 ) -> (Sftp, Arc<Notify>) {
     let options = SessionOptions {
-        chunk_size: std::num::NonZeroU32::MIN,
+        chunk_size: straumr_sftp::ChunkSize::new(1).unwrap(),
         ..quick()
     };
     let third = Arc::new(Notify::new());
@@ -984,7 +984,7 @@ fn the_error_of_a_sink_or_source_comes_back_as_it_was() {
 fn a_download_delivers_what_came_before_the_end() {
     run(async {
         let options = SessionOptions {
-            chunk_size: std::num::NonZeroU32::new(4).unwrap(),
+            chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
             ..quick()
         };
         let mut reads = Vec::new();
@@ -1045,7 +1045,7 @@ fn a_refused_write_ends_the_wait_for_the_source() {
     for breaks in [false, true] {
         run(async {
             let options = SessionOptions {
-                chunk_size: std::num::NonZeroU32::new(4).unwrap(),
+                chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
                 ..quick()
             };
             let mut writes = Vec::new();
@@ -1095,7 +1095,7 @@ fn a_refused_write_ends_the_wait_for_the_source() {
 fn a_checkpoint_moves_while_the_source_is_waited_for() {
     run(async {
         let options = SessionOptions {
-            chunk_size: std::num::NonZeroU32::new(4).unwrap(),
+            chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
             ..quick()
         };
         let mut sftp =
@@ -1116,7 +1116,7 @@ fn a_checkpoint_moves_while_the_source_is_waited_for() {
 fn an_answer_with_the_end_behind_it_moves_the_checkpoint() {
     run(async {
         let options = SessionOptions {
-            chunk_size: std::num::NonZeroU32::new(4).unwrap(),
+            chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
             ..quick()
         };
         let mut sftp = scripted_async_with(options, &[], |r| async move {
@@ -1526,7 +1526,7 @@ fn a_short_reply_is_delivered_before_the_last_words() {
         take 26 >/dev/null; take 17 <&3; take 26 >/dev/null; take 15 <&3; \
         exec sleep 30 >&-";
     let options = || SessionOptions {
-        chunk_size: std::num::NonZeroU32::new(4).unwrap(),
+        chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
         last_words_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(300)).unwrap(),
         ..quick()
     };
@@ -2030,7 +2030,7 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
     });
     let options = SessionOptions {
         clock: Some(Arc::<Gated>::clone(&clock)),
-        chunk_size: std::num::NonZeroU32::new(2).unwrap(),
+        chunk_size: straumr_sftp::ChunkSize::new(2).unwrap(),
         ..quick()
     };
     let (writer_wrote, written) = channel();

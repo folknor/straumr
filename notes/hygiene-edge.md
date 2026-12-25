@@ -289,36 +289,6 @@ sets of sentences for them. `Unanswered` and `Unread` in `aside.rs` are the comm
 core. If they were public (`ReadFailure`), each source would add its own part and the
 mapping closures would go. Enforce: the type.
 
-## EDGE-020 - Public error variants of the proxy crate that cannot arrive
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Error::NativePac`: `Engine::evaluate` maps every one to `PacLookup` through
-`Source::native_error`, and there is no public way to an engine besides. `Error::Script`
-arrives from `PacScript` and `parse_pac_result` only. The rustdoc of both presents them
-as results of a lookup, and `route_failure`, `http_kind`, `io_kind` and `Display` carry
-arms for them. `ScriptFailure::Stopped` is returned behind a `let ... else` that
-the lines above it have made impossible. Two private helpers would do where the enum is
-used as an intermediate.
-
-## EDGE-021 - "This says nothing about the source" is remembered in one cache and not in the other
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Loaded::on` in `pac/script.rs` turns `ReaderCapacity`, and a deadline that something
-else had used up, into `Hurried`, which is not kept: "Neither says anything about the
-script, so whoever asks next tries again". `Resolver::settings_with` keeps **every**
-error for `settings_failure_ttl`, `ReaderCapacity` and `WorkerStart` included. One
-moment without a thread fails all system-proxied connections for 30 s.
-
-Inside `on` the rule has holes too: `ScriptFailure::WorkerCapacity` and `WorkerStart`
-are the same kind of event and are kept for `failure_ttl`, as are a `WorkerStart` that
-`leases` has renamed `Lease`, and `Limit`, whose rustdoc says "whether it works is not
-known".
-
-Move: `fn is_about_the_source(&self) -> bool` on the failure types, exhaustive, asked by
-both caches. Enforce: the exhaustive match.
-
 ## EDGE-022 - Proxy secrets are wiped on one platform and by one reader
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -451,16 +421,6 @@ which is what makes it sound, and the comments say so. A `Weak`, or a clone kept
 debug field, would silently change what is evicted. Noted, not urgent: a test pins the
 logins.
 
-## EDGE-033 - The routes of a script's answer are not counted
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`parse_pac_result` and `collect` take as many entries as the answer has. Each lookup
-clones them all, and `Plan::share` divides the remaining time by their number: a script
-that returns 500 entries gives each route 18 ms, so none can work. Browsers have no hard
-limit either, but the first N would be tried with useful time. `SOCKS_ADDRESSES` is the
-same idea for origins.
-
 ## EDGE-034 - 1,024 refused logins are for ever
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -471,21 +431,6 @@ that **new** logins fail with `LoginCapacity` until `clear_refusals()`, which al
 all the refused ones go out again. There is no event when it fills up, no count to
 look at, and no way to forget one login. A `clear_refusal(&Proxy)` and a counter would
 help.
-
-## EDGE-035 - Parts of the proxy crate that are no longer load-bearing
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-- `ProxyRouteFailure::{Lookup, OriginTls}` (EDGE-012), `Error::NativePac` as something a caller
-  can meet, `ScriptFailure::Stopped` (EDGE-020).
-- `__clock` in `prelude.js`: a seam with one value (EDGE-026). The `NOTICE` says that the file
-  is unchanged from upstream, so removing it costs that sentence.
-- `Err(Error::Invalid(TargetHost))` at the end of `via_proxy` and `EmptyRouteList` at the
-  end of `open` cannot be reached: the lists are not empty. The second returns a wrong
-  setting for what would be a bug here. A non-empty list type (EDGE-009) removes both.
-- `# drop(page);` in the README's first example hides a line that does nothing.
-- `Vocabulary::Curl` is alive but misnamed: it is the vocabulary of the variables, of
-  `Proxy::parse` and of every prefixed URL.
 
 ## EDGE-036 - What the proxy crate assumes about its host
 
@@ -578,18 +523,6 @@ start, there is one rule, and a typo is the same error by both ways.
 Enforce: `SshCommand.program` as a newtype `ResolvedProgram(PathBuf)` that only
 `resolve_program` makes.
 
-## EDGE-043 - The SFTP defaults are in three places, and one of them is incomplete
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`Default for SessionOptions`, `README.md` and the table in `docs/timeouts-and-errors.md` all
-have 30, 60, 60 and 2 seconds. They agree today. The rustdoc of the fields, where one
-looks first, has no default at all. `max_entries` (a million) is in neither document, and the
-numbers for `chunk_size` and `window` are in none.
-
-Move: the number into the rustdoc of the field, and a table in one document only.
-Enforce: a doctest on `SessionOptions` that asserts each default.
-
 ## EDGE-044 - The version of OpenSSH is stated in seven texts
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -652,37 +585,6 @@ Move: `limits.rs` for what bounds memory and time, with `const` assertions for t
 relations. The numbers that copy `ssh` stay with the function they mirror.
 Enforce: a textlint like `tls-limits-owner` on `const (MAX|MIN|MOST)_` and `_(BUFFER|TAIL)`,
 in place of the test, which should go.
-
-## EDGE-047 - `window` and `chunk_size` are lowered without a word
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- `window` "Limit on in-flight reads or writes" is `NonZeroUsize` and is cut to 512 in
-  `Client::window`. The rustdoc does not say so.
-- `chunk_size` is documented with "The server's own limits can lower it". So do the fixed
-  packet size (255 KiB) and, more often, a server that states no limits, which gives
-  32 KiB whatever was set (EDGE-041).
-
-Whoever tunes throughput with either sees no effect and no reason. Nothing reports what is
-in use: `limits()` has the server's numbers, not the result.
-
-Move: refuse what can never hold when the options are made, and an accessor for the chunk
-and window in use.
-Enforce: a constructor that checks. `SessionOptions` has public fields today, so there is
-nowhere to put one except in the types of the fields.
-
-## EDGE-048 - The memory for a listing has no setting, no number and no test
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`MAX_LISTING` is 256 MiB, the same number as `MAX_DIRENT_MEM` in OpenSSH's client.
-`SessionOptions::max_entries` mentions "a fixed limit on its memory" and
-`Limit::ListingBytes` "its byte budget", neither with the number, though `MaxSize` and
-`MaxEntries` carry theirs. No test reaches it, and none can without sending that much. It
-counts entries and names, not the spare room of the vector that holds them.
-
-Move: `max_listing_bytes` beside `max_entries`, and the limit in the error.
-Enforce: a field `limit` in the variant, as its neighbours have, and a test with a small one.
 
 ## EDGE-049 - `ssh` options that cannot have an effect are taken in silence
 
@@ -940,17 +842,14 @@ Three of these are worth doing as one change each:
    `File::open`, `thread::sleep`, `tokio::time::sleep` and `Instant::now`. The `workspace`
    script already compares the family's list with that of a crate that has its own.
 
-## EDGE-071 - SFTP errors shorten the caller's own paths, by a limit made for something else
+## EDGE-072 - A proxy script that always runs into its limits is loaded again on every lookup
 
-*Paths relative to `crates/straumr-sftp/src/`.*
+*Read from the code; paths relative to `crates/straumr-proxy/src/`.*
 
-`Line` in `text.rs` prints at most 120 bytes of a text and leaves out the middle. The number is that of
-`QUOTED_TEXT`, chosen for quoting a server that does not speak SFTP. It is right that output of `ssh`, messages of
-the server and names that it sent are cut, since the other side chooses their length. Paths go through the same code,
-and real ones are often longer than that. The middle can be what tells two files apart, so a log line may no longer
-say which file it was. The error value still has the whole path.
+`PacFailureCause::is_about_source` in `pac/script.rs` says that `ScriptFailure::Limit` tells nothing of the script, so
+the failure is not remembered. That is right for a limit that a busy machine or a short deadline ran into, and a test
+holds it. A script that loops for ever while it loads reaches the same limit each time. It then costs every
+lookup the whole load, up to the loop limit or the deadline, where it was remembered for `failure_ttl` before.
 
-`Line` also cuts at a byte, so a character of several bytes at the cut prints as U+FFFD though the text was valid.
-
-Move: print a path that the caller gave whole, still on one line and escaped. Keep the cut for what the other side
-sent, at a character boundary where there is one. Enforce: a type for each of the two, and a test with a long path.
+Move: remember it if the work was cut off by a count (loops, recursion) and not by the time, or after the second time
+in a row. Enforce: a test that counts the loads of a script that never ends.

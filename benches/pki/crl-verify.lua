@@ -6,7 +6,7 @@
 --
 -- With --case absent the CRL omits the leaf and verification must succeed.
 -- With --case revoked the CRL lists the leaf and verification must return
--- Error::CertificateRevoked. Setup checks membership and tries one
+-- CertificateReason::Revoked. Setup checks membership and tries one
 -- verification. Any unexpected verdict fails the run.
 --
 -- --size picks the CRL by entry count. --count overrides DEFAULT_COUNT

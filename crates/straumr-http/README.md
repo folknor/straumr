@@ -87,7 +87,11 @@ on invalid settings.
   `idle_timeout`, `total_timeout`, `continue_timeout`, and `ping_timeout` on
   `Config::clock` (OS clock for blocking, runtime clock for Tokio). Setting any
   timeout to `Duration::MAX` disables it without arming a timer. Pass a caller
-  deadline with `BlockingClient::send_within` or `Cutoff::race` on Tokio.
+  deadline with `BlockingClient::send_within` or `Client::send_within` on Tokio.
+  For Tokio, set `Config::clock` to a clone of the cutoff's clock.
+- Each blocking connection runs on a system thread with the default stack,
+  including idle pooled connections. With reuse disabled each new connection
+  starts a thread. The default connection limit is 256 per client.
 
 ## Streaming, pooling, and policy
 
@@ -119,8 +123,10 @@ on invalid settings.
 - **Resumable transfers**: The `resume` module provides `download`,
   `download_sized`, `upload`, `probe`, `acknowledged`, and `next_expected` for
   range-based downloads and Drive/Graph-style resumable uploads.
-- **Custom connectors**: Implement `Connector` to supply a custom `Transport`
-  (including `ForwardProxy` / `ForwardExchange` for forward-proxy connections).
+- **Custom connectors**: Implement `Connector` to supply a custom `Transport`.
+  Its `route` is a `TransportRoute`: `Origin` with the negotiated `Protocol` for a
+  stream that reaches the origin, or `Forward` with a `ForwardProxy` (and its
+  `ForwardExchange`) for a proxy that takes requests in absolute form.
 
 ## Errors
 
@@ -163,4 +169,3 @@ fn report(error: &straumr_http::Error) -> String {
 ## License
 
 Dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
-See `NOTICE` for attribution details.

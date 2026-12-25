@@ -1,3 +1,10 @@
+src/cipher/aes/gf.rs, sbox_planes: Boyar-Peralta circuit in the gate
+order of BearSSL src/symcipher/aes_ct.c, br_aes_ct_bitslice_Sbox.
+https://www.bearssl.org/git/BearSSL commit 7bea48e5e850ab4cafbe68d3765cdaba13a86d6f
+Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>. MIT, see LICENSES/BearSSL-MIT.
+Rust bit planes and tuple assignments via purecrypto. The revision identifies
+the reference circuit. The original import revision is unknown.
+
 tests/, testdata/ and tools/, which this file names, are in the repository and
 not in the published package. Everything it names under src/ is in both, unit
 tests included.

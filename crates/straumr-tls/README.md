@@ -138,8 +138,9 @@ per-record allocation, as `TlsStream` does internally). For virtual hosting,
 bytes.
 
 With `tokio` or `futures-io`, `TlsStream::new_async` and
-`TlsStream::new_futures` run blocking verifiers off the executor and cut off
-peers that send 1 MiB without application data. If a peer sends non-TLS bytes
+`TlsStream::new_futures` run blocking verifiers off the executor. The blocking
+driver and the asynchronous ones all cut off a peer that sends 1 MiB without
+application data. If a peer sends non-TLS bytes
 (such as plain HTTP), either role fails immediately with `Error::NotTls`.
 
 Each error describes its own layer and puts the underlying cause in

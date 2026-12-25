@@ -181,7 +181,7 @@ fn auto_server_resolves_on_fragmented_client_hello() {
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
 }
 
-/// TLS-CORE-5 - RFC 8446 §5.1: a zero-length handshake fragment is a
+/// RFC 8446 §5.1: a zero-length handshake fragment is a
 /// protocol violation; the deferred server refuses it instead of
 /// spending parse budget on records that never advance the message.
 #[test]

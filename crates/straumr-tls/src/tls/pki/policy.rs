@@ -1200,7 +1200,7 @@ mod tests {
             .collect()
     }
 
-    /// PKI-3 (CVE-2023-0464 shape): every CA asserts `m` policies and maps
+    /// CVE-2023-0464: every CA asserts `m` policies and maps
     /// each of them to all `m` - the tree then has `m^d` nodes at depth `d`.
     /// With m = 10 a path of three CAs plus the leaf would need
     /// 1 + 10 + 100 + 1000 nodes; the 1000-node cap rejects it (quickly),
@@ -1247,7 +1247,7 @@ mod tests {
         check(111).unwrap();
     }
 
-    /// PKI-3: 20 policies fully cross-mapped is 400 `policyMappings` pairs -
+    /// 20 policies fully cross-mapped is 400 `policyMappings` pairs -
     /// over the per-certificate parse cap - so the chain is rejected at parse
     /// time before any tree is built. The parse caps themselves: 256 entries
     /// accepted, 257 rejected, for both extensions.

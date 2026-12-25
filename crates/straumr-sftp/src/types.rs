@@ -1,6 +1,5 @@
 //! Options and results of the operations.
 
-use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,12 +28,73 @@ impl SessionTimeout {
     }
 }
 
+macro_rules! transfer_setting {
+    ($name:ident, $number:ty, $max:expr) => {
+        /// Validated transfer setting for [`SessionOptions`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $name($number);
+
+        impl $name {
+            /// Largest supported value.
+            pub const MAX: $number = $max;
+
+            /// Accept values from one through the maximum, inclusive.
+            pub fn new(value: $number) -> Option<Self> {
+                (1..=Self::MAX).contains(&value).then_some(Self(value))
+            }
+
+            /// Configured upper bound.
+            pub fn get(self) -> $number {
+                self.0
+            }
+        }
+    };
+}
+
+transfer_setting!(ChunkSize, u32, 255 * 1024);
+// What a packet has room for.
+const _: () =
+    assert!(ChunkSize::MAX as u64 == crate::proto::MAX_PACKET as u64 - crate::client::OVERHEAD);
+transfer_setting!(TransferWindow, usize, crate::session::MAX_OUTSTANDING / 2);
+
+/// Ceilings of one transfer, as [`transfer_limits`](crate::Sftp::transfer_limits) gives
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TransferLimits {
+    /// Bytes asked for in one read request.
+    pub read_bytes: u32,
+    /// Bytes of data in one write request.
+    pub write_bytes: usize,
+    /// Requests in flight.
+    pub requests: usize,
+}
+
 /// Limits that hold for a whole session.
+///
+/// ```
+/// use straumr_sftp::{ChunkSize, SessionOptions, TransferWindow};
+/// use std::time::Duration;
+/// let options = SessionOptions::default();
+/// assert!(options.clock.is_none());
+/// assert_eq!(options.connect_timeout.get(), Duration::from_secs(30));
+/// assert_eq!(options.idle_timeout.get(), Duration::from_secs(60));
+/// assert_eq!(options.shutdown_timeout.get(), Duration::from_secs(60));
+/// assert_eq!(options.last_words_timeout.get(), Duration::from_secs(2));
+/// assert_eq!(options.chunk_size.get(), 32_768);
+/// assert_eq!(options.window.get(), 64);
+/// assert_eq!(options.max_entries, 1_000_000);
+/// assert_eq!(options.max_listing_bytes, 256 * 1024 * 1024);
+/// assert!(ChunkSize::new(0).is_none());
+/// assert!(ChunkSize::new(255 * 1024 + 1).is_none());
+/// assert!(TransferWindow::new(0).is_none());
+/// assert!(TransferWindow::new(513).is_none());
+/// ```
 #[derive(Clone)]
 pub struct SessionOptions {
     /// The clock that every limit of the session is measured and waited for on.
-    /// Without one it is the driver's own: the system's, or that of the Tokio
-    /// runtime in which connecting begins.
+    /// With `None`, the default, it is the driver's own: the system's, or that of
+    /// the Tokio runtime in which connecting begins.
     ///
     /// A blocking session needs a clock whose sleeps end while its thread waits.
     /// That of a Tokio runtime does so only if another thread runs the runtime.
@@ -47,26 +107,37 @@ pub struct SessionOptions {
     /// the network connection, the key exchange and the login. Starting the
     /// process counts too but cannot be interrupted. Must be positive and at
     /// most one day.
+    /// Defaults to 30 seconds.
     pub connect_timeout: SessionTimeout,
     /// How long to wait without progress once connected. Progress is a complete
     /// reply or output accepted by the transport. A server that sends a reply
     /// one byte at a time makes none. Time spent in a local source or sink is free, and
     /// so is time between operations. An operation whose future is dropped has
     /// used up what it waited.
+    /// Defaults to 60 seconds.
     pub idle_timeout: SessionTimeout,
     /// Time allowed to flush output and wait for the peer during close.
+    /// Defaults to 60 seconds.
     pub shutdown_timeout: SessionTimeout,
     /// Time allowed to collect process status and stderr after a pipe closes. Of
     /// stderr that went to a file of yours there is nothing to collect.
+    /// Defaults to 2 seconds.
     pub last_words_timeout: SessionTimeout,
     /// Bytes per read and write request.
-    /// The server's own limits can lower it.
-    pub chunk_size: NonZeroU32,
-    /// Limit on in-flight reads or writes per transfer.
-    pub window: NonZeroUsize,
-    /// How many entries one directory listing may have. A fixed limit on its
-    /// memory holds as well.
+    /// Defaults to 32 KiB. The maximum is 255 KiB. Each direction falls
+    /// back to a ceiling of 32 KiB without a reported limit. Server limits
+    /// can lower it further. See [`transfer_limits`](crate::Sftp::transfer_limits).
+    pub chunk_size: ChunkSize,
+    /// Limit on in-flight reads or writes per transfer. Defaults to 64,
+    /// maximum 512. Reads of unknown length start with one request.
+    pub window: TransferWindow,
+    /// How many entries one directory listing may have. Defaults to 1,000,000.
+    /// The scan allows two extra entries for `.` and `..` across all replies.
     pub max_entries: usize,
+    /// Byte budget per listing, default 256 MiB. Counts returned entry
+    /// structures, filenames, extended attribute records and their names
+    /// and data. Excludes spare capacity and allocator overhead.
+    pub max_listing_bytes: usize,
 }
 
 impl std::fmt::Debug for SessionOptions {
@@ -79,6 +150,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("chunk_size", &self.chunk_size)
             .field("window", &self.window)
             .field("max_entries", &self.max_entries)
+            .field("max_listing_bytes", &self.max_listing_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -91,9 +163,10 @@ impl Default for SessionOptions {
             idle_timeout: SessionTimeout(Duration::from_secs(60)),
             shutdown_timeout: SessionTimeout(Duration::from_secs(60)),
             last_words_timeout: SessionTimeout(Duration::from_secs(2)),
-            chunk_size: NonZeroU32::new(DEFAULT_CHUNK).unwrap(),
-            window: NonZeroUsize::new(DEFAULT_WINDOW).unwrap(),
+            chunk_size: ChunkSize::new(DEFAULT_CHUNK).unwrap(),
+            window: TransferWindow::new(DEFAULT_WINDOW).unwrap(),
             max_entries: DEFAULT_MAX_ENTRIES,
+            max_listing_bytes: 256 * 1024 * 1024,
         }
     }
 }

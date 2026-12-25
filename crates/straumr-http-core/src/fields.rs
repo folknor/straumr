@@ -211,7 +211,7 @@ pub(crate) fn check_upgrade_protocol(protocol: &[u8]) -> Result<(), UsageError> 
     if !is_protocol(protocol) {
         Err(UsageError::InvalidHeaderValue)
     } else if is_h2c(protocol) {
-        Err(UsageError::UpgradeNotOffered)
+        Err(UsageError::DeprecatedProtocol)
     } else {
         Ok(())
     }

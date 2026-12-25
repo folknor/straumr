@@ -33,6 +33,7 @@ impl Rearm {
     /// To be given what each poll of the socket returned.
     fn after<T>(&mut self, polled: Poll<T>) -> Poll<T> {
         if cfg!(windows) && polled.is_pending() {
+            // Reactor progress needs real time even when the client clock is paused.
             // An interval that has begun registers its next instant in its first
             // poll, however long the thread was held up before that. It wakes
             // nobody and is not polled again, so it fires once.

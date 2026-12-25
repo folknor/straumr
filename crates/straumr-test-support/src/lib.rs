@@ -7,7 +7,7 @@ mod net;
 mod peer;
 pub use clock::HandClock;
 pub use net::ClosedPort;
-pub use peer::Peer;
+pub use peer::{Peer, accept_until};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -30,14 +30,13 @@
 //! `std::io::Write` (file, stderr, `Vec<u8>` for tests, ...) behind a
 //! `Mutex` so it can be shared across connections from one configuration.
 //!
-//! ```ignore
-//! use std::sync::Arc;
-//! use straumr_tls::tls::{ClientConfig, ClientPolicy, WriterKeyLog};
+//! ```no_run
+//! use std::path::Path;
+//! use straumr_tls::tls::{ClientConfig, ClientPolicy, file_keylog};
 //!
-//! let f = std::fs::OpenOptions::new()
-//!     .create(true).append(true).open("keys.log").unwrap();
-//! let cfg = ClientConfig::builder(ClientPolicy::public())
-//!     .key_log(Arc::new(WriterKeyLog::new(f)))
+//! let sink = file_keylog(Path::new("keys.log")).unwrap();
+//! let _cfg = ClientConfig::builder(ClientPolicy::public())
+//!     .key_log(sink)
 //!     .build()
 //!     .unwrap();
 //! ```
@@ -345,7 +344,7 @@ mod tests {
         assert_eq!(line, expected.as_str());
     }
 
-    /// Finding: the hex secret line was built in a plain `String` and freed
+    /// The hex secret line was built in a plain `String` and freed
     /// unwiped. It is now a wipe-on-drop buffer whose up-front reservation
     /// is exact, so no reallocation copied the secret elsewhere first.
     #[test]
@@ -361,7 +360,7 @@ mod tests {
         assert!(line.is_empty());
     }
 
-    /// CFG-F4: `file_keylog` followed a symbolic link at the path and left a
+    /// `file_keylog` followed a symbolic link at the path and left a
     /// pre-existing file's permissions alone (`mode(0o600)` only governs
     /// creation). A link is now refused and an existing file is reset to
     /// owner-only.

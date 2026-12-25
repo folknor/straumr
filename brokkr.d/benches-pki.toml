@@ -112,22 +112,6 @@ file = "devtools/bench/fixtures/pki/chain-crl-covered/crls.der"
 [data.fixtures.pki.chain.crl-covered.ecdsa.manifest.json]
 file = "devtools/bench/fixtures/pki/chain-crl-covered/manifest.json"
 
-# The TLS identities the generator writes. The crypto benches bind them
-# through [data.tls_identity]; these entries register the same files under
-# the generator's own layout.
-[data.fixtures.tls.ecdsa-p256.root.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
-[data.fixtures.tls.ecdsa-p256.leaf.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf.der"
-[data.fixtures.tls.ecdsa-p256.key.p8]
-file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf-key.p8"
-[data.fixtures.tls.rsa2048.root.der]
-file = "devtools/bench/fixtures/tls/rsa2048/root.der"
-[data.fixtures.tls.rsa2048.leaf.der]
-file = "devtools/bench/fixtures/tls/rsa2048/leaf.der"
-[data.fixtures.tls.rsa2048.key.p8]
-file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
-
 # RSA private keys, PKCS#1 PEM, by modulus bits.
 [data.fixtures.rsa.2048.pem]
 file = "devtools/bench/fixtures/rsa/rsa2048.pem"
@@ -155,17 +139,18 @@ params.count = { integer = "u64", min = 1, help = "loads in the window (defaults
 [bench.crl-verify]
 script_file = "../benches/pki/crl-verify.lua"
 description = "Run verify_server_chain with a preloaded CRL, including signature checks and a binary search for the leaf serial"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-25
 changelog = [
-  { version = 1, date = 2026-12-21, note = "Added: the straumr-bench crl-verify instrument; absent must verify, revoked must fail CertificateRevoked" },
+  { version = 2, date = 2026-12-25, note = "The manifests lost entries that nothing read, so their digests are new; the work is the same" },
+  { version = 1, date = 2026-12-21, note = "Added: the straumr-bench crl-verify instrument; absent must verify, revoked must fail CertificateReason::Revoked" },
 ]
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.size = { from = "data.fixtures.pki.crl", default = "10k", help = "the CRL fixture, by entry count" }
-params.case = { from = "data.fixtures.pki.crl.{size}.leaf", default = "absent", help = "absent must verify an unlisted leaf. revoked must return CertificateRevoked for a listed leaf" }
+params.case = { from = "data.fixtures.pki.crl.{size}.leaf", default = "absent", help = "absent must verify an unlisted leaf. revoked must return CertificateReason::Revoked for a listed leaf" }
 params.root = { from = "data.fixtures.pki.crl.{size}.root", default_only = true, help = "the trust anchor (bound from size)" }
 params.intermediate = { from = "data.fixtures.pki.crl.{size}.intermediate", default_only = true, help = "the CRL issuer, sent after the leaf (bound from size)" }
 params.crl = { from = "data.fixtures.pki.crl.{size}.crl", default_only = true, help = "the CRL (bound from size)" }
@@ -175,9 +160,10 @@ params.count = { integer = "u64", min = 1, help = "verifications in the window (
 [bench.chain-verify]
 script_file = "../benches/pki/chain-verify.lua"
 description = "Run verify_server_chain on a linear, alternate-path or CRL-covered chain with a fresh signature cache per call"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-25
 changelog = [
+  { version = 2, date = 2026-12-25, note = "The crl-covered manifest lost an entry that nothing read, so its digest is new; the work is the same" },
   { version = 1, date = 2026-12-21, note = "Added: the straumr-bench chain-verify instrument over the committed chain fixtures" },
 ]
 target = "straumr-bench"

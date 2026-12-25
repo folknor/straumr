@@ -5,7 +5,7 @@ them. Only the owner publishes. Nothing here is done by an agent beyond step 3.
 
 ## Versions
 
-The first version is 0.0.1. A crate asks for its siblings by a caret requirement, such
+A crate asks for its siblings by a caret requirement, such
 as `0.0.1`, beside the path.
 
 - As long as the version is 0.0.x, Cargo counts every version as breaking: `0.0.1` takes
@@ -24,9 +24,10 @@ one that a dependent can get is then the one that was tested. After `cargo updat
 
 ## What a package holds
 
-Sources (including unit tests), examples, README and other Markdown files,
-`NOTICE` and the licence texts, along with Cargo's manifests, lockfile and Git
-information. Integration tests, test data and their tools stay in the repository.
+Sources (including unit tests), examples, README and other Markdown files and the
+licence texts, along with Cargo's manifests, lockfile and Git information. A crate with
+borrowed work also has its `NOTICE` and `LICENSES/`. Integration tests, test data and
+tools stay in the repository.
 See [Lints and conventions](../docs/lints.md). Crates.io takes 10 MiB for a
 crate, compressed. Cargo drops local dev-dependencies without a
 version when it rewrites the manifest. That is how `straumr-test-support` stays
@@ -34,7 +35,9 @@ out of the packages. A normal or build dependency cannot use this exception.
 
 ## Procedure
 
-1. Set the version and the requirements on siblings. Bring the dependencies up to date
+1. Set the version and the requirements on siblings. The dependency lines in the
+   READMEs and in `docs/` carry the version too: the `workspace` script compares them
+   with it and names each that is left. Bring the dependencies up to date
    if they should be, and commit `Cargo.lock` with them.
 
    Before the release commit, review the commits since the previous release and
@@ -67,8 +70,8 @@ out of the packages. A normal or build dependency cannot use this exception.
        gh run list --commit SHA
 
    A run on a later commit does not count.
-5. Before the first release only: log in with `cargo login`, by an account with a
-   verified email address, and see that every name is free. `cargo search NAME` finds
+5. When adding a new crate: log in with `cargo login`, by an account with a
+   verified email address, and see that each new name is free. `cargo search NAME` finds
    exact names first. Crates.io takes `-` and `_` for the same.
 6. Publish:
 
@@ -97,7 +100,7 @@ out of the packages. A normal or build dependency cannot use this exception.
 ## When it stops halfway
 
 The default crates.io rate limit per account is five new crates at once, then
-one more every ten minutes. Plan for the first release to stop partway.
+one more every ten minutes. Publishing several new crates may take multiple runs.
 Updates to existing crates have a separate limit.
 
 A version that is up cannot be replaced, and `cargo publish` starts nothing if one of its

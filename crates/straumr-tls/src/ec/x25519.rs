@@ -85,9 +85,8 @@ fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
     // result = x2 / z2 (or 0 if z2 == 0).
     //
     // The inverse is the constant-time safegcd divstep machine (a fixed
-    // 590-step schedule with barriered masks), NOT a variable-time
-    // extended-Euclidean inverse - z2 depends on the secret scalar and any
-    // timing variation here would leak. It maps 0 to 0, so the small-order /
+    // 590-step schedule with barriered masks). The secret scalar affects z2,
+    // so timing variation here would leak. It maps 0 to 0, so the small-order /
     // contributory-failure case yields the all-zero output without a
     // data-dependent branch.
     let out = x2.mul(&Zeroizing::new(z2.invert())).to_bytes();
@@ -443,13 +442,13 @@ mod tests {
         assert_eq!(parsed.to_bytes(), scalar);
         assert_eq!(parsed.public_key(), pub_enc);
 
-        // F7: an embedded public key that is not the scalar's is rejected.
+        // An embedded public key that is not the scalar's is rejected.
         let mut wrong = der.clone();
         let last = wrong.len() - 1;
         wrong[last] ^= 0x01;
         assert!(X25519PrivateKey::from_pkcs8_der(&wrong).is_err());
 
-        // F7: bytes after the CurvePrivateKey inside the privateKey wrapper.
+        // So are bytes after the CurvePrivateKey inside the privateKey wrapper.
         let privkey = encode_octet_string(
             &[encode_octet_string(&scalar), crate::der::encode_null()].concat(),
         );

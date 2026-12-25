@@ -14,7 +14,7 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`ResponseRejected::MalformedHead`] for invalid HTTP,
+    /// [`ResponseRejected::HttpHead`] for invalid HTTP,
     /// [`ResponseRejected::HeadTooLarge`] for an oversized head,
     /// [`ResponseRejected::MissingNonce`] for a template,
     /// [`MissingUpgrade`](ResponseRejected::MissingUpgrade),
@@ -164,7 +164,7 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`ResponseRejected::MalformedHead`], [`HeadTooLarge`](ResponseRejected::HeadTooLarge),
+    /// [`ResponseRejected::HttpHead`], [`HeadTooLarge`](ResponseRejected::HeadTooLarge),
     /// and everything [`verify`](Self::verify) reports.
     ///
     /// # Examples

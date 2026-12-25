@@ -9,7 +9,8 @@ or a slow test in a library's unit tests.
 - **The test sweep enables every feature.** The workspace script compares
   the package and feature lists in the `all` sweep against the manifests.
   Separate clippy sweeps build defaults, no defaults, server web and stub,
-  and the ureq connector without bundled roots. In all of these a member can
+  the ureq connector without bundled roots, HTTP with Tokio and the bench
+  timing configuration. In all of these a member can
   lean on a feature of a dependency that another one turns on, so the `alone`
   sweep resolves every published crate by itself, with all its features, and
   `[member_check]` builds the library and binaries of every member with its
@@ -55,7 +56,7 @@ or a slow test in a library's unit tests.
   check with a per-host baseline of clean passing runs and warns at 20
   percent or 2 s over it (`brokkr man check runtime-budget`). No
   `[test.check_runtime]` limit is set: the baseline forms only from
-  clean-tree runs, and none had formed when the sweep was added.
+  clean-tree runs.
   `brokkr check-history --details` names each lane's last binary and the
   slots it claimed.
 
@@ -66,21 +67,6 @@ last line names the lane's last binary, how long it ran alone, and how many
 slots it claimed out of the budget. The timings list is slowest first. Read a
 total against the lock line: the lock is shared by every project on the host,
 and a wait behind another project is not part of the check.
-
-## Measurements
-
-Host `bygg` (16 cores, 32 threads), 2026-12-20, dirty tree.
-
-| shape | test phase | check | tests |
-|---|---|---|---|
-| fallback, one `--all-features` sweep, serial binaries | 4m13s | about 4m20s | 2801 passed |
-| `all` sweep, `parallel = { budget = "cores" }` | 27.2s | 34.6s | 2801 passed |
-
-After the change the lane's last binary was the `straumr-tls` library, 27.1 s,
-alone for 5.8 s on 7 of 16 slots. Its slowest unit tests were
-`bignum::safegcd::tests::matches_fermat_on_edges_and_random` (13.9 s) and
-`bignum::boxed_montgomery::tests::dispatched_pow_matches_portable` (6.9 s);
-those two set the floor of the whole test phase.
 
 The full gate checks for installed interop peers. See [Test
 environment](test-environment.md) for the tool list and scratch settings.

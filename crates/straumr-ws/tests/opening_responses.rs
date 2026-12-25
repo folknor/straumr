@@ -565,7 +565,9 @@ fn client_opening_terminal_results_and_budget() {
     let mut malformed = new();
     assert!(matches!(
         malformed.feed(b"HTTP/1.1 999\r\n\r\n"),
-        Err(Error::Response(ResponseRejected::MalformedHead))
+        Err(Error::Response(ResponseRejected::HttpHead(
+            straumr_http_core::PeerError::InvalidStatus
+        )))
     ));
     assert!(matches!(malformed.feed(SWITCH), Err(Error::Closed)));
     let mut large = new();
@@ -586,14 +588,16 @@ fn client_opening_terminal_results_and_budget() {
         let result =
             ClientOpening::with_entropy(&ClientHandshake::template(), "x", "/", move |dest| {
                 if dest.len() == fail_at {
-                    return Err(WsError::RandomUnavailable);
+                    return Err(straumr_ws::EntropyError::Unavailable);
                 }
                 dest.fill(1);
                 Ok(())
             });
         assert!(matches!(
             result,
-            Err(Error::Protocol(WsError::RandomUnavailable))
+            Err(Error::Protocol(WsError::RandomUnavailable(
+                straumr_ws::EntropyError::Unavailable
+            )))
         ));
     }
 }

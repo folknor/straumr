@@ -102,7 +102,7 @@ impl WsUrl {
     /// # Errors
     ///
     /// [`UrlError::InvalidScheme`] for an unsupported scheme and
-    /// [`UrlError::InvalidUrl`] for other malformed URLs.
+    /// a field-specific error for other malformed URLs.
     ///
     /// # Examples
     ///
@@ -119,7 +119,7 @@ impl WsUrl {
     /// assert_eq!(WsUrl::parse("http://a/"), Err(UrlError::InvalidScheme));
     /// ```
     pub fn parse(url: &str) -> Result<Self, UrlError> {
-        let (name, rest) = url.split_once("://").ok_or(UrlError::InvalidUrl)?;
+        let (name, rest) = url.split_once("://").ok_or(UrlError::MissingSeparator)?;
         let scheme = if name.eq_ignore_ascii_case("wss") {
             Scheme::Wss
         } else if name.eq_ignore_ascii_case("ws") {
@@ -127,27 +127,65 @@ impl WsUrl {
         } else if crate::grammar::is_token(name.as_bytes()) {
             return Err(UrlError::InvalidScheme);
         } else {
-            return Err(UrlError::InvalidUrl);
+            return Err(UrlError::MalformedScheme);
         };
-        Self::read(scheme, rest).ok_or(UrlError::InvalidUrl)
+        Self::read(scheme, rest)
     }
 
-    fn read(scheme: Scheme, rest: &str) -> Option<Self> {
-        let (authority, target) =
-            rest.split_at_checked(rest.find(['/', '?']).unwrap_or(rest.len()))?;
-        if !straumr_http_core::grammar::is_target_chars(target.as_bytes()) {
-            return None;
+    fn read(scheme: Scheme, rest: &str) -> Result<Self, UrlError> {
+        if !rest.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(UrlError::NonVisible);
         }
-        let parsed = HostPort::parse(authority.as_bytes())?;
+        if rest.contains('#') {
+            return Err(UrlError::Fragment);
+        }
+        let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        if authority.contains('@') {
+            return Err(UrlError::UserInfo);
+        }
+        // One colon can only lead to a port. With more it is an IPv6 address
+        // without its brackets.
+        if authority.is_empty()
+            || authority
+                .strip_prefix(':')
+                .is_some_and(|port| !port.contains(':'))
+        {
+            return Err(UrlError::MissingHost);
+        }
+        if !straumr_http_core::grammar::is_target_chars(target.as_bytes()) {
+            if target.split('%').skip(1).any(|part| {
+                !part
+                    .as_bytes()
+                    .get(..2)
+                    .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+            }) {
+                return Err(UrlError::InvalidEscape);
+            }
+            return Err(UrlError::InvalidTarget);
+        }
+        let parsed = HostPort::parse(authority.as_bytes()).ok_or_else(|| {
+            // Diagnose a port only after HTTP core accepts the entire host,
+            // including brackets on IPv6. All acceptance stays in HostPort.
+            if let Some((host, _)) = authority.rsplit_once(':')
+                && HostPort::parse(host.as_bytes())
+                    .is_some_and(|part| part.port.is_none() && !part.empty_port)
+            {
+                UrlError::InvalidPort
+            } else {
+                UrlError::InvalidAuthority
+            }
+        })?;
         let default = scheme.default_port();
         // budget: caller: parts of the URL the caller passes
         let port = parsed.port.unwrap_or(default);
         let name = match parsed.host {
-            Host::Name(name) => std::str::from_utf8(name).ok()?.to_owned(),
+            Host::Name(name) => std::str::from_utf8(name)
+                .map_err(|_| UrlError::InvalidAuthority)?
+                .to_owned(),
             Host::V4(a) => a.to_string(),
             Host::V6(a) => format!("[{a}]"),
         };
-        Some(Self {
+        Ok(Self {
             scheme,
             host_len: name.len(),
             port,
@@ -175,11 +213,11 @@ impl WsUrl {
             Scheme::Ws => "http://example.invalid/",
             Scheme::Wss => "https://example.invalid/",
         };
-        let mut url = straumr_http::Url::parse(base).map_err(|_| UrlError::InvalidUrl)?;
+        let mut url = straumr_http::Url::parse(base).map_err(|_| UrlError::Connector)?;
         url.set_host(Some(&self.authority[..self.host_len]))
-            .map_err(|_| UrlError::InvalidUrl)?;
+            .map_err(|_| UrlError::Connector)?;
         url.set_port(Some(self.port))
-            .map_err(|()| UrlError::InvalidUrl)?;
+            .map_err(|()| UrlError::Connector)?;
         let (path, query) = self
             .target
             .split_once('?')
@@ -314,28 +352,31 @@ mod tests {
 
     #[test]
     fn test_url_refused() {
-        for bad in [
-            "",
-            "ws",
-            "ws:",
-            "ws:/a",
-            "ws:///x",
-            " ws://a",
-            "ws://a\r\nx: y",
-            "ws://a/\u{e6}",
-            "ws://user@a",
-            "ws://user:pw@a/",
-            "ws://a/x#frag",
-            "ws://a:65536",
-            "ws://a:8x",
-            "ws://[::1",
-            "ws://::1/",
-            "ws://127.1/",
-            "ws://%61/",
-            "ws://a/%zz",
-            "ws://a/%4",
+        for (bad, error) in [
+            ("", UrlError::MissingSeparator),
+            ("ws", UrlError::MissingSeparator),
+            ("ws:", UrlError::MissingSeparator),
+            ("ws:/a", UrlError::MissingSeparator),
+            ("ws:///x", UrlError::MissingHost),
+            ("ws://:80/", UrlError::MissingHost),
+            (" ws://a", UrlError::MalformedScheme),
+            ("ws://a\r\nx: y", UrlError::NonVisible),
+            ("ws://a/\u{e6}", UrlError::NonVisible),
+            ("ws://user@a", UrlError::UserInfo),
+            ("ws://user:pw@a/", UrlError::UserInfo),
+            ("ws://a/x#frag", UrlError::Fragment),
+            ("ws://a:65536", UrlError::InvalidPort),
+            ("ws://a:8x", UrlError::InvalidPort),
+            ("ws://[::1]:65536", UrlError::InvalidPort),
+            ("ws://[::1", UrlError::InvalidAuthority),
+            ("ws://::1/", UrlError::InvalidAuthority),
+            ("ws://127.1/", UrlError::InvalidAuthority),
+            ("ws://%61/", UrlError::InvalidAuthority),
+            ("ws://a/[x]", UrlError::InvalidTarget),
+            ("ws://a/%zz", UrlError::InvalidEscape),
+            ("ws://a/%4", UrlError::InvalidEscape),
         ] {
-            assert_eq!(WsUrl::parse(bad), Err(UrlError::InvalidUrl), "{bad:?}");
+            assert_eq!(WsUrl::parse(bad), Err(error), "{bad:?}");
         }
     }
 }

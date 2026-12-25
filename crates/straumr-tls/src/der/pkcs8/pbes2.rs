@@ -30,14 +30,6 @@
 //! service that must open envelopes it did not produce should accept only
 //! GCM: [`Pbes2Limits::allow_cbc`] set to `false` refuses CBC envelopes as
 //! [`Error::UnsupportedAlgorithm`] before any key is derived.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
-)]
-#![allow(
-    clippy::cast_sign_loss,
-    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
-)]
 use crate::x509::oid;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -299,7 +291,9 @@ pub fn encrypt(
             let pad_len = 16 - (pkcs8_der.len() % 16);
             let mut buf = Zeroizing::new(Vec::with_capacity(pkcs8_der.len() + pad_len));
             buf.extend_from_slice(pkcs8_der);
-            buf.extend(core::iter::repeat_n(pad_len as u8, pad_len));
+            // Between 1 and 16, so this does not fail.
+            let pad = u8::try_from(pad_len).map_err(|_| Error::BadEncoding)?;
+            buf.extend(core::iter::repeat_n(pad, pad_len));
             Cbc::new(Aes256::new(&key), &iv)
                 .encrypt(&mut buf)
                 .map_err(|_| Error::BadEncoding)?;

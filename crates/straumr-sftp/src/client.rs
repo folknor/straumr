@@ -37,7 +37,7 @@ use crate::login::Verdict;
 use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, StatVfs};
 use crate::process::ProcessFailure;
 use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
-use crate::session::{Answer, CLOSE_RESERVE, Call, MAX_OUTSTANDING, Session, Ticket, calls};
+use crate::session::{Answer, CLOSE_RESERVE, Call, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
@@ -46,10 +46,7 @@ use crate::types::{
 use crate::{ForeignText, PathPair, RemoteName, RemotePath, SymlinkTarget};
 
 /// Room for everything in a write request besides its data.
-const OVERHEAD: u64 = 1024;
-
-/// Memory one listing may take.
-const MAX_LISTING: usize = 256 * 1024 * 1024;
+pub(crate) const OVERHEAD: u64 = 1024;
 
 type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
 
@@ -978,7 +975,8 @@ impl<T: Transport> Client<T> {
         let mut entries = Vec::new();
         // Counted with `.` and `..`, or a server could send those for ever.
         let mut seen = 0_usize;
-        let mut bytes = 0_usize;
+        let limit = self.options.max_listing_bytes;
+        let mut remaining = limit;
         loop {
             let names = match self.call(calls::read_dir(&handle)).await? {
                 // OpenSSH's own client takes an empty answer as the end too.
@@ -995,13 +993,13 @@ impl<T: Transport> Client<T> {
                 if name.filename == b"." || name.filename == b".." {
                     continue;
                 }
-                bytes += size_of::<DirEntry>() + name.filename.len();
+                let mut cost = size_of::<DirEntry>() + name.filename.len();
                 for record in name.attrs.extended.iter() {
-                    bytes += size_of_val(record) + record.name.len() + record.data.len();
+                    cost += size_of_val(record) + record.name.len() + record.data.len();
                 }
-                if bytes > MAX_LISTING {
-                    return Err(Error::LimitExceeded(Limit::ListingBytes).into());
-                }
+                remaining = remaining
+                    .checked_sub(cost)
+                    .ok_or(Error::LimitExceeded(Limit::ListingBytes { limit }))?;
                 if entries.len() >= self.options.max_entries {
                     return Err(self.too_many_entries());
                 }
@@ -1250,11 +1248,11 @@ impl<T: Transport> Client<T> {
 
     // Transfers.
 
-    fn window(&self) -> usize {
-        self.options.window.get().min(MAX_OUTSTANDING / 2)
+    pub(crate) fn window(&self) -> usize {
+        self.options.window.get()
     }
 
-    fn read_chunk(&self) -> u32 {
+    pub(crate) fn read_chunk(&self) -> u32 {
         let most = MAX_PACKET as u64 - OVERHEAD;
         let limit = self
             .limits
@@ -1265,7 +1263,7 @@ impl<T: Transport> Client<T> {
         u32::try_from(u64::from(self.options.chunk_size.get()).min(limit)).unwrap_or(u32::MAX)
     }
 
-    fn write_chunk(&self) -> usize {
+    pub(crate) fn write_chunk(&self) -> usize {
         let packet = self.limits.packet.unwrap_or(MAX_PACKET as u64);
         let packet = packet.min(MAX_PACKET as u64).saturating_sub(OVERHEAD);
         let limit = self

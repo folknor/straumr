@@ -1426,35 +1426,16 @@ rustdoc and link to the table.
 - The same file says which crates honour `Duration::MAX`: time, http, server, ws and
   proxy. straumr-tls does too (`Readiness::wait_timeout`).
 
-## SHR-032 - Findings in `straumr-time` itself
+## SHR-032 - Names in `straumr-time` that collide, and hidden API that nothing compares
 
 *From `foundations`; paths relative to `crates/`.*
 
-- **`sockets` is `pub` and `#[doc(hidden)]`, "may change with any release".**
-  Siblings ask for each other by caret (`reference/releasing.md`), and under
-  `0.0.x` that is an exact pin, so it holds now. From `0.1.0` on, a server 0.1.1
-  can be resolved against a time 0.1.2. The releasing guide says that this has to work and calls
-  changes to "any public API" breaking; this module's own text says the opposite.
-  One of the two sentences has to go before 0.1. Enforceable: a public-API diff in
-  the release check that includes hidden items. [1]
-- **`Limit` is a poor name** for "which of two limits came first": straumr-sftp has `Limit`
-  and http-core `Limits`, and callers write `straumr_time::Limit::Added` in
-  full (`straumr-proxy/src/connector.rs`). Also `straumr_time::Waits` (a transport's
-  mark) and `straumr_http::socket::Waits` (hears what a dial waits for) are
-  unrelated types with one name, and straumr-ws and straumr-proxy have both in reach.
-- **`exchange` and `complete` read the real clock for `PACE`** while everything
-  else of `exchange` goes by the clock of the `Watch`. `waits_that_lead_nowhere_are_spaced_out`
-  therefore really sleeps. `complete` got it right with `Steps::now` and
-  `Steps::pause`. [6]
-- **`straumr-tls/src/tls/signer.rs`, `poll_until_ready`,** is a third loop around
-  `poll` that keeps a deadline over `EINTR` (after `complete` here and the
-  server's), with its own conversion to milliseconds where `sockets::timespec` takes the
-  duration. It needs the `socket` feature of straumr-time, which straumr-tls does not
-  turn on. The conversion through a rounded-up millisecond count is a left-over of
-  `poll(2)`: it goes back into a `Timespec` in the same function. On a system that is not Unix,
-  `Readiness::wait_timeout` says "ready" at once whatever the limit, which its rustdoc hints at. [1, 11]
-- The README names `without_waiting` and `Waits` and not `exchange`, which is
-  what the module is mostly about, nor `Cutoff::cap` with `Limit`.
+- `Limit`, "which of two limits came first", stands beside `Limit` in straumr-sftp and `Limits` in http-core. `Waits`,
+  the mark of a transport, stands beside `straumr_http::socket::Waits`, which hears what a dial waits for, and straumr-ws
+  and straumr-proxy have both in reach. Either rename touches several crates at once.
+- `sockets` is public and hidden from the documentation, and its siblings use it by a caret requirement. It promises
+  the same as the visible API now. Nothing checks that before a release: a comparison of the public API that includes
+  hidden items would.
 
 ## SHR-033 - Every crate's tests make clocks of their own
 
@@ -1622,29 +1603,14 @@ today. The production one could be used by nobody else, so that duplicate is
 fine as it is, except that a difference would let a sftp test find an `ssh` that
 the crate would not.
 
-## SHR-039 - Gaps in the tests across the family
+## SHR-039 - Nothing says when a public error type is missing from the family's lists
 
 *From `foundations`; paths relative to `crates/`.*
 
-- `errors.rs` lists every public error type by hand, and the error model says
-  "add new ones there". `straumr-server/src/lib.rs` has a second list with the
-  server's part, so a new one has two places to be forgotten in. As far as I could compare
-  by reading, the lists are complete today. Enforceable: a script that collects
-  `impl .*Error for (\w+)` from `crates/*/src` outside `cfg(test)` and wants each
-  public name in the list, or an `error!` macro that defines the assertion with the type.
-- The rule of the error model that a chain says nothing twice and quotes nobody
-  (`reads_well`) is run over http and ws errors. No SFTP, server or bare TLS error
-  goes through it, though it "binds every crate". Test helpers there are ready
-  for it.
-- `signals.rs` declares `signal`, `kill` and `pthread_kill` by hand with the
-  numbers of Linux, for want of `libc`. rustix is a dependency of the workspace
-  already, and straumr-sftp's tests ask it about processes
-  (`test_kill_process`). Its `kill_process` would do for `kill`, and only
-  `signal`, `pthread_self` and `pthread_kill` would need the block.
-- `accept_until` of `common` sleeps a millisecond at a time because std's `accept` has no
-  timeout; `straumr-tls/tests/ureq_projects.rs`, `straumr-proxy/tests/tunnel.rs` and
-  others do the same with `set_nonblocking(true)`. `Peer::accept_within(listener, limit)`
-  belongs into test support: `Peer::accept` waits for ever if the client never comes.
+`straumr-family-tests/tests/errors.rs` lists every public error type by hand, and `straumr-server/src/lib.rs` a second
+time for its own. A new type has two places to be forgotten in. A search of the sources is not enough, since it does not
+see re-exports and features. Move: an `error!` macro that defines the assertion with the type, or a comparison with the
+output of rustdoc.
 
 ## SHR-040 - The error model says that the READMEs show the retry loop, and two do not
 

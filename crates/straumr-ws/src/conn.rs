@@ -8,7 +8,9 @@ mod send;
 mod timers;
 
 use crate::frame::ControlPayload;
-use crate::{CloseFrame, Limits, Message, Stats, WsError, keys::MaskGen, message::Hidden};
+use straumr_http_core::Hidden;
+
+use crate::{CloseFrame, Limits, Message, Stats, WsError, keys::MaskGen};
 use core::fmt;
 pub(crate) use lifecycle::{Drain, GiveUp};
 use recv::Reader;
@@ -252,7 +254,7 @@ impl Connection {
     /// A client connection whose masking batches come from the caller's
     /// cryptographically secure source, including refills after idle release.
     pub fn try_client_with_entropy(
-        fill: impl Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync + 'static,
+        fill: impl Fn(&mut [u8]) -> Result<(), crate::EntropyError> + Send + Sync + 'static,
     ) -> Result<Self, WsError> {
         let masks = MaskGen::from_source(Some(std::sync::Arc::new(fill)))?;
         Ok(Self::with_endpoint(Endpoint::Client(masks)))
@@ -274,7 +276,7 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn try_client() -> Result<Self, WsError> {
-        let masks = MaskGen::from_os().ok_or(WsError::RandomUnavailable)?;
+        let masks = MaskGen::from_source(None)?;
         Ok(Self::with_endpoint(Endpoint::Client(masks)))
     }
 
@@ -366,14 +368,6 @@ impl Connection {
         self.is_open() && self.writer.sending.is_none()
     }
 
-    /// [`release_memory`](Self::release_memory) between two reads of a
-    /// connection that is otherwise in use: a client's batch of masking keys
-    /// stays, since refilling it costs a system call per send.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn release_buffers(&mut self) {
-        self.release_idle_buffers();
-    }
-
     /// Frees every buffer that holds no pending bytes: the input buffer when
     /// all input was read, the reassembly buffer when no message is in
     /// progress, the output when it was all written. An idle connection then
@@ -393,11 +387,13 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn release_memory(&mut self) {
-        self.release_idle_buffers();
+        self.release_buffers();
         self.writer.release_masks();
     }
 
-    fn release_idle_buffers(&mut self) {
+    /// A quiet read can release idle storage while keeping the client's mask
+    /// batch. Throwing it away here would require a refill on the next send.
+    pub(crate) fn release_buffers(&mut self) {
         if self.state() == State::Closed {
             // No subsequent poll can use an interrupted message or trailing input.
             self.reader.wipe();

@@ -55,6 +55,11 @@ impl HandClock {
         self.0.lock().unwrap().sleeps.len()
     }
 
+    /// How many sleeps were ever made, waited for or not.
+    pub fn made(&self) -> u64 {
+        self.0.lock().unwrap().next
+    }
+
     /// Whether somebody waits for a time that is `left` away. That tells which
     /// wait it is, if every limit has another length.
     pub fn waits(&self, left: Duration) -> bool {

@@ -405,7 +405,7 @@ fn encode_tbs_cert_list(
 struct CrlParts<'a> {
     /// Raw `TBSCertList` TLV (used for signature verification).
     tbs: &'a [u8],
-    /// Outer signature algorithm OID arcs.
+    /// DER of the outer signature AlgorithmIdentifier, including parameters.
     sig_algid: &'a [u8],
     /// Signature bits.
     signature: &'a [u8],
@@ -635,8 +635,8 @@ impl CertificateRevocationList {
         // crlExtensions [0] EXPLICIT - absent is fine, but it is the last
         // TBSCertList field (RFC 5280 §5.1), so the only things that may
         // remain here are that wrapper or nothing. Any other element is
-        // malformed: treating an unexpected tag as "no extensions" (as this
-        // once did) let a stray element spliced in before `[0]` hide every
+        // malformed: treating an unexpected tag as "no extensions" can let
+        // a stray element spliced in before `[0]` hide every
         // CRL extension - an unrecognized critical one, a deltaCRLIndicator,
         // an issuingDistributionPoint - from the fail-closed checks below,
         // and trailing junk after `[0]` was accepted outright.
@@ -1169,7 +1169,7 @@ mod tests {
         ));
         // The public verify entry point must also refuse the mismatch
         // (RFC 5280 §5.1.1.2), even though the raw signature is valid over the
-        // TBS. Finding 1: the algid-consistency check is now enforced inside
+        // TBS. The algid-consistency check is enforced inside
         // verify_signature_with, not just the standalone comparator.
         assert!(matches!(
             mismatched.verify_signature_with(&signer.public_key()),
@@ -1372,7 +1372,7 @@ mod tests {
         ));
     }
 
-    /// LOW: `entries()` used to be last-write-wins on a repeated `cRLReason`
+    /// `entries()` used to be last-write-wins on a repeated `cRLReason`
     /// and never called `finish()` on the entry or extension SEQUENCEs - a
     /// parser differential on a *signed* object, and inconsistent with the
     /// strict duplicate rejection `validate_extensions` applies to the
@@ -1542,7 +1542,7 @@ mod tests {
         );
     }
 
-    /// LOW: a **non-critical** IDP is just as scope-narrowing as a critical
+    /// A **non-critical** IDP is just as scope-narrowing as a critical
     /// one. A CRL scoped `onlyContainsCACerts` legitimately omits revoked
     /// end-entity serials; treating it as authoritative for everything its
     /// issuer signed turns that absence into "not revoked" - an
@@ -1618,7 +1618,7 @@ mod tests {
         }
     }
 
-    /// LOW: the top-level extension block is walked (with a quadratic
+    /// The top-level extension block is walked (with a quadratic
     /// duplicate scan) before any signature is checked, from bytes a TLS peer
     /// can staple. Cap the count.
     #[test]

@@ -143,7 +143,7 @@ pub struct ControlPayload(Box<[u8]>);
 
 impl core::fmt::Debug for ControlPayload {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(&crate::message::Hidden(&self.0), f)
+        core::fmt::Debug::fmt(&straumr_http_core::Hidden(&self.0), f)
     }
 }
 
@@ -436,7 +436,7 @@ impl FrameHeader {
     ///
     /// The same rules [`decode`](Self::decode) enforces, so every encoded
     /// header decodes: [`WsError::FragmentedControl`] and
-    /// [`WsError::ControlTooLong`] for control frames,
+    /// [`WsError::Refused`] with [`CallRefusal::ControlTooLong`] for control frames,
     /// [`WsError::InvalidLength`] above 2^63 - 1, and
     /// [`WsError::ReservedBits`] when `rsv` uses more than three bits.
     ///
@@ -448,7 +448,9 @@ impl FrameHeader {
     /// let mut out = Vec::new();
     /// FrameHeader::new(Opcode::Binary, false, 300).encode(&mut out).unwrap();
     /// assert_eq!(out, [0x02, 126, 0x01, 0x2c]);
-    /// assert_eq!(FrameHeader::new(Opcode::Ping, true, 126).encode(&mut out), Err(WsError::ControlTooLong));
+    /// let ping = FrameHeader::new(Opcode::Ping, true, 126);
+    /// let error = ping.encode(&mut out).unwrap_err();
+    /// assert_eq!(error, WsError::Refused(straumr_ws::CallRefusal::ControlTooLong));
     /// ```
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), WsError> {
         let mut stack = [0u8; MAX_HEADER_LEN];
@@ -488,7 +490,7 @@ impl FrameHeader {
                 return Err(WsError::FragmentedControl);
             }
             if self.payload_len > MAX_CONTROL_PAYLOAD as u64 {
-                return Err(WsError::ControlTooLong);
+                return Err(WsError::Refused(CallRefusal::ControlTooLong));
             }
         }
         if self.payload_len > MAX_PAYLOAD_LEN {
@@ -636,6 +638,11 @@ mod tests {
     #[test]
     fn test_frame_encode_invalid_headers_refused() {
         let mut out = Vec::new();
+        let oversized = FrameHeader::new(Opcode::Ping, true, 126)
+            .encode(&mut out)
+            .unwrap_err();
+        assert_eq!(oversized, WsError::Refused(CallRefusal::ControlTooLong));
+        assert_eq!(oversized.close_code(), None);
         let mut h = FrameHeader::new(Opcode::Close, false, 0);
         assert_eq!(h.encode(&mut out), Err(WsError::FragmentedControl));
         h = FrameHeader::new(Opcode::Binary, true, MAX_PAYLOAD_LEN + 1);

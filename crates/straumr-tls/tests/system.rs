@@ -16,6 +16,8 @@ use straumr_tls::{
     x509::{Certificate, Time, Validity},
 };
 
+include!("support/trust.rs");
+
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// A server for one connection, with a fresh self-signed certificate.
@@ -91,7 +93,7 @@ fn system_handshakes() {
             ),
         ] {
             let (port, der, peer) = serve();
-            let trust = SystemTrust::with_extra_roots(known.then_some(der)).unwrap();
+            let trust = test_trust(known.then_some(der));
             let mut config = ClientConfig::builder(ClientPolicy::public().versions(&[version]))
                 .server_name(name)
                 .system_trust(&trust);
@@ -170,14 +172,14 @@ mod http {
     #[test]
     fn system_ureq() {
         let (port, der, peer) = serve();
-        let trust = SystemTrust::with_extra_roots([der]).unwrap();
+        let trust = test_trust([der]);
         let url = format!("https://localhost:{port}/");
         let body = get(connector(trusting(&trust)), &url);
         assert_eq!(body.unwrap(), "hello");
         peer.join().unwrap();
 
         let (port, _, peer) = serve();
-        let trust = SystemTrust::new().unwrap();
+        let trust = test_trust([]);
         let url = format!("https://localhost:{port}/");
         let error = refusal(get(connector(trusting(&trust)), &url));
         assert_eq!(
@@ -198,7 +200,7 @@ mod http {
         for lax_first in [true, false] {
             let (port, der, peer) = serve_on("127.0.0.2");
             let (second, der2, peer2) = serve_on("127.0.0.2");
-            let trust = SystemTrust::with_extra_roots([der, der2]).unwrap();
+            let trust = test_trust([der, der2]);
             let strict = connector(trusting(&trust));
             let lax = connector(trusting(&trust).dangerously_accept_invalid_hostnames());
             assert!(format!("{lax:?}").contains("any_hostname: true"));
@@ -245,7 +247,7 @@ mod http {
     #[test]
     #[ignore = "requires public internet"]
     fn system_public_hosts() {
-        let trust = SystemTrust::new().unwrap();
+        let trust = SystemTrust::new().unwrap(); // machine trust
         for host in ["example.com", "www.rust-lang.org"] {
             let body = get(connector(trusting(&trust)), &format!("https://{host}/"));
             assert!(body.unwrap().contains('<'), "{host}");

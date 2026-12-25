@@ -75,7 +75,7 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// Propagates the error returned by the supplied entropy source.
+    /// Returns [`WsError::RandomUnavailable`] with the entropy source's error.
     pub fn try_with_entropy(fill: &Entropy) -> Result<Self, WsError> {
         Ok(Self::with_nonce(opening_nonce(Some(fill))?))
     }
@@ -370,7 +370,7 @@ impl ClientHandshake {
     /// for masking keys.
     pub fn connection_with_entropy(
         &self,
-        fill: impl Fn(&mut [u8]) -> Result<(), crate::WsError> + Send + Sync + 'static,
+        fill: impl Fn(&mut [u8]) -> Result<(), crate::EntropyError> + Send + Sync + 'static,
     ) -> Result<Connection, crate::WsError> {
         Ok(Connection::try_client_with_entropy(fill)?
             .with_limits(self.limits)

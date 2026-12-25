@@ -647,7 +647,7 @@ mod tests {
         }
     }
 
-    // H-7: RFC 3279 §2.3.1 - rsaEncryption REQUIRES explicit NULL
+    // RFC 3279 §2.3.1 - rsaEncryption REQUIRES explicit NULL
     // parameters in the AlgorithmIdentifier. An SPKI that places an
     // ECParameters OID (or any other tag) where NULL belongs must be
     // rejected. id-X25519 likewise requires NO parameters; id-ecPublicKey

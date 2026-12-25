@@ -816,7 +816,7 @@ fn test_h2c_upgrade_is_served_as_http11() {
     let mut out = Vec::new();
     assert_eq!(
         conn.respond(&Response::switching_protocols("h2c"), &mut out),
-        Err(UsageError::UpgradeNotOffered)
+        Err(UsageError::DeprecatedProtocol)
     );
     conn.respond(&Response::new(straumr_http_core::FinalStatus::OK), &mut out)
         .unwrap();
@@ -842,7 +842,7 @@ fn test_h2c_beside_websocket_offers_websocket_only() {
     let mut out = Vec::new();
     assert_eq!(
         conn.respond(&Response::switching_protocols("h2c"), &mut out),
-        Err(UsageError::UpgradeNotOffered)
+        Err(UsageError::DeprecatedProtocol)
     );
     assert!(out.is_empty());
     conn.respond(&Response::switching_protocols("websocket"), &mut out)
@@ -858,7 +858,7 @@ fn test_client_refuses_to_offer_h2c() {
         let request = Request::get("/").header("host", "a").upgrade(protocol);
         assert_eq!(
             conn.send_request(&request, &mut Vec::new()),
-            Err(UsageError::UpgradeNotOffered),
+            Err(UsageError::DeprecatedProtocol),
             "{protocol}"
         );
     }
@@ -919,7 +919,7 @@ fn test_switching_protocols_must_name_an_offered_protocol() {
 }
 
 // ---------------------------------------------------------------------------
-// Audit additions: upgrade answers, chunk lines, unanswered floods, error
+// Upgrade answers, chunk lines, unanswered floods, error
 // answers
 // ---------------------------------------------------------------------------
 

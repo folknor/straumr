@@ -1,6 +1,8 @@
 //! TLS wire identifiers. Connections accept only TLS 1.2 and TLS 1.3.
 
 /// A TLS protocol version, as carried on the wire (a `u16`).
+/// Peer extensions can name legacy and unknown versions. Policies reject
+/// those values explicitly so a mixed list cannot silently lose entries.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum ProtocolVersion {
@@ -46,8 +48,7 @@ impl ProtocolVersion {
 
 /// A TLS record content type (the first byte of a record).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[non_exhaustive]
-pub enum ContentType {
+pub(crate) enum ContentType {
     /// `change_cipher_spec` (20) - ignored in TLS 1.3 (middlebox compat).
     ChangeCipherSpec,
     /// `alert` (21).
@@ -62,7 +63,7 @@ pub enum ContentType {
 
 impl ContentType {
     /// The 8-bit wire encoding.
-    pub fn as_u8(self) -> u8 {
+    pub(crate) fn as_u8(self) -> u8 {
         match self {
             ContentType::ChangeCipherSpec => 20,
             ContentType::Alert => 21,
@@ -73,7 +74,7 @@ impl ContentType {
     }
 
     /// Decodes an 8-bit content type.
-    pub fn from_u8(v: u8) -> Self {
+    pub(crate) fn from_u8(v: u8) -> Self {
         match v {
             20 => ContentType::ChangeCipherSpec,
             21 => ContentType::Alert,

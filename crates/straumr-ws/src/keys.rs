@@ -10,7 +10,7 @@ use std::{fmt, sync::Arc, vec::Vec};
 
 use straumr_tls::hash::{Digest, Sha1};
 
-use crate::WsError;
+use crate::{EntropyError, WsError};
 
 /// The GUID RFC 6455 section 1.3 appends to the client's key.
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -120,26 +120,26 @@ pub(crate) fn encode_base64<const N: usize>(input: &[u8]) -> [u8; N] {
     output
 }
 
-pub(crate) type Entropy = dyn Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync;
+pub(crate) type Entropy = dyn Fn(&mut [u8]) -> Result<(), EntropyError> + Send + Sync;
 
-pub(crate) fn fill_entropy(source: Option<&Entropy>, dest: &mut [u8]) -> Result<(), WsError> {
+pub(crate) fn fill_entropy(source: Option<&Entropy>, dest: &mut [u8]) -> Result<(), EntropyError> {
     match source {
         Some(fill) => fill(dest),
         None => getrandom::fill(dest)
             .inspect_err(|_| {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
             })
-            .map_err(|_| WsError::RandomUnavailable),
+            .map_err(EntropyError::Provider),
     }
 }
 
 pub(crate) fn opening_nonce(source: Option<&Entropy>) -> Result<[u8; 16], WsError> {
     let mut nonce = [0; 16];
-    fill_entropy(source, &mut nonce)?;
+    fill_entropy(source, &mut nonce).map_err(WsError::RandomUnavailable)?;
     Ok(nonce)
 }
 
-/// Keys drawn from the OS per refill: 256 keys.
+/// Keys per refill from either source: 256 keys.
 const OS_BATCH: usize = 1024;
 
 pub(crate) struct MaskGen {
@@ -149,19 +149,13 @@ pub(crate) struct MaskGen {
 }
 
 impl MaskGen {
-    /// Keys from the OS, the first batch drawn now so a failing source is
-    /// reported at construction. `None` when the source fails.
-    pub(crate) fn from_os() -> Option<Self> {
-        Self::from_source(None).ok()
-    }
-
     pub(crate) fn from_source(source: Option<Arc<Entropy>>) -> Result<Self, WsError> {
         // budget: fixed: `OS_BATCH`
         let mut pool = std::vec![0u8; OS_BATCH];
         if let Err(error) = fill_entropy(source.as_deref(), &mut pool) {
             pool.fill(0);
             let _wiped = core::hint::black_box(&mut pool);
-            return Err(error);
+            return Err(WsError::RandomUnavailable(error));
         }
         Ok(Self {
             pool,
@@ -189,8 +183,8 @@ impl MaskGen {
         self.pool.capacity()
     }
 
-    /// The next key, or `None` when the source fails on a refill.
-    pub(crate) fn next_key(&mut self) -> Option<[u8; 4]> {
+    /// The next key, or an error when the source fails on a refill.
+    pub(crate) fn next_key(&mut self) -> Result<[u8; 4], EntropyError> {
         let Self { pool, used, source } = self;
         if *used + 4 > pool.len() {
             if pool.len() < OS_BATCH {
@@ -198,9 +192,9 @@ impl MaskGen {
                 pool.resize(OS_BATCH, 0);
             }
             *used = pool.len();
-            if fill_entropy(source.as_deref(), pool).is_err() {
+            if let Err(error) = fill_entropy(source.as_deref(), pool) {
                 pool.fill(0);
-                return None;
+                return Err(error);
             }
             *used = 0;
         }
@@ -210,7 +204,7 @@ impl MaskGen {
             spent.fill(0);
         }
         *used += 4;
-        Some(k)
+        Ok(k)
     }
 }
 
@@ -230,7 +224,7 @@ mod tests {
 
     #[test]
     fn test_os_keys_distinct_across_refills() {
-        let mut g = MaskGen::from_os().unwrap();
+        let mut g = MaskGen::from_source(None).unwrap();
         let mut seen = BTreeSet::new();
         for _ in 0..2_000 {
             let _ = seen.insert(g.next_key().unwrap());
@@ -239,7 +233,7 @@ mod tests {
         assert_eq!(g.heap(), OS_BATCH);
         g.release();
         assert_eq!(g.heap(), 0);
-        assert!(g.next_key().is_some());
+        assert!(g.next_key().is_ok());
         g.wipe();
     }
     #[test]
@@ -251,15 +245,18 @@ mod tests {
             let call = calls.fetch_add(1, Ordering::Relaxed);
             bytes.fill(call + 1);
             if call == 1 {
-                Err(WsError::RandomUnavailable)
+                Err(EntropyError::Provider(getrandom::Error::new_custom(7)))
             } else {
                 Ok(())
             }
         })))
         .unwrap();
-        assert_eq!(masks.next_key(), Some([1; 4]));
+        assert_eq!(masks.next_key(), Ok([1; 4]));
         masks.release();
-        assert_eq!(masks.next_key(), None);
-        assert_eq!(masks.next_key(), Some([3; 4]));
+        assert_eq!(
+            masks.next_key(),
+            Err(EntropyError::Provider(getrandom::Error::new_custom(7)))
+        );
+        assert_eq!(masks.next_key(), Ok([3; 4]));
     }
 }

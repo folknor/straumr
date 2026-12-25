@@ -103,10 +103,7 @@ impl std::fmt::Debug for ServerEvent<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Request(head) => f.debug_tuple("Request").field(head).finish(),
-            Self::Body(bytes) => f
-                .debug_tuple("Body")
-                .field(&format_args!("{} bytes", bytes.len()))
-                .finish(),
+            Self::Body(bytes) => f.debug_tuple("Body").field(&crate::Hidden(bytes)).finish(),
             Self::Trailers(fields) => f.debug_tuple("Trailers").field(fields).finish(),
             Self::RequestEnd => f.write_str("RequestEnd"),
             Self::NeedInput => f.write_str("NeedInput"),
@@ -2349,10 +2346,15 @@ mod tests {
         let mut out = Vec::new();
         // `foo` alone would match `foo/2`: a name without a version
         // answers an offer of that name with any version.
-        for refused in ["ftp", "foo/3", "websocket/12", "h2c"] {
+        for (refused, error) in [
+            ("ftp", UsageError::UpgradeNotOffered),
+            ("foo/3", UsageError::UpgradeNotOffered),
+            ("websocket/12", UsageError::UpgradeNotOffered),
+            ("h2c", UsageError::DeprecatedProtocol),
+        ] {
             assert_eq!(
                 conn.respond(&Response::switching_protocols(refused), &mut out),
-                Err(UsageError::UpgradeNotOffered),
+                Err(error),
                 "{refused}"
             );
             assert!(out.is_empty());

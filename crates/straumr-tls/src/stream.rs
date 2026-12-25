@@ -12,8 +12,7 @@ mod failure;
 pub use failure::transport_error;
 use failure::{Failure, Latch, unmistaken};
 mod signing;
-use signing::Backoff;
-pub use signing::{Awaited, SignerWait};
+pub use signing::{Awaited, SignerPause, SignerWait};
 
 pub(crate) fn invalid(e: Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, e)
@@ -583,7 +582,7 @@ impl<S: Read + Write> TlsStream<S> {
         }
     }
     fn shake_hands(&mut self, wait: &mut Wait<'_, S>) -> io::Result<()> {
-        let mut backoff = Backoff::default();
+        let mut backoff = SignerPause::default();
         loop {
             let step = match self.conn.drive() {
                 Ok(Step::WantSigner(readiness)) => {
@@ -608,7 +607,7 @@ impl<S: Read + Write> TlsStream<S> {
     fn await_signer(
         &mut self,
         readiness: Option<&Readiness>,
-        backoff: &mut Backoff,
+        backoff: &mut SignerPause,
         wait: &mut Wait<'_, S>,
     ) -> io::Result<io::Result<()>> {
         let mut storage = [0; DRIVER_READ_CHUNK];

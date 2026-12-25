@@ -805,7 +805,7 @@ mod tests {
         );
     }
 
-    /// MEDIUM: `verify_embedded_scts` must report DISTINCT logs, not valid
+    /// `verify_embedded_scts` must report DISTINCT logs, not valid
     /// list elements. Nothing de-duplicates the SCT list, so a CA colluding
     /// with (or an attacker who compromised) one log could embed that log's
     /// SCT twice and satisfy a caller's documented "≥ 2 distinct logs"
@@ -912,7 +912,7 @@ mod tests {
         assert_eq!(distinct2, 2);
     }
 
-    /// LOW: a [`CtLog`] whose `log_id` is not `SHA-256(spki_der)` is
+    /// A [`CtLog`] whose `log_id` is not `SHA-256(spki_der)` is
     /// mislabelled and must not verify anything - otherwise a signature from
     /// the key actually present would satisfy an SCT naming a different log.
     #[test]

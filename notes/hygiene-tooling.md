@@ -23,56 +23,6 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## TOOL-004 - The Rust version and the nextest version are each spelled many times, with no comparison
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed equal today.** Rust 1.95: `rust-version` in `Cargo.toml`, `RUSTUP_TOOLCHAIN` four times over
-three workflows, the name and file name of `rust-1.95.yml`, `README.md`, and the command in
-`reference/releasing.md`. Nextest 0.9.154: once in each workflow with a hash per
-platform. The two pinned actions appear in all workflows with their commit.
-
-Raising `rust-version` without the workflows would leave CI proving a version older or
-newer than the one promised, and nothing says so. The workflow named after the version makes a
-bump also a rename, with two documents to follow.
-
-Fix: name the workflow `linux.yml` ("oldest Rust"). Compare `rust-version` with each
-`RUSTUP_TOOLCHAIN` in `check_workspace.py`. The hash per platform has to stay in the workflow
-that uses it; the version could be required to be the same in all three. A step shared by workflows (a
-composite action) would remove most of the copied install steps, at least for the two bash ones.
-
-Enforceable: yes, textual, no network.
-
-## TOOL-005 - The version of the family is spelled in snippets that no release step mentions
-
-*From `tooling`; paths relative to the repository.*
-*The version of the family is spelled in thirteen snippets that no release step mentions.*
-
-`[workspace.package] version` and the sibling requirements are compared by
-`check_release.check_workspace`. The dependency lines that a user copies are not: nine in
-`README.md`, one each in the READMEs of `straumr-diagnostics`, `straumr-tls` and `straumr-ws`,
-and one in `docs/timeouts-and-errors.md`. Step 1 of `reference/releasing.md` lists only the version and the
-requirements. While the version is 0.0.x a caret requirement takes that one version, so the
-snippet in the `straumr-tls` README, which adds `straumr-time = "0.0.1"` beside the crate, breaks its reader's
-build (two versions of one type) on the first release that forgets it. The READMEs are packed
-into the crates, so it cannot be corrected afterwards.
-
-Fix: `check_workspace.py` finds `straumr-[a-z-]+ = ("|\{ version = ")X` in every Markdown file
-and compares X with the workspace version. Enforceable: yes. `docs/tls-trust.md` and
-`docs/security.md` name 0.0.1 as history and need to be left out, which the pattern does.
-
-The same script could hold the changelog: at a release, the top section must be that
-version with a date and not "Unreleased". Today step 1 asks for it and nothing checks it.
-
-*From `foundations`; paths relative to `crates/`.*
-
-- The version `0.0.1` is in the dependency lines of the root README, the READMEs of
-  diagnostics, tls and ws, and in `docs/timeouts-and-errors.md`. With `0.0.x` a
-  stale one resolves to a crate whose types do not match its siblings.
-  `scripts/check_release.py` compares manifests and lockfile and, as far as I saw, none of
-  these lines, and `reference/releasing.md` has no step for them. Enforceable
-  there with one regular expression.
-
 ## TOOL-006 - The host programs of the tests are listed in six places, and the lint has gaps
 
 *From `tooling`; paths relative to the repository.*
@@ -160,18 +110,6 @@ suites a third time in `SUITE_NAMES` of `tls-bulk.lua`. Equal today.
 Disagreement is refused by whichever is narrower, so it costs a run and not a wrong result. The third copy of the suites
 is useful: it checks what the instrument claims. Keeping them in step: a `straumr-bench describe` that prints its
 choices, compared with the TOML by a script check, or accept it. Not worth more than that.
-
-## TOOL-012 - A free-form packet size that no bench can ask for
-
-*From `tooling`; paths relative to the repository.*
-
-`payloads` in `devtools/bench/src/sftp/decode.rs` takes any number besides the five names and has an
-error message for it. The TOML restricts `packet` to the names. So does `param-set` of `mlkem`, in the other
-direction: a switch with one value (`ml-kem-768`) in the TOML, the Lua, the Rust, the result block and a
-contract test. ML-KEM-1024 has existed in the library since then; either measure it or remove
-the switch. `--mask` of `ct-eq` is a third: `ct-eq.lua` says it changes nothing.
-
-Enforceable: no. Reading only.
 
 ## TOOL-014 - Nothing lists the checks that run only by hand
 
@@ -297,20 +235,6 @@ Move: one function in `cpu.rs` that parses a switch as unset, `1`, or a panic. D
 `STRAUMR_EXPECT_XMM` (finding TOOL-033).
 
 Enforceable: `test-environment-owners` already holds the names to one file.
-
-## TOOL-017 - The nested time limits in CI are tied only by comments
-
-*From `tooling`; paths relative to the repository.*
-
-The step limit of 36 minutes stands above the `global-timeout` of 30 in `.config/nextest.toml` in three
-workflows, tied by a comment. The comment at each job's `timeout-minutes` says that it is more than its steps
-together; added up by hand that holds (109 of 120, 141 of 150, 118 of 120), with two minutes to spare on Linux. The next limit that is raised
-breaks it, and the comment describes what then happens: the job is cancelled and the
-steps that report are skipped. Enforceable: yes, with a few lines in a script that reads the workflows. YAML
-without a parser in Python's standard library is a line-by-line match of `timeout-minutes`, which
-the uniform layout allows.
-
-The `check` job of `rust-1.95.yml` has no limits for its steps and none of the comments.
 
 ## TOOL-018 - A skipped test is announced in several ways, and CI knows one
 
@@ -573,37 +497,6 @@ refuse a key it does not know.
 `PURE_RUST_SYS`, the one part of the policy that names crates, is in the script, and is repeated in
 `docs/lints.md`. It belongs in the policy file, or at least should fail when a name in it is not locked. Both are, today.
 
-## TOOL-032 - Entries, functions and switches without a reader
-
-*From `tooling`; paths relative to the repository.*
-
-- `[data.fixtures.tls.*]` in `brokkr.d/benches-pki.toml`, six entries. The crypto benches use
-  `[data.tls_identity]`, the comment above them says so, and no param has a `from` that reaches them.
-- `main` in the fuzz engine. Both packages call `main_in`. The header of the engine still says that
-  `main` "is the command line each package's binary hands its targets to". Rename `main_in` to `main`.
-- `/target` and `/.brokkr` in the `.gitignore` of both fuzz packages: the root ignores both names at
-  any depth, and the target directory is `../../target/fuzz` by configuration.
-- `"/proptest-regressions"` in `exclude` of `straumr-ws` and in `REPOSITORY_ONLY`: there is no
-  such directory; the files are `tests/*.proptest-regressions`.
-- In the manifests of the CRL fixtures: `fixture`, `leaf_serial`, `leaf_revoked_serial`, `revoked_entry_position`,
-  `expect_absent`, `expect_revoked`, and `crl_entries_each` in `chain-crl-covered`. `crl-verify` reads
-  only `crl_entries`, the time and the host name; what it expects is in the Rust and in the Lua. Either read them, as
-  `chain-verify` reads `expect`, or drop them when the fixtures are next made.
-- `knob_tick_fallback_ms` in `http-idle`: the instrument computes `total_timeout.max(1s)`, a formula that
-  the client no longer has, reports it as if it were a setting, and the script requires it.
-  `knob_ping_interval` and `knob_tcp_keepalive` are the word `off`, printed whatever the configuration
-  is. Report what the `Config` holds, or nothing.
-- `autobahn/node.mjs` has no caller, no command in a document and no test. `docs/test-environment.md` has one
-  sentence that it exists. AGENTS.md demands that such things run under `brokkr`. Make it a
-  `[program]` beside `autobahn-suite`, or an interop test (Node is a required peer already, and `straumr-http` has
-  `tests/peer.js`), or delete it.
-
-`http-idle` deserves a second look as a whole. It watches for a bug that is fixed, by a person comparing `timers_armed`
-with zero. The contract test's sample even has the old bad value. A test in the gate with a counting `Clock` would hold
-that; the clock is there (`clock.rs`).
-
-What tells that these are dead: a search of the whole tree, for all but the last two, which are judgements.
-
 ## TOOL-033 - Benchmarks live in the test suite, superseded by `brokkr bench`
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -660,19 +553,6 @@ Its one extra is TLS 1.3 with ECDSA P-256 and X25519 alone. Move: a param of `tl
   archives, and `brokkr clean` may. brokkr's man page warns about names under `target/`. Verified archives
   that are meant to be kept belong in an ignored directory of the project's own, such as `/release/`.
 
-## TOOL-036 - The rule against citing `notes/` leaves out most of the tooling, where one is
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed.** `durable-text-never-cites-notes` covers `crates`, `docs`, `reference`, `scripts/*.py` and a few root files.
-It does not look at `brokkr.toml`, `brokkr.d/`, `benches/`, `devtools/`, `.github/`, `clippy.toml`, or Python in
-crates. The head of `brokkr.d/benches.toml` says: "Each measures one finding of the design hunt's
-performance notes". That is a citation of a transient note without its path, so no pattern on `notes/` would find it, and it
-leaves the reader looking for "the finding" that `devtools/bench/src/http.rs` and others also speak of. Say what a bench is for in its
-own words, and widen the rule's paths.
-
-There is no such rule for `research/`, and `straumr-tls/src/mldsa/tests.rs` reads from there (TOOL-021).
-
 ## TOOL-037 - `docs/lints.md` describes 8 of the 20 text rules
 
 *From `tooling`; paths relative to the repository.*
@@ -685,36 +565,6 @@ rules. Missing are `no-constant-cfg-predicates`, `tls-kernel-report-owner`, `ct-
 
 One place for the reason: the comment and the `message` in `brokkr.toml`. The document should say that and describe only what is
 common (how to write an exception, what is left out on purpose). Enforceable if both are kept: the script compares the names.
-
-## TOOL-038 - Comments and documents of the tooling have gone stale
-
-*From `tooling`; paths relative to the repository.*
-*Comments and documents that have gone stale.*
-
-**Confirmed**, each against the thing it describes:
-- `Cargo.toml`, above `[workspace.lints]`: "A crate opts in once it is clean; docs/lints.md lists which have." The document has no
-  such list, and `lints_workspace_required` forces all of them.
-- `docs/check-time.md`, Measurements: names `dispatched_pow_matches_portable` as one of the two slowest tests that "set the
-  floor of the whole test phase". It has since been split into five, as the rules above it ask. The date, host, count
-  of tests and seconds are of one afternoon. Point at `brokkr check-history` and drop the table.
-- The same file: "none had formed when the sweep was added" about the baseline of the wall time, and a
-  list of clippy sweeps that leaves out `http-tokio` and `bench-timing`.
-- `benches/pki/crl-verify.lua`, the help of `case` in `benches-pki.toml` and a sample in `benches/tests/pki.lua` name
-  `Error::CertificateRevoked`. The error is a certificate refusal with `CertificateReason::Revoked` now, as `pki.rs` has it. The name exists only as a
-  TLS alert.
-- Both `run_all.py`: "corpus/ under this workspace". The packages are members of the one workspace.
-- `reference/releasing.md`: steps and paragraphs for the first release, which was on 2026-12-23. "Plan for the
-  first release to stop partway" and step 5 apply only to a new crate now.
-- `docs/lints.md` compares with the policies of five other repositories by lint name. Nobody here can check those claims, and they will not
-  be updated when those change.
-
-Enforceable: almost none of it, except by not writing such facts down.
-
-*From `foundations`; paths relative to `crates/`.*
-
-- `Cargo.toml` above `[workspace.lints]`: "A crate opts in once it is clean;
-  docs/lints.md lists which have." `docs/lints.md` says that every member has to,
-  and the manifest check enforces it. There is no such list.
 
 ## TOOL-039 - The names of CI's required tests are checked only by CI
 
@@ -734,12 +584,3 @@ the local gate cannot run.
 `check_workspace.py`, `check_package_files.py`, `check_release.py`, `ci_required_tests.py` (which decides whether a platform counts as tested) and
 `ci_doctest_runner.py` (which decides whether a hang is noticed). TOOL-001 is what that costs. A `scripts/tests/` with a small broken
 workspace and a few JUnit files, run by a script check.
-
-## TOOL-042 - The check of the Tokio policy does not follow a sibling's feature
-
-*Paths relative to the repository.*
-
-`scripts/check_workspace.py` demands that no default feature of a published crate turns on Tokio, and follows only the
-features of the crate itself. A default feature that enables it through a sibling, such as `straumr-http/tokio`, passes,
-although `docs/lints.md` says that none does. Fix: follow `crate/feature` into the manifests of the workspace.
-Enforceable: a self-check beside those that the script has.

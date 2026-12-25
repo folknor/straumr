@@ -8,8 +8,7 @@
 -- exercise the tail after the last whole word.
 --
 -- Unset, --count is 240e9 / --len, so every length compares about the same
--- number of bytes. ct_eq has no CPU dispatch, so --mask only keeps the
--- build and environment the other crypto benches use.
+-- number of bytes. ct_eq has no CPU dispatch.
 --
 --   brokkr bench --dry-run ct-eq --len 47 --equal no
 
@@ -26,7 +25,7 @@ end
 
 function bench(params)
     local count = count_for(params)
-    local r = binary_with(result.options(params.mask), "ct-eq", {
+    local r = binary_with(result.options(), "ct-eq", {
         len = params.len,
         equal = params.equal,
         count = count,

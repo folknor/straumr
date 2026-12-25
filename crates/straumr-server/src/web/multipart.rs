@@ -5,7 +5,7 @@
 //! limit [`BodyError::TooLarge`]. A reader that has failed says so again.
 use super::{Body, Request, headers::unique};
 use crate::{BodyError, ContentError, Format};
-use straumr_http_core::grammar::is_token;
+use straumr_http_core::{Hidden, grammar::is_token};
 
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -48,7 +48,7 @@ impl std::fmt::Debug for Event {
                 .field("filename_len", &filename.as_ref().map(String::len))
                 .field("content_type_len", &content_type.as_ref().map(String::len))
                 .finish(),
-            Self::Data(bytes) => write!(f, "Data(<{} bytes>)", bytes.len()),
+            Self::Data(bytes) => write!(f, "Data({:?})", Hidden(bytes)),
             Self::End => f.write_str("End"),
         }
     }

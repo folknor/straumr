@@ -344,7 +344,9 @@ pub enum ProxySettingsOrigin {
     Application,
 }
 
-/// Failure reported for one proxy route attempt.
+/// Failure reported for one proxy route attempt. Settings and PAC lookups come before
+/// the first attempt, and TLS with the origin comes after the route was taken, so
+/// neither fails a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProxyRouteFailure {
@@ -357,7 +359,6 @@ pub enum ProxyRouteFailure {
     LocalSocket(std::io::ErrorKind),
     Io(std::io::ErrorKind),
     Timeout,
-    OriginTls,
     ProxyTls {
         certificate: bool,
     },
@@ -378,8 +379,6 @@ pub enum ProxyRouteFailure {
     /// A handshake driven against its contract, or one of its invariants
     /// broken.
     Misuse,
-    /// Settings, PAC and lookup failures mapped by the proxy connector.
-    Lookup,
 }
 
 /// Why a peer certificate could not be used as a path candidate.

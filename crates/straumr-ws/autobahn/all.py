@@ -1,4 +1,4 @@
-"""Runs run.py against examples/autobahn in both roles with both drivers.
+"""Runs run.py against tools/autobahn in both roles with both drivers.
 
     python3 all.py CASES BINARY
 

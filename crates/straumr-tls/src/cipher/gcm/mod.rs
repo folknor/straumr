@@ -853,9 +853,7 @@ mod tests {
     }
 
     /// McGrew-Viega GCM spec Test Cases 15 and 16: AES-256 (the 14-round
-    /// schedule) with a 96-bit IV, without and with AAD. Until now the
-    /// AES-256 instantiation was only pinned differentially (fused vs.
-    /// generic path), never against a published answer.
+    /// schedule) with a 96-bit IV, without and with AAD.
     #[test]
     fn tc15_tc16_aes256() {
         let g = Gcm::new(crate::cipher::Aes256::new(&crate::Zeroizing::new(

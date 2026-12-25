@@ -506,7 +506,7 @@ fn tls12_rejects_client_with_no_overlap_suite() {
     ));
 }
 
-/// TLS-CORE-7(a) - RFC 8446 §4.1.2: a TLS 1.3 ClientHello's
+/// RFC 8446 §4.1.2: a TLS 1.3 ClientHello's
 /// `legacy_compression_methods` MUST be exactly `[0]`; the server MUST
 /// abort with `illegal_parameter` otherwise. The list was decoded and
 /// discarded.

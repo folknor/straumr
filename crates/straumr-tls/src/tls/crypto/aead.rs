@@ -296,8 +296,8 @@ impl RecordCrypter {
         // TLSInnerPlaintext: content || true_type || zeros*. The true
         // content type is the last non-zero byte. A naive backward
         // search leaks the padding length via timing - a CDN co-tenant
-        // or on-path attacker can build a decryption oracle from that
-        // (TLS-2 audit finding). Walk the buffer ONCE front-to-back,
+        // or on-path attacker can build a decryption oracle from that.
+        // Walk the buffer ONCE front-to-back,
         // tracking the most recent non-zero position and value in
         // constant time.
         let (content_type_byte, end) = ct_find_last_nonzero(buf)?;
@@ -760,7 +760,7 @@ mod tests {
         ));
     }
 
-    // ----- TLS-2 ct padding strip regression tests -----
+    // ----- Constant-time padding strip regression tests -----
     //
     // We can't measure timing here; what we can pin is functional
     // correctness across the corner cases the constant-time helper

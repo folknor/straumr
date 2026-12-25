@@ -134,7 +134,7 @@ impl ClientOpening {
         template: &ClientHandshake,
         authority: &str,
         target: &str,
-        fill: impl Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync + 'static,
+        fill: impl Fn(&mut [u8]) -> Result<(), crate::EntropyError> + Send + Sync + 'static,
     ) -> Result<Self, Error> {
         let handshake = template.renewed(Some(&fill))?;
         Self::prepare(handshake, authority, target, |h| {

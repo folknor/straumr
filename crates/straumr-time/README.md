@@ -35,7 +35,8 @@ A deadline means something only on the clock that created it. `Cutoff` pairs a
 that are fed timestamps from a single known clock.
 
 `Clock` is implemented by drivers and by applications that want custom or
-virtual time.
+virtual time. `Cutoff::cap` returns the earlier cutoff and a `Limit` telling
+which deadline won. A tie goes to `Limit::Added`.
 
 ## Stream timeouts
 
@@ -50,7 +51,9 @@ poll.
 
 `without_waiting` lets a layered blocking stream (such as TLS) look for input
 without blocking when its output has no room, and `Waits` lets custom blocking
-transports participate in that mechanism.
+transports participate in that mechanism. When a write finds no room,
+`exchange` drives both directions under the earliest read deadline. Its
+`Watch` measures waits and spaces out repeated wakeups without progress.
 
 ## Features
 

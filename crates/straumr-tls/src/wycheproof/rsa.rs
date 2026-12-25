@@ -6,12 +6,7 @@ use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use std::prelude::rust_2021::*;
 
 /// Runs `$body` with `$D` bound to the digest type named by a Wycheproof
-/// `sha` field. Unknown names fail the suite.
-///
-/// [`with_mgf_digest`] is the same dispatch over the `mgfSha` field, kept
-/// to the digests the PSS files actually pair with MGF1 (the SHA-1
-/// and SHA-2 families) so the nested `sha` x `mgfSha` dispatch stays a
-/// manageable number of monomorphisations.
+/// `sha` or `mgfSha` field. Unknown names fail the suite.
 macro_rules! with_digest {
     ($name:expr, $D:ident => $body:expr) => {
         match $name {
@@ -36,30 +31,6 @@ macro_rules! with_digest {
     };
 }
 
-macro_rules! with_mgf_digest {
-    ($name:expr, $M:ident => $body:expr) => {
-        match $name {
-            "SHA-1" => {
-                type $M = Sha1;
-                $body
-            }
-            "SHA-256" => {
-                type $M = Sha256;
-                $body
-            }
-            "SHA-384" => {
-                type $M = Sha384;
-                $body
-            }
-            "SHA-512" => {
-                type $M = Sha512;
-                $body
-            }
-            _ => core::panic!("unexpected digest {}", $name),
-        }
-    };
-}
-
 /// Pins every `acceptable` case to what the crate does, so a change in
 /// behaviour shows up instead of passing either way:
 /// * `MissingNull` (a DigestInfo without the NULL parameters) is rejected -
@@ -67,8 +38,7 @@ macro_rules! with_mgf_digest {
 /// * `NegativeOfPrime` is rejected by this harness before the call, see
 ///   [`primality`].
 /// * Everything else (`WeakHash` / `SmallModulus` signing with SHA-1 and
-///   1024-bit keys, `SmallIntegerCiphertext` OAEP ciphertexts with leading
-///   zero octets) must succeed with the exact expected output.
+///   1024-bit keys) must succeed with the exact expected output.
 fn policy(_: &Fields, case: &Fields) -> Option<Expected> {
     if case.has_flag("MissingNull") || case.has_flag("NegativeOfPrime") {
         Some(Expected::Invalid)
@@ -212,7 +182,7 @@ fn pss_verify() {
                     }
                 })
             } else {
-                with_digest!(sha, D => with_mgf_digest!(mgf_sha, M => {
+                with_digest!(sha, D => with_digest!(mgf_sha, M => {
                     match PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Exact(slen)).verify(pk,&msg,&sig) {
                         Err(_) => Outcome::Rejected,
                         Ok(()) if PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Any).verify(pk, &msg, &sig).is_err() => {

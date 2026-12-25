@@ -2178,7 +2178,7 @@ mod tests {
         (body, raw)
     }
 
-    /// F1 regression (TLS 1.3): the mTLS server enforces the client cert's
+    /// The TLS 1.3 mTLS server enforces the client cert's
     /// `notBefore`/`notAfter`. With a pinned verification time, an expired
     /// client cert is rejected. (Self-signed leaf == its own trust anchor.)
     #[test]
@@ -2221,7 +2221,7 @@ mod tests {
         );
     }
 
-    /// F1 companion (TLS 1.3): an in-window client cert is still accepted under
+    /// In TLS 1.3 an in-window client cert is still accepted under
     /// the same enforced verification time.
     #[test]
     fn tls13_mtls_accepts_valid_client_cert() {

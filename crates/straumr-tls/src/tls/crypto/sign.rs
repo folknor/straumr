@@ -289,7 +289,7 @@ impl SigningKey {
         rng: Option<&mut (impl RngCore + CryptoRng)>,
     ) -> Result<Vec<u8>, Error> {
         if !self.schemes(version, None).contains(&scheme) {
-            return Err(Error::UnsupportedSignatureScheme(scheme.0));
+            return Err(Error::UnsupportedSignatureScheme(scheme));
         }
         match self {
             Self::Rsa(key) => {
@@ -307,7 +307,7 @@ impl SigningKey {
                     AnyPublicKey::Rsa(key.public_key())
                 };
                 find_by_tls_scheme(version, Use::Handshake, scheme)
-                    .ok_or(Error::UnsupportedSignatureScheme(scheme.0))?
+                    .ok_or(Error::UnsupportedSignatureScheme(scheme))?
                     .verify(&public, content, &signature)
                     .map_err(|_| Error::OwnSignatureInvalid)?;
                 Ok(signature)
@@ -329,7 +329,7 @@ impl SigningKey {
 
 /// Signs `content` with a client identity's in-process `key` under `scheme`,
 /// for the client `CertificateVerify` of every engine: the context-bound
-/// transcript hash of (D)TLS 1.3 (RFC 8446 §4.4.3), the raw handshake
+/// transcript hash of TLS 1.3 (RFC 8446 §4.4.3), the raw handshake
 /// messages of TLS 1.2 (RFC 5246 §7.4.8) - each primitive hashes its
 /// input itself.
 ///

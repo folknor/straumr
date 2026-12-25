@@ -186,7 +186,7 @@ impl Turn {
 /// (started on first need) when it does.
 #[derive(Default)]
 struct SignerWaits {
-    backoff: Backoff,
+    backoff: SignerPause,
     worker: Option<Worker>,
 }
 

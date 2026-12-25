@@ -5,7 +5,6 @@
 //   an unknown day or month name is false.
 var __weekdays = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 var __months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-var __clock = function () { return new Date(); };
 
 function __split(args) {
   var values = Array.prototype.slice.call(args);
@@ -16,7 +15,7 @@ function __split(args) {
 }
 
 function __now(gmt) {
-  var d = __clock();
+  var d = new Date();
   if (gmt) {
     return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(),
              weekday: d.getUTCDay(), hour: d.getUTCHours(), minute: d.getUTCMinutes(),

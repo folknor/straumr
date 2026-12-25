@@ -376,7 +376,7 @@ fn rejects_ccs_with_bad_body() {
     assert!(matches!(err, crate::tls::Error::UnexpectedMessage));
 }
 
-/// Finding: the TLS 1.2 server framed each handshake message as one
+/// The TLS 1.2 server framed each handshake message as one
 /// plaintext record with the length cast to `u16`, so a `Certificate`
 /// past 2^14 bytes was either refused by the peer as `record_overflow`
 /// or, past 65535 bytes, framed with a truncated length. RFC 5246
@@ -390,8 +390,7 @@ fn certificate_past_one_record_spans_records_12() {
     );
 }
 
-/// The companion of `tls12_cbc_records_may_exceed_the_aead_bound`: under
-/// an AEAD suite the TLS 1.2 engines keep the `2^14 + 256` ceiling
+/// Under an AEAD suite the TLS 1.2 engines keep the `2^14 + 256` ceiling
 /// (RFC 5288 expansion is 24 bytes, so anything larger is garbage), on
 /// both sides.
 #[test]
@@ -628,7 +627,7 @@ fn tls12_record_size_limit_not_enforced_unless_negotiated() {
     assert_eq!(client.take_received_plaintext(), big);
 }
 
-/// MEDIUM 2(b) - the transcript must stop growing once the handshake is
+/// The transcript must stop growing once the handshake is
 /// done. Post-handshake `KeyUpdate` / `NewSessionTicket` bytes are not an
 /// input to any transcript hash, so buffering them let a peer grow our
 /// heap five bytes at a time for the life of the connection, with no
@@ -659,7 +658,7 @@ fn post_handshake_messages_do_not_grow_the_transcript() {
     assert_eq!(client.transcript_len_for_test(), 0);
 }
 
-/// TLS-CORE-2 - RFC 8446 §5.1: handshake messages MUST NOT span a key
+/// RFC 8446 §5.1: handshake messages MUST NOT span a key
 /// change. The reassembly buffer was never checked when a read key was
 /// installed, so plaintext bytes coalesced behind the ServerHello in
 /// the same record were consumed as if they had been protected under
@@ -687,7 +686,7 @@ fn client_rejects_plaintext_bytes_coalesced_behind_server_hello() {
     assert!(!client.is_handshaking());
 }
 
-/// TLS-CORE-2 - server analogue: bytes coalesced behind the ClientHello
+/// Server analogue: bytes coalesced behind the ClientHello
 /// in the same plaintext record were carried across the install of the
 /// client-handshake read key. A partial message is used so the old
 /// behaviour (silently buffer it and wait for "more") is distinguishable
@@ -723,7 +722,7 @@ fn server_rejects_plaintext_bytes_coalesced_behind_client_hello() {
     assert!(!server.is_handshaking());
 }
 
-/// TLS-CORE-2 - bytes trailing the server's `Finished` inside the same
+/// Bytes trailing the server's `Finished` inside the same
 /// handshake-key record were carried across the switch to the
 /// application read key and processed as post-handshake messages. A
 /// NewSessionTicket riding behind Finished must be refused; the same
@@ -792,7 +791,7 @@ fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
     assert!(!client.is_handshaking());
 }
 
-/// TLS-CORE-2 - TLS 1.2 twin (RFC 5246 §6.2.1: handshake messages
+/// TLS 1.2 twin (RFC 5246 §6.2.1: handshake messages
 /// MUST NOT span a change of cipher spec). A partial plaintext message
 /// sitting in the reassembly buffer when the server's CCS arrives used
 /// to be completed with bytes decrypted under the new key.
@@ -849,7 +848,7 @@ fn tls12_client_rejects_handshake_fragment_spanning_ccs() {
     ));
 }
 
-/// TLS-CORE-7(f) - the TLS 1.2 client buffered decrypted application
+/// The TLS 1.2 client buffered decrypted application
 /// data into its receive buffer *before* checking the handshake had
 /// completed, so bytes the unauthenticated server sent between its CCS
 /// and its Finished were readable via `take_received_plaintext()` on

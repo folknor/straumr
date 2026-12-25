@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 
-/// Maximum input bytes quoted in one diagnostic field.
+/// Maximum input bytes quoted from one foreign field.
 pub(crate) const QUOTED_TEXT: usize = 120;
 
 /// Text from the server or from `ssh`.
@@ -61,18 +61,52 @@ impl PartialEq<&str> for ForeignText {
     }
 }
 
-/// Prints bytes as [`ForeignText`] does. Paths and names too: the server chooses many of
-/// them, and one can be as long as a packet.
+/// Bounded display for bytes supplied by the peer or ssh.
 pub(crate) struct Line<'a>(pub(crate) &'a [u8]);
 
 impl fmt::Display for Line<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.len() > QUOTED_TEXT {
-            let end = QUOTED_TEXT / 2;
-            Line(&self.0[..end]).fmt(f)?;
-            write!(f, "...[{} bytes omitted]...", self.0.len() - QUOTED_TEXT)?;
-            return Line(&self.0[self.0.len() - end..]).fmt(f);
+        if self.0.len() <= QUOTED_TEXT {
+            return WholeLine(self.0).fmt(f);
         }
+        let end = QUOTED_TEXT / 2;
+        let first = boundary_before(self.0, end);
+        let last = self.0.len() - end;
+        let last = (last..last + 4)
+            .find(|&i| boundary_before(self.0, i) == i)
+            .unwrap_or(last);
+        WholeLine(&self.0[..first]).fmt(f)?;
+        write!(f, "...[{} bytes omitted]...", last - first)?;
+        WholeLine(&self.0[last..]).fmt(f)
+    }
+}
+
+// Only a valid sequence spanning the cut can be split. Inspect at most
+// three preceding bytes even when the rest of the message is malformed.
+fn boundary_before(bytes: &[u8], cut: usize) -> usize {
+    for start in (cut.saturating_sub(3)..cut).rev() {
+        let width = match bytes[start] {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => continue,
+        };
+        if start + width > cut
+            && bytes
+                .get(start..start + width)
+                .is_some_and(|s| str::from_utf8(s).is_ok())
+        {
+            return start;
+        }
+    }
+    cut
+}
+
+/// Caller paths retain every component, with the same escaping as peer text.
+pub(crate) struct WholeLine<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Display for WholeLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for c in String::from_utf8_lossy(self.0).chars() {
             if c.is_control() || breaks_or_turns(c) {
                 write!(f, "{}", c.escape_default())?;
@@ -106,6 +140,16 @@ mod tests {
         assert!(line.contains("[9888 bytes omitted]"));
         assert!(!line.contains('\n'));
         assert_eq!(text.as_bytes().len(), 10_008);
+    }
+
+    #[test]
+    fn cuts_preserve_valid_characters() {
+        let side = "a".repeat(59);
+        let text = format!("{side}\u{1f980}\u{1f980}{side}");
+        assert_eq!(
+            Line(text.as_bytes()).to_string(),
+            format!("{side}...[8 bytes omitted]...{side}")
+        );
     }
 
     #[test]

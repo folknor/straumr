@@ -68,12 +68,16 @@ impl Home {
     }
 
     /// The caller may have been moved to another runtime since.
-    pub(super) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Result<()> {
+    pub(super) fn spawn(
+        &self,
+        #[cfg(feature = "blocking")] id: u64,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
         match self {
             #[cfg(feature = "blocking")]
             Self::Thread => {
                 std::thread::Builder::new()
-                    .name("straumr-http".into())
+                    .name(format!("straumr-http-{id}"))
                     .spawn(move || futures_lite::future::block_on(task))
                     .map_err(|e| Error::with_source(ErrorKind::Local(LocalKind::Thread), e))?;
             }

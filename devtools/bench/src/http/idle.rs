@@ -11,7 +11,6 @@
 //! Setup requests have their own timeout. Pool expiry and the exchange
 //! idle timeout lie a day beyond the window, with HTTP/2 pings and TCP
 //! keepalive disabled. An idle pump should arm no new timer in the window.
-//! The `knob_*` values include the former interval as `knob_tick_fallback_ms`.
 //!
 //! The client's `Clock` is a counting wrapper over the system clock
 //! (`clock.rs`), so the window's timer constructions, cancellations
@@ -113,7 +112,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         },
         ..base
     };
-    let knob_tick_fallback = cfg.total_timeout.max(Duration::from_secs(1));
     let knob_idle_pool = cfg.idle_pool.map(|pool| pool.timeout.get());
     let knob_idle_timeout = cfg.idle_timeout;
     let knob_total = cfg.total_timeout;
@@ -161,13 +159,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("live_connections_after", live_after);
     report.put("observation_s", seconds);
     report.put("knob_total_timeout_ms", knob_total.as_millis());
-    report.put("knob_tick_fallback_ms", knob_tick_fallback.as_millis());
     report.put("knob_idle_timeout_ms", knob_idle_timeout.as_millis());
     if let Some(pool) = knob_idle_pool {
         report.put("knob_idle_pool_timeout_ms", pool.as_millis());
     }
-    report.put("knob_ping_interval", "off");
-    report.put("knob_tcp_keepalive", "off");
     report.put("timers_armed", timers_window.armed);
     report.put("timers_cancelled", timers_window.cancelled);
     report.put("timers_fired", timers_window.fired);

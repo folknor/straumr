@@ -56,7 +56,7 @@ test("crl-verify fails when the instrument fails", function()
     local r = run {
         bench = "crl-verify",
         params = { "--size", "1k" },
-        calls = { { exit = 1, stderr = "error: call 3: expected verified, got Err(CertificateRevoked)\n" } },
+        calls = { { exit = 1, stderr = "error: call 3: expected verified, got Err(CertificateReason::Revoked)\n" } },
     }
     assert(r.outcome == "failed", r.outcome)
 end)

@@ -82,7 +82,42 @@ impl<S: Family> Peer<S> {
     }
 }
 
+/// Leaves the listener nonblocking and returns a blocking stream. A queued
+/// connection gets one attempt even at an expired deadline.
+pub fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(false)?;
+                return Ok(socket);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "test peer did not connect",
+                    ));
+                }
+                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Peer {
+    /// Bounds both acceptance and subsequent socket operations. Leaves the
+    /// listener nonblocking.
+    #[track_caller]
+    pub fn accept_within(listener: &TcpListener, limit: Duration) -> Self {
+        let deadline = Instant::now()
+            .checked_add(limit)
+            .expect("finite test deadline");
+        Self::new(accept_until(listener, deadline).unwrap(), limit)
+    }
+
     #[track_caller]
     pub fn connect(address: impl ToSocketAddrs, limit: impl Into<Option<Duration>>) -> Self {
         Self::new(TcpStream::connect(address).unwrap(), limit)
@@ -175,6 +210,16 @@ impl<S: straumr_time::Socket> Write for Peer<S> {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    #[test]
+    fn acceptance_checks_the_queue_even_at_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = accept_until(&listener, Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let peer = Peer::accept_within(&listener, Duration::from_secs(5));
+        assert_eq!(peer.peer_addr().unwrap(), client.local_addr().unwrap());
+    }
 
     const LIMIT: Duration = Duration::from_secs(5);
     const SHORT: Duration = Duration::from_millis(20);

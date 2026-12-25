@@ -200,19 +200,6 @@ names every budget, has a `Display` with the setting's name, and is used only fo
 wrong settings today. The status follows from it.
 Enforce: the type.
 
-## HTTP-019 - Error variants of the HTTP core that stand for several mistakes
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`UsageError::UpgradeNotOffered` is raised for a 101 that names something the client
-did not offer, for `h2c` in a 101, for `h2c` in a 426 that offers nothing, and by a
-client's `Request::upgrade("h2c")`, where nobody has offered anything yet. The
-message has to list the cases. `InvalidState::IncompleteUpgrade` is used by
-`h2::conn::ResponseHead::new` for a 101 or a tunnel on HTTP/2, which is "not on this
-protocol" and not "incomplete".
-
-Move: `DeprecatedProtocol` for `h2c`, and a variant for what HTTP/2 does not have.
-
 ## HTTP-020 - Out of range means three things, and one engine is only promised valid limits
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -402,55 +389,6 @@ write the impls. The rule is a comment today.
 Enforce: `tests/redaction.rs` could format every public type with a marker in it. A
 type missing there is what goes unnoticed.
 
-## HTTP-030 - The redaction helper is copied by whoever needs it
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`Hidden` ("`<n bytes>`") is private. `straumr-ws/src/message.rs` has the same type
-with the same name, `straumr-server/src/web/params.rs`, `conditional.rs` and
-`multipart.rs` write the text themselves, `straumr-sftp/src/proto/codec.rs` too.
-Inside this crate `ServerEvent::Body`, `ClientEvent::Body` and `body_debug` print
-"5 bytes" without the brackets, where `h2::conn::Event::Data` uses `Hidden`.
-
-Move: make `Hidden` public here for the HTTP crates and use it in the three places.
-Enforce: a textlint for `\{\} bytes>` outside `redact.rs`.
-
-## HTTP-031 - Copies of the upstream crates' old versions, kept as test references
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`grammar/parity_07.rs` (388 lines) holds "the http-net 0.7 grammar, copied
-verbatim", and `mod old` in `date.rs` the 0.7 date formatter. The tests show that
-the code taken from parse-net accepts what http-net 0.7 accepted. That was a
-question of the move, which is done. Nobody runs 0.7.
-
-As references they are weak: the old calendar is the same algorithm as the new one,
-so a shared error would pass, and there is a day-by-day walk that is really
-independent. For the grammar there is `tests/common/reference.rs`, written from the
-RFC, plus the differential tests against `httparse`, and in `grammar.rs` a check of
-every byte.
-
-What would be lost: comparison over random field values, targets and hosts. Check
-that `prop_reference` covers those, then delete. NOTICE needs no change, since
-adapted code stays.
-
-## HTTP-037 - A linearity test asserts a ratio of wall-clock times
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-None found in production code beyond HTTP-025. The crate touches no file, path, locale
-or socket. `u32` offsets are justified by the budgets, and a test holds
-`buffer_capacity` below `u32::MAX`.
-
-In the tests: `tests/linearity.rs` asserts a ratio of wall-clock times (under 32,
-expected 8, "21x measured at load 70"). This machine is shared and the check runs
-binaries in parallel, so it is a test that load can fail. The property has exact
-counters already: `Buffer::compacted` and `regrown` under `cfg(test)`, and
-`test_shared_upgrade_scanner_advances_once_per_byte` counts positions. The second
-test there prints its timings with `eprintln!`.
-
-Move: count scanned bytes in a unit test and leave timing to `brokkr bench`.
-
 ## HTTP-039 - `straumr-ws` has its own `OwnedAuthority`
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -590,20 +528,6 @@ code. `HttpTlsFailed` and `ProxyRouteFailed` show that the diagnostics crate all
 
 Enforce: a test with an observer, in a test binary of its own as `straumr-tls/tests/diagnostics.rs` has.
 
-## HTTP-054 - The async client has no `send_within`
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`BlockingClient::send_within` ends a request at a caller's `Cutoff` and keeps the error whole: kind, stage,
-`dispatch`, `unprocessed`. The Tokio client has the machinery (`Client::send_until` is async and private), but
-the README and the guide send its users to `Cutoff::race`. That drops the request from outside, and with it
-everything that is known about whether it was sent. A Tokio caller with an outer deadline cannot decide on a
-retry, which is what `docs/timeouts-and-errors.md` tells them to use `unprocessed()` for.
-
-Repair: make `send_until` public under the same name on both.
-
-Enforce: not needed once it exists.
-
 ## HTTP-055 - The same class of failure is told with a cause at one place and without at the next
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -659,37 +583,6 @@ thread-local, that ranks only rise. The same thread-local answers "is any of our
 asserted in `Calls::drop`, `Cause::drop` and `Guarded::drop`, where foreign code runs.
 
 Enforce: that is the enforcement. A textlint can keep a bare `Mutex<` out of `client/` and `session/`.
-
-## HTTP-060 - Every blocking connection is a thread
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Home::Thread` spawns one system thread for each connection, also for idle ones and for each single-use one,
-so with `idle_pool: None` every request makes a thread. The default limit is 256 connections. That bounds it,
-and `LocalKind::Thread` reports a failure. What is missing is a word about it: neither the README nor the
-rustdoc of `BlockingClient`, `ClientLimits::connections` or `IdlePool` says that a pooled connection costs a
-thread with the default stack. All threads have the same name, `straumr-http`, and without the number of SHR-005 a
-stack dump of a stuck process does not show which is which.
-
-Repair: document it, put the connection number into the thread's name, and consider one driver thread for all
-connections of a blocking client. The pump is a future already, so a shared executor needs only `Home` to
-change; readers of the caller run elsewhere already if they come through `Body::reader`.
-
-Enforce: the shared driver by a test that counts threads.
-
-## HTTP-061 - The memory of a client is bounded per connection only
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-Nothing gives the product. With the defaults and a fast peer: the HTTP/2 connection window may grow to
-16 MiB, 256 connections, so 4 GiB of response data that callers have not read. That needs many slow readers
-at once. `docs/security.md` gives the bound per connection. No setting bounds the sum, and a server program
-that uses the client as a backend has no single number to set.
-
-Repair: document the product. If a limit is wanted, a semaphore of bytes shared by the pumps, taken before a
-window is raised (`adaptive_window`), costs nothing in the normal case.
-
-Enforce: for the documentation, no.
 
 ## HTTP-062 - HTTP client tests wait for real time
 
@@ -748,27 +641,6 @@ Enforce: by a test with a loader that fails once.
 - **42. A failed load of the configured roots is kept for the life of an HTTP `TlsPolicy`** (`configured_roots` in `straumr-http/src/tls.rs`). It
   is documented. A bundle that is being replaced at the first request makes that client useless until it is
   rebuilt, where straumr-proxy keeps a failed read of its settings for 30 s. Outside this scope. [5]
-
-## HTTP-065 - Smaller findings in the HTTP client
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-- **`Settings` and the forward proxy.** `Config::validate` promises that settings are checked "for HTTP/1.1 and
-  HTTP/2 alike", and `Protocol::Http2` with a forward proxy is refused with `InvalidRequest::Route` only after
-  the connection is made (`session::spawn`). `Transport` could make the pair unrepresentable: an enum of
-  `Origin { protocol }` and `Forward { proxy }`. The rustdoc of `Transport::forward` spends a paragraph on
-  how to take that field out safely, which would go too.
-- **`ErrorKind::Invalid` for a connector's mistake.** The same `Route` error is about the connector and not
-  about the request, yet `Invalid` says "The request or the configuration cannot be used".
-- **`Response::hop.stage`** is cloned into each response and is always `None` there.
-- **`Drop` of `Slot` and `Slots::claim`** walk every held connection and take each one's lock, while the pool's
-  lock is held. With 256 connections that is cheap; `ClientLimits::connections` has no upper bound.
-- **`NOTICE`** describes borrowed code that is not in the published package, whose licence texts are. That is
-  allowed by `scripts/check_workspace.py` and the file says so. If `tests/peer.js` is the last of it, replacing
-  that file removes a notice, two licence files and a borrowed line.
-- **The Windows rearm timer** in `socket/reactor.rs` reads `Instant::now()` directly. It is a workaround for
-  the reactor and not a timeout, so it is right to ignore the client's clock. `notes/structural.md` has when it
-  can go.
 
 ## HTTP-068 - Nothing answers what the tunables of the server are
 
@@ -1080,14 +952,6 @@ drain, cut. `reject` is the same function twice, with the two counters in
 takes `*rest` for a literal. `insert_app` panics on the one and captures the other. A
 caller who moves from `Router` to `App` meets both. `Router` is public and used by nobody
 but `App` and tests. There is no compatibility to keep, so give it the rules of `App`.
-
-## HTTP-092 - The server's defaults permit a lot of collected body at once
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`collection_limit` 1 MiB for 256 connections, with
-a thread each. That is a documented product, but nobody multiplies it for the reader. A sentence
-at `blocking::Config`.
 
 ## HTTP-096 - The scale tests print and hardly check
 
@@ -1650,31 +1514,6 @@ sink holds up the other half, and that a panic in a logger is caught in `drive` 
 event in the turn and report it after the unlock, as is done for wakers. Enforced by: a test whose
 observer looks at the other half.
 
-## HTTP-143 - Which rule the URL or the head broke is thrown away
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-Rule 6 of `reference/error-model.md` says that errors "say which field broke which rule". `UrlError::InvalidUrl` stands
-for an empty host, user info, a fragment, a bad port, a stray `%`, a space, a non-ASCII byte and a host like
-`127.1`, and its text is "invalid WebSocket URL". Whoever pasted `wss://user:pw@host/` gets no hint that credentials
-belong in a header, though `WsUrl::parse` documents just that.
-
-`head::request_error` and `response_error` map every other `PeerError` of straumr-http-core to `MalformedHead` and
-drop it: a bare LF, a folded line, a space before a colon and a bad method are one. `HeadTooLarge` covers too many
-fields and says "byte budget". The `PeerError` has a sentence for each and quotes nobody. Move: carry it as the source
-(`MalformedHead(PeerError)`), and split `InvalidUrl`. Enforced by: the variants.
-
-## HTTP-144 - A closure for entropy may return any `WsError`, and which one arrives depends on when
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-`Dialer::with_entropy`, `Connection::try_client_with_entropy` and their relatives take
-`Fn(&mut [u8]) -> Result<(), WsError>`. A source can return `OutputFull`. What it returns is passed on while the
-connection is made (`MaskGen::from_source`), and replaced by `RandomUnavailable`, or `ReplyMaskUnavailable`, when it
-fails on a refill (`next_key` gives `None`). The `getrandom` error, which has a code, is dropped in both cases, and
-straumr-http keeps it. The text "could not obtain masking keys" is also used where it was the nonce. Move: an
-entropy error of its own with an optional source. Enforced by: the closure's type.
-
 ## HTTP-145 - Three ways to give a time to `straumr-ws`, by driver
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -1730,15 +1569,6 @@ Move: `RecvHalf::stats`, `state` and `with_stream`, and `reunite`. Enforced by: 
 in the engine for control frames and empty fragments, as the HTTP/2 engine has with `control_budget`. Today a
 peer that sends whole empty fragments is stopped by the message timeout alone, and `Duration::MAX` lifts that.
 
-## HTTP-150 - A blocking connection keeps its buffers
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-The Tokio driver frees idle buffers at each quiet read. `lib.rs` says of `release_memory` that "the async driver does
-this by itself", and leaves it to the reader what the blocking one does: nothing. After one message each idle
-blocking connection keeps the input buffer that it grew, up to 64 KiB, and up to `retain` for reassembly and
-output each. At the least say so in the blocking module. Better, call `release_buffers` when a read times out.
-
 ## HTTP-151 - The credentials of a WebSocket opening are not wiped
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
@@ -1755,28 +1585,13 @@ own `Debug` notes, and the `bytes` in `opening::accept` hold the whole head with
 None of it reaches a log. Move: `Zeroizing<Vec<u8>>` for values and heads, with the request sized before it is written.
 Enforced by: the scan in `tests/wipe.rs` with a marker in a header.
 
-## HTTP-152 - Code and files of `straumr-ws` that no longer carry anything
+## HTTP-152 - An instrument of `straumr-ws` is outside of the bench suite
 
 *From `ws`; paths relative to `crates/straumr-ws/`.*
 
-- `autobahn/node.mjs`: nothing runs it. `docs/test-environment.md` mentions it without a command, there is no
-  program for it in `brokkr.toml`, and it needs a Node with a global `WebSocket`, which no check asks for. It is the only
-  test against a browser-like client, so do not delete it: make it a test in `tests/`, with
-  `straumr_test_support::require_peer("node")`, as `crates/straumr-server/tests/peers.rs` does for HTTP.
-- `examples/connections.rs` is an instrument and no example: it reads `/proc`, counts ticks as 10 ms, takes
-  source addresses beyond `127.0.0.1` and divides by a count that may be 0. It ships in the package. Its memory half is
-  held by `tests/connections.rs`. The other instruments are in `devtools/bench` and run with `brokkr bench` under the
-  lock. This crate has none there, and it belongs to them. On macOS or Windows it fails with "No such file".
-- `examples/autobahn.rs` ships in the package too, and the script it works with is excluded from it.
-- `exclude` in `Cargo.toml` and `REPOSITORY_ONLY` in `scripts/check_package_files.py` name
-  `/proptest-regressions`. There is no such directory: the file is `tests/prop.proptest-regressions`, which `/tests`
-  covers.
-- `keys::os_seed` is a function for tests about itself: its only caller is `test_os_seed_two_draws_differ`.
-- `MaskGen::from_os` turns an error into `None`, which its only production caller turns back into the same error.
-- `CallRefusal::ControlTooLong` and `WsError::ControlTooLong` have one text and near-equal meanings. The
-  codec reports a payload that is too long to write as the second, with a close code, though nothing was
-  received, and `ControlPayload::new` as the first.
-- The module text of `keys.rs` calls the operating system and a seed the "two key sources". There are three.
+`tools/connections.rs` measures what an idle connection costs, for Linux alone. The other instruments are in
+`devtools/bench`, run with `brokkr bench` under the lock, and keep a history. Move it there beside `http-idle`, and drop
+the target of the crate.
 
 ## HTTP-153 - Smaller findings in `straumr-ws`
 

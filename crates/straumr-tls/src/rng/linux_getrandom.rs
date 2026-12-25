@@ -123,8 +123,14 @@ core::cfg_select! {
 
         /// x86_64: `syscall` instruction, syscall number 318, args in rdi/rsi/rdx,
         /// return in rax. `syscall` clobbers rcx (return address) and r11 (rflags).
+        ///
+        /// # Safety
+        /// Provide exclusive write access to `len` bytes at `buf` until return.
         unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
             let ret: isize;
+            // SAFETY: the registers above pass the caller's writable range and flags.
+            // Linux writes at most len bytes synchronously. The trap returns in the
+            // first output register and the assembly accounts for its clobbers.
             unsafe {
                 core::arch::asm!(
                     "syscall",
@@ -146,8 +152,14 @@ core::cfg_select! {
 
         /// aarch64: `svc #0` instruction, syscall number 278 (asm-generic), args in
         /// x0/x1/x2, syscall number in x8, return in x0.
+        ///
+        /// # Safety
+        /// Provide exclusive write access to `len` bytes at `buf` until return.
         unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
             let ret: isize;
+            // SAFETY: the registers above pass the caller's writable range and flags.
+            // Linux writes at most len bytes synchronously. The trap returns in the
+            // first output register and the assembly accounts for its clobbers.
             unsafe {
                 core::arch::asm!(
                     "svc #0",
@@ -175,8 +187,14 @@ core::cfg_select! {
         /// exact register) is to let the register allocator pick a scratch register,
         /// save `r7` into it, load the syscall number, trap, and restore `r7` - all
         /// within one `asm!` block so nothing observes the clobbered frame pointer.
+        ///
+        /// # Safety
+        /// Provide exclusive write access to `len` bytes at `buf` until return.
         unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
             let ret: isize;
+            // SAFETY: the registers above pass the caller's writable range and flags.
+            // Linux writes at most len bytes synchronously. The trap returns in the
+            // first output register and the assembly accounts for its clobbers.
             unsafe {
                 core::arch::asm!(
                     "mov {tmp}, r7",
@@ -200,8 +218,14 @@ core::cfg_select! {
 
         /// riscv64: `ecall` instruction, syscall number 278 (asm-generic), args in
         /// a0/a1/a2, syscall number in a7, return in a0.
+        ///
+        /// # Safety
+        /// Provide exclusive write access to `len` bytes at `buf` until return.
         unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
             let ret: isize;
+            // SAFETY: the registers above pass the caller's writable range and flags.
+            // Linux writes at most len bytes synchronously. The trap returns in the
+            // first output register and the assembly accounts for its clobbers.
             unsafe {
                 core::arch::asm!(
                     "ecall",
@@ -223,6 +247,10 @@ core::cfg_select! {
         /// 32-bit-pointer x32 / aarch64-ILP32 ABIs), and **Miri**, which cannot
         /// run `asm!` but can read `/dev/urandom` under
         /// `-Zmiri-disable-isolation`. The buffer is not touched.
+        ///
+        /// # Safety
+        /// No preconditions on this fallback. The direct backends require
+        /// exclusive write access to the requested range.
         unsafe fn getrandom_syscall(_buf: *mut u8, _len: usize, _flags: u32) -> isize {
             -isize::try_from(ENOSYS).unwrap()
         }

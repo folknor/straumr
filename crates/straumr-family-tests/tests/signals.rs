@@ -6,6 +6,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+use rustix::process::{Pid, Signal, kill_process};
 use std::{
     ffi::{c_int, c_ulong},
     io::{self, BufRead, Read, Write},
@@ -31,14 +32,11 @@ const LIMIT: Duration = Duration::from_secs(20);
 const TIMEOUT: Duration = Duration::from_millis(100);
 const BETWEEN: Duration = Duration::from_millis(2);
 const SIGUSR1: c_int = 10;
-const SIGCONT: c_int = 18;
-const SIGSTOP: c_int = 19;
 
 unsafe extern "C" {
     // It installs the handler with SA_RESTART.
     fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
     safe fn pthread_self() -> c_ulong;
-    safe fn kill(process: c_int, signal: c_int) -> c_int;
     fn pthread_kill(thread: c_ulong, signal: c_int) -> c_int;
 }
 extern "C" fn nothing(_: c_int) {}
@@ -294,13 +292,13 @@ impl Reader {
         peer.read_exact(&mut [0]).unwrap();
         Self { child, peer }
     }
-    fn signal(&self, signal: c_int) {
+    fn signal(&self, signal: Signal) {
         // Nobody has waited for the child yet, so the ID is still its own.
-        assert_eq!(kill(c_int::try_from(self.child.id()).unwrap(), signal), 0);
+        kill_process(Pid::from_child(&self.child), signal).unwrap();
     }
     /// Until not one of its threads runs any more.
     fn stop(&self) {
-        self.signal(SIGSTOP);
+        self.signal(Signal::STOP);
         let begun = Instant::now();
         let threads = format!("/proc/{}/task", self.child.id());
         let stopped = || {
@@ -356,9 +354,9 @@ fn a_process_that_is_stopped_all_the_time_gets_its_timeout() {
     let begun = Instant::now();
     while reader.child.try_wait().unwrap().is_none() {
         assert!(begun.elapsed() < LIMIT, "the timeout never came");
-        reader.signal(SIGSTOP);
+        reader.signal(Signal::STOP);
         thread::sleep(BETWEEN);
-        reader.signal(SIGCONT);
+        reader.signal(Signal::CONT);
         thread::sleep(BETWEEN);
     }
     let said = reader.said();
@@ -373,7 +371,7 @@ fn what_came_while_the_process_was_stopped_is_read() {
     reader.stop();
     reader.peer.write_all(b"x").unwrap();
     thread::sleep(timeout * 2);
-    reader.signal(SIGCONT);
+    reader.signal(Signal::CONT);
     let said = reader.said();
     assert!(said.contains("the read gave Ok(1)"), "{said}");
 }

@@ -158,7 +158,7 @@ mod tests {
         );
     }
 
-    /// Finding: `write_record` cast the fragment length to `u16`, so a
+    /// `write_record` cast the fragment length to `u16`, so a
     /// fragment past 65535 bytes was framed with a truncated length and the
     /// tail leaked into the record stream as garbage. A fragment past the
     /// largest legal record is refused outright and nothing is written.

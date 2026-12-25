@@ -1332,7 +1332,7 @@ mod tests {
         ));
     }
 
-    /// Finding: `emit_handshake` handed the whole message to the record
+    /// `emit_handshake` handed the whole message to the record
     /// crypter, which refuses anything past 2¹⁴ bytes, so a long
     /// `Certificate` latched `RecordOverflow` and never went out. Every
     /// emit path now splits at the record cap - the protocol's 2¹⁴, or the
@@ -1405,7 +1405,7 @@ mod tests {
         assert_eq!(records(&core.write_tls()).len(), 1);
     }
 
-    /// Finding: RFC 8446 §5.1's interleaving rule was not enforced - while a
+    /// RFC 8446 §5.1's interleaving rule was not enforced - while a
     /// handshake message was only partly received, an alert or
     /// application-data record was dispatched normally. Any record other
     /// than the message's continuation is now `unexpected_message`, on the
@@ -1497,7 +1497,7 @@ mod tests {
         assert!(matches!(core.next_message(), Ok(Some(Incoming::Handshake(m))) if m == msg));
     }
 
-    /// Finding: the write side silently dropped records once the per-key
+    /// The write side silently dropped records once the per-key
     /// record-sequence cap was reached - `send_application_data`,
     /// `send_alert` and `send_close_notify` all became no-ops while still
     /// reporting success. The failure must latch and be observable.
@@ -1538,7 +1538,7 @@ mod tests {
         ));
     }
 
-    /// Finding: rejected 0-RTT killed the connection. RFC 8446 §4.2.10 wants
+    /// Rejected 0-RTT killed the connection. RFC 8446 §4.2.10 wants
     /// the undecryptable early-data records skipped, and - because
     /// `RecordCrypter::decrypt` used to consume a sequence number before the
     /// AEAD check - the skip must NOT advance the read sequence number, or

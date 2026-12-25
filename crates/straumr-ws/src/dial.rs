@@ -15,13 +15,13 @@ use std::{
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
     ClientLimits, ConnectStage, Connector, Direct, Driver, Duplex, Error as HttpError, ErrorKind,
-    InvalidRequest, LocalKind, Protocol, Target, TlsPeer, TlsPolicy,
+    InvalidRequest, LocalKind, Protocol, Target, TlsPeer, TlsPolicy, TransportRoute,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
 use straumr_time::{Clock, Cutoff, poll_stream};
 
 use crate::{
-    ClientHandshake, ClientOpening, Error, Refusal, WsError,
+    ClientHandshake, ClientOpening, EntropyError, Error, Refusal,
     conn::Connection,
     error::{ConfigError, ResponseRejected, UrlError},
     keys::Entropy,
@@ -125,7 +125,7 @@ impl Dialer {
     /// the connection's masking keys.
     pub fn with_entropy(
         mut self,
-        fill: impl Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync + 'static,
+        fill: impl Fn(&mut [u8]) -> Result<(), EntropyError> + Send + Sync + 'static,
     ) -> Self {
         self.entropy = Some(Arc::new(fill));
         self
@@ -245,7 +245,7 @@ impl Dialer {
             origin: straumr_http::OriginHost::from_url(
                 url.connector_url().map_err(DialError::Url)?,
             )
-            .ok_or(DialError::Url(crate::UrlError::InvalidUrl))?,
+            .ok_or(DialError::Url(crate::UrlError::Connector))?,
             address: self.address,
             protocol: Protocol::Http1,
             keepalive: self.keepalive.and_then(straumr_time::limit),
@@ -276,7 +276,7 @@ impl Dialer {
             .connector
             .connect_until(target, None, &ClientLimits::default())
             .await?;
-        if transport.forward.is_some() || transport.protocol != Protocol::Http1 {
+        if !matches!(transport.route, TransportRoute::Origin(Protocol::Http1)) {
             return Err(DialError::Connector(HttpError::with_source(
                 ErrorKind::Invalid,
                 InvalidRequest::Route,
@@ -609,6 +609,7 @@ pub(crate) mod blocking {
     use std::{
         sync::{Mutex, PoisonError},
         task::{Wake, Waker, ready},
+        time::Instant,
     };
     use straumr_time::{Deadline, Waits, Watch};
 
@@ -761,8 +762,13 @@ pub(crate) mod blocking {
     }
 
     impl Watch for Woken {
-        fn left(&self, end: Deadline) -> Duration {
-            end.left(self.clock.now())
+        fn now(&self) -> Instant {
+            self.clock.now()
+        }
+
+        fn pause(&self, length: Duration) {
+            let mut alarm = Cutoff::after(Arc::clone(&self.clock), length).alarm();
+            future::block_on(poll_fn(|cx| alarm.poll(cx)));
         }
 
         fn wait(&self, end: Deadline) -> io::Result<()> {

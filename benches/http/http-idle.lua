@@ -9,7 +9,6 @@
 -- cost 6,000 timer arms over 60 seconds on 100 idle connections. Watch
 -- timers_armed for a recurrence. The pump could replace a timer before
 -- polling it to completion, so timers_fired alone missed those wakes.
--- knob_tick_fallback_ms records the old interval for comparison.
 --
 -- This bench runs one iteration and its result is its record and the
 -- window phase: the window is a fixed observation, so the wall says
@@ -42,7 +41,6 @@ local REQUIRED = {
     "setup_ms", "window_ms", "teardown_ms", "connections", "live_connections",
     "connections_dialed", "observation_s", "timers_armed", "timers_cancelled",
     "timers_fired", "timer_polls", "shutdown_ms", "knob_total_timeout_ms",
-    "knob_tick_fallback_ms",
 }
 
 function bench(params)

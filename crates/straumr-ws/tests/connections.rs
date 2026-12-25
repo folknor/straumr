@@ -1,6 +1,6 @@
 //! 10,000 server connections through the async driver, in one process over
 //! in-memory streams: what each costs this crate while idle, and a broadcast
-//! that reaches all of them. `examples/connections.rs` measures the same over
+//! that reaches all of them. `tools/connections.rs` measures the same over
 //! TCP, with a client process, where the system's share shows too.
 //!
 //! The allocator counts the whole process, so this is one test function.

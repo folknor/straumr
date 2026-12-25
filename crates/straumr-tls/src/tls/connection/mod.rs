@@ -265,11 +265,11 @@ impl Connection {
     ///
     /// ```
     /// use std::io::{self, ErrorKind, Read, Write};
-    /// use std::time::Duration;
-    /// use straumr_tls::tls::{Connection, Error, Step};
+    /// use straumr_tls::{SignerPause, tls::{Connection, Error, Step}};
     ///
     /// fn handshake(conn: &mut Connection, sock: &mut (impl Read + Write)) -> io::Result<()> {
     ///     let mut buf = [0u8; 16 * 1024];
+    ///     let mut signer = SignerPause::default();
     ///     let failure = loop {
     ///         match conn.drive() {
     ///             Ok(Step::WantWrite) => {
@@ -286,7 +286,7 @@ impl Connection {
     ///                 }
     ///             }
     ///             Ok(Step::WantSigner(Some(r))) => r.wait()?,
-    ///             Ok(Step::WantSigner(None)) => std::thread::sleep(Duration::from_millis(1)),
+    ///             Ok(Step::WantSigner(None)) => std::thread::sleep(signer.pause()),
     ///             Ok(Step::Complete) => return Ok(()),
     ///             Ok(_) => return Err(ErrorKind::Unsupported.into()),
     ///             Err(Error::ManualSignatureRequired) => {

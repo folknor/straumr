@@ -5,12 +5,13 @@
 # fixed number of optimisation barriers per comparison.
 #
 # The straumr-bench crypto instruments (devtools/bench/src/crypto.rs). Each
-# bench builds for the Sandy Bridge baseline by default (crypto_build)
-# and runs its child under the STRAUMR_TEST_CPU profile `mask`
-# names, `sandybridge` by default, so the dispatch takes the kernels the
-# declared target CPU would get. A masked run on newer silicon measures that
-# dispatch on that silicon, not Sandy Bridge timing. Every result carries
-# kernel_NAME= lines naming the kernel each primitive dispatched to.
+# bench builds for the Sandy Bridge baseline by default (crypto_build).
+# Except for ct-eq, which has no dispatch, each runs its child under the
+# STRAUMR_TEST_CPU profile `mask` names, `sandybridge` by default, so the
+# dispatch takes the kernels the declared target CPU would get. A masked run on
+# newer silicon measures that dispatch on that silicon, not Sandy Bridge
+# timing. Their results carry kernel_NAME= lines naming the kernel each
+# primitive dispatched to.
 #
 # The TLS identities are committed fixtures, written by the fixture
 # generator, one directory per kind: the CA certificate, the leaf for
@@ -33,6 +34,8 @@ file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
 
 [bench_params.crypto_build]
 build = { from = "data.build", default = "sandybridge", help = "compile for this CPU (native), Sandy Bridge (sandybridge) or the generic x86-64 baseline (x86-64)" }
+
+[bench_params.crypto_mask]
 mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 
 [bench_params.tls_identity]
@@ -51,7 +54,7 @@ changelog = [
 ]
 target = "straumr-bench"
 profile = "release"
-uses = ["crypto_build", "tls_identity"]
+uses = ["crypto_build", "crypto_mask", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 params.suite = { choices = ["tls13-aes128-gcm", "tls13-aes256-gcm", "tls13-chacha20", "tls12-ecdhe-ecdsa-aes128-gcm", "tls12-ecdhe-ecdsa-chacha20"], default = "tls13-chacha20", help = "the suite both sides are restricted to" }
 params.record-bytes = { integer = "u32", min = 1, max = 16384, default = "16384", help = "plaintext bytes per send, one record each: 16384 full records, 256 small ones" }
@@ -67,7 +70,7 @@ changelog = [
 ]
 target = "straumr-bench"
 profile = "release"
-uses = ["crypto_build", "tls_identity"]
+uses = ["crypto_build", "crypto_mask", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 params.order = { choices = ["aes-first", "chacha-first"], default = "aes-first", help = "the client's offer order of the two ECDHE-ECDSA AEAD suites" }
 params.count = { integer = "u64", min = 1, default = "300000", help = "handshakes in the window (about a minute at the 200 us a handshake pair took in calibration)" }
@@ -82,7 +85,7 @@ changelog = [
 ]
 target = "straumr-bench"
 profile = "release"
-uses = ["crypto_build", "tls_identity"]
+uses = ["crypto_build", "crypto_mask", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 params.work = { choices = ["client-hello", "handshake"], default = "client-hello", help = "client-hello: only what a client does before it connects; handshake: both sides, to the end" }
 params.shares = { choices = ["hybrid", "hybrid-p384", "p384"], default = "hybrid-p384", help = "the groups the first ClientHello has key shares for; the offer is the same for all" }
@@ -99,7 +102,7 @@ changelog = [
 ]
 target = "straumr-bench"
 profile = "release"
-uses = ["crypto_build"]
+uses = ["crypto_build", "crypto_mask"]
 rustflags = [{ from_param = "build" }]
 params.algo = { choices = ["sha1", "sha256", "sha384", "sha512", "sha3-256", "shake128"], default = "sha256", help = "the hash" }
 params.chunk = { integer = "u32", min = 1, default = "16384", help = "bytes per update call" }
@@ -107,7 +110,7 @@ params.bytes = { integer = "u64", min = 1, help = "bytes hashed in the window, a
 
 [bench.mlkem]
 script_file = "../benches/crypto/mlkem.lua"
-description = "A fixed count of ML-KEM keygen, encapsulate or decapsulate through straumr_tls::mlkem"
+description = "A fixed count of ML-KEM-768 keygen, encapsulate or decapsulate through straumr_tls::mlkem"
 version = 1
 date = 2026-12-21
 changelog = [
@@ -115,10 +118,9 @@ changelog = [
 ]
 target = "straumr-bench"
 profile = "release"
-uses = ["crypto_build"]
+uses = ["crypto_build", "crypto_mask"]
 rustflags = [{ from_param = "build" }]
 params.op = { choices = ["keygen", "encapsulate", "decapsulate"], default = "keygen", help = "the operation" }
-params.param-set = { choices = ["ml-kem-768"], default = "ml-kem-768", help = "the parameter set measured by this bench (ML-KEM-768)" }
 params.count = { integer = "u64", min = 1, default = "3000000", help = "operations in the window (about a minute at the 19 to 24 us an operation took in calibration)" }
 
 [bench.ct-eq]

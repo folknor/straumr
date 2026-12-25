@@ -132,7 +132,7 @@ pub(crate) fn anchor_allows_path(issues: bool, exact_leaf: bool) -> bool {
 /// each label is 1-3 ASCII digits, with no sign and no leading zero (`"0"`
 /// itself excepted).
 ///
-/// The strictness is the point. `str::parse::<u32>` (used here before)
+/// The strictness is the point. `str::parse::<u32>`
 /// accepts `"+10"` and `"010"`, so `"010.0.0.1"` parsed as 10.0.0.1 - while
 /// libc's `inet_aton` reads a leading-zero label as *octal* (`010` = 8) and
 /// connects to 8.0.0.1. A reference identifier that means one address to

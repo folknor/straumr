@@ -96,52 +96,76 @@ impl SignatureScheme {
                 | Self::ECDSA_SECP521R1_SHA512
         )
     }
+}
 
+macro_rules! signature_schemes {
+    ($( $(#[$doc:meta])* $name:ident = $code:literal, )*) => {
+        impl SignatureScheme {
+            $(
+                $(#[$doc])*
+                pub const $name: Self = Self($code);
+            )*
+        }
+
+        impl core::fmt::Display for SignatureScheme {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match *self {
+                    $(Self::$name => write!(f, "{} ({:#06x})", stringify!($name), self.0),)*
+                    _ => write!(f, "{:#06x}", self.0),
+                }
+            }
+        }
+    };
+}
+
+signature_schemes! {
     /// rsa_pkcs1_sha256 (RFC 8446 §4.4.3 forbids in `CertificateVerify`,
     /// retained for the wire-level rejection check in `is_rsa_pkcs1`).
-    pub const RSA_PKCS1_SHA256: Self = Self(0x0401);
+    RSA_PKCS1_SHA256 = 0x0401,
     /// ecdsa_secp256r1_sha256.
-    pub const ECDSA_SECP256R1_SHA256: Self = Self(0x0403);
+    ECDSA_SECP256R1_SHA256 = 0x0403,
     /// rsa_pkcs1_sha384 (same rationale as `RSA_PKCS1_SHA256`).
-    pub const RSA_PKCS1_SHA384: Self = Self(0x0501);
+    RSA_PKCS1_SHA384 = 0x0501,
     /// rsa_pkcs1_sha512 (same rationale).
-    pub const RSA_PKCS1_SHA512: Self = Self(0x0601);
+    RSA_PKCS1_SHA512 = 0x0601,
     /// ecdsa_secp384r1_sha384.
-    pub const ECDSA_SECP384R1_SHA384: Self = Self(0x0503);
+    ECDSA_SECP384R1_SHA384 = 0x0503,
     /// ecdsa_secp521r1_sha512.
-    pub const ECDSA_SECP521R1_SHA512: Self = Self(0x0603);
+    ECDSA_SECP521R1_SHA512 = 0x0603,
     /// ed25519 (PureEdDSA). Only a name, to say what a peer offered or used:
     /// no engine signs with it or accepts it.
-    pub const ED25519: Self = Self(0x0807);
+    ED25519 = 0x0807,
     /// rsa_pss_rsae_sha256.
-    pub const RSA_PSS_RSAE_SHA256: Self = Self(0x0804);
+    RSA_PSS_RSAE_SHA256 = 0x0804,
     /// rsa_pss_rsae_sha384.
-    pub const RSA_PSS_RSAE_SHA384: Self = Self(0x0805);
+    RSA_PSS_RSAE_SHA384 = 0x0805,
     /// rsa_pss_rsae_sha512.
-    pub const RSA_PSS_RSAE_SHA512: Self = Self(0x0806);
+    RSA_PSS_RSAE_SHA512 = 0x0806,
     /// rsa_pss_pss_sha256 (RFC 8446 §4.2.3): RSASSA-PSS under a key the
     /// certificate carries as `id-RSASSA-PSS` (RFC 4055), where the
     /// `rsa_pss_rsae_*` schemes require an `rsaEncryption` SPKI.
-    pub const RSA_PSS_PSS_SHA256: Self = Self(0x0809);
+    RSA_PSS_PSS_SHA256 = 0x0809,
     /// rsa_pss_pss_sha384.
-    pub const RSA_PSS_PSS_SHA384: Self = Self(0x080A);
+    RSA_PSS_PSS_SHA384 = 0x080A,
     /// rsa_pss_pss_sha512.
-    pub const RSA_PSS_PSS_SHA512: Self = Self(0x080B);
+    RSA_PSS_PSS_SHA512 = 0x080B,
     /// ecdsa_brainpoolP256r1tls13_sha256 (RFC 8734). TLS 1.3 only: RFC
     /// 8734 §2 forbids these code points in TLS 1.2 `signature_algorithms`.
-    pub const ECDSA_BRAINPOOLP256R1TLS13_SHA256: Self = Self(0x081A);
+    ECDSA_BRAINPOOLP256R1TLS13_SHA256 = 0x081A,
     /// ecdsa_brainpoolP384r1tls13_sha384 (RFC 8734). TLS 1.3 only.
-    pub const ECDSA_BRAINPOOLP384R1TLS13_SHA384: Self = Self(0x081B);
+    ECDSA_BRAINPOOLP384R1TLS13_SHA384 = 0x081B,
     /// ecdsa_brainpoolP512r1tls13_sha512 (RFC 8734). TLS 1.3 only.
-    pub const ECDSA_BRAINPOOLP512R1TLS13_SHA512: Self = Self(0x081C);
-    /// ml-dsa-44 (draft-ietf-tls-mldsa). The TLS 1.3 wire format for
+    ECDSA_BRAINPOOLP512R1TLS13_SHA512 = 0x081C,
+    /// ml-dsa-44, as the
+    /// [IANA registry](https://www.iana.org/assignments/tls-parameters/#tls-signaturescheme)
+    /// has it. The TLS 1.3 wire format for
     /// these schemes carries the raw ML-DSA signature bytes in the
     /// `CertificateVerify` body (no DER wrapping).
-    pub const MLDSA44: Self = Self(0x0904);
-    /// ml-dsa-65 (draft-ietf-tls-mldsa).
-    pub const MLDSA65: Self = Self(0x0905);
-    /// ml-dsa-87 (draft-ietf-tls-mldsa).
-    pub const MLDSA87: Self = Self(0x0906);
+    MLDSA44 = 0x0904,
+    /// ml-dsa-65 (IANA registry).
+    MLDSA65 = 0x0905,
+    /// ml-dsa-87 (IANA registry).
+    MLDSA87 = 0x0906,
 }
 
 impl SignatureScheme {

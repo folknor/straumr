@@ -88,11 +88,10 @@ local function idle(connections, live, extra)
         "protocol=h1", "connections=100", "deadline=no",
         "connections_dialed=" .. connections, "live_connections=" .. live,
         "live_connections_after=" .. live, "observation_s=60",
-        "knob_total_timeout_ms=1000", "knob_tick_fallback_ms=1000",
+        "knob_total_timeout_ms=1000",
         "knob_idle_timeout_ms=86460000", "knob_idle_pool_timeout_ms=86460000",
-        "knob_ping_interval=off", "knob_tcp_keepalive=off",
-        "timers_armed=6000", "timers_cancelled=0", "timers_fired=6000",
-        "timer_polls=6000", "clock_reads=12000",
+        "timers_armed=0", "timers_cancelled=0", "timers_fired=0",
+        "timer_polls=0", "clock_reads=0",
         "shutdown_ms=2.5", "shutdown_pumps_left=0",
     }
     for _, line in ipairs(extra or {}) do lines[#lines + 1] = line end
@@ -113,7 +112,7 @@ test("http-idle passes its params, bounds the call and keeps the block", functio
     assert(call.argv[6] == "--protocol" and call.argv[7] == "h1", call.argv[6])
     assert(call.argv[8] == "--seconds" and call.argv[9] == "60", call.argv[8])
     assert(call.deadline == 360, "the call's deadline is the observation and a margin")
-    assert(r.record.child.timers_fired == 6000, "timers_fired")
+    assert(r.record.child.timers_armed == 0, "timers_armed")
 end)
 
 test("http-idle refuses a run whose connections were not all live", function()

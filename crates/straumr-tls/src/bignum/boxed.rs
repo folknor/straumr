@@ -285,9 +285,9 @@ impl BoxedUint {
     /// The limbs padded or truncated to exactly `n` limbs, for read-only
     /// use: a borrowed prefix when the value already has at least `n` limbs
     /// (no allocation, no copy), otherwise a zero-padded copy that is wiped
-    /// when dropped. Operands are routinely secret (RSA primes and residues,
-    /// DSA `x` and `k⁻¹`), so a resized copy must not go back to the
-    /// allocator intact. Branches only on the public storage widths.
+    /// when dropped. Operands are routinely secret (RSA primes and residues),
+    /// so a resized copy must not go back to the allocator intact. Branches only
+    /// on the public storage widths.
     #[inline]
     pub(super) fn limbs_at(&self, n: usize) -> LimbsAt<'_> {
         if self.limbs.len() >= n {

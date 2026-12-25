@@ -838,8 +838,11 @@ struct BothWays {
 
 struct Watching(Rc<Wire>);
 impl Watch for Watching {
-    fn left(&self, end: straumr_time::Deadline) -> Duration {
-        end.left(self.0.now.get())
+    fn now(&self) -> Instant {
+        self.0.now.get()
+    }
+    fn pause(&self, length: Duration) {
+        self.0.now.set(self.now() + length);
     }
     fn wait(&self, end: straumr_time::Deadline) -> io::Result<()> {
         let event = self.0.waits.borrow_mut().pop_front();

@@ -39,7 +39,20 @@ struct Silence {
 /// [`Waits::no_input`]. It is used on the thread it was made on, and not kept.
 pub trait Watch {
     /// The time until `end` on the clock of the transport, as [`Deadline::left`].
-    fn left(&self, end: Deadline) -> Duration;
+    fn left(&self, end: Deadline) -> Duration {
+        end.left(self.now())
+    }
+
+    /// Time on the transport clock. Override this and [`Self::pause`] together
+    /// for virtual time, including waits without a deadline.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    /// Lets time pass after repeated immediate wakeups without progress.
+    fn pause(&self, length: Duration) {
+        thread::sleep(length);
+    }
 
     /// Waits until there may be input, or room for output that found none, or until
     /// `end`. It may always come back early, as after a signal: whoever waits tries both
@@ -340,20 +353,22 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
                         .as_ref()
                         .map_or(Duration::MAX, |watch| watch.left(end))
                 };
-                if in_vain > 1 {
-                    thread::sleep(PACE.min(left()));
-                }
-                if let Some(watch) = &watch
-                    && !left().is_zero()
-                {
-                    let start = Instant::now();
+                if let Some(watch) = &watch {
+                    if in_vain > 1 {
+                        watch.pause(PACE.min(left()));
+                    }
+                    if left().is_zero() {
+                        last = true;
+                        continue;
+                    }
+                    let start = watch.now();
                     match watch.wait(end) {
                         Err(error) if error.kind() != ErrorKind::Interrupted => {
                             return Exchanged::Failed(error);
                         }
                         _ => {}
                     }
-                    in_vain = if start.elapsed() < PACE {
+                    in_vain = if watch.now().saturating_duration_since(start) < PACE {
                         in_vain.saturating_add(1)
                     } else {
                         0
@@ -431,8 +446,11 @@ mod tests {
     }
     struct FakeWatch(Instant, Rc<Cell<u32>>, Option<ErrorKind>);
     impl Watch for FakeWatch {
-        fn left(&self, end: Deadline) -> Duration {
-            end.left(self.0 + Duration::from_secs(1) * self.1.get())
+        fn now(&self) -> Instant {
+            self.0 + Duration::from_secs(1) * self.1.get()
+        }
+        fn pause(&self, _: Duration) {
+            panic!("every wait took a second");
         }
         fn wait(&self, _: Deadline) -> io::Result<()> {
             self.1.set(self.1.get() + 1);
@@ -555,14 +573,27 @@ mod tests {
 
     #[test]
     fn waits_that_lead_nowhere_are_spaced_out() {
-        let (waits, fake, start) = (Waits::default(), Fake::default(), Instant::now());
+        let (waits, start) = (Waits::default(), Instant::now());
+        struct Immediate(Rc<Cell<Instant>>);
+        impl Watch for Immediate {
+            fn now(&self) -> Instant {
+                self.0.get()
+            }
+            fn pause(&self, length: Duration) {
+                self.0.set(self.now() + length);
+            }
+            fn wait(&self, _: Deadline) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let now = Rc::new(Cell::new(start));
+        let end = start + PACE * 3 + PACE / 2;
         let ended = exchange(&waits.no_room(), |_| {
-            fake.silent(&waits, start, 10);
+            waits.no_input(Deadline::at(end), || Box::new(Immediate(Rc::clone(&now))));
             Step::<()>::Blocked
         });
         assert!(matches!(ended, Exchanged::NotNow));
-        // Ten waits, and no three in a row for nothing, however slow this thread is.
-        assert!(start.elapsed() >= PACE * 3);
+        assert_eq!(now.get(), end);
     }
 
     /// The end holds although no read of the later steps has said it.

@@ -238,6 +238,8 @@ impl Identity {
     /// Whether a handshake may have to wait for a signature outside this
     /// process. A manual [`SigningKey::External`] always counts. A
     /// [`HandshakeSigner`] counts unless it [declares itself local](HandshakeSigner::is_local).
+    /// This declaration informs the application. Drivers handle pending
+    /// signatures regardless of locality.
     /// Either kind of signer installed with [`Self::with_signer`] requires TLS 1.3.
     pub fn is_external(&self) -> bool {
         match &self.signer {

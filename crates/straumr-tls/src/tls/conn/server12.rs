@@ -1416,7 +1416,7 @@ mod tests {
         ));
     }
 
-    /// TLS-3 regression: the server defaults to
+    /// The server defaults to
     /// `require_extended_master_secret = true` and rejects any CH that
     /// doesn't offer the EMS extension. Without EMS the master secret
     /// is not bound to the handshake transcript, opening the
@@ -1460,7 +1460,7 @@ mod tests {
         ));
     }
 
-    /// TLS-3 follow-up: `with_require_ems(false)` opts the server out
+    /// `with_require_ems(false)` opts the server out
     /// of the EMS requirement and a CH lacking the extension is
     /// accepted (the handshake then proceeds to the SH).
     #[test]
@@ -1674,7 +1674,7 @@ mod tests {
         (body, raw)
     }
 
-    /// F1 regression: a TLS 1.2 mTLS server enforces the client certificate's
+    /// A TLS 1.2 mTLS server enforces the client certificate's
     /// `notBefore`/`notAfter` validity period. With a pinned verification time,
     /// an expired client cert is rejected and an in-window one is accepted.
     /// (The leaf is self-signed, so it is also its own trust anchor.)
@@ -1721,7 +1721,7 @@ mod tests {
         );
     }
 
-    /// F1 companion: an in-window client cert is still accepted under the same
+    /// An in-window client cert is still accepted under the same
     /// enforced verification time, confirming the time check did not break the
     /// happy path.
     #[test]
@@ -1764,7 +1764,7 @@ mod tests {
         assert_eq!(s.state, State::WaitClientKeyExchange);
     }
 
-    /// T12-5: the ECDHE peer value must be an uncompressed SEC1 point
+    /// The ECDHE peer value must be an uncompressed SEC1 point
     /// (RFC 8422 §5.4.1); the compressed encoding of a valid point, and
     /// wrong lengths, are refused with `illegal_parameter`.
     #[test]

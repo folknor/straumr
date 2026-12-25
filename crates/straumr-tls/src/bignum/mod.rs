@@ -7,7 +7,7 @@
 //! through the [`crate::ct`] primitives.
 //!
 //! This is the foundation for the integer-based asymmetric algorithms (RSA,
-//! Diffie-Hellman, ECDSA). Modular arithmetic (Montgomery form, modexp,
+//! ECDH, ECDSA). Modular arithmetic (Montgomery form, modexp,
 //! inversion) is layered on top.
 
 mod boxed;

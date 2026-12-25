@@ -178,7 +178,7 @@ fn be32(u: &BoxedUint) -> Vec<u8> {
     b
 }
 
-/// BN-6: an SPKI whose public exponent is wider than 256 bits (here
+/// An SPKI whose public exponent is wider than 256 bits (here
 /// 2000 bits, still `< n`) must be rejected on every parse path - the
 /// public op would otherwise cost ~2000 squarings per verification.
 #[test]
@@ -225,7 +225,7 @@ fn rejects_public_exponent_above_256_bits() {
     ));
 }
 
-/// BN-9: the boxed PKCS#1 private-key parser must reject `d = 0` and
+/// The boxed PKCS#1 private-key parser must reject `d = 0` and
 /// `d ≥ n`; the same blob with the genuine `d` parses.
 #[test]
 fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
@@ -267,7 +267,7 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
     );
 }
 
-/// BN-5: an even public exponent can never be coprime to φ(n), so
+/// An even public exponent can never be coprime to φ(n), so
 /// `try_generate` must refuse it up front instead of looping forever.
 #[test]
 fn try_generate_rejects_even_exponent() {
@@ -278,7 +278,7 @@ fn try_generate_rejects_even_exponent() {
     );
 }
 
-/// BN-5: `e = 1` gives `d = 1` (the identity map); refused.
+/// `e = 1` gives `d = 1` (the identity map); refused.
 #[test]
 fn try_generate_rejects_unit_exponent() {
     let mut r = HmacDrbg::<Sha256>::fixed(b"boxed-keygen-bad-e", b"nonce", &[]);
@@ -288,7 +288,7 @@ fn try_generate_rejects_unit_exponent() {
     );
 }
 
-/// BN-5: `bits = 2` used to underflow inside the prime generator.
+/// `bits = 2` used to underflow inside the prime generator.
 #[test]
 fn try_generate_rejects_tiny_modulus() {
     let mut r = HmacDrbg::<Sha256>::fixed(b"boxed-keygen-bad-bits", b"nonce", &[]);
@@ -664,7 +664,7 @@ fn rsa_private_key_from_pkcs8_rejects_non_rsa_oid() {
 }
 
 /// PKCS#8 SPKI with absent NULL parameters is rejected (strict-NULL
-/// policy, fix H-7).
+/// policy).
 #[test]
 fn rsa_private_key_from_pkcs8_rejects_missing_null_params() {
     use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
@@ -849,7 +849,7 @@ fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
     assert!(crate::bignum::multiplications() > before);
 }
 
-/// RSADH-3: a prime too small for the CRT path (`3`) is rejected at
+/// A prime too small for the CRT path (`3`) is rejected at
 /// import instead of producing a key that re-exports `qInv = 0`; `5`,
 /// the smallest odd value with bit length ≥ 3, passes the structural
 /// check.

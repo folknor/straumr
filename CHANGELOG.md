@@ -299,14 +299,57 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-sftp**: **Breaking changes**: the fields of `DownloadCheckpoint` are methods, and
   `DownloadCheckpoint::resume` makes one from saved numbers. A process that started and whose
   pipes could not be set up is `Error::Pipes` and not `Error::Spawn`. Messages leave out the
-  middle of a text or path over 120 bytes and say how much that is, and `Error::Unsettled`
-  names a few changes and counts the others. The values have everything.
+  middle of a text over 120 bytes that came from the server or from `ssh`, names of files
+  included, and say how much that is. Paths that the caller gave are printed whole.
+  `Error::Unsettled` names a few changes and counts the others. The values have everything.
 - **straumr-diagnostics**: Every event has its level on purpose now: `Warn` is for what an
   operator should look at, such as a failure of the system's entropy, a proxy marked down or
   an accept that has to be retried, and what a peer can cause is `Debug`, the timeouts
   included. The target of the `log` feature is `LOG_TARGET`. **Breaking changes**: removed
   `Event::TlsKeyLogUnavailable`, which nothing reported. `HttpRetirement` and `ServerPhase` are
   `#[non_exhaustive]`.
+- **straumr-http**: Added `Client::send_within`, which takes an outer deadline on Tokio as
+  `BlockingClient::send_within` does and keeps what is known of the request's dispatch. Set
+  `Config::clock` to the clock of the cutoff. The threads of blocking connections have a number
+  in their names, such as `straumr-http-7`. **Breaking change**: `Transport` has a `route` in
+  place of `protocol` and `forward`. Use `TransportRoute::Origin` with the protocol, or
+  `TransportRoute::Forward` with the `ForwardProxy`, which is always HTTP/1.1.
+- **straumr-http-core**: Added `Hidden`, which shows bytes in `Debug` as their length. A body in
+  the `Debug` of requests, responses and events reads `<3 bytes>` now, without quotes.
+  **Breaking changes**: `h2c` as an upgrade is `UsageError::DeprecatedProtocol`, and
+  `UpgradeNotOffered` is left for a 101 that names a protocol the request did not offer. On
+  HTTP/2 a 101, or a 2xx to a CONNECT that opens no tunnel, is `InvalidState::Http2HandOff` and
+  not `IncompleteUpgrade`.
+- **straumr-tls**: Added `SignerPause`, the growing pauses between two questions to a signer
+  without a readiness handle, and on Unix `Readiness::poll_fd`, for a poll of your own that
+  waits for priority input too. `Readiness::wait_timeout` no longer rounds up to whole
+  milliseconds. **Breaking changes**: `Error::UnsupportedSignatureScheme` holds a
+  `SignatureScheme` and prints its name with the number. `Alert`, `AlertLevel` and `ContentType`
+  are no longer public, since nothing public used them.
+- **straumr-ws**: Blocking reads that time out free the buffers that hold nothing, as the Tokio
+  driver does. **Breaking changes**: a source of entropy returns the new `EntropyError`, which
+  `WsError::RandomUnavailable` and `ReplyMaskUnavailable` hold and give as their source. A head
+  that is no valid HTTP is `RequestRefusal::HttpHead` or `ResponseRejected::HttpHead` with the
+  `PeerError` of straumr-http-core, which this crate exports. `MalformedHead` is left for the
+  version, the form of the target and the extension offer. `UrlError::InvalidUrl` is replaced by
+  a variant for each fault, such as `Fragment`, `UserInfo`, `MissingHost` and `InvalidPort`.
+  `FrameHeader::encode` refuses an oversized control frame with `WsError::Refused` and
+  `CallRefusal::ControlTooLong`, since `WsError::ControlTooLong` is a fault of the peer.
+- **straumr-proxy**: At most 32 routes of a script's answer are used. A lookup that failed for
+  want of a reader, a worker or a thread, or that found its time partly spent, is no longer
+  remembered, so the next one tries again. **Breaking changes**: removed `Error::NativePac`,
+  whose failures come as `Error::PacLookup` with `PacFailureCause::Native`, and
+  `ScriptFailure::Stopped`. Added `ReaderStart` to `WpadFailure` and `PacFetchFailure` for a
+  thread that did not start, and `Invariant::EmptyPlan`.
+- **straumr-sftp**: Added `Sftp::transfer_limits`, whose `TransferLimits` say what holds after
+  the server's limits. **Breaking changes**: `SessionOptions::chunk_size` is a `ChunkSize` of at
+  most 255 KiB and `window` a `TransferWindow` of at most 512. Larger values were lowered
+  without a word. Add `max_listing_bytes` to literals of `SessionOptions`: the memory of one
+  listing was fixed at 256 MiB, which is the default. `Limit::ListingBytes` holds the `limit`.
+- **straumr-diagnostics**: **Breaking change**: removed `ProxyRouteFailure::Lookup` and
+  `ProxyRouteFailure::OriginTls`, since neither fails a route.
+- **straumr-time**: `Watch` has `now` and `pause`, which a transport with a clock of its own
+  overrides together. `left` follows from `now`.
 
 ## 0.0.1 - 2026-12-23
 

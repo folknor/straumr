@@ -71,7 +71,8 @@ pub enum SchemePolicy {
     HttpsOrLoopback,
 }
 
-/// Retention policy for idle pooled connections.
+/// Retention policy for idle pooled connections. Each idle connection on the
+/// blocking driver keeps its own system thread with the default stack.
 #[derive(Debug, Clone, Copy)]
 pub struct IdlePool {
     pub timeout: NonZeroDuration,
@@ -100,7 +101,7 @@ pub struct Config {
     /// A blocking client needs timers that advance while its thread waits.
     /// Avoid a Tokio runtime's clock here for blocking calls, since the
     /// waiting thread may be the one that has to drive that runtime.
-    /// Default: system clock.
+    /// Default: system clock for blocking, current runtime clock for Tokio.
     pub clock: Option<Arc<dyn Clock>>,
     /// Default: HTTP/1.1.
     pub protocol: Protocol,
@@ -348,6 +349,12 @@ struct Hop {
     /// The requests that were answered with a redirect. The last bytes of one
     /// can still be on their way out when the next is made.
     earlier: Vec<Arc<session::Progress>>,
+}
+
+/// Only the caller waiting for a connection needs a stage. A response keeps
+/// the hop alone to attribute later body errors.
+struct Connecting {
+    hop: Hop,
     /// What the request does as long as it has no connection. Kept here, so that
     /// a deadline that ends all of it from outside can say what it ended.
     stage: Option<ConnectStage>,
@@ -359,9 +366,7 @@ impl Hop {
     fn failure(&self, error: Error) -> Error {
         let (stream, evidence) =
             session::Progress::evidence(self.progress.as_deref(), &self.earlier);
-        error
-            .timed_out_in(self.stage)
-            .of(&self.origin, stream, evidence)
+        error.of(&self.origin, stream, evidence)
     }
 }
 
@@ -419,6 +424,8 @@ pub struct Client {
     driver: Driver,
 }
 #[cfg(feature = "blocking")]
+/// Each connection runs on its own system thread with the default stack,
+/// including while idle. Disabling reuse starts a thread per new connection.
 #[derive(Clone)]
 pub struct BlockingClient(Client);
 
@@ -449,11 +456,11 @@ impl Client {
         total: &Cutoff,
         home: &Home,
         route: Route,
-        hop: &mut Hop,
+        call: &mut Connecting,
     ) -> Result<Reservation> {
         let cfg = &self.cfg;
-        let origin = Arc::clone(&hop.origin);
-        hop.stage = Some(ConnectStage::Pool);
+        let origin = Arc::clone(&call.hop.origin);
+        call.stage = Some(ConnectStage::Pool);
         let deadline = total.within(cfg.connect_timeout);
         let url = host.url();
         let partition =
@@ -465,7 +472,7 @@ impl Client {
         let checkout = self.pool.checkout(&origin, partition, home, &deadline);
         let ticket = match in_time(total, &deadline, checkout.await)? {
             Checkout::Reused(r) => {
-                hop.stage = None;
+                call.stage = None;
                 return Ok(r);
             }
             Checkout::Dial(ticket) => ticket,
@@ -485,7 +492,7 @@ impl Client {
             Route::Loopback(_) => (&Tcp, None),
             Route::Configured(_) => (cfg.connector.as_ref(), cfg.resolver.as_deref()),
         };
-        hop.stage = Some(ConnectStage::Connector);
+        call.stage = Some(ConnectStage::Connector);
         let dial = async { connector.connect_until(target, resolver, &cfg.limits).await };
         let transport = home.run(dial).await.map_err(Error::connector_failure);
         let stream = match transport {
@@ -497,11 +504,11 @@ impl Client {
                 return in_time(total, &deadline, Err(e));
             }
         };
-        hop.stage = Some(ConnectStage::Pool);
+        call.stage = Some(ConnectStage::Pool);
         // If this took too long, the connection is there for another request.
         let connected = ticket.connected(stream, cfg, total.clock());
         let reservation = in_time(total, &deadline, connected)?;
-        hop.stage = None;
+        call.stage = None;
         Ok(reservation)
     }
 
@@ -516,15 +523,29 @@ impl Client {
         self.send_until(req, None).await
     }
 
+    /// Like [`Self::send`], with an outer deadline through the last body read.
+    /// A timeout preserves the request's dispatch and processing evidence.
+    /// Set [`Config::clock`] to a clone of the cutoff's clock. Tokio creates a
+    /// fresh clock handle per call by default, so the identity check otherwise
+    /// fails with [`InvalidRequest::Clock`].
+    ///
+    /// # Panics
+    /// Tokio can panic if its runtime lacks the time or I/O driver.
+    pub async fn send_within(&self, req: Request, cutoff: &Cutoff) -> Result<Response> {
+        self.send_until(req, Some(cutoff)).await
+    }
+
     async fn send_until(&self, req: Request, outer: Option<&Cutoff>) -> Result<Response> {
         // Once for the whole request: what it leaves with a connection is
         // judged there, on the same time.
         let home = Home::current(self.driver)?;
         let clock = self.cfg.clock.clone().unwrap_or_else(|| home.clock());
-        let mut hop = Hop {
-            origin: Arc::new(req.url.origin()),
-            progress: None,
-            earlier: Vec::new(),
+        let mut call = Connecting {
+            hop: Hop {
+                origin: Arc::new(req.url.origin()),
+                progress: None,
+                earlier: Vec::new(),
+            },
             stage: None,
         };
         let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
@@ -533,22 +554,23 @@ impl Client {
             // Connections are pooled on the client's clock, and are given the
             // end of the request without one.
             Some(outer) if Arc::ptr_eq(outer.clock(), &clock) => outer.within(timeout),
-            Some(_) => return Err(hop.failure(Error::invalid(InvalidRequest::Clock))),
+            Some(_) => return Err(call.hop.failure(Error::invalid(InvalidRequest::Clock))),
         };
         let result = total
             .race(
-                self.follow(req, &total, &home, &mut hop),
+                self.follow(req, &total, &home, &mut call),
                 Error::new(ErrorKind::TotalTimeout),
             )
             .await;
-        within_total(&total, result).map_err(|error| hop.failure(error))
+        within_total(&total, result)
+            .map_err(|error| call.hop.failure(error.timed_out_in(call.stage)))
     }
     async fn follow(
         &self,
         req: Request,
         total: &Cutoff,
         home: &Home,
-        hop: &mut Hop,
+        call: &mut Connecting,
     ) -> Result<Response> {
         let cfg = &self.cfg;
         let mut redirects = RedirectPolicy::new(req.redirects.unwrap_or(cfg.redirects));
@@ -571,8 +593,9 @@ impl Client {
             }
             let sent = admitted.sent();
             let reserve = self
-                .acquire(&admitted.host, total, home, admitted.route, hop)
+                .acquire(&admitted.host, total, home, admitted.route, call)
                 .await?;
+            let hop = &mut call.hop;
             hop.progress = Some(reserve.progress());
             // The pool gave out a connection on the same time as `total`.
             let (mut head, reader) = reserve
@@ -807,7 +830,7 @@ impl BlockingClient {
     /// [`Config::clock`], or that of [`Driver::Blocking`] without one. Any other
     /// is [`ErrorKind::Invalid`], since pooled connections run on that clock.
     pub fn send_within(&self, r: Request, cutoff: &Cutoff) -> Result<BlockingResponse> {
-        block_on(self.0.send_until(r, Some(cutoff))).map(BlockingResponse)
+        block_on(self.0.send_within(r, cutoff)).map(BlockingResponse)
     }
 }
 #[cfg(feature = "blocking")]
@@ -889,7 +912,6 @@ mod body_tests {
                 origin: Arc::new(url.origin()),
                 progress: Some(Arc::clone(&progress)),
                 earlier: Vec::new(),
-                stage: None,
             },
             status: StatusCode::OK,
             url,
@@ -1112,6 +1134,22 @@ mod clock_tests {
         let error = client.send_within(request, &spent).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::TotalTimeout);
     }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+#[tokio::test]
+async fn spent_outer_cutoff_preserves_dispatch() {
+    let clock = Driver::Tokio.clock();
+    let spent = Cutoff::after(Arc::clone(&clock), Duration::ZERO);
+    let client = Client::try_tokio(Config {
+        clock: Some(clock),
+        ..Config::default()
+    })
+    .unwrap();
+    let request = Request::get("http://127.0.0.1/").unwrap();
+    let error = client.send_within(request, &spent).await.err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+    assert_eq!(error.dispatch(), Some(crate::Dispatch::NotSent));
 }
 
 #[cfg(all(test, feature = "tokio"))]

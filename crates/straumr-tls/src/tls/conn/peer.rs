@@ -238,7 +238,7 @@ fn leaf_key(
     Ok(key)
 }
 
-/// What a (D)TLS 1.3 client takes from a `CertificateRequest` (RFC 8446
+/// What a TLS 1.3 client takes from a `CertificateRequest` (RFC 8446
 /// §4.3.2), as parsed by [`parse_certificate_request_13`].
 pub(crate) struct CertificateRequest13 {
     /// The `signature_algorithms` the client's `CertificateVerify` scheme is

@@ -5,15 +5,14 @@ mod common;
 
 use std::fs;
 use std::io::{self, Read};
-use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::{Scratch, pattern, quick, sftp_server};
 use straumr_sftp::{
-    Attrs, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp, Times,
-    UploadCheckpoint, UploadMode, UploadOptions,
+    Attrs, ChunkSize, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp,
+    Times, TransferWindow, UploadCheckpoint, UploadMode, UploadOptions,
 };
 use straumr_sftp::{Extension, Mode, OpenOptions, Owner, PathPair, SymlinkTarget};
 
@@ -76,13 +75,18 @@ fn files_of_every_awkward_size_survive_the_round_trip() {
 }
 
 #[test]
-fn any_chunk_and_window_will_do() {
+fn transfers_work_up_to_the_chunk_and_window_maxima() {
     let dir = Scratch::new();
     let content = pattern(300_001);
-    for (chunk_size, window) in [(1, 1), (997, 3), (1 << 18, 2), (u32::MAX, usize::MAX)] {
+    for (chunk_size, window) in [
+        (1, 1),
+        (997, 3),
+        (ChunkSize::MAX, 2),
+        (997, TransferWindow::MAX),
+    ] {
         let options = SessionOptions {
-            chunk_size: NonZeroU32::new(chunk_size).unwrap(),
-            window: NonZeroUsize::new(window).unwrap(),
+            chunk_size: ChunkSize::new(chunk_size).unwrap(),
+            window: TransferWindow::new(window).unwrap(),
             ..quick()
         };
         let mut sftp = Sftp::from_command(sftp_server(), options).unwrap();
@@ -666,7 +670,7 @@ fn write_at_respects_append_even_at_the_largest_offset() {
     let dir = Scratch::new();
     fs::write(dir.path("file"), b"first").unwrap();
     let options = SessionOptions {
-        chunk_size: NonZeroU32::new(2).unwrap(),
+        chunk_size: ChunkSize::new(2).unwrap(),
         ..quick()
     };
     let mut sftp = Sftp::from_command(sftp_server(), options).unwrap();

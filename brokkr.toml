@@ -150,10 +150,8 @@ default_package = "straumr-server"
 [bin]
 debug = true
 
-# The conventions below are the ones the owner's other workspaces share;
-# docs/lints.md says what each holds and why. All of them read text only and
-# cost the check well under a second.
-
+# docs/lints.md says what each of the conventions below holds and why. All of
+# them read text only and cost the check well under a second.
 
 # Source line numbers drift the moment the file is edited. Cite the file and
 # the symbol instead.
@@ -172,7 +170,10 @@ message = "source line numbers drift; cite the file and the symbol instead"
 name = "durable-text-never-cites-notes"
 pattern = '\bnotes/[\w.*-]'
 require_live_paths = true
-paths = ["README.md", "AGENTS.md", "docs/**/*.md", "reference/**/*.md", "crates/**/*.rs", "crates/**/*.md", "crates/**/Cargo.toml", "Cargo.toml", "deny.toml", "scripts/**/*.py"]
+paths = ["README.md", "AGENTS.md", "docs/**/*.md", "reference/**/*.md", "crates/**/*.rs", "crates/**/*.md", "crates/**/Cargo.toml",
+         "crates/**/*.py", "Cargo.toml", "deny.toml", "scripts/**/*.py",
+         "brokkr.toml", "brokkr.d/**/*.toml", "benches/**/*.lua", "devtools/**/*.rs",
+         "devtools/**/*.py", "devtools/**/*.toml", ".github/workflows/*.yml", "clippy.toml"]
 message = "notes/ is transient; carry the context inline or cite docs/ or reference/"
 
 # A build script's rustc-env reaches every target of its package, so a value
@@ -335,6 +336,45 @@ pattern = '\ballow\(\s*dead_code\b'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 message = "use a per-item, cfg-scoped expect(dead_code, reason = ...)"
+
+# A review's number for a finding means nothing to whoever reads the comment later.
+# These are the forms that were found in the code.
+[[textlint]]
+name = "no-audit-labels"
+pattern = '\b(?:HIGH|MEDIUM|LOW|CRITICAL)(?: #?[0-9]|:|\))|\b(?:BN|FR|H|PKI|RSADH|T12|TLS-CORE)-[0-9]|\bTLS-[0-9]+(?:[^.0-9]|$)|\bF[0-9]+(?::| regression| companion)|\bFinding(?: [0-9]|:)|\(finding:|\b[Aa]udit (?:addition|finding)'
+require_live_paths = true
+paths = ["crates/**/*.rs", "devtools/**/*.rs"]
+region = "comment"
+message = "say what the code has to do and why, without the label of an old review"
+
+# A length that wraps in a parser is a bug, so there each cast has its own proof.
+[[textlint]]
+name = "no-module-wide-casts"
+pattern = '#!\[\s*(?:cfg_attr\([^\]]*)?(?:allow|expect)\([^\]]*\bclippy::(?:cast_|pedantic\b)'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/der/**/*.rs", "crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-sftp/src/**/*.rs"]
+region = "code"
+multiline = true
+message = "use try_from, or an expect with its proof on the one statement or function"
+
+# An example that is not compiled goes stale without a word.
+[[textlint]]
+name = "doc-examples-compile"
+pattern = '(?:```|~~~)(?:[\w-]+,\s*)*ignore\b'
+require_live_paths = true
+paths = ["crates/**/*.rs", "crates/**/*.md"]
+message = "make the example compile, with no_run if it cannot run here"
+
+# Trust from an installed bundle would make a test depend on the machine that runs it.
+[[textlint]]
+name = "test-trust-owner"
+pattern = '\bSystemTrust::(?:new|with_extra_roots)\('
+require_live_paths = true
+paths = ["crates/**/*.rs"]
+exclude = ["crates/straumr-tls/tests/support/trust.rs"]
+region = "code"
+allow_marker = "// machine trust"
+message = "take the trust from test_trust in crates/straumr-tls/tests/support/trust.rs"
 
 [manifest]
 lints_workspace_required = true
@@ -543,6 +583,13 @@ stage = "pre-test"
 name = "tls-features"
 command = "python3 -IB scripts/check_tls_features.py"
 expect = "tls features ok"
+match = "last-line"
+stage = "pre-test"
+
+[[script_check]]
+name = "tls-evidence"
+command = "python3 -IB scripts/check_tls_evidence.py"
+expect = "tls evidence ok"
 match = "last-line"
 stage = "pre-test"
 

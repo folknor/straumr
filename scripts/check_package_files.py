@@ -12,7 +12,7 @@ from workspace import LICENSES, ROOT, cargo, published, report, run, workspace
 
 GENERATED = {"Cargo.toml", "Cargo.lock", ".cargo_vcs_info.json"}
 # What belongs to the repository and not to a package.
-REPOSITORY_ONLY = {"tests", "testdata", "tools", "autobahn", "proptest-regressions"}
+REPOSITORY_ONLY = {"tests", "testdata", "tools", "autobahn"}
 
 
 def sources(pkg):
@@ -28,8 +28,9 @@ def sources(pkg):
                   "src", "examples", "build.rs", cwd=root)
     files.update(file for file in os.fsdecode(listing).split("\0") if (root / file).is_file())
     for target in pkg["targets"]:
-        if target["kind"] not in (["test"], ["bench"]):
-            files.add(Path(target["src_path"]).relative_to(root).as_posix())
+        source = Path(target["src_path"]).relative_to(root)
+        if target["kind"] not in (["test"], ["bench"]) and source.parts[0] not in REPOSITORY_ONLY:
+            files.add(source.as_posix())
     return {**{file: root / file for file in files}, "Cargo.toml.orig": root / "Cargo.toml"}
 
 

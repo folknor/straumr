@@ -91,7 +91,7 @@ fn system_extra_roots_are_checked() {
     .unwrap();
     assert!(parse(&issued).is_err());
     for bad in [issued.to_der().to_vec(), vec![0x30, 0], vec![]] {
-        let e = SystemTrust::with_extra_roots([bad]).unwrap_err();
+        let e = SystemTrust::with_extra_roots([bad]).unwrap_err(); // machine trust
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
@@ -153,7 +153,7 @@ fn system_extra_roots_are_what_a_store_takes() {
             let refused = super::ExtraRootFault::Refused(refusal);
             assert_eq!(Extra::parse(der.clone()).err(), Some(refused.clone()));
             let roots = [good.to_der().to_vec(), der.clone()];
-            let error = SystemTrust::with_extra_roots(roots).unwrap_err();
+            let error = SystemTrust::with_extra_roots(roots).unwrap_err(); // machine trust
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
             let error = error.downcast::<super::ExtraRootError>().unwrap();
             assert_eq!((error.index(), error.fault()), (1, &refused));
@@ -492,6 +492,8 @@ fn wall() -> Time {
     Time::from_unix(now.as_secs() - 60)
 }
 
+include!("../../tests/support/trust.rs");
+
 /// Setting the system trust replaces earlier roots, on every platform.
 #[test]
 fn system_trust_replaces_roots() {
@@ -505,7 +507,7 @@ fn system_trust_replaces_roots() {
     let config = crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public())
         .server_name("server.example")
         .roots(roots)
-        .system_trust(&SystemTrust::new().unwrap())
+        .system_trust(&test_trust([]))
         .build()
         .unwrap();
     assert!(crate::tls::Connection::client(&config).is_ok());
@@ -667,7 +669,7 @@ fn ask_under(
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let ders = extras.iter().map(|c| c.to_der().to_vec());
-        let trust = SystemTrust::with_extra_roots(ders).unwrap();
+        let trust = test_trust(ders);
         let config = crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public())
             .issuers(issuers.clone())
             .system_trust(&trust)

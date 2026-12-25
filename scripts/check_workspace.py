@@ -16,31 +16,58 @@ FULL_SWEEPS = ("all", "doctests", "windows-all", "macos-all")
 ALONE_SWEEP = "alone"
 
 
-def tokio_errors(pkg):
+def tokio_errors(pkg, inventory):
     # Metadata resolves workspace inheritance, target tables and dependency aliases.
-    aliases = set()
     for dep in pkg["dependencies"]:
         if dep["name"] == "tokio" and dep["kind"] != "dev":
             alias = dep["rename"] or dep["name"]
-            aliases.add(alias)
             if not dep["optional"]:
                 yield f"{pkg['name']}: {alias} (tokio) must be optional"
 
-    # Follow local feature edges, including implicit optional dependency features.
-    # A weak alias?/feature only forwards when the dependency is already enabled.
-    features = pkg["features"]
-    pending = ["default"]
+    # Resolve each consumer separately. Weak forwards can precede the edge
+    # enabling their dependency, so retain them until that edge is visited.
+    # The feature None stands for the package itself, whose mandatory dependencies
+    # hold also where its default features are off.
+    pending = [(pkg["name"], "default"), (pkg["name"], None)]
+    enabled = set()
+    waiting = {}
     seen = set()
     while pending:
-        feature = pending.pop()
-        if feature in seen:
+        name, feature = pending.pop()
+        if (name, feature) in seen:
             continue
-        seen.add(feature)
-        for entry in features.get(feature, []):
-            if entry in features:
-                pending.append(entry)
-            elif entry.removeprefix("dep:").split("/")[0] in aliases:
-                yield f"{pkg['name']}: {feature} enables tokio by default via {entry}"
+        seen.add((name, feature))
+        current = inventory[name]
+        entries = list(current["features"].get(feature, []))
+        for dep in current["dependencies"]:
+            if dep["kind"] == "dev":
+                continue
+            alias = dep["rename"] or dep["name"]
+            if feature is None and not dep["optional"]:
+                entries.append(f"dep:{alias}")
+            key = (name, alias)
+            for entry in entries:
+                target, _, forwarded = entry.removeprefix("dep:").partition("/")
+                if target.removesuffix("?") != alias or entry in current["features"]:
+                    continue
+                child = dep["name"]
+                if target.endswith("?") and key not in enabled:
+                    waiting.setdefault(key, []).append((child, forwarded))
+                    continue
+                if child == "tokio":
+                    if dep["optional"]:
+                        yield f"{pkg['name']}: {name}/{feature} enables tokio via {entry}"
+                    continue
+                if child in inventory:
+                    enabled.add(key)
+                    pending.append((child, None))
+                    pending.extend(waiting.pop(key, []))
+                    pending.extend((child, item) for item in dep["features"])
+                    if dep["uses_default_features"]:
+                        pending.append((child, "default"))
+                    if forwarded:
+                        pending.append((child, forwarded))
+        pending.extend((name, entry) for entry in entries if entry in current["features"])
 
 
 def check_tokio_policy():
@@ -55,8 +82,88 @@ def check_tokio_policy():
     for dependency, entries, rejected in cases:
         features = {"default": ["loop"], "loop": entries}
         pkg = dict(name="example", dependencies=[dependency], features=features)
-        if bool(list(tokio_errors(pkg))) != rejected:
+        if bool(list(tokio_errors(pkg, {"example": pkg}))) != rejected:
             sys.exit(f"tokio policy self-test failed for {pkg}")
+
+    sibling = dict(name="peer", dependencies=[dep], features={"async": ["dep:runtime"]})
+    edge = dict(name="peer", rename="other", kind=None, optional=True,
+                uses_default_features=False, features=[])
+    for entries, rejected in [(["other/async"], True), (["other?/async"], False),
+                              (["other?/async", "dep:other"], True), (["dep:other"], False)]:
+        root = dict(name="root", dependencies=[edge], features={"default": entries})
+        if bool(list(tokio_errors(root, {"root": root, "peer": sibling}))) != rejected:
+            sys.exit(f"sibling feature self-test failed for {entries}")
+
+    # A mandatory dependency of a sibling counts although the sibling's defaults are off.
+    middle = dict(name="middle", features={},
+                  dependencies=[dict(edge, optional=False, features=["async"])])
+    root = dict(name="root", features={}, dependencies=[
+        dict(edge, name="middle", rename=None, optional=False)])
+    if not list(tokio_errors(root, {"root": root, "middle": middle, "peer": sibling})):
+        sys.exit("indirect sibling self-test failed")
+
+
+def version_errors(package):
+    version = package["version"]
+    dependency = re.compile(r"""\bstraumr-[\w-]+\s*=\s*(?:\{\s*version\s*=\s*)?["']([^"']+)["']""")
+    for path in [ROOT / "README.md", *(ROOT / "docs").rglob("*.md"),
+                 *(ROOT / "reference").rglob("*.md"), *(ROOT / "crates").rglob("*.md")]:
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for actual in dependency.findall(line):
+                if actual != version:
+                    yield f"{path.relative_to(ROOT)}:{number}: expected {version}, got {actual}"
+    rust = package["rust-version"]
+    promises = re.findall(r"Rust ([\d.]*\d)", (ROOT / "README.md").read_text(encoding="utf-8"))
+    if not promises or set(promises) != {rust}:
+        yield f"README.md: expected Rust {rust}, found {promises}"
+    workflow = f"rust-{rust}.yml"
+    release = (ROOT / "reference/releasing.md").read_text(encoding="utf-8")
+    if not (ROOT / ".github/workflows" / workflow).is_file() or f"gh workflow run {workflow} " not in release:
+        yield f"expected {workflow} in workflows and release instructions"
+
+
+def ci_errors(rust):
+    # The workflows use block jobs and steps at fixed indentation. Require
+    # explicit integer budgets so an omitted limit cannot count as zero.
+    limit = read(ROOT / ".config/nextest.toml")["profile"]["ci"]["global-timeout"]
+    if not re.fullmatch(r"\d+m", limit):
+        yield "expected nextest global-timeout in minutes"
+        return
+    versions = set()
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        source = path.read_text(encoding="utf-8")
+        if path.stem.startswith("rust-") and source.splitlines()[0] != f"name: Rust {rust}":
+            yield f"{path.name}: expected Rust {rust} workflow title"
+        pins = re.findall(r"^ +VERSION: (\S+)", source, re.M)
+        if len(pins) != 1:
+            yield f"{path.name}: expected one nextest version"
+        versions.update(pins)
+        jobs = re.split(r"^  ([\w-]+): *$", source.partition("jobs:\n")[2], flags=re.M)
+        if len(jobs) == 1:
+            yield f"{path.name}: missing jobs"
+        for name, body in zip(jobs[1::2], jobs[2::2]):
+            label = f"{path.name}/{name}"
+            header, *steps = re.split(r"^      - ", body, flags=re.M)
+            tools = re.findall(r"^ +RUSTUP_TOOLCHAIN: (\S+)", body, re.M)
+            if len(tools) != 1 or tools[0].partition("-")[0] != rust + ".0":
+                yield f"{label}: expected one Rust {rust} toolchain"
+            budget = re.findall(r"^    timeout-minutes: (\d+) *$", header, re.M)
+            total = 0
+            if not steps:
+                yield f"{label}: missing steps"
+            for step in steps:
+                minutes = re.findall(r"^        timeout-minutes: (\d+) *$", step, re.M)
+                title = step.splitlines()[0]
+                if len(minutes) != 1:
+                    yield f"{label}/{title}: expected one step timeout"
+                    continue
+                total += int(minutes[0])
+                if "cargo nextest run" in step and int(minutes[0]) <= int(limit[:-1]):
+                    yield f"{label}/{title}: step must exceed nextest {limit}"
+            if len(budget) != 1 or int(budget[0]) <= total:
+                yield f"{label}: job timeout must exceed {total} minutes"
+    if len(versions) != 1:
+        yield f"expected one shared nextest version, found {sorted(versions)}"
 
 
 def main():
@@ -68,7 +175,9 @@ def main():
     packages = set()
     features = set()
     names = set()
-    errors = []
+    package_info = read(ROOT / "Cargo.toml")["workspace"]["package"]
+    errors = list(version_errors(package_info))
+    errors.extend(ci_errors(package_info["rust-version"]))
     for filename in LICENSES:
         if not (ROOT / filename).is_file():
             errors.append(f"missing {filename}")
@@ -97,7 +206,7 @@ def main():
         own = set(manifest.get("features", {})) - {"default"}
         features.update(f"{name}/{feature}" for feature in own)
         if name in published_names:
-            errors.extend(tokio_errors(inventory[name]))
+            errors.extend(tokio_errors(inventory[name], inventory))
             names.update(own)
         normal = set()
         development = set()

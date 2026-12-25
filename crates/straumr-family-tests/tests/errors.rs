@@ -108,6 +108,7 @@ fn every_public_error_can_be_sent_and_shared() {
 
     error::<ws::ConfigError>();
     error::<ws::DialError>();
+    error::<ws::EntropyError>();
     error::<ws::Error>();
     error::<ws::HeadReadError<ws::RequestRefusal>>();
     error::<ws::HeadReadError<ws::ResponseRejected>>();
@@ -202,6 +203,26 @@ fn reads_well(error: &(dyn StdError + 'static)) {
         }
     }
     assert!(!all.contains(SECRET), "{all}");
+}
+
+#[test]
+fn process_and_identity_errors_read_well() {
+    reads_well(&straumr_sftp::Error::Spawn {
+        source: io::ErrorKind::PermissionDenied.into(),
+    });
+    let input = format!("-----BEGIN CERTIFICATE-----{SECRET}");
+    let error = Identity::from_pem(&input, "").err().unwrap();
+    reads_well(straumr_server::tls::IdentityError::of(&error).unwrap());
+}
+
+#[test]
+fn websocket_opening_errors_read_well() {
+    let rule = PeerError::BareLf;
+    reads_well(&ws::RequestRefusal::HttpHead(rule));
+    reads_well(&ws::ResponseRejected::HttpHead(rule));
+    let entropy = ws::EntropyError::Unavailable;
+    reads_well(&ws::WsError::RandomUnavailable(entropy));
+    reads_well(&ws::WsError::ReplyMaskUnavailable(entropy));
 }
 
 fn cause<'a, T: StdError + 'static>(error: &'a (dyn StdError + 'static)) -> Option<&'a T> {
@@ -303,6 +324,7 @@ fn a_certificate_that_is_not_trusted() {
         ] {
             let stream = cause::<io::Error>(error).unwrap();
             let tls = TlsError::of(stream).unwrap();
+            reads_well(tls);
             assert_eq!(Some(tls), known.map(|(_, tls)| tls), "{way}");
         }
         assert_eq!(dialled.tls(), failure.tls(), "{way}");

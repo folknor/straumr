@@ -6,7 +6,7 @@
 //! from the body and the exchange; setting them by hand is refused, which
 //! makes conflicting framing on the way out impossible.
 
-use super::{OutBody, body_debug};
+use super::OutBody;
 use crate::{
     HeaderValues, ListElements, OutgoingBody, PeerError, UsageError,
     fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
@@ -138,9 +138,9 @@ impl Response {
     ///
     /// The protocol must be one the request offered (RFC 9110 section 7.8),
     /// compared ASCII case-insensitively; a name without a version matches
-    /// an offer of that name with any version. Otherwise, and always for
-    /// `h2c` (RFC 9113 section 3.1), writing it fails with
-    /// [`UsageError::UpgradeNotOffered`]. Writing it fails with
+    /// an offer of that name with any version. Otherwise writing it fails with
+    /// [`UsageError::UpgradeNotOffered`]. For `h2c` (RFC 9113 section 3.1) it
+    /// always fails with [`UsageError::DeprecatedProtocol`]. It fails with
     /// [`UsageError::InvalidState`] when the request is not a complete
     /// upgrade request ([`RequestHead::is_upgrade`](crate::RequestHead::is_upgrade)
     /// false, or its body not yet read), and with
@@ -179,7 +179,7 @@ impl Response {
     /// something closes it. The protocols need not be those the request
     /// offered. Writing it fails with [`UsageError::InvalidHeaderValue`] when
     /// the list has a member that is not a protocol, or is empty, and with
-    /// [`UsageError::UpgradeNotOffered`] for `h2c`.
+    /// [`UsageError::DeprecatedProtocol`] for `h2c`.
     ///
     /// # Examples
     ///
@@ -543,7 +543,7 @@ impl<S: fmt::Debug> fmt::Debug for Response<S> {
         f.debug_struct("Response")
             .field("status", &self.status)
             .field("fields", &self.fields)
-            .field("body", &body_debug(&self.body))
+            .field("body", &self.body)
             .field("close", &self.close)
             .field("error", &self.error)
             .finish()
@@ -618,11 +618,11 @@ mod tests {
         assert_eq!(r.upgrade_protocol(), Some(&b"foo/2"[..]));
         assert_eq!(
             Response::switching_protocols("h2c").error(),
-            Some(UsageError::UpgradeNotOffered)
+            Some(UsageError::DeprecatedProtocol)
         );
         assert_eq!(
             Response::switching_protocols("H2C").error(),
-            Some(UsageError::UpgradeNotOffered)
+            Some(UsageError::DeprecatedProtocol)
         );
         assert_eq!(
             Response::switching_protocols("foo/").error(),
@@ -651,7 +651,7 @@ mod tests {
             ("\"a,b\"", UsageError::InvalidHeaderValue),
             ("a\r\nX: 1", UsageError::InvalidHeaderValue),
             ("a, \r\nb", UsageError::InvalidHeaderValue),
-            ("websocket, H2C", UsageError::UpgradeNotOffered),
+            ("websocket, H2C", UsageError::DeprecatedProtocol),
         ] {
             let r = Response::upgrade_required(list);
             assert_eq!(r.error(), Some(error), "{list:?}");

@@ -301,8 +301,9 @@ impl ServerConn {
     /// [`Response::header`] for `fields` and those of
     /// [`Response::switching_protocols`] for `upgrade`
     /// ([`UsageError::InvalidHeaderValue`] when it is not a protocol token,
-    /// [`UsageError::UpgradeNotOffered`] for `h2c` or a protocol the request
-    /// did not offer), or on a `426` those of [`Response::upgrade_required`].
+    /// [`UsageError::UpgradeNotOffered`] for a protocol the request did not offer,
+    /// [`UsageError::DeprecatedProtocol`] for `h2c`), or on a `426` those of
+    /// [`Response::upgrade_required`].
     /// An `upgrade` on any other status, or a `101` without one, is
     /// [`UsageError::InvalidState`]. Nothing is written on error.
     ///
@@ -508,7 +509,7 @@ mod tests {
         head.upgrade = Some("h2c");
         assert_eq!(
             conn.write_head(&head, None, &mut out),
-            Err(UsageError::UpgradeNotOffered)
+            Err(UsageError::DeprecatedProtocol)
         );
         head.upgrade = Some("a b");
         assert_eq!(
@@ -614,7 +615,7 @@ mod tests {
         for (protocols, error) in [
             ("", UsageError::InvalidHeaderValue),
             ("a\r\nX: 1", UsageError::InvalidHeaderValue),
-            ("a, h2c", UsageError::UpgradeNotOffered),
+            ("a, h2c", UsageError::DeprecatedProtocol),
         ] {
             head.upgrade = Some(protocols);
             assert_eq!(conn.write_head(&head, None, &mut out), Err(error));

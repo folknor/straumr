@@ -289,111 +289,17 @@ report for its size.
 
 Enforceable: by the Valgrind test, by hand, and by removing the second pair.
 
-## CRY-029 - Comments describe an ancestor of this crate
+## CRY-030 - Where two kernels of purecrypto came from is not known
 
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-*Comments that describe an ancestor of this crate.*
+*From `tls-symmetric`; paths relative to `crates/straumr-tls/`.*
 
-- `hash/hmac.rs`: "HMAC-DRBG and KBKDF". There is no KBKDF.
-- `hash/keccak_x4.rs`: "the FIPS 203/204/205 expansion XOFs". There is no SLH-DSA,
-  and ML-DSA uses the scalar SHAKE.
-- `cipher/aes/x86.rs`: "The AEGIS/AEZ round primitive".
-- `hash/sha512.rs`, `check_all_variants`: "for all four variants". There are two.
-- `hash/keccak.rs`: tests rates 104 and 144 "used in the crate", which are those of
-  SHA3-384 and SHA3-224. Also "see git history", where the package has none.
-- `rng/hmac_drbg.rs`: "byte-identical output to previous releases" (twice). 0.0.1 is
-  the first release.
-- `rng/mod.rs` and `rng/host_fill.rs` explain when tests have `alloc`, from a time
-  with an `alloc` feature. `lib.rs` says that the crate needs `std`.
-- `cipher/gcm/mod.rs`: "Until now the AES-256 instantiation was only pinned
-  differentially".
-- `sha1.rs`: the use for the "TLS PRF legacy", which this crate does not have.
+`NOTICE` credits purecrypto, and BearSSL for the AES circuit whose gate order it follows. The Poly1305 arithmetic and the
+AVX2 SHA-512 kernel came with purecrypto as well. Their comments named poly1305-donna and OpenSSL before, and now
+describe the arithmetic and the layout. Whether purecrypto copied code from either, or wrote the same algorithm, was not
+established. Under the licence of OpenSSL that would need a notice.
 
-`scripts/check_tls_features.py` was written for the same cause, and catches
-feature names only.
-
-Enforceable: `previous releases|git history|Until now|used to` as a textlint would
-catch many, with false alarms.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*Prose about things that are not here.*
-
-Each of these is read as a description of the crate:
-
-- `bignum/montgomery.rs`: the constructors are "`new` directly, `new_secret` on a
-  declassified bit". There is no `new_secret`.
-- `bignum/mod.rs`, `modpow.rs`, `boxed.rs`, `boxed_montgomery.rs`: Diffie-Hellman
-  groups, DSA nonces and `priv_bits`. Neither algorithm exists here.
-- `modpow.rs`: "small no-`alloc` targets". The crate needs `std`.
-- `boxed_montgomery.rs` and `montgomery.rs`: "the taint harness below" and "cannot
-  declassify its scan for the taint harness". `ct/mod.rs` says there is none and
-  that the markers do nothing.
-- `ec/x25519.rs`, `ec/curve25519/point.rs`, `ec/p256.rs`: "NOT a variable-time
-  extended-Euclidean inverse", against a function that is only a test oracle now.
-  `derive_crt_boxed` explains why it does not use `inv_mod_boxed` ("fine for the
-  one-time DER export"), which is under `cfg(test)`, and the export does not use it.
-- `wycheproof/rsa.rs`: OAEP ciphertexts in `policy`, and a flag from those files.
-  `with_mgf_digest!` is said to cover fewer digests than `with_digest!`; the two
-  macros are identical, so one can go.
-- `wycheproof/ec_agree.rs`: "The secp224r1 file's compressed point is the
-  Tonelli-Shanks decompression", and "Under `x509` the named-curve OID is pinned
-  too". Neither the file nor the feature exists.
-- `signature_registry/mod.rs`: "≈10-20 entries" for a table of 27. Drop the number.
-  The paragraph before it tells how two switches used to be, which CRY-033 contradicts.
-- `signature_registry/rsa.rs`: the block `const _` "keeps the `PssShake` bound in
-  use". It asserts two literals of `emsa.rs` against themselves and exists so that
-  an import is not unused. Delete both.
-- `rsa/key.rs`, `boxed_montgomery.rs`: a redacting `Debug` is kept because removing
-  it "would be a breaking change". These crates have no compatibility to keep.
-- `ec/p256.rs`: "Defined without the table too, for its generator test" and "With
-  the comb table, library code ..." describe a feature switch that is gone.
-- `signature_registry/mod.rs` cites the IANA registry for the ML-DSA code points,
-  `tls/codec/primitives.rs` cites the draft for the same ones.
-- `ec/weierstrass.rs::decompress` has a sentence cut in half by an edit
-  ("Verify the root before selecting its parity. (`y² == rhs`, ...").
-
-`check_tls_features.py` could take a list of words that must not appear in the
-crate outside NOTICE: `new_secret`, `DSA nonce`, `OAEP`, `secp224r1` in the harness,
-`taint harness`. Crude, but the crate has shown that this kind of remainder comes
-back with each import.
-
-## CRY-030 - A borrowed circuit with no notice
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`cipher/aes/gf.rs` says that the S-box circuit is "in the gate order of BearSSL's
-`aes_ct`". `AGENTS.md` wants every borrowed piece in `NOTICE` with source, commit and
-licence. `NOTICE` names purecrypto, from which the file came, and not BearSSL. The
-Poly1305 code calls itself poly1305-donna in three places, and the AVX2 SHA-512
-kernel has "the layout of OpenSSL's". Whether any of these is a copy or only the
-same algorithm cannot be read off the files. Move: settle it for each and write it
-down, or reword.
-
-Enforceable: `check_workspace.py` could ask that a project named in a source comment
-of a list is also in `NOTICE`.
-
-## CRY-031 - `unsafe` without its proof
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`docs/lints.md` says that each exception has its `SAFETY` comments. These have none:
-
-- `ProcessPrng` and the test's `fcntl` in `rng/mod.rs`.
-- The four `getrandom_syscall` bodies in `linux_getrandom.rs`, which also have no
-  `# Safety` section.
-- `ecb_group`, `ecb_run`, `cbc_dec_group`, `cbc_dec_run` in `aes/x86_wide.rs`,
-  `ctr_group`, `ctr_run`, `gcm_group` in `gcm/fused_x86.rs`, and `load_powers`,
-  `load_data`, `ghash_chunk`, `ghash_run` in `ghash/clmul_x86.rs`: no contract for
-  the pointers, and one `unsafe` block around the whole body, so the memory accesses
-  that need an argument are not set apart from the arithmetic that needs none.
-  `load_powers` guards its bounds with a `debug_assert!`.
-
-Move: with finding CRY-025 four of these go. For the others, state the range of `p` and
-`n`, or take slices, as the Arm kernels already do without any `unsafe`.
-
-Enforceable: yes, by clippy's `undocumented_unsafe_blocks` and `missing_safety_doc`
-(the latter for private items with its configuration key). Neither is in
-`[workspace.lints.clippy]`.
+Move: compare the two files with both projects, at the revision of purecrypto that `NOTICE` names, and credit or rule out
+each.
 
 ## CRY-032 - The barrier rule does not see `black_box` used as a barrier
 

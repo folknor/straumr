@@ -31,9 +31,7 @@ pub(crate) mod nist_kat;
 mod wasm;
 // Chunked, sentinel-checked filling for the browser/generic-host import
 // backend. Pure logic, so it is also compiled natively under `test` to keep
-// its fail-closed checks unit-tested with mock hosts - but only where those
-// tests exist, i.e. with `alloc` (the mock host needs a `Vec`); otherwise
-// nothing on a native target would reference it.
+// its fail-closed checks unit-tested with mock hosts.
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 mod host_fill;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -354,6 +352,8 @@ mod os_windows {
             if dest.is_empty() {
                 return Ok(());
             }
+            // SAFETY: dest exclusively provides exactly dest.len() writable bytes
+            // for this synchronous call. ProcessPrng does not retain the pointer.
             let ok = unsafe { ProcessPrng(dest.as_mut_ptr(), dest.len()) };
             if ok == 0 {
                 return Err(RngError::ProcessPrngFailed);
@@ -457,6 +457,7 @@ mod tests {
         const F_GETFD: i32 = 1;
         const FD_CLOEXEC: i32 = 1;
         #[allow(unsafe_code)]
+        // SAFETY: F_GETFD takes no third argument. The file owns fd through this call.
         let flags = unsafe { probe::fcntl(fd, F_GETFD) };
         assert!(flags >= 0, "fcntl(F_GETFD) failed");
         assert!(

@@ -18,7 +18,7 @@
 use super::SignatureAlgorithm;
 use crate::hash::{HashId, IdentifiedDigest};
 use crate::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
-use crate::rsa::{BoxedRsaPublicKey, Mgf1Scheme, PssSalt, PssShake, PssSpec, ShakeScheme};
+use crate::rsa::{BoxedRsaPublicKey, Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 use crate::x509::{AnyPublicKey, Error, PssParams, PssRestriction, SignatureParams, oid};
 
 /// Which RSA key forms an entry accepts, and how it checks an
@@ -323,13 +323,6 @@ rsa_pss_shake_entry!(
     oid::ID_RSASSA_PSS_SHAKE256,
     Shake256
 );
-
-/// Keeps the `PssShake` bound in use where the entries name a concrete
-/// SHAKE, so the trait is what ties the two OIDs to their `hLen`.
-const _: () = {
-    assert!(<Shake128 as PssShake>::OUTPUT_LEN == 32);
-    assert!(<Shake256 as PssShake>::OUTPUT_LEN == 64);
-};
 
 #[cfg(test)]
 mod tests {

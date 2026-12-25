@@ -58,7 +58,6 @@ static ORDER_SAFEGCD: SafegcdModulus = SafegcdModulus::new(&ORDER);
 /// windows to scan and a larger table. 5 bits (52 windows × 16 entries,
 /// 52 KB) takes 12 additions off the 4-bit comb (32 KB) for ~1 µs of
 /// signing on x86-64; 6 bits (88 KB) buys only ~0.6 µs more.
-/// (Defined without the table too, for its generator test.)
 pub(crate) const COMB_W: usize = 5;
 /// Entries per comb window.
 pub(crate) const COMB_ENTRIES: usize = 1 << (COMB_W - 1);
@@ -148,8 +147,7 @@ impl P256 {
         }
     }
 
-    /// The base point `G`. With the comb table, library code multiplies by
-    /// `G` through [`Self::mul_generator`] and never needs the point itself.
+    /// The base point `G`. Production uses [`Self::mul_generator`].
     #[cfg(test)]
     pub(crate) fn generator(&self) -> Point {
         Point {
@@ -173,8 +171,7 @@ impl P256 {
     /// encoding's form), or `None` if it is the identity.
     ///
     /// The inversion is the fixed-schedule safegcd [`field::invert`] -
-    /// constant time by construction, NOT the variable-time
-    /// extended-Euclidean `inv_mod` - `z` is derived from the secret scalar
+    /// constant time by construction. The coordinate `z` depends on the secret scalar
     /// on every ECDH / ECDSA hot path and a timing leak here would be
     /// exploitable.
     ///

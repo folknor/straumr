@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["websocket", "rfc6455", "sans-io", "tokio"]
 categories = ["web-programming::websocket", "network-programming"]
-exclude = ["/autobahn", "/proptest-regressions", "/tests"]
+exclude = ["/autobahn", "/tools", "/tests"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -42,10 +42,12 @@ sync_wrapper = { workspace = true, optional = true }
 
 [[example]]
 name = "autobahn"
+path = "tools/autobahn.rs"
 required-features = ["tokio"]
 
 [[example]]
 name = "connections"
+path = "tools/connections.rs"
 required-features = ["tokio"]
 
 [[test]]

@@ -29,7 +29,7 @@ pub struct CertificationRequest {
 struct CsrParts<'a> {
     /// Raw `CertificationRequestInfo` element (TLV), used for signing.
     cri: &'a [u8],
-    /// `signatureAlgorithm` OID arcs.
+    /// DER of the complete `signatureAlgorithm` AlgorithmIdentifier.
     sig_algid: &'a [u8],
     /// Signature bits.
     signature: &'a [u8],
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(request(&repeated), Err(Error::Malformed));
     }
 
-    /// F4: a CSR requesting the same extension twice is rejected, as a
+    /// A CSR requesting the same extension twice is rejected, as a
     /// certificate carrying a duplicate would be - a CA honouring the first
     /// `subjectAltName` and a reviewer reading the last would otherwise
     /// disagree on the names requested.
@@ -650,7 +650,7 @@ mod tests {
         assert_eq!(issue(&signer, &csr).err(), Some(Error::Malformed));
     }
 
-    /// F4 / F5: the `extensionRequest` attribute is read as strictly as a
+    /// The `extensionRequest` attribute is read as strictly as a
     /// certificate's extensions - no bytes after `extnValue` inside an
     /// `Extension`, exactly one `Extensions` SEQUENCE in the values SET,
     /// nothing after the last Extension, and no explicit `critical FALSE`.
@@ -963,7 +963,7 @@ mod tests {
         cert.verify_signature_with(&ca_signer.public_key()).unwrap();
     }
 
-    // H-5: CertificationRequest::from_der rejects trailing bytes after the
+    // CertificationRequest::from_der rejects trailing bytes after the
     // outer SEQUENCE - matches the strict-DER behavior of
     // Certificate::from_der and CertificateRevocationList::from_der.
     #[test]

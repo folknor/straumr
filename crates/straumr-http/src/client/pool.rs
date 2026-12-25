@@ -175,7 +175,7 @@ impl DialTicket<'_> {
             route,
             home,
         } = self;
-        let protocol = transport.protocol;
+        let protocol = transport.route.protocol();
         let (entry, reservation) =
             session::spawn(slot, transport, Arc::clone(cfg), home, Arc::clone(clock))?;
         let mut origins = pool.lock()?;
@@ -486,6 +486,44 @@ mod tests {
         assert!(clock.waits(timeout));
         clock.slip(timeout);
         assert!(matches!(checkout().await, Ok(Checkout::Dial(_))));
+    }
+
+    /// Its pump once woke every second to look at the time. Now it waits for the end of
+    /// its idle time alone, and time that passes before that costs nothing.
+    #[tokio::test]
+    async fn an_idle_connection_arms_no_new_timer() {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+
+        let cfg = Config::default();
+        let timeout = cfg.idle_pool.unwrap().timeout.get();
+        let pool = Pool::new(&cfg);
+        let a = key("a.test");
+        let home = home();
+        let clock = straumr_test_support::HandClock::new();
+        let end = Cutoff::after(clock.handle(), Duration::MAX);
+        let checkout = || pool.checkout(&a, Shared, &home, &end);
+        let Checkout::Dial(ticket) = checkout().await.unwrap() else {
+            panic!()
+        };
+        let (io, _peer) = tokio::io::duplex(4096);
+        let transport = Transport::origin(io.compat(), Protocol::Http1);
+        let used = ticket.connected(transport, &settings(&cfg), end.clock());
+        drop(used.unwrap());
+        let settle = async || {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        };
+        settle().await;
+        assert!(clock.waits(timeout));
+        let (made, step) = (clock.made(), Duration::from_millis(1100));
+        for steps in 1..=3 {
+            clock.advance(step);
+            settle().await;
+            assert_eq!(clock.made(), made, "after {steps} steps");
+            assert!(clock.waits(timeout - step * steps));
+        }
+        assert!(matches!(checkout().await, Ok(Checkout::Reused(_))));
     }
 
     #[tokio::test(start_paused = true)]

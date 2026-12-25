@@ -16,9 +16,10 @@ messages moved out instead of copied; frames the connection queues by itself
 (Pongs, keepalive Pings) not counted against the caller's output budget; the
 blocking driver's timeouts, write failures, idle clock, and close deadline
 rewritten. New: src/tokio.rs, src/ending.rs, src/url.rs, the examples,
-everything in autobahn/, and
-tests/{async_driver,async_model,blocking_driver,connections}.rs.
-autobahn/ and tests/ are in the repository and not in the published package.
+everything in autobahn/ and tools/, and
+tests/{async_driver,async_model,blocking_driver,connections,node}.rs.
+autobahn/, tools/ and tests/ are in the repository and not in the published
+package.
 
 parse-net | https://github.com/jamesgober/parse-net
 Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf

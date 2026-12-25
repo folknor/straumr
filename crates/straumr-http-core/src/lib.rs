@@ -61,6 +61,7 @@ mod parse;
 mod preface;
 mod raw;
 mod redact;
+pub use redact::Hidden;
 mod server;
 pub mod status;
 #[cfg(all(test, feature = "client"))]

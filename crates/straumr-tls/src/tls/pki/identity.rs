@@ -139,7 +139,7 @@ mod tests {
         assert!(verify_hostname(&cn_cert, "wrong.example").is_err());
     }
 
-    /// MEDIUM: a certificate whose subjectAltName carries only `iPAddress`
+    /// A certificate whose subjectAltName carries only `iPAddress`
     /// entries has an empty dNSName list, but the extension IS present - so
     /// RFC 6125 §6.4.4 and the CA/Browser Forum BRs forbid falling back to
     /// the commonName. Otherwise a legitimately issued IP-only certificate
@@ -259,10 +259,6 @@ mod tests {
         assert!(!looks_like_ip_literal("ip.example"));
     }
 
-    /// Regression: `inet_aton` short forms (`10.1`, `2130706433`, `0x7f.1`)
-    /// were matched as DNS names, and a name with an empty label
-    /// (`victim.com..`) as a different host from `victim.com`. Both are now
-    /// refused by the dNSName / CN matcher on either side.
     /// A wildcard over a public suffix covers nothing; one over a
     /// registrable domain, or a private-section suffix, still matches.
     #[test]
@@ -309,6 +305,7 @@ mod tests {
         }
     }
 
+    /// Reject numeric IP aliases and empty labels in both patterns and hosts.
     #[test]
     fn dns_matcher_refuses_inet_aton_forms_and_empty_labels() {
         for host in ["10.1", "2130706433", "0x7f.1", "0x7f000001", "127.0.1"] {

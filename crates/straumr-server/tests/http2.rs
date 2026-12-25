@@ -1225,6 +1225,15 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
                     client.conn.reset(post, ErrorCode::CANCEL);
                     client.flush().unwrap();
                 }
+                if fate == Fate::Panics {
+                    // The handler reports its panic before the driver writes
+                    // the reset. Closing then can fail that write.
+                    let reset = client.wait(post).reset;
+                    assert!(
+                        matches!(reset, Some(ResetCause::Peer(ErrorCode::INTERNAL_ERROR))),
+                        "{at:?} late={late}: {reset:?}"
+                    );
+                }
                 kept = Some(Box::new(client));
             } else {
                 let mut stream = server.stream(&[b"http/1.1"]);

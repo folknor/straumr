@@ -162,7 +162,9 @@ pub struct ClientLimits {
     /// Maximum simultaneous connections per client. One counts from its dial
     /// until its socket is closed, also while it no longer takes requests. A
     /// request that needs the place of one that is closing waits for it. At
-    /// least 1.
+    /// least 1. Each established blocking connection holds a system thread
+    /// with the default stack, including while idle. A full pool may check
+    /// every connection under the pool lock when admitting a new dial.
     /// Default: 256 total, with 64 per host by default.
     pub connections: usize,
 }

@@ -24,7 +24,7 @@ pub enum Scheme {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Vocabulary {
-    Curl,
+    ProxyUrl,
     Pac,
     WinInet,
     CfNetwork,
@@ -41,7 +41,7 @@ const SCHEME_VOCABULARIES: &[SchemeRow] = {
     // Numeric entries are WINHTTP_INTERNET_SCHEME values.
     &[
         (
-            &[Curl, Pac, WinInet, CfNetwork, MacOs, GSettings, Kde],
+            &[ProxyUrl, Pac, WinInet, CfNetwork, MacOs, GSettings, Kde],
             "http",
             Some(1),
             Http,
@@ -54,15 +54,15 @@ const SCHEME_VOCABULARIES: &[SchemeRow] = {
             None,
             Http,
         ),
-        (&[Curl, Pac], "https", Some(2), Https),
+        (&[ProxyUrl, Pac], "https", Some(2), Https),
         (&[Pac], "proxy", None, Http),
-        (&[Curl, Pac, WinInet], "socks", Some(4), Socks4),
+        (&[ProxyUrl, Pac, WinInet], "socks", Some(4), Socks4),
         (&[CfNetwork, MacOs, GSettings, Kde], "socks", None, Socks5h),
-        (&[Curl, Pac], "socks4", None, Socks4),
-        (&[Curl], "socks4a", None, Socks4a),
-        (&[Curl], "socks5", None, Socks5),
+        (&[ProxyUrl, Pac], "socks4", None, Socks4),
+        (&[ProxyUrl], "socks4a", None, Socks4a),
+        (&[ProxyUrl], "socks5", None, Socks5),
         (&[Pac], "socks5", None, Socks5h),
-        (&[Curl], "socks5h", None, Socks5h),
+        (&[ProxyUrl], "socks5h", None, Socks5h),
     ]
 };
 
@@ -183,7 +183,7 @@ impl Proxy {
     /// An `@` in it is refused too: that is a login with a `/`, `?` or `#` that
     /// is not percent-encoded, and its user would be taken for the proxy.
     pub fn parse(text: &str) -> Result<Self> {
-        Self::parse_endpoint(text, Scheme::Http, Vocabulary::Curl, None)
+        Self::parse_endpoint(text, Scheme::Http, Vocabulary::ProxyUrl, None)
     }
 
     pub(crate) fn parse_endpoint(
@@ -205,7 +205,7 @@ impl Proxy {
                     if s.eq_ignore_ascii_case("socks") {
                         vocabulary
                     } else {
-                        Vocabulary::Curl
+                        Vocabulary::ProxyUrl
                     },
                 )
                 .ok_or(Error::Invalid(crate::InvalidInput::ProxyScheme))?,
@@ -532,7 +532,7 @@ mod tests {
         use Scheme::*;
         use Vocabulary::*;
         for (vocabulary, https, socks) in [
-            (Curl, Https, Socks4),
+            (ProxyUrl, Https, Socks4),
             (Pac, Https, Socks4),
             (WinInet, Http, Socks4),
             (CfNetwork, Http, Socks5h),
@@ -549,10 +549,10 @@ mod tests {
             (Pac, "PROXY", Http),
             (Pac, "SOCKS4", Socks4),
             (Pac, "SOCKS5", Socks5h),
-            (Curl, "SOCKS4", Socks4),
-            (Curl, "SOCKS4A", Socks4a),
-            (Curl, "SOCKS5", Socks5),
-            (Curl, "SOCKS5H", Socks5h),
+            (ProxyUrl, "SOCKS4", Socks4),
+            (ProxyUrl, "SOCKS4A", Socks4a),
+            (ProxyUrl, "SOCKS5", Socks5),
+            (ProxyUrl, "SOCKS5H", Socks5h),
         ] {
             assert_eq!(Scheme::from_vocabulary(word, source), Some(scheme));
         }

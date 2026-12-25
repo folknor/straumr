@@ -30,6 +30,10 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! A read returning `WouldBlock` or `TimedOut` releases unused connection
+//! buffers. The client retains its masking batch across these reads. Call
+//! [`crate::Connection::release_memory`] through `connection_mut` to free it too.
+//!
 //! ## Timeouts
 //!
 //! A read that gives `WouldBlock` or `TimedOut`, and a write or flush that
@@ -536,7 +540,10 @@ impl<S: Read + Write> WebSocket<S> {
                 self.driver.conn.commit(n);
                 ReadFeedback::Bytes(n)
             }
-            Err(e) if is_timeout(&e) => ReadFeedback::Timeout(e),
+            Err(e) if is_timeout(&e) => {
+                self.driver.conn.release_buffers();
+                ReadFeedback::Timeout(e)
+            }
             Err(e) => ReadFeedback::Failed(e),
         }
     }

@@ -1032,7 +1032,7 @@ fn a_reply_alone_gives_the_idle_time_back() {
     let second = Duration::from_secs(1);
     paused(async {
         let options = SessionOptions {
-            chunk_size: std::num::NonZeroU32::new(10).unwrap(),
+            chunk_size: straumr_sftp::ChunkSize::new(10).unwrap(),
             ..quick()
         };
         // One request after the other, and four and a half seconds for a write.

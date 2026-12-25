@@ -1,7 +1,7 @@
 //! What waiting for a non-blocking socket takes on each system, for whoever keeps the
 //! time: [`TimedSocket`](crate::TimedSocket) here, and the blocking drivers of
 //! straumr-server, which have a clock of their own and look for a stop between two waits.
-//! It is for the crates of this family and may change with any release.
+//! Sibling crates depend on this hidden API under the same compatibility rules as the visible API.
 use crate::{MAX_WAIT, Socket};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},

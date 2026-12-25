@@ -648,13 +648,20 @@ fn test_a_dialled_stream_says_whose_tls_it_runs() {
     }
 }
 
+#[cfg(feature = "system-trust")]
+mod trust {
+    use straumr_tls::SystemTrust;
+
+    include!("../../straumr-tls/tests/support/trust.rs");
+}
+
 /// The forwarded `system-trust` feature: the machine does not know the test
 /// server's certificate.
 #[cfg(feature = "system-trust")]
 #[test]
 fn test_system_trust_refuses_a_private_server() {
     let (addr, _) = secure_echo();
-    let trust = straumr_tls::SystemTrust::new().unwrap();
+    let trust = trust::test_trust([]);
     let dialer = Dialer::new().with_tls(TlsPolicy::with_system_trust(trust));
     let url = format!("wss://localhost:{}/", addr.port());
     fails(&url, &request(), &dialer, |e| {
@@ -851,7 +858,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
                 let transport = straumr_http::Tcp.connect(target).await?;
                 Ok(Transport::origin(
                     Late(transport.io, clock),
-                    transport.protocol,
+                    transport.route.protocol(),
                 ))
             })
         }
@@ -982,7 +989,7 @@ impl Connector for Wrong {
         self.0.lock().unwrap().insert(asked, target.requirement);
         Box::pin(async move {
             let mut transport = straumr_http::Tcp.connect(target).await?;
-            transport.protocol = Protocol::Http2;
+            transport.route = straumr_http::TransportRoute::Origin(Protocol::Http2);
             Ok::<Transport, _>(transport)
         })
     }
@@ -1053,7 +1060,7 @@ fn nonce_and_mask_failures_precede_connect() {
     for fail_at in [16, 1024] {
         let dialer = dialer.clone().with_entropy(move |bytes| {
             if bytes.len() == fail_at {
-                return Err(WsError::RandomUnavailable);
+                return Err(straumr_ws::EntropyError::Unavailable);
             }
             bytes.fill(1);
             Ok(())
@@ -1064,7 +1071,12 @@ fn nonce_and_mask_failures_precede_connect() {
             &dialer,
             |e| {
                 assert!(
-                    matches!(e, DialError::ConnectionSetup(WsError::RandomUnavailable)),
+                    matches!(
+                        e,
+                        DialError::ConnectionSetup(WsError::RandomUnavailable(
+                            straumr_ws::EntropyError::Unavailable
+                        ))
+                    ),
                     "{e:?}"
                 );
             },

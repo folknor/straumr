@@ -44,8 +44,8 @@ const COMPLEMENTED: [usize; 6] = [1, 2, 8, 12, 17, 20];
 /// with the θ `d` values folded in), then χ+ι in the complemented
 /// representation.
 ///
-/// The straight-line body is machine-derived from the loop formulation this
-/// replaces (see git history) by propagating a per-lane complement flag
+/// The straight-line body is machine-derived from the loop formulation
+/// by propagating a per-lane complement flag
 /// through θ (flags XOR through the column parities) and ρ/π (flags follow
 /// the lane permutation), then choosing for each χ output the single AND/OR
 /// form that yields the output lane again in the [`COMPLEMENTED`] pattern.
@@ -293,7 +293,7 @@ mod tests {
 
     /// Absorbing and squeezing in arbitrary pieces must match feeding and
     /// reading one byte at a time (the lane-at-a-time paths against the
-    /// byte-wise reference), for every rate used in the crate.
+    /// byte-wise reference), for rates spanning 72 to 168 bytes.
     #[test]
     fn chunked_absorb_and_squeeze_match_bytewise() {
         let input: [u8; 700] = core::array::from_fn(|i| (i as u8).wrapping_mul(29) ^ 0xa5);

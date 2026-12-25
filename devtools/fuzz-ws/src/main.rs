@@ -328,13 +328,17 @@ fn handshake_key(data: &[u8]) {
         && data[..22].iter().all(|c| value(c).is_some())
         && value(&data[21]).is_some_and(|v| v % 16 == 0);
     // The HTTP adapter rejects malformed field values before the key check.
-    let bad_field = data.iter().any(|&b| (b < 32 && b != b'\t') || b == 127)
-        || matches!(data.first(), Some(b' ' | b'\t'))
-        || matches!(data.last(), Some(b' ' | b'\t'));
+    let bad_byte = data.iter().find(|&&b| (b < 32 && b != b'\t') || b == 127);
+    let padded =
+        matches!(data.first(), Some(b' ' | b'\t')) || matches!(data.last(), Some(b' ' | b'\t'));
     let expected = if canonical {
         Ok(())
-    } else if bad_field {
-        Err(RequestRefusal::MalformedHead)
+    } else if !padded && bad_byte == Some(&b'\r') {
+        Err(RequestRefusal::HttpHead(straumr_ws::PeerError::BareCr))
+    } else if padded || bad_byte.is_some() {
+        Err(RequestRefusal::HttpHead(
+            straumr_ws::PeerError::InvalidHeaderValue,
+        ))
     } else {
         Err(RequestRefusal::InvalidKey)
     };
@@ -527,5 +531,5 @@ const TARGETS: &[Target] = &[
 ];
 
 fn main() -> io::Result<()> {
-    straumr_fuzz_engine::main_in(TARGETS, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+    straumr_fuzz_engine::main(TARGETS, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
 }

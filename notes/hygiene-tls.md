@@ -501,79 +501,6 @@ borrow on import.
 Move: `SerialNumber` and a number type everywhere, `IpAddr` everywhere, `Time` as seconds with the text made when written, and
 only the checked conversion. Enforce: signatures.
 
-## TLS-025 - Comments describe a larger crate, or cite findings nobody can look up
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-*Text and allowances from a larger crate.*
-
-`docs/lints.md` says that this crate "was cut from a larger one whose features its prose kept describing", and checks feature names. Prose that the check
-does not see:
-
-- `Certificate::extensions`: "Used by the CLI's `x509 -text -ext` dump and the chain validator for unknown-critical
-  detection". There is no CLI, and the validator uses `CertFields::critical`;
-- `signature_algorithm_oid`: "e.g. CLI tooling printing a chain"; `verify_signature_with_policy`: "an `openssl_x509_verify`
-  equivalent";
-- `extension::certificate_policies`: "policy qualifiers are not emitted in v1";
-- `OcspResponseBuilder`: "Test-only - production responders are operated out-of-band", while it is public and has a two-phase API
-  "for a responder key held outside the process (TPM/HSM)". The module header says "test-side" too. Either is fine, both are not;
-- the header of `der/mod.rs` lists six types; there are BOOLEAN, SET, the strings and the times;
-- `CsrParts::sig_algid`, `CrlParts::sig_algid` and `BasicParts::sig_algid` are documented as "OID arcs" and are the DER of the
-  whole AlgorithmIdentifier;
-- issue numbers and labels of an earlier tracker in tests: `Issue #25`, `issue #24`, `F5`, `F6`, `LOW:`, `MEDIUM:`. `notes/structural.md`
-  forbids finding IDs in code for the reason that they mean nothing later;
-- history as justification: "an earlier version of this comment claimed", "used here before", "as this once did".
-
-`der/pkcs8/pbes2.rs` begins with two module-wide `allow`s for cast lints whose reasons speak of "limb, lane and byte arithmetic" and
-"constant-time and carry arithmetic". The file has neither. I found one cast in it, `pad_len as u8`, and none that loses a sign.
-`docs/lints.md` allows a module scope only for the arithmetic modules and names X.509 as code that gets none, since "a length
-that wraps there is a bug". Move: remove both, one sited `expect` or a `u8::try_from`. Enforce: yes, a text rule for `#!\[allow\(\s*clippy::cast_` under
-`der/`, `x509/` and `tls/`.
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-*Comments that describe something else.*
-
-- `identity.rs`: the comment on `wildcard_over_public_suffix_matches_nothing` begins with the
-  text of another test, about `inet_aton` forms and empty labels. That one now has none.
-- `identity.rs`: several comments speak of a "CN matcher". The common name authenticates
-  nothing any more.
-- `roots.rs`: `Sources::first_file_only` says "the first that exists". The code takes the first
-  that can be read, and the test for unreadable places depends on it.
-- `roots.rs`: the rustdoc promises to load "the way OpenSSL and Go find them" and then only
-  files with hashed names. As far as I remember, Go reads every file of the directory. I have
-  not checked it against its source. The guide repeats the claim.
-- "PKI-3" in the tests of `policy.rs` and "MEDIUM:" in those of `identity.rs` are labels from
-  some list of findings that the reader does not have.
-
-Enforce: only the labels, by a textlint.
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-*Comments about something that is not there.*
-
-- `codec/extension.rs`, twice: "Used by the TLS 1.2 client/server in a follow-up commit."
-- `conn/client.rs`: `ClientConfig::offer_tls12`, which does not exist. It is `plan.versions`, and
-  `offer_tls12` is a field of the connection that copies it.
-- `conn/client.rs`: the doc of `hello_retry_request_seen` stands on `retry_request`.
-- `conn/peer.rs` and `crypto/sign.rs`: "(D)TLS 1.3".
-- `conn/tests/records.rs`: "the companion of `tls12_cbc_records_may_exceed_the_aead_bound`", no such
-  test.
-- `crypto/kex.rs`: "as described in the module docs". The module docs are one line.
-- Names of findings of an earlier review, which nobody can look up: `TLS-CORE-2` to `-7`, `TLS-2`,
-  `TLS-3 audit finding`, `MEDIUM 2(a)`, `MEDIUM 4`, "Finding:", in about twenty five places, two of
-  them in production code (`aead.rs`, `client12.rs`). The sentences around them carry the content, so
-  the tags can go.
-
-Enforceable: a text rule for `\bTLS-(CORE-)?\d\b|\bMEDIUM \d|\baudit finding` in the crates. It is the
-same rule as `durable-text-never-cites-notes`, which only sees paths.
-
-`HANDSHAKE.md` was checked: every test named in its conformance table exists, and so does every path
-except `../signature_registry/`, which is written once without the `../`. Nothing keeps it so. The
-check took ten lines of Python and would do as a script check.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-- **43. Comments cite findings of old audits** (`CFG-F4` in the test of `file_keylog`, "Finding: the hex secret line was
-  built in a plain `String`"). The first is an ID that nobody can look up. Say what is tested instead.
-
 ## TLS-027 - `Certificate` is a byte string that is parsed again for each question
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -815,22 +742,6 @@ need, or drop the user set and test with constraints in certificates alone.
 Enforce: a textlint against `#[cfg(test)]` on a parameter or a field in `tls/pki`.
 `CheckTime::Skip` is a third switch of the kind: it turns off validity checks and exists only
 in tests.
-
-## TLS-052 - Trust tests take the host as it is
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-- `native_bundle` reads the machine's bundle and the developer's `SSL_CERT_FILE`. It passes
-  with nothing checked if there is no bundle, and fails for a wrong variable in the shell.
-- `system_trust_replaces_roots`, `tests/system.rs` and the tests of HTTP, proxy and WebSocket
-  that call `SystemTrust::new().unwrap()` need an installed bundle on Linux. A minimal container
-  fails them with "no root certificate bundle". `docs/test-environment.md` lists the programs the
-  tests need and not this.
-- `system_public_hosts` and `pki_public_hosts` are ignored by default, which is right.
-
-Repair: tests that are not about the machine use `from_sources` with a scratch bundle.
-
-Enforce: a textlint on `SystemTrust::new()` in tests, with the few that mean it marked.
 
 ## TLS-053 - The decisions of Windows and macOS are tested against codes typed by hand
 
@@ -1399,25 +1310,6 @@ Move: a bounded pool for verifier checks in the crate, with an error (`VerifierU
 places are taken by checks nobody waits for any more. Enforced by: a test with a verifier that never returns and N cancelled handshakes, counting live
 workers. From reading. How long the systems can really block was not measured.
 
-## TLS-102 - The flags for waiting on a signer's descriptor are in two places, held by a comment
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`Readiness::wait_timeout` polls for `IN | PRI`. `await_signer` in `straumr-server/src/tls/stream.rs` needs to poll the socket
-too, so it repeats `IN | PRI` under the comment "As `Readiness::wait` does". If one changes, a device that
-signals through the other flag works with one driver and hangs until the slice ends with the other. The docs tell callers with an event loop to register the
-descriptor and do not say for which events. Move: `Readiness::poll_fd()` or a constant for the interest, used by both and named
-in the docs of `AsFd`. Enforced by: the server having no reason to import the flag.
-
-## TLS-103 - Three policies for asking a signer again that has no descriptor
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`Backoff` (50 us doubling to 10 ms) serves both drivers. The example in the docs of `Connection::drive`, which callers with
-a loop of their own will copy, sleeps a fixed 1 ms. `SignOp::readiness` says "just call `resume` again", which is a busy
-loop. Move: make the backoff public (`SignerPause`), use it in the example, and refer to it from `readiness`. Enforced by:
-the example is compiled as a doctest, nothing more.
-
 ## TLS-104 - The blocking and the asynchronous driver each have the rules of the stream
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -1434,21 +1326,6 @@ has to be put in twice all the same. Move: write the loops once against `Wire`, 
 mapping `WouldBlock` to `Pending` with the error kept beside it, and have the blocking driver decide what a `Pending` means. That is a
 real rewrite of the most delicate file here, and `stream/tests.rs` is a good net for it. Enforced by: there being one loop.
 
-## TLS-105 - `Alert`, `AlertLevel` and `ContentType` are public and appear in no public signature
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`tls/mod.rs` exports them. No `pub fn` in the crate takes or returns one, by a search over the sources, and no other crate or tool of
-the workspace names them. A user can construct them and do nothing with them. They are types of the record layer that
-got out. That nothing here uses them is no proof by itself for a library, but a type without any function
-that knows it has no use elsewhere either. `ProtocolVersion` is another matter: it is used, but four
-of its variants (`SSLv3`, `TLSv1_0`, `TLSv1_1`, `Unknown`) exist for a caller only as values that `versions(..)` refuses.
-Whether an engine still needs them to name what a peer said was not traced.
-
-Move: `pub(crate)` for the three. For the versions, a public enum of the two that can be negotiated and a wire type
-within, which makes `NotInProfile(Versions)` impossible for public policies. Enforced by: rustc's `unreachable_pub` does not
-see re-exports. The types do it once split.
-
 ## TLS-106 - `verify_certificates(bool)` is an internal switch behind a public name
 
 *From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
@@ -1458,21 +1335,3 @@ The public `dangerously_accept_invalid_certificates` calls it with `false`. The 
 name some twenty times, and a search for `dangerously_` does not find those. The two `dangerously_` methods are in
 `roots.rs`, and what they do in `tls/config.rs`, with the full warning on the private one. Move: both into `config.rs`, a private
 `built_in()` for the other direction, and the public name in the tests. Falls away with TLS-093. Enforced by: removing the method.
-
-## TLS-107 - Smaller findings at the surface of the TLS crate
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-- **38. `Error::UnsupportedSignatureScheme(u16)`** is a bare number, while `DisallowedSignature` and
-  `SignatureRequest` have `SignatureScheme`, so its message has `0x0804` and no name. Use the type. [4]
-- **39. The example in `tls/keylog.rs` is marked `ignore`** and so is compiled by nobody, and it recommends
-  `OpenOptions` with `WriterKeyLog` over the function next to it, which exists because that is unsafe: no
-  mode, links followed. It should be `no_run` and call `file_keylog`. A textlint for ` ```ignore ` in
-  the crate would find it (`x509/ocsp.rs` has one more). [9]
-- **40. `HandshakeSigner::is_local` decides nothing.** Its doc says "drivers that cannot wait for a signer rely on this
-  declaration". Its value reaches only `Identity::is_external`, and the one internal reader of that, `check_automatic`,
-  asks it only if there is no signer. No driver here relies on it, and a signer that says `true` and
-  then returns `Pending` is waited for like any other. Either a driver should use it or the doc should say that it is
-  information for the application. [10]
-- **41. The README says that the 1 MiB limit on traffic without data belongs to `tokio` and `futures-io`.** `TlsStream::receive` has it
-  for the blocking driver too (`hear`).

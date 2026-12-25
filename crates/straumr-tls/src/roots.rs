@@ -210,7 +210,7 @@ impl RootCertStore {
         self.add_native_roots_reporting().into_result()
     }
 
-    /// Load the installed roots the way OpenSSL and Go find them on Linux,
+    /// Load installed roots from files and hash directories on Linux,
     /// the BSDs and macOS:
     ///
     /// 1. the file named by `SSL_CERT_FILE`, or else the first bundle file
@@ -561,7 +561,7 @@ mod native {
 
     pub(super) struct Sources {
         pub files: Vec<PathBuf>,
-        /// Read only the first that exists.
+        /// Read only the first that can be read.
         pub first_file_only: bool,
         pub dirs: Vec<PathBuf>,
         pub explicit_dirs: bool,
@@ -1403,15 +1403,11 @@ mod tests {
 
     #[cfg(all(feature = "native-roots", target_os = "linux"))]
     #[test]
+    #[ignore = "reads the trusted roots of the host"]
     fn native_bundle() {
         let mut store = super::RootCertStore::new();
-        match store.add_native_roots() {
-            Ok(loaded) => {
-                std::eprintln!("loaded {loaded} native certificates");
-                assert!(loaded > 0);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => panic!("{e}"),
-        }
+        let loaded = store.add_native_roots().unwrap();
+        std::eprintln!("loaded {loaded} native certificates");
+        assert!(loaded > 0);
     }
 }

@@ -61,8 +61,10 @@ pub trait HandshakeSigner: Send + Sync {
 
     /// Whether the key is in this process and signs without waiting for a
     /// device. Return `true` only if the first [`SignOp::resume`] always
-    /// completes or fails. Drivers that cannot wait for a signer rely on
-    /// this declaration. An unknown signer is treated as external.
+    /// completes or fails. No driver here relies on it: each of them waits for any
+    /// signer. An application that cannot wait can ask
+    /// [`Identity::is_external`](super::Identity::is_external), which goes by this
+    /// declaration. An unknown signer is treated as external.
     fn is_local(&self) -> bool {
         false
     }
@@ -116,8 +118,9 @@ pub trait SignOp: Send {
 
     /// An opaque readiness token to wait on while the last
     /// [`resume`](Self::resume) returned [`Pending`](SignProgress::Pending).
-    /// `None` means "no waitable I/O - just call `resume` again"; in-process
-    /// keys return `None` and complete on the first `resume`.
+    /// After `Pending` with no handle, whoever drives the handshake asks again after a
+    /// pause of [`SignerPause`](crate::SignerPause). In-process keys return `None` and
+    /// complete on the first `resume`.
     fn readiness(&self) -> Option<Readiness> {
         None
     }
@@ -213,7 +216,8 @@ pub enum SignProgress {
 ///   traits: `Readiness` implements [`AsFd`][std::os::fd::AsFd] and
 ///   [`AsRawFd`][std::os::fd::AsRawFd] (unix), so it drops straight into
 ///   `tokio::io::unix::AsyncFd::new(readiness)` or `mio::unix::SourceFd`. The
-///   reactor then signals readability and the caller re-enters
+///   reactor should watch normal and priority input (see `Readiness::poll_fd`).
+///   On either event, error or hangup the caller re-enters
 ///   [`Connection::drive`](super::Connection::drive).
 ///
 /// Clones share ownership of the descriptor. A reactor can retain a token
@@ -226,6 +230,14 @@ pub struct Readiness {
 }
 
 impl Readiness {
+    /// Poll for normal and priority input. Resume on either, error or hangup.
+    #[cfg(unix)]
+    pub fn poll_fd(&self) -> rustix::event::PollFd<'_> {
+        use rustix::event::{PollFd, PollFlags};
+
+        PollFd::new(self, PollFlags::IN | PollFlags::PRI)
+    }
+
     /// Takes ownership of a device descriptor. A signer that needs its own
     /// handle can duplicate it once when starting the operation.
     #[cfg(unix)]
@@ -240,30 +252,30 @@ impl Readiness {
     /// their reactor via the [`AsFd`](std::os::fd::AsFd) /
     /// [`AsRawFd`](std::os::fd::AsRawFd) impls instead.
     ///
-    /// On non-Unix platforms it is a no-op (device keys there report no
-    /// readiness).
+    /// On systems other than Unix it returns at once, as if the device were ready:
+    /// there is no descriptor to wait on there.
     pub fn wait(&self) -> std::io::Result<()> {
         self.wait_timeout(Duration::MAX).map(drop)
     }
 
     /// [`wait`](Self::wait) no longer than `limit`, which `Duration::MAX` turns
     /// off. Any other limit is finite and bounds the whole call, `EINTR`
-    /// retries included, though the system waits in whole milliseconds,
-    /// rounded up, and may return a little late. Whether the descriptor became ready, which is asked
-    /// at least once, also with a zero limit.
+    /// retries included, though the system may return a little late. Whether the
+    /// descriptor became ready, which is asked at least once, also with a zero limit.
+    ///
+    /// Systems other than Unix answer that it is ready at once, whatever the limit.
     pub fn wait_timeout(&self, limit: Duration) -> std::io::Result<bool> {
         #[cfg(unix)]
         {
             poll_until_ready(limit, std::time::Instant::now, |timeout| {
-                use rustix::event::{PollFd, PollFlags, poll};
+                use rustix::event::poll;
 
                 // SignOp interprets readability, errors and hangups on resume().
-                let mut fds = [PollFd::new(self, PollFlags::IN | PollFlags::PRI)];
-                let duration = u64::try_from(timeout).ok().map(Duration::from_millis);
-                let timespec = duration
+                let mut fds = [self.poll_fd()];
+                let timespec = timeout
                     .map(rustix::event::Timespec::try_from)
                     .transpose()
-                    .expect("a poll timeout fits in a timespec");
+                    .expect("a wait of a day at most fits in a timespec");
                 Ok(poll(&mut fds, timespec.as_ref())? > 0)
             })
         }
@@ -275,24 +287,20 @@ impl Readiness {
     }
 }
 
-/// Asks `poll`, which takes a `poll(2)` timeout and says whether the
+/// Asks `poll`, which waits no longer than it is told and says whether the
 /// descriptor is ready, until it is or `limit` has passed on `clock`. A
-/// distant deadline takes several polls.
+/// distant deadline takes several polls, and `None` is no limit.
 #[cfg(unix)]
 fn poll_until_ready(
     limit: Duration,
     mut clock: impl FnMut() -> std::time::Instant,
-    mut poll: impl FnMut(core::ffi::c_int) -> std::io::Result<bool>,
+    mut poll: impl FnMut(Option<Duration>) -> std::io::Result<bool>,
 ) -> std::io::Result<bool> {
     let mut now = clock();
     let deadline = straumr_time::Deadline::after(now, limit);
     loop {
-        let timeout = deadline.wake(now).map_or(-1, |wake| {
-            // Rounded up, so that less than a millisecond still waits.
-            let left = wake.saturating_duration_since(now).as_nanos();
-            core::ffi::c_int::try_from(left.div_ceil(1_000_000)).unwrap_or(core::ffi::c_int::MAX)
-        });
-        match poll(timeout) {
+        let wake = deadline.wake(now);
+        match poll(wake.map(|wake| wake.saturating_duration_since(now))) {
             Ok(false) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             result => return result,
@@ -410,7 +418,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::time::Instant;
 
-    const DAY_MS: i32 = 24 * 60 * 60 * 1000;
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
     /// What one scripted poll does after the given time.
     enum Then {
@@ -421,7 +429,7 @@ mod tests {
 
     /// Runs the wait against scripted polls. Returns its answer and the
     /// timeouts it polled with. Every poll in the script must be used.
-    fn scripted(limit: Duration, script: Vec<(Duration, Then)>) -> (bool, Vec<i32>) {
+    fn scripted(limit: Duration, script: Vec<(Duration, Then)>) -> (bool, Vec<Option<Duration>>) {
         let start = Instant::now();
         let elapsed = Cell::new(Duration::ZERO);
         let mut timeouts = Vec::new();
@@ -447,13 +455,12 @@ mod tests {
 
     #[test]
     fn a_limit_that_is_off_waits_until_ready() {
-        let day = Duration::from_secs(24 * 60 * 60);
         assert_eq!(
             scripted(
                 Duration::MAX,
-                alloc::vec![(day * 400, Then::Interrupted), (day, Then::Ready)]
+                alloc::vec![(DAY * 400, Then::Interrupted), (DAY, Then::Ready)]
             ),
-            (true, alloc::vec![-1, -1])
+            (true, alloc::vec![None, None])
         );
         let (device, mut peer) = UnixStream::pair().unwrap();
         peer.write_all(b"x").unwrap();
@@ -462,25 +469,27 @@ mod tests {
         readiness.wait().unwrap();
     }
 
-    /// `poll` takes at most `i32::MAX` milliseconds, under 25 days. A longer
-    /// limit used to end with the first poll.
+    /// Old Linux kernels refuse a wait past 24 days. A longer limit used to end
+    /// with the first poll.
     #[test]
     fn a_limit_beyond_one_poll_is_waited_out_in_steps() {
-        let day = Duration::from_secs(24 * 60 * 60);
-        let polls = (0..30).map(|_| (day, Then::Idle)).collect();
-        assert_eq!(scripted(day * 30, polls), (false, alloc::vec![DAY_MS; 30]));
+        let polls = (0..30).map(|_| (DAY, Then::Idle)).collect();
+        assert_eq!(
+            scripted(DAY * 30, polls),
+            (false, alloc::vec![Some(DAY); 30])
+        );
         // The longest finite limit is no different, and does not overflow.
         assert_eq!(
             scripted(
                 Duration::MAX - Duration::from_nanos(1),
-                alloc::vec![(day, Then::Idle), (day, Then::Ready)]
+                alloc::vec![(DAY, Then::Idle), (DAY, Then::Ready)]
             ),
-            (true, alloc::vec![DAY_MS; 2])
+            (true, alloc::vec![Some(DAY); 2])
         );
     }
 
     #[test]
-    fn interruptions_and_roundings_stay_within_the_limit() {
+    fn interruptions_and_fractions_stay_within_the_limit() {
         let ms = Duration::from_millis(1);
         // Only the time left is waited for, and an interruption does not
         // outlive the limit.
@@ -489,17 +498,18 @@ mod tests {
                 ms * 10,
                 alloc::vec![(ms * 4, Then::Interrupted), (ms * 6, Then::Interrupted)]
             ),
-            (false, alloc::vec![10, 6])
+            (false, alloc::vec![Some(ms * 10), Some(ms * 6)])
         );
-        // Less than a millisecond is not a spin with a timeout of zero.
+        // Less than a millisecond is waited for as it is, and is no spin with a timeout
+        // of zero.
         let ns = Duration::from_nanos(1);
         assert_eq!(
             scripted(ns, alloc::vec![(ms, Then::Idle)]),
-            (false, alloc::vec![1])
+            (false, alloc::vec![Some(ns)])
         );
         assert_eq!(
             scripted(ms + ns, alloc::vec![(ms * 2, Then::Idle)]),
-            (false, alloc::vec![2])
+            (false, alloc::vec![Some(ms + ns)])
         );
     }
 
@@ -512,7 +522,7 @@ mod tests {
         assert!(readiness.wait_timeout(Duration::ZERO).unwrap());
         assert_eq!(
             scripted(Duration::ZERO, alloc::vec![(Duration::ZERO, Then::Idle)]),
-            (false, alloc::vec![0])
+            (false, alloc::vec![Some(Duration::ZERO)])
         );
     }
 

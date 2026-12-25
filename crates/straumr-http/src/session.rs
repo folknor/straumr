@@ -1935,7 +1935,7 @@ pub(super) fn spawn(
     home: &Home,
     clock: Arc<dyn Clock>,
 ) -> Result<(Entry, Reservation)> {
-    let single = if transport.forward.is_some() {
+    let single = if matches!(transport.route, TransportRoute::Forward(_)) {
         Some(Retirement::ForwardProxy)
     } else if cfg.idle_pool.is_none() {
         Some(Retirement::ReuseDisabled)
@@ -1947,19 +1947,16 @@ pub(super) fn spawn(
         tls_peer: transport.tls_peer,
         handshake: transport.origin_handshake,
     };
-    match transport.protocol {
-        Protocol::Http1 => {
-            let wire = http1::H1Engine::new(&cfg, transport.forward);
-            launch(slot, wire, laid, cfg, home, clock, single)
-        }
-        Protocol::Http2 if transport.forward.is_some() => {
-            Err(Error::invalid(InvalidRequest::Route))
-        }
-        Protocol::Http2 => {
+    let forward = match transport.route {
+        TransportRoute::Origin(Protocol::Http2) => {
             let wire = http2::H2Engine::new(&cfg, clock.now());
-            launch(slot, wire, laid, cfg, home, clock, single)
+            return launch(slot, wire, laid, cfg, home, clock, single);
         }
-    }
+        TransportRoute::Origin(Protocol::Http1) => None,
+        TransportRoute::Forward(proxy) => Some(proxy),
+    };
+    let wire = http1::H1Engine::new(&cfg, forward);
+    launch(slot, wire, laid, cfg, home, clock, single)
 }
 
 /// The stream of a new connection and what its connector said of it.
@@ -1983,8 +1980,14 @@ fn launch<E: Engine>(
     let mut session = Session::new(wire, cfg, entry.capacity());
     session.tls_peer = laid.tls_peer;
     session.handshake = laid.handshake;
+    #[cfg(feature = "blocking")]
+    let id = slot.id();
     let work = Pump::new(line, session, laid.io, slot);
-    home.spawn(pump(work, clock))?;
+    home.spawn(
+        #[cfg(feature = "blocking")]
+        id,
+        pump(work, clock),
+    )?;
     Ok((entry, reservation))
 }
 

@@ -243,13 +243,13 @@ impl ClientConnection {
         self.negotiated_group
     }
 
-    /// `true` once a HelloRetryRequest has been processed (RFC 8446 §4.1.4).
     pub(crate) fn retry_request(&self) -> Option<crate::tls::RetryRequest> {
         use crate::tls::{NamedGroup, RetryRequest};
         let group = self.hrr?.group.and_then(NamedGroup::from_wire);
         Some(group.map_or(RetryRequest::Cookie, RetryRequest::Group))
     }
 
+    /// `true` once a HelloRetryRequest has been processed (RFC 8446 §4.1.4).
     pub fn hello_retry_request_seen(&self) -> bool {
         self.hrr.is_some()
     }
@@ -375,7 +375,7 @@ impl ClientConnection {
     ) -> Result<Self, Error> {
         let exchange = ClientExchange::new(groups, share_groups, rng)?;
         // Whether this ClientHello also offers TLS 1.2 (set by the
-        // version-spanning client front-end via `ClientConfig::offer_tls12`).
+        // version-spanning client front-end via `config.plan.versions`).
         // Captured before `config` is moved into the struct below.
         let offer_tls12 = config.plan.versions != Versions::Tls13;
         let mut random: Random = [0u8; 32];
@@ -1638,7 +1638,7 @@ mod tests {
         assert!(matches!(err, Error::IllegalParameter));
     }
 
-    /// TLS-CORE-7(b) - RFC 8446 §4.3.1: EncryptedExtensions is exactly one
+    /// RFC 8446 §4.3.1: EncryptedExtensions is exactly one
     /// extensions vector; bytes after it are a malformed message.
     #[test]
     fn client_rejects_trailing_bytes_after_ee_extensions() {

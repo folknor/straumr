@@ -108,7 +108,8 @@ impl ServerHandshake {
     ///
     /// [`RequestRefusal::HeadTooLarge`] if the reconstructed head or retained text exceeds its budget,
     /// [`RequestRefusal::NotGet`], [`MalformedHead`](RequestRefusal::MalformedHead)
-    /// (bad target or field syntax), [`InvalidHost`](RequestRefusal::InvalidHost),
+    /// (unsupported target form), [`HttpHead`](RequestRefusal::HttpHead) for HTTP syntax,
+    /// [`InvalidHost`](RequestRefusal::InvalidHost),
     /// [`MissingUpgrade`](RequestRefusal::MissingUpgrade),
     /// [`MissingConnectionUpgrade`](RequestRefusal::MissingConnectionUpgrade),
     /// [`UnsupportedVersion`](RequestRefusal::UnsupportedVersion),
@@ -317,7 +318,7 @@ impl ServerHandshake {
     ///
     /// # Errors
     ///
-    /// [`RequestRefusal::MalformedHead`], [`HeadTooLarge`](RequestRefusal::HeadTooLarge),
+    /// [`RequestRefusal::HttpHead`], [`HeadTooLarge`](RequestRefusal::HeadTooLarge),
     /// and everything [`from_request`](Self::from_request) reports.
     ///
     /// # Examples
@@ -547,7 +548,9 @@ mod tests {
         );
         assert_eq!(
             ServerHandshake::from_request(&crate::Method::GET, "/a b", ok),
-            Err(RequestRefusal::MalformedHead)
+            Err(RequestRefusal::HttpHead(
+                straumr_http_core::PeerError::InvalidTarget
+            ))
         );
         let expect = [
             RequestRefusal::InvalidHost,
@@ -642,7 +645,9 @@ mod tests {
         );
         assert_eq!(
             with("Sec-WebSocket-Protocol", b"chat\x00"),
-            Err(RequestRefusal::MalformedHead)
+            Err(RequestRefusal::HttpHead(
+                straumr_http_core::PeerError::InvalidHeaderValue
+            ))
         );
         // `upgrade` inside quotes or a comment is not the token.
         let mut h = without(2);
@@ -698,7 +703,9 @@ mod tests {
         }
         assert_eq!(
             ServerHandshake::from_request(&crate::Method::GET, "/a#b", rfc_headers()),
-            Err(RequestRefusal::MalformedHead)
+            Err(RequestRefusal::HttpHead(
+                straumr_http_core::PeerError::InvalidTarget
+            ))
         );
     }
 }

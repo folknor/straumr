@@ -702,7 +702,7 @@ mod tests {
     use crate::tls::refusal::expect::*;
     use crate::x509::oid;
     use crate::x509::{Certificate, DistinguishedName, Time};
-    /// MEDIUM: an excluded dNSName subtree must not be escapable with a
+    /// An excluded dNSName subtree must not be escapable with a
     /// wildcard SAN. The classic delegation shape - `permitted = example.com`,
     /// `excluded = secure.example.com` - was defeated by a leaf carrying
     /// `SAN = *.example.com`: literal subtree comparison treats `*` as an

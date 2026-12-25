@@ -2,7 +2,10 @@
 
 The all-feature gate on Unix requires OpenSSL 3.6 or later, curl, Node.js,
 gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. OpenSSL 3.6 is
-the first whose `s_server` staples for a whole chain (`-status_all`). The OpenSSH
+the first whose `s_server` staples for a whole chain (`-status_all`). Node.js has to
+be 22.15 or later: `crates/straumr-ws/tests/node.rs` runs its built-in `WebSocket`, which
+is on by default since 22.0, and the HTTP tests its zstd. The CI workflows use the Node.js
+of the runner image and print its version with those of the other peers. The OpenSSH
 tests also use the usual Unix utilities. The test support crate checks the peer
 paths in the full sweep. Its resolver searches PATH and the customary OpenSSH
 server directories. The SFTP tests need an ssh of 8.7 or later: older ones do not
@@ -10,6 +13,12 @@ mark their messages with a process ID, so no login failure has a category. Tests
 that support standalone skips print a missing-peer message. Required peers fail
 with the program name. The proxy tests need `::1` as well as `127.0.0.1` on the
 loopback interface, and on Linux a TLS test needs `127.0.0.2`.
+
+Where trust comes from files, no test of the gate needs installed roots: those that take
+some `SystemTrust` get one whose installed root is checked in, from
+`crates/straumr-tls/tests/support/trust.rs`. On Windows and macOS they ask the system.
+`brokkr test -p straumr-tls native_bundle` loads the roots of a Linux host. The gate
+leaves it out.
 
 Tests create private scratch directories under the OS temporary directory and
 remove them on scope exit, including during unwinding. Set the platform's
@@ -53,4 +62,8 @@ Python 3 harness under the global lock.
 `CASES` is the `autobahntestsuite/autobahntestsuite/case` directory from the
 [upstream checkout](https://github.com/crossbario/autobahn-testsuite).
 The harness pins revision `9afe7cf359e27cc6bdadc2a3d6926439b215abc9` and
-uses ephemeral loopback ports. The Node script is a separate undici smoke test.
+uses ephemeral loopback ports.
+
+The gate also runs a client that is not ours: `crates/straumr-ws/tests/node.rs` starts
+Node.js, whose `WebSocket` sends messages of several sizes to an echo server on the
+blocking and on the Tokio driver, and closes.

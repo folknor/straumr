@@ -36,10 +36,23 @@ const PER_ADDRESS: usize = 10_000;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Err("connections requires Linux process counters in /proc".into());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("client") => client(args[1].parse()?, args[2].parse()?).await,
-        count => server(count.unwrap_or("10000").parse()?).await,
+    let (address, count) = match args.as_slice() {
+        [] => (None, PER_ADDRESS),
+        [count] => (None, count.parse()?),
+        [role, address, count] if role == "client" => (Some(address.parse()?), count.parse()?),
+        _ => return Err("usage: connections [COUNT]".into()),
+    };
+    let max = PER_ADDRESS * usize::from(u8::MAX);
+    if !(1..=max).contains(&count) {
+        return Err(format!("expected between 1 and {max} connections").into());
+    }
+    match address {
+        Some(address) => client(address, count).await,
+        None => server(count).await,
     }
 }
 
@@ -51,7 +64,7 @@ fn resident() -> Result<usize> {
     Ok(value.ok_or("no VmRSS")?.parse()?)
 }
 
-/// CPU time of this process in clock ticks (10 ms).
+/// CPU time of this process in clock ticks (the duration depends on the host).
 fn cpu() -> Result<u64> {
     let stat = fs::read_to_string("/proc/self/stat")?;
     let fields: Vec<&str> = stat
@@ -104,7 +117,16 @@ async fn server(count: usize) -> Result<()> {
     let before = resident()?;
     let start = Instant::now();
     for _ in 0..count {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = loop {
+            match tokio::time::timeout(Duration::from_secs(1), listener.accept()).await {
+                Ok(result) => break result?,
+                Err(_) => {
+                    if let Some(status) = child.try_wait()? {
+                        return Err(format!("client exited during setup with {status}").into());
+                    }
+                }
+            }
+        };
         drop(tokio::spawn(serve(
             stream,
             Arc::clone(&policy),
@@ -113,6 +135,9 @@ async fn server(count: usize) -> Result<()> {
         )));
     }
     while open.load(Ordering::SeqCst) < count {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("client exited during setup with {status}").into());
+        }
         sleep(Duration::from_millis(10)).await;
     }
     println!("{count} connections open after {:?}", start.elapsed());
@@ -120,17 +145,20 @@ async fn server(count: usize) -> Result<()> {
     let idle = resident()?;
     println!(
         "resident: {} KiB more than empty, {} bytes per connection",
-        idle - before,
-        (idle - before) * 1024 / count
+        idle.saturating_sub(before),
+        idle.saturating_sub(before) * 1024 / count
     );
     let ticks = cpu()?;
     sleep(Duration::from_secs(10)).await;
-    println!("CPU over 10 idle seconds: {} ms", (cpu()? - ticks) * 10);
+    println!(
+        "CPU over 10 idle seconds: {} ticks",
+        cpu()?.saturating_sub(ticks)
+    );
     let ticks = cpu()?;
     sleep(Duration::from_secs(30)).await;
     println!(
-        "CPU over 30 s with one keepalive Ping to each: {} ms",
-        (cpu()? - ticks) * 10
+        "CPU over 30 s with one keepalive Ping to each: {} ticks",
+        cpu()?.saturating_sub(ticks)
     );
     let update = PreparedMessage::text(&format!(
         r#"{{"type":"entity","pad":"{}"}}"#,
@@ -142,11 +170,13 @@ async fn server(count: usize) -> Result<()> {
     }
     println!(
         "resident after five broadcasts: {} bytes per connection",
-        (resident()? - before) * 1024 / count
+        resident()?.saturating_sub(before) * 1024 / count
     );
     drop(send);
     let status = child.wait()?;
-    println!("client: {status}");
+    if !status.success() {
+        return Err(format!("client exited with {status}").into());
+    }
     Ok(())
 }
 
@@ -155,7 +185,7 @@ async fn client(addr: SocketAddr, count: usize) -> Result<()> {
     let mut tasks = Vec::with_capacity(count);
     for i in 0..count {
         let socket = TcpSocket::new_v4()?;
-        let source = Ipv4Addr::new(127, 0, 0, 1 + u8::try_from(i / PER_ADDRESS)?);
+        let source = Ipv4Addr::new(127, 0, 0, u8::try_from(1 + i / PER_ADDRESS)?);
         socket.bind(SocketAddr::from((source, 0)))?;
         let stream = socket.connect(addr).await?;
         #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
@@ -174,7 +204,11 @@ async fn client(addr: SocketAddr, count: usize) -> Result<()> {
     // The echoes, then each broadcast: from the first arrival to the last.
     let mut target = count;
     let mut first = None;
+    let mut deadline = Instant::now() + Duration::from_secs(90);
     loop {
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {target} messages").into());
+        }
         let now = received.load(Ordering::SeqCst);
         if now >= target {
             if target > count {
@@ -182,6 +216,7 @@ async fn client(addr: SocketAddr, count: usize) -> Result<()> {
                 println!("client: broadcast received by {count} in {took:?}");
             }
             target += count;
+            deadline = Instant::now() + Duration::from_secs(90);
             first = None;
             if target > 6 * count {
                 return Ok(());

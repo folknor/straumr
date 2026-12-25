@@ -75,19 +75,7 @@ fn observed(tls: TlsConnector) -> (TlsConnector, Seen) {
 }
 
 fn accept(listener: &TcpListener) -> Peer {
-    let deadline = Instant::now() + GUARD;
-    let socket = loop {
-        match listener.accept() {
-            Ok((socket, _)) => break socket,
-            Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(error) => panic!("accept failed: {error}"),
-        }
-    };
-    Peer::new(socket, GUARD)
+    Peer::accept_within(listener, GUARD)
 }
 
 fn secure(socket: Peer, config: &ServerConfig) -> io::Result<TlsStream<Peer>> {
@@ -98,7 +86,6 @@ fn peer(
     serve: impl FnOnce(&TcpListener, &ServerConfig) + Send + 'static,
 ) -> (String, RootCertStore, Vec<u8>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
     let url = format!(
         "https://localhost:{}",
         listener.local_addr().unwrap().port()
@@ -166,7 +153,6 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
         }
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
     let local = Local(listener.local_addr().unwrap());
     let validity = Validity::new(
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -1393,6 +1379,13 @@ fn ureq_projects_errors_and_trust() {
 }
 
 #[cfg(all(feature = "system-trust", target_os = "linux"))]
+mod trust {
+    use straumr_tls::SystemTrust;
+
+    include!("support/trust.rs");
+}
+
+#[cfg(all(feature = "system-trust", target_os = "linux"))]
 #[test]
 fn ureq_projects_linux_roots_with_extra() {
     use straumr_tls::SystemTrust;
@@ -1401,7 +1394,7 @@ fn ureq_projects_linux_roots_with_extra() {
         TlsConnector::new(&config.build().unwrap()).unwrap()
     };
     let (url, _, _, task) = peer(reject_peer);
-    let system = SystemTrust::new().unwrap();
+    let system = trust::test_trust([]);
     let error = agent(config().build(), trusted(&system))
         .get(url)
         .call()
@@ -1414,7 +1407,7 @@ fn ureq_projects_linux_roots_with_extra() {
     task.join().unwrap();
 
     let (url, _, der, task) = peer(ok_peer);
-    let system = SystemTrust::with_extra_roots([der]).unwrap();
+    let system = trust::test_trust([der]);
     let mut response = agent(config().build(), trusted(&system))
         .get(url)
         .call()

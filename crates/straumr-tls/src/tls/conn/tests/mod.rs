@@ -269,7 +269,7 @@ fn patch_signature(flight: &mut [u8], msg_type: u8, scheme: u16, tamper_sig: boo
     false
 }
 
-// ----- RFC 7627 Extended Master Secret (HIGH #6) -----
+// ----- RFC 7627 Extended Master Secret -----
 
 /// Drives a fresh loopback handshake (with the server unmodified) and
 /// returns the connected client/server pair. Panics on any handshake

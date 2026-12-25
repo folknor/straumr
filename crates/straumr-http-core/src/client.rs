@@ -151,10 +151,7 @@ impl std::fmt::Debug for ClientEvent<'_> {
             Self::Response(head) => f.debug_tuple("Response").field(head).finish(),
             Self::Informational(head) => f.debug_tuple("Informational").field(head).finish(),
             Self::Continue => f.write_str("Continue"),
-            Self::Body(bytes) => f
-                .debug_tuple("Body")
-                .field(&format_args!("{} bytes", bytes.len()))
-                .finish(),
+            Self::Body(bytes) => f.debug_tuple("Body").field(&crate::Hidden(bytes)).finish(),
             Self::Trailers(fields) => f.debug_tuple("Trailers").field(fields).finish(),
             Self::ResponseEnd => f.write_str("ResponseEnd"),
             Self::NeedInput => f.write_str("NeedInput"),

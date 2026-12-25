@@ -316,7 +316,7 @@ fn send_after_own_close_notify_is_refused() {
     assert!(server.write_tls().is_empty());
 }
 
-/// TLS-CORE-3 - a received fatal alert returned `AlertReceived` from the
+/// A received fatal alert returned `AlertReceived` from the
 /// TLS 1.2 engines without parking them in `Closed`, so they kept
 /// processing records and reporting `is_handshaking()`. The 1.3 core
 /// closes; the 1.2 client must too.
@@ -365,7 +365,7 @@ fn tls12_client_closes_on_fatal_alert() {
     assert!(client.process_new_packets().is_err());
 }
 
-/// TLS-CORE-3 - server-side twin of `tls12_client_closes_on_fatal_alert`.
+/// Server-side twin of `tls12_client_closes_on_fatal_alert`.
 #[test]
 fn tls12_server_closes_on_fatal_alert() {
     use crate::tls::codec::write_record;

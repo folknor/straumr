@@ -19,15 +19,19 @@ jobs:
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
+        timeout-minutes: 6
         id: rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       # --keep-going reports every crate that fails, not just the first.
       - name: Check with all features
+        timeout-minutes: 10
         run: cargo check --locked --workspace --all-targets --all-features --keep-going
       - name: Check with default features
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         run: cargo check --locked --workspace --all-targets --keep-going
 
@@ -35,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     # More than the limits of the steps together. A job that reaches its own
     # limit is cancelled, and the steps that report on the tests are skipped.
-    timeout-minutes: 120
+    timeout-minutes: 150
     defaults:
       run:
         # With pipefail, which the default shell does not have.
@@ -95,6 +99,7 @@ jobs:
             test -x /usr/sbin/sshd
             test -x /usr/lib/openssh/sftp-server
             openssl version
+            node --version
             curl --version
             python3 -c 'import socket; socket.create_server(("127.0.0.2", 0)); socket.create_server(("::1", 0), family=socket.AF_INET6)'
           } 2>&1 | tee linux-logs/peers.txt

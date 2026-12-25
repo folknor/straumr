@@ -140,6 +140,9 @@ pub trait Stream {
 }
 
 /// Settings for the collect-then-call server.
+///
+/// With the defaults, 256 connections can each collect 1 MiB at once,
+/// for 256 MiB of body data alone, in addition to one thread per connection.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub transport: crate::TransportConfig,

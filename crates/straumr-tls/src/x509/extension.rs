@@ -431,7 +431,7 @@ fn encode_subtrees(names: &[GeneralName]) -> Vec<u8> {
 /// `certificatePolicies` (RFC 5280 §4.2.1.4). Non-critical.
 ///
 /// Each entry encodes only its `policyIdentifier` OID; policy qualifiers are
-/// not emitted in v1.
+/// not emitted.
 pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Extension {
     let mut body = Vec::new();
     for o in policy_oids {
