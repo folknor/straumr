@@ -286,12 +286,14 @@ mod drive {
         let few = run(10, 2);
         let many = run(40, 2);
         let allocations = (many.allocations - few.allocations) / 30;
+        // What a request and its streamed reply cost whatever the chunks, the box
+        // of the stream that keeps every other reply small included.
         // On Apple's systems the standard library also allocates every mutex
         // when it is first locked, which no change here can help.
         let most = if cfg!(target_vendor = "apple") {
             48
         } else {
-            32
+            33
         };
         assert!(
             allocations < most,

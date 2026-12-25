@@ -1771,7 +1771,10 @@ mod tests {
             let mut req = Request::new(head(), Vec::new());
             req.set_threads(ours.clone());
             let reply = block_on(app.call(req));
-            let runs = reply.offload.as_ref().unwrap().threads.clone();
+            let crate::web::ReplyBody::Stream(body) = &reply.body else {
+                panic!("no stream");
+            };
+            let runs = body.offload.as_ref().unwrap().threads.clone();
             let started = |threads: &Threads| threads.0.ids.load(Ordering::Relaxed);
             assert_eq!(started(&ours), u64::from(chosen.is_none()));
             let expected = chosen.as_ref().unwrap_or(&ours);

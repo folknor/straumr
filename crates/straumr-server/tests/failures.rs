@@ -27,11 +27,7 @@ use straumr_server::{
     BodyError, BodyLimit, Cancelled, ConnectionError, EventSink, FailureCause, FinalStatus, Format,
     ListenerEvent, Method, OwnedRequestHead, Phase, Response, UploadLimit,
     blocking::{self, Decision, Stream},
-    web::{
-        self, App, BodyFilter, Config, ContextInfo, Reply, Request,
-        multipart::{Limits, Multipart},
-        runtime,
-    },
+    web::{self, App, BodyFilter, Config, ContextInfo, Reply, Request, multipart::Limits, runtime},
 };
 use straumr_test_support::Peer;
 
@@ -143,22 +139,32 @@ fn formats(seen: mpsc::Sender<Seen>) -> App {
     });
     type Fields = HashMap<String, String>;
     app.route(Method::GET, "/ok", BodyLimit(0), |_| async { ok() });
-    app.route(Method::POST, "/json", BodyLimit(1 << 20), |req| async {
-        let fields: Fields = req.body.json(BodyLimit(CAP)).await?;
-        Ok::<_, BodyError>(ok().body(fields.len().to_string().into_bytes()))
-    });
-    app.blocking_route(Method::POST, "/sync-json", BodyLimit(1 << 20), |req| {
-        let fields: Fields = req.body.blocking().json(BodyLimit(CAP))?;
+    app.route(
+        Method::POST,
+        "/json",
+        BodyLimit(1 << 20),
+        |mut req| async move {
+            let fields: Fields = req.json(BodyLimit(CAP)).await?;
+            Ok::<_, BodyError>(ok().body(fields.len().to_string().into_bytes()))
+        },
+    );
+    app.blocking_route(Method::POST, "/sync-json", BodyLimit(1 << 20), |mut req| {
+        let fields: Fields = req.json_blocking(BodyLimit(CAP))?;
         io::Result::Ok(ok().body(fields.len().to_string().into_bytes()))
     });
     // Any bytes are a form of some kind, so this one asks for more.
     type Numbers = HashMap<String, u32>;
-    app.route(Method::POST, "/form", BodyLimit(1 << 20), |req| async {
-        let fields: Numbers = req.body.form(BodyLimit(CAP)).await?;
-        io::Result::Ok(ok().body(fields.len().to_string().into_bytes()))
-    });
-    app.blocking_route(Method::POST, "/sync-form", BodyLimit(1 << 20), |req| {
-        let fields: Numbers = req.body.blocking().form(BodyLimit(CAP))?;
+    app.route(
+        Method::POST,
+        "/form",
+        BodyLimit(1 << 20),
+        |mut req| async move {
+            let fields: Numbers = req.form(BodyLimit(CAP)).await?;
+            io::Result::Ok(ok().body(fields.len().to_string().into_bytes()))
+        },
+    );
+    app.blocking_route(Method::POST, "/sync-form", BodyLimit(1 << 20), |mut req| {
+        let fields: Numbers = req.form_blocking(BodyLimit(CAP))?;
         Ok::<_, BodyError>(ok().body(fields.len().to_string().into_bytes()))
     });
     let limits = Limits {
@@ -169,8 +175,8 @@ fn formats(seen: mpsc::Sender<Seen>) -> App {
         Method::POST,
         "/multipart",
         BodyLimit(1 << 20),
-        move |req| async move {
-            let mut form = Multipart::new(req, limits)?;
+        move |mut req| async move {
+            let mut form = req.multipart(limits)?;
             while form.next().await?.is_some() {}
             Ok::<_, BodyError>(ok())
         },
@@ -179,8 +185,8 @@ fn formats(seen: mpsc::Sender<Seen>) -> App {
         Method::POST,
         "/sync-multipart",
         BodyLimit(1 << 20),
-        move |req| {
-            let mut form = Multipart::new(req, limits)?;
+        move |mut req| {
+            let mut form = req.multipart(limits)?;
             while form.next_blocking()?.is_some() {}
             io::Result::Ok(ok())
         },
@@ -194,10 +200,11 @@ fn formats(seen: mpsc::Sender<Seen>) -> App {
 }
 
 fn post(path: &str, framing: &str, body: &str) -> Vec<u8> {
-    let kind = if path.ends_with("multipart") {
-        "Content-Type: multipart/form-data; boundary=b\r\n"
-    } else {
-        ""
+    let kind = match path.rsplit(['/', '-']).next().unwrap() {
+        "json" => "Content-Type: application/json\r\n",
+        "form" => "Content-Type: application/x-www-form-urlencoded\r\n",
+        "multipart" => "Content-Type: multipart/form-data; boundary=b\r\n",
+        _ => "",
     };
     format!("POST {path} HTTP/1.1\r\nHost: a\r\n{kind}{framing}\r\n\r\n{body}{GET}").into_bytes()
 }
@@ -312,6 +319,18 @@ fn a_body_gives_the_status_that_says_whose_fault_it_was() {
                 causes.len() == 2 && causes.iter().all(|c| malformed(c.1)),
                 "{at}"
             );
+
+            // Nothing of it was asked for, so a client that waits keeps it.
+            let expects = "Expect: 100-continue\r\nContent-Length: 9";
+            let other = String::from_utf8(post(path, expects, "")).unwrap();
+            let other = other.replace("Content-Type: ", "Content-Type: text/plain, ");
+            let (out, seen, causes, _) = run(other.into_bytes(), false);
+            assert_eq!(status(&out), 415, "{at}: {out}");
+            assert!(!out.contains("100 Continue"), "{at}: {out}");
+            let (seen, upload, error) = seen.unwrap();
+            assert_eq!((seen, error), (415, Some(ErrorKind::InvalidData)), "{at}");
+            assert!(upload.is_none(), "{at}");
+            assert_eq!(causes, [(Phase::Handler, FailureCause::Content)], "{at}");
 
             let head = post(path, "Content-Length: 9999", "");
             let (out, seen, causes, _) = run(head[..head.len() - GET.len()].to_vec(), true);

@@ -291,19 +291,133 @@ fn direct_router_oauth_json_form() {
         straumr_server::Method::GET,
         "/path",
         BodyLimit(12),
-        |r| async move {
+        |mut r| async move {
             assert_eq!(r.query::<Fields>().unwrap()["q"], "a+b");
-            let form = r.body.form::<Fields>(BodyLimit(12)).await.unwrap();
+            let form = r.form::<Fields>(BodyLimit(12)).await.unwrap();
             Reply::json(straumr_server::FinalStatus::OK, &form).unwrap()
         },
     );
-    let resp = block_on(app.call(Request::new(head(""), b"x=a+b".to_vec())));
+    let kind = "Content-Type: application/x-www-form-urlencoded\r\n";
+    let resp = block_on(app.call(Request::new(head(kind), b"x=a+b".to_vec())));
     assert_eq!(resp.response().body_bytes().unwrap(), br#"{"x":"a b"}"#);
-    let req = Request::new(head(""), br#"{"x":3}"#.to_vec());
-    assert_eq!(
-        block_on(req.body.json::<serde_json::Value>(BodyLimit(100))).unwrap()["x"],
-        3
+}
+/// What was not declared as such is left alone, and what was read is gone.
+#[cfg(all(feature = "json", feature = "form"))]
+#[test]
+fn a_body_is_read_as_what_the_head_says() {
+    use straumr_server::{BodyError, Format};
+    type Fields = std::collections::HashMap<String, String>;
+    const ALL: BodyLimit = BodyLimit(100);
+    let request = |kind: &str| {
+        let fields = format!("Content-Type: {kind}\r\n");
+        Request::new(head(&fields), br#"{"x":"3"}"#.to_vec())
+    };
+    let unsupported = |error: BodyError, format| {
+        assert_eq!(error.status(), 415);
+        assert!(std::error::Error::source(&error).is_none());
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("text"), "{shown}");
+        matches!(error, BodyError::UnsupportedType(of) if of == format)
+    };
+    for blocking in [false, true] {
+        let json = |req: &mut Request| {
+            if blocking {
+                req.json_blocking::<Fields>(ALL)
+            } else {
+                block_on(req.json::<Fields>(ALL))
+            }
+        };
+        let mut req = request("application/problem+json");
+        let error = if blocking {
+            req.form_blocking::<Fields>(ALL).unwrap_err()
+        } else {
+            block_on(req.form::<Fields>(ALL)).unwrap_err()
+        };
+        assert!(unsupported(error, Format::Form));
+        // The handler goes on to the other format.
+        assert_eq!(json(&mut req).unwrap()["x"], "3");
+        // It was the application that asked twice, and no empty document.
+        let again = json(&mut req).unwrap_err();
+        assert!(matches!(again, BodyError::Unavailable), "{again:?}");
+        assert!(block_on(req.body.collect(ALL)).is_err());
+
+        let mut req = request("text/plain");
+        assert!(unsupported(json(&mut req).unwrap_err(), Format::Json));
+        let body = req.body;
+        let fields = if blocking {
+            body.blocking().json_any_type::<Fields>(ALL)
+        } else {
+            block_on(body.json_any_type::<Fields>(ALL))
+        };
+        assert_eq!(fields.unwrap()["x"], "3");
+    }
+    // One that was given up half way leaves no rest to be taken for a whole one.
+    let mut req = request("application/json");
+    drop(req.json::<Fields>(ALL));
+    assert_eq!(block_on(req.json::<Fields>(ALL)).unwrap()["x"], "3");
+    let mut req = Request::new(req.head, Vec::new());
+    let mut app = App::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.route(
+        straumr_server::Method::GET,
+        "/path",
+        BodyLimit(9),
+        move |mut req| {
+            let tx = tx.clone();
+            async move {
+                use futures_lite::future::poll_once;
+                let first = poll_once(req.json::<u32>(BodyLimit(9))).await;
+                tx.send((first.is_none(), req.json::<u32>(BodyLimit(9)).await))
+                    .unwrap();
+                straumr_server::FinalStatus::OK
+            }
+        },
     );
+    let slow = "GET /path HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n123";
+    block_on(app.exchange(slow.as_bytes(), Config::default())).unwrap();
+    let (gave_up, second) = rx.recv().unwrap();
+    assert!(gave_up, "the body comes over a channel");
+    assert!(matches!(second, Err(BodyError::Unavailable)));
+    assert!(block_on(req.json::<u32>(ALL)).is_err());
+}
+/// `?` takes a bare status, and it is an answer and no error.
+#[test]
+fn a_bare_status_is_a_reply() {
+    use straumr_server::{FinalStatus, RefusalStatus};
+    let mut app = App::default();
+    app.route(
+        straumr_server::Method::GET,
+        "/:name",
+        BodyLimit(0),
+        |req| async move {
+            let name = req.param("name").unwrap();
+            let known = (name.as_str() == "path").then_some(FinalStatus::NO_CONTENT);
+            let status = known.ok_or(FinalStatus::NOT_FOUND)?;
+            Ok::<Reply, FinalStatus>(status.into())
+        },
+    );
+    app.blocking_route(
+        straumr_server::Method::POST,
+        "/refused",
+        BodyLimit(0),
+        |_| -> Result<Response, RefusalStatus> { Err(RefusalStatus::FORBIDDEN) },
+    );
+    let app = Arc::new(app);
+    for (line, status) in [
+        ("GET /path", 204),
+        ("GET /other", 404),
+        ("POST /refused", 403),
+    ] {
+        let out = wire(&app, &format!("{line} HTTP/1.1\r\nHost: a\r\n\r\n"));
+        assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
+    }
+    let reply = Reply::from(FinalStatus::NOT_FOUND);
+    assert!(reply.error().is_none());
+    assert_eq!(*reply.response(), Response::from(RefusalStatus::NOT_FOUND));
+    // Nobody is there to take the connection over.
+    let reply = Reply::from(FinalStatus::SWITCHING_PROTOCOLS);
+    assert_eq!(reply.response().status(), 500);
+    assert!(reply.error().is_some());
 }
 #[cfg(feature = "form")]
 #[test]
@@ -316,32 +430,220 @@ fn a_query_that_does_not_fit_is_not_quoted() {
     assert!(!format!("{error:?} {error}").contains("a+b"));
 }
 #[cfg(feature = "multipart")]
+fn form(data: &str, limits: multipart::Limits) -> multipart::Multipart {
+    let kind = "Content-Type: multipart/form-data; boundary=\"abc\"\r\n";
+    let mut req = Request::new(head(kind), data.as_bytes().to_vec());
+    req.multipart(limits).unwrap()
+}
+/// Small fields whole, a large one as it comes, and one that nobody wants.
+#[cfg(feature = "multipart")]
+#[test]
+fn a_part_is_read_whole_or_piece_by_piece_or_not_at_all() {
+    use straumr_server::{BodyError, Format};
+    const FILE: usize = 100_000;
+    let part = |name: &str, data: &str| {
+        format!("--abc\r\nContent-Disposition: form-data; name={name}\r\n\r\n{data}\r\n")
+    };
+    let wire = [
+        part("title", "bl\u{e5}b\u{e6}r"),
+        part("none", ""),
+        part("file", &"x".repeat(FILE)),
+        part("unwanted", &"y".repeat(FILE)),
+        part("half", &"z".repeat(FILE)),
+        part("last", "\r\n--ab"),
+    ]
+    .concat()
+        + "--abc--";
+    let limits = multipart::Limits::default();
+    let (mut fields, mut size) = (Vec::new(), 0);
+    let mut reader = form(&wire, limits);
+    block_on(async {
+        while let Some(mut part) = reader.next().await.unwrap() {
+            match part.name.as_str() {
+                "file" => {
+                    while let Some(data) = part.data().await.unwrap() {
+                        size += data.len();
+                    }
+                }
+                "unwanted" => {}
+                "half" => assert!(part.data().await.unwrap().is_some()),
+                _ => fields.push((part.name.clone(), part.text(BodyLimit(9)).await.unwrap())),
+            }
+        }
+    });
+    let expected = [
+        ("title", "bl\u{e5}b\u{e6}r"),
+        ("none", ""),
+        ("last", "\r\n--ab"),
+    ];
+    assert_eq!(fields, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    assert_eq!(size, FILE);
+
+    let mut reader = form(&wire, limits);
+    let title = reader.next_blocking().unwrap().unwrap();
+    assert_eq!(
+        title.text_blocking(BodyLimit(8)).unwrap(),
+        "bl\u{e5}b\u{e6}r"
+    );
+    let none = reader.next_blocking().unwrap().unwrap();
+    assert!(none.collect_blocking(BodyLimit(0)).unwrap().is_empty());
+    let mut file = reader.next_blocking().unwrap().unwrap();
+    assert!(file.data_blocking().unwrap().is_some());
+
+    // The cap, bytes that are no text, and a limit met by what is passed over: each is
+    // the end of the form.
+    let bytes = part("title", "bl\u{e5}b\u{e6}r") + "--abc--";
+    let mut reader = form(&bytes, limits);
+    let title = reader.next_blocking().unwrap().unwrap();
+    let error = title.collect_blocking(BodyLimit(7)).unwrap_err();
+    assert!(matches!(error, BodyError::TooLarge));
+    assert!(matches!(reader.next_blocking(), Err(BodyError::TooLarge)));
+    let kind = "Content-Type: multipart/form-data; boundary=abc\r\n";
+    let mut data = bytes.into_bytes();
+    let at = data.iter().position(|b| *b == 0xc3).unwrap();
+    data[at] = 0xff;
+    let mut req = Request::new(head(kind), data);
+    let mut reader = req.multipart(limits).unwrap();
+    let title = reader.next_blocking().unwrap().unwrap();
+    for error in [
+        title.text_blocking(BodyLimit(8)).unwrap_err(),
+        reader.next_blocking().unwrap_err(),
+    ] {
+        assert!(matches!(error, BodyError::Content(of) if of.format() == Format::Multipart));
+    }
+    let small = multipart::Limits { part: 9, ..limits };
+    let mut reader = form(&(part("a", &"x".repeat(10)) + "--abc--"), small);
+    drop(reader.next_blocking().unwrap().unwrap());
+    assert!(matches!(reader.next_blocking(), Err(BodyError::TooLarge)));
+}
+/// On the server whose thread waits for the client itself if it may, and has another
+/// one do that if not. The two ways take turns, and the client is late every time.
+#[cfg(feature = "multipart")]
+#[test]
+fn a_form_can_be_read_in_both_ways_by_turns() {
+    use std::{sync::mpsc, time::Duration};
+    let (asked, asks) = mpsc::channel();
+    let mut app = App::default();
+    app.blocking_route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(1 << 10),
+        move |mut req| {
+            let mut form = req.multipart(multipart::Limits::default())?;
+            let mut names = String::new();
+            for turn in 0.. {
+                asked.send(()).unwrap();
+                let part = if turn % 2 == 0 {
+                    form.next_blocking()?
+                } else {
+                    block_on(form.next())?
+                };
+                let Some(part) = part else { break };
+                names.push_str(&part.name);
+            }
+            Ok::<_, straumr_server::BodyError>(Response::text(
+                straumr_server::FinalStatus::OK,
+                &names,
+            ))
+        },
+    );
+    let part =
+        |name: &str| format!("--abc\r\nContent-Disposition: form-data; name={name}\r\n\r\nx\r\n");
+    let pieces = [part("a"), part("b"), part("c"), part("d"), "--abc--".into()];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let server = blocking::Server::new(app).tcp(listener);
+    let stop = server.shutdown_handle();
+    let task = std::thread::spawn(move || server.serve().unwrap());
+    let length: usize = pieces.iter().map(String::len).sum();
+    write!(
+        peer,
+        "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {length}\r\n\
+         Content-Type: multipart/form-data; boundary=abc\r\n\r\n"
+    )
+    .unwrap();
+    for piece in pieces {
+        asks.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        peer.write_all(piece.as_bytes()).unwrap();
+    }
+    let mut out = String::new();
+    peer.read_to_string(&mut out).unwrap();
+    assert!(
+        out.starts_with("HTTP/1.1 200 ") && out.ends_with("\r\n\r\nabcd"),
+        "{out}"
+    );
+    stop.shutdown();
+    assert_eq!(task.join().unwrap(), 0);
+}
+/// The head and the captures are still there beside the form.
+#[cfg(feature = "multipart")]
+#[test]
+fn a_form_needs_its_type_and_a_boundary() {
+    use straumr_server::BodyError;
+    for (kind, status) in [
+        ("multipart/form-data; boundary=abc", None),
+        (
+            "Multipart/Form-Data; charset=utf-8; Boundary=\"abc\";",
+            None,
+        ),
+        ("", Some(415)),
+        ("text/plain; boundary=abc", Some(415)),
+        ("multipart/mixed; boundary=abc", Some(415)),
+        ("multipart/form-data; boundary=", Some(415)),
+        ("multipart/form-data; boundary = abc", Some(415)),
+        ("multipart/form-data; boundary=\"a\tc\"", Some(400)),
+        ("multipart/form-data", Some(400)),
+        ("multipart/form-data; boundary=\"\"", Some(400)),
+        ("multipart/form-data; boundary=abc; boundary=abc", Some(400)),
+    ] {
+        let data = b"--abc--".to_vec();
+        let mut req = Request::new(head(&format!("Content-Type: {kind}\r\n")), data);
+        let made = req.multipart(multipart::Limits::default());
+        assert_eq!(req.head.view().path(), "/path");
+        match (made, status) {
+            (Ok(mut form), None) => assert!(form.next_blocking().unwrap().is_none(), "{kind}"),
+            (Err(error), Some(status)) => {
+                assert_eq!(error.status(), status, "{kind}");
+                let own = matches!(error, BodyError::Content(_));
+                assert_eq!(own, status == 400, "{kind}");
+                // Nothing was read for that.
+                assert_eq!(
+                    block_on(req.body.collect(BodyLimit(7))).unwrap(),
+                    b"--abc--"
+                );
+            }
+            (made, _) => panic!("{kind}: {}", made.is_ok()),
+        }
+    }
+}
+#[cfg(feature = "multipart")]
 #[test]
 fn multipart_limits() {
     use multipart::*;
     let parse = |data: &str, limits: Limits| {
         block_on(async {
-            let req = Request::new(
-                head("Content-Type: multipart/form-data; boundary=\"abc\"\r\n"),
-                data.as_bytes().to_vec(),
-            );
-            let mut m = Multipart::new(req, limits)?;
+            let mut form = form(data, limits);
             let mut data = vec![];
-            loop {
-                let event = match m.next().await {
-                    Ok(Some(event)) => event,
-                    Ok(None) => break,
-                    Err(error) => {
-                        let again = m.next().await.unwrap_err();
-                        assert_eq!(format!("{again:?}"), format!("{error:?}"));
-                        return Err(error);
+            let read = async {
+                while let Some(mut part) = form.next().await? {
+                    while let Some(piece) = part.data().await? {
+                        assert!(!piece.is_empty());
+                        data.extend(piece);
                     }
-                };
-                if let Event::Data(d) = event {
-                    data.extend(d);
+                    // It says so again, though another part may be there.
+                    assert!(part.data().await?.is_none());
+                    assert!(part.collect(BodyLimit(0)).await?.is_empty());
                 }
+                Ok::<_, straumr_server::BodyError>(())
+            };
+            if let Err(error) = read.await {
+                let again = form.next().await.unwrap_err();
+                assert_eq!(format!("{again:?}"), format!("{error:?}"));
+                return Err(error);
             }
-            Ok::<_, straumr_server::BodyError>(data)
+            assert!(form.next().await.unwrap().is_none());
+            Ok(data)
         })
     };
     let limits = Limits::default();
@@ -1602,18 +1904,14 @@ fn web_contract_compression_respects_representation_metadata() {
 #[cfg(feature = "multipart")]
 #[test]
 fn web_contract_multipart_debug_shows_only_lengths() {
-    use multipart::Event;
-    let event = Event::Start {
-        name: "field".into(),
-        filename: Some("photo.png".into()),
-        content_type: Some("image/png".into()),
-    };
+    let data = "--abc\r\nContent-Disposition: form-data; name=field; filename=photo.png\r\nContent-Type: image/png\r\n\r\ncontents\r\n--abc--";
+    let mut form = form(data, multipart::Limits::default());
+    let part = form.next_blocking().unwrap().unwrap();
+    assert_eq!(part.content_type.as_deref(), Some("image/png"));
     assert_eq!(
-        format!("{event:?}"),
-        "Start { name_len: 5, filename_len: Some(9), content_type_len: Some(9) }"
+        format!("{part:?}"),
+        "Part { name_len: 5, filename_len: Some(9), content_type_len: Some(9), .. }"
     );
-    let data = Event::Data(b"contents".to_vec());
-    assert_eq!(format!("{data:?}"), "Data(<8 bytes>)");
 }
 
 #[cfg(feature = "files")]

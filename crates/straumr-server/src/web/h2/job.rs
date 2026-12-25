@@ -73,7 +73,7 @@ impl<A: Deref<Target = App>> Job<A> {
         let mut reply = app.serve(req, sync::Leave::default()).await;
         // The loss of the client is told by the connection.
         let state = Arc::clone(&mail.state);
-        if let Some(trouble) = &mut reply.trouble
+        if let Some(trouble) = reply.some_trouble()
             && learned(trouble.error.as_ref(), &state, &mail)
         {
             trouble.error = None;
@@ -203,7 +203,7 @@ async fn answer(
             (head, None)
         }
     };
-    let trailers = reply.trailers.take();
+    let trailers = reply.take_trailers();
     if !head.has_body() {
         return page
             .publish(Part {

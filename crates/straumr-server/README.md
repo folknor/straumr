@@ -103,16 +103,28 @@ fn main() -> io::Result<()> {
 }
 ```
 
-- **Handlers and errors:** Handlers and middleware return `Response`, `Reply`,
-  or a `Result` with `io::Error` or `BodyError`. A `BodyError`, also inside the
+- **Handlers and errors:** Handlers and middleware return `Response`, `Reply`, a
+  bare `FinalStatus` or `RefusalStatus`, or a `Result` of these. Its error can be one of
+  these too, or an `io::Error`, `BodyError`, `NoValue` or `NoPlace`. So
+  `.ok_or(FinalStatus::NOT_FOUND)?` works in a handler that returns
+  `Result<Response, FinalStatus>`, and a check can return `Result<(), Reply>`.
+  A `BodyError`, also inside the
   `io::Error` of a failed read, gives its `BodyError::status()`: a 4xx if the
-  client is at fault, such as 408 for a slow upload and 413 for one that is too
-  large, and otherwise 500, or 503 if the system had no thread to receive the
-  upload. Ordinary application I/O errors give 500. If the upload has failed by
+  client is at fault, such as 408 for a slow upload, 413 for one that is too
+  large and 415 for one of another type, and otherwise 500, or 503 if the system
+  had no thread to receive the upload. Ordinary application I/O errors give 500. If the upload has failed by
   the time a handler answers, its own answer is sent only if that is a buffered
   4xx or 5xx, and otherwise the one for the failure. Middleware can inspect
   returned errors with `Reply::error()` and upload failures with
   `Reply::upload_failure()`.
+- **JSON and forms:** `Request::json`, `Request::form` and `Request::multipart` look at
+  the `content-type` and answer another one with 415. They take the body and leave the
+  rest of the request, such as its captures. `Multipart::next` gives the parts of
+  a form: a small field is read whole with `Part::text` or `Part::collect` under a cap of
+  its own, a large one piece by piece with `Part::data`, and one that is dropped is
+  passed over. Synchronous handlers have the same with `_blocking` behind the name. For
+  senders that get the type wrong there are `Body::json_any_type` and
+  `Body::form_any_type`.
 - **Listeners:** Add as many listeners as needed with `tcp`, `tls`, `unix`, and
   `bind_unix`. They share admission and shutdown (`shutdown()` drains within
   `drain_timeout`; `abort()` stops immediately). `request.info.listener`

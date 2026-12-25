@@ -27,6 +27,10 @@ pub enum BodyError {
     /// The client broke HTTP, left before the end, or sent more than
     /// [`Limits::max_body`](crate::Limits::max_body).
     Malformed(PeerError),
+    /// The `content-type` of the request is missing, malformed, no UTF-8, there twice, or
+    /// that of something else than the handler asked for. Nothing was read for that, so the
+    /// handler can still ask for another format.
+    UnsupportedType(Format),
     /// It is not what the handler asked for. JSON and forms are judged once
     /// all of it is there, and a multipart form as it comes.
     Content(ContentError),
@@ -34,8 +38,8 @@ pub enum BodyError {
     /// the connection can go on. The source says which.
     Io(Arc<io::Error>),
     /// This server does not hand it out: the request was refused at its head,
-    /// or its reply is over since, sent or broken off. The client is not at
-    /// fault.
+    /// or its reply is over since, sent or broken off. Or the application has
+    /// taken it already, as `web::Request::json` does. The client is not at fault.
     Unavailable,
     /// The system gave this server no thread to wait for the client on.
     NoThread(Arc<io::Error>),
@@ -71,7 +75,7 @@ pub enum Format {
     Json,
     /// `application/x-www-form-urlencoded`.
     Form,
-    /// `multipart/form-data`, its `Content-Type` included.
+    /// `multipart/form-data`, the boundary in its `content-type` included.
     Multipart,
     /// The query of the request's target, which is written as a form is.
     Query,
@@ -137,7 +141,7 @@ impl BodyError {
         error.get_ref()?.downcast_ref()
     }
 
-    /// The status that says whose fault it was: 400, 408, 413 or what the
+    /// The status that says whose fault it was: 400, 408, 413, 415 or what the
     /// [`PeerError`] has for the client, 503 if there was no thread, and 500
     /// for the rest.
     pub fn status(&self) -> FinalStatus {
@@ -145,6 +149,7 @@ impl BodyError {
             Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
             Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
             Self::Malformed(error) => error.status(),
+            Self::UnsupportedType(_) => FinalStatus::UNSUPPORTED_MEDIA_TYPE,
             Self::Content(_) | Self::Io(_) => FinalStatus::BAD_REQUEST,
             Self::NoThread(_) => NO_CAPACITY,
             Self::Unavailable | Self::Invariant => FinalStatus::INTERNAL_SERVER_ERROR,
@@ -156,7 +161,9 @@ impl BodyError {
     pub fn io_kind(&self) -> io::ErrorKind {
         match self {
             Self::Timeout(_) => io::ErrorKind::TimedOut,
-            Self::TooLarge | Self::Malformed(_) | Self::Content(_) => io::ErrorKind::InvalidData,
+            Self::TooLarge | Self::Malformed(_) | Self::UnsupportedType(_) | Self::Content(_) => {
+                io::ErrorKind::InvalidData
+            }
             Self::Io(error) => lasting(error.kind()),
             Self::Unavailable => io::ErrorKind::UnexpectedEof,
             Self::NoThread(_) | Self::Invariant => io::ErrorKind::Other,
@@ -168,7 +175,7 @@ impl BodyError {
             Self::Timeout(_) => FailureCause::Timeout,
             Self::TooLarge => FailureCause::Limit,
             Self::Malformed(error) => FailureCause::Malformed(*error),
-            Self::Content(_) => FailureCause::Content,
+            Self::UnsupportedType(_) | Self::Content(_) => FailureCause::Content,
             Self::Io(error) => FailureCause::wire(error),
             Self::Unavailable => FailureCause::Application,
             Self::NoThread(_) | Self::Invariant => FailureCause::Internal,
@@ -190,6 +197,9 @@ impl fmt::Debug for BodyError {
             Self::Timeout(limit) => f.debug_tuple("Timeout").field(limit).finish(),
             Self::TooLarge => f.write_str("TooLarge"),
             Self::Malformed(error) => f.debug_tuple("Malformed").field(error).finish(),
+            Self::UnsupportedType(format) => {
+                f.debug_tuple("UnsupportedType").field(format).finish()
+            }
             Self::Content(error) => f.debug_tuple("Content").field(error).finish(),
             Self::Io(error) => f.debug_tuple("Io").field(&Shown(error)).finish(),
             Self::Unavailable => f.write_str("Unavailable"),
@@ -205,6 +215,9 @@ impl fmt::Display for BodyError {
             Self::Timeout(UploadLimit::Progress) => "the request body stalled",
             Self::TooLarge => "the request body is larger than the application takes",
             Self::Malformed(_) => "the request body breaks HTTP",
+            Self::UnsupportedType(_) => {
+                "the request does not declare its body as the type that the application takes"
+            }
             Self::Content(_) => "the request body has the wrong content",
             Self::Io(_) => "the request body was cut off before its end",
             Self::Unavailable => "the request body is not available any more",
@@ -219,7 +232,11 @@ impl Error for BodyError {
             Self::Malformed(error) => Some(error),
             Self::Content(error) => Some(error),
             Self::Io(error) | Self::NoThread(error) => Some(&**error),
-            Self::Timeout(_) | Self::TooLarge | Self::Unavailable | Self::Invariant => None,
+            Self::Timeout(_)
+            | Self::TooLarge
+            | Self::UnsupportedType(_)
+            | Self::Unavailable
+            | Self::Invariant => None,
         }
     }
 }
@@ -322,7 +339,7 @@ pub enum FailureCause {
     /// The client broke HTTP/2, or a limit of it.
     #[cfg(feature = "web")]
     Http2(Http2Error),
-    /// The client sent content that the handler cannot use.
+    /// The client sent content that the handler cannot use, or declared it as such.
     Content,
     /// The client sent more than a limit of the application allows.
     Limit,

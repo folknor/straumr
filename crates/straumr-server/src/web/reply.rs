@@ -95,10 +95,19 @@ impl Source {
 /// A source and the filters it goes through, neither of them started.
 pub(crate) struct Streamed {
     pub(super) source: Source,
-    /// Boxed, since few replies have one and all are moved around.
+    /// Boxed, since few replies have one.
     pub(super) chain: Option<Box<Chain>>,
+    /// Where a synchronous source runs, once an app has said so.
+    pub(super) offload: Option<sync::Offload>,
 }
 impl Streamed {
+    fn new(source: Source, chain: Option<Box<Chain>>) -> Box<Self> {
+        Box::new(Self {
+            source,
+            chain,
+            offload: None,
+        })
+    }
     fn take(&mut self) -> (Source, Option<Box<Chain>>) {
         let nothing = Source::Held(Cow::Borrowed(&[]));
         (
@@ -148,7 +157,7 @@ impl Streamed {
             Source::Async(reader) => reader,
             Source::Held(bytes) => Reader::plain(Cursor::new(bytes)),
             source => {
-                *self = Self { source, chain };
+                (self.source, self.chain) = (source, chain);
                 return;
             }
         };
@@ -301,10 +310,11 @@ impl Upgrade {
 
 // The response owns the buffered bytes or stream length. Only the constructors
 // below set framing, so middleware cannot detach a source from its declaration.
+// The rest is boxed to keep a reply small, see `Reply`.
 pub(super) enum ReplyBody {
     Buffered,
-    Stream(Streamed),
-    Upgrade(Upgrade),
+    Stream(Box<Streamed>),
+    Upgrade(Box<Upgrade>),
 }
 
 /// What went wrong with a request, beside the reply that came of it.
@@ -324,6 +334,17 @@ pub(super) struct Trouble {
     /// application's: it has failed, or was refused for its size. It may be
     /// that of a request a layer made, and gone.
     replaced: Option<Weak<UploadState>>,
+}
+/// What few replies have.
+#[derive(Default)]
+struct Beside {
+    /// The default is none.
+    trouble: Trouble,
+    trailers: Option<Pending>,
+    values: Values,
+    /// Filters were put around a response that says nothing of a body. The
+    /// length they announce does not tell what `GET` would be sent either.
+    undeclared: bool,
 }
 pub(super) type Pending = Pin<Box<dyn Future<Output = io::Result<Trailers>> + Send>>;
 /// The fields of [`Reply::trailers`]. As on a [`Response`], the first field that
@@ -399,26 +420,51 @@ impl AsyncRead for Closing {
 }
 /// A buffered response, a response with a producer, or a protocol handoff.
 /// Use [Self::header] to add fields without replacing the body or its framing.
+///
+/// It is small enough for the error of a [`Result`], so a check can return its own
+/// refusal:
+///
+/// ```
+/// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Reply, Request, headers}};
+///
+/// fn authorized(req: &Request) -> Result<(), Reply> {
+///     match headers::bearer(&req.head.view()) {
+///         Some("secret") => Ok(()),
+///         _ => Err(Reply::from(FinalStatus::UNAUTHORIZED).header("www-authenticate", "Bearer")),
+///     }
+/// }
+/// let mut app = App::default();
+/// app.route(Method::GET, "/", BodyLimit(0), |req| async move {
+///     authorized(&req)?;
+///     Ok::<_, Reply>(Response::text(FinalStatus::OK, "hello"))
+/// });
+/// ```
 pub struct Reply {
     pub(super) response: Response,
     pub(super) body: ReplyBody,
-    /// Boxed, since few replies have any.
-    pub(super) trouble: Option<Box<Trouble>>,
-    /// Boxed, since only a synchronous body has one.
-    pub(super) offload: Option<Box<sync::Offload>>,
-    pub(super) trailers: Option<Pending>,
-    /// Boxed, since few replies have any.
-    values: Option<Box<Values>>,
-    /// Filters were put around a response that says nothing of a body. The
-    /// length they announce does not tell what `GET` would be sent either.
-    undeclared: bool,
+    beside: Option<Box<Beside>>,
 }
+// Clippy warns of an `Err` from 128 bytes on, and all replies are moved around. A
+// buffered one has no allocation of its own for that.
+const _: () = assert!(size_of::<Reply>() < 128);
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
         if response.body_bytes().is_none() || response.status() == 101 {
             return Self::invalid("a stream or upgrade needs a producer or handoff");
         }
         Self::new(response, ReplyBody::Buffered)
+    }
+}
+/// A [`Response::new`] with this status. A 101 needs a handoff and becomes a 500.
+impl From<crate::FinalStatus> for Reply {
+    fn from(status: crate::FinalStatus) -> Self {
+        Response::new(status).into()
+    }
+}
+/// A [`Response::new`] with this status.
+impl From<crate::RefusalStatus> for Reply {
+    fn from(status: crate::RefusalStatus) -> Self {
+        Response::from(status).into()
     }
 }
 /// A 500, or the [`status`](BodyError::status) of a [`BodyError`] if the error
@@ -459,12 +505,11 @@ impl Reply {
         Self {
             response,
             body,
-            trouble: None,
-            offload: None,
-            trailers: None,
-            values: None,
-            undeclared: false,
+            beside: None,
         }
+    }
+    fn beside(&mut self) -> &mut Beside {
+        self.beside.get_or_insert_default()
     }
     /// Send fields after the body, which its source has only settled by then: a
     /// digest, or the status of a call as gRPC has it. The future is awaited once
@@ -500,21 +545,29 @@ impl Reply {
         mut self,
         trailers: impl Future<Output = io::Result<Trailers>> + Send + 'static,
     ) -> Self {
-        self.trailers = Some(Box::pin(trailers));
+        self.beside().trailers = Some(Box::pin(trailers));
         self
+    }
+    pub(super) fn take_trailers(&mut self) -> Option<Pending> {
+        self.beside.as_mut()?.trailers.take()
     }
     /// The last thing before it is sent in answer to a request with this
     /// method. [`Response::new`] tells `HEAD` no length that was not declared,
     /// and neither does a layer that has filtered such a response.
     pub(super) fn answers(&mut self, method: &Method) {
-        if self.undeclared && *method == Method::HEAD {
+        let undeclared = self.beside.as_ref().is_some_and(|b| b.undeclared);
+        if undeclared && *method == Method::HEAD {
             let response = std::mem::replace(&mut self.response, crate::invalid_response());
             self.response = response.without_body();
             self.body = ReplyBody::Buffered;
         }
     }
     pub(super) fn trouble(&mut self) -> &mut Trouble {
-        self.trouble.get_or_insert_default()
+        &mut self.beside().trouble
+    }
+    /// The same if there can be any.
+    pub(super) fn some_trouble(&mut self) -> Option<&mut Trouble> {
+        self.beside.as_mut().map(|beside| &mut beside.trouble)
     }
     fn failed(status: crate::FinalStatus, error: io::Error) -> Self {
         let mut reply = Self::from(Response::new(status));
@@ -531,12 +584,13 @@ impl Reply {
     /// Say where a synchronous body runs. A reply passed on from another app
     /// keeps that one's limit, and is reported for whoever has it now.
     pub(super) fn attach(&mut self, offload: sync::Offload) {
-        if let Some(inner) = &mut self.offload {
+        let ReplyBody::Stream(body) = &mut self.body else {
+            return;
+        };
+        if let Some(inner) = &mut body.offload {
             inner.whose = offload.whose;
-        } else if let ReplyBody::Stream(body) = &self.body
-            && body.offloads(false)
-        {
-            self.offload = Some(Box::new(offload));
+        } else if body.offloads(false) {
+            body.offload = Some(offload);
         }
     }
     fn invalid(message: &'static str) -> Self {
@@ -550,7 +604,7 @@ impl Reply {
         {
             return Self::invalid("a handoff needs a bodyless 101 or CONNECT success");
         }
-        Self::new(response, ReplyBody::Upgrade(upgrade))
+        Self::new(response, ReplyBody::Upgrade(Box::new(upgrade)))
     }
     /// Inspect the response, including its framing and any buffered content.
     pub fn response(&self) -> &Response {
@@ -572,7 +626,7 @@ impl Reply {
     /// Whether this reply is what became of the time that
     /// `App::request_timeout` allows. The upload may have failed as well.
     pub fn timed_out(&self) -> bool {
-        self.trouble.as_ref().is_some_and(|t| t.timed_out)
+        self.beside.as_ref().is_some_and(|b| b.trouble.timed_out)
     }
     /// Attach a value for the layers around this reply, in place of one of the same
     /// type. The client never sees it.
@@ -604,14 +658,14 @@ impl Reply {
     }
     /// The value of this type that the handler or an inner layer has attached.
     pub fn value<T: Any + Send>(&self) -> Result<&T, NoValue> {
-        match &self.values {
-            Some(values) => values.get(),
+        match &self.beside {
+            Some(beside) => beside.values.get(),
             None => Err(NoValue::of::<T>()),
         }
     }
     /// All values that are attached.
     pub fn values_mut(&mut self) -> &mut Values {
-        self.values.get_or_insert_default()
+        &mut self.beside().values
     }
     /// How the upload of the request failed that the layer has passed on, as
     /// far as was known when the reply came. The
@@ -623,13 +677,13 @@ impl Reply {
     /// Content that a handler cannot use is no failed upload. That is in
     /// [`error`](Self::error) if the handler has returned it.
     pub fn upload_failure(&self) -> Option<&BodyError> {
-        self.trouble.as_ref()?.upload.as_ref()
+        self.beside.as_ref()?.trouble.upload.as_ref()
     }
     /// The error a handler returned in place of a reply, or else that of a
     /// [`filter`](Self::filter_body) around the answer to a failed upload. The
     /// client never sees it.
     pub fn error(&self) -> Option<&io::Error> {
-        let trouble = self.trouble.as_ref()?;
+        let trouble = &self.beside.as_ref()?.trouble;
         trouble.error.as_ref().or(trouble.spoiled.as_ref())
     }
     /// See to it that the reply is the one a failed upload gets. Every layer
@@ -642,7 +696,7 @@ impl Reply {
         failure: Option<BodyError>,
     ) -> Result<Self, super::Task<Self>> {
         let Some(failure) = failure else {
-            if let Some(trouble) = &mut self.trouble {
+            if let Some(trouble) = self.some_trouble() {
                 trouble.upload = None;
             }
             return Ok(self);
@@ -672,7 +726,7 @@ impl Reply {
             self.replace(Response::new(status));
             self.trouble().replaced = Some(Arc::downgrade(&upload));
         }
-        self.trailers = None;
+        self.beside().trailers = None;
         // It rules out reuse, streaming and handoff.
         let response = std::mem::replace(&mut self.response, crate::invalid_response());
         self.response = response.close();
@@ -683,9 +737,10 @@ impl Reply {
     pub(super) fn replace(&mut self, response: Response) {
         self.response = response;
         self.body = ReplyBody::Buffered;
-        self.offload = None;
-        self.trailers = None;
-        self.undeclared = false;
+        if let Some(beside) = &mut self.beside {
+            beside.trailers = None;
+            beside.undeclared = false;
+        }
     }
     pub(super) fn body(head: Response, len: Option<u64>, source: Source) -> Self {
         if head.status() == 101 {
@@ -695,8 +750,7 @@ impl Reply {
             Some(n) => head.content_length(n),
             None => head.chunked(),
         };
-        let chain = None;
-        Self::new(response, ReplyBody::Stream(Streamed { source, chain }))
+        Self::new(response, ReplyBody::Stream(Streamed::new(source, None)))
     }
     /// A known-length source must reach EOF immediately after its last byte.
     /// The driver verifies EOF before writing the final block, so a late
@@ -967,11 +1021,12 @@ impl Reply {
         let mut body = match self.body {
             ReplyBody::Upgrade(_) => return self,
             ReplyBody::Buffered => {
-                self.undeclared |= self.response.outgoing_body() == OutgoingBody::Empty;
+                if self.response.outgoing_body() == OutgoingBody::Empty {
+                    self.beside().undeclared = true;
+                }
                 let bytes = self.response.take_body().unwrap();
                 let chain = Some(Box::new(Chain::new(Some(bytes.len() as u64))));
-                let source = Source::Held(bytes);
-                Streamed { source, chain }
+                Streamed::new(Source::Held(bytes), chain)
             }
             ReplyBody::Stream(body) => body,
         };
@@ -1088,7 +1143,7 @@ impl Reply {
         };
         let length = body.length(&self.response);
         if body.offloads(false) {
-            let admitted = self.offload.map_or_else(own, |offload| *offload).admit()?;
+            let admitted = body.offload.take().unwrap_or_else(own).admit()?;
             body.launch(admitted, &self.response);
         } else {
             body.join();
@@ -1151,12 +1206,14 @@ impl Reply {
     pub fn write_to(mut self, out: &mut dyn io::Write) -> io::Result<()> {
         let mut out = Destination(out);
         let work = match &mut self.body {
-            ReplyBody::Stream(body) => body.drain(&self.response),
+            ReplyBody::Stream(body) => body
+                .drain(&self.response)
+                .map(|(work, chain)| (work, chain, body.offload.take())),
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => None,
         };
-        let done = if let Some((work, chain)) = work {
+        let done = if let Some((work, chain, offload)) = work {
             // Without an app there is no other runtime than the one here.
-            let ambient = self.offload.map(|offload| offload.ambient);
+            let ambient = offload.map(|offload| offload.ambient);
             ambient
                 .unwrap_or_default()
                 .run(|| work.run(Some(chain), &mut out))

@@ -88,6 +88,8 @@ pub mod conditional;
 #[cfg(feature = "files")]
 pub mod files;
 pub mod headers;
+#[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+mod media;
 #[cfg(feature = "multipart")]
 pub mod multipart;
 #[cfg(feature = "tokio")]
@@ -202,5 +204,92 @@ impl Request {
     pub fn query<T: serde::de::DeserializeOwned>(&self) -> Result<T, crate::ContentError> {
         serde_urlencoded::from_str(self.head.view().query().unwrap_or(""))
             .map_err(|_| crate::ContentError::new(crate::Format::Query))
+    }
+    /// Read the body as JSON, up to the limit of the route and this cap.
+    ///
+    /// The request has to declare it as `application/json`, or as another type of
+    /// `application` that ends in `+json`, with any parameters. Otherwise this is a
+    /// [`BodyError::UnsupportedType`](crate::BodyError::UnsupportedType), a 415, and the
+    /// body stays as it was. These types are none of those that a page can have a browser
+    /// send to another origin without a preflight, as `text/plain` and the types of forms
+    /// are. For senders that get the type wrong there is [`Body::json_any_type`].
+    ///
+    /// Content that is no JSON, or none for a `T`, is a
+    /// [`BodyError::Content`](crate::BodyError::Content). This takes the body, also if it
+    /// fails or is cancelled, and [`body`](Self::body) then says that it is
+    /// [`Unavailable`](crate::BodyError::Unavailable). The rest of the request stays. So
+    /// a layer can pass on what it has read in [`values`](Self::values), and only its own
+    /// cap has bounded that.
+    ///
+    /// ```
+    /// use straumr_server::{BodyError, BodyLimit, FinalStatus, Method, web::{App, Request}};
+    ///
+    /// let mut app = App::default();
+    /// app.route(Method::PUT, "/sums/:name", BodyLimit(1 << 16), |mut req| async move {
+    ///     let numbers: Vec<u32> = req.json(BodyLimit(1 << 16)).await?;
+    ///     let _name = req.param("name");
+    ///     let small = numbers.len() < 100;
+    ///     Ok::<_, BodyError>(if small { FinalStatus::NO_CONTENT } else { FinalStatus::CONFLICT })
+    /// });
+    /// let put = |kind| {
+    ///     let request = Request::build(Method::PUT, "/sums/a").header("host", "localhost");
+    ///     app.call_blocking(request.header("content-type", kind).body("[1, 2]").unwrap())
+    /// };
+    /// assert_eq!(put("application/json").response().status(), 204);
+    /// assert_eq!(put("text/plain").response().status(), 415);
+    /// ```
+    #[cfg(feature = "json")]
+    pub async fn json<T: serde::de::DeserializeOwned>(
+        &mut self,
+        cap: crate::BodyLimit,
+    ) -> Result<T, crate::BodyError> {
+        let body = self.declared(crate::Format::Json)?;
+        body.json_any_type(cap).await
+    }
+    /// [`json`](Self::json) for a synchronous handler.
+    #[cfg(feature = "json")]
+    pub fn json_blocking<T: serde::de::DeserializeOwned>(
+        &mut self,
+        cap: crate::BodyLimit,
+    ) -> Result<T, crate::BodyError> {
+        let body = self.declared(crate::Format::Json)?;
+        body.blocking().json_any_type(cap)
+    }
+    /// Read the body as a form in the encoding of a query, up to the limit of the route
+    /// and this cap.
+    ///
+    /// The request has to declare it as `application/x-www-form-urlencoded`, with any
+    /// parameters. Otherwise this is a
+    /// [`BodyError::UnsupportedType`](crate::BodyError::UnsupportedType), a 415, and the
+    /// body stays as it was. The type says nothing of where the form comes from: it is one
+    /// of those that a page can have a browser send to another origin without a preflight.
+    /// For senders that get the type wrong there is [`Body::form_any_type`].
+    ///
+    /// A form that is none for a `T` is a
+    /// [`BodyError::Content`](crate::BodyError::Content). This takes the body, also if it
+    /// fails or is cancelled, and [`body`](Self::body) then says that it is
+    /// [`Unavailable`](crate::BodyError::Unavailable). The rest of the request stays.
+    #[cfg(feature = "form")]
+    pub async fn form<T: serde::de::DeserializeOwned>(
+        &mut self,
+        cap: crate::BodyLimit,
+    ) -> Result<T, crate::BodyError> {
+        let body = self.declared(crate::Format::Form)?;
+        body.form_any_type(cap).await
+    }
+    /// [`form`](Self::form) for a synchronous handler.
+    #[cfg(feature = "form")]
+    pub fn form_blocking<T: serde::de::DeserializeOwned>(
+        &mut self,
+        cap: crate::BodyLimit,
+    ) -> Result<T, crate::BodyError> {
+        let body = self.declared(crate::Format::Form)?;
+        body.blocking().form_any_type(cap)
+    }
+    /// The body, if the head says that it has this format.
+    #[cfg(any(feature = "json", feature = "form"))]
+    fn declared(&mut self, format: crate::Format) -> Result<Body, crate::BodyError> {
+        media::declared(&self.head.view(), format)?;
+        Ok(self.body.take())
     }
 }

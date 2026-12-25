@@ -17,7 +17,7 @@ use futures_lite::AsyncReadExt as _;
 use std::io::{self, Read as _};
 use std::sync::Arc;
 use std::time::Duration;
-use straumr_server::web::multipart::{Event, Limits, Multipart};
+use straumr_server::web::multipart::Limits;
 use straumr_server::web::{App, Request};
 use straumr_server::{BodyError, BodyLimit, FinalStatus, Method, Response};
 
@@ -57,16 +57,16 @@ pub fn read_sync(req: Request) -> io::Result<Response> {
     }
 }
 
-async fn form(req: Request) -> Result<Response, BodyError> {
+async fn form(mut req: Request) -> Result<Response, BodyError> {
     let limits = Limits {
         part: MAX_SIZE,
         total: 2 * MAX_SIZE,
         ..Limits::default()
     };
-    let mut form = Multipart::new(req, limits)?;
+    let mut form = req.multipart(limits)?;
     let mut total = 0;
-    while let Some(event) = form.next().await? {
-        if let Event::Data(data) = event {
+    while let Some(mut part) = form.next().await? {
+        while let Some(data) = part.data().await? {
             total += data.len();
         }
     }

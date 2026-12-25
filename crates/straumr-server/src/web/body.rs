@@ -226,6 +226,27 @@ impl Body {
     pub(super) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BodyError> {
         poll_fn(|cx| self.poll_body(cx, buf)).await
     }
+    /// Take the body for whoever is to have all of it. What stays has nothing to
+    /// give and says [`BodyError::Unavailable`]. Its state is another one, since
+    /// dropping it must not end the upload.
+    #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+    pub(super) fn take(&mut self) -> Self {
+        let spent = Self {
+            source: None,
+            budget: BodyBudget::unlimited(),
+            length: None,
+            state: Arc::default(),
+            blocks: false,
+            waits: false,
+        };
+        std::mem::replace(self, spent)
+    }
+    /// Whether the peer is waited for on the calling thread from here on, and
+    /// whether it was before.
+    #[cfg(feature = "multipart")]
+    pub(super) fn set_blocks(&mut self, blocks: bool) -> bool {
+        std::mem::replace(&mut self.blocks, blocks)
+    }
     /// See [`Feed::park`].
     pub(super) fn park(&mut self, on: bool) {
         if let Some(source) = &mut self.source {
@@ -286,22 +307,28 @@ impl Body {
             data.extend_from_slice(&buf[..n]);
         }
     }
+    /// Read JSON whatever the request says of its type, for senders that are known
+    /// to leave it out or to call it `text/plain`. A page can have a browser send such
+    /// a request to another origin without a preflight.
+    /// [`Request::json`](super::Request::json) looks at the type.
+    ///
     /// Content that is no JSON, or none for a `T`, is a
     /// [`BodyError::Content`]. The connection stays, since all of it was read.
     /// What the parser said may quote the client. To see it, parse what
     /// [`collect`](Self::collect) gives.
     #[cfg(feature = "json")]
-    pub async fn json<T: serde::de::DeserializeOwned>(
+    pub async fn json_any_type<T: serde::de::DeserializeOwned>(
         self,
         cap: BodyLimit,
     ) -> Result<T, BodyError> {
         serde_json::from_slice(&self.collect(cap).await?)
             .map_err(|error| crate::ContentError::json(&error).into())
     }
-    /// As [`collect`](Self::collect), for a form in the encoding of a query.
-    /// Any other content is a [`BodyError::Content`].
+    /// Read a form in the encoding of a query, whatever the request says of its type.
+    /// [`Request::form`](super::Request::form) looks at that. Any other content is a
+    /// [`BodyError::Content`].
     #[cfg(feature = "form")]
-    pub async fn form<T: serde::de::DeserializeOwned>(
+    pub async fn form_any_type<T: serde::de::DeserializeOwned>(
         self,
         cap: BodyLimit,
     ) -> Result<T, BodyError> {
@@ -322,13 +349,21 @@ impl BlockingBody {
     pub fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         block_on(self.0.collect(cap))
     }
+    /// See [`Body::json_any_type`].
     #[cfg(feature = "json")]
-    pub fn json<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> Result<T, BodyError> {
-        block_on(self.0.json(cap))
+    pub fn json_any_type<T: serde::de::DeserializeOwned>(
+        self,
+        cap: BodyLimit,
+    ) -> Result<T, BodyError> {
+        block_on(self.0.json_any_type(cap))
     }
+    /// See [`Body::form_any_type`].
     #[cfg(feature = "form")]
-    pub fn form<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> Result<T, BodyError> {
-        block_on(self.0.form(cap))
+    pub fn form_any_type<T: serde::de::DeserializeOwned>(
+        self,
+        cap: BodyLimit,
+    ) -> Result<T, BodyError> {
+        block_on(self.0.form_any_type(cap))
     }
 }
 

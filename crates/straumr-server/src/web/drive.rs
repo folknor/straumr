@@ -1175,7 +1175,7 @@ pub(super) async fn furnish(
     let mut admitted = None;
     if let ReplyBody::Stream(body) = &mut reply.body {
         if body.offloads(w.inline()) {
-            let mut offload = reply.offload.take().expect("set by Next::run");
+            let mut offload = body.offload.take().expect("set by Next::run");
             // The reply may come from another app, which was called with a
             // request of its own.
             offload.whose = whose.clone();
@@ -1229,10 +1229,8 @@ async fn commit(
 pub(super) fn tell(whose: &Whose, reply: &mut Reply) {
     // A handler that passes a failed upload on is reported for both: it
     // may as well have failed on something else after that.
-    let (error, spoiled) = match reply.trouble.take() {
-        Some(trouble) => (trouble.error, trouble.spoiled),
-        None => (None, None),
-    };
+    let trouble = reply.some_trouble().map(std::mem::take);
+    let reply::Trouble { error, spoiled, .. } = trouble.unwrap_or_default();
     if let Some(error) = error {
         whose.failure(Phase::Handler, Failed::handler(error));
     }
@@ -1357,7 +1355,7 @@ async fn answer(
     };
     // Nothing but a chunked body has room for them here.
     let chunked = reply.response.outgoing_body() == crate::OutgoingBody::Chunked;
-    let trailers = reply.trailers.take().filter(|_| chunked);
+    let trailers = reply.take_trailers().filter(|_| chunked);
     let rest = match plan {
         BodyPlan::Raw => with_head(out, reply.response.body_bytes().unwrap_or_default()),
         _ => &[],
@@ -1369,7 +1367,7 @@ async fn answer(
                 && let ReplyBody::Upgrade(upgrade) =
                     std::mem::replace(&mut reply.body, ReplyBody::Buffered)
             {
-                return Ok(Some(upgrade));
+                return Ok(Some(*upgrade));
             }
         }
         BodyPlan::Raw => {

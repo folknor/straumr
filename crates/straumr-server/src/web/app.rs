@@ -159,9 +159,10 @@ impl App {
     /// handler finds in the head may be that of another one, after a layer or in a
     /// request made by hand, and need not be within the limit.
     ///
-    /// The handler returns a [`Response`], a [`Reply`], or a [`Result`] of one
-    /// with an [`io::Error`](std::io::Error) or a
-    /// [`BodyError`](crate::BodyError), so `?` works.
+    /// The handler returns whatever turns into a [`Reply`]: that itself, a
+    /// [`Response`], a bare [`FinalStatus`](crate::FinalStatus), or a [`Result`] of one
+    /// with one of these, an [`io::Error`](std::io::Error) or a
+    /// [`BodyError`](crate::BodyError) as its error, so `?` works.
     ///
     /// # Panics
     /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.

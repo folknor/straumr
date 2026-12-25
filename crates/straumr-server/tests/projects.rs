@@ -25,9 +25,8 @@ async fn shared_receiver_on_two_listeners() {
         straumr_server::Method::POST,
         "/v1/events",
         BodyLimit(1 << 20),
-        |req| async move {
+        |mut req| async move {
             let event = req
-                .body
                 .json::<serde_json::Value>(BodyLimit(1 << 20))
                 .await
                 .unwrap();
@@ -67,9 +66,8 @@ async fn portal_over_unix() {
         straumr_server::Method::POST,
         "/api/login",
         BodyLimit(128),
-        |req| async move {
+        |mut req| async move {
             let fields = req
-                .body
                 .form::<std::collections::HashMap<String, String>>(BodyLimit(128))
                 .await
                 .unwrap();
@@ -134,7 +132,6 @@ async fn portal_over_unix() {
 #[cfg(feature = "multipart")]
 #[tokio::test(flavor = "current_thread")]
 async fn gateway_upload_sizes() {
-    use multipart::{Event, Multipart};
     const FILE: usize = 50 << 20;
     const JSON: usize = 70 << 20;
     const PRE: &str =
@@ -145,19 +142,17 @@ async fn gateway_upload_sizes() {
         straumr_server::Method::POST,
         "/documents",
         BodyLimit(52 << 20),
-        |req| async move {
-            let mut upload = Multipart::new(req, multipart::Limits::default()).unwrap();
+        |mut req| async move {
+            let mut upload = req.multipart(multipart::Limits::default()).unwrap();
             let mut n = 0;
             let mut count = 0;
-            while let Some(event) = upload.next().await.unwrap() {
-                match event {
-                    Event::Start { name, filename, .. } => {
-                        assert_eq!(name, "doc");
-                        assert_eq!(filename.as_deref(), Some("invoice.pdf"));
-                    }
-                    Event::Data(chunk) => n += chunk.len(),
-                    Event::End => count += 1,
+            while let Some(mut part) = upload.next().await.unwrap() {
+                assert_eq!(part.name, "doc");
+                assert_eq!(part.filename.as_deref(), Some("invoice.pdf"));
+                while let Some(chunk) = part.data().await.unwrap() {
+                    n += chunk.len();
                 }
+                count += 1;
             }
             assert_eq!((n, count), (FILE, 1));
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
@@ -167,9 +162,8 @@ async fn gateway_upload_sizes() {
         straumr_server::Method::POST,
         "/sync",
         BodyLimit(JSON as u64),
-        |req| async move {
+        |mut req| async move {
             let value = req
-                .body
                 .json::<serde_json::Value>(BodyLimit(JSON as u64))
                 .await
                 .unwrap();

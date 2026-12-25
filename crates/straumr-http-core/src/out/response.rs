@@ -75,6 +75,19 @@ impl Response {
     }
 }
 
+/// [`Response::new`], so that a bare status can be the answer.
+impl From<crate::FinalStatus> for Response {
+    fn from(status: crate::FinalStatus) -> Self {
+        Self::new(status)
+    }
+}
+/// [`Response::new`], so that a bare status can be the answer.
+impl From<crate::RefusalStatus> for Response {
+    fn from(status: crate::RefusalStatus) -> Self {
+        Self::new(status.into())
+    }
+}
+
 impl<S: Copy> Response<S> {
     fn empty(status: S) -> Self {
         Self {
