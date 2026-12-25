@@ -371,7 +371,7 @@ fn test_server_preface_is_written_at_once() {
         [
             Out::Settings {
                 ack: false,
-                params: vec![(0x3, 100), (0x6, 16 * 1024), (0x9, 1), (0x4, 256 * 1024)]
+                params: vec![(0x3, 100), (0x6, 36_624), (0x9, 1), (0x4, 256 * 1024)]
             },
             Out::Window {
                 stream: 0,
@@ -2611,6 +2611,158 @@ fn bytes_that_are_let_go_of_leave_the_window_of_their_stream_alone() {
     conn.release(sid(1), 1);
     conn.reset(sid(1), ErrorCode::NO_ERROR);
     assert_eq!(reader.read(&mut conn).len(), 1);
+}
+
+/// What nobody reads for now leaves the connection's window alone, and is paid
+/// back once, whenever it is read.
+#[test]
+fn a_parked_body_counts_against_its_own_window_alone() {
+    let window = |stream, inc| Out::Window { stream, inc };
+    let config = Config::new()
+        .stream_window(65_535)
+        .connection_window(65_535);
+    let block = [0; 16_384];
+    let (mut conn, mut reader) = open(config);
+    let mut c = Client::bare();
+    run(&mut conn, &c.post(1, &[]).post(3, &[]).take());
+    run(
+        &mut conn,
+        &c.data(1, &block, false).data(1, &block, false).take(),
+    );
+    assert!(reader.read(&mut conn).is_empty());
+    // What there is goes back, once, and what still comes.
+    conn.set_parked(sid(1), true);
+    assert_eq!(reader.read(&mut conn), [window(0, 32_768)]);
+    conn.set_parked(sid(1), true);
+    run(
+        &mut conn,
+        &c.data(1, &block, false).data(1, &block[1..], false).take(),
+    );
+    assert_eq!(reader.read(&mut conn), [window(0, 32_767)]);
+    // The other stream has the whole window, and nobody else holds any of it.
+    for _ in 0..3 {
+        run(&mut conn, &c.data(3, &block, false).take());
+    }
+    run(&mut conn, &c.data(3, &block[1..], false).take());
+    assert_eq!((conn.recv_window, conn.unreleased), (0, 0));
+    conn.release(sid(3), usize::MAX);
+    let _ = reader.read(&mut conn);
+    // Read later, it opens the window of its stream and no other.
+    conn.set_parked(sid(1), false);
+    conn.release(sid(1), 40_000);
+    assert_eq!(reader.read(&mut conn), [window(1, 40_000)]);
+    // One read over what was parked and what came since.
+    run(&mut conn, &c.data(1, &block, true).take());
+    let before = conn.unreleased;
+    conn.release(sid(1), 25_535 + 16_384);
+    assert_eq!(conn.unreleased, before + 16_384);
+    conn.release(sid(1), usize::MAX);
+    conn.discard(sid(1), usize::MAX);
+    assert_eq!(conn.unreleased, before + 16_384);
+
+    // It is gone, and only what was not parked is given back for that.
+    for reset_by_peer in [false, true] {
+        let (mut conn, mut reader) = open(config);
+        let mut c = Client::bare();
+        run(&mut conn, &c.post(1, &[]).data(1, &block, false).take());
+        conn.set_parked(sid(1), true);
+        conn.set_parked(sid(1), false);
+        run(&mut conn, &c.data(1, &[0; 100], false).take());
+        assert_eq!(conn.unreleased, 16_384);
+        if reset_by_peer {
+            run(&mut conn, &rst(1));
+        } else {
+            conn.reset(sid(1), ErrorCode::CANCEL);
+            run(&mut conn, &c.data(1, &[0; 50], true).take());
+        }
+        let late = if reset_by_peer { 0 } else { 50 };
+        assert_eq!(conn.unreleased, 16_484 + late);
+        conn.set_parked(sid(1), true);
+        conn.release(sid(1), 1);
+        assert_eq!(conn.unreleased, 16_484 + late);
+        let _ = reader.read(&mut conn);
+    }
+}
+
+/// The answer is that of HTTP/1.1, also if the list is too large to be kept.
+#[test]
+fn a_request_over_a_limit_of_http1_is_answered_as_there() {
+    use crate::PeerError as Error;
+    let limits = Limits::new()
+        .try_with_max_start_line(64)
+        .and_then(|l| l.try_with_max_header_bytes(400))
+        .and_then(|l| l.try_with_max_headers(4))
+        .and_then(|l| l.try_with_max_field_line(200))
+        .unwrap();
+    let config = Config::new().request_limits(limits);
+    let long = |n| format!("/{}", "p".repeat(n));
+    let (large, huge) = ([b'v'; 300], [b'v'; 4000]);
+    let of = Rejection::OverLimit;
+    for (config, path, fields, want, status) in [
+        (config, long(100), vec![], of(Error::StartLineTooLong), 414),
+        // Both are too much, and there is no room for the path.
+        (
+            config,
+            long(4000),
+            vec![(&b"a"[..], &huge[..])],
+            of(Error::StartLineTooLong),
+            414,
+        ),
+        (
+            config,
+            long(100),
+            vec![(b"a", &huge)],
+            of(Error::StartLineTooLong),
+            414,
+        ),
+        (
+            config,
+            long(1),
+            vec![(b"a", &large)],
+            of(Error::FieldLineTooLong),
+            431,
+        ),
+        (
+            config,
+            long(1),
+            vec![(b"a", &b""[..]); 4],
+            of(Error::TooManyHeaders),
+            431,
+        ),
+        (
+            config,
+            long(1),
+            vec![(b"a", &huge)],
+            Rejection::HeadersTooLarge,
+            431,
+        ),
+        // A short path that a lower limit of HTTP/2 has no room for.
+        (
+            config.max_header_list_size(140),
+            long(1),
+            vec![],
+            Rejection::HeadersTooLarge,
+            431,
+        ),
+    ] {
+        let (mut conn, mut reader) = open(config);
+        let mut all: Vec<(&[u8], &[u8])> = vec![
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com"),
+            (b":path", path.as_bytes()),
+        ];
+        all.extend(fields);
+        let wire = Client::bare().headers(1, &all, true).get(3, "/").take();
+        let events = run(&mut conn, &wire);
+        let refused = Ev::Rejected {
+            stream: 1,
+            reason: want,
+        };
+        assert_eq!((events.len(), &events[0]), (2, &refused));
+        let answer = format!("{:?}", reader.read(&mut conn));
+        assert!(answer.contains(&status.to_string()), "{answer}");
+    }
 }
 
 /// `DATA` needs no control frame to grow the output: each half window gets an

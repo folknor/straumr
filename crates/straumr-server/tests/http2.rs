@@ -2791,3 +2791,330 @@ fn a_writer_panic_before_the_head_ends_only_its_stream() {
         server.finish();
     });
 }
+
+/// One request as either version of HTTP sends it. What frames a body of
+/// unknown length in HTTP/1.1 goes into the head there.
+struct Ask {
+    method: Method,
+    path: String,
+    fields: Vec<(&'static str, String)>,
+    /// One cookie in each, which HTTP/2 sends apart (RFC 9113 section 8.2.3).
+    crumbs: Vec<&'static str>,
+    /// There is a body of undeclared length, and these are behind it.
+    trailers: Option<Vec<(&'static str, &'static str)>>,
+}
+impl Ask {
+    fn get(path: String, fields: Vec<(&'static str, String)>) -> Self {
+        Self {
+            method: Method::GET,
+            path,
+            fields,
+            crumbs: Vec::new(),
+            trailers: None,
+        }
+    }
+    /// The request line and the field lines, each with its end.
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("{} {} HTTP/1.1\r\n", self.method, self.path),
+            "host: localhost\r\n".to_owned(),
+        ];
+        let fields = self.fields.iter();
+        lines.extend(fields.map(|(name, value)| format!("{name}: {value}\r\n")));
+        if !self.crumbs.is_empty() {
+            lines.push(format!("cookie: {}\r\n", self.crumbs.join("; ")));
+        }
+        if self.trailers.is_some() {
+            lines.push("transfer-encoding: chunked\r\n".to_owned());
+        }
+        lines
+    }
+    fn over_http1(&self, server: &Running) -> u16 {
+        let mut io = server.stream(&[b"http/1.1"]);
+        let mut wire = self.lines().concat() + "\r\n";
+        if let Some(trailers) = &self.trailers {
+            wire += "1\r\nx\r\n0\r\n";
+            for (name, value) in trailers {
+                wire += &format!("{name}: {value}\r\n");
+            }
+            wire += "\r\n";
+        }
+        // It can be refused before all of it is out.
+        let _sent = io.write_all(wire.as_bytes());
+        let mut answer = [0; 12];
+        io.read_exact(&mut answer).unwrap();
+        std::str::from_utf8(&answer[9..]).unwrap().parse().unwrap()
+    }
+    /// Zero is a stream that was reset.
+    fn over_http2(&self, client: &mut Client) -> u16 {
+        let fields = self.fields.iter().map(|(name, value)| (*name, &value[..]));
+        let crumbs = self.crumbs.iter().map(|crumb| ("cookie", *crumb));
+        let fields: Vec<_> = fields.chain(crumbs).collect();
+        let method = self.method.clone();
+        let stream = client.ask(method, &self.path, &fields, self.trailers.is_none());
+        if let Some(trailers) = &self.trailers {
+            client.send(stream, b"x", false);
+            let trailers = trailers
+                .iter()
+                .map(|(name, value)| HeaderField::new(name.as_bytes(), value.as_bytes()));
+            let trailers: Vec<_> = trailers.collect();
+            // The server may have refused the head by then.
+            let _sent = client.conn.send_trailers(stream, &trailers);
+            client.flush().unwrap();
+        }
+        client.wait(stream).status
+    }
+}
+
+/// The client chooses the version, so it must not choose the limits with it.
+#[test]
+fn both_versions_hold_a_request_to_the_same_limits() {
+    use straumr_http_core::Limits;
+    let usual = || Ask {
+        crumbs: vec!["a=1", "b=2", "c=3"],
+        ..Ask::get(
+            format!("/?q={}", "x".repeat(40)),
+            vec![("one", "1".to_owned()), ("long", "y".repeat(90))],
+        )
+    };
+    let upload = |trailers| Ask {
+        method: Method::POST,
+        path: "/collect".to_owned(),
+        trailers: Some(trailers),
+        ..usual()
+    };
+    let many = |n| Ask::get("/".to_owned(), vec![("a", "1".to_owned()); n]);
+    let mut cases = Vec::new();
+    for ask in [usual, || Ask {
+        method: Method::POST,
+        path: "/collect".to_owned(),
+        trailers: Some(Vec::new()),
+        crumbs: vec!["a=1", "b=2", "c=3"],
+        fields: vec![("one", "1".to_owned()), ("long", "y".repeat(90))],
+    }] {
+        let lines = ask().lines();
+        let line = lines[0].len();
+        let section = lines[1..].concat().len() + 2;
+        let longest = lines[1..].iter().map(String::len).max().unwrap();
+        type Set = fn(Limits, usize) -> Limits;
+        let exact: [(Set, usize, u16); 5] = [
+            (|l, n| l.try_with_max_start_line(n).unwrap(), line, 414),
+            (|l, n| l.try_with_max_header_bytes(n).unwrap(), section, 431),
+            (
+                |l, n| l.try_with_max_headers(n).unwrap(),
+                lines.len() - 1,
+                431,
+            ),
+            (|l, n| l.try_with_max_field_line(n).unwrap(), longest, 431),
+            (
+                |l, n| l.try_with_max_head_bytes(n).unwrap(),
+                line + section,
+                431,
+            ),
+        ];
+        for (set, n, refusal) in exact {
+            cases.push((set(Limits::new(), n), ask(), 200));
+            cases.push((set(Limits::new(), n - 1), ask(), refusal));
+        }
+    }
+    let default = Limits::new();
+    let wide = "w".repeat(7900);
+    cases.extend([
+        (default, many(99), 200),
+        (default, many(100), 431),
+        (
+            default,
+            Ask::get("/".to_owned(), vec![("a", "y".repeat(9000))]),
+            431,
+        ),
+        // All that the defaults allow, at once.
+        (
+            default,
+            Ask::get(
+                format!("/?{wide}"),
+                vec![("a", wide.clone()), ("b", wide.clone())],
+            ),
+            200,
+        ),
+        (
+            default,
+            Ask::get(format!("/?{}", "q".repeat(9000)), vec![]),
+            414,
+        ),
+        (
+            default,
+            Ask::get(format!("/?{}", "q".repeat(40_000)), vec![]),
+            414,
+        ),
+        (
+            default,
+            Ask::get(
+                format!("/?{}", "q".repeat(9000)),
+                vec![("a", "y".repeat(40_000))],
+            ),
+            414,
+        ),
+        (
+            default,
+            Ask::get("/".to_owned(), vec![("a", "y".repeat(40_000))]),
+            431,
+        ),
+        (
+            default.try_with_max_trailer_fields(1).unwrap(),
+            upload(vec![("a", "1")]),
+            200,
+        ),
+    ]);
+    // Behind a body there is no answer of the server's own in HTTP/2.
+    let trailers = [
+        default.try_with_max_trailer_fields(1).unwrap(),
+        default.try_with_max_trailer_bytes(13).unwrap(),
+    ];
+    everywhere(|at| {
+        for (limits, ask, want) in &cases {
+            let server = start_with(at, app(), |setup| {
+                setup.config.exchange.limits = limits.with_max_body(BodyLimit(1 << 24));
+            });
+            let mut client = server.client();
+            let got = (ask.over_http1(&server), ask.over_http2(&mut client));
+            assert_eq!(got, (*want, *want), "{limits:?} {}", ask.lines()[0].len());
+            drop(client);
+            server.finish();
+        }
+        for limits in trailers {
+            let server = start_with(at, app(), |setup| {
+                setup.config.exchange.limits = limits;
+            });
+            let ask = upload(vec![("a", "1"), ("b", "2")]);
+            let mut client = server.client();
+            let got = (ask.over_http1(&server), ask.over_http2(&mut client));
+            assert!(got.0 != 200 && got.1 != 200, "{limits:?} {got:?}");
+            drop(client);
+            server.finish();
+        }
+    });
+}
+
+/// The bytes of those that wait for a place are in the window that all requests
+/// of the connection share, and the one that has the place needs that too.
+#[test]
+fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
+    use straumr_server::web::Concurrency;
+    const WAITING: usize = 8;
+    const UPLOAD: usize = 300 * 1024;
+    everywhere(|at| {
+        let limit = Concurrency::with_queue(1, WAITING, Duration::MAX);
+        let (entered, seen) = mpsc::channel();
+        let mut app = app();
+        app.sync_route(
+            Method::POST,
+            "/one",
+            BodyLimit(1 << 20),
+            &limit,
+            move |req| {
+                entered.send(()).unwrap();
+                match req.body.blocking().collect(BodyLimit(1 << 20)) {
+                    Ok(body) => Reply::from(ok().body(body.len().to_string().into_bytes())),
+                    Err(error) => error.into(),
+                }
+            },
+        );
+        let server = start(at, app);
+        let mut client = server.client();
+        let first = client.post("/one");
+        seen.recv_timeout(TIME).unwrap();
+        // The windows of the server are known by then.
+        let get = client.get("/");
+        client.wait(get);
+        let waiting: Vec<_> = (0..WAITING).map(|_| client.post("/one")).collect();
+        let body = vec![1; UPLOAD];
+        let mut sent = BTreeMap::new();
+        for stream in &waiting {
+            let n = client.conn.send_data(*stream, &body, false).unwrap();
+            client.flush().unwrap();
+            sent.insert(stream.value(), n);
+        }
+        client.send(first, &body, true);
+        let want = UPLOAD.to_string();
+        assert_eq!(client.wait(first).body, want.as_bytes());
+        // They get the places one after another, and each the rest of its own.
+        let mut left = waiting.clone();
+        while !left.is_empty() {
+            left.retain(|stream| {
+                let at = sent.get_mut(&stream.value()).unwrap();
+                if *at < UPLOAD {
+                    let rest = &body[*at..];
+                    *at += client.conn.send_data(*stream, rest, true).unwrap();
+                }
+                !client.on(*stream).over()
+            });
+            client.flush().unwrap();
+            if !left.is_empty() {
+                client.receive().unwrap();
+            }
+        }
+        for stream in waiting {
+            assert_eq!(client.on(stream).body, want.as_bytes());
+        }
+        (server.stop)();
+        client.dismissed();
+        let events = server.finish();
+        assert!(events.is_empty(), "{events:?}");
+    });
+}
+
+/// All that they hold in memory is bounded by the limit: those that there is no
+/// room for are refused at their heads, however many come together.
+#[test]
+fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
+    use straumr_server::web::Concurrency;
+    const ROOM: usize = 1 + 2;
+    everywhere(|at| {
+        let limit = Concurrency::with_queue(1, ROOM - 1, Duration::MAX);
+        let mut app = app();
+        app.collected_route(Method::POST, "/", BodyLimit(1 << 20), &limit, |_, body| {
+            ok().body(body.len().to_string().into_bytes())
+        });
+        let server = start(at, app);
+        let mut client = server.client();
+        let mut uploads: Vec<_> = (0..ROOM).map(|_| client.post("/")).collect();
+        for upload in &uploads {
+            client.send(*upload, b"some", false);
+        }
+        // Their calls have begun once this one is answered.
+        let get = client.get("/");
+        client.wait(get);
+        uploads.extend((ROOM..8).map(|_| client.post("/")));
+        for upload in &uploads[ROOM..] {
+            assert_eq!(client.wait(*upload).status, 503);
+        }
+        for upload in &uploads[..ROOM] {
+            assert!(!client.on(*upload).over());
+            client.send(*upload, b" and more", true);
+        }
+        for upload in &uploads[..ROOM] {
+            assert_eq!(client.wait(*upload).body, b"13");
+        }
+        // One that is given up leaves its room to others.
+        let begun: Vec<_> = (0..ROOM).map(|_| client.post("/")).collect();
+        let refused = client.post("/");
+        assert_eq!(client.wait(refused).status, 503);
+        client.conn.reset(begun[0], ErrorCode::CANCEL);
+        client.flush().unwrap();
+        let start = Instant::now();
+        loop {
+            let next = client.post("/");
+            client.send(next, b"next", false);
+            let get = client.get("/");
+            client.wait(get);
+            if !client.on(next).over() {
+                client.send(next, b"", true);
+                assert_eq!(client.wait(next).body, b"4");
+                break;
+            }
+            assert!(start.elapsed() < TIME, "its room is not given back");
+        }
+        drop(client);
+        server.finish();
+    });
+}

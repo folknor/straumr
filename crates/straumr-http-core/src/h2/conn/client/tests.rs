@@ -1401,6 +1401,29 @@ fn informational_cap_is_per_stream() {
     );
 }
 
+/// One response head may be as large as all of them together.
+#[test]
+fn informational_heads_share_the_size_of_one() {
+    let early: [(&[u8], &[u8]); 2] = [(b":status", b"103"), (b"link", &[b'x'; 100])];
+    let size: usize = early.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
+    let size = u32::try_from(size).unwrap();
+    for (limit, allowed) in [(2 * size, 2), (2 * size - 1, 1)] {
+        let mut c = client(Config::new().max_header_list_size(limit));
+        let mut enc = Encoder::new(4096);
+        let stream = c.send_request(&get("/"), true).unwrap().value();
+        for n in 0..=allowed {
+            let events = headers(&mut c, &mut enc, stream, &early, false);
+            if n < allowed {
+                let status = 103;
+                assert_eq!(events, [C::Informational { stream, status }]);
+            } else {
+                let reason = Rejection::HeadersTooLarge;
+                assert_eq!(events[0], C::Rejected { stream, reason });
+            }
+        }
+    }
+}
+
 #[test]
 fn informational_heads_forbid_content_length() {
     let mut c = client_with_stream("GET");

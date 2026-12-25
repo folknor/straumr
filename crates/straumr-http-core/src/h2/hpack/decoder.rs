@@ -197,6 +197,10 @@ impl Decoder {
                 // Neither destination can use this field. Huffman strings
                 // may only have a prefix in scratch, so never resolve them.
                 list.account(len + FIELD_OVERHEAD);
+                // All of the name is there if there was room for that.
+                let name = (name_len <= limit)
+                    .then(|| resolve(block, &self.scratch, Some(&self.table), &name));
+                list.lose(name, value_len);
                 if index_it {
                     self.table.clear();
                 }

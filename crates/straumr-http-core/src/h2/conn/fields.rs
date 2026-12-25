@@ -20,7 +20,7 @@ use crate::{
     status::{ResponseKind, response_kind},
 };
 
-use super::error::Malformed;
+use super::error::{Malformed, Rejection};
 use crate::h2::hpack::{HeaderField, HeaderList};
 
 pub(crate) use crate::fields::is_h2_connection_specific as is_connection_specific;
@@ -143,6 +143,67 @@ pub(super) fn check_trailer(field: &HeaderField<'_>) -> Result<(), Malformed> {
     Ok(())
 }
 
+/// What HTTP/1.1 answers to a request head that is too large for it.
+const fn is_limit(error: crate::PeerError) -> bool {
+    use crate::PeerError as Error;
+    matches!(
+        error,
+        Error::StartLineTooLong
+            | Error::HeadersTooLarge
+            | Error::TooManyHeaders
+            | Error::FieldLineTooLong
+    )
+}
+
+/// Which limit a head breaks whose list is over its budget, as far as the
+/// request line tells: HTTP/1.1 judges that first.
+pub(super) fn over_budget(list: &HeaderList, limits: &Limits) -> Rejection {
+    let method = list.get(":method");
+    let connect = method == Some(b"CONNECT");
+    let extended = connect && list.get(":protocol").is_some();
+    let target = if connect && !extended {
+        list.get(":authority").map(<[u8]>::len)
+    } else {
+        list.path_len()
+    };
+    let method = if extended {
+        b"GET".len()
+    } else {
+        // The shortest there is, if there was no room for it.
+        method.map_or(1, <[u8]>::len)
+    };
+    let line = target.map_or(0, |n| crate::wire::request_line_len(method, n));
+    let most = limits.max_start_line();
+    if line > most && most <= limits.max_head_bytes() {
+        return Rejection::OverLimit(crate::PeerError::StartLineTooLong);
+    }
+    Rejection::HeadersTooLarge
+}
+
+/// Holds request trailers to the limits of HTTP/1.1, as the lines they are
+/// there. Those that are dropped later count as well.
+pub(super) fn check_trailer_limits(
+    list: &HeaderList,
+    limits: &Limits,
+) -> Result<(), crate::PeerError> {
+    // The blank line that ends the section.
+    let mut section = 2;
+    for (n, field) in list.iter().enumerate() {
+        let line = crate::wire::field_line_len(field.name, field.value);
+        section += line;
+        if line > limits.max_field_line() {
+            return Err(crate::PeerError::FieldLineTooLong);
+        }
+        if section > limits.max_trailer_bytes() {
+            return Err(crate::PeerError::HeadersTooLarge);
+        }
+        if n >= limits.max_trailer_fields() {
+            return Err(crate::PeerError::TooManyHeaders);
+        }
+    }
+    Ok(())
+}
+
 /// Checks received trailers, and drops the fields that only their sender had
 /// to keep out (RFC 9110 section 6.5.1), once the whole section has passed.
 /// `check` is what a regular field of the message has to pass: the fields
@@ -194,6 +255,20 @@ fn same_authority(authority: &[u8], host: &[u8], scheme: Option<Scheme>) -> bool
 /// `CONNECT` is written out as the `GET` it replaces (RFC 8441 section 5),
 /// since its target is a path, which HTTP/1.1 does not allow on `CONNECT`.
 pub(crate) fn map_request(
+    list: &HeaderList,
+    end_stream: bool,
+    extended: bool,
+    limits: &Limits,
+    synth: &mut Vec<u8>,
+    slots: &mut Vec<FieldSpan>,
+) -> Result<Mapped, Rejection> {
+    map(list, end_stream, extended, limits, synth, slots).map_err(|reason| match reason {
+        Malformed::Http(error) if is_limit(error) => Rejection::OverLimit(error),
+        reason => Rejection::Malformed(reason),
+    })
+}
+
+fn map(
     list: &HeaderList,
     end_stream: bool,
     extended: bool,
@@ -458,7 +533,7 @@ mod tests {
     }
 
     fn map(fields: &[(&[u8], &[u8])], end: bool) -> Result<Mapped, Malformed> {
-        map_request(
+        super::map(
             &list(fields),
             end,
             false,

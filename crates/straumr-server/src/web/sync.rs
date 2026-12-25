@@ -2,7 +2,8 @@
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker, and what is nested in one stays there.
 use super::{
-    App, Concurrency, ContextInfo, Next, NoPlace, Place, Reader, Reply, Request, Task, Whose,
+    App, Body, Concurrency, ContextInfo, Next, NoPlace, Reader, Reply, Request, Task, Whose,
+    concurrency::{Held, Stake},
     drive::BLOCK,
     filter::{self, BodySink, Chain},
 };
@@ -13,7 +14,11 @@ use crate::{
     failure::Failed,
     time::Deadline,
 };
-use futures_lite::{AsyncRead, Stream as _, future::block_on, io::Cursor};
+use futures_lite::{
+    AsyncRead, Stream as _,
+    future::{block_on, poll_once},
+    io::Cursor,
+};
 use std::{
     any::Any,
     cell::Cell,
@@ -429,12 +434,28 @@ fn no_thread(whose: &Whose, error: io::Error) -> NoWorker {
     busy
 }
 /// Wait for a place, and report it if the system has no thread for that.
-async fn admitted(limit: &Concurrency, whose: &Whose) -> Result<Place, NoPlace> {
-    limit.acquire().await.inspect_err(|busy| {
+async fn admitted(limit: &Concurrency, stake: Stake, whose: &Whose) -> Result<Held, NoPlace> {
+    limit.turn(stake).await.inspect_err(|busy| {
         if matches!(busy, NoPlace::NoThread(_)) {
             whose.failure(Phase::Spawn, Failed::internal(busy.clone().into()));
         }
     })
+}
+/// The same with an upload that nobody reads before there is a place. It is parked
+/// for as long: whoever has the place may need the room that it takes up.
+async fn admitted_with(
+    limit: &Concurrency,
+    body: &mut Body,
+    whose: &Whose,
+) -> Result<Held, NoPlace> {
+    let mut turn = std::pin::pin!(admitted(limit, Stake::Unread, whose));
+    if let Some(done) = poll_once(turn.as_mut()).await {
+        return done;
+    }
+    body.park(true);
+    let done = turn.await;
+    body.park(false);
+    done
 }
 
 /// There is no worker to run a synchronous body: as many run as
@@ -733,6 +754,12 @@ impl App {
     /// the better one. It does not cover the body of a streamed reply, or the
     /// time it takes to send one.
     ///
+    /// Over HTTP/2 an upload whose call waits does not count against the window that
+    /// all requests of its connection share, so that those that have places get
+    /// theirs. It can take up as much memory as the window of its stream
+    /// (`stream_window` of [`Http2::limits`](super::Http2::limits)), and there are
+    /// never more of these than the limit has places and lets wait.
+    ///
     /// Offloaded calls also count against [`max_workers`](Self::max_workers),
     /// for which nobody waits: there can be a 503 for want of a worker after the
     /// wait for the place.
@@ -749,20 +776,25 @@ impl App {
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) {
         let (parallel, handler) = (parallel.clone(), Arc::new(handler));
-        self.synchronous(method, path, limit, move |workers, req, leave, whose| {
-            let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
-            async move {
-                let place = match admitted(&parallel, &whose).await {
-                    Ok(place) => place,
-                    Err(busy) => return busy.into(),
-                };
-                let job = move |req| {
-                    let _place = place;
-                    handler(req).into()
-                };
-                workers.run(req, leave, whose, job).await
-            }
-        });
+        self.synchronous(
+            method,
+            path,
+            limit,
+            move |workers, mut req, leave, whose| {
+                let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
+                async move {
+                    let held = match admitted_with(&parallel, &mut req.body, &whose).await {
+                        Ok(held) => held,
+                        Err(busy) => return busy.into(),
+                    };
+                    let job = move |req| {
+                        let _held = held;
+                        handler(req).into()
+                    };
+                    workers.run(req, leave, whose, job).await
+                }
+            },
+        );
     }
     /// A [`sync_route`](Self::sync_route) whose upload is received before the
     /// call waits for its place, so no client holds one by being slow. The
@@ -770,9 +802,17 @@ impl App {
     /// that fails is answered as a handler does that passes the
     /// [`BodyError`](crate::BodyError) on, and the handler is not called.
     ///
-    /// Every connection can have up to `limit` bytes in memory for this,
-    /// whatever the [`Concurrency`] limit. Only if that has no room for another
-    /// caller by the time the head is there, the 503 comes before the upload.
+    /// There are never more such uploads in memory, whole or in part, than the
+    /// [`Concurrency`] limit has places and lets wait, whatever the number of
+    /// connections and of requests on each. Each has up to `limit` bytes, until the
+    /// handler has returned, and longer only if that passes them on. Whoever comes
+    /// when there is no room gets the 503 before the upload.
+    ///
+    /// So an upload under way counts as one that waits, and a slow client keeps that
+    /// room for as long as `upload_timeout` and `upload_total` allow. With no queue
+    /// at all there are as many uploads as places, and one can still get a 503 at
+    /// its end, if others have taken the places meanwhile. The time to wait for a
+    /// place, and the order, begin once all of the upload is there.
     ///
     /// ```
     /// use std::time::Duration;
@@ -807,19 +847,19 @@ impl App {
             move |workers, mut req, leave, whose| {
                 let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
                 async move {
-                    if parallel.is_full() {
+                    let Some(seat) = parallel.seat() else {
                         return unavailable();
-                    }
+                    };
                     let data = match req.body.receive(leave.holds()).await {
                         Ok(data) => data,
                         Err(error) => return error.into(),
                     };
-                    let place = match admitted(&parallel, &whose).await {
-                        Ok(place) => place,
+                    let held = match admitted(&parallel, Stake::Whole(seat), &whose).await {
+                        Ok(held) => held,
                         Err(busy) => return busy.into(),
                     };
                     let job = move |req| {
-                        let _place = place;
+                        let _held = held;
                         handler(req, data).into()
                     };
                     workers.run(req, leave, whose, job).await

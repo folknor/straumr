@@ -27,6 +27,13 @@ use std::{
 /// thread of the process keeps the time for as long as anybody waits with a
 /// timeout.
 ///
+/// An upload that is received before its call waits, see
+/// [`App::collected_route`](super::App::collected_route), counts as one that
+/// waits from its beginning, and keeps others out that would have to wait. It has
+/// no place yet, and takes a free one from nobody. So one that finds none left at
+/// its end waits in any case, also if as many do as may. Only without a queue
+/// nobody ever waits.
+///
 /// Every place counts, whoever has it. A caller that has one and asks for
 /// another of the same limit, such as a layer around a route with that limit,
 /// can wait for itself, until the timeout.
@@ -49,6 +56,12 @@ struct Shared {
 #[derive(Default)]
 struct Line {
     taken: usize,
+    /// Uploads under way whose calls have yet to ask for a place. There is room
+    /// for them, as for those who wait.
+    arriving: usize,
+    /// The [`Seat`]s there are. Those outlive a wait whose time is up, for as long
+    /// as nobody has let go of the upload.
+    bodies: usize,
     /// How many have ever waited, which numbers them.
     joined: u64,
     /// In the order they came. All have the same time, so the first is also
@@ -94,6 +107,14 @@ impl Line {
     }
 }
 impl Shared {
+    /// Those who have a place, wait for one or are to wait for one.
+    fn capacity(&self) -> usize {
+        self.parallel.saturating_add(self.queue)
+    }
+    /// Whether another one could wait.
+    fn has_room(&self, line: &Line) -> bool {
+        line.taken + line.waiting.len() + line.arriving < self.capacity()
+    }
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -177,14 +198,20 @@ impl Concurrency {
     /// There is no place, or none in time. A handler that returns the error
     /// answers 503.
     pub async fn acquire(&self) -> Result<Place, NoPlace> {
+        Ok(self.turn(Stake::None).await?.place)
+    }
+    /// Wait for a place with whatever there is in memory for the caller.
+    pub(super) fn turn(&self, stake: Stake) -> Turn<'_> {
         Turn {
             limit: self,
             id: None,
+            stake,
         }
-        .await
     }
     /// [`acquire`](Self::acquire) for synchronous code, which waits on its
     /// thread. That may not be the one that whoever has a place needs to go on.
+    /// A request body that is kept meanwhile holds up the others of its HTTP/2
+    /// connection, see [`Http2`](super::Http2).
     ///
     /// # Errors
     ///
@@ -192,14 +219,23 @@ impl Concurrency {
     pub fn acquire_blocking(&self) -> Result<Place, NoPlace> {
         block_on(self.acquire())
     }
-    /// Whether somebody who comes now would be refused at once.
-    pub(super) fn is_full(&self) -> bool {
+    /// Room for an upload that is about to be received, whose call then asks
+    /// for a [`turn`](Self::turn). None if whoever comes now cannot even wait.
+    pub(super) fn seat(&self) -> Option<Seat> {
+        let shared = &self.0;
         let mut wakes = Vec::new();
-        let mut line = self.0.line();
+        let mut line = shared.line();
         line.expire(&mut wakes);
-        let full = line.taken >= self.0.parallel && line.waiting.len() >= self.0.queue;
-        self.0.tell(line, wakes);
-        full
+        let free = shared.has_room(&line) && line.bodies < shared.capacity();
+        if free {
+            line.arriving += 1;
+            line.bodies += 1;
+        }
+        shared.tell(line, wakes);
+        free.then(|| Seat {
+            limit: self.clone(),
+            arriving: true,
+        })
     }
 }
 impl fmt::Debug for Concurrency {
@@ -226,13 +262,78 @@ impl Drop for Place {
     }
 }
 
+/// What of an upload is in memory for a call under a [`Concurrency`] limit. There
+/// are never more of these than the limit has places and lets wait, which bounds
+/// that memory. So it goes with the upload, and is dropped after that.
+#[derive(Debug)]
+pub(super) struct Seat {
+    limit: Concurrency,
+    /// The call has yet to get a place or to wait for one.
+    arriving: bool,
+}
+impl Drop for Seat {
+    fn drop(&mut self) {
+        // It keeps nobody waiting, so nobody is to be woken for it.
+        let mut line = self.limit.0.line();
+        line.bodies -= 1;
+        line.arriving -= usize::from(self.arriving);
+    }
+}
+/// What a caller has in memory while it waits.
+#[derive(Debug)]
+pub(super) enum Stake {
+    /// Nothing that this limit knows of.
+    None,
+    /// An unread upload, if it has to wait. It gets its seat then.
+    Unread,
+    /// All of an upload.
+    Whole(Seat),
+}
+/// A place, and the seat of whoever has one. That goes first: whoever finds the
+/// place free finds a seat as well.
+#[derive(Debug)]
+pub(super) struct Held {
+    _seat: Option<Seat>,
+    place: Place,
+}
+
 /// One caller, who is in the line while it has a number.
-struct Turn<'a> {
+pub(super) struct Turn<'a> {
     limit: &'a Concurrency,
     id: Option<u64>,
+    stake: Stake,
+}
+impl Turn<'_> {
+    /// Whether it may not wait, now that there is no free place.
+    fn is_refused(&self, line: &Line) -> bool {
+        let shared = &self.limit.0;
+        match self.stake {
+            Stake::None => !shared.has_room(line),
+            Stake::Unread => !shared.has_room(line) || line.bodies >= shared.capacity(),
+            // It has been counted since its upload began.
+            Stake::Whole(_) => shared.queue == 0,
+        }
+    }
+    /// From here on it counts by its place, or as one that waits.
+    fn arrive(&mut self, line: &mut Line) {
+        if let Stake::Whole(seat) = &mut self.stake
+            && std::mem::take(&mut seat.arriving)
+        {
+            line.arriving -= 1;
+        }
+    }
+    fn granted(&mut self) -> Held {
+        Held {
+            _seat: match std::mem::replace(&mut self.stake, Stake::None) {
+                Stake::Whole(seat) => Some(seat),
+                Stake::None | Stake::Unread => None,
+            },
+            place: Place(self.limit.clone()),
+        }
+    }
 }
 impl Future for Turn<'_> {
-    type Output = Result<Place, NoPlace>;
+    type Output = Result<Held, NoPlace>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // The line is not locked while a waker is cloned or dropped.
         let mut waker = cx.waker().clone();
@@ -248,7 +349,7 @@ impl Future for Turn<'_> {
             let now = line.expire(&mut wakes);
             if self.id.is_some()
                 || line.taken < shared.parallel
-                || line.waiting.len() >= shared.queue
+                || self.is_refused(&line)
                 || line.kept
                 || shared.timeout == Duration::MAX
                 || reservation.is_some()
@@ -260,7 +361,7 @@ impl Future for Turn<'_> {
         };
         let done = if let Some(id) = self.id {
             match line.settled.remove(&id) {
-                Some(Outcome::Granted) => Poll::Ready(Ok(Place(limit.clone()))),
+                Some(Outcome::Granted) => Poll::Ready(Ok(self.granted())),
                 Some(Outcome::Late) => Poll::Ready(Err(NoPlace::TimedOut)),
                 None => {
                     let waiter = line.waiting.get_mut(&id).expect("neither settled nor gone");
@@ -270,8 +371,9 @@ impl Future for Turn<'_> {
             }
         } else if line.taken < shared.parallel {
             line.taken += 1;
-            Poll::Ready(Ok(Place(limit.clone())))
-        } else if line.waiting.len() >= shared.queue {
+            self.arrive(&mut line);
+            Poll::Ready(Ok(self.granted()))
+        } else if self.is_refused(&line) {
             Poll::Ready(Err(NoPlace::Full))
         } else {
             // Install the keeper and its first waiter under the same lock.
@@ -290,6 +392,15 @@ impl Future for Turn<'_> {
             let id = line.joined;
             line.joined += 1;
             let end = Deadline::after(now, shared.timeout);
+            self.arrive(&mut line);
+            // With the ticket, so that nobody who waits is without.
+            if matches!(self.stake, Stake::Unread) {
+                line.bodies += 1;
+                self.stake = Stake::Whole(Seat {
+                    limit: limit.clone(),
+                    arriving: false,
+                });
+            }
             line.waiting.insert(id, Waiter { end, waker });
             self.id = Some(id);
             Poll::Pending
@@ -420,12 +531,12 @@ mod tests {
         let mut a = join(&limit, &bells[0]);
         let mut b = join(&limit, &bells[1]);
         assert!(matches!(now(&limit), Some(Err(NoPlace::Full))));
-        assert!(limit.is_full());
+        assert!(limit.seat().is_none());
         drop(first);
         assert_eq!((bells[0].rung(), bells[1].rung()), (1, 0));
         // It is the first one's, though that has not picked it up. Another one
         // can wait behind.
-        assert!(!limit.is_full());
+        assert!(limit.seat().is_some());
         assert!(poll(&mut b, &bells[1]).is_pending());
         let mut c = join(&limit, &bells[1]);
         let Poll::Ready(Ok(place)) = poll(&mut a, &bells[0]) else {
@@ -518,7 +629,7 @@ mod tests {
         let mut first = line.waiting.first_entry().unwrap();
         first.get_mut().end = Deadline::at(Instant::now());
         drop(line);
-        assert!(!limit.is_full());
+        assert!(limit.seat().is_some());
         assert_eq!(bell.rung(), 1);
         let next = Arc::<Bell>::default();
         let mut turn = join(&limit, &next);
@@ -528,6 +639,92 @@ mod tests {
             Poll::Ready(Err(NoPlace::TimedOut))
         ));
         assert!(matches!(poll(&mut turn, &next), Poll::Ready(Ok(_))));
+    }
+
+    fn seats(limit: &Concurrency) -> (usize, usize) {
+        let line = limit.0.line();
+        (line.arriving, line.bodies)
+    }
+    type Staked<'a> = Pin<Box<Turn<'a>>>;
+    fn ask(turn: &mut Staked<'_>) -> Poll<Result<Held, NoPlace>> {
+        turn.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Whoever comes in between, an upload that was let in gets its turn.
+    #[test]
+    fn a_seat_is_room_to_wait_later() {
+        let limit = Concurrency::with_queue(1, 1, Duration::MAX);
+        let two = [limit.seat().unwrap(), limit.seat().unwrap()];
+        assert!(limit.seat().is_none());
+        // They have no place yet, and take none from anybody.
+        let place = now(&limit).unwrap().unwrap();
+        assert!(matches!(now(&limit), Some(Err(NoPlace::Full))));
+        let mut turns = two.map(|seat| Box::pin(limit.turn(Stake::Whole(seat))));
+        for turn in &mut turns {
+            assert!(ask(turn).is_pending());
+        }
+        assert_eq!((counts(&limit), seats(&limit)), ((1, 2, 0), (0, 2)));
+        let [mut first, second] = turns;
+        drop(place);
+        let Poll::Ready(Ok(held)) = ask(&mut first) else {
+            panic!("no place");
+        };
+        // It has the upload as long as it runs, and so has one that waits.
+        assert_eq!(seats(&limit), (0, 2));
+        drop(second);
+        assert_eq!((counts(&limit), seats(&limit)), ((1, 0, 0), (0, 1)));
+        let given_up = limit.seat().unwrap();
+        assert!(limit.seat().is_none());
+        drop((held, given_up, first));
+        assert_eq!((counts(&limit), seats(&limit)), ((0, 0, 0), (0, 0)));
+    }
+
+    /// The place to wait is free, but not the memory: nobody has polled whoever is
+    /// late.
+    #[test]
+    fn an_upload_counts_until_somebody_lets_go_of_it() {
+        let limit = Concurrency::with_queue(1, 1, Duration::from_secs(9999));
+        let place = limit.acquire_blocking().unwrap();
+        let expire = || {
+            let mut line = limit.0.line();
+            let mut first = line.waiting.first_entry().unwrap();
+            first.get_mut().end = Deadline::at(Instant::now());
+        };
+        let mut turns = Vec::new();
+        for _ in 0..2 {
+            let mut turn = Box::pin(limit.turn(Stake::Unread));
+            assert!(ask(&mut turn).is_pending());
+            turns.push(turn);
+            expire();
+        }
+        assert!(limit.seat().is_none());
+        let full = ask(&mut Box::pin(limit.turn(Stake::Unread)));
+        assert!(matches!(full, Poll::Ready(Err(NoPlace::Full))));
+        // One with nothing in memory can wait.
+        drop(join(&limit, &Arc::default()));
+        for turn in &mut turns {
+            assert!(matches!(ask(turn), Poll::Ready(Err(NoPlace::TimedOut))));
+        }
+        drop(turns);
+        assert_eq!(seats(&limit), (0, 0));
+        // Whoever gets a place at once needs no seat.
+        drop(place);
+        let Poll::Ready(Ok(held)) = ask(&mut Box::pin(limit.turn(Stake::Unread))) else {
+            panic!("no place");
+        };
+        assert_eq!(seats(&limit), (0, 0));
+        drop(held);
+    }
+
+    #[test]
+    fn without_a_queue_an_upload_does_not_wait_either() {
+        let limit = Concurrency::new(1);
+        let mut turn = Box::pin(limit.turn(Stake::Whole(limit.seat().unwrap())));
+        assert!(limit.seat().is_none());
+        let place = limit.acquire_blocking().unwrap();
+        assert!(matches!(ask(&mut turn), Poll::Ready(Err(NoPlace::Full))));
+        drop((turn, place));
+        assert_eq!((counts(&limit), seats(&limit)), ((0, 0, 0), (0, 0)));
     }
 
     #[test]

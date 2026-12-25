@@ -85,6 +85,9 @@ pub(super) trait Feed: Send {
         buf: &mut [u8],
         blocks: bool,
     ) -> Poll<Result<usize, BodyError>>;
+    /// Nobody reads it for now, or somebody may again. For a source that shares
+    /// what it has room for with those of other requests.
+    fn park(&mut self, _on: bool) {}
 }
 /// A body that is all there.
 impl Feed for Cursor<Vec<u8>> {
@@ -222,6 +225,12 @@ impl Body {
     }
     pub(super) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BodyError> {
         poll_fn(|cx| self.poll_body(cx, buf)).await
+    }
+    /// See [`Feed::park`].
+    pub(super) fn park(&mut self, on: bool) {
+        if let Some(source) = &mut self.source {
+            source.park(on);
+        }
     }
     fn stop_waiting(&mut self) {
         if std::mem::take(&mut self.waits) {

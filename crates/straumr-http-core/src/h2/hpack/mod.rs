@@ -231,6 +231,8 @@ pub struct HeaderList {
     budget: usize,
     size: usize,
     oversized: bool,
+    /// The length of the first `:path` that was not stored.
+    lost_path: Option<usize>,
 }
 
 impl HeaderList {
@@ -243,6 +245,7 @@ impl HeaderList {
             budget,
             size: 0,
             oversized: false,
+            lost_path: None,
         }
     }
 
@@ -263,6 +266,7 @@ impl HeaderList {
         self.fields.clear();
         self.size = 0;
         self.oversized = false;
+        self.lost_path = None;
     }
 
     /// Empties the list and zeroes the bytes it held, including spare
@@ -336,9 +340,24 @@ impl HeaderList {
         !self.oversized
     }
 
+    /// The length of the value of `:path`, also if there was no room for it.
+    /// That tells a target that is too long from headers that are.
+    pub(crate) fn path_len(&self) -> Option<usize> {
+        self.get(":path").map(<[u8]>::len).or(self.lost_path)
+    }
+
+    /// Counts a field that is not to be stored. The name is `None` if it is
+    /// longer than any this side knows.
+    fn lose(&mut self, name: Option<&[u8]>, value: usize) {
+        if name == Some(b":path") {
+            let _ = self.lost_path.get_or_insert(value);
+        }
+    }
+
     /// Adds a field if it fits the budget; returns whether it was stored.
     pub(crate) fn push(&mut self, field: HeaderField<'_>) -> bool {
         if !self.account(field.size()) {
+            self.lose(Some(field.name), field.value.len());
             return false;
         }
         let at = self.bytes.len();

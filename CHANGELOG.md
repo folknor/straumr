@@ -6,6 +6,38 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-server** and **straumr-http-core**: The web servers hold a request over HTTP/2 to
+  the limits in `ExchangeConfig::limits`, as over HTTP/1.1, and answer with the same 414 or
+  431. The number of fields had no limit there, and the others differed. For the engine alone
+  there is `h2::conn::Config::request_limits`, and `Rejection::OverLimit` says which one it
+  was. Unless set, `max_header_list_size` follows from these limits, about 36 KiB in place of
+  16. The informational responses to one HTTP/2 request may together take no more than one
+  header list.
+- **straumr-server**: `App::collected_route` never has more uploads in memory than its
+  `Concurrency` limit has places and lets wait, and refuses the others before they are sent. It
+  held one for every request of every connection. An upload under way counts as one that waits,
+  so give the limit a queue: with `Concurrency::new` there are no more uploads than places.
+- **straumr-server**: Over HTTP/2, uploads that wait for their place in an `App::sync_route` no
+  longer use up the window of the connection, which stopped those that had places until they
+  got a 408. Added `Connection::set_parked` to the engine in straumr-http-core.
+- **straumr-http**, **straumr-proxy** and **straumr-ws**: `Config::resolver`,
+  `ClientLimits::dns` and `ClientLimits::attempt_delay` now also hold with an
+  `HttpConnector`, which ignored them: for direct routes, for the name of the proxy, and
+  for an origin behind a SOCKS proxy that takes addresses only. Added
+  `Dialer::with_resolver`, `with_dns_pool` and `with_attempt_delay`. A resolver is no
+  longer asked about addresses and `localhost` names. **Breaking changes**: `Connector`
+  has one method, `connect(&self, Target) -> Connect<'_>`. The settings are in
+  `Target::options`, a `DialOptions`, in place of `Target::keepalive`. Call
+  `Target::connect` to have a connector held to the deadline. Removed `connect_until` and
+  `ConnectUntil`. `DialOptions::resolve` and `dial` replace `socket::resolve`,
+  `socket::dial` and `DnsPool::resolve`. In straumr-proxy, `Lookup::options` is new and
+  `Dial::options` replaces `Dial::keepalive`.
+- **straumr-http**: A load of the configured roots that takes longer than the connect
+  timeout is finished and kept. It began again with every request, and none succeeded.
+- **straumr-proxy**: **Breaking change**: `LoginPolicy::new` returns a `Result`. It reads
+  an entry as the host of a proxy URL is read, so an international name, `[::1]` and
+  `127.1` now match, and refuses one that is no host, such as `proxy.example:8080`. These
+  never matched, and Basic was sent in place of NTLM or Negotiate.
 - **straumr-server**: Both the blocking and Tokio web servers now speak HTTP/2. By
   default they offer it over TLS 1.3. With `tls::Acceptor::with_config` the ALPN list has
   to name `h2` and `http/1.1`: an empty list offers HTTP/1.1 alone. Set

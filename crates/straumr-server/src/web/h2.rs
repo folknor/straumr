@@ -61,7 +61,8 @@ use straumr_http_core::{
 /// - A handler can go on reading the request body after it has answered, for as
 ///   long as the reply is being sent. The connection's window is shared by all its
 ///   requests, so whoever keeps a body without reading it holds up the others.
-///   Drop it instead.
+///   Drop it instead. One that waits for its place in a
+///   [`sync_route`](App::sync_route) does not.
 /// - There are no upgrades. A 101, and a 2xx to `CONNECT`, gives a 500 with
 ///   [`HandoffRefused`](crate::HandoffRefused).
 /// - [`Response::close`](crate::Response::close) and an error that would end an
@@ -72,8 +73,11 @@ use straumr_http_core::{
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Http2 {
     /// What a client may do, and how much it may have under way. The server
-    /// sets three of these itself: `auto_release`, `connect_protocol` and
-    /// `max_output`.
+    /// sets four of these itself: `auto_release`, `connect_protocol`, `max_output`
+    /// and `request_limits`. Those are the
+    /// [`limits`](crate::ExchangeConfig::limits) of [`Config::exchange`], so that a
+    /// request meets the same ones in both versions. With `max_header_list_size`
+    /// there can be a lower one here.
     pub limits: crate::h2::conn::Config,
     /// Also speak HTTP/2 with a client that begins with that, without having
     /// asked. This is for connections whose encryption the server knows nothing
@@ -457,6 +461,7 @@ impl<'a> Conn<'a> {
             .limits
             .auto_release(false)
             .connect_protocol(false)
+            .request_limits(cfg.exchange.limits)
             // A frame always fits while there is room at all.
             .max_output(2 * OUTPUT);
         Self {
@@ -631,6 +636,9 @@ impl<'a> Conn<'a> {
             if stream.open {
                 self.engine.release(id(number), look.taken);
                 self.engine.discard(id(number), look.dropped);
+                if let Some(on) = look.parks {
+                    self.engine.set_parked(id(number), on);
+                }
                 if look.wanted && std::mem::take(&mut stream.expects) && stream.head.is_none() {
                     // The engine refuses it once there is a final head.
                     let status = straumr_http_core::status::CONTINUE;
@@ -712,8 +720,8 @@ impl<'a> Conn<'a> {
                     Event::Rejected { reason, .. } => {
                         // An idle connection has buffers again for that.
                         self.shrunk = false;
-                        if matches!(reason, Rejection::HeadersTooLarge) {
-                            // The engine queued a 431 without going through fill.
+                        if matches!(reason, Rejection::HeadersTooLarge | Rejection::OverLimit(_)) {
+                            // The engine queued a 431 or 414 without going through fill.
                             self.owed = self.said();
                             let _kept = self.busy(link, Phase::Response);
                             self.served = true;

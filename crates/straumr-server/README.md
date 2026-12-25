@@ -127,7 +127,9 @@ fn main() -> io::Result<()> {
 - **Limits on concurrency:** `Concurrency::with_queue` lets so many run at once,
   and so many more wait, for a time you set, before the answer is 503. Give the
   same one to as many routes as should share it: `App::collected_route` receives
-  the upload before the wait, `App::sync_route` leaves it to the handler, and
+  the upload before the wait, and refuses one before it is sent if there is no
+  room to wait, so that no more uploads are in memory than may run and wait.
+  `App::sync_route` leaves the upload to the handler, and
   `Concurrency::acquire` is for handlers and layers. A request that waits has no
   thread, unless it is behind a `sync_layer`.
 - **Compression:** `App::compress` sends the replies of an app with gzip or

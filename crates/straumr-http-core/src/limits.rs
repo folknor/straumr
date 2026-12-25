@@ -136,16 +136,39 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Parser budgets for an HTTP/1 rendering of an HTTP/2 field list.
-    pub(crate) fn synthetic(list_bytes: usize) -> Self {
-        let bytes = list_bytes.saturating_add(64).min(HARD_CAP);
-        Self {
-            start_line: bytes,
-            header_bytes: bytes,
-            field_line: bytes,
-            // Each entry costs at least 32 bytes. Allow two generated fields.
-            headers: (list_bytes / 32 + 2).min(MAX_FIELDS),
-            ..Self::new().with_max_body(crate::BodyLimit(u64::MAX))
+    /// How large an HTTP/2 field list has to be allowed to be so that it is
+    /// these limits that bind, for a head and for trailers. That counts 32 bytes
+    /// for each field, where a line of HTTP/1.1 has four for its colon, space and
+    /// end. A cookie that is one field of several costs 36 more than its place
+    /// in the one line that HTTP/1.1 has for all of them, so that is allowed for
+    /// each field there may be. Only more cookies than that can still make a
+    /// list too large whose rendering is within the limits.
+    pub(crate) const fn field_list_size(&self) -> u32 {
+        const PER_FIELD: usize = 36;
+        /// The pseudo-fields beside their values.
+        const PSEUDO: usize = 256;
+        const fn section(bytes: usize, fields: usize) -> usize {
+            // No line is shorter than four bytes.
+            let most = bytes / 4;
+            bytes + PER_FIELD * if fields < most { fields } else { most }
+        }
+        // A host beside the authority is there twice, and written once.
+        let host = if self.field_line < self.header_bytes {
+            self.field_line
+        } else {
+            self.header_bytes
+        };
+        let head = section(self.max_head_bytes(), self.headers) + host + PSEUDO;
+        let trailers = section(self.max_trailer_bytes(), self.max_trailer_fields());
+        let size = if head > trailers { head } else { trailers };
+        // The caps on each keep this far below the most there is.
+        if size > u32::MAX as usize {
+            u32::MAX
+        } else {
+            #[allow(clippy::cast_possible_truncation)] // Just checked.
+            {
+                size as u32
+            }
         }
     }
 
@@ -656,16 +679,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synthetic_limits_cover_empty_and_saturated_lists() {
-        let small = Limits::synthetic(0);
-        assert_eq!(small.max_start_line(), 64);
-        assert_eq!(small.max_headers(), 2);
-        let large = Limits::synthetic(usize::MAX);
-        assert_eq!(large.max_start_line(), HARD_CAP);
-        assert_eq!(large.max_header_bytes(), HARD_CAP);
-        assert_eq!(large.max_field_line(), HARD_CAP);
-        assert_eq!(large.max_headers(), MAX_FIELDS);
-        assert_eq!(large.max_body().0, u64::MAX);
+    fn a_field_list_has_room_for_whatever_the_limits_allow() {
+        let limits = Limits::new();
+        let head = 24 * 1024 + 100 * 36;
+        assert_eq!(limits.field_list_size(), head + 8 * 1024 + 256);
+        let trailers = limits.try_with_max_trailer_bytes(1 << 20).unwrap();
+        assert_eq!(trailers.field_list_size(), (1 << 20) + 100 * 36);
+        // Many fields of nothing are no reason for a large list.
+        let few = limits
+            .try_with_max_headers(MAX_FIELDS)
+            .and_then(|l| l.try_with_max_header_bytes(400))
+            .and_then(|l| l.try_with_max_head_bytes(400))
+            .unwrap();
+        assert_eq!(few.field_list_size(), 400 + 100 * 36 + 400 + 256);
+        let most = limits
+            .try_with_max_start_line(HARD_CAP)
+            .and_then(|l| l.try_with_max_header_bytes(HARD_CAP))
+            .and_then(|l| l.try_with_max_field_line(HARD_CAP))
+            .and_then(|l| l.try_with_max_headers(MAX_FIELDS))
+            .unwrap();
+        let size = most.field_list_size() as usize;
+        assert_eq!(size, 3 * HARD_CAP + MAX_FIELDS * 36 + 256);
     }
 
     #[test]

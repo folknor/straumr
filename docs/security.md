@@ -143,16 +143,26 @@ The web listeners in `straumr-server` enable HTTP/2 by default. Set
 
 The limits below keep a peer from using up memory or processing time. The web
 server takes them from `Http2::limits`, whose defaults are given here, except
-that it sets `max_output`, `auto_release` and `connect_protocol` itself. The
+that it sets `max_output`, `auto_release`, `connect_protocol` and
+`request_limits` itself. The
 client has settings for some of them in `ClientLimits`, and uses the same
 defaults for the others.
 
-- **Header size:** a decoded header list may take 16 KiB on the server
-  (`max_header_list_size`, at most 16 MiB) and 64 KiB on the client
-  (`ClientLimits::h2_response_header_list_size`), counting 32 bytes for each
-  field beside its name and value. A request whose headers are over that is
-  answered with `431`, and one whose response headers are over it fails on the
-  client. The connection goes on.
+- **Request heads:** the web server holds a request to the same limits over both
+  versions of HTTP, those of `ExchangeConfig::limits`: by default 8 KiB for the
+  request line, 16 KiB for all header lines and 100 of them, and 8 KiB for one.
+  A request over HTTP/2 is measured as it reads in HTTP/1.1, where several
+  `cookie` fields are one, and the answer is the same `414` or `431`. Trailers
+  are held to the limits for trailers. The connection goes on.
+- **Header lists:** a decoded header list, counting 32 bytes for each field beside
+  its name and value, may take 64 KiB on the client
+  (`ClientLimits::h2_response_header_list_size`), and informational responses to
+  one request no more than that together. On the server the limit
+  (`max_header_list_size`) is as large as the limits above need, about 36 KiB
+  by default, unless you set a lower one. Only cookies that come as more fields
+  than a request may have can be over it and not over those. A request over it is
+  answered with `431`, or `414` for its target, and one whose response headers
+  are over it fails on the client. The connection goes on.
 - **Header blocks:** one encoded block may take 64 KiB, or as much as the header list
   limit if that is larger (`max_header_block`). It may come in 32 `CONTINUATION`
   frames and one more for each full 16 KiB of that budget, so in 36 by default
@@ -171,6 +181,16 @@ defaults for the others.
   if all windows grow fully and readers stall. This excludes completed bodies
   retained after connections close, decoding buffers and other overhead.
   Lower `ClientLimits::connections` to reduce the aggregate window budget.
+- **Uploads that wait for a place** under a `web::Concurrency` limit leave the
+  connection's window to those that have one. Each can take up to its
+  `stream_window` in a `sync_route` and up to the `BodyLimit` of the route in a
+  `collected_route`, and there are never more of them, across all connections,
+  than the limit has places and lets wait. There is no such bound for an async
+  handler that collects its upload (`Body::collect`): that can take the
+  `BodyLimit` for every request, so for `max_concurrent_streams` on each of
+  `Admission::max_connections`. Take a place with `Concurrency::acquire` before
+  you collect, from a limit where nobody waits (`Concurrency::new`): a handler
+  that waits with an unread body holds up the other uploads of its connection.
 - **Uploads that outlive their requests**: with `OnDisconnect::Ignore` a handler can
   still read an upload that had arrived in full when its client cancelled, which gives
   the client that part of the connection's window back. The server keeps up

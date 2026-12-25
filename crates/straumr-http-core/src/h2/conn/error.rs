@@ -242,6 +242,12 @@ pub enum Rejection {
     /// server answers a request head with `431`. For request trailers and on
     /// a client the stream is reset with `PROTOCOL_ERROR`.
     HeadersTooLarge,
+    /// Server: the section, written as HTTP/1.1, was over one of the
+    /// [`request_limits`](super::Config::request_limits). The error is the one
+    /// that the same request gets there, and a head is answered with its
+    /// [`status`](crate::PeerError::status), `414` or `431`. For trailers the
+    /// stream is reset with `PROTOCOL_ERROR`.
+    OverLimit(crate::PeerError),
     /// Server: over `SETTINGS_MAX_CONCURRENT_STREAMS`, reset with
     /// `REFUSED_STREAM`.
     TooManyStreams,
@@ -255,6 +261,7 @@ impl std::fmt::Display for Rejection {
         f.write_str(match self {
             Self::Malformed(_) => "the peer sent a malformed message",
             Self::HeadersTooLarge => "a field section is over the size this side allows",
+            Self::OverLimit(_) => "a request is over a limit of this side",
             Self::TooManyStreams => "the peer opened more streams than this side allows",
             Self::TooManyInterim => "the peer sent more interim responses than this side allows",
         })
@@ -265,6 +272,7 @@ impl std::error::Error for Rejection {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Malformed(rule) => Some(rule),
+            Self::OverLimit(error) => Some(error),
             _ => None,
         }
     }

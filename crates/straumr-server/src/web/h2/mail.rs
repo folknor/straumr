@@ -81,6 +81,8 @@ pub(super) struct Look {
     pub dropped: usize,
     /// It waits for the body, and has nothing of it yet.
     pub wanted: bool,
+    /// The body is left alone from now on, or no longer.
+    pub parks: Option<bool>,
     /// The work on the request is over.
     pub done: bool,
     /// When to [tick](Mail::tick).
@@ -115,6 +117,8 @@ struct Inner {
     lost: Option<BodyError>,
     taken: usize,
     dropped: usize,
+    /// If the connection has yet to hear of that.
+    parks: Option<bool>,
     reader: Option<Waker>,
     /// Since when a read has found nothing, what was waited for before that, and
     /// what has come of it. This goes on until something comes, also if that read
@@ -178,6 +182,7 @@ impl Mail {
                 lost: None,
                 taken: 0,
                 dropped: 0,
+                parks: None,
                 reader: None,
                 waits: None,
                 waited: Duration::ZERO,
@@ -213,6 +218,7 @@ impl Mail {
             due: std::mem::take(&mut inner.due),
             taken: std::mem::take(&mut inner.taken),
             dropped: std::mem::take(&mut inner.dropped),
+            parks: inner.parks.take(),
             wanted: inner.reader.is_some() && !inner.ended && inner.at == inner.data.len(),
             done: inner.done,
             until: inner.armed,
@@ -522,6 +528,11 @@ impl Mail {
         drop(waited);
         Poll::Pending
     }
+    fn park(&self, on: bool) {
+        let mut inner = lock(&self.inner);
+        inner.parks = Some(on);
+        self.ring(inner);
+    }
     fn let_go(&self) {
         let mut inner = lock(&self.inner);
         inner.unwanted = true;
@@ -560,6 +571,9 @@ impl Feed for Incoming {
         _: bool,
     ) -> Poll<Result<usize, BodyError>> {
         self.0.poll_data(cx, out)
+    }
+    fn park(&mut self, on: bool) {
+        self.0.park(on);
     }
 }
 impl Drop for Incoming {

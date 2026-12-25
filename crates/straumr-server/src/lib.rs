@@ -201,6 +201,8 @@ impl Default for TransportConfig {
 /// HTTP policy. The default serves a single bounded request.
 #[derive(Clone, Copy, Debug)]
 pub struct ExchangeConfig {
+    /// What one message may be. The web servers hold a request to these over
+    /// HTTP/2 as well, except for those on chunks.
     pub limits: Limits,
     pub head_errors: HeadErrors,
     pub head_timeouts: HeadTimeouts,

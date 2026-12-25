@@ -92,16 +92,22 @@ impl Connection<Server> {
         Ok(())
     }
 
-    /// Answers a request that is over the limit. The application never sees it.
-    fn refuse_oversized(&mut self, stream: StreamId, end_stream: bool) -> Handled {
-        self.events.push_back(Queued::Rejected {
-            stream,
-            reason: Rejection::HeadersTooLarge,
-        });
+    /// Answers a request that is over a limit. The application never sees it.
+    fn refuse_oversized(
+        &mut self,
+        stream: StreamId,
+        reason: Rejection,
+        end_stream: bool,
+    ) -> Handled {
+        self.events.push_back(Queued::Rejected { stream, reason });
         // It is charged as a reset, and is no response completed: that would pay
         // for the charge, several times over.
         let paid = self.ledger.reset()?;
-        let status = crate::status::REQUEST_HEADER_FIELDS_TOO_LARGE.into();
+        let error = match reason {
+            Rejection::OverLimit(error) => error,
+            _ => crate::PeerError::HeadersTooLarge,
+        };
+        let status = error.status().as_status().into();
         let section = Section::response(Kind::Other, status, &[], true);
         debug_assert!(section.is_ok(), "there are no fields to refuse");
         if let Ok((section, _)) = section {
@@ -119,7 +125,8 @@ impl Connection<Server> {
     fn request_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
         let id = stream.value();
         if let Some(s) = self.streams.get(&id) {
-            if let Err(error) = Self::receive_trailers(s, &mut self.list, end_stream) {
+            if let Err(error) = Self::receive_trailers(s, &mut self.list, &self.limits, end_stream)
+            {
                 return self.reset_for_peer(stream, error, end_stream);
             }
             self.end_peer(stream);
@@ -154,7 +161,8 @@ impl Connection<Server> {
             return self.refuse(stream, ErrorCode::REFUSED_STREAM, end_stream);
         }
         if self.list.is_oversized() {
-            return self.refuse_oversized(stream, end_stream);
+            let reason = fields::over_budget(&self.list, &self.limits);
+            return self.refuse_oversized(stream, reason, end_stream);
         }
         let mut s = Stream {
             peer_ended: end_stream,
@@ -167,6 +175,8 @@ impl Connection<Server> {
             sent: 0,
             recv_window: i64::from(self.config.stream_window),
             held: 0,
+            parks: false,
+            parked: 0,
             unreleased: 0,
             send_window: i64::from(self.peer.initial_window_size),
             wants_write: false,
@@ -181,11 +191,11 @@ impl Connection<Server> {
             &mut self.slots,
         ) {
             Ok(m) => m,
+            Err(reason @ Rejection::OverLimit(_)) => {
+                return self.refuse_oversized(stream, reason, end_stream);
+            }
             Err(reason) => {
-                self.events.push_back(Queued::Rejected {
-                    stream,
-                    reason: Rejection::Malformed(reason),
-                });
+                self.events.push_back(Queued::Rejected { stream, reason });
                 return self.refuse(stream, ErrorCode::PROTOCOL_ERROR, end_stream);
             }
         };
@@ -229,6 +239,7 @@ impl Connection<Server> {
     fn receive_trailers(
         s: &Stream<ServerStream>,
         list: &mut HeaderList,
+        limits: &Limits,
         end_stream: bool,
     ) -> Result<(), StreamError> {
         if s.peer_ended {
@@ -238,6 +249,8 @@ impl Connection<Server> {
             Err(Rejection::Malformed(Malformed::TrailersWithoutEnd))
         } else if list.is_oversized() {
             Err(Rejection::HeadersTooLarge)
+        } else if let Err(error) = fields::check_trailer_limits(list, limits) {
+            Err(Rejection::OverLimit(error))
         } else if s.data_length(true).is_some_and(|cl| cl != s.received) {
             Err(Rejection::Malformed(Malformed::ContentLength))
         } else {

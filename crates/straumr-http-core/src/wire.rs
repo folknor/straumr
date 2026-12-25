@@ -108,6 +108,17 @@ pub(crate) fn write_request_line<O: Output + ?Sized>(out: &mut O, method: &[u8],
     out.put(b"\r\n");
 }
 
+/// How long the line of [`write_request_line`] is, by the lengths of the two.
+pub(crate) fn request_line_len(method: usize, target: usize) -> usize {
+    let rest: usize = request_line(b"", b"").iter().map(|part| part.len()).sum();
+    method + target + rest + b"\r\n".len()
+}
+
+/// How long the line of [`write_field`] is.
+pub(crate) fn field_line_len(name: &[u8], value: &[u8]) -> usize {
+    name.len() + b": ".len() + value.len() + b"\r\n".len()
+}
+
 pub(crate) fn write_field<O: Output + ?Sized>(out: &mut O, name: impl AsRef<[u8]>, value: &[u8]) {
     write_field_parts(out, name.as_ref(), |out| out.put(value));
 }
@@ -142,6 +153,15 @@ pub(crate) fn push_last_chunk_with_trailers<O: Output + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_lengths_of_lines_are_those_that_are_written() {
+        let mut line = Vec::new();
+        write_request_line(&mut line, b"GET", b"/a?b");
+        assert_eq!(line.len(), request_line_len(3, 4));
+        line.clear();
+        write_field(&mut line, "name", b"value");
+        assert_eq!(line.len(), field_line_len(b"name", b"value"));
+    }
     #[test]
     fn test_number_formatting() {
         let mut out = Vec::new();

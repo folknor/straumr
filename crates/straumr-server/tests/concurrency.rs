@@ -214,7 +214,8 @@ fn a_wait_that_takes_too_long_is_a_503() {
 /// fails to never has any.
 #[test]
 fn an_upload_is_received_before_the_wait() {
-    let limit = Concurrency::new(1);
+    // The slow one takes up room to wait.
+    let limit = Concurrency::with_queue(1, 1, TIME);
     let (ran, seen) = mpsc::channel();
     let mut app = App::default();
     app.collected_route(Method::POST, "/", BodyLimit(5), &limit, move |_, body| {

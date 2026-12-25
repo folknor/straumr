@@ -120,7 +120,8 @@ pub struct Config {
     connection_window: u32,
     max_frame_size: u32,
     header_table_size: u32,
-    max_header_list_size: u32,
+    request_limits: Limits,
+    max_header_list_size: Option<u32>,
     max_interim: u16,
     max_header_block: Option<u32>,
     max_continuations: Option<u32>,
@@ -152,7 +153,8 @@ impl Config {
             connection_window: 1024 * 1024,
             max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
             header_table_size: frame::INITIAL_HEADER_TABLE_SIZE,
-            max_header_list_size: 16 * 1024,
+            request_limits: Limits::new(),
+            max_header_list_size: None,
             max_interim: crate::Limits::new().max_interim(),
             max_header_block: None,
             max_continuations: None,
@@ -253,15 +255,44 @@ impl Config {
         self
     }
 
-    /// `SETTINGS_MAX_HEADER_LIST_SIZE` (default 16 KiB), in RFC 9113's
-    /// terms (each field's name and value plus 32). Capped at 16 MiB so
-    /// the HTTP parser can accept the advertised size. Each connection
+    /// Server: the limits that one request is held to over HTTP/1.1 as well
+    /// (default [`Limits::new`]). They are applied to the request as it reads
+    /// there, see [`Event::Request`], so that a client gets the same answer in
+    /// both versions: `414` or `431`, which counts as a reset, and the
+    /// connection goes on. A `cookie` that comes as several fields is one line,
+    /// and a body without `content-length` brings a `transfer-encoding`.
+    /// Trailers are held to those for trailers, as lines too.
+    ///
+    /// Used of them are those for the start line, the header and trailer
+    /// sections, their fields, one field line and the combined head. The size of
+    /// a body is for the caller to judge. The limits that HTTP/2 has of its own
+    /// come first: [`max_header_list_size`](Self::max_header_list_size),
+    /// [`max_header_block`](Self::max_header_block) and
+    /// [`max_continuations`](Self::max_continuations).
+    #[must_use]
+    pub const fn request_limits(mut self, limits: Limits) -> Self {
+        self.request_limits = limits;
+        self
+    }
+
+    /// `SETTINGS_MAX_HEADER_LIST_SIZE`, in RFC 9113's
+    /// terms (each field's name and value plus 32). Each connection
     /// can buffer this much decoded field data plus indexing overhead.
-    /// A request over the effective limit is
-    /// answered `431` (and counts as a reset), and the connection goes on.
+    ///
+    /// Until it is set, it is as large as the
+    /// [`request_limits`](Self::request_limits) need, some 36 KiB with their
+    /// defaults, so that those decide what is too large. Only a request with
+    /// more fields than they allow, because its cookies come one by one, can be
+    /// over this and not over them. Set it to have a lower limit in HTTP/2, or
+    /// for what a client accepts. The most that can be set is 16 MiB.
+    ///
+    /// A request over it is answered `431`, or `414` if its target alone is over
+    /// the limit for that (and counts as a reset), and the connection goes on.
+    /// On a client it holds for each response head, and for the
+    /// informational ones of one request together.
     #[must_use]
     pub const fn max_header_list_size(mut self, n: u32) -> Self {
-        self.max_header_list_size = clamp(n, 0, crate::limits::HARD_CAP_U32);
+        self.max_header_list_size = Some(clamp(n, 0, crate::limits::HARD_CAP_U32));
         self
     }
 
@@ -432,10 +463,19 @@ impl Config {
         self.header_table_size
     }
 
+    /// Effective value of [`request_limits`](Self::request_limits).
+    #[must_use]
+    pub const fn get_request_limits(&self) -> Limits {
+        self.request_limits
+    }
+
     /// Effective value of [`max_header_list_size`](Self::max_header_list_size).
     #[must_use]
     pub const fn get_max_header_list_size(&self) -> u32 {
-        self.max_header_list_size
+        match self.max_header_list_size {
+            Some(size) => size,
+            None => self.request_limits.field_list_size(),
+        }
     }
 
     /// Effective value of [`max_interim`](Self::max_interim).
@@ -449,7 +489,7 @@ impl Config {
     pub const fn get_max_header_block(&self) -> u32 {
         match self.max_header_block {
             Some(bytes) => bytes,
-            None => clamp(self.max_header_list_size, 64 * 1024, u32::MAX),
+            None => clamp(self.get_max_header_list_size(), 64 * 1024, u32::MAX),
         }
     }
 
@@ -569,7 +609,8 @@ fn documented_config_defaults() {
     assert_eq!(config.connection_window, 1024 * 1024);
     assert_eq!(config.max_frame_size, 16_384);
     assert_eq!(config.header_table_size, 4096);
-    assert_eq!(config.get_max_header_list_size(), 16 * 1024);
+    assert_eq!(config.get_request_limits(), Limits::new());
+    assert_eq!(config.get_max_header_list_size(), 36_624);
     let capped = config.max_header_list_size(u32::MAX);
     assert_eq!(
         capped.get_max_header_list_size() as usize,
@@ -968,6 +1009,10 @@ struct Stream<S> {
     /// released.
     recv_window: i64,
     held: u32,
+    /// Bytes that arrive now are parked, and those that were and are still not
+    /// released: the connection has them back already.
+    parks: bool,
+    parked: u32,
     unreleased: u32,
     send_window: i64,
     wants_write: bool,
@@ -1010,6 +1055,17 @@ struct Closing {
 }
 
 impl<S> Stream<S> {
+    /// Up to `n` bytes that were handed out and are done with: how many of them
+    /// were parked, and how many the connection has yet to get back.
+    fn take(&mut self, n: usize) -> (u32, u32) {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        let parked = n.min(self.parked);
+        let held = (n - parked).min(self.held);
+        self.parked -= parked;
+        self.held -= held;
+        (parked, held)
+    }
+
     fn take_writable(&mut self) -> bool {
         !self.local_ended && self.send_window > 0 && std::mem::take(&mut self.wants_write)
     }
@@ -1291,13 +1347,15 @@ impl<R: Role> Connection<R> {
             // takes effect only on SETTINGS ACK (RFC 9113 section 4.3.1).
             decoder: Decoder::new(frame::INITIAL_HEADER_TABLE_SIZE as usize),
             encoder: Encoder::new(config.encoder_table_size as usize),
-            list: HeaderList::new(config.max_header_list_size as usize),
+            list: HeaderList::new(config.get_max_header_list_size() as usize),
             block: Vec::new(),
             outbound: Vec::new(),
             collecting: None,
             synth: Vec::new(),
             slots: Vec::new(),
-            limits: Limits::synthetic(config.max_header_list_size as usize),
+            limits: config
+                .request_limits
+                .with_max_body(crate::BodyLimit(u64::MAX)),
             streams: BTreeMap::new(),
             recent_resets: VecDeque::new(),
             late_cap: (config.max_concurrent_streams as usize)
@@ -1345,7 +1403,10 @@ impl<R: Role> Connection<R> {
                 params.push((SettingId::ENABLE_CONNECT_PROTOCOL, 1));
             }
         }
-        params.push((SettingId::MAX_HEADER_LIST_SIZE, c.max_header_list_size));
+        params.push((
+            SettingId::MAX_HEADER_LIST_SIZE,
+            c.get_max_header_list_size(),
+        ));
         params.push((SettingId::NO_RFC7540_PRIORITIES, 1));
         if c.stream_window != frame::INITIAL_WINDOW_SIZE {
             params.push((SettingId::INITIAL_WINDOW_SIZE, c.stream_window));
@@ -1508,7 +1569,7 @@ impl<R: Role> Connection<R> {
         if self.slots.capacity() * size_of::<FieldSpan>() > retained_bytes {
             self.slots.shrink_to_fit();
         }
-        let section = self.config.max_header_list_size as usize;
+        let section = self.config.get_max_header_list_size() as usize;
         if section > retained_bytes {
             self.list = HeaderList::new(section);
         }
@@ -2103,12 +2164,18 @@ impl<R: Role> Connection<R> {
                     self.ledger.control()?
                 };
                 let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-                s.held = s.held.saturating_add(data_len);
+                let parked = if s.parks {
+                    s.parked = s.parked.saturating_add(data_len);
+                    data_len
+                } else {
+                    s.held = s.held.saturating_add(data_len);
+                    0
+                };
                 // Padding is never handed out, so it goes back at once. Even
                 // without any, this frame may have used up what the peer had
                 // left, so that it needs the credit released before.
                 self.stream_released(stream, pad);
-                self.release_connection(pad);
+                self.release_connection(pad + parked);
                 if data.is_empty() && !end_stream {
                     return Ok((Step::Nothing, paid));
                 }
@@ -2416,7 +2483,7 @@ impl<R: Role> Connection<R> {
         // Decode first, whatever happens to the stream: the HPACK table must
         // stay in step with the peer's.
         self.list
-            .set_budget(self.config.max_header_list_size as usize);
+            .set_budget(self.config.get_max_header_list_size() as usize);
         let block = std::mem::take(&mut self.block);
         let decoded = self.decoder.decode(&block, &mut self.list);
         self.block = block;
@@ -2542,10 +2609,31 @@ impl<R: Role> Connection<R> {
         let Some(s) = self.streams.get_mut(&stream.value()) else {
             return;
         };
-        let n = u32::try_from(n).unwrap_or(u32::MAX).min(s.held);
-        s.held -= n;
-        self.stream_released(stream, n);
-        self.release_connection(n);
+        let (parked, held) = s.take(n);
+        self.stream_released(stream, parked + held);
+        self.release_connection(held);
+    }
+
+    /// Whether the application leaves this stream's body alone for now, such as
+    /// that of a request that has yet to get its turn. Then the connection's
+    /// window has the bytes back that were handed out for it and are not
+    /// released, and those that still come, so that the other streams have
+    /// room. The stream gets no more than is left of its own window: that is
+    /// what one body can take up then, and nothing bounds all of them together
+    /// but the number of streams that this is on for.
+    ///
+    /// Release the bytes as always once they have been dealt with, also after
+    /// this was turned off again.
+    pub fn set_parked(&mut self, stream: StreamId, on: bool) {
+        let Some(s) = self.streams.get_mut(&stream.value()) else {
+            return;
+        };
+        s.parks = on;
+        if on {
+            let held = std::mem::take(&mut s.held);
+            s.parked += held;
+            self.release_connection(held);
+        }
     }
 
     /// Gives `n` bytes handed out in [`Event::Data`] back to the peer's
@@ -2556,9 +2644,8 @@ impl<R: Role> Connection<R> {
         let Some(s) = self.streams.get_mut(&stream.value()) else {
             return;
         };
-        let n = u32::try_from(n).unwrap_or(u32::MAX).min(s.held);
-        s.held -= n;
-        self.release_connection(n);
+        let (_, held) = s.take(n);
+        self.release_connection(held);
     }
 
     /// How many body bytes the peer takes now on this stream, by the stream's

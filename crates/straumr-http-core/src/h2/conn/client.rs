@@ -5,6 +5,8 @@ use super::*;
 // The public Sealed trait exposes this associated type through Role.
 pub struct ClientStream {
     interim: u16,
+    /// What those have taken, counted as `SETTINGS_MAX_HEADER_LIST_SIZE` does.
+    interim_size: usize,
 }
 
 impl sealed::Sealed for Client {
@@ -86,7 +88,12 @@ impl Connection<Client> {
                 });
                 return self.give_up(stream, ErrorCode::CANCEL, None, false);
             }
+            let size = s.role.interim_size.saturating_add(self.list.size());
+            if size > self.config.get_max_header_list_size() as usize {
+                return reject(self, Rejection::HeadersTooLarge);
+            }
             s.role.interim += 1;
+            s.role.interim_size = size;
             let step = Step::Informational { stream, status };
             return Ok((step, Paid::by(Bound::Stream)));
         }
@@ -184,6 +191,8 @@ impl Connection<Client> {
             sent: 0,
             recv_window: i64::from(self.config.stream_window),
             held: 0,
+            parks: false,
+            parked: 0,
             unreleased: 0,
             send_window: i64::from(self.peer.initial_window_size),
             wants_write: false,
