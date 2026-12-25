@@ -1,0 +1,183 @@
+//! The connector that a process has in common. Each test runs again in a process of its own,
+//! since the proxy settings and the roots are named by the environment.
+#![cfg(feature = "http-connector")]
+mod support;
+use std::{process::Command, sync::Arc};
+use straumr_http::{BlockingClient, Config, Request};
+use straumr_proxy::{ConnectError, Error, HttpConnector, ProxyConnector, Resolver, Target};
+use support::*;
+
+/// Set in the process that plays the application, to the name of its test.
+const APPLICATION: &str = "SHARED_CONNECTOR_APPLICATION";
+
+fn is_application(test: &str) -> bool {
+    std::env::var_os(APPLICATION).is_some_and(|running| running == test)
+}
+/// Runs this test alone in another process, with these variables and no other proxy settings.
+fn run_application(test: &str, environment: &[(&str, &str)]) {
+    let mut run = Command::new(std::env::current_exe().unwrap());
+    run.args([test, "--exact", "--nocapture", "--test-threads=1"]);
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "REQUEST_METHOD",
+    ] {
+        run.env_remove(name);
+    }
+    run.env(APPLICATION, test).envs(environment.iter().copied());
+    let run = run.output().unwrap();
+    let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
+    // A name that no test has is a success too.
+    let ran = out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
+    assert!(run.status.success() && ran, "{test}: {out}{err}");
+}
+
+/// What a client that is made for this request alone gets.
+fn get(connector: HttpConnector, url: &str) -> straumr_http::Result<String> {
+    let client = BlockingClient::new(Config {
+        connector: Arc::new(connector),
+        ..Config::default()
+    });
+    client.send(Request::get(url)?)?.text()
+}
+
+/// Whether the proxy's refusal was known, so that no password went out.
+fn remembered(error: &ConnectError) -> bool {
+    match error.error() {
+        Error::AuthenticationRejected { remembered } => *remembered,
+        error => panic!("{error:?}"),
+    }
+}
+
+#[test]
+fn a_refused_password_is_sent_once_by_the_whole_process() {
+    const TEST: &str = "a_refused_password_is_sent_once_by_the_whole_process";
+    if !is_application(TEST) {
+        let (addr, log) = proxy(Rules {
+            login: Some("another".into()),
+            ..Rules::default()
+        });
+        run_application(
+            TEST,
+            &[("HTTP_PROXY", &format!("http://user:wrong@{addr}"))],
+        );
+        let log = log.lock().unwrap();
+        let logins = log.iter().filter(|head| {
+            let head = String::from_utf8_lossy(head).to_lowercase();
+            head.contains("\r\nproxy-authorization: basic ")
+        });
+        // The first, that of the connector with its own memory, and the one after the user
+        // had dealt with it.
+        assert_eq!((logins.count(), log.len()), (3, 3));
+        return;
+    }
+    let known = |connector: HttpConnector| {
+        let error = get(connector, "http://origin.test/").unwrap_err();
+        let source = std::error::Error::source(&error).unwrap();
+        remembered(source.downcast_ref().unwrap())
+    };
+    let target = Target::parse("http://origin.test/").unwrap();
+    let tunnel_known = |connector: ProxyConnector| {
+        let error = connector.connect_blocking(&target).unwrap_err();
+        remembered(&error)
+    };
+    // Each is made anew, as by a program that reconnects.
+    assert!(!known(HttpConnector::shared()));
+    let all_know = || {
+        assert!(known(HttpConnector::shared()));
+        assert!(known(HttpConnector::shared().forward_http()));
+        assert!(known(HttpConnector::shared_without_roots()));
+        assert!(tunnel_known(ProxyConnector::shared()));
+        #[cfg(all(feature = "system-trust", any(windows, target_os = "macos")))]
+        {
+            assert!(known(HttpConnector::shared_system().unwrap()));
+            assert!(tunnel_known(ProxyConnector::shared_system().unwrap()));
+        }
+    };
+    all_know();
+
+    let own = ProxyConnector::new(Resolver::default());
+    assert!(!tunnel_known(own.clone()));
+    assert!(tunnel_known(own.clone()));
+    own.clear_refusals();
+    all_know();
+
+    HttpConnector::shared().proxies().clear_refusals();
+    assert!(!known(HttpConnector::shared_without_roots()));
+    all_know();
+}
+
+/// The roots are missing at first. What works without them, and what with them, once for the
+/// origin's TLS and once for the proxy's.
+#[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
+#[test]
+fn the_trust_of_the_machine_or_none() {
+    use straumr_http::ErrorKind;
+    const TEST: &str = "the_trust_of_the_machine_or_none";
+    /// The proxy decides about the HTTP slot alone, so HTTPS origins are reached directly.
+    const ORIGINS: &str = "SHARED_CONNECTOR_ORIGINS";
+    const LATER: &str = "SHARED_CONNECTOR_ROOTS";
+    if !is_application(TEST) {
+        let scratch = straumr_test_support::Scratch::new("shared-trust");
+        let path = |name: &str| scratch.path().join(name).to_str().unwrap().to_owned();
+        let (config, cert) = certified(&[b"http/1.1"]);
+        std::fs::write(path("later.pem"), cert.to_pem()).unwrap();
+        let (plain, _) = http_origin();
+        let (secure, _) = https_origin_as(config.clone());
+        let (addr, tunnels) = proxy(Rules {
+            tls: Some(config),
+            ..Rules::default()
+        });
+        run_application(
+            TEST,
+            &[
+                ("HTTP_PROXY", &format!("https://localhost:{}", addr.port())),
+                ("NO_PROXY", "<-loopback>"),
+                ("SSL_CERT_FILE", &path("roots.pem")),
+                ("SSL_CERT_DIR", ":"),
+                (LATER, &path("later.pem")),
+                (
+                    ORIGINS,
+                    &format!(
+                        "http://localhost:{} https://localhost:{}",
+                        plain.port(),
+                        secure.port()
+                    ),
+                ),
+            ],
+        );
+        assert_eq!(tunnels.lock().unwrap().len(), 1);
+        return;
+    }
+    let origins = std::env::var(ORIGINS).unwrap();
+    let (through_proxy, direct) = origins.split_once(' ').unwrap();
+    let refused = |connector: fn() -> HttpConnector| {
+        let kind = |url| get(connector(), url).unwrap_err().kind();
+        assert_eq!(kind(through_proxy), ErrorKind::ProxyCertificate);
+        assert_eq!(kind(direct), ErrorKind::OriginCertificate);
+    };
+
+    let missing = HttpConnector::shared_system().unwrap_err();
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound, "{missing}");
+    refused(HttpConnector::shared_without_roots);
+
+    let installed = std::env::var_os("SSL_CERT_FILE").unwrap();
+    std::fs::rename(std::env::var_os(LATER).unwrap(), &installed).unwrap();
+    let trusted = || {
+        for url in [through_proxy, direct] {
+            let page = get(HttpConnector::shared_system().unwrap(), url);
+            assert_eq!(page.unwrap(), "origin", "{url}");
+        }
+    };
+    // Whoever trusts nobody still does, and the bundle is read once.
+    get(HttpConnector::shared_system().unwrap(), direct).unwrap();
+    refused(HttpConnector::shared_without_roots);
+    std::fs::remove_file(installed).unwrap();
+    trusted();
+}

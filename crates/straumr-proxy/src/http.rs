@@ -1,6 +1,6 @@
 //! Routing and authentication for the HTTP client.
 use crate::{
-    ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TimeLimit,
+    ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TimeLimit, TlsPolicy,
     connector::Plan,
     forward::{Forward, Forwarded, Mode},
     network::Means,
@@ -11,14 +11,71 @@ use straumr_http::{
     ForwardExchange, ForwardProxy, LocalKind, PreparedForward, TlsPeer, Transport, TransportRoute,
 };
 
-/// CONNECT by default. Opt into absolute form with [Self::forward_http].
-#[derive(Debug, Clone, Default)]
+/// A [`ProxyConnector`] for the HTTP client and the WebSocket dialer. CONNECT by default.
+/// Opt into absolute form with [Self::forward_http].
+///
+/// Like that one, make it once and share it between clients and between reconnects, since
+/// it is what remembers refused logins and proxies that are down. Clones have the memory
+/// in common.
+#[derive(Debug, Clone)]
 pub struct HttpConnector {
     routes: ProxyConnector,
     forward: bool,
     refusals: bool,
 }
 impl HttpConnector {
+    /// Trust what this machine trusts and use its proxy settings:
+    /// [`ProxyConnector::shared_system`]. Each call gives a clone of the one connector of
+    /// this process.
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use straumr_proxy::HttpConnector;
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let connector = Arc::new(HttpConnector::shared_system()?);
+    /// let config = straumr_http::Config {
+    ///     connector: connector.clone(),
+    ///     ..Default::default()
+    /// };
+    /// // The same for WebSockets: `Dialer::new().with_connector(connector.clone())`.
+    /// // Once the user has dealt with a password that a proxy refused:
+    /// connector.proxies().clear_refusals();
+    /// # let _ = config;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// It fails where the trust is a bundle of roots and none is installed. A program that
+    /// can do without TLS goes on with [`Self::shared_without_roots`]:
+    ///
+    /// ```no_run
+    /// use straumr_proxy::HttpConnector;
+    ///
+    /// let connector = HttpConnector::shared_system().unwrap_or_else(|error| {
+    ///     eprintln!("no certificates, so only http:// will work: {error}");
+    ///     HttpConnector::shared_without_roots()
+    /// });
+    /// # let _ = connector;
+    /// ```
+    #[cfg(feature = "system-trust")]
+    pub fn shared_system() -> std::io::Result<Self> {
+        ProxyConnector::shared_system().map(Self::new)
+    }
+    /// Use the proxy settings of this machine and trust the roots that are compiled in:
+    /// [`ProxyConnector::shared`]. A build without any refuses TLS before a dial.
+    pub fn shared() -> Self {
+        Self::new(ProxyConnector::shared())
+    }
+    /// Use the proxy settings of this machine and trust no certificate, whichever roots are
+    /// compiled in. Plain `http://` and `ws://` work, unless they go through an
+    /// `https://` proxy. No TLS connection succeeds. It shares its memory with
+    /// [`Self::shared`].
+    pub fn shared_without_roots() -> Self {
+        let nobody = TlsPolicy::with_roots(straumr_tls::tls::RootCertStore::new());
+        Self::new(ProxyConnector::shared().with_tls(nobody))
+    }
+    /// Through these routes, with their memory.
     pub fn new(routes: ProxyConnector) -> Self {
         Self {
             routes,
@@ -46,6 +103,11 @@ impl HttpConnector {
     pub fn refusals_as_responses(mut self) -> Self {
         self.refusals = true;
         self
+    }
+    /// What finds the routes and remembers refused logins, for
+    /// [`ProxyConnector::clear_refusals`] and [`ProxyConnector::resolver`].
+    pub fn proxies(&self) -> &ProxyConnector {
+        &self.routes
     }
     async fn open(&self, request: straumr_http::Target) -> straumr_http::Result<Transport> {
         let end = request.deadline.end();
@@ -308,9 +370,7 @@ mod tests {
 
     #[test]
     fn policies_are_checked_for_what_is_known_without_a_lookup() {
-        use crate::{
-            Origin, Proxy, ProxyConfig, ProxySlot, Resolver, Route, SystemSettings, TlsPolicy,
-        };
+        use crate::{Origin, Proxy, ProxyConfig, ProxySlot, Resolver, Route, SystemSettings};
         let unusable = || {
             TlsPolicy::custom(|_, _| panic!("there is no target yet"))
                 .with_client_policy(Default::default())

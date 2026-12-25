@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn forwarding_excludes_socks_and_connect_only_headers() {
-        let routes = ProxyConnector::default();
+        let routes = ProxyConnector::new(crate::Resolver::direct());
         let plain = Proxy::parse("http://p").unwrap();
         let custom = plain.clone().with_header("X-Proxy", "value").unwrap();
         let auth = plain
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn malformed_challenge_cannot_select_basic_on_a_forward_request() {
-        let routes = ProxyConnector::default();
+        let routes = ProxyConnector::new(crate::Resolver::direct());
         let proxy = Proxy::parse("http://a%3Ab:p@p").unwrap();
         block_on(async {
             let anonymous = async || {
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn a_concurrent_digest_challenge_stops_prepared_basic_heads() {
         use crate::{Handshake, Limits, Target, auth::Challenges};
-        let routes = ProxyConnector::default();
+        let routes = ProxyConnector::new(crate::Resolver::direct());
         let proxy = Proxy::parse("http://u:p@p").unwrap();
         let forward = block_on(Mode::Forward.prepare(&routes, &proxy, None))
             .unwrap()

@@ -13,12 +13,10 @@ With `straumr-http` (using the default `http-connector` feature):
 # fn example() -> straumr_http::Result<()> {
 use std::sync::Arc;
 use straumr_http::{BlockingClient, Config, Request};
-use straumr_proxy::{HttpConnector, ProxyConnector, Resolver};
+use straumr_proxy::HttpConnector;
 
-let proxies = ProxyConnector::new(Resolver::default())
-    .on_failure(|target, error| eprintln!("{target:?}: {error}"));
 let client = BlockingClient::new(Config {
-    connector: Arc::new(HttpConnector::new(proxies)),
+    connector: Arc::new(HttpConnector::shared()),
     ..Config::default()
 });
 let _page = client.send(Request::get("https://example.com/")?)?.text()?;
@@ -26,6 +24,42 @@ let _page = client.send(Request::get("https://example.com/")?)?.text()?;
 # }
 # fn main() {}
 ```
+
+`HttpConnector::shared()` follows the proxy settings of the environment and the
+system, and trusts the compiled-in roots. With the `system-trust` feature,
+`HttpConnector::shared_system()?` trusts what the machine trusts. The same connector
+fits `Dialer::with_connector` of `straumr-ws`.
+
+### Share one connector
+
+A connector remembers which logins a proxy has refused, and which proxies are down.
+Clones have that memory in common, and every `shared` call in a process gives a clone
+of the same connector. One from `ProxyConnector::new(resolver)` has a memory of its own:
+make it once, and give clones of it to every client and every reconnect. With a new one
+for each attempt, a wrong password goes out every time, which can lock the account.
+
+```rust,no_run
+use straumr_proxy::{ProxyConnector, Resolver};
+
+let proxies = ProxyConnector::new(Resolver::default())
+    .on_failure(|target, error| eprintln!("{target:?}: {error}"));
+let for_downloads = proxies.clone();
+// Once the user has dealt with a refused password, for all clones:
+proxies.clear_refusals();
+# let _ = for_downloads;
+```
+
+On a `shared` connector `clear_refusals()` is for the whole process. Through an
+`HttpConnector` it is `connector.proxies().clear_refusals()`.
+
+### Without certificates
+
+`shared_system()` fails on a machine whose trust is a bundle of roots, if none is
+installed. A program that can do without TLS goes on with
+`HttpConnector::shared_without_roots()`, which trusts nobody, whichever roots are
+compiled in. No TLS connection succeeds with it, one to an `https` proxy included.
+
+### Tunnels and forwarding
 
 `HttpConnector` defaults to `CONNECT` even for plain HTTP. Call
 `HttpConnector::new(proxies).forward_http()` for proxies that require
@@ -42,7 +76,7 @@ use straumr_proxy::{ProxyConnector, Target};
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let target = Target::new("imap", "mail.example.com", 143)?;
-let mut stream = ProxyConnector::default().connect_blocking(&target)?;
+let mut stream = ProxyConnector::shared().connect_blocking(&target)?;
 stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
 # Ok(())
 # }
@@ -56,7 +90,7 @@ stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
 | `webpki-roots` | yes | Bundled Mozilla root certificates |
 | `public-suffix` | yes | Wildcard certificates do not match names directly under a public suffix (such as `co.uk`) |
 | `native-roots` | no | Root certificates installed on Unix; elsewhere only `SSL_CERT_FILE` / `SSL_CERT_DIR` |
-| `system-trust` | no | `TlsPolicy::with_system_trust` for `with_proxy_tls` and `with_origin_tls` |
+| `system-trust` | no | `shared_system` of both connectors, and `TlsPolicy::with_system_trust` for `with_tls` |
 | `tokio` | no | `ProxyConnector::connect_tokio` on Tokio sockets |
 | `pac` | no | Portable PAC script evaluation via Boa (see [PAC scripts](#pac-scripts)) |
 
@@ -97,8 +131,8 @@ and `socks5h://` delegate DNS resolution to the proxy.
 
 - **TLS**: Compiled-in root sets are trusted for both `https` proxies and
   `HttpConnector` origin connections; without any root source, both fail before
-  dialing. Configure them independently with `ProxyConnector::with_proxy_tls`
-  and `ProxyConnector::with_origin_tls`. `connect` and its variants never speak
+  dialing. Configure both with `ProxyConnector::with_tls`, or each by itself with
+  `with_proxy_tls` and `with_origin_tls`. `connect` and its variants never speak
   TLS to the origin.
 - **Basic, Digest, and SOCKS logins**: Credentials in proxy URLs or configured
   via `ResolverBuilder::login` are sent as HTTP Basic, HTTP Digest (RFC 7616,

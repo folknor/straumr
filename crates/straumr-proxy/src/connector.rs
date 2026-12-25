@@ -14,12 +14,14 @@ use crate::{
     tls::TlsStream,
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
+#[cfg(feature = "system-trust")]
+use std::sync::OnceLock;
 use std::{
     fmt, io,
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
     },
     task::{Context, Poll},
@@ -47,8 +49,16 @@ impl Shared {
     }
 }
 
-/// Opens connections along the routes a `Resolver` chooses. Clones share what
-/// is known about proxies: refused logins and proxies that are down.
+/// Opens connections along the routes a `Resolver` chooses.
+///
+/// Make one and share it between clients and between reconnects. It remembers which
+/// logins were refused, until [`Self::clear_refusals`], and which proxies are down.
+/// Clones have that memory in common. With one made anew for each attempt, a wrong
+/// password goes out every time, which can lock the account.
+///
+/// [`Self::shared`] gives the whole process one that follows the system. One from
+/// [`Self::new`] has a memory of its own. There is no `Default`, which would not say
+/// which of the two it is.
 ///
 /// The next route is tried only when a proxy never answered: no connection or
 /// not a byte, TLS included. A refusal, a broken reply and a proxy that fails
@@ -75,11 +85,6 @@ pub struct ProxyConnector {
 impl fmt::Debug for ProxyConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ProxyConnector(..)")
-    }
-}
-impl Default for ProxyConnector {
-    fn default() -> Self {
-        Self::new(Resolver::default())
     }
 }
 
@@ -463,7 +468,57 @@ impl Error {
 }
 
 impl ProxyConnector {
-    /// On the clock that the resolver was given, if any.
+    /// The one of this process, for the proxy settings of the environment and the system
+    /// ([`Resolver::default`]). Every call gives a clone of the same connector, so what one
+    /// part of the program learns of a refused login or of a proxy that is down holds for
+    /// all of them. It trusts the roots that are compiled in, see [`TlsPolicy::default`].
+    ///
+    /// The environment is read by the first call, and never again. The settings of the
+    /// system are read again as they age.
+    ///
+    /// [`Self::clear_refusals`] is for the whole process here. Whoever wants to be the
+    /// only one to decide about that makes one connector with [`Self::new`] and
+    /// hands out clones of it.
+    pub fn shared() -> Self {
+        static SHARED: LazyLock<ProxyConnector> =
+            LazyLock::new(|| ProxyConnector::new(Resolver::default()));
+        SHARED.clone()
+    }
+
+    /// The same as [`Self::shared`], with the trust of this machine for proxies and origins
+    /// alike, see [`TlsPolicy::with_system_trust`].
+    ///
+    /// Where the trust is a bundle of roots, this reads it, and fails if there is none. The
+    /// first bundle that could be read is kept for the process. After a failure the next call
+    /// tries again. To read it again, keeping what is known of the proxies:
+    ///
+    /// ```no_run
+    /// use straumr_proxy::{ProxyConnector, TlsPolicy, straumr_tls::SystemTrust};
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let trust = TlsPolicy::with_system_trust(SystemTrust::new()?);
+    /// let proxies = ProxyConnector::shared().with_tls(trust);
+    /// # let _ = proxies;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "system-trust")]
+    pub fn shared_system() -> io::Result<Self> {
+        static TRUST: OnceLock<TlsPolicy> = OnceLock::new();
+        // First, so that the environment is that of the first call even if this fails.
+        let shared = Self::shared();
+        let trust = if let Some(trust) = TRUST.get() {
+            trust
+        } else {
+            // Nobody waits for this. If several read it, all use what the first one got.
+            let read = straumr_tls::SystemTrust::new()?; // machine trust
+            TRUST.get_or_init(|| TlsPolicy::with_system_trust(read))
+        };
+        Ok(shared.with_tls(trust.clone()))
+    }
+
+    /// One with a memory of its own. Make it once, and hand out clones: see
+    /// [`ProxyConnector`]. On the clock that the resolver was given, if any.
     pub fn new(resolver: Resolver) -> Self {
         let lists = Arc::clone(resolver.clock());
         let own = resolver.given_clock().cloned();
@@ -505,7 +560,7 @@ impl ProxyConnector {
     /// Make every lookup and every connection of this connector through `network`, also
     /// under an [`HttpConnector`](crate::HttpConnector). See [`Network`] for what that
     /// covers. What is known of refused logins and of proxies that are down begins anew,
-    /// since it was found out on another network.
+    /// since it was found out on another network. The resolver stays the same.
     ///
     /// Under [`Self::connect_blocking`] only the sockets of [`SystemNetwork`] will do.
     pub fn with_network(mut self, network: Arc<dyn Network>) -> Self {
@@ -561,6 +616,11 @@ impl ProxyConnector {
         self
     }
 
+    /// How TLS peers are authenticated, `https://` proxies and the origins of HTTPS requests
+    /// alike.
+    pub fn with_tls(self, policy: TlsPolicy) -> Self {
+        self.with_proxy_tls(policy.clone()).with_origin_tls(policy)
+    }
     /// How an `https://` proxy is authenticated.
     pub fn with_proxy_tls(mut self, policy: TlsPolicy) -> Self {
         self.proxy_tls = policy;
@@ -597,6 +657,8 @@ impl ProxyConnector {
     /// Allow refused credentials to be sent again, after the user has dealt
     /// with the problem. Attempts that began earlier cannot undo this. That a proxy
     /// asked for Digest is forgotten with them, so that Basic can go out again.
+    ///
+    /// This is for every clone, and with [`Self::shared`] for the whole process.
     pub fn clear_refusals(&self) {
         self.shared.logins.clear();
     }
@@ -1862,7 +1924,7 @@ mod tests {
             (Duration::MAX, second, TimeLimit::Caller),
             (Duration::MAX, Duration::MAX, TimeLimit::Connector),
         ] {
-            let c = ProxyConnector::default().with_timeout(own);
+            let c = ProxyConnector::new(Resolver::direct()).with_timeout(own);
             let (end, first) = c.within(&Cutoff::after(Arc::<Still>::clone(&clock), outer));
             assert!(first == limit, "{own:?} {outer:?}");
             assert_eq!(end.left(), own.min(outer));

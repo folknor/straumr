@@ -100,7 +100,9 @@ fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
 `roots` leaves an opt-out such as `dangerously_accept_invalid_certificates()` as it was.
 
 In `straumr-http`, `straumr-proxy`, and `straumr-ws` (with `dial`), pass the
-same `SystemTrust` to `TlsPolicy::with_system_trust(trust)`.
+same `SystemTrust` to `TlsPolicy::with_system_trust(trust)`. In `straumr-proxy`,
+`shared_system()` on either connector does that for proxies and origins, see
+[one connector for the program](proxy-discovery.md#one-connector-for-the-program).
 
 `SystemTrust::with_extra_roots` adds private CAs or self-signed leaves on top of
 system trust. Every extra root must be self-issued (subject equals issuer); a
@@ -215,11 +217,11 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   `TlsPolicy::preload()` on a policy, to fail at startup instead. Making a client
   only checks what needs neither a file nor a server name (`Connector::check`):
   settings of the policy that cannot work together are `ErrorKind::TlsSetup` there.
-- **`straumr-proxy`:** `ProxyConnector::default()` uses `TlsPolicy::default()`
+- **`straumr-proxy`:** a `ProxyConnector` from `new` or `shared` uses `TlsPolicy::default()`
   for both `https://` proxies and `HttpConnector` origins. Without roots, both
   fail before dialling (`Error::ProxyTlsSetup` / `Error::OriginTlsSetup`, which
-  `HttpConnector` maps to `ErrorKind::TlsSetup`). Configure them separately
-  with `with_proxy_tls` and `with_origin_tls`. Making an HTTP client checks the
+  `HttpConnector` maps to `ErrorKind::TlsSetup`). Configure them together
+  with `with_tls`, or separately with `with_proxy_tls` and `with_origin_tls`. Making an HTTP client checks the
   settings of the second, and those of the first if the resolver was given an
   `https://` proxy. One that the system or a script names is not known by then.
 - **`straumr-ws`:** without roots enabled on `straumr-tls` (and without

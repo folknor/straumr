@@ -30,6 +30,13 @@ pub const LIMIT: Duration = Duration::from_secs(20);
 
 /// A server certificate for localhost and the policy that trusts only it.
 pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
+    let (config, cert) = certified(alpn);
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert.to_der().to_vec()).unwrap();
+    (config, TlsPolicy::with_roots(roots))
+}
+/// The same with the certificate itself.
+pub fn certified(alpn: &[&[u8]]) -> (ServerConfig, Certificate) {
     let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
@@ -43,8 +50,6 @@ pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
         &["localhost"],
     )
     .unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
     let config = ServerConfig::builder(
         ServerPolicy::public(),
         Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
@@ -52,7 +57,7 @@ pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
     .alpn(alpn.iter().map(|p| p.to_vec()).collect())
     .build()
     .unwrap();
-    (config, TlsPolicy::with_roots(roots))
+    (config, cert)
 }
 
 pub type Log = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -160,6 +165,10 @@ pub fn http_origin() -> (SocketAddr, Log) {
 }
 pub fn https_origin() -> (SocketAddr, Log, TlsPolicy) {
     let (config, policy) = identity(&[b"http/1.1"]);
+    let (addr, log) = https_origin_as(config);
+    (addr, log, policy)
+}
+pub fn https_origin_as(config: ServerConfig) -> (SocketAddr, Log) {
     let log = Log::default();
     let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |s| {
@@ -167,7 +176,7 @@ pub fn https_origin() -> (SocketAddr, Log, TlsPolicy) {
             http(&mut s, &seen);
         }
     });
-    (addr, log, policy)
+    (addr, log)
 }
 
 /// What a proxy does with a login.

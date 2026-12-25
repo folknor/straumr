@@ -426,6 +426,33 @@ overrides built-in logins for both `CONNECT` and forwarding. Call
 response instead of an error (the login is still judged and `on_failure` is
 still called).
 
+### One connector for the program
+
+A connector is made once and shared: between the HTTP clients and WebSocket dialers of
+a program, and between one attempt to connect and the next. It holds what is known of
+refused logins and of proxies that are down. A connector made anew for each attempt knows
+nothing, and sends a wrong password every time.
+
+- `ProxyConnector::shared()` and `HttpConnector::shared()` follow
+  `Resolver::default()` and trust the compiled-in roots. Every call in the process
+  gives a clone of the same connector, so calling them for each attempt does no harm.
+  They share the caches of the resolver too, a failed read of the system's settings
+  included. The first call reads the environment, and later changes to it are not seen.
+- `shared_system()` on either, with the `system-trust` feature, is that connector with
+  the trust of the machine for proxies and origins. It returns the error of
+  `SystemTrust::new()`, and the next call tries again. Where the trust is an installed
+  bundle, the first one that could be read is kept. To read it again, pass a new policy
+  to `ProxyConnector::shared().with_tls(policy)`.
+- `HttpConnector::shared_without_roots()` is that connector trusting nobody, for a
+  program that goes on with plain `http://` when there are no certificates.
+- `ProxyConnector::new(resolver)` has a memory of its own, which its clones share.
+  `with_network` begins a new memory on the same resolver.
+
+`clear_refusals()` is for every clone, so on a shared connector it is for the whole
+process, libraries included. A program or library that has to be the only one to
+decide about that makes one connector with `new` and hands out clones.
+`HttpConnector::proxies()` gives the `ProxyConnector` inside.
+
 ### Name lookups
 
 Under an HTTP client or a WebSocket dialer, `HttpConnector` goes by what that has
@@ -597,7 +624,8 @@ cross the network in the clear:
 
 A refused password is remembered per `(ProxyAddress, Credentials)` across
 connector clones and is not sent again until `ProxyConnector::clear_refusals()`,
-preventing retries from locking accounts.
+preventing retries from locking accounts. This works only as long as the
+connector lives, so [share one](#one-connector-for-the-program).
 
 - `Error::AuthenticationRejected { remembered }` distinguishes a fresh refusal
   from the proxy (`false`) from a recalled one (`true`). Count fresh refusals
