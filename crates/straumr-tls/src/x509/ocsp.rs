@@ -73,7 +73,7 @@ use super::SerialNumber;
 use super::time::Window;
 
 use super::{
-    AnyPublicKey, CertSigner, Certificate, CrlReason, Error, Extension, SignatureAlgId,
+    CertSigner, Certificate, CrlReason, Error, Extension, SignatureAlgId,
     SignatureAlgorithmIdentifier, Time, oid,
 };
 use crate::der::{
@@ -81,6 +81,7 @@ use crate::der::{
     encode_sequence, encode_tlv, oid_tlv, parse_oid, pem_decode, pem_encode, tag,
 };
 use crate::hash::{sha1, sha256, sha384, sha512};
+use crate::keys::AnyPublicKey;
 use crate::rng::{CryptoRng, RngCore};
 use crate::signature_registry::{self, SignaturePolicy};
 
@@ -655,7 +656,7 @@ impl OcspResponse {
             status => return Err(OcspCheckError::Unsuccessful(status)),
         }
         let id = self.responder_id()?;
-        let bits = super::spki_key_bits(issuer_spki_der)?;
+        let bits = crate::keys::spki_key_bits(issuer_spki_der).map_err(Error::Der)?;
         let issuer = issuer_names.iter().any(|name| id.names(name, bits));
         let signers: Vec<_> = issuer
             .then_some(None)
@@ -764,7 +765,7 @@ impl OcspResponse {
             .matching_responses(
                 serial,
                 issuer_name_der,
-                super::spki_key_bits(issuer_spki_der)?,
+                crate::keys::spki_key_bits(issuer_spki_der).map_err(Error::Der)?,
             )?
             .into_iter()
             .map(|row| check_current(&row, opts).map(|()| row.status))
@@ -1598,7 +1599,7 @@ mod tests {
     /// and the full `check_for_cert` path accepts the response.
     #[test]
     fn pss_signed_response_verifies_under_its_parameters() {
-        use crate::x509::PssParams;
+        use crate::keys::PssParams;
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let now = Time::utc(2026, 1, 2, 0, 0, 0);
         for hash in [

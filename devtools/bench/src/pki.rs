@@ -37,15 +37,14 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::path::Path;
 use straumr_tls::ec::CurveId;
+use straumr_tls::keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions};
 use straumr_tls::mldsa::ParameterSet;
 use straumr_tls::rsa::BoxedRsaPrivateKey;
 use straumr_tls::tls::{
     CertificatePolicy, CertificateReason, CrlStore, Error, IssuerPolicy, ReferenceName,
     RootCertStore,
 };
-use straumr_tls::x509::{
-    AnyPrivateKey, AnyPublicKey, Certificate, CertificateRevocationList, Pkcs8ReadOptions, Time,
-};
+use straumr_tls::x509::{Certificate, CertificateRevocationList, Time};
 
 mod load;
 mod parse;
@@ -93,14 +92,13 @@ fn key_name(key: &AnyPublicKey) -> String {
             CurveId::P256 => "ecdsa-p256".to_owned(),
             CurveId::P384 => "ecdsa-p384".to_owned(),
             CurveId::P521 => "ecdsa-p521".to_owned(),
-            other => format!("{other:?}"),
         },
         AnyPublicKey::MlDsa(key) => match key.parameter_set() {
             ParameterSet::MlDsa44 => "mldsa44".to_owned(),
             ParameterSet::MlDsa65 => "mldsa65".to_owned(),
             ParameterSet::MlDsa87 => "mldsa87".to_owned(),
         },
-        _ => "other".to_owned(),
+        AnyPublicKey::RsaPss(..) | AnyPublicKey::X25519(_) => "other".to_owned(),
     }
 }
 

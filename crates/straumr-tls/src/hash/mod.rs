@@ -75,6 +75,25 @@ pub enum HashId {
     Sha512,
 }
 
+impl HashId {
+    /// The digest's `AlgorithmIdentifier` OID arcs.
+    pub const fn oid(self) -> &'static [u64] {
+        use crate::x509::oid;
+        match self {
+            HashId::Sha256 => oid::ID_SHA256,
+            HashId::Sha384 => oid::ID_SHA384,
+            HashId::Sha512 => oid::ID_SHA512,
+        }
+    }
+
+    /// The digest that these arcs name, if it is one of them.
+    pub(crate) fn from_oid(arcs: &[u64]) -> Option<Self> {
+        [Self::Sha256, Self::Sha384, Self::Sha512]
+            .into_iter()
+            .find(|hash| hash.oid() == arcs)
+    }
+}
+
 /// Bind the concrete SHA-2 type for a runtime digest identity.
 macro_rules! with_digest {
     ($hash:expr, $digest:ident => $body:expr) => {

@@ -68,15 +68,15 @@ impl<K> Cached<K> {
 /// (`*_params` files) - the PSS parameters are taken from the group fields
 /// there, and the SPKI must never read as an `rsaEncryption` key.
 fn public_key(group: &Fields, pss_spki: bool) -> BoxedRsaPublicKey {
-    let spki = crate::x509::AnyPublicKey::from_spki_der(&group.hex("publicKeyDer"));
+    let spki = crate::keys::AnyPublicKey::from_spki_der(&group.hex("publicKeyDer"));
     if pss_spki {
         assert!(
-            !matches!(spki, Ok(crate::x509::AnyPublicKey::Rsa(_))),
+            !matches!(spki, Ok(crate::keys::AnyPublicKey::Rsa(_))),
             "an id-RSASSA-PSS SPKI parsed as rsaEncryption"
         );
         BoxedRsaPublicKey::from_pkcs1_der(&group.hex("publicKeyAsn")).expect("RSAPublicKey")
     } else {
-        let Ok(crate::x509::AnyPublicKey::Rsa(key)) = spki else {
+        let Ok(crate::keys::AnyPublicKey::Rsa(key)) = spki else {
             core::panic!("expected an rsaEncryption SPKI, got {spki:?}");
         };
         key

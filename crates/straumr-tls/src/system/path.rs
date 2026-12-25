@@ -3,12 +3,13 @@
 //! that all of it is tested on any host.
 use super::{PlatformError, PlatformOperation, staples};
 use crate::der::Reader;
+use crate::keys::AnyPublicKey;
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation, resolve};
 use crate::tls::pki::is_p256;
 use crate::tls::{
     CertificateError, CertificateReason, Error, IssuerPolicy, PeerCertificates, VerifierError,
 };
-use crate::x509::{AnyPublicKey, SignatureAlgorithmIdentifier};
+use crate::x509::SignatureAlgorithmIdentifier;
 use alloc::vec::Vec;
 
 /// Judges the path a platform accepted `peer` on, as
@@ -84,11 +85,17 @@ fn refused_signature(
     let judged = || {
         let algorithm = algorithm?;
         let entry = resolve(key, &algorithm)?;
-        if let AnyPublicKey::RsaPss(_, restriction) = key
-            && !algorithm
+        let permitted = match key {
+            AnyPublicKey::RsaPss(_, restriction) => algorithm
                 .pss_params()
-                .is_some_and(|params| restriction.permits_params(params))
-        {
+                .is_some_and(|params| restriction.permits_params(params)),
+            // These carry no restriction of their own.
+            AnyPublicKey::Rsa(_)
+            | AnyPublicKey::Ecdsa(_)
+            | AnyPublicKey::X25519(_)
+            | AnyPublicKey::MlDsa(_) => true,
+        };
+        if !permitted {
             return None;
         }
         let operation = operation(Use::Chain, entry.id(), key)?;
@@ -209,7 +216,7 @@ mod tests {
         assert_eq!(judged(&certs[1], &certs[0]), unknown);
         assert_eq!(judged(&certs[1], &certs[2]), unknown);
 
-        let named = |kind: &[u64]| crate::x509::algorithm_identifier(kind, false);
+        let named = |kind: &[u64]| crate::der::algorithm_identifier(kind, false);
         let spki = Parts::of(&certs[0]).unwrap().spki;
         let good = named(oid::ECDSA_WITH_SHA256);
         for versioned in [false, true] {
@@ -217,7 +224,7 @@ mod tests {
             assert_eq!(judged(&old, &old), None);
         }
         // SHA-1, one that nothing here knows, and two that contradict each other.
-        let sha1 = crate::x509::algorithm_identifier(&[1, 2, 840, 113_549, 1, 1, 5], true);
+        let sha1 = crate::der::algorithm_identifier(&[1, 2, 840, 113_549, 1, 1, 5], true);
         let child = bare(true, &sha1, &sha1, spki);
         let refused = Some(CertificateReason::DisallowedAlgorithm);
         assert_eq!(judged(&child, &certs[1]), refused);
@@ -236,8 +243,8 @@ mod tests {
     /// identifiers have none. The verifier of this crate takes them under such a key.
     #[test]
     fn shake_signatures_count_under_a_plain_rsa_key_alone() {
+        use crate::keys::PssRestriction;
         use crate::signature_registry::AlgorithmId;
-        use crate::x509::PssRestriction;
         let policy = SignaturePolicy::modern()
             .permit(AlgorithmId::PssShake128)
             .permit(AlgorithmId::PssShake256);
@@ -266,7 +273,7 @@ mod tests {
         let mut fields = Reader::new(&spki).read_sequence().unwrap();
         fields.read_element().unwrap();
         let point = fields.read_element().unwrap();
-        let signature = crate::x509::algorithm_identifier(oid::ECDSA_WITH_SHA256, false);
+        let signature = crate::der::algorithm_identifier(oid::ECDSA_WITH_SHA256, false);
         let has_key = |algorithm: &[u8]| {
             let spki = encode_sequence(&[algorithm, point].concat());
             let cert = bare(true, &signature, &signature, &spki);

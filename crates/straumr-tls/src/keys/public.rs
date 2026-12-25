@@ -4,232 +4,74 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{Error, algorithm_identifier, oid};
+use super::{PssParams, PssRestriction};
 use crate::der::{
-    Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, oid_tlv, parse_oid,
-    pem_decode, pem_encode, tag,
+    Reader, algorithm_identifier, encode_bit_string, encode_sequence, oid_tlv, parse_oid,
+    pem_decode, pem_encode,
 };
 use crate::ec::{BoxedEcPublicKey, CurveId, X25519PublicKey};
-use crate::hash::HashId;
 use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
+use crate::x509::oid;
 
 const SPKI_LABEL: &str = "PUBLIC KEY";
 
-impl HashId {
-    /// The digest's `AlgorithmIdentifier` OID arcs.
-    pub const fn oid(self) -> &'static [u64] {
-        match self {
-            HashId::Sha256 => oid::ID_SHA256,
-            HashId::Sha384 => oid::ID_SHA384,
-            HashId::Sha512 => oid::ID_SHA512,
-        }
-    }
-
-    fn from_oid(arcs: &[u64]) -> Option<Self> {
-        [Self::Sha256, Self::Sha384, Self::Sha512]
-            .into_iter()
-            .find(|hash| hash.oid() == arcs)
-    }
-}
-
-/// The `RSASSA-PSS-params` (RFC 4055 §3.1) an `id-RSASSA-PSS` SPKI carries
-/// when the issuer restricted the key to one parameter set.
+/// Why a public key, or the parameters of an RSASSA-PSS one, cannot be read or used.
 ///
-/// The parser requires `trailer_field` to be 1, as RFC 4055 does, and `hash`
-/// and `mgf1_hash` to be SHA-2 digests, not necessarily the same one.
-///
-/// The same structure describes the parameters of an `id-RSASSA-PSS`
-/// *signature* `AlgorithmIdentifier`. There the salt length is the exact one,
-/// and in a key it is the least that a signature may have (RFC 4055 §3.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct PssParams {
-    /// `hashAlgorithm`.
-    pub hash: HashId,
-    /// The digest `maskGenAlgorithm` (always MGF1) is parameterised with.
-    pub mgf1_hash: HashId,
-    /// `saltLength`, in octets.
-    pub salt_len: u32,
-    /// `trailerField`; always 1 (`0xBC`).
-    pub trailer_field: u8,
+/// Closed on purpose, unlike most errors here: whoever says what a certificate is refused
+/// for has to have an answer for each of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicKeyError {
+    /// The encoding is not valid DER or PEM.
+    Der(crate::der::Error),
+    /// The RSA key is not well formed, or outside the limits that were asked for.
+    Rsa(crate::rsa::Error),
+    /// The point of the elliptic curve key is malformed or not on the curve.
+    Ec(crate::ec::Error),
+    /// A key of a kind, on a curve or with PSS parameters that are not supported, or one
+    /// that cannot be used for what was asked.
+    UnsupportedAlgorithm,
+    /// The structure is valid DER and breaks another rule.
+    Malformed,
 }
 
-impl PssParams {
-    /// The TLS 1.3 / X.509 profile for `hash`: MGF1 with the same digest and
-    /// a salt as long as the digest output.
-    pub fn for_hash(hash: HashId) -> Self {
-        PssParams {
-            hash,
-            mgf1_hash: hash,
-            salt_len: u32::try_from(hash.output_len()).expect("SHA-2 digest length fits u32"),
-            trailer_field: 1,
-        }
+impl From<crate::der::Error> for PublicKeyError {
+    fn from(cause: crate::der::Error) -> Self {
+        Self::Der(cause)
     }
 }
 
-/// The RFC 4055 §1.2 use restriction an `id-RSASSA-PSS` SPKI places on its
-/// RSA key: "the key MUST only be used with RSASSA-PSS", and - when
-/// `RSASSA-PSS-params` are present - only with parameters compatible with
-/// them (§3.3: same digest, MGF1 digest and trailer field, a salt at least
-/// as long).
-///
-/// Carried by [`AnyPublicKey::RsaPss`] so the restriction survives the
-/// round trip through [`AnyPublicKey::to_spki_der`]: a PSS-restricted key
-/// re-encodes as `id-RSASSA-PSS` (parameters included), never as
-/// `rsaEncryption`, and therefore never verifies a PKCS#1 v1.5 signature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PssRestriction {
-    /// Parameters absent: any RSASSA-PSS parameter set, never PKCS#1 v1.5.
-    Unrestricted,
-    /// These parameters: the digest, MGF1 digest and trailer field exactly,
-    /// and at least this salt length ([`permits_params`](Self::permits_params)).
-    Restricted(PssParams),
+impl From<crate::rsa::Error> for PublicKeyError {
+    fn from(cause: crate::rsa::Error) -> Self {
+        Self::Rsa(cause)
+    }
 }
 
-impl PssRestriction {
-    /// The restriction that pins the key to the TLS 1.3 / X.509 profile for
-    /// `hash` ([`PssParams::for_hash`]).
-    pub fn for_hash(hash: HashId) -> Self {
-        PssRestriction::Restricted(PssParams::for_hash(hash))
+impl core::fmt::Display for PublicKeyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Der(_) => "the encoding of the public key is invalid",
+            Self::Rsa(_) => "the RSA public key cannot be used",
+            Self::Ec(_) => "the elliptic curve public key cannot be used",
+            Self::UnsupportedAlgorithm => "public key algorithm or parameters not supported",
+            Self::Malformed => "malformed public key",
+        })
     }
+}
 
-    /// Whether a signature with the parameters [`PssParams::for_hash`] (MGF1
-    /// over `hash`, salt = digest length) is permitted under this
-    /// restriction, see [`permits_params`](Self::permits_params).
-    pub fn permits(&self, hash: HashId) -> bool {
-        self.permits_params(&PssParams::for_hash(hash))
-    }
-
-    /// Whether a signature made with `params` is compatible with this
-    /// restriction, per RFC 4055 §3.3: always for an unrestricted key;
-    /// for a restricted one the digest, the MGF1 digest and the trailer
-    /// field must be the key's and the signature's salt must be at least as
-    /// long as the key's.
-    pub fn permits_params(&self, params: &PssParams) -> bool {
+impl core::error::Error for PublicKeyError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            PssRestriction::Unrestricted => true,
-            PssRestriction::Restricted(k) => {
-                k.hash == params.hash
-                    && k.mgf1_hash == params.mgf1_hash
-                    && k.trailer_field == params.trailer_field
-                    && params.salt_len >= k.salt_len
-            }
+            Self::Der(cause) => Some(cause),
+            Self::Rsa(cause) => Some(cause),
+            Self::Ec(cause) => Some(cause),
+            Self::UnsupportedAlgorithm | Self::Malformed => None,
         }
     }
-
-    /// Decodes the `AlgorithmIdentifier.parameters` that follow the
-    /// `id-RSASSA-PSS` OID: absent (unrestricted) or one strict
-    /// `RSASSA-PSS-params` SEQUENCE. `algid` is left positioned after the
-    /// parameters; the caller checks for trailing junk.
-    ///
-    /// DER `DEFAULT` handling is load-bearing: an *absent* field encodes the
-    /// SHA-1 / MGF1-SHA-1 / saltLength 20 default, so an empty SEQUENCE is a
-    /// SHA-1 restriction and rejected as unsupported like any other SHA-1
-    /// one, and a written saltLength of 20 is not DER. A `trailerField` other
-    /// than 1 is malformed. Its default may be written: RFC 4055 §3.1 has
-    /// every verifier accept both.
-    pub(crate) fn decode(algid: &mut Reader<'_>) -> Result<Self, Error> {
-        if algid.is_empty() {
-            return Ok(PssRestriction::Unrestricted);
-        }
-        let mut params = algid.read_sequence()?;
-        // hashAlgorithm [0] EXPLICIT, DEFAULT sha1 - SHA-1 is unsupported,
-        // so the field must be present.
-        if params.peek_tag() != Some(tag::context(0)) {
-            return Err(Error::UnsupportedAlgorithm);
-        }
-        let hash = decode_hash_algid(params.read_tlv(tag::context(0))?)?;
-        // maskGenAlgorithm [1] EXPLICIT, DEFAULT mgf1SHA1 - same reasoning.
-        if params.peek_tag() != Some(tag::context(1)) {
-            return Err(Error::UnsupportedAlgorithm);
-        }
-        let body = params.read_tlv(tag::context(1))?;
-        let mut mgf = Reader::only_sequence(body)?;
-        if parse_oid(mgf.read_oid()?)?.as_slice() != oid::ID_MGF1 {
-            return Err(Error::UnsupportedAlgorithm);
-        }
-        let mgf1_hash = decode_hash_algid(mgf.read_element()?)?;
-        mgf.finish()?;
-        // saltLength [2] EXPLICIT, DEFAULT 20.
-        let salt_len = if params.peek_tag() == Some(tag::context(2)) {
-            let body = params.read_tlv(tag::context(2))?;
-            let mut r = Reader::new(body);
-            let bytes = r.read_integer_bytes()?;
-            r.finish()?;
-            // No modulus has room for a salt whose length needs more bits.
-            match crate::der::unsigned_u32(bytes)? {
-                None | Some(20) => return Err(Error::Malformed),
-                Some(len) => len,
-            }
-        } else {
-            20
-        };
-        // trailerField [3] EXPLICIT, DEFAULT 1 - the only legal value.
-        if params.peek_tag() == Some(tag::context(3)) {
-            let body = params.read_tlv(tag::context(3))?;
-            let mut r = Reader::new(body);
-            let trailer = r.read_integer_bytes()?;
-            r.finish()?;
-            if trailer != [1] {
-                return Err(Error::Malformed);
-            }
-        }
-        params.finish()?;
-        Ok(PssRestriction::Restricted(PssParams {
-            hash,
-            mgf1_hash,
-            salt_len,
-            trailer_field: 1,
-        }))
-    }
-
-    /// Encodes the `AlgorithmIdentifier.parameters` for this restriction:
-    /// nothing when unrestricted, else a DER `RSASSA-PSS-params` SEQUENCE
-    /// (fields equal to their `DEFAULT` omitted, as DER requires; the digest
-    /// `AlgorithmIdentifier`s carry absent parameters per RFC 4055 §2.1).
-    pub(crate) fn encode_params(&self) -> Vec<u8> {
-        match self {
-            PssRestriction::Unrestricted => Vec::new(),
-            PssRestriction::Restricted(p) => {
-                let mut body = Vec::new();
-                // hashAlgorithm: a `HashId` is never the SHA-1 default.
-                let hash = encode_sequence(&oid_tlv(p.hash.oid()));
-                body.extend_from_slice(&encode_context(0, &hash));
-                let mgf1_hash = encode_sequence(&oid_tlv(p.mgf1_hash.oid()));
-                let mgf = encode_sequence(&[oid_tlv(oid::ID_MGF1), mgf1_hash].concat());
-                body.extend_from_slice(&encode_context(1, &mgf));
-                if p.salt_len != 20 {
-                    let salt = encode_integer(&p.salt_len.to_be_bytes());
-                    body.extend_from_slice(&encode_context(2, &salt));
-                }
-                if p.trailer_field != 1 {
-                    let trailer = encode_integer(&[p.trailer_field]);
-                    body.extend_from_slice(&encode_context(3, &trailer));
-                }
-                encode_sequence(&body)
-            }
-        }
-    }
-}
-
-/// Decodes one digest `AlgorithmIdentifier` (`SEQUENCE { OID, NULL
-/// OPTIONAL }`, both encodings accepted per RFC 4055 §2.1) into a
-/// [`HashId`], refusing any other digest as unsupported.
-fn decode_hash_algid(der: &[u8]) -> Result<HashId, Error> {
-    let mut h = Reader::only_sequence(der)?;
-    let arcs = parse_oid(h.read_oid()?)?;
-    if !h.is_empty() {
-        h.read_null()?;
-    }
-    h.finish()?;
-    HashId::from_oid(arcs.as_slice()).ok_or(Error::UnsupportedAlgorithm)
 }
 
 /// A public key whose algorithm is determined at runtime - the form recovered
 /// from a certificate or a PKIX SPKI document.
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub enum AnyPublicKey {
     /// An RSA public key (runtime-sized) certified as `rsaEncryption`.
     Rsa(BoxedRsaPublicKey),
@@ -248,47 +90,7 @@ pub enum AnyPublicKey {
     MlDsa(crate::mldsa::PublicKey),
 }
 
-impl BoxedEcPublicKey {
-    fn spki_with_point(&self, point: &[u8]) -> Vec<u8> {
-        let algid = encode_sequence(
-            &[
-                oid_tlv(oid::EC_PUBLIC_KEY),
-                oid_tlv(self.curve().named_curve_oid()),
-            ]
-            .concat(),
-        );
-        encode_sequence(&[algid, encode_bit_string(point)].concat())
-    }
-
-    /// The second RFC 5480 representation accepted by the SPKI reader.
-    pub(crate) fn compressed_spki_der(&self) -> Vec<u8> {
-        let mut point = self.to_sec1();
-        let width = self.curve().field_len();
-        point[0] = 2 | (point[2 * width] & 1);
-        point.truncate(1 + width);
-        self.spki_with_point(&point)
-    }
-}
-
 impl AnyPublicKey {
-    /// RFC 9881 §5. A present KeyUsage already has at least one known bit
-    /// by construction in the DER reader. Role checks still apply separately.
-    pub(crate) fn forbidden_usage(&self, usage: super::KeyUsage) -> Option<super::KeyUsageBit> {
-        use super::KeyUsageBit::*;
-        if !matches!(self, Self::MlDsa(_)) {
-            return None;
-        }
-        [
-            KeyEncipherment,
-            DataEncipherment,
-            KeyAgreement,
-            EncipherOnly,
-            DecipherOnly,
-        ]
-        .into_iter()
-        .find(|&bit| usage.is_set(bit))
-    }
-
     /// Encodes the key as a PKIX `SubjectPublicKeyInfo` DER structure.
     pub fn to_spki_der(&self) -> Vec<u8> {
         match self {
@@ -301,12 +103,15 @@ impl AnyPublicKey {
             // to - never re-encoded as `rsaEncryption`, which would drop the
             // restriction.
             AnyPublicKey::RsaPss(k, restriction) => {
-                let algid = encode_sequence(
-                    &[oid_tlv(oid::ID_RSASSA_PSS), restriction.encode_params()].concat(),
-                );
+                let mut algid = oid_tlv(oid::ID_RSASSA_PSS);
+                match restriction {
+                    PssRestriction::Unrestricted => {}
+                    PssRestriction::Restricted(params) => algid.extend(params.encode()),
+                }
+                let algid = encode_sequence(&algid);
                 encode_sequence(&[algid, encode_bit_string(&k.to_pkcs1_der())].concat())
             }
-            AnyPublicKey::Ecdsa(k) => k.spki_with_point(&k.to_sec1()),
+            AnyPublicKey::Ecdsa(k) => k.to_spki_der(),
             Self::MlDsa(k) => k.to_spki_der(),
             AnyPublicKey::X25519(k) => {
                 // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
@@ -330,14 +135,14 @@ impl AnyPublicKey {
     /// * `id-RSASSA-PSS` - parameters absent (an unrestricted PSS key) or
     ///   one strict `RSASSA-PSS-params` SEQUENCE naming a SHA-256/384/512
     ///   digest for both the hash and MGF1 (any other digest, including the
-    ///   SHA-1 DER default, is [`Error::UnsupportedAlgorithm`]); yields
+    ///   SHA-1 DER default, is [`PublicKeyError::UnsupportedAlgorithm`]); yields
     ///   [`AnyPublicKey::RsaPss`] with the [`PssRestriction`] preserved.
     /// * `id-ecPublicKey` - named-curve OID, then no trailing junk.
     /// * `id-X25519` and ML-DSA (RFC 9881) - no parameters.
     ///
     /// Any other algorithm, `id-Ed25519` among them, is
-    /// [`Error::UnsupportedAlgorithm`].
-    pub fn from_spki_der(der: &[u8]) -> Result<Self, Error> {
+    /// [`PublicKeyError::UnsupportedAlgorithm`].
+    pub fn from_spki_der(der: &[u8]) -> Result<Self, PublicKeyError> {
         Self::from_spki_der_with_rsa_policy(der, &RsaPolicy::DEFAULT)
     }
 
@@ -349,7 +154,10 @@ impl AnyPublicKey {
     ///
     /// Whether a key of that size is strong enough is then for the caller to
     /// decide. Verifying a signature with it demands no strength.
-    pub fn from_spki_der_with_rsa_policy(der: &[u8], rsa: &RsaPolicy) -> Result<Self, Error> {
+    pub fn from_spki_der_with_rsa_policy(
+        der: &[u8],
+        rsa: &RsaPolicy,
+    ) -> Result<Self, PublicKeyError> {
         let policy = rsa;
         let rsa = |bits: &[u8]| BoxedRsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
         // Nothing may follow the outer SEQUENCE: a trailing byte after a
@@ -366,8 +174,12 @@ impl AnyPublicKey {
             spki.finish()?;
             Ok(AnyPublicKey::Rsa(rsa(key_bits)?))
         } else if alg.as_slice() == oid::ID_RSASSA_PSS {
-            // RFC 4055 §3.1: absent parameters or one RSASSA-PSS-params.
-            let restriction = PssRestriction::decode(&mut algid)?;
+            // RFC 4055 §1.2: a key without parameters goes with any.
+            let restriction = if algid.is_empty() {
+                PssRestriction::Unrestricted
+            } else {
+                PssRestriction::Restricted(PssParams::decode(&mut algid)?)
+            };
             algid.finish()?;
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
@@ -380,11 +192,11 @@ impl AnyPublicKey {
             algid.finish()?;
 
             let curve = CurveId::from_named_curve_oid(curve_arcs.as_slice())
-                .ok_or(Error::UnsupportedAlgorithm)?;
+                .ok_or(PublicKeyError::UnsupportedAlgorithm)?;
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
             Ok(AnyPublicKey::Ecdsa(
-                BoxedEcPublicKey::from_sec1(curve, key_bits).map_err(Error::Ec)?,
+                BoxedEcPublicKey::from_sec1(curve, key_bits).map_err(PublicKeyError::Ec)?,
             ))
         } else if crate::mldsa::ParameterSet::from_oid(&alg).is_some() {
             Ok(Self::MlDsa(crate::mldsa::PublicKey::from_spki_der(der)?))
@@ -394,21 +206,24 @@ impl AnyPublicKey {
             algid.finish()?;
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
-            let bytes: [u8; 32] = key_bits.try_into().map_err(|_| Error::Malformed)?;
+            let bytes: [u8; 32] = key_bits.try_into().map_err(|_| PublicKeyError::Malformed)?;
             Ok(AnyPublicKey::X25519(X25519PublicKey::from_bytes(bytes)))
         } else {
-            Err(Error::UnsupportedAlgorithm)
+            Err(PublicKeyError::UnsupportedAlgorithm)
         }
     }
 
     /// Parses a PKIX PEM public key.
-    pub fn from_spki_pem(pem: &str) -> Result<Self, Error> {
+    pub fn from_spki_pem(pem: &str) -> Result<Self, PublicKeyError> {
         Self::from_spki_der(&pem_decode(pem, SPKI_LABEL)?)
     }
 
     /// [`from_spki_pem`](Self::from_spki_pem) under an RSA policy, as
     /// [`from_spki_der_with_rsa_policy`](Self::from_spki_der_with_rsa_policy).
-    pub fn from_spki_pem_with_rsa_policy(pem: &str, rsa: &RsaPolicy) -> Result<Self, Error> {
+    pub fn from_spki_pem_with_rsa_policy(
+        pem: &str,
+        rsa: &RsaPolicy,
+    ) -> Result<Self, PublicKeyError> {
         Self::from_spki_der_with_rsa_policy(&pem_decode(pem, SPKI_LABEL)?, rsa)
     }
 }
@@ -416,7 +231,9 @@ impl AnyPublicKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::der::encode_integer;
     use crate::ec::BoxedEcdsaPrivateKey;
+    use crate::hash::HashId;
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
     use crate::test_util::rsa_test_key_a;
@@ -443,14 +260,14 @@ mod tests {
         let huge = encode_sequence(&[encode_integer(&[0xff; 2500]), encode_integer(&[3])].concat());
         assert_eq!(
             rsa(&huge),
-            Some(Error::Rsa(crate::rsa::Error::ModulusBits {
+            Some(PublicKeyError::Rsa(crate::rsa::Error::ModulusBits {
                 bits: 20000,
                 policy: RsaPolicy::DEFAULT
             }))
         );
         assert!(matches!(
             rsa(&huge[..huge.len() - 1]),
-            Some(Error::Rsa(crate::rsa::Error::Der(_)))
+            Some(PublicKeyError::Rsa(crate::rsa::Error::Der(_)))
         ));
         let ec = |point: &[u8]| {
             AnyPublicKey::from_spki_der(&spki(
@@ -461,10 +278,13 @@ mod tests {
         };
         let mut point = [0; 65];
         point[0] = 4;
-        assert_eq!(ec(&point), Some(Error::Ec(crate::ec::Error::InvalidInput)));
+        assert_eq!(
+            ec(&point),
+            Some(PublicKeyError::Ec(crate::ec::Error::InvalidInput))
+        );
         assert_eq!(
             ec(&point[..64]),
-            Some(Error::Ec(crate::ec::Error::Malformed))
+            Some(PublicKeyError::Ec(crate::ec::Error::Malformed))
         );
     }
 
@@ -642,7 +462,7 @@ mod tests {
         // Empty params = every DEFAULT = SHA-1: unsupported.
         assert_eq!(
             AnyPublicKey::from_spki_der(&spki_with(encode_sequence(&[]))).err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(PublicKeyError::UnsupportedAlgorithm)
         );
         // SHA-1 named explicitly, or a non-SHA-2 digest: unsupported.
         let sha1 = encode_sequence(
@@ -654,13 +474,13 @@ mod tests {
         );
         assert_eq!(
             AnyPublicKey::from_spki_der(&spki_with(sha1)).err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(PublicKeyError::UnsupportedAlgorithm)
         );
         // Hash present but MGF absent (= MGF1-SHA-1 default): unsupported.
         let no_mgf = encode_sequence(&encode_context(0, &hash_algid(oid::ID_SHA256)));
         assert_eq!(
             AnyPublicKey::from_spki_der(&spki_with(no_mgf)).err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(PublicKeyError::UnsupportedAlgorithm)
         );
         // trailerField 2 is not a value RFC 4055 allows: malformed.
         let bad_trailer = encode_sequence(
@@ -674,7 +494,7 @@ mod tests {
         );
         assert_eq!(
             AnyPublicKey::from_spki_der(&spki_with(bad_trailer)).err(),
-            Some(Error::Malformed)
+            Some(PublicKeyError::Malformed)
         );
         // Trailing junk after the params inside the AlgorithmIdentifier.
         let mut junk = encode_sequence(

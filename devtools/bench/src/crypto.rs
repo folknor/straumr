@@ -35,12 +35,12 @@ use straumr_tls::ec::CurveId;
 use straumr_tls::hash::{
     Digest, ExtendableOutput as _, Sha1, Sha3_256, Sha256, Sha384, Sha512, Shake128, XofReader as _,
 };
+use straumr_tls::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_tls::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
 use straumr_tls::tls::{
     self, ClientConfig, ClientPolicy, Connection, IssuerPolicy, NamedGroup, ProtocolVersion,
     RootCertStore, ServerConfig, ServerPolicy, SigningKey, SupportedCipherSuite,
 };
-use straumr_tls::x509::{AnyPrivateKey, Pkcs8ReadOptions};
 
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
@@ -121,7 +121,9 @@ impl Identity {
             AnyPrivateKey::Rsa(k) => (SigningKey::Rsa(k), "rsa"),
             AnyPrivateKey::Ecdsa(k) => (SigningKey::Ecdsa(k), "ecdsa"),
             AnyPrivateKey::MlDsa(k) => (SigningKey::MlDsa(k), "mldsa"),
-            other => return Err(format!("{}: {other:?} cannot sign", key.display())),
+            other @ AnyPrivateKey::X25519(_) => {
+                return Err(format!("{}: {other:?} cannot sign", key.display()));
+            }
         };
         let mut roots = RootCertStore::new();
         roots

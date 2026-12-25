@@ -61,9 +61,9 @@ that one crate cannot have:
 | `cipher`, `hash`, `kdf`, `rng`, `ec`, `rsa`, `mldsa`, `mlkem`, `bignum`, `ct`, `cpu`, `zeroize` | record layer, key schedule, engines, drivers, connector |
 | the traits and sources of randomness, `EntropySource` included | the configuration that picks a source, `ConfigRng` |
 | `der`, PEM, PKCS#8, PBES2, and identifiers of algorithms, curves and digests | identifiers of extensions, names, policies and revocation |
-| a new module `keys`: `AnyPublicKey`, `AnyPrivateKey`, their loading options, SPKI, PSS parameters and restrictions, an error of its own | `CertSigner`, `KeyUsage`, identities, certificates, CRLs, OCSP |
+| a new module `keys`: `AnyPublicKey`, `AnyPrivateKey`, their loading options, SPKI, PSS parameters and restrictions, an error for each of the two | `CertSigner`, `KeyUsage`, identities, certificates, CRLs, OCSP |
 | what a key can do: parse it, sign, verify, whether a signature fits its modulus | what is allowed: `signature_registry`, `SignaturePolicy`, TLS code points |
-| JOSE PS256 | path validation, roots, platform trust, `ident` with `idna` |
+| `jose`, on top of `keys`: PS256 | path validation, roots, platform trust, `ident` with `idna` |
 | Wycheproof, ACVP and the tests of the kernels | protocol vectors, interop, tests across the border |
 
 Why this line and not a simpler one:
@@ -91,9 +91,10 @@ Operations, and not the present `pub(crate)` items made public:
 - Both encodings of an EC key as SPKI, plain and compressed. The distrust list of
   `RootCertStore` compares both, in shipped code.
 
-`AnyPublicKey`, `AnyPrivateKey`, `CurveId`, `PssParams` and `PssRestriction` lose
+`AnyPublicKey`, `AnyPrivateKey`, `CurveId`, `PssParams`, `PssRestriction` and `PublicKeyError` are not
 `#[non_exhaustive]`. Across a crate it forces a wildcard arm on every match, and a new kind of key would
-then silently get the answer for "anything else", such as "no forbidden usage".
+then silently get the answer for "anything else", such as "no forbidden usage", and a new fault of
+one no category of its own in `x509::Error`.
 
 ## Why not three crates
 
@@ -159,19 +160,7 @@ Done, see "Handoff".
 
 ### Slice 2: the module `keys`
 
-- **Covers:** a module `keys` inside `straumr-tls` with what the table puts there; `jose` on
-  top of it; the methods on `HashId` and `BoxedEcPublicKey` moved to their types;
-  `AnyPrivateKey::cert_signer` as a constructor of `CertSigner`; `AnyPublicKey::forbidden_usage`
-  on the side of `KeyUsage`, with every caller (identities, path search, trust anchors, OCSP
-  responders); the enums closed.
-- **Take care of:** absent PSS parameters mean "unrestricted" in a key and are refused in a
-  signature, so the codec is shared and the two readers decide by themselves. No conversion may drop a
-  PSS restriction. `Fault::of_key` turns an unsupported algorithm or a modulus outside the
-  bounds into `DisallowedKey` and anything else into `Malformed`: keep that and the causes.
-  `SignaturePolicy::key_from_spki` parses under `RsaPolicy::LEGACY` and judges afterwards: keep that.
-- **Not:** leave a wildcard arm on a closed enum without having decided that it is right.
-- **Done when:** `keys` and `jose` name nothing of `x509`, `signature_registry` or `tls` (the
-  identifiers excepted), and the tests of errors, distrust of compressed keys and admission are unchanged.
+Done, see "Handoff".
 
 ### Slice 3: the last references upward
 
@@ -362,7 +351,55 @@ gate passed before the commit, on a tree that also held finished work on other c
 
 **Left for others:**
 
-- Slice 2: `resolve` ends its match on the digest in `(_, HashId::..)`, which today stands for a permitted
-  PSS key, ECDSA and X25519. With the enums closed, write those out. `signature_registry/ec.rs` and `rsa.rs` say
-  that `x509::pubkey` parses the SPKI.
-- Slice 6: `x509/pubkey.rs` names the registry in no test either.
+- Slice 6: `keys/public.rs`, then `x509/pubkey.rs`, names the registry in no test either.
+
+### Slice 2
+
+**Commit:** one, the one that adds this section.
+
+**Contracts:**
+
+- `keys` has `AnyPublicKey`, `AnyPrivateKey`, `Pkcs8ReadOptions`, `PssParams` and `PssRestriction`, which were in
+  `x509`. `jose` is a module at the root, above `keys`, with `Ps256Signer` and `Ps256Verifier`, which were in
+  `rsa`. **whistle uses both**, so slice 7 moves them for it once more, and the changelog has to say so again.
+- There are two errors and not one, since only the private side knows of passwords. `PublicKeyError` is closed, and
+  `From<PublicKeyError> for x509::Error` in `x509/mod.rs` maps it one to one. After slice 7 that `match` still needs
+  no wildcard. `PrivateKeyError` is `#[non_exhaustive]` and converts into nothing.
+  `x509::Error` lost `PasswordRequired` and `Decryption`. What `straumr-server` boxes behind an `IdentityError`
+  is a `PrivateKeyError` now.
+- The PSS codec is on `PssParams` and knows nothing of parameters that are absent. `from_spki_der` says
+  that they mean no restriction, and `SignatureAlgorithmIdentifier::from_der` refuses them.
+  `sigalg::uses_broken_hash` has its own reader on purpose, for what the codec refuses.
+- `HashId::oid` and `from_oid` are in `hash`, both SPKI encodings of an EC key in `ec/boxed.rs`, `algorithm_identifier` in
+  `der`, `spki_key_bits` in `keys`. `CertSigner` has `TryFrom<&AnyPrivateKey>`, and `KeyUsage::forbidden_for(&key)` was
+  `AnyPublicKey::forbidden_usage`.
+- The five types are closed. Where a kind of key decides something, every kind is written out. `matches!`
+  and `let ... else` are left where the question is whether it is this one kind.
+
+**Tests:** moved with their files and unchanged but for the error type: the six of `x509::pubkey::tests` to `keys::public::tests`, the ten of
+`x509::privkey::tests` to `keys::private::tests`, the four of `rsa::jose::tests` to `jose::tests`. New, and passed on the old code
+before anything moved:
+
+- `x509::sigalg::tests::keys_and_signatures_read_pss_parameters_alike_unless_they_are_absent`
+- `x509::mldsa_tests::an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only`
+- `an_unusable_private_key_keeps_its_cause` in `tests/errors.rs` of straumr-family-tests, with the old error type
+- one more case in `jose::tests::a_key_that_is_unfit_makes_no_verifier`
+
+`keys::private::tests::a_refused_envelope_says_why` also looks at `source()`. That makes 1917 in `all`.
+
+**Checks:** `brokkr check -p straumr-tls` passed after the move with 1945 tests, as many as before it: the 1917, the
+doctests and the two lanes with a CPU mask. A full gate then had every test of this crate, of the benches, of the fuzz
+targets and of `tests/errors.rs` pass, on a tree in which other agents were at work. Its two failures were in unfinished work
+on straumr-server. After the last small edits clippy and the tests they touch passed. A later unscoped
+`brokkr check` passed, on a tree that held this slice and other finished work, and the `windows-all` and
+`macos-all` clippy sweeps of it were clean. No bench was run.
+
+**Left for others:**
+
+- Slice 3: `keys` and `jose` name `x509::oid` and nothing else above, tests included. The text rule
+  `no-module-wide-casts` covers `keys/`.
+- Slice 5: these cross the border already and are `pub(crate)`: `PssParams::decode` and `encode`, `keys::spki_key_bits`,
+  `der::algorithm_identifier`, `BoxedEcPublicKey::compressed_spki_der`, `ParameterSet::oid` (also in a constant) and `from_oid`,
+  and the macro `hash::with_digest!`, which `signature_registry/rsa.rs`, `tls/crypto/sign.rs` and `x509/signer.rs` use.
+- Entries of the hygiene notes and of `bugs.md` that say `x509/pubkey.rs`, `x509/privkey.rs` or `rsa/jose.rs` mean `keys/public.rs` and
+  `keys/pss.rs`, `keys/private.rs` and `jose.rs`.

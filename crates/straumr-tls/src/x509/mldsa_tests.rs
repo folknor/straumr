@@ -4,6 +4,7 @@ use crate::der::{
     encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
     pem_encode, pkcs8::pbes2,
 };
+use crate::keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions};
 use crate::mldsa::{ParameterSet, PrivateKey};
 use crate::rng::{CryptoRng, HmacDrbg, RngCore, RngError};
 use crate::signature_registry::{self, AlgorithmId, SignaturePolicy, Use, find_by_id, find_by_oid};
@@ -45,7 +46,10 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
         let pem = pem_encode("PRIVATE KEY", &encoded);
         let private = load(&pem).unwrap();
         assert_eq!(
-            private.cert_signer().unwrap().public_key().to_spki_der(),
+            CertSigner::try_from(&private)
+                .unwrap()
+                .public_key()
+                .to_spki_der(),
             spki
         );
         let alg = SignatureAlgId::MlDsa(set).algorithm_identifier();
@@ -114,8 +118,11 @@ fn registry_checks_the_set_even_without_policy() {
             assert_eq!(policy.permits(Use::Chain, entry, &public), set == other);
             assert!(entry.verify(&public, b"changed", &sig).is_err());
             assert!(
-                SignatureAlgorithmIdentifier::from_der(&algorithm_identifier(other.oid(), true))
-                    .is_err()
+                SignatureAlgorithmIdentifier::from_der(&crate::der::algorithm_identifier(
+                    other.oid(),
+                    true
+                ))
+                .is_err()
             );
         }
         assert!(policy.permits_some(Use::Chain, id));
@@ -279,6 +286,65 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
             error.certificate().unwrap().reason(),
             &CertificateReason::ForbiddenKeyUsage(bit)
         );
+    }
+}
+
+/// RFC 9881 judges the usage of ML-DSA keys alone. For any other key nobody here reads the
+/// extension of an issuer, so what is wrong with it is not reported either.
+#[test]
+fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
+    use crate::tls::{ConfigError, Identity, SigningKey};
+    let ec = crate::test_util::p384_key(b"usage");
+    let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[5; 32]);
+    let leaf_key = crate::test_util::p384_key(b"usage leaf");
+    let ca = DistinguishedName::common_name("authority");
+    let ee = DistinguishedName::common_name("host.test");
+    let now = Time::from_unix(100);
+    let policy = SignaturePolicy::private().permit(AlgorithmId::MlDsa44);
+    // More unused bits than an octet has.
+    let unreadable = Extension {
+        oid: oid::KEY_USAGE.to_vec(),
+        critical: true,
+        value: crate::der::encode_tlv(crate::der::tag::BIT_STRING, &[0xff, 0x80]),
+    };
+    for (issuer, judged) in [
+        (CertSigner::Ecdsa(&ec), false),
+        (CertSigner::MlDsa(&ml), true),
+    ] {
+        let root = Certificate::self_signed_with_extensions(
+            &issuer,
+            &ca,
+            &validity(),
+            1,
+            core::slice::from_ref(&unreadable),
+        )
+        .unwrap();
+        assert_eq!(root.key_usage(), Err(Error::Malformed));
+        let public = AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf =
+            Certificate::issue_with_extensions(&issuer, &ca, &ee, &public, &validity(), 2, &[])
+                .unwrap();
+
+        let response = OcspResponseBuilder::good(&leaf, &root, now.clone(), None).unwrap();
+        let response = response.sign(&issuer).unwrap();
+        let status = response.check_for_cert_with_options(
+            &leaf,
+            &root,
+            &OcspCheckOptions::new(&policy, &now),
+        );
+        let chain = [&leaf, &root].map(|cert| cert.to_der().to_vec()).to_vec();
+        let identity = Identity::new(chain, SigningKey::Ecdsa(leaf_key.clone())).err();
+        if judged {
+            assert_eq!(status, Err(OcspCheckError::X509(Error::Malformed)));
+            let fault = ConfigError::IdentityCertificate {
+                index: 1,
+                cause: Error::Malformed,
+            };
+            assert_eq!(identity, Some(fault));
+        } else {
+            assert_eq!(status, Ok(OcspCertStatus::Good));
+            assert_eq!(identity, None);
+        }
     }
 }
 

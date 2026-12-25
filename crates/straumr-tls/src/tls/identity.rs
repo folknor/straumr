@@ -7,9 +7,10 @@ use super::shown::ShownChain;
 use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
 use crate::ec::BoxedEcdsaPrivateKey;
+use crate::keys::AnyPublicKey;
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
-use crate::x509::{AnyPublicKey, Certificate, KeyUsageBit};
+use crate::x509::{Certificate, KeyUsageBit};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -157,7 +158,9 @@ impl Identity {
         let declared = signer.public_key_spki().map(|spki| {
             AnyPublicKey::from_spki_der_with_rsa_policy(&spki, &crate::rsa::RsaPolicy::LEGACY)
         });
-        let declared = declared.transpose().map_err(ConfigError::SignerKey)?;
+        let declared = declared
+            .transpose()
+            .map_err(|error| ConfigError::SignerKey(error.into()))?;
         let key = SigningKey::External {
             schemes: signer.schemes(),
         };
@@ -188,14 +191,25 @@ impl Identity {
         let shown = ShownChain::of(chain.as_slice());
         for (index, der) in chain.as_slice().iter().enumerate() {
             let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
-            if let Ok(key @ AnyPublicKey::MlDsa(_)) = certificate.subject_public_key() {
-                let usage = certificate.key_usage().map_err(unreadable(index))?;
-                if key.forbidden_usage(usage).is_some() {
-                    return Err(ConfigError::IdentityCertificate {
-                        index,
-                        cause: crate::x509::Error::Malformed,
-                    });
+            match certificate.subject_public_key() {
+                Ok(key @ AnyPublicKey::MlDsa(_)) => {
+                    let usage = certificate.key_usage().map_err(unreadable(index))?;
+                    if usage.forbidden_for(&key).is_some() {
+                        return Err(ConfigError::IdentityCertificate {
+                            index,
+                            cause: crate::x509::Error::Malformed,
+                        });
+                    }
                 }
+                // Nothing is forbidden to these by their kind, and what the peer makes of an
+                // issuer that cannot be read here is its own business.
+                Ok(
+                    AnyPublicKey::Rsa(_)
+                    | AnyPublicKey::RsaPss(..)
+                    | AnyPublicKey::Ecdsa(_)
+                    | AnyPublicKey::X25519(_),
+                )
+                | Err(_) => {}
             }
             chain_in_tls12 &= chain_member_in_tls12(&certificate).unwrap_or(false);
             let broken = certificate.signed_with_broken_hash();

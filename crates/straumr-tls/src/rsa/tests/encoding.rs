@@ -151,7 +151,7 @@ fn pkcs8_v2_checks_rsa_public_key_and_envelope() {
     let check = |der: &[u8], accepted| {
         assert_eq!(BoxedRsaPrivateKey::from_pkcs8_der(der).is_ok(), accepted);
         assert_eq!(
-            crate::x509::AnyPrivateKey::from_pkcs8_der(der, crate::x509::Pkcs8ReadOptions::new())
+            crate::keys::AnyPrivateKey::from_pkcs8_der(der, crate::keys::Pkcs8ReadOptions::new())
                 .is_ok(),
             accepted
         );

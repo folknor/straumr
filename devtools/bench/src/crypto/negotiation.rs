@@ -215,7 +215,7 @@ impl Setting<'_> {
             groups.extend(match key.curve() {
                 CurveId::P256 => Some(NamedGroup::Secp256r1),
                 CurveId::P384 => Some(NamedGroup::Secp384r1),
-                _ => None,
+                CurveId::P521 => None,
             });
         }
         Some(groups)

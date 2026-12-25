@@ -8,6 +8,7 @@ mod oid;
 mod pem;
 pub mod pkcs8;
 mod writer;
+pub(crate) use oid::algorithm_identifier;
 pub(crate) use writer::encode_unsigned;
 
 pub(crate) use oid::is_canonical_oid;

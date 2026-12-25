@@ -338,6 +338,13 @@ impl BoxedRsaPublicKey {
         &self.e
     }
 
+    /// Holds the modulus and the exponent to `policy`, as
+    /// [`try_new_with_policy`](Self::try_new_with_policy) does, for a key that may have
+    /// been read under another.
+    pub(crate) fn check_policy(&self, policy: &RsaPolicy) -> Result<(), Error> {
+        validate_public_params(&self.n, &self.e, policy)
+    }
+
     /// Verifies a PKCS#1 v1.5 signature over `msg`, hashing with `D`.
     pub fn verify_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
         let (mut em, mut expected) = (vec![0u8; self.k], vec![0u8; self.k]);
@@ -346,6 +353,12 @@ impl BoxedRsaPublicKey {
 }
 
 impl BoxedRsaPrivateKey {
+    /// [`BoxedRsaPublicKey::check_policy`] of the public half. Says nothing about the
+    /// private components.
+    pub(crate) fn check_public_policy(&self, policy: &RsaPolicy) -> Result<(), Error> {
+        self.public.check_policy(policy)
+    }
+
     /// Builds a two-prime private key from all eight RFC 8017 §3.2
     /// `RSAPrivateKey` components - `n`, `e`, `d`, `p`, `q`,
     /// `dP = d mod (p − 1)`, `dQ = d mod (q − 1)` and `qInv = q⁻¹ mod p`

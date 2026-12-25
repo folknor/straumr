@@ -45,10 +45,11 @@ pub use straumr_tls;
 use straumr_tls::{
     der::{pem_decode, pem_encode},
     ec::BoxedEcdsaPrivateKey,
+    keys::{AnyPrivateKey, Pkcs8ReadOptions},
     rng::{CryptoRng, OsRng, RngCore},
     rsa::BoxedRsaPrivateKey,
     tls::{self, Connection, HandshakeInfo, ServerConfig, ServerPolicy, SigningKey},
-    x509::{AnyPrivateKey, Certificate, Pkcs8ReadOptions, Time, Validity},
+    x509::{Certificate, Time, Validity},
 };
 
 mod stream;
@@ -199,7 +200,7 @@ impl Identity {
             AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
             AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
             AnyPrivateKey::MlDsa(key) => SigningKey::MlDsa(key),
-            _ => {
+            AnyPrivateKey::X25519(_) => {
                 let error = "a key of this kind cannot sign";
                 return Err(identity_input(IdentityField::PrivateKey, error));
             }

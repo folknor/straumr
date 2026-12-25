@@ -10,6 +10,7 @@
 #[cfg(test)]
 use crate::ec::CurveId;
 use crate::hash::{HashId, Sha256};
+use crate::keys::{AnyPublicKey, PssRestriction};
 use crate::rng::{CryptoRng, RngCore};
 use crate::rsa::{BoxedRsaPrivateKey, Mgf1Scheme, PssSalt, PssSpec};
 use crate::signature_registry::{
@@ -18,7 +19,7 @@ use crate::signature_registry::{
 use crate::tls::Error;
 use crate::tls::codec::SignatureScheme;
 use crate::tls::{ProtocolVersion, SigningKey};
-use crate::x509::{AnyPublicKey, Certificate, Error as X509Error, PssRestriction};
+use crate::x509::{Certificate, Error as X509Error};
 use crate::zeroize::Zeroizing;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -156,7 +157,7 @@ pub(crate) enum LeafRsaForm {
     /// `rsaEncryption`.
     RsaEncryption,
     /// `id-RSASSA-PSS`, including any RFC 4055 parameter restrictions.
-    RsaPss(crate::x509::PssRestriction),
+    RsaPss(crate::keys::PssRestriction),
     /// Not an RSA key, or no parseable leaf: nothing to bind (a chain that
     /// does not parse fails the handshake for its own reasons).
     Other,
@@ -175,7 +176,9 @@ fn leaf_rsa_form(chain: &[Vec<u8>]) -> LeafRsaForm {
     match cert.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY) {
         Ok(AnyPublicKey::Rsa(_)) => LeafRsaForm::RsaEncryption,
         Ok(AnyPublicKey::RsaPss(_, restriction)) => LeafRsaForm::RsaPss(restriction),
-        _ => LeafRsaForm::Other,
+        Ok(AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_)) | Err(_) => {
+            LeafRsaForm::Other
+        }
     }
 }
 
@@ -438,9 +441,9 @@ mod tests {
     #[test]
     fn every_server_key_type_round_trips_certificate_verify() {
         use crate::ec::BoxedEcdsaPrivateKey;
+        use crate::keys::AnyPublicKey;
         use crate::rng::HmacDrbg;
         use crate::rsa::BoxedRsaPrivateKey;
-        use crate::x509::AnyPublicKey;
 
         let mut rng = HmacDrbg::<Sha256>::fixed(b"cv-all-keys", b"nonce", &[]);
         let content = certificate_verify_content(true, &[0x5a; 32]);
@@ -506,14 +509,14 @@ mod tests {
             // SHA-384 / SHA-512 by the SPKI's RSASSA-PSS-params.
             (
                 SigningKey::Rsa(rsa.clone()),
-                AnyPublicKey::RsaPss(rsa.public_key(), crate::x509::PssRestriction::Unrestricted),
+                AnyPublicKey::RsaPss(rsa.public_key(), crate::keys::PssRestriction::Unrestricted),
                 SignatureScheme::RSA_PSS_PSS_SHA256,
             ),
             (
                 SigningKey::Rsa(rsa.clone()),
                 AnyPublicKey::RsaPss(
                     rsa.public_key(),
-                    crate::x509::PssRestriction::for_hash(HashId::Sha384),
+                    crate::keys::PssRestriction::for_hash(HashId::Sha384),
                 ),
                 SignatureScheme::RSA_PSS_PSS_SHA384,
             ),
@@ -521,7 +524,7 @@ mod tests {
                 SigningKey::Rsa(rsa.clone()),
                 AnyPublicKey::RsaPss(
                     rsa.public_key(),
-                    crate::x509::PssRestriction::for_hash(HashId::Sha512),
+                    crate::keys::PssRestriction::for_hash(HashId::Sha512),
                 ),
                 SignatureScheme::RSA_PSS_PSS_SHA512,
             ),
@@ -548,7 +551,10 @@ mod tests {
         for (key, pk, want_scheme) in &cases {
             let form = match pk {
                 AnyPublicKey::RsaPss(_, restriction) => LeafRsaForm::RsaPss(*restriction),
-                _ => LeafRsaForm::Other,
+                AnyPublicKey::Rsa(_)
+                | AnyPublicKey::Ecdsa(_)
+                | AnyPublicKey::X25519(_)
+                | AnyPublicKey::MlDsa(_) => LeafRsaForm::Other,
             };
             let version = ProtocolVersion::TLSv1_3;
             let scheme = key.schemes(version, Some(form))[0];
@@ -576,7 +582,7 @@ mod tests {
             for (_, other_pk, other_scheme) in &cases {
                 let unrestricted_pss = matches!(
                     other_pk,
-                    AnyPublicKey::RsaPss(_, crate::x509::PssRestriction::Unrestricted)
+                    AnyPublicKey::RsaPss(_, crate::keys::PssRestriction::Unrestricted)
                 );
                 if other_scheme != want_scheme && !(unrestricted_pss && scheme.is_rsa_pss_pss()) {
                     assert!(
@@ -598,9 +604,9 @@ mod tests {
     /// check is what separates them, as `PeerMisbehaved`.
     #[test]
     fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
+        use crate::keys::PssRestriction;
         use crate::rng::HmacDrbg;
         use crate::rsa::BoxedRsaPrivateKey;
-        use crate::x509::PssRestriction;
 
         let mut rng = HmacDrbg::<Sha256>::fixed(b"cv-pss-forms", b"nonce", &[]);
         let content = certificate_verify_content(true, &[0x5a; 32]);
@@ -715,8 +721,9 @@ mod tests {
     /// restriction's digest.
     #[test]
     fn leaf_spki_form_binds_the_rsa_pss_family() {
+        use crate::keys::PssRestriction;
         use crate::rsa::BoxedRsaPrivateKey;
-        use crate::x509::{CertSigner, DistinguishedName, PssRestriction, Time, Validity};
+        use crate::x509::{CertSigner, DistinguishedName, Time, Validity};
 
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
@@ -840,7 +847,7 @@ mod tests {
         );
         assert_eq!(permitted(LeafRsaForm::Other), all);
 
-        let mut params = crate::x509::PssParams::for_hash(HashId::Sha256);
+        let mut params = crate::keys::PssParams::for_hash(HashId::Sha256);
         let accepts = |params| {
             leaf_permits_scheme(
                 LeafRsaForm::RsaPss(PssRestriction::Restricted(params)),
@@ -1041,8 +1048,8 @@ mod tests {
 
     #[test]
     fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
+        use crate::keys::AnyPublicKey;
         use crate::rng::HmacDrbg;
-        use crate::x509::AnyPublicKey;
         let s = |v: &[u16]| v.iter().map(|&c| SignatureScheme(c)).collect::<Vec<_>>();
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();

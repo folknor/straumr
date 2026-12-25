@@ -49,8 +49,8 @@ use straumr_http::{
     BlockingClient, BlockingResponse, Client, Config, Connect, Connector, Direct, Duplex, Protocol,
     Request, Response, StatusCode, Target, TlsPolicy, Url,
 };
+use straumr_tls::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_tls::tls::{self, RootCertStore, SigningKey};
-use straumr_tls::x509::{AnyPrivateKey, Pkcs8ReadOptions};
 use tokio::sync::{Semaphore, watch};
 
 /// This family's subcommands.
@@ -375,7 +375,9 @@ fn identity(
     let signer = match parsed {
         AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),
         AnyPrivateKey::Ecdsa(k) => SigningKey::Ecdsa(k),
-        _ => return Err(format!("{}: not an RSA or ECDSA key", key.display())),
+        AnyPrivateKey::X25519(_) | AnyPrivateKey::MlDsa(_) => {
+            return Err(format!("{}: not an RSA or ECDSA key", key.display()));
+        }
     };
     let own = tls::Identity::new(vec![read_fixture(leaf)?], signer)
         .map_err(|e| format!("identity: {e:?}"))?;

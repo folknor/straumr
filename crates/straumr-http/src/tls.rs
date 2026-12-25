@@ -703,7 +703,7 @@ mod tests {
             &signer,
             &name("ca"),
             &name("a.test"),
-            &straumr_tls::x509::AnyPublicKey::Ecdsa(leaf.public_key()),
+            &straumr_tls::keys::AnyPublicKey::Ecdsa(leaf.public_key()),
             &valid,
             2,
             false,

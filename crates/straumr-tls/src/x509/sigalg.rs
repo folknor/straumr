@@ -14,8 +14,9 @@
 
 use alloc::vec::Vec;
 
-use super::{Error, PssParams, PssRestriction, oid};
+use super::{Error, oid};
 use crate::der::{Reader, parse_oid, tag};
+use crate::keys::PssParams;
 
 /// The parameters a signature `AlgorithmIdentifier` carries, as far as they
 /// affect verification.
@@ -98,18 +99,18 @@ impl SignatureAlgorithmIdentifier {
     /// OID is a DER error. Two verifiers can then never read different
     /// parameters from the same bytes.
     ///
-    /// [`AnyPublicKey::from_spki_der`]: super::AnyPublicKey::from_spki_der
+    /// [`AnyPublicKey::from_spki_der`]: crate::keys::AnyPublicKey::from_spki_der
     pub fn from_der(der: &[u8]) -> Result<Self, Error> {
         let mut algid = Reader::only_sequence(der)?;
         let oid = parse_oid(algid.read_oid()?)?;
         let params = if oid.as_slice() == oid::ID_RSASSA_PSS {
-            match PssRestriction::decode(&mut algid)? {
-                // RFC 4055 §3.1: a signature AlgorithmIdentifier MUST carry
-                // RSASSA-PSS-params; absent ones would mean the SHA-1
-                // defaults, which the crate does not implement.
-                PssRestriction::Unrestricted => return Err(Error::UnsupportedAlgorithm),
-                PssRestriction::Restricted(p) => SignatureParams::RsaPss(p),
+            // RFC 4055 §3.1: a signature AlgorithmIdentifier MUST carry
+            // RSASSA-PSS-params; absent ones would mean the SHA-1
+            // defaults, which the crate does not implement.
+            if algid.is_empty() {
+                return Err(Error::UnsupportedAlgorithm);
             }
+            SignatureParams::RsaPss(PssParams::decode(&mut algid)?)
         } else {
             SignatureParams::None
         };
@@ -212,6 +213,8 @@ fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
 mod tests {
     use super::*;
     use crate::der::{encode_context, encode_integer, encode_null, encode_sequence, oid_tlv};
+    use crate::hash::HashId;
+    use crate::keys::{AnyPublicKey, PssRestriction};
 
     fn pss_algid(params: &[u8]) -> Vec<u8> {
         encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params.to_vec()].concat())
@@ -278,6 +281,81 @@ mod tests {
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&bad_trailer)).err(),
             Some(Error::Malformed)
         );
+    }
+
+    /// A key and a signature carry the same structure and share its reader. Only parameters
+    /// that are absent mean something different in each.
+    #[test]
+    fn keys_and_signatures_read_pss_parameters_alike_unless_they_are_absent() {
+        use crate::der::{Error as DerError, encode_bit_string};
+        let modulus = crate::test_util::rsa_test_key_a()
+            .public_key()
+            .to_pkcs1_der();
+        let in_key = |params: &[u8]| {
+            let spki = [pss_algid(params), encode_bit_string(&modulus)].concat();
+            match AnyPublicKey::from_spki_der(&encode_sequence(&spki)).map_err(Error::from)? {
+                AnyPublicKey::RsaPss(_, restriction) => Ok(restriction),
+                other => panic!("{other:?}"),
+            }
+        };
+        let in_signature = |params: &[u8]| {
+            SignatureAlgorithmIdentifier::from_der(&pss_algid(params))
+                .map(|alg| *alg.pss_params().unwrap())
+        };
+        assert_eq!(in_key(&[]), Ok(PssRestriction::Unrestricted));
+        assert_eq!(in_signature(&[]), Err(Error::UnsupportedAlgorithm));
+
+        let good = pss_params(oid::ID_SHA256, oid::ID_SHA384, 32);
+        let hash = encode_sequence(&oid_tlv(oid::ID_SHA256));
+        let salt = encode_context(2, &encode_integer(&[32]));
+        let null = encode_null();
+        let wrong_tag = |found| {
+            Error::Der(DerError::UnexpectedTag {
+                expected: tag::SEQUENCE,
+                found,
+            })
+        };
+        let read = |mgf1_hash| {
+            Ok(PssParams {
+                hash: HashId::Sha256,
+                mgf1_hash,
+                salt_len: 32,
+                trailer_field: 1,
+            })
+        };
+        for (params, expected) in [
+            // The default of the trailer field is written out here, and may be.
+            (good.clone(), read(HashId::Sha384)),
+            (encode_sequence(&[]), Err(Error::UnsupportedAlgorithm)),
+            (null.clone(), Err(wrong_tag(tag::NULL))),
+            (
+                encode_sequence(&[encode_context(0, &hash), salt].concat()),
+                Err(Error::UnsupportedAlgorithm),
+            ),
+            (
+                pss_params(oid::ID_SHA256, oid::ID_SHA256, 20),
+                Err(Error::Malformed),
+            ),
+            (
+                pss_params_with_trailer(oid::ID_SHA256, oid::ID_SHA256, 32, 2),
+                Err(Error::Malformed),
+            ),
+            // What is in the structure is looked at before what follows it.
+            (
+                [good, null.clone()].concat(),
+                Err(Error::Der(DerError::TrailingData)),
+            ),
+            (
+                [pss_params(oid::ID_SHA1, oid::ID_SHA1, 32), null].concat(),
+                Err(Error::UnsupportedAlgorithm),
+            ),
+            // The tag before the length.
+            (alloc::vec![tag::SET, 0x05, 0x00], Err(wrong_tag(tag::SET))),
+        ] {
+            assert_eq!(in_signature(&params), expected, "{params:02x?}");
+            let restricted = expected.map(PssRestriction::Restricted);
+            assert_eq!(in_key(&params), restricted, "{params:02x?}");
+        }
     }
 
     /// One salt length has one encoding: shortest, and none for the default.

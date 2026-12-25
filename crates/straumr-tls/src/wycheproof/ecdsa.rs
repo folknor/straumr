@@ -6,13 +6,13 @@ use core::panic;
 
 /// The group's public key, parsed from SEC1. The SPKI form is parsed too and
 /// must decode to the same point, so the DER key path is exercised on every
-/// group (`x509::AnyPublicKey` owns the public SPKI parser).
+/// group (`keys::AnyPublicKey` owns the public SPKI parser).
 fn public_key(group: &Fields) -> BoxedEcPublicKey {
     let curve = super::ec_agree::curve_id(group.str("publicKey.curve")).expect("supported curve");
     let pk = BoxedEcPublicKey::from_sec1(curve, &group.hex("publicKey.uncompressed"))
         .expect("group public key is valid");
     {
-        use crate::x509::AnyPublicKey;
+        use crate::keys::AnyPublicKey;
         match AnyPublicKey::from_spki_der(&group.hex("publicKeyDer")) {
             Ok(AnyPublicKey::Ecdsa(spki)) => {
                 assert_eq!(spki.curve(), curve, "SPKI curve");

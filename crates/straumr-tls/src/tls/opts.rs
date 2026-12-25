@@ -11,8 +11,9 @@ use super::{
     CertificateVerifier, ClientAuth, Clock, CrlStore, Error, Identity, IssuerPolicy, KeyLog,
     RecordSizeLimit, RootCertStore,
 };
+use crate::keys::AnyPublicKey;
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, operation};
-use crate::x509::{AnyPublicKey, Time};
+use crate::x509::Time;
 #[cfg(test)]
 use crate::{ec::BoxedEcdsaPrivateKey, rsa::BoxedRsaPrivateKey};
 use alloc::{sync::Arc, vec::Vec};

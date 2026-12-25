@@ -29,10 +29,11 @@ use super::{
 pub(in crate::tls) use crate::x509::cert::ChainPurpose;
 use crate::x509::cert::{CaConstraints, CertFields, ParsedCert};
 use crate::{
+    keys::AnyPublicKey,
     signature_registry::{SignaturePolicy, SignatureRefusal, Use},
     tls::{Error, conn::peer::Trust},
     x509::{
-        AnyPublicKey, CaStatus, Certificate, KeyUsageBit, NameConstraints, OcspResponse, Time,
+        CaStatus, Certificate, KeyUsageBit, NameConstraints, OcspResponse, Time,
         cert::{CaRole, anchor_allows_path},
         limits::{VERIFY_LIMITS, VerifyLimits},
     },

@@ -3,8 +3,9 @@
 
 use super::{AlgorithmId, SignatureAlgorithm, find_by_id, find_by_oid};
 use crate::hash::HashId;
+use crate::keys::{AnyPublicKey, PssRestriction};
 use crate::mldsa::ParameterSet;
-use crate::x509::{AnyPublicKey, Error, PssRestriction, SignatureAlgorithmIdentifier, oid};
+use crate::x509::{Error, SignatureAlgorithmIdentifier, oid};
 
 /// Verifies `signature` over `message` by `key`, as `algorithm` says that it was made: the
 /// entry that they [resolve](resolve()) to, with the parameters of `algorithm`
@@ -65,7 +66,13 @@ pub fn resolve(
             return find_by_oid(algorithm.oid());
         }
         (AnyPublicKey::MlDsa(_), _) | (_, Some(_)) => return None,
-        _ => {}
+        (
+            AnyPublicKey::Rsa(_)
+            | AnyPublicKey::RsaPss(..)
+            | AnyPublicKey::Ecdsa(_)
+            | AnyPublicKey::X25519(_),
+            None,
+        ) => {}
     }
     if algorithm.oid() == oid::ID_RSASSA_PSS {
         let params = algorithm.pss_params()?;
@@ -73,25 +80,36 @@ pub fn resolve(
             return None;
         }
         use AlgorithmId as Id;
-        let id = match (key, params.hash) {
-            (AnyPublicKey::RsaPss(_, restriction), _) if !restriction.permits_params(params) => {
+        let (sha256, sha384, sha512) = match key {
+            AnyPublicKey::Rsa(_) => (Id::PssRsaeSha256, Id::PssRsaeSha384, Id::PssRsaeSha512),
+            AnyPublicKey::RsaPss(_, restriction) if !restriction.permits_params(params) => {
                 return None;
             }
-            (AnyPublicKey::Rsa(_), HashId::Sha256) => Id::PssRsaeSha256,
-            (AnyPublicKey::Rsa(_), HashId::Sha384) => Id::PssRsaeSha384,
-            (AnyPublicKey::Rsa(_), HashId::Sha512) => Id::PssRsaeSha512,
-            (_, HashId::Sha256) => Id::PssPssSha256,
-            (_, HashId::Sha384) => Id::PssPssSha384,
-            (_, HashId::Sha512) => Id::PssPssSha512,
+            // The last two make no RSA signature. They get an entry all the same, which
+            // refuses the key, so the signature is known and the key is what is wrong.
+            AnyPublicKey::RsaPss(..) | AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) => {
+                (Id::PssPssSha256, Id::PssPssSha384, Id::PssPssSha512)
+            }
+            AnyPublicKey::MlDsa(_) => return None,
         };
-        return Some(find_by_id(id));
+        return Some(find_by_id(match params.hash {
+            HashId::Sha256 => sha256,
+            HashId::Sha384 => sha384,
+            HashId::Sha512 => sha512,
+        }));
     }
-    if let AnyPublicKey::RsaPss(_, restriction) = key {
-        let shake = algorithm.oid() == oid::ID_RSASSA_PSS_SHAKE128
-            || algorithm.oid() == oid::ID_RSASSA_PSS_SHAKE256;
-        if !(shake && *restriction == PssRestriction::Unrestricted) {
-            return None;
+    match key {
+        AnyPublicKey::RsaPss(_, restriction) => {
+            let shake = algorithm.oid() == oid::ID_RSASSA_PSS_SHAKE128
+                || algorithm.oid() == oid::ID_RSASSA_PSS_SHAKE256;
+            if !(shake && *restriction == PssRestriction::Unrestricted) {
+                return None;
+            }
         }
+        AnyPublicKey::Rsa(_)
+        | AnyPublicKey::Ecdsa(_)
+        | AnyPublicKey::X25519(_)
+        | AnyPublicKey::MlDsa(_) => {}
     }
     find_by_oid(algorithm.oid())
 }
@@ -103,12 +121,13 @@ mod tests {
     use super::{resolve, verify};
     use crate::ec::{BoxedEcdsaPrivateKey, CurveId, X25519PublicKey};
     use crate::hash::{HashId, Sha256, Sha384, Sha512};
+    use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
     use crate::mldsa::{ParameterSet, PrivateKey};
     use crate::rng::HmacDrbg;
     use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
     use crate::test_util::rsa_test_key_a;
     use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
-    use crate::x509::{AnyPublicKey, Error, PssParams, PssRestriction, oid};
+    use crate::x509::{Error, oid};
     use alloc::vec::Vec;
 
     fn rsa() -> AnyPublicKey {
@@ -488,7 +507,7 @@ mod tests {
             let sig = match curve {
                 CurveId::P256 => sk.sign::<Sha256>(b"hello").unwrap(),
                 CurveId::P384 => sk.sign::<Sha384>(b"hello").unwrap(),
-                _ => sk.sign::<Sha512>(b"hello").unwrap(),
+                CurveId::P521 => sk.sign::<Sha512>(b"hello").unwrap(),
             };
             let sig_alg = Algorithm::from_oid(sig_alg);
             verify(&parsed, &sig_alg, b"hello", &sig.to_der()).unwrap();

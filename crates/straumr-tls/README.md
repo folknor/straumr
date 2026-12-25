@@ -197,13 +197,14 @@ body readers) to classify failures across DNS, TCP, TLS, and certificate checks.
 
 ## X.509 and keys
 
-The crate also exposes `x509` and `rsa` helpers used by the TLS stack:
+The crate also exposes the `x509`, `keys` and `jose` helpers around the TLS stack:
 
-- `x509::AnyPrivateKey` reads plaintext and PBES2-encrypted PKCS#8 keys (RSA,
-  ECDSA, ML-DSA, X25519).
+- `keys::AnyPrivateKey` reads plaintext and PBES2-encrypted PKCS#8 keys (RSA,
+  ECDSA, ML-DSA, X25519), and `keys::AnyPublicKey` reads and writes
+  `SubjectPublicKeyInfo`. `x509::CertSigner::try_from` takes a private key to issue with.
 - `x509::Certificate` supports DER/PEM parsing (`parse_der`, `from_der`,
   `from_pem`), CSR issuance (`issue_from_csr`), and loopback test pairs.
-- `rsa::Ps256Signer` and `rsa::Ps256Verifier` sign and verify RSASSA-PSS with
+- `jose::Ps256Signer` and `jose::Ps256Verifier` sign and verify RSASSA-PSS with
   SHA-256. Generating RSA keys (`BoxedRsaPrivateKey::try_generate`) is slow in
   unoptimized builds; if your tests generate keys, set `opt-level = 2` under
   `[profile.dev.package.straumr-tls]`.

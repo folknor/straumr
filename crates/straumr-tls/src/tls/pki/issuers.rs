@@ -5,7 +5,7 @@
 //! the answer belongs to a whole path. It must not be remembered for a pair of
 //! certificates, as the verdict on a signature is.
 
-use crate::{ec::CurveId, x509::AnyPublicKey};
+use crate::{ec::CurveId, keys::AnyPublicKey};
 use alloc::collections::BTreeSet;
 
 /// Whether certificate authorities may certify a peer with P-256 keys.

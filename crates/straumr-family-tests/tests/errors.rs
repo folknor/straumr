@@ -93,6 +93,8 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_tls::ec::x25519::X25519Error>();
     error::<straumr_tls::kdf::HkdfError>();
     error::<straumr_tls::kdf::Pbkdf2Error>();
+    error::<straumr_tls::keys::PrivateKeyError>();
+    error::<straumr_tls::keys::PublicKeyError>();
     error::<straumr_tls::mldsa::Error>();
     error::<straumr_tls::mlkem::KeyValidationError>();
     error::<straumr_tls::rng::RngError>();
@@ -218,6 +220,33 @@ fn process_and_identity_errors_read_well() {
     let input = format!("-----BEGIN CERTIFICATE-----{SECRET}");
     let error = Identity::from_pem(&input, "").err().unwrap();
     reads_well(straumr_server::tls::IdentityError::of(&error).unwrap());
+}
+
+/// The server says which part of an identity is at fault, and the reader of the key why.
+#[test]
+fn an_unusable_private_key_keeps_its_cause() {
+    use straumr_server::tls::{IdentityError, IdentityField};
+    use straumr_tls::{der, keys::PrivateKeyError as KeyError};
+    let encrypted = include_str!("../../straumr-tls/testdata/p256_pkcs8_openssl_default.pem");
+    let damaged = der::pem_encode("PRIVATE KEY", &[0x30, 5, 2, 1, 0]);
+    for (pem, expected) in [
+        (encrypted, KeyError::PasswordRequired),
+        (&damaged, KeyError::Der(der::Error::Truncated)),
+    ] {
+        let error = Identity::from_pem("", pem).err().unwrap();
+        let error = IdentityError::of(&error).unwrap();
+        reads_well(error);
+        assert_eq!(error.field(), IdentityField::PrivateKey);
+        let reason = error.source().unwrap();
+        assert_eq!(reason.downcast_ref(), Some(&expected));
+        match expected {
+            KeyError::Der(below) => {
+                let cause = reason.source().and_then(|cause| cause.downcast_ref());
+                assert_eq!(cause, Some(&below));
+            }
+            _ => assert!(reason.source().is_none()),
+        }
+    }
 }
 
 #[test]

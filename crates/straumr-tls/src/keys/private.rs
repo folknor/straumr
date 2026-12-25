@@ -8,7 +8,6 @@
 //! front. Encrypted keys (PBES2 `EncryptedPrivateKeyInfo`) are decrypted
 //! transparently when a password is supplied via [`Pkcs8ReadOptions`].
 
-use super::{Error, oid};
 use crate::der::{
     Reader, pem_decode,
     pkcs8::{
@@ -19,15 +18,75 @@ use crate::der::{
 };
 use crate::ec::{BoxedEcdsaPrivateKey, X25519PrivateKey};
 use crate::rsa::BoxedRsaPrivateKey;
+use crate::x509::oid;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
+/// Why a private key cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PrivateKeyError {
+    /// The encoding is not valid DER or PEM.
+    Der(crate::der::Error),
+    /// The RSA key is not well formed, or outside the limits that were asked for.
+    Rsa(crate::rsa::Error),
+    /// The elliptic curve key is not well formed.
+    Ec(crate::ec::Error),
+    /// A key of a kind, or an envelope with an algorithm, that is not supported or that
+    /// the limits exclude.
+    UnsupportedAlgorithm,
+    /// The structure is valid DER and breaks another rule.
+    Malformed,
+    /// The key is encrypted and no password was given, see
+    /// [`Pkcs8ReadOptions::password`].
+    PasswordRequired,
+    /// The encrypted key was not decrypted. The cause tells a
+    /// wrong password or a damaged file from parameters that are not accepted.
+    Decryption(pbes2::Error),
+}
+
+impl From<crate::der::Error> for PrivateKeyError {
+    fn from(cause: crate::der::Error) -> Self {
+        Self::Der(cause)
+    }
+}
+
+impl From<crate::rsa::Error> for PrivateKeyError {
+    fn from(cause: crate::rsa::Error) -> Self {
+        Self::Rsa(cause)
+    }
+}
+
+impl core::fmt::Display for PrivateKeyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Der(_) => "the encoding of the private key is invalid",
+            Self::Rsa(_) => "the RSA private key cannot be used",
+            Self::Ec(_) => "the elliptic curve private key cannot be used",
+            Self::UnsupportedAlgorithm => "private key or encryption algorithm not supported",
+            Self::Malformed => "malformed private key",
+            Self::PasswordRequired => "the encrypted private key requires a password",
+            Self::Decryption(_) => "the encrypted private key was not decrypted",
+        })
+    }
+}
+
+impl core::error::Error for PrivateKeyError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Der(cause) => Some(cause),
+            Self::Rsa(cause) => Some(cause),
+            Self::Ec(cause) => Some(cause),
+            Self::Decryption(cause) => Some(cause),
+            Self::UnsupportedAlgorithm | Self::Malformed | Self::PasswordRequired => None,
+        }
+    }
+}
+
 /// A private key loaded by [`AnyPrivateKey::from_pkcs8_der`]. Mirrors [`AnyPublicKey`](super::AnyPublicKey).
 ///
-/// `#[non_exhaustive]`: new key algorithms are added over time. A `Debug` is
-/// provided but deliberately redacts the secret key material.
+/// A `Debug` is provided but deliberately redacts the secret key material.
 #[derive(Clone)]
-#[non_exhaustive]
 #[expect(
     clippy::large_enum_variant,
     reason = "each key is held inline; the enum is built by the parsers and moved rarely, so boxing the largest buys nothing"
@@ -98,59 +157,36 @@ impl<'a> Pkcs8ReadOptions<'a> {
 }
 
 impl AnyPrivateKey {
-    /// Borrows this key as a [`CertSigner`] for issuing certificates, CRLs, and
-    /// OCSP responses (e.g. via [`Certificate::self_signed_with_sans`] or
-    /// [`Certificate::self_signed_general`]).
-    ///
-    /// The signature variants (RSA, ECDSA, ML-DSA) map directly; the
-    /// key-agreement variant (X25519) cannot produce signatures and
-    /// returns [`Error::UnsupportedAlgorithm`].
-    ///
-    /// [`CertSigner`]: crate::x509::CertSigner
-    /// [`Certificate::self_signed_with_sans`]: crate::x509::Certificate::self_signed_with_sans
-    /// [`Certificate::self_signed_general`]: crate::x509::Certificate::self_signed_general
-    pub fn cert_signer(&self) -> Result<super::CertSigner<'_>, Error> {
-        use super::CertSigner;
-        Ok(match self {
-            AnyPrivateKey::MlDsa(k) => CertSigner::MlDsa(k),
-            AnyPrivateKey::Rsa(k) => CertSigner::Rsa(k),
-            AnyPrivateKey::Ecdsa(k) => CertSigner::Ecdsa(k),
-            AnyPrivateKey::X25519(_) => {
-                return Err(Error::UnsupportedAlgorithm);
-            }
-        })
-    }
-
     /// Parses a PKCS#8 private key from DER, returning the algorithm-specific
     /// variant. Handles both plaintext `PrivateKeyInfo` and PBES2
     /// `EncryptedPrivateKeyInfo` - the latter requires
     /// `opts.`[`password`](Pkcs8ReadOptions::password) (else
-    /// [`Error::PasswordRequired`]); a plaintext key ignores any supplied
+    /// [`PrivateKeyError::PasswordRequired`]); a plaintext key ignores any supplied
     /// password.
     ///
     /// Encrypted input is PBES2 (PBKDF2 with HMAC-SHA-256 or HMAC-SHA-512, and
     /// AES-256 in CBC or GCM mode) within the
     /// [`limits`](Pkcs8ReadOptions::limits), by default those that admit what
     /// `openssl pkcs8 -topk8` writes.
-    /// Anything else in its place is [`Error::Decryption`] with the cause: a
+    /// Anything else in its place is [`PrivateKeyError::Decryption`] with the cause: a
     /// wrong password, which cannot be told from a damaged file, or an iteration
     /// count outside the limits. An algorithm this crate does not support, or
     /// that the limits exclude, yields
-    /// [`Error::UnsupportedAlgorithm`], in the envelope as in the key.
+    /// [`PrivateKeyError::UnsupportedAlgorithm`], in the envelope as in the key.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "The public parser takes its options by value like the PEM entry point"
     )]
-    pub fn from_pkcs8_der(der: &[u8], opts: Pkcs8ReadOptions) -> Result<Self, Error> {
+    pub fn from_pkcs8_der(der: &[u8], opts: Pkcs8ReadOptions) -> Result<Self, PrivateKeyError> {
         Self::load(der, is_encrypted_pkcs8(der)?, &opts)
     }
 
-    fn load(der: &[u8], encrypted: bool, opts: &Pkcs8ReadOptions) -> Result<Self, Error> {
+    fn load(der: &[u8], encrypted: bool, opts: &Pkcs8ReadOptions) -> Result<Self, PrivateKeyError> {
         // The decrypted PrivateKeyInfo is secret: keep it in a wiped buffer
         // for the per-type parser and let nothing of it outlive this call.
         let decrypted: Zeroizing<Vec<u8>>;
         let plain: &[u8] = if encrypted {
-            let password = opts.password.ok_or(Error::PasswordRequired)?;
+            let password = opts.password.ok_or(PrivateKeyError::PasswordRequired)?;
             decrypted = decrypt_pkcs8(der, password, &opts.limits)?;
             &decrypted
         } else {
@@ -166,7 +202,7 @@ impl AnyPrivateKey {
             )?))
         } else if alg == oid::EC_PUBLIC_KEY {
             Ok(AnyPrivateKey::Ecdsa(
-                BoxedEcdsaPrivateKey::from_pkcs8_info(&info).map_err(Error::Ec)?,
+                BoxedEcdsaPrivateKey::from_pkcs8_info(&info).map_err(PrivateKeyError::Ec)?,
             ))
         } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
             // The generic parser accepts attributes and explicit public fields.
@@ -179,7 +215,7 @@ impl AnyPrivateKey {
                 &info,
             )?))
         } else {
-            Err(Error::UnsupportedAlgorithm)
+            Err(PrivateKeyError::UnsupportedAlgorithm)
         }
     }
 
@@ -190,7 +226,7 @@ impl AnyPrivateKey {
         clippy::needless_pass_by_value,
         reason = "The public parser takes its options by value like the DER entry point"
     )]
-    pub fn from_pkcs8_pem(pem: &str, opts: Pkcs8ReadOptions) -> Result<Self, Error> {
+    pub fn from_pkcs8_pem(pem: &str, opts: Pkcs8ReadOptions) -> Result<Self, PrivateKeyError> {
         let (label, encrypted) = match (
             pem.contains("-----BEGIN PRIVATE KEY-----"),
             pem.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----"),
@@ -201,7 +237,7 @@ impl AnyPrivateKey {
         };
         let der = Zeroizing::new(pem_decode(pem, label)?);
         if is_encrypted_pkcs8(&der)? != encrypted {
-            return Err(Error::Malformed);
+            return Err(PrivateKeyError::Malformed);
         }
         Self::load(&der, encrypted, &opts)
     }
@@ -210,12 +246,12 @@ impl AnyPrivateKey {
 /// Distinguishes a plaintext `PrivateKeyInfo` (first inner element is the
 /// version `INTEGER`) from an `EncryptedPrivateKeyInfo` (first inner element is
 /// the PBES2 `AlgorithmIdentifier` `SEQUENCE`).
-fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, Error> {
+fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, PrivateKeyError> {
     let seq = Reader::only_sequence(der)?;
     match seq.peek_tag() {
         Some(tag::INTEGER) => Ok(false),
         Some(tag::SEQUENCE) => Ok(true),
-        _ => Err(Error::Malformed),
+        _ => Err(PrivateKeyError::Malformed),
     }
 }
 
@@ -224,10 +260,10 @@ fn decrypt_pkcs8(
     der: &[u8],
     password: &[u8],
     limits: &Pbes2Limits,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, PrivateKeyError> {
     pbes2::decrypt_private_key(der, password, limits).map_err(|error| match error {
-        pbes2::Error::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
-        cause => Error::Decryption(cause),
+        pbes2::Error::UnsupportedAlgorithm => PrivateKeyError::UnsupportedAlgorithm,
+        cause => PrivateKeyError::Decryption(cause),
     })
 }
 
@@ -281,7 +317,7 @@ mod tests {
         let envelope = encode_sequence(&[alg, encode_octet_string(&[0; 16])].concat());
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&envelope, Pkcs8ReadOptions::new().password(b"pw")),
-            Err(Error::UnsupportedAlgorithm)
+            Err(PrivateKeyError::UnsupportedAlgorithm)
         ));
     }
 
@@ -304,11 +340,11 @@ mod tests {
         ));
         assert!(matches!(
             check(encode_null(), key.public_key().to_bytes()),
-            Err(Error::Der(crate::der::Error::Malformed))
+            Err(PrivateKeyError::Der(crate::der::Error::Malformed))
         ));
         assert!(matches!(
             check(Vec::new(), [0; 32]),
-            Err(Error::Der(crate::der::Error::Malformed))
+            Err(PrivateKeyError::Der(crate::der::Error::Malformed))
         ));
     }
 
@@ -372,12 +408,12 @@ mod tests {
         // Missing password is reported distinctly.
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_pem(&pem, Pkcs8ReadOptions::new()),
-            Err(Error::PasswordRequired)
+            Err(PrivateKeyError::PasswordRequired)
         ));
         // Wrong password fails to decrypt.
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_pem(&pem, Pkcs8ReadOptions::new().password(b"wrong")),
-            Err(Error::Decryption(
+            Err(PrivateKeyError::Decryption(
                 crate::der::pkcs8::pbes2::Error::Decryption
             ))
         ));
@@ -402,20 +438,31 @@ mod tests {
             let envelope = pbes2::encrypt(b"not a key", b"p", &params, &mut r).unwrap();
             assert!(matches!(
                 read(&envelope),
-                Err(Error::Decryption(pbes2::Error::Decryption))
+                Err(PrivateKeyError::Decryption(pbes2::Error::Decryption))
             ));
         }
 
         // Fewer iterations than anybody should use.
         let sequence = |parts: &[Vec<u8>]| encode_sequence(&parts.concat());
         let envelope = pbes2::weak_iteration_envelope();
+        let error = read(&envelope).unwrap_err();
+        let cause = core::error::Error::source(&error).and_then(|cause| cause.downcast_ref());
+        assert!(matches!(
+            cause,
+            Some(pbes2::Error::IterationsOutOfRange {
+                iterations: 999,
+                ..
+            })
+        ));
         assert!(matches!(
             read(&envelope),
-            Err(Error::Decryption(pbes2::Error::IterationsOutOfRange {
-                iterations: 999,
-                min: 1_000,
-                ..
-            }))
+            Err(PrivateKeyError::Decryption(
+                pbes2::Error::IterationsOutOfRange {
+                    iterations: 999,
+                    min: 1_000,
+                    ..
+                }
+            ))
         ));
         let truncated = sequence(&[
             sequence(&[oid_tlv(&[1, 2, 840, 113549, 1, 5, 13])]),
@@ -423,7 +470,7 @@ mod tests {
         ]);
         assert!(matches!(
             read(&truncated),
-            Err(Error::Decryption(pbes2::Error::BadEncoding))
+            Err(PrivateKeyError::Decryption(pbes2::Error::BadEncoding))
         ));
     }
 
@@ -473,11 +520,13 @@ x2dqVh/sT12MnE=\n\
         };
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&der, opts().limits(strict)),
-            Err(Error::Decryption(pbes2::Error::IterationsOutOfRange {
-                iterations: 2048,
-                min: 10_000,
-                ..
-            }))
+            Err(PrivateKeyError::Decryption(
+                pbes2::Error::IterationsOutOfRange {
+                    iterations: 2048,
+                    min: 10_000,
+                    ..
+                }
+            ))
         ));
         let gcm_only = Pbes2Limits {
             allow_cbc: false,
@@ -501,13 +550,13 @@ x2dqVh/sT12MnE=\n\
         ];
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(der, Pkcs8ReadOptions::new()),
-            Err(Error::UnsupportedAlgorithm)
+            Err(PrivateKeyError::UnsupportedAlgorithm)
         ));
         // A well-formed Ed25519 key is one of them.
         let ed25519 = crate::der::pkcs8::encode_curve_private_key(oid::ID_ED25519, &[7; 32]);
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&ed25519, Pkcs8ReadOptions::new()),
-            Err(Error::UnsupportedAlgorithm)
+            Err(PrivateKeyError::UnsupportedAlgorithm)
         ));
     }
 
@@ -527,13 +576,13 @@ x2dqVh/sT12MnE=\n\
         for v in [0u8, 1] {
             assert!(matches!(
                 AnyPrivateKey::from_pkcs8_der(&with_version(v), Pkcs8ReadOptions::new()),
-                Err(Error::UnsupportedAlgorithm)
+                Err(PrivateKeyError::UnsupportedAlgorithm)
             ));
         }
         for v in [2u8, 3, 0x7f] {
             assert!(matches!(
                 AnyPrivateKey::from_pkcs8_der(&with_version(v), Pkcs8ReadOptions::new()),
-                Err(Error::Der(crate::der::Error::Malformed))
+                Err(PrivateKeyError::Der(crate::der::Error::Malformed))
             ));
         }
     }

@@ -8,8 +8,10 @@
 
 use super::super::translate::{ClientEngines, ServerEngine, ServerEngines};
 use super::options::{HOST, now, roots_of, validity};
+use crate::der::algorithm_identifier;
 use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
 use crate::hash::{Sha256, Sha384, Sha512};
+use crate::keys::AnyPublicKey;
 use crate::mldsa::{ParameterSet, PrivateKey};
 use crate::signature_registry::{AlgorithmId, SignaturePolicy, SignatureScheme};
 use crate::tls::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X25519MlKem768};
@@ -29,8 +31,8 @@ use crate::tls::{
     LocalSigner, PrivateAuthentication as Auth, PrivateExchange as Exchange, RecordSizeLimit,
 };
 use crate::x509::{
-    AnyPublicKey, CertSigner, Certificate, DistinguishedName, Extension, OcspResponseBuilder,
-    SignatureAlgId, algorithm_identifier, extension, oid,
+    CertSigner, Certificate, DistinguishedName, Extension, OcspResponseBuilder, SignatureAlgId,
+    extension, oid,
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 
@@ -1134,8 +1136,8 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
 #[test]
 fn a_signature_counts_by_scheme_key_and_version() {
     use crate::hash::HashId;
+    use crate::keys::PssRestriction;
     use crate::tls::crypto::verify_signature;
-    use crate::x509::PssRestriction;
     let party = |kind| Party::new("table", kind);
     let public = |party: &Party| party.signer().unwrap().public_key();
     let rsa = party(Rsa);

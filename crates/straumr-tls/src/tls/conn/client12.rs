@@ -60,13 +60,13 @@ use crate::tls::crypto::prf::{
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 
+use crate::keys::AnyPublicKey;
 use crate::tls::ReferenceName;
 use crate::tls::crypto::{Transcript, verify_signature};
 use crate::tls::plan::ClientPlan;
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 #[cfg(test)]
 use crate::tls::{RootCertStore, Versions};
-use crate::x509::AnyPublicKey;
 #[cfg(test)]
 use crate::x509::Time;
 use alloc::sync::Arc;
@@ -132,7 +132,10 @@ fn key_matches_sig_kind(key: &AnyPublicKey, kind: SigKind) -> bool {
         // Any other pairing fits no suite: reject explicitly so the
         // connection visibly fails rather than misinterpreting the leaf
         // later.
-        _ => false,
+        (
+            AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_),
+            SigKind::Rsa,
+        ) => false,
     }
 }
 
@@ -1087,7 +1090,12 @@ impl ClientConnection12 {
                     {
                         Err(Error::HandshakeFailure)
                     }
-                    _ => Ok(()),
+                    // The groups limit no other kind.
+                    AnyPublicKey::Ecdsa(_)
+                    | AnyPublicKey::Rsa(_)
+                    | AnyPublicKey::RsaPss(..)
+                    | AnyPublicKey::X25519(_)
+                    | AnyPublicKey::MlDsa(_) => Ok(()),
                 }
             },
         )?;

@@ -395,7 +395,7 @@ impl BoxedRsaPrivateKey {
     /// [`Error::Decryption`](super::Error::Decryption) with the cause. It is
     /// read under
     /// [`Pbes2Limits::DEFAULT`](crate::der::pkcs8::pbes2::Pbes2Limits::DEFAULT);
-    /// for other limits use [`AnyPrivateKey`](crate::x509::AnyPrivateKey).
+    /// for other limits use [`AnyPrivateKey`](crate::keys::AnyPrivateKey).
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, super::Error> {
         Self::from_pkcs8_der_encrypted_with_policy(der, password, &RsaPolicy::DEFAULT)
     }

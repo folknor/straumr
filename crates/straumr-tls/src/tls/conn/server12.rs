@@ -54,10 +54,10 @@ use crate::tls::crypto::prf::{
 
 use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
 
+use crate::keys::AnyPublicKey;
 use crate::tls::crypto::verify_signature;
 use crate::tls::plan::{CertificateRequestPlan, ServerPlan};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, Negotiated, ProtocolVersion};
-use crate::x509::AnyPublicKey;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -1208,7 +1208,7 @@ mod tests {
         ));
         let mut pss = cfg;
         let identity = Arc::make_mut(&mut pss.identity);
-        let form = LeafRsaForm::RsaPss(crate::x509::PssRestriction::for_hash(
+        let form = LeafRsaForm::RsaPss(crate::keys::PssRestriction::for_hash(
             crate::hash::HashId::Sha256,
         ));
         identity.schemes12 = identity.key.schemes(ProtocolVersion::TLSv1_2, Some(form));

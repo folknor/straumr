@@ -20,20 +20,25 @@
 //! X.509 chain signatures and TLS 1.3 `CertificateVerify`.
 //!
 //! Every entry verifies under an already-parsed [`AnyPublicKey`]: the SPKI
-//! is walked once, by `x509::pubkey`, and never again here.
+//! is walked once, by [`keys`](crate::keys), and never again here.
 
 use super::SignatureAlgorithm;
 use crate::ec::{BoxedEcPublicKey, BoxedEcdsaSignature, CurveId};
 use crate::hash::{Sha256, Sha384, Sha512};
+use crate::keys::AnyPublicKey;
 use crate::tls::codec::SignatureScheme;
-use crate::x509::{AnyPublicKey, Error, oid};
+use crate::x509::{Error, oid};
 
 /// The ECDSA key inside `key` - on `curve` when one is named, on any
 /// supported curve otherwise.
 fn ecdsa_key(key: &AnyPublicKey, curve: Option<CurveId>) -> Result<&BoxedEcPublicKey, Error> {
     match key {
         AnyPublicKey::Ecdsa(k) if curve.is_none_or(|c| c == k.curve()) => Ok(k),
-        _ => Err(Error::UnsupportedAlgorithm),
+        AnyPublicKey::Ecdsa(_)
+        | AnyPublicKey::Rsa(_)
+        | AnyPublicKey::RsaPss(..)
+        | AnyPublicKey::X25519(_)
+        | AnyPublicKey::MlDsa(_) => Err(Error::UnsupportedAlgorithm),
     }
 }
 

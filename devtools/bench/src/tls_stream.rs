@@ -18,12 +18,12 @@ mod transport;
 use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
 use std::path::Path;
 use std::sync::Arc;
+use straumr_tls::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_tls::tls::{
     self, ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, HandshakeSigner,
     IssuerPolicy, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder,
     ServerPolicy, SigningKey, SupportedCipherSuite,
 };
-use straumr_tls::x509::{AnyPrivateKey, Pkcs8ReadOptions};
 
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
@@ -68,7 +68,9 @@ impl Party {
         let key = match parsed {
             AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),
             AnyPrivateKey::Ecdsa(k) => SigningKey::Ecdsa(k),
-            other => return Err(format!("{}: {other:?} cannot sign", key.display())),
+            other @ (AnyPrivateKey::X25519(_) | AnyPrivateKey::MlDsa(_)) => {
+                return Err(format!("{}: {other:?} cannot sign", key.display()));
+            }
         };
         let mut roots = RootCertStore::new();
         roots

@@ -1,17 +1,18 @@
 //! JSON Web Signature support.
-use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, RsaPolicy, key};
-use super::{Mgf1Scheme, PssSalt, PssSpec};
 use crate::hash::{HashId, Sha256};
+use crate::keys::{AnyPublicKey, PublicKeyError};
 use crate::rng::{CryptoRng, OsRng, RngCore};
-use crate::x509::{AnyPublicKey, Error as X509Error};
+use crate::rsa::{
+    BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, Mgf1Scheme, PssSalt, PssSpec, RsaPolicy,
+};
 use alloc::vec::Vec;
 
 /// JOSE PS256: SHA-256, MGF1-SHA256 and a 32-byte salt.
 const PS256: PssSpec<Mgf1Scheme<Sha256>> = PssSpec::new(PssSalt::Digest);
 
 /// The keys for it, on both sides: RFC 7518 §3.5 demands 2048 bits.
-// Standalone JOSE uses the parser ceiling. TLS bounds peer verification
-// separately through SignaturePolicy, which does not govern token keys.
+// The ceiling is that of the parsers. What a peer of a connection may have for a key is
+// decided elsewhere and does not govern tokens.
 const POLICY: RsaPolicy = RsaPolicy {
     min_bits: 2048,
     ..RsaPolicy::DEFAULT
@@ -33,7 +34,7 @@ impl Ps256Signer {
     /// either. A signature that comes out wrong because of them is not returned:
     /// signing fails with [`Error::InvalidKey`].
     pub fn new(key: BoxedRsaPrivateKey) -> Result<Self, Error> {
-        key::validate_public_params(key.modulus(), key.exponent(), &POLICY)?;
+        key.check_public_policy(&POLICY)?;
         Ok(Self(key))
     }
 
@@ -56,9 +57,8 @@ impl Ps256Signer {
         BoxedRsaPrivateKey::from_pkcs8_der_with_policy(der, &POLICY).map(Self)
     }
 
-    /// The public half. As an [`AnyPublicKey::Rsa`] it goes into
-    /// [`Certificate::subject_public_key_matches`](crate::x509::Certificate::subject_public_key_matches),
-    /// which tells whether this is the key of a certificate.
+    /// The public half. As an [`AnyPublicKey::Rsa`] it can be compared with the key of a
+    /// certificate.
     pub fn public_key(&self) -> BoxedRsaPublicKey {
         self.0.public_key()
     }
@@ -84,23 +84,24 @@ impl Ps256Signer {
 pub struct Ps256Verifier(BoxedRsaPublicKey);
 
 impl Ps256Verifier {
-    /// Verifies under `key`, such as the
-    /// [`subject_public_key`](crate::x509::Certificate::subject_public_key) of a
-    /// certificate. Whether to trust that certificate, and for this use, is not
-    /// looked at.
+    /// Verifies under `key`, such as that of a certificate. Whether to trust it, and for
+    /// this use, is not looked at.
     ///
     /// # Errors
-    /// * [`X509Error::UnsupportedAlgorithm`] if it is no RSA key, or an
+    /// * [`PublicKeyError::UnsupportedAlgorithm`] if it is no RSA key, or an
     ///   `id-RSASSA-PSS` key that is restricted to something other than PS256.
-    /// * [`X509Error::Rsa`] for a modulus outside 2048 to 16384 bits, or a public
+    /// * [`PublicKeyError::Rsa`] for a modulus outside 2048 to 16384 bits, or a public
     ///   exponent that is no good.
-    pub fn new(key: AnyPublicKey) -> Result<Self, X509Error> {
+    pub fn new(key: AnyPublicKey) -> Result<Self, PublicKeyError> {
         let key = match key {
             AnyPublicKey::Rsa(key) => key,
             AnyPublicKey::RsaPss(key, restriction) if restriction.permits(HashId::Sha256) => key,
-            _ => return Err(X509Error::UnsupportedAlgorithm),
+            AnyPublicKey::RsaPss(..)
+            | AnyPublicKey::Ecdsa(_)
+            | AnyPublicKey::X25519(_)
+            | AnyPublicKey::MlDsa(_) => return Err(PublicKeyError::UnsupportedAlgorithm),
         };
-        key::validate_public_params(key.modulus(), key.exponent(), &POLICY)?;
+        key.check_policy(&POLICY)?;
         Ok(Self(key))
     }
 
@@ -116,11 +117,11 @@ mod tests {
     use super::*;
     use crate::bignum::BoxedUint;
     use crate::hash::Sha384;
+    use crate::keys::{PssParams, PssRestriction};
     use crate::test_util::{p384_key, rsa_test_key_a, rsa_test_key_b};
-    use crate::x509::{PssParams, PssRestriction};
 
     fn small() -> BoxedRsaPrivateKey {
-        let pem = include_str!("../../testdata/rsa512_selfsigned_key.pem");
+        let pem = include_str!("../testdata/rsa512_selfsigned_key.pem");
         BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(pem, &RsaPolicy::LEGACY).unwrap()
     }
 
@@ -164,10 +165,10 @@ mod tests {
         };
         assert_eq!(
             refused(AnyPublicKey::Rsa(small().public_key())),
-            Some(X509Error::Rsa(size))
+            Some(PublicKeyError::Rsa(size))
         );
         let ec = p384_key(b"ps256").public_key();
-        let unsupported = Some(X509Error::UnsupportedAlgorithm);
+        let unsupported = Some(PublicKeyError::UnsupportedAlgorithm);
         assert_eq!(refused(AnyPublicKey::Ecdsa(ec)), unsupported);
 
         let restricted = |salt_len, hash, mgf1_hash| {
@@ -188,6 +189,10 @@ mod tests {
         assert_eq!(restricted(32, sha384, sha256), unsupported);
         let any = AnyPublicKey::RsaPss(key, PssRestriction::Unrestricted);
         assert_eq!(refused(any), None);
+        // What the key is for comes before how large it is.
+        let other_use = PssRestriction::for_hash(sha384);
+        let both = AnyPublicKey::RsaPss(small().public_key(), other_use);
+        assert_eq!(refused(both), unsupported);
     }
 
     #[test]

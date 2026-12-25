@@ -7,8 +7,9 @@ use crate::fixtures::web::{PASSWORD, bundled_roots};
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use straumr_tls::ec::CurveId;
+use straumr_tls::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_tls::tls::RootCertStore;
-use straumr_tls::x509::{AnyPrivateKey, Certificate, Pkcs8ReadOptions, SignatureAlgId};
+use straumr_tls::x509::{CertSigner, Certificate, SignatureAlgId};
 
 /// Where `roots-load` takes the roots from.
 enum Source {
@@ -146,8 +147,8 @@ pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     Ok(())
 }
 
-fn public_key(key: &AnyPrivateKey) -> Result<straumr_tls::x509::AnyPublicKey, Failure> {
-    let signer = key.cert_signer().map_err(|e| format!("key: {e:?}"))?;
+fn public_key(key: &AnyPrivateKey) -> Result<straumr_tls::keys::AnyPublicKey, Failure> {
+    let signer = CertSigner::try_from(key).map_err(|e| format!("key: {e:?}"))?;
     Ok(signer.public_key())
 }
 
@@ -165,7 +166,7 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let subject_key = template.subject_public_key().map_err(read)?;
     let validity = template.validity().map_err(read)?;
     let extensions = template.extensions().map_err(read)?;
-    let signer = key.cert_signer().map_err(|e| format!("key: {e:?}"))?;
+    let signer = CertSigner::try_from(&key).map_err(|e| format!("key: {e:?}"))?;
     let algorithm = match &key {
         AnyPrivateKey::Rsa(_) => SignatureAlgId::RsaPkcs1Sha256,
         AnyPrivateKey::MlDsa(key) => SignatureAlgId::MlDsa(key.parameter_set()),
@@ -173,9 +174,8 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             CurveId::P256 => SignatureAlgId::EcdsaSha256,
             CurveId::P384 => SignatureAlgId::EcdsaSha384,
             CurveId::P521 => SignatureAlgId::EcdsaSha512,
-            other => return Err(format!("no signature algorithm for {other:?}")),
         },
-        _ => return Err("this key signs no certificates".to_owned()),
+        AnyPrivateKey::X25519(_) => return Err("this key signs no certificates".to_owned()),
     };
     // The serial is the only thing that differs from call to call.
     let issue = |serial| {

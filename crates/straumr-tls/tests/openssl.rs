@@ -681,11 +681,12 @@ fn openssl_extended() {
 #[test]
 fn openssl_staples_for_the_whole_chain() {
     use straumr_tls::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use straumr_tls::keys::AnyPublicKey;
     use straumr_tls::rng::OsRng;
     use straumr_tls::tls::{Error, RootCertStore};
     use straumr_tls::x509::{
-        AnyPublicKey, CertSigner, Certificate, DistinguishedName, Extension, GeneralName,
-        OcspResponseBuilder, Time, Validity, extension,
+        CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspResponseBuilder,
+        Time, Validity, extension,
     };
     let key = || BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let (root_key, middle_key, leaf_key) = (key(), key(), key());

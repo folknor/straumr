@@ -12,12 +12,13 @@ use super::{Manifest, key_name, load_key, refuse_p256};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::hint::black_box;
 use std::sync::{Arc, Mutex, PoisonError};
+use straumr_tls::keys::AnyPrivateKey;
 use straumr_tls::tls::{
     CertificateError, CertificatePolicy, CertificateReason, CertificateVerifier, ClientConfig,
     ClientPolicy, Connection, Error, Identity, IssuerPolicy, PeerCertificates, RootCertStore,
     ServerConfig, ServerPolicy, SigningKey, VerifierError,
 };
-use straumr_tls::x509::{AnyPrivateKey, Certificate, Time};
+use straumr_tls::x509::{Certificate, Time};
 
 pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -> Outcome {
     let phases = Phases::start(markers);
@@ -50,7 +51,9 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
     let key = match key {
         AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
         AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
-        _ => return Err("the leaf's key is neither RSA nor ECDSA".to_owned()),
+        AnyPrivateKey::X25519(_) | AnyPrivateKey::MlDsa(_) => {
+            return Err("the leaf's key is neither RSA nor ECDSA".to_owned());
+        }
     };
     let server = Server {
         identity: Identity::new(vec![leaf, intermediate], key)

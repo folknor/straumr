@@ -2,8 +2,9 @@
 
 use super::error::{CertificateReason, StoreError};
 use super::search::IssuerKey;
+use crate::keys::AnyPublicKey;
 use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
-use crate::x509::{AnyPublicKey, Certificate, KeyUsage, NameConstraints, cert::CaRole};
+use crate::x509::{Certificate, KeyUsage, NameConstraints, cert::CaRole};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -54,7 +55,7 @@ impl TrustAnchor {
     /// Verification applies the active signature policy before using it.
     pub(crate) fn new(parsed: ParsedCert<'_>) -> Result<Self, StoreError> {
         let ParsedCert { fields: cert, key } = parsed;
-        if let Some(bit) = key.forbidden_usage(cert.usage) {
+        if let Some(bit) = cert.usage.forbidden_for(&key) {
             return Err(StoreError::ForbiddenKeyUsage(bit));
         }
         CaRole::Anchor
@@ -327,7 +328,11 @@ impl RootCertStore {
                 listed.contains(&key.digest())
                     || listed.contains(&crate::hash::sha256(&ec.compressed_spki_der()))
             }
-            _ => listed.contains(&crate::hash::sha256(spki_der)),
+            // Listed as they were encoded, the restrictions of a PSS key included.
+            AnyPublicKey::Rsa(_)
+            | AnyPublicKey::RsaPss(..)
+            | AnyPublicKey::X25519(_)
+            | AnyPublicKey::MlDsa(_) => listed.contains(&crate::hash::sha256(spki_der)),
         };
         if refused {
             return Err(CertificateReason::Distrusted);

@@ -195,8 +195,8 @@ fn rejects_public_exponent_above_256_bits() {
     // the SPKI and PKCS#1 parsers.
     let unchecked = BoxedRsaPublicKey::from_checked_components(n.clone(), big_e);
     assert!(
-        crate::x509::AnyPublicKey::from_spki_der(
-            &crate::x509::AnyPublicKey::Rsa(unchecked.clone()).to_spki_der()
+        crate::keys::AnyPublicKey::from_spki_der(
+            &crate::keys::AnyPublicKey::Rsa(unchecked.clone()).to_spki_der()
         )
         .is_err()
     );
@@ -1649,8 +1649,8 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
 /// (deterministic) PKCS#1 v1.5 signature is byte-identical to it.
 #[test]
 fn insecure_parsers_accept_512_bit_openssl_key() {
+    use crate::keys::AnyPublicKey;
     use crate::test_util::from_hex_vec;
-    use crate::x509::AnyPublicKey;
     let ossl_sig = from_hex_vec(
         "1ff21365a01c26137e0cc3c1299614ffa8a4aa1bbd77283e26f88be4cfae3764\
              81c57ea06e7009341eb603ea9d16abe59850fce9cdf1f8fa9d7087d82d92d86a",
@@ -1748,7 +1748,7 @@ fn policy_bounds_primes_and_exponent() {
 /// shorter is refused, and the other public-key checks still apply.
 #[test]
 fn legacy_floor_is_256_bits() {
-    use crate::x509::AnyPublicKey;
+    use crate::keys::AnyPublicKey;
     let legacy = &RsaPolicy::LEGACY;
     let mut rng = HmacDrbg::<Sha256>::fixed(b"insecure-floor", b"nonce", &[]);
     let sk = crate::rsa::fixtures::try_generate(256, BoxedUint::from_u64(65537), &mut rng).unwrap();

@@ -11,11 +11,12 @@ use alloc::vec::Vec;
 
 use super::cert::{check_extensions, names_from_strings, parse_general_names};
 use super::extension::{self, Extension, GeneralName};
-use super::{AnyPublicKey, CertSigner, Error, Name, ToName, oid};
+use super::{CertSigner, Error, Name, ToName, oid};
 use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, encode_tlv,
     oid_tlv, parse_oid, pem_decode, pem_encode, tag,
 };
+use crate::keys::AnyPublicKey;
 
 const PEM_LABEL: &str = "CERTIFICATE REQUEST";
 
@@ -187,7 +188,7 @@ impl CertificationRequest {
         let mut seq = self.cri_after_version()?;
         Name::skip(&mut seq)?; // subject
         let spki = seq.read_element()?;
-        AnyPublicKey::from_spki_der(spki)
+        Ok(AnyPublicKey::from_spki_der(spki)?)
     }
 
     /// Walks every extension requested through `extensionRequest` PKCS#9
@@ -822,8 +823,8 @@ mod tests {
     /// signer certifies), and a CA issues from it.
     #[test]
     fn pss_signed_csr_verifies_under_its_parameters() {
+        use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
         use crate::rsa::BoxedRsaPrivateKey;
-        use crate::x509::{AnyPublicKey, PssParams, PssRestriction};
         let key =
             BoxedRsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der())
                 .unwrap();

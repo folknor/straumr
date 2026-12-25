@@ -21,10 +21,11 @@ use straumr_http_core::h2::{
 use straumr_proxy::{Bypass, Dialect, Handshake, Proxy, Step, parse_pac_result};
 use straumr_tls::{
     der::{self, Reader},
+    keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions},
     tls::peek_client_hello,
     x509::{
-        AnyPrivateKey, AnyPublicKey, Certificate, CertificateRevocationList, CertificationRequest,
-        Name, OcspResponse, Pkcs8ReadOptions, SignatureAlgorithmIdentifier,
+        Certificate, CertificateRevocationList, CertificationRequest, Name, OcspResponse,
+        SignatureAlgorithmIdentifier,
     },
 };
 

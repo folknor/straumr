@@ -454,7 +454,7 @@ impl CaFixture {
         validity: &Validity,
     ) -> (Vec<u8>, SigningKey) {
         let key = ecdsa_key(seed);
-        let public = crate::x509::AnyPublicKey::Ecdsa(key.public_key());
+        let public = crate::keys::AnyPublicKey::Ecdsa(key.public_key());
         let der = self.certify(&public, name, serial, validity);
         (der, SigningKey::Ecdsa(key))
     }
@@ -462,7 +462,7 @@ impl CaFixture {
     /// The same for a key of the caller's.
     pub(super) fn certify(
         &self,
-        key: &crate::x509::AnyPublicKey,
+        key: &crate::keys::AnyPublicKey,
         name: &str,
         serial: u64,
         validity: &Validity,
@@ -2003,7 +2003,7 @@ fn a_verifier_with_a_policy_judges_clients_too() {
         &CertSigner::Ecdsa(&ca.ca_key),
         &ca.ca_name,
         &DistinguishedName::common_name("client.example"),
-        &crate::x509::AnyPublicKey::Ecdsa(client_key.public_key()),
+        &crate::keys::AnyPublicKey::Ecdsa(client_key.public_key()),
         &validity(),
         3,
         &[crate::x509::extension::extended_key_usage(&[

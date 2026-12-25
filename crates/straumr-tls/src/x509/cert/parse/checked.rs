@@ -1,9 +1,8 @@
 //! Strict decoding for path validation. Borrow signed bytes and identities
 //! from the input so signature checks and name linking never re-encode them.
 use super::*;
-use crate::x509::{
-    AnyPublicKey, EMPTY_NAME, SerialNumber, SignatureAlgorithmIdentifier, read_subject,
-};
+use crate::keys::AnyPublicKey;
+use crate::x509::{EMPTY_NAME, SerialNumber, SignatureAlgorithmIdentifier, read_subject};
 
 #[derive(Debug)]
 pub(crate) struct ParsedCert<'a> {
@@ -227,7 +226,10 @@ impl<'a> SubjectAltNames<'a> {
 impl<'a> CertFields<'a> {
     /// The caller applies its active key policy after structural decoding.
     pub(crate) fn subject_key(&self) -> Result<AnyPublicKey, Error> {
-        AnyPublicKey::from_spki_der_with_rsa_policy(self.spki, &crate::rsa::RsaPolicy::LEGACY)
+        Ok(AnyPublicKey::from_spki_der_with_rsa_policy(
+            self.spki,
+            &crate::rsa::RsaPolicy::LEGACY,
+        )?)
     }
 
     pub(crate) fn into_certificate(self) -> Certificate {

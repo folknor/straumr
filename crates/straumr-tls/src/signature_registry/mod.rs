@@ -47,9 +47,10 @@ mod rsa;
 
 use crate::ec::CurveId;
 use crate::hash::HashId;
+use crate::keys::{AnyPublicKey, PssRestriction};
 use crate::tls::ProtocolVersion;
 pub use crate::tls::codec::SignatureScheme;
-use crate::x509::{AnyPublicKey, Error, PssRestriction, SignatureParams};
+use crate::x509::{Error, SignatureParams};
 use alloc::vec::Vec;
 
 const DEFAULT_MIN_RSA_BITS: u32 = 2048;
@@ -269,7 +270,7 @@ pub(crate) fn tls12_names(
     const RSA_PKCS1_SHA1: SignatureScheme = SignatureScheme(0x0201);
     if let Some(params) = algorithm.pss_params() {
         // The schemes are for one mask and one length of the salt.
-        if *params != crate::x509::PssParams::for_hash(params.hash) {
+        if *params != crate::keys::PssParams::for_hash(params.hash) {
             return None;
         }
         let (rsae, pss) = match params.hash {
@@ -289,7 +290,9 @@ pub(crate) fn tls12_names(
         return Some(match issuer {
             Some(AnyPublicKey::Rsa(_)) => alloc::vec![rsae],
             Some(AnyPublicKey::RsaPss(..)) => alloc::vec![pss],
-            _ => alloc::vec![rsae, pss],
+            // A namesake with a key of another kind says nothing of who made it.
+            Some(AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_))
+            | None => alloc::vec![rsae, pss],
         });
     }
     let entry = find_by_oid(algorithm.oid())?;
@@ -352,7 +355,10 @@ pub(crate) fn operation(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> Opti
             params.hash == hash && params.trailer_field == 1
         }
         AnyPublicKey::RsaPss(_, restriction) => restriction.permits(hash),
-        _ => false,
+        AnyPublicKey::Rsa(_)
+        | AnyPublicKey::Ecdsa(_)
+        | AnyPublicKey::X25519(_)
+        | AnyPublicKey::MlDsa(_) => false,
     };
     if let Some(set) = mldsa::parameter_set(id) {
         return matches!(key, AnyPublicKey::MlDsa(k) if k.parameter_set() == set).then_some(id);
@@ -428,7 +434,8 @@ fn has_room(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> bool {
         AnyPublicKey::RsaPss(k, PssRestriction::Restricted(params)) => {
             rsa_fits(usage, id, k.modulus().bit_len(), params.salt_len)
         }
-        _ => true,
+        // Only a modulus can be too short. What else such a key cannot do is asked elsewhere.
+        AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => true,
     }
 }
 
@@ -711,7 +718,9 @@ mod policy {
                     u32::try_from(k.modulus().bit_len())
                         .is_ok_and(|bits| self.rsa_sizes().contains(&bits))
                 }
-                _ => true,
+                // Only RSA has a modulus. Whether the key makes a permitted signature is
+                // asked elsewhere.
+                AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => true,
             }
         }
 
@@ -897,7 +906,7 @@ mod tests {
     /// has, and a certificate can still use them.
     #[test]
     fn a_pss_key_with_other_parameters_signs_certificates_only() {
-        use crate::x509::{PssParams, PssRestriction};
+        use crate::keys::{PssParams, PssRestriction};
         let mut params = PssParams::for_hash(HashId::Sha256);
         params.salt_len = 48;
         let demanding = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Restricted(params));
@@ -912,7 +921,7 @@ mod tests {
     /// A key is admitted only if some permitted signature is possible with it.
     #[test]
     fn a_pss_key_is_held_to_its_own_hash() {
-        use crate::x509::PssParams;
+        use crate::keys::PssParams;
         let sha256 = SignaturePolicy::empty().permit(AlgorithmId::PssPssSha256);
         let shake = SignaturePolicy::empty().permit(AlgorithmId::PssShake128);
         let with = |restriction| AnyPublicKey::RsaPss(rsa_key_of(2048), restriction);
@@ -946,7 +955,8 @@ mod tests {
     /// What a server has to list for a certificate, for every kind of signature.
     #[test]
     fn a_certificate_needs_the_scheme_of_the_key_that_signed_it() {
-        use crate::x509::{PssParams, SignatureAlgorithmIdentifier as Algorithm, oid};
+        use crate::keys::PssParams;
+        use crate::x509::{SignatureAlgorithmIdentifier as Algorithm, oid};
         let rsa = AnyPublicKey::Rsa(rsa_key_of(2048));
         let pss = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Unrestricted);
         let names = |algorithm: &Algorithm, issuer: Option<&AnyPublicKey>| {
@@ -1273,7 +1283,7 @@ mod tests {
     /// `key_from_spki` agrees with it on every key it can parse.
     #[test]
     fn admit_key_owns_the_rsa_size_range() {
-        use crate::x509::PssRestriction;
+        use crate::keys::PssRestriction;
         let modern = SignaturePolicy::modern();
         let lowered = SignaturePolicy::modern().with_min_rsa_bits(0);
         let ceiling = SignaturePolicy::MAX_RSA_BITS as usize;
@@ -1337,7 +1347,7 @@ mod tests {
     /// PKCS#1 SHA-512 allowance needs an admitted `rsaEncryption` key.
     #[test]
     fn admit_key_refuses_other_key_types_and_sha512_needs_plain_rsa() {
-        use crate::x509::PssRestriction;
+        use crate::keys::PssRestriction;
         let policy = SignaturePolicy::modern();
         let x25519 = AnyPublicKey::X25519(crate::ec::X25519PublicKey::from_bytes([9; 32]));
         assert_eq!(

@@ -705,7 +705,7 @@ fn tls12_key_that_does_not_fit_the_suite_never_reaches_the_verifier() {
 /// (RFC 4055): pinned to `hash` when `Some`, unrestricted when `None`.
 /// Plus the certificate DER.
 fn rsa_pss_server(hash: Option<crate::hash::HashId>) -> (ServerConfig, Vec<u8>) {
-    use crate::x509::{AnyPublicKey, PssRestriction};
+    use crate::keys::{AnyPublicKey, PssRestriction};
     let key = rsa_test_key_a();
     let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
@@ -762,7 +762,7 @@ fn ca_signed_p384_leaf() -> (ServerConfig, Vec<u8>, Vec<u8>) {
         &CertSigner::Rsa(&BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
         &ca_name,
         &DistinguishedName::common_name("loopback.example"),
-        &crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+        &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
         &validity,
         7, // leaf serial = 7
         false,
@@ -796,7 +796,7 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
         &CertSigner::Rsa(&BoxedRsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap()),
         &ca_name,
         &DistinguishedName::common_name("loopback.example"),
-        &crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+        &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
         &validity,
         7,
         false,

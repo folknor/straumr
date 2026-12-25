@@ -4,10 +4,12 @@
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use alloc::vec::Vec;
 
-use super::{AnyPublicKey, Error, PssRestriction, algorithm_identifier, oid};
+use super::{Error, oid};
+use crate::der::algorithm_identifier;
 use crate::der::{encode_sequence, oid_tlv};
 use crate::ec::BoxedEcdsaPrivateKey;
 use crate::hash::{Digest, HashId, Sha256};
+use crate::keys::{AnyPrivateKey, AnyPublicKey, PssParams, PssRestriction};
 
 use crate::rsa::BoxedRsaPrivateKey;
 
@@ -38,7 +40,7 @@ pub enum CertSigner<'a> {
     /// so a self-signed CA built from it carries an `id-RSASSA-PSS` SPKI
     /// that refuses PKCS#1 v1.5.
     ///
-    /// [`PssParams::for_hash`]: super::PssParams::for_hash
+    /// [`PssParams::for_hash`]: crate::keys::PssParams::for_hash
     RsaPss(&'a BoxedRsaPrivateKey, HashId),
     /// An ECDSA signing key.
     Ecdsa(&'a BoxedEcdsaPrivateKey),
@@ -140,7 +142,7 @@ impl SignatureAlgId {
 }
 
 fn rsassa_pss_algid(hash: HashId) -> Vec<u8> {
-    let params = PssRestriction::for_hash(hash).encode_params();
+    let params = PssParams::for_hash(hash).encode();
     encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params].concat())
 }
 
@@ -166,6 +168,24 @@ fn sign_pss_deterministic<D: Digest>(
     .map_err(Error::Entropy)?;
     let spec = PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest);
     Ok(spec.sign_with_public_salt(key, tbs, &mut drbg)?)
+}
+
+/// Borrows a key to issue certificates, CRLs and OCSP responses with, e.g. via
+/// [`Certificate::self_signed_general`](super::Certificate::self_signed_general).
+///
+/// The kinds that sign (RSA, ECDSA, ML-DSA) map directly. X25519 agrees on keys and signs
+/// nothing, which is [`Error::UnsupportedAlgorithm`].
+impl<'a> TryFrom<&'a AnyPrivateKey> for CertSigner<'a> {
+    type Error = Error;
+
+    fn try_from(key: &'a AnyPrivateKey) -> Result<Self, Error> {
+        match key {
+            AnyPrivateKey::Rsa(k) => Ok(Self::Rsa(k)),
+            AnyPrivateKey::Ecdsa(k) => Ok(Self::Ecdsa(k)),
+            AnyPrivateKey::MlDsa(k) => Ok(Self::MlDsa(k)),
+            AnyPrivateKey::X25519(_) => Err(Error::UnsupportedAlgorithm),
+        }
+    }
 }
 
 impl CertSigner<'_> {

@@ -1,8 +1,6 @@
 //! RSA keys, their generation, and PKCS#1 v1.5 and PSS signatures.
 
 mod codec;
-mod jose;
-pub use jose::{Ps256Signer, Ps256Verifier};
 mod digest_info;
 #[cfg(test)]
 #[path = "tests/fixtures.rs"]

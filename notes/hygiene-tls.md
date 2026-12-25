@@ -106,13 +106,13 @@ Bench: N/A
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 
 Read separately in `SignatureAlgorithmIdentifier::from_der`, `sigalg::algid_oid`, `uses_broken_hash`,
-`checked.rs::read_opaque_algorithm`, `pubkey.rs::decode_hash_algid`, `from_spki_der_with_rsa_policy`, inline in
+`checked.rs::read_opaque_algorithm`, `keys/pss.rs::decode_hash_algid`, `from_spki_der_with_rsa_policy`, inline in
 `ocsp.rs::read_single_response`, `PrivateKeyInfo::parse`, `ParameterSet::read` in `mldsa/encoding.rs`, and three places in
 `pbes2.rs`. `algid_oid` does not call `finish` on anything, so it accepts bytes behind the element.
-`PssRestriction::decode` and `sigalg::pss_uses_broken_hash` read the same `RSASSA-PSS-params` twice; there the second copy has
+`PssParams::decode` and `sigalg::pss_uses_broken_hash` read the same `RSASSA-PSS-params` twice; there the second copy has
 a reason (it has to understand what the first refuses), and nothing but the comment keeps the two in step.
 
-Written separately in `x509::algorithm_identifier`, `ocsp::ocsp_hash_algid` (the same function with `null_params = true`),
+Written separately in `der::algorithm_identifier`, `ocsp::ocsp_hash_algid` (the same function with `null_params = true`),
 `BoxedRsaPrivateKey::to_pkcs8_der`, `ParameterSet::algorithm`, `encode_curve_private_key`, the X25519 arm of `to_spki_der` and
 `pbes2::encode_pbkdf2_algid`.
 
@@ -377,7 +377,7 @@ key type in four places:
 
 If `PrivateKeyInfo` recorded whether attributes were present and which tag the
 public key had, each type could state its rule in one line and the second walk
-would go. The duplicate has a real reason today, and the comment in `privkey.rs`
+would go. The duplicate has a real reason today, and the comment in `keys/private.rs`
 gives it. What keeps the two in step is only the tests of each.
 
 Bench: PARTLY - `brokkr bench key-load --key all`, wall, and kv.allocations_per_op with `--build allocations`; mldsa65 is the key that is parsed twice, though the expansion of its seed is most of the time. Missed: which v2 envelopes are taken.

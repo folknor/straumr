@@ -69,7 +69,7 @@ Bench: NONE - Linux with getrandom never takes the fallback. A bench of `OsRng` 
 
 `rng/mod.rs` has a second `try_os_entropy` for targets such as `wasm32-wasip1`, and
 `tls/config.rs` a `rng: None`. But `x509/signer.rs`, `x509/identity.rs` and
-`rsa/jose.rs` name `crate::rng::OsRng` without a `cfg`. On such a target the name
+`jose.rs` name `crate::rng::OsRng` without a `cfg`. On such a target the name
 does not exist, so by reading the crate does not compile there. The branches,
 their documentation and the promise that RSA degrades there describe a build that
 cannot exist.
@@ -130,7 +130,7 @@ fails, without one it is made with weaker blinding.
 
 Make the source a parameter everywhere and let `CertSigner` take one. Enforceable
 by a textlint: no `OsRng` or `try_os_entropy` in `rsa/`, `ec/`, `mldsa/`, `mlkem/`
-outside tests and `rsa/jose.rs`.
+outside tests and `jose.rs`.
 
 The doc of `rng::try_os_entropy` says its callers "sit inside infallible key
 constructors". Keys hold no salt any more, and both callers return `Result`.

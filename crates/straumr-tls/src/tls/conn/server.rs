@@ -367,7 +367,7 @@ pub struct ServerConnection<R: RngCore + crate::rng::CryptoRng> {
     /// `Certificate` message. Empty if the client offered no cert.
     client_cert_chain: Option<crate::tls::CertChain>,
     /// mTLS: the client's leaf public key, recovered from the chain.
-    client_leaf_key: Option<crate::x509::AnyPublicKey>,
+    client_leaf_key: Option<crate::keys::AnyPublicKey>,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under (its `CertificateVerify`), for the negotiated-parameter
     /// report. `None` until then, and on a connection without client

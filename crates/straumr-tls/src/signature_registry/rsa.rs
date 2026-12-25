@@ -8,7 +8,7 @@
 //! `id-RSASSA-PSS-SHAKE128` / `-SHAKE256`, X.509 only) entries - each
 //! implementing [`SignatureAlgorithm`].
 //! Each `verify` takes the already-parsed key (the SPKI is walked once, by
-//! `x509::pubkey`), checks that its form - `rsaEncryption`, or
+//! [`keys`](crate::keys)), checks that its form - `rsaEncryption`, or
 //! `id-RSASSA-PSS` and its restriction - permits the entry's use, then
 //! delegates to `BoxedRsaPublicKey::verify_pkcs1v15` or `PssSpec`. A PSS
 //! entry's digest is the *message* digest; under `verify_with_params` the
@@ -18,8 +18,9 @@
 use super::SignatureAlgorithm;
 use crate::hash::{HashId, IdentifiedDigest};
 use crate::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
+use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
 use crate::rsa::{BoxedRsaPublicKey, Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
-use crate::x509::{AnyPublicKey, Error, PssParams, PssRestriction, SignatureParams, oid};
+use crate::x509::{Error, SignatureParams, oid};
 
 /// Which RSA key forms an entry accepts, and how it checks an
 /// `id-RSASSA-PSS` key's restriction.
@@ -90,7 +91,9 @@ fn rsa_key(key: &AnyPublicKey, use_: KeyUse) -> Result<&BoxedRsaPublicKey, Error
             check_pss_restriction(restriction, use_)?;
             Ok(k)
         }
-        _ => Err(Error::UnsupportedAlgorithm),
+        AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => {
+            Err(Error::UnsupportedAlgorithm)
+        }
     }
 }
 
@@ -321,9 +324,10 @@ rsa_pss_shake_entry!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::AnyPublicKey;
     use crate::signature_registry::{find_by_id, find_by_oid, resolve, verify};
     use crate::test_util::rsa_test_key_a;
-    use crate::x509::{AnyPublicKey, SignatureAlgorithmIdentifier};
+    use crate::x509::SignatureAlgorithmIdentifier;
 
     #[test]
     fn pkcs1_oids_resolve_to_pkcs1_entries_only() {
@@ -583,7 +587,7 @@ mod tests {
         let empty = encode_sequence(&[]);
         assert_eq!(
             AnyPublicKey::from_spki_der(&pss_spki_der(Some(empty))).err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(crate::keys::PublicKeyError::UnsupportedAlgorithm)
         );
         // Mismatched hash or MGF1 hash must each reject.
         let bad_hash = pss_params(oid::ID_SHA384, oid::ID_SHA256, 32);

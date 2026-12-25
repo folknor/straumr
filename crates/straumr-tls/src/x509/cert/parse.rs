@@ -231,11 +231,11 @@ impl Certificate {
     /// `id-RSASSA-PSS` key SPKI is [`AnyPublicKey::RsaPss`] with its RFC
     /// 4055 restriction preserved).
     ///
-    /// [`AnyPublicKey`]: crate::x509::AnyPublicKey
-    /// [`AnyPublicKey::from_spki_der`]: crate::x509::AnyPublicKey::from_spki_der
-    /// [`AnyPublicKey::RsaPss`]: crate::x509::AnyPublicKey::RsaPss
-    pub fn subject_public_key(&self) -> Result<crate::x509::AnyPublicKey, Error> {
-        crate::x509::AnyPublicKey::from_spki_der(self.spki_der()?)
+    /// [`AnyPublicKey`]: crate::keys::AnyPublicKey
+    /// [`AnyPublicKey::from_spki_der`]: crate::keys::AnyPublicKey::from_spki_der
+    /// [`AnyPublicKey::RsaPss`]: crate::keys::AnyPublicKey::RsaPss
+    pub fn subject_public_key(&self) -> Result<crate::keys::AnyPublicKey, Error> {
+        Ok(crate::keys::AnyPublicKey::from_spki_der(self.spki_der()?)?)
     }
 
     /// [`subject_public_key`](Self::subject_public_key) with an RSA key held
@@ -245,12 +245,15 @@ impl Certificate {
     /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
     /// so the key size is still decided explicitly.
     ///
-    /// [`AnyPublicKey::from_spki_der_with_rsa_policy`]: crate::x509::AnyPublicKey::from_spki_der_with_rsa_policy
+    /// [`AnyPublicKey::from_spki_der_with_rsa_policy`]: crate::keys::AnyPublicKey::from_spki_der_with_rsa_policy
     pub fn subject_public_key_with_rsa_policy(
         &self,
         rsa: &crate::rsa::RsaPolicy,
-    ) -> Result<crate::x509::AnyPublicKey, Error> {
-        crate::x509::AnyPublicKey::from_spki_der_with_rsa_policy(self.spki_der()?, rsa)
+    ) -> Result<crate::keys::AnyPublicKey, Error> {
+        Ok(crate::keys::AnyPublicKey::from_spki_der_with_rsa_policy(
+            self.spki_der()?,
+            rsa,
+        )?)
     }
 
     /// `true` when `key` is the subject public key this certificate certifies.
@@ -265,7 +268,8 @@ impl Certificate {
     /// compared on the RSA key itself, so an RSA private key's public half
     /// (always the `rsaEncryption` form) matches a certificate that
     /// certifies the same modulus under an `id-RSASSA-PSS`
-    /// AlgorithmIdentifier - the key does belong to that certificate; the
+    /// AlgorithmIdentifier (two `RsaPss` keys have to agree on their
+    /// restrictions too) - the key does belong to that certificate; the
     /// PSS restriction governs how it may be *used*, which is
     /// [`subject_public_key`](Self::subject_public_key)'s job to report.
     /// Errors only when the certificate's SPKI cannot be parsed.
@@ -274,23 +278,29 @@ impl Certificate {
     /// certificate": derive the public key from the private key and pass it
     /// here (e.g. before installing a TLS identity or signing with a CA key).
     ///
-    /// [`AnyPublicKey::to_spki_der`]: crate::x509::AnyPublicKey::to_spki_der
-    /// [`AnyPublicKey::Rsa`]: crate::x509::AnyPublicKey::Rsa
-    /// [`AnyPublicKey::RsaPss`]: crate::x509::AnyPublicKey::RsaPss
+    /// [`AnyPublicKey::to_spki_der`]: crate::keys::AnyPublicKey::to_spki_der
+    /// [`AnyPublicKey::Rsa`]: crate::keys::AnyPublicKey::Rsa
+    /// [`AnyPublicKey::RsaPss`]: crate::keys::AnyPublicKey::RsaPss
     pub fn subject_public_key_matches(
         &self,
-        key: &crate::x509::AnyPublicKey,
+        key: &crate::keys::AnyPublicKey,
     ) -> Result<bool, Error> {
-        use crate::x509::AnyPublicKey;
+        use crate::keys::AnyPublicKey;
         // A pure comparison against a key the caller already holds, so the
         // small-RSA floor of the default parser protects nothing here.
         let certified = self.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)?;
+        let same_encoding = || certified.to_spki_der() == key.to_spki_der();
         Ok(match (&certified, key) {
             (AnyPublicKey::Rsa(a) | AnyPublicKey::RsaPss(a, _), AnyPublicKey::Rsa(b))
             | (AnyPublicKey::Rsa(a), AnyPublicKey::RsaPss(b, _)) => {
                 a.to_pkcs1_der() == b.to_pkcs1_der()
             }
-            _ => certified.to_spki_der() == key.to_spki_der(),
+            // Two restrictions are compared as well, and so is everything else.
+            (AnyPublicKey::RsaPss(..), AnyPublicKey::RsaPss(..))
+            | (AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_), _)
+            | (_, AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_)) => {
+                same_encoding()
+            }
         })
     }
 
@@ -317,7 +327,7 @@ impl Certificate {
     /// BIT STRING's value content excluding the tag, length, and number-of-
     /// unused-bits octets.
     pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
-        crate::x509::spki_key_bits(self.spki_der()?)
+        Ok(crate::keys::spki_key_bits(self.spki_der()?)?)
     }
 
     /// The identifier carried by the subjectKeyIdentifier extension, if present.
@@ -353,7 +363,7 @@ impl Certificate {
     /// This checks the signature against the supplied key without applying
     /// a strength policy. Use [`Self::verify_signature_with_policy`] to
     /// restrict algorithms and key sizes.
-    pub fn verify_signature_with(&self, issuer: &crate::x509::AnyPublicKey) -> Result<(), Error> {
+    pub fn verify_signature_with(&self, issuer: &crate::keys::AnyPublicKey) -> Result<(), Error> {
         self.check_signature_algid_consistent()?;
         let parts = self.parts()?;
         let alg = crate::x509::SignatureAlgorithmIdentifier::from_der(parts.sig_algid)?;
@@ -376,7 +386,7 @@ impl Certificate {
     /// under that same policy.
     pub fn verify_signature_with_policy(
         &self,
-        issuer: &crate::x509::AnyPublicKey,
+        issuer: &crate::keys::AnyPublicKey,
         policy: &crate::signature_registry::SignaturePolicy,
     ) -> Result<(), Error> {
         let alg = self.signature_algorithm()?;
@@ -1342,18 +1352,17 @@ mod tests {
     use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 
     use super::*;
+    use crate::der::algorithm_identifier;
     use crate::der::oid_tlv;
     use crate::der::{encode_bit_string, encode_sequence};
     use crate::hash::Sha256;
+    use crate::keys::{AnyPrivateKey, AnyPublicKey};
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::x509::Time;
     use crate::x509::cert::build_tbs_raw;
     use crate::x509::name_constraints::{self, NameSubtrees};
-    use crate::x509::{
-        AnyPrivateKey, AnyPublicKey, DistinguishedName, DnsSubtree, EmailSubtree, HostSubtree,
-        IpSubtree, algorithm_identifier,
-    };
+    use crate::x509::{DistinguishedName, DnsSubtree, EmailSubtree, HostSubtree, IpSubtree};
     use crate::x509::{cert::CaRole, extension};
     use alloc::vec;
 
@@ -1372,7 +1381,8 @@ mod tests {
     /// key, and vice versa; a different RSA key never matches either form.
     #[test]
     fn subject_public_key_matches_across_rsa_forms() {
-        use crate::x509::{AnyPublicKey, CertSigner, DistinguishedName, PssRestriction};
+        use crate::keys::{AnyPublicKey, PssRestriction};
+        use crate::x509::{CertSigner, DistinguishedName};
         let key_a = rsa_test_key_a();
         let key_b = rsa_test_key_b();
         let name = DistinguishedName::common_name("forms.example");
@@ -1422,8 +1432,9 @@ mod tests {
 
     #[test]
     fn subject_public_key_matches_distinguishes_keys() {
+        use crate::keys::AnyPublicKey;
         use crate::test_util::p384_key;
-        use crate::x509::{AnyPublicKey, CertSigner};
+        use crate::x509::CertSigner;
         let key_a = p384_key(b"match-a");
         let key_b = p384_key(b"match-b");
         let cert = Certificate::self_signed_general(
@@ -1606,7 +1617,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 .unwrap()
         );
         let key = cert.subject_public_key().unwrap();
-        assert!(matches!(key, crate::x509::AnyPublicKey::Ecdsa(_)));
+        assert!(matches!(key, crate::keys::AnyPublicKey::Ecdsa(_)));
         // Self-signed: verifies under its own embedded key.
         cert.verify_signature_with(&key).unwrap();
     }
@@ -1628,7 +1639,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         assert_eq!(cert.issuer().unwrap(), name.to_name().unwrap());
         // The ecdsa-with-SHA256 self-signature verifies under the embedded key.
         let key = cert.subject_public_key().unwrap();
-        assert!(matches!(key, crate::x509::AnyPublicKey::Ecdsa(_)));
+        assert!(matches!(key, crate::keys::AnyPublicKey::Ecdsa(_)));
         cert.verify_signature_with(&key).unwrap();
         cert.check_well_formed().unwrap();
     }
@@ -1912,8 +1923,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     }
 
     /// The `id-RSASSA-PSS` `AlgorithmIdentifier` naming `params`.
-    fn pss_algid(params: crate::x509::PssParams) -> Vec<u8> {
-        let params = crate::x509::PssRestriction::Restricted(params).encode_params();
+    fn pss_algid(params: crate::keys::PssParams) -> Vec<u8> {
+        let params = params.encode();
         encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params].concat())
     }
 
@@ -1927,12 +1938,10 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     #[test]
     fn pss_signature_params_select_the_verifier() {
         use crate::hash::{Sha384, Sha512};
+        use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
         use crate::rng::HmacDrbg;
         use crate::signature_registry::SignaturePolicy;
-        use crate::x509::{
-            AnyPublicKey, CertSigner, PssParams, PssRestriction, SignatureAlgId,
-            SignatureAlgorithmIdentifier,
-        };
+        use crate::x509::{CertSigner, SignatureAlgId, SignatureAlgorithmIdentifier};
         let ca_key = rsa_test_key_a();
         let leaf_key = rsa_test_key_b();
         let ca_name = DistinguishedName::common_name("pss issuer");
@@ -2039,8 +2048,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     #[test]
     fn pss_params_must_match_between_tbs_and_outer_algid() {
         use crate::hash::Sha384;
+        use crate::keys::PssParams;
         use crate::rng::HmacDrbg;
-        use crate::x509::PssParams;
         let key = rsa_test_key_a();
         let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-mismatch", b"n", &[]);
         let inner = pss_algid(PssParams::for_hash(crate::hash::HashId::Sha256));
@@ -2084,8 +2093,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// of at most 20, and is refused under one restricted to 32.
     #[test]
     fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
+        use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
         use crate::rng::HmacDrbg;
-        use crate::x509::{AnyPublicKey, PssParams, PssRestriction};
         let key = rsa_test_key_a();
         let pk = key.public_key();
         let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-salt", b"n", &[]);
@@ -2188,7 +2197,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// same parameters.
     #[test]
     fn openssl_pss_sha384_fixtures_verify() {
-        use crate::x509::{AnyPublicKey, PssParams, PssRestriction, SignatureAlgorithmIdentifier};
+        use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
+        use crate::x509::SignatureAlgorithmIdentifier;
         let want =
             SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(crate::hash::HashId::Sha384));
         let rsae =
@@ -2291,7 +2301,10 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         assert_eq!(cert.subject_alt_names().unwrap(), ["ec.example"]);
 
         let x = AnyPrivateKey::X25519(X25519PrivateKey::try_generate(&mut rng).unwrap());
-        assert!(matches!(x.cert_signer(), Err(Error::UnsupportedAlgorithm)));
+        assert!(matches!(
+            crate::x509::CertSigner::try_from(&x),
+            Err(Error::UnsupportedAlgorithm)
+        ));
         assert!(matches!(
             Certificate::self_signed_with_sans(
                 &x,
@@ -2516,7 +2529,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         cert.check_well_formed().unwrap();
         let key = cert.subject_public_key().unwrap();
         match &key {
-            crate::x509::AnyPublicKey::Ecdsa(k) => {
+            crate::keys::AnyPublicKey::Ecdsa(k) => {
                 assert_eq!(k.curve(), crate::ec::CurveId::P384);
             }
             _ => panic!("expected ECDSA P-384"),
@@ -3716,8 +3729,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// (and under 1024) but accepts it once the floor is lowered to 512.
     #[test]
     fn rsa512_certificate_needs_explicit_policy_opt_in() {
+        use crate::keys::AnyPublicKey;
         use crate::signature_registry::SignaturePolicy;
-        use crate::x509::AnyPublicKey;
         let cert =
             Certificate::from_pem(include_str!("../../../testdata/rsa512_selfsigned_cert.pem"))
                 .unwrap();

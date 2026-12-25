@@ -16,6 +16,7 @@ use crate::der::{
     encode_tlv, oid_tlv, tag,
 };
 use crate::hash::{Digest, Sha1};
+use crate::keys::AnyPublicKey;
 
 /// One X.509 v3 extension: oid + critical bit + DER-encoded inner value.
 ///
@@ -144,6 +145,29 @@ impl KeyUsage {
     /// Whether the certificate explicitly asserts this usage.
     pub fn is_set(self, bit: KeyUsageBit) -> bool {
         matches!(self, Self::Present(bits) if bits.contains(KeyUsageBits::from_bit(bit)))
+    }
+
+    /// A usage that is asserted here and that a key of this kind must not have.
+    /// RFC 9881 §5 has such a rule for ML-DSA. A present KeyUsage already has at
+    /// least one known bit by construction in the DER reader. Role checks still
+    /// apply separately.
+    pub(crate) fn forbidden_for(self, key: &AnyPublicKey) -> Option<KeyUsageBit> {
+        use KeyUsageBit::*;
+        match key {
+            AnyPublicKey::MlDsa(_) => [
+                KeyEncipherment,
+                DataEncipherment,
+                KeyAgreement,
+                EncipherOnly,
+                DecipherOnly,
+            ]
+            .into_iter()
+            .find(|&bit| self.is_set(bit)),
+            AnyPublicKey::Rsa(_)
+            | AnyPublicKey::RsaPss(..)
+            | AnyPublicKey::Ecdsa(_)
+            | AnyPublicKey::X25519(_) => None,
+        }
     }
 }
 
@@ -376,9 +400,9 @@ pub fn subject_alt_name(names: &[GeneralName]) -> Extension {
 /// # Errors
 ///
 /// The error of reading those bits back out of the key's own encoding.
-pub fn subject_key_identifier(key: &super::AnyPublicKey) -> Result<Extension, super::Error> {
+pub fn subject_key_identifier(key: &AnyPublicKey) -> Result<Extension, super::Error> {
     let spki = key.to_spki_der();
-    Ok(identifier_from_bits(super::spki_key_bits(&spki)?))
+    Ok(identifier_from_bits(crate::keys::spki_key_bits(&spki)?))
 }
 
 fn identifier_from_bits(bits: &[u8]) -> Extension {

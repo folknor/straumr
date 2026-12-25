@@ -2,6 +2,7 @@
 //! the certificate it is about at the end that refuses, the alert at the other.
 
 use super::options::*;
+use crate::keys::AnyPublicKey;
 use crate::signature_registry::{AlgorithmId, SignaturePolicy, SignatureScheme};
 use crate::tls::pair::run;
 use crate::tls::refusal::expect::*;
@@ -11,7 +12,7 @@ use crate::tls::{
     PeerCertificates, ProtocolVersion, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey,
     VerifierError,
 };
-use crate::x509::{AnyPublicKey, CertSigner, Certificate, DistinguishedName, Time, Validity};
+use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::{string::ToString, sync::Arc, vec, vec::Vec};
 use core::error::Error as _;
 

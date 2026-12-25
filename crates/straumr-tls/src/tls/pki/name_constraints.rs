@@ -1006,7 +1006,7 @@ mod tests {
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
             nc_ext,
         ];
-        let int_pub = crate::x509::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1032,7 +1032,7 @@ mod tests {
             san.critical = leaf_name == DistinguishedName::new();
             leaf_exts.push(san);
         }
-        let leaf_pub = crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             &int_name,
@@ -1377,7 +1377,7 @@ mod tests {
         // Topmost in-chain intermediate constrains the subtree below it to
         // `.example.com`. It declares no SAN of its own (the constraint it
         // declares governs its subordinates, not itself).
-        let sub1_pub = crate::x509::AnyPublicKey::Ecdsa(sub1_key.public_key());
+        let sub1_pub = crate::keys::AnyPublicKey::Ecdsa(sub1_key.public_key());
         let sub1 = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1395,7 +1395,7 @@ mod tests {
 
         // Sub-CA-2: a subordinate CA governed by sub1's constraint. Its own
         // SAN is `sub2_san`.
-        let sub2_pub = crate::x509::AnyPublicKey::Ecdsa(sub2_key.public_key());
+        let sub2_pub = crate::keys::AnyPublicKey::Ecdsa(sub2_key.public_key());
         let sub2 = Certificate::issue_with_extensions(
             &sub1_signer,
             &sub1_name,
@@ -1412,7 +1412,7 @@ mod tests {
         .unwrap();
 
         // Leaf signed by sub2, with SAN `leaf_san`.
-        let leaf_pub = crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &sub2_signer,
             &sub2_name,
@@ -1565,7 +1565,7 @@ mod tests {
         )
         .unwrap();
 
-        let int_pub = crate::x509::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1581,7 +1581,7 @@ mod tests {
         )
         .unwrap();
 
-        let leaf_pub = crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             &int_name,
@@ -1852,7 +1852,7 @@ mod tests {
         if !int_sans.is_empty() {
             int_exts.push(subject_alt_name(int_sans));
         }
-        let int_pub = crate::x509::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1875,7 +1875,7 @@ mod tests {
             leaf_exts.push(san);
         }
         leaf_exts.extend_from_slice(leaf_extra);
-        let leaf_pub = crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             int_subject,
@@ -3313,7 +3313,7 @@ mod tests {
             &root_signer,
             &root_name,
             &int_name,
-            &crate::x509::AnyPublicKey::Ecdsa(int_key.public_key()),
+            &crate::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
             &validity(),
             2,
             &ca_exts(&[]),
@@ -3325,7 +3325,7 @@ mod tests {
             &int_signer,
             &int_name,
             &int_name,
-            &crate::x509::AnyPublicKey::Ecdsa(int2_key.public_key()),
+            &crate::keys::AnyPublicKey::Ecdsa(int2_key.public_key()),
             &validity(),
             3,
             &ca_exts(&[subject_alt_name(&[Dns("rekey.other.example".into())])]),
@@ -3335,7 +3335,7 @@ mod tests {
             &int2_signer,
             &int_name,
             &DistinguishedName::common_name("host.corp.example"),
-            &crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
             4,
             &[
@@ -3368,7 +3368,7 @@ mod tests {
             &int2_signer,
             &int_name,
             &DistinguishedName::common_name("host.other.example"),
-            &crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
             5,
             &[

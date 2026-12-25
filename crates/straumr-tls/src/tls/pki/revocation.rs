@@ -18,8 +18,9 @@ use super::crls::{Coverage, CrlStore};
 use super::error::{CertificateReason, Fault, OcspRefusal, SignatureFault};
 use super::search::CheckTime;
 use super::store::RootCertStore;
+use crate::keys::AnyPublicKey;
 use crate::x509::{
-    AnyPublicKey, KeyPurpose, KeyUsage, VerifiedStaple,
+    KeyPurpose, KeyUsage, VerifiedStaple,
     cert::{CaRole, CertFields, ParsedCert},
     limits::VERIFY_LIMITS,
     ocsp::{Embedded, OcspCheckError},
@@ -128,7 +129,16 @@ impl OcspResponse {
         let issuer_key = opts.policy.key_from_spki(Use::Chain, issuer_spki_der)?;
         let usage = match (&issuer_key, issuer) {
             (AnyPublicKey::MlDsa(_), Some(cert)) => cert.key_usage()?,
-            _ => KeyUsage::Absent,
+            // For any other key the caller has established the usage, as it has to for an
+            // issuer without a certificate.
+            (AnyPublicKey::MlDsa(_), None)
+            | (
+                AnyPublicKey::Rsa(_)
+                | AnyPublicKey::RsaPss(..)
+                | AnyPublicKey::Ecdsa(_)
+                | AnyPublicKey::X25519(_),
+                _,
+            ) => KeyUsage::Absent,
         };
         // The issuer's name as the certificate has it, for the `CertID` and beside
         // the other for the signer. A platform can pair two certificates whose
@@ -185,7 +195,7 @@ impl OcspResponse {
             fields: responder,
             key: responder_key,
         } = Certificate::decode_checked(embedded.der).map_err(OcspCheckError::from)?;
-        if responder_key.forbidden_usage(responder.usage).is_some() {
+        if responder.usage.forbidden_for(&responder_key).is_some() {
             return Err(OcspCheckError::ResponderKeyUsage.into());
         }
         check_responder(&responder, issuer_name_der, opts.now)?;
@@ -250,12 +260,18 @@ fn issuer_usage(
     } else {
         CaRole::OcspResponder
     };
-    if matches!(key, AnyPublicKey::MlDsa(_))
-        && (key.forbidden_usage(usage).is_some() || !role.permits_usage(usage))
-    {
-        return Err(OcspCheckError::ResponderKeyUsage);
+    let permitted = match key {
+        AnyPublicKey::MlDsa(_) => usage.forbidden_for(key).is_none() && role.permits_usage(usage),
+        AnyPublicKey::Rsa(_)
+        | AnyPublicKey::RsaPss(..)
+        | AnyPublicKey::Ecdsa(_)
+        | AnyPublicKey::X25519(_) => true,
+    };
+    if permitted {
+        Ok(())
+    } else {
+        Err(OcspCheckError::ResponderKeyUsage)
     }
-    Ok(())
 }
 
 /// Whether a certificate has what a delegated responder of the CA named
@@ -500,6 +516,7 @@ pub(super) fn check_revocation(
 #[cfg(test)]
 mod ocsp_tests {
     use super::*;
+    use crate::keys::AnyPublicKey;
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::Error;
@@ -508,9 +525,7 @@ mod ocsp_tests {
         test_support::validity,
     };
     use crate::tls::refusal::expect::*;
-    use crate::x509::{
-        AnyPublicKey, CertSigner, DistinguishedName, OcspResponseBuilder, extension,
-    };
+    use crate::x509::{CertSigner, DistinguishedName, OcspResponseBuilder, extension};
     use alloc::{vec, vec::Vec};
 
     fn now() -> Time {
@@ -1619,7 +1634,7 @@ mod tests {
 
         // Intermediate CA: keyCertSign is set (so it may sign the leaf) but
         // cRLSign is deliberately omitted.
-        let int_pub = crate::x509::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1634,7 +1649,7 @@ mod tests {
         )
         .unwrap();
 
-        let leaf_pub = crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             &int_name,
@@ -1734,7 +1749,7 @@ mod tests {
         )
         .unwrap();
 
-        let int_pub = crate::x509::AnyPublicKey::Ecdsa(int_key.public_key());
+        let int_pub = crate::keys::AnyPublicKey::Ecdsa(int_key.public_key());
         let int = Certificate::issue_with_extensions(
             &root_signer,
             &root_name,
@@ -1749,7 +1764,7 @@ mod tests {
         )
         .unwrap();
 
-        let leaf_pub = crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key());
+        let leaf_pub = crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
             &int_signer,
             &int_name,
@@ -1830,7 +1845,7 @@ mod tests {
             &root_signer,
             &root_name,
             &leaf_name,
-            &crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &crate::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
             77,
             &[
@@ -2040,10 +2055,11 @@ mod tests {
     /// revokes the leaf.
     #[test]
     fn crl_signed_with_sha1_rejected_under_modern_policy() {
+        use crate::der::algorithm_identifier;
         use crate::der::{encode_bit_string, encode_sequence};
         use crate::hash::Sha1;
         use crate::tls::pki::CrlStore;
-        use crate::x509::{CertificateRevocationList, algorithm_identifier};
+        use crate::x509::CertificateRevocationList;
 
         let ca_key = rsa_test_key_a();
         let leaf_key = rsa_test_key_b();

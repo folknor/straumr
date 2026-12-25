@@ -41,13 +41,13 @@ use super::SerialNumber;
 
 use super::time::read_time;
 use super::{
-    AnyPublicKey, CertSigner, Error, Name, ParseLimit, SignatureAlgId, Time, ToName,
-    UnsupportedExtension, oid,
+    CertSigner, Error, Name, ParseLimit, SignatureAlgId, Time, ToName, UnsupportedExtension, oid,
 };
 use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, parse_oid,
     pem_decode, pem_encode, tag,
 };
+use crate::keys::AnyPublicKey;
 
 const PEM_LABEL: &str = "X509 CRL";
 
@@ -865,8 +865,8 @@ impl CertificateRevocationList {
 
 #[cfg(test)]
 mod tests {
-    use super::super::algorithm_identifier;
     use super::*;
+    use crate::der::algorithm_identifier;
     use crate::der::{encode_octet_string, encode_tlv, oid_tlv};
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::x509::{CertSigner, DistinguishedName, Validity};
@@ -984,7 +984,8 @@ mod tests {
     /// the same identifier.
     #[test]
     fn pss_signed_crl_verifies_under_its_parameters() {
-        use crate::x509::{PssParams, PssRestriction, SignatureAlgorithmIdentifier};
+        use crate::keys::{PssParams, PssRestriction};
+        use crate::x509::SignatureAlgorithmIdentifier;
         let key = rsa_a();
         let dn = issuer_dn();
         let build = || {

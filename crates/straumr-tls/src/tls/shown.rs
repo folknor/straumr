@@ -2,9 +2,10 @@
 //! configuration and connection that uses it.
 
 use super::codec::SignatureScheme;
+use crate::keys::AnyPublicKey;
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::cert::CaRole;
-use crate::x509::{AnyPublicKey, Certificate, SignatureAlgorithmIdentifier};
+use crate::x509::{Certificate, SignatureAlgorithmIdentifier};
 use alloc::vec::Vec;
 
 /// One certificate, as far as it can be read. What cannot is `None`: peers can know more

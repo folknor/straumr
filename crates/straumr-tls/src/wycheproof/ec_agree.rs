@@ -7,7 +7,7 @@ use super::common::{
 };
 use crate::bignum::BoxedUint;
 use crate::ec::{BoxedEcPublicKey, BoxedEcdhPrivateKey, CurveId, X25519PrivateKey};
-use crate::x509::AnyPublicKey;
+use crate::keys::AnyPublicKey;
 use std::prelude::rust_2021::*;
 
 /// The Wycheproof curve name -> the crate's identifier (`None` = any curve
@@ -159,7 +159,7 @@ fn ec_prime_order_curves() {
         let spki = encode_sequence(&[algid, encode_bit_string(&g)].concat());
         let Some(curve) = curve_id(case.str("name")) else {
             return match AnyPublicKey::from_spki_der(&spki) {
-                Err(crate::x509::Error::UnsupportedAlgorithm) => Outcome::Accepted,
+                Err(crate::keys::PublicKeyError::UnsupportedAlgorithm) => Outcome::Accepted,
                 _ => Outcome::Wrong("excluded named curve was not rejected as unsupported"),
             };
         };

@@ -40,8 +40,6 @@ pub(crate) mod limits;
 mod name;
 mod name_constraints;
 pub mod ocsp;
-mod privkey;
-mod pubkey;
 pub mod sct;
 mod serial;
 mod sigalg;
@@ -68,8 +66,6 @@ pub use ocsp::{
     OcspResponseBuilder, OcspResponseStatus, OcspSigner, OcspSingleResponse, PreparedOcsp,
     VerifiedStaple,
 };
-pub use privkey::{AnyPrivateKey, Pkcs8ReadOptions};
-pub use pubkey::{AnyPublicKey, PssParams, PssRestriction};
 pub use sct::{CtLog, MAX_SCTS, Sct, SctVerification, SctVersion};
 pub use serial::SerialNumber;
 pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
@@ -77,18 +73,6 @@ pub use signer::{CertSigner, SignatureAlgId};
 pub use time::{Time, Validity};
 
 use alloc::vec::Vec;
-
-/// The raw `subjectPublicKey` BIT STRING content of a DER
-/// `SubjectPublicKeyInfo` TLV - the bytes an OCSP `issuerKeyHash` is computed
-/// over (RFC 6960 §4.1.1: excluding the tag, length and unused-bits octets).
-/// SKI method 1 hashes the same bytes, including for a newly generated key.
-pub(crate) fn spki_key_bits(spki_der: &[u8]) -> Result<&[u8], Error> {
-    let mut spki = crate::der::Reader::only_sequence(spki_der)?;
-    spki.read_sequence()?; // AlgorithmIdentifier
-    let bits = spki.read_bit_string()?;
-    spki.finish()?;
-    Ok(bits)
-}
 
 /// Object identifiers for certificates, revocation and key formats, as arc sequences.
 pub mod oid {
@@ -348,13 +332,6 @@ pub enum Error {
     Verification,
     /// The certificate is outside its validity period (`notBefore`/`notAfter`).
     Expired,
-    /// A PKCS#8 `EncryptedPrivateKeyInfo` was supplied without a password to
-    /// decrypt it (see
-    /// [`AnyPrivateKey::from_pkcs8_der`](crate::x509::AnyPrivateKey::from_pkcs8_der)).
-    PasswordRequired,
-    /// A PKCS#8 `EncryptedPrivateKeyInfo` was not decrypted. The cause tells a
-    /// wrong password or a damaged file from parameters that are not accepted.
-    Decryption(crate::der::pkcs8::pbes2::Error),
 }
 
 /// A bound on what this crate reads of one certificate, request or CRL.
@@ -382,6 +359,21 @@ impl From<crate::rsa::Error> for Error {
     }
 }
 
+/// The key of a certificate, a request or a CRL's issuer is part of the X.509 structure, so
+/// what is wrong with it keeps its category and its cause.
+impl From<crate::keys::PublicKeyError> for Error {
+    fn from(e: crate::keys::PublicKeyError) -> Self {
+        use crate::keys::PublicKeyError;
+        match e {
+            PublicKeyError::Der(cause) => Error::Der(cause),
+            PublicKeyError::Rsa(cause) => Error::Rsa(cause),
+            PublicKeyError::Ec(cause) => Error::Ec(cause),
+            PublicKeyError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
+            PublicKeyError::Malformed => Error::Malformed,
+        }
+    }
+}
+
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -403,10 +395,6 @@ impl core::fmt::Display for Error {
             }
             Error::Verification => f.write_str("X.509 signature verification failed"),
             Error::Expired => f.write_str("X.509 certificate outside its validity period"),
-            Error::PasswordRequired => {
-                f.write_str("encrypted PKCS#8 private key requires a password")
-            }
-            Error::Decryption(_) => f.write_str("encrypted PKCS#8 private key was not decrypted"),
         }
     }
 }
@@ -418,7 +406,6 @@ impl core::error::Error for Error {
             Self::Rsa(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
-            Self::Decryption(cause) => Some(cause),
             _ => None,
         }
     }
@@ -442,18 +429,6 @@ pub(crate) fn read_default_false_boolean(r: &mut crate::der::Reader<'_>) -> Resu
     } else {
         Err(Error::Malformed)
     }
-}
-
-/// Encodes an `AlgorithmIdentifier`: `SEQUENCE { algorithm OID, parameters }`.
-/// For the algorithms here, `parameters` is `NULL` when `null_params` is set
-/// (RSA), else absent.
-pub(crate) fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<u8> {
-    use crate::der::{encode_null, encode_sequence, oid_tlv};
-    let mut body = oid_tlv(algorithm);
-    if null_params {
-        body.extend_from_slice(&encode_null());
-    }
-    encode_sequence(&body)
 }
 
 mod identity;

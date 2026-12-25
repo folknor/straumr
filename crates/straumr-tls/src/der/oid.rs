@@ -1,6 +1,6 @@
 //! OBJECT IDENTIFIER arc encoding/decoding.
 
-use super::{Error, encode_oid};
+use super::{Error, encode_null, encode_oid, encode_sequence};
 use alloc::vec::Vec;
 
 /// Appends `value` to `out` in base-128, high bit set on all but the final
@@ -125,6 +125,17 @@ pub(crate) fn is_canonical_oid(body: &[u8]) -> bool {
 /// Convenience: a full DER `OBJECT IDENTIFIER` TLV from arcs.
 pub fn oid_tlv(arcs: &[u64]) -> Vec<u8> {
     encode_oid(&encode_oid_arcs(arcs))
+}
+
+/// Encodes an `AlgorithmIdentifier`: `SEQUENCE { algorithm OID, parameters }`.
+/// For the algorithms here, `parameters` is `NULL` when `null_params` is set
+/// (RSA), else absent.
+pub(crate) fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<u8> {
+    let mut body = oid_tlv(algorithm);
+    if null_params {
+        body.extend_from_slice(&encode_null());
+    }
+    encode_sequence(&body)
 }
 
 #[cfg(test)]

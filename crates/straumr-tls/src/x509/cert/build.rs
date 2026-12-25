@@ -6,10 +6,11 @@ use alloc::vec::Vec;
 use super::parse::{parse_ca_status, parse_key_usage};
 use super::{CaStatus, Certificate, SubjectAltNames};
 use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+use crate::keys::{AnyPrivateKey, AnyPublicKey};
 use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 use crate::x509::{
-    AnyPrivateKey, AnyPublicKey, CertSigner, CertificationRequest, Error, Extension, GeneralName,
-    KeyUsage, Name, SignatureAlgId, ToName, Validity,
+    CertSigner, CertificationRequest, Error, Extension, GeneralName, KeyUsage, Name,
+    SignatureAlgId, ToName, Validity,
 };
 use crate::x509::{extension, oid};
 
@@ -295,7 +296,7 @@ impl Certificate {
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
-        let signer = key.cert_signer()?;
+        let signer = CertSigner::try_from(key)?;
         let subject_key = signer.public_key();
         let name = subject.to_name()?;
         Self::issue_general(

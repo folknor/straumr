@@ -5,12 +5,13 @@ use straumr_tls::tls::{ClientConfig, ClientPolicy};
 use straumr_tls::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     hash::HashId,
+    jose::{Ps256Signer, Ps256Verifier},
+    keys::AnyPublicKey,
     rng::{OsRng, RngCore},
-    rsa::{Ps256Signer, Ps256Verifier},
     tls::{CertificatePolicy, Identity, ReferenceName, RootCertStore, ServerConfig, ServerPolicy},
     x509::{
-        AnyPublicKey, CertSigner, Certificate, DistinguishedName as Name, Extension,
-        GeneralName as San, KeyUsageBits as Ku, Time, Validity, extension::*, oid,
+        CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
+        KeyUsageBits as Ku, Time, Validity, extension::*, oid,
     },
 };
 

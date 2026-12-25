@@ -329,7 +329,7 @@ impl Sct {
             3 => oid::ECDSA_WITH_SHA256,
             _ => return false,
         };
-        let Ok(key) = super::AnyPublicKey::from_spki_der(&log.spki_der) else {
+        let Ok(key) = crate::keys::AnyPublicKey::from_spki_der(&log.spki_der) else {
             return false;
         };
         let sig_alg = super::SignatureAlgorithmIdentifier::from_oid(sig_alg_oid);
@@ -597,12 +597,11 @@ pub fn verify_standalone_sct(
 mod tests {
     use super::*;
     use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use crate::keys::AnyPublicKey;
     use crate::rng::HmacDrbg;
     use crate::test_util::rsa_test_key_a;
     use crate::x509::extension;
-    use crate::x509::{
-        AnyPublicKey, CertSigner, Certificate, DistinguishedName, GeneralName, Time, Validity,
-    };
+    use crate::x509::{CertSigner, Certificate, DistinguishedName, GeneralName, Time, Validity};
     use alloc::vec;
 
     fn validity() -> Validity {

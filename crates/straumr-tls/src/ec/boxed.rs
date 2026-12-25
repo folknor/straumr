@@ -89,6 +89,33 @@ impl BoxedEcPublicKey {
         out
     }
 
+    /// Encodes the key as a PKIX `SubjectPublicKeyInfo` with the uncompressed point.
+    pub(crate) fn to_spki_der(&self) -> Vec<u8> {
+        self.spki_with_point(&self.to_sec1())
+    }
+
+    /// The same with the compressed point, the second RFC 5480 representation that a
+    /// reader accepts.
+    pub(crate) fn compressed_spki_der(&self) -> Vec<u8> {
+        let mut point = self.to_sec1();
+        let width = self.curve().field_len();
+        point[0] = 2 | (point[2 * width] & 1);
+        point.truncate(1 + width);
+        self.spki_with_point(&point)
+    }
+
+    fn spki_with_point(&self, point: &[u8]) -> Vec<u8> {
+        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
+        let algid = encode_sequence(
+            &[
+                oid_tlv(oid::EC_PUBLIC_KEY),
+                oid_tlv(self.curve().named_curve_oid()),
+            ]
+            .concat(),
+        );
+        encode_sequence(&[algid, encode_bit_string(point)].concat())
+    }
+
     /// The named curve this key belongs to.
     pub fn curve(&self) -> CurveId {
         self.curve
@@ -537,7 +564,7 @@ impl BoxedEcdsaPrivateKey {
     /// PKCS#8 EC private key. An envelope that is not opened is
     /// [`Error::Decryption`] with the cause. It is read under
     /// [`Pbes2Limits::DEFAULT`](crate::der::pkcs8::pbes2::Pbes2Limits::DEFAULT);
-    /// for other limits use [`AnyPrivateKey`](crate::x509::AnyPrivateKey).
+    /// for other limits use [`AnyPrivateKey`](crate::keys::AnyPrivateKey).
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, Error> {
         use crate::der::pkcs8::pbes2::{Pbes2Limits, decrypt_private_key};
         let inner =

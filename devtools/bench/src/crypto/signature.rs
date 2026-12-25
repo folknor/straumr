@@ -21,6 +21,7 @@ use straumr_tls::ec::{
     X25519PublicKey,
 };
 use straumr_tls::hash::Sha256;
+use straumr_tls::keys::AnyPublicKey;
 use straumr_tls::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_tls::rng::{HmacDrbg, OsRng, RngError};
 use straumr_tls::rsa::BoxedRsaPrivateKey;
@@ -28,7 +29,6 @@ use straumr_tls::signature_registry::{Use, find_by_tls_scheme};
 use straumr_tls::tls::{
     EntropySource, HandshakeSigner as _, LocalSigner, ProtocolVersion, SignProgress, SigningKey,
 };
-use straumr_tls::x509::AnyPublicKey;
 
 /// Draws of randomness that `sign` cycles through.
 const DRAWS: usize = 1024;
@@ -85,7 +85,7 @@ pub(super) fn key_name(key: &AnyPublicKey) -> String {
         AnyPublicKey::Rsa(k) => format!("rsa{}", k.modulus().bit_len()),
         AnyPublicKey::Ecdsa(k) => format!("ecdsa-{:?}", k.curve()).to_ascii_lowercase(),
         AnyPublicKey::MlDsa(k) => format!("{:?}", k.parameter_set()).to_ascii_lowercase(),
-        _ => "unknown".to_owned(),
+        AnyPublicKey::RsaPss(..) | AnyPublicKey::X25519(_) => "unknown".to_owned(),
     }
 }
 
@@ -119,7 +119,7 @@ impl Kind {
     fn scheme(self) -> u16 {
         match self {
             Self::Ecdsa(CurveId::P256) => 0x0403,
-            Self::Ecdsa(_) => 0x0503,
+            Self::Ecdsa(CurveId::P384 | CurveId::P521) => 0x0503,
             Self::Rsa => 0x0804,
             Self::MlDsa(ParameterSet::MlDsa44) => 0x0904,
             Self::MlDsa(ParameterSet::MlDsa65) => 0x0905,
