@@ -148,7 +148,7 @@ impl SymlinkTarget {
     }
 }
 
-/// A name from a directory listing: never empty, never `.` or `..`, and
+/// A single remote path component: never empty, never `.` or `..`, and
 /// without a slash or a NUL byte.
 ///
 /// That makes it safe to append to a remote directory. It may still hold any
@@ -157,17 +157,35 @@ impl SymlinkTarget {
 pub struct RemoteName(Vec<u8>);
 
 impl RemoteName {
-    /// Check a name sent by a server.
-    pub(crate) fn new(name: Vec<u8>) -> Result<Self> {
-        if name.is_empty()
-            || name == b"."
-            || name == b".."
-            || name.contains(&b'/')
-            || name.contains(&0)
-        {
+    /// Build a name for [`RemotePath::join`]. Returns [`Error::InvalidPath`]
+    /// for an empty name, `.`, `..`, or a name containing slash or NUL.
+    /// Backslash and colon are ordinary remote bytes. Use [`Self::as_local`]
+    /// before using the name locally.
+    pub fn new(name: impl AsRef<[u8]>) -> Result<Self> {
+        let name = name.as_ref();
+        Self::validate(name).map_err(Error::InvalidPath)?;
+        Ok(Self(name.to_vec()))
+    }
+
+    pub(crate) fn from_server(name: Vec<u8>) -> Result<Self> {
+        if Self::validate(&name).is_err() {
             return Err(Error::UnsafeName(ForeignText::new(name)));
         }
         Ok(Self(name))
+    }
+
+    fn validate(name: &[u8]) -> std::result::Result<(), crate::PathFault> {
+        use crate::PathFault;
+        if name.is_empty() {
+            return Err(PathFault::Empty);
+        }
+        if name.contains(&0) {
+            return Err(PathFault::Nul);
+        }
+        if matches!(name, b"." | b"..") || name.contains(&b'/') {
+            return Err(PathFault::InvalidComponent);
+        }
+        Ok(())
     }
 
     /// The bytes of the name.

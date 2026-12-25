@@ -1013,7 +1013,7 @@ impl<T: Transport> Client<T> {
                     return Err(self.too_many_entries());
                 }
                 entries.push(DirEntry {
-                    name: RemoteName::new(name.filename)?,
+                    name: RemoteName::from_server(name.filename)?,
                     attrs: name.attrs,
                 });
             }

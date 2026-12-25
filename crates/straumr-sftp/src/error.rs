@@ -691,6 +691,8 @@ pub enum PathFault {
     Nul,
     /// It does not name a file.
     MissingFileName,
+    /// The name is `.` or `..` or contains a slash.
+    InvalidComponent,
 }
 
 impl fmt::Display for PathFault {
@@ -698,6 +700,7 @@ impl fmt::Display for PathFault {
         f.write_str(match self {
             Self::Empty => "it is empty",
             Self::Nul => "it holds a NUL byte",
+            Self::InvalidComponent => "the name is . or .. or contains a slash",
             Self::MissingFileName => "it does not name a file",
         })
     }

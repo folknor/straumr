@@ -3,7 +3,7 @@
 mod common;
 
 use straumr_sftp::proto::StatusCode;
-use straumr_sftp::{Change, Extension, Limit, PathFault, PipeOp, RemotePath, Timeout};
+use straumr_sftp::{Change, Extension, Limit, PathFault, PipeOp, RemoteName, RemotePath, Timeout};
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
@@ -18,6 +18,27 @@ use straumr_sftp::{
     Attrs, DownloadCheckpoint, DownloadOptions, Error, Leftover, Length, Publication,
     SessionOptions, UploadCheckpoint, UploadOptions,
 };
+
+#[test]
+fn caller_supplied_remote_name() {
+    for (name, expected) in [
+        (&b""[..], PathFault::Empty),
+        (b"a\0b", PathFault::Nul),
+        (b".", PathFault::InvalidComponent),
+        (b"..", PathFault::InvalidComponent),
+        (b"a/b", PathFault::InvalidComponent),
+    ] {
+        assert!(
+            matches!(RemoteName::new(name), Err(Error::InvalidPath(reason)) if reason == expected)
+        );
+    }
+    let directory = RemotePath::new("/out").unwrap();
+    let name = RemoteName::new("report").unwrap();
+    assert_eq!(directory.join(&name).as_bytes(), b"/out/report");
+    let raw = RemoteName::new(b"a:\\b\xff").unwrap();
+    assert_eq!(directory.join(&raw).as_bytes(), b"/out/a:\\b\xff");
+    assert_eq!(raw.as_local(), None);
+}
 
 #[test]
 fn pipe_read_error_keeps_its_subject() {
