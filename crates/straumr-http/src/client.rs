@@ -144,7 +144,10 @@ pub struct Config {
     pub addresses: HashMap<String, SocketAddr>,
     /// Default: direct.
     pub connector: Arc<dyn Connector>,
-    /// Override address lookup for direct connections. Address pins take precedence.
+    /// Looks up every name that is dialled from here, whichever connector there is: that
+    /// of the origin on a direct connection, and that of a proxy. The name of an origin
+    /// behind a proxy goes to the proxy, unless that takes addresses only. Address pins
+    /// take precedence. See [`Resolver`].
     /// Default: system resolver.
     pub resolver: Option<Arc<dyn Resolver>>,
     /// Default: manual.
@@ -487,17 +490,21 @@ impl Client {
                 Route::Configured(addr) | Route::Loopback(addr) => addr,
             },
             protocol: cfg.protocol,
-            keepalive: cfg.tcp_keepalive,
+            options: DialOptions {
+                resolver: cfg.resolver.clone(),
+                dns: cfg.limits.dns.clone(),
+                attempt_delay: cfg.limits.attempt_delay,
+                keepalive: cfg.tcp_keepalive,
+            },
             driver: self.driver,
             requirement: RouteRequirement::Any,
         };
-        let (connector, resolver): (&dyn Connector, _) = match route {
-            Route::Loopback(_) => (&Tcp, None),
-            Route::Configured(_) => (cfg.connector.as_ref(), cfg.resolver.as_deref()),
+        let connector: &dyn Connector = match route {
+            Route::Loopback(_) => &Tcp,
+            Route::Configured(_) => cfg.connector.as_ref(),
         };
         call.stage = Some(ConnectStage::Connector);
-        let dial = async { connector.connect_until(target, resolver, &cfg.limits).await };
-        let transport = home.run(dial).await.map_err(Error::connector_failure);
+        let transport = home.run(target.connect(connector)).await;
         let stream = match transport {
             Ok(stream) => in_time(total, &deadline, Ok(stream))?,
             Err(e) => {
@@ -1097,7 +1104,7 @@ mod clock_tests {
         }
         struct Asked(Mutex<Vec<straumr_time::Deadline>>);
         impl Connector for Asked {
-            fn connect(&self, target: Target) -> Connect {
+            fn connect(&self, target: Target) -> Connect<'_> {
                 self.0.lock().unwrap().push(target.deadline.end());
                 Box::pin(async { Err(Error::new(ErrorKind::Connect)) })
             }

@@ -42,7 +42,7 @@ or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off;
 | `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). Set `ping_interval` to `None` or `Duration::MAX` to disable. |
 | `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. Set `idle_pool` to `None` to disable reuse. |
 | `tcp_keepalive` | `Some(60 s)` | OS TCP keepalive idle time (not on `Config::clock`). `None` or `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
-| `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent direct address attempt. |
+| `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. |
 
 While the body reader has buffered bytes to take, the idle limit does not
 end the exchange. The total limit still applies. On HTTP/2, bytes of an
@@ -92,6 +92,7 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | --- | --- | --- |
 | `Dialer::with_timeout` (`dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
 | `Dialer::with_tcp_keepalive` (`dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
+| `Dialer::with_attempt_delay` (`dial` feature) | 250 ms | As `limits.attempt_delay` of `straumr-http`. |
 | `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
 | `Keepalive::with_close_timeout` | 5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`) | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
@@ -111,7 +112,7 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 | `with_send_ahead` | 64 KiB | Tokio queued message allowance |
 | `with_close_search` | 1 MiB | Late Close search, charging at least 1 KiB per read |
 
-`Dialer` also accepts `with_address`, `with_clock`,
+`Dialer` also accepts `with_address`, `with_resolver`, `with_dns_pool`, `with_clock`,
 `with_entropy`, `with_connector` and `with_tls`.
 
 `Dialer::with_timeout` covers only the opening handshake; for raw blocking

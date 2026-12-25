@@ -259,7 +259,7 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
             origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
             address: None,
             protocol: Protocol::Http1,
-            keepalive: None,
+            options: straumr_http::DialOptions::default(),
             driver: Driver::Blocking,
             deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
             requirement: straumr_http::RouteRequirement::Any,
@@ -357,7 +357,7 @@ fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
                 origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
                 address: None,
                 protocol: Protocol::Http1,
-                keepalive: None,
+                options: straumr_http::DialOptions::default(),
                 driver: Driver::Blocking,
                 deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
                 requirement: straumr_http::RouteRequirement::Any,
@@ -936,6 +936,60 @@ fn nothing_held_back_is_sent_too_late() {
     let error = why(block_on(poll_once(&mut connect)).unwrap());
     assert!(matches!(error, Error::Timeout { .. }));
     assert_eq!(flushes.load(SeqCst), before);
+}
+
+/// What the client's resolver says of a proxy's name decides whether there is a next
+/// route, and whether this proxy is remembered as down.
+#[test]
+fn the_clients_resolver_says_whose_failure_a_lookup_is() {
+    type Answer = fn() -> Result<Vec<std::net::SocketAddr>, DialError>;
+    struct Says(Answer, Arc<Mutex<Vec<String>>>);
+    impl straumr_http::Resolver for Says {
+        fn resolve(&self, host: &str, _: u16) -> straumr_http::Resolve {
+            self.1.lock().unwrap().push(host.to_owned());
+            let answer = if host == "a.test" {
+                (self.0)()
+            } else {
+                Err(DialError::Local(io::ErrorKind::Other.into()))
+            };
+            Box::pin(async { answer })
+        }
+    }
+    let (both, first) = (&["a.test", "b.test"][..], &["a.test"][..]);
+    for (answer, asked, again) in [
+        (
+            (|| Err(DialError::Local(io::ErrorKind::Other.into()))) as Answer,
+            first,
+            first,
+        ),
+        (
+            || Err(DialError::NoRoute(io::ErrorKind::NetworkDown.into())),
+            both,
+            both,
+        ),
+        // The proxy is down, and so the other one comes first.
+        (|| Ok(Vec::new()), both, &["b.test"]),
+        (|| Err(DialError::Expired), both, &["b.test"]),
+        (
+            || Err(DialError::Silent(io::ErrorKind::TimedOut.into())),
+            both,
+            &["b.test"],
+        ),
+    ] {
+        let routes = ["http://a.test", "http://b.test"].map(|p| Proxy::parse(p).unwrap());
+        let routes = Resolver::routes(routes.map(Route::Proxy).into());
+        let log = Arc::default();
+        let c = BlockingClient::new(Config {
+            connector: Arc::new(HttpConnector::new(ProxyConnector::new(routes))),
+            resolver: Some(Arc::new(Says(answer, Arc::clone(&log)))),
+            ..Config::default()
+        });
+        for expected in [asked, again] {
+            let error = c.send(get("http://o.test/")).err().unwrap();
+            assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
+            assert_eq!(std::mem::take(&mut *log.lock().unwrap()), expected);
+        }
+    }
 }
 
 /// A network around that of the system, with real sockets.

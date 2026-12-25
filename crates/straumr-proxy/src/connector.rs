@@ -8,7 +8,7 @@ use crate::{
     forward::{Forward, Mode},
     host::bare,
     logins::{Logins, Permit},
-    network::{self, Dial, Lookup, Means, News, Term},
+    network::{Dial, Lookup, Means, News, Term},
     route::Way,
     socket::{DialError, Driver},
     tls::TlsStream,
@@ -25,7 +25,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use straumr_http::{Clock, Cutoff, Socks5Reply, SocksReply};
+use straumr_http::{Clock, Cutoff, DialOptions, Socks5Reply, SocksReply, socket::known_host};
 use straumr_time::TimedSocket;
 
 type Observer = dyn Fn(&Target, &ConnectError) + Send + Sync;
@@ -326,15 +326,18 @@ impl Attempt {
         target: DialTarget,
         (host, port): (&str, u16),
         needs_address: bool,
+        means: &Means,
     ) -> Result<Vec<SocketAddr>> {
         let step = DialStep::Lookup;
         self.start(ConnectStep::Dial(target, step))?;
-        let found = if network::is_known(host) {
-            network::known(host, port).await
+        let found = if let Some(list) = known_host(host, port) {
+            Ok(Found::Addresses(list))
         } else {
             let term = self.term();
             let end = self.plan.end.clone();
-            let ask = Lookup::new(target, (host, port), needs_address, end, term.report());
+            let options = means.options.clone();
+            let peer = (host, port);
+            let ask = Lookup::new(target, peer, needs_address, options, end, term.report());
             network.lookup(ask).await
         };
         let list = match found {
@@ -359,14 +362,14 @@ impl Attempt {
         network: &dyn Network,
         target: DialTarget,
         peer: (&str, u16),
-        means: Means,
+        means: &Means,
     ) -> Result<NetworkStream> {
-        let list = self.lookup(network, target, peer, false).await?;
+        let list = self.lookup(network, target, peer, false, means).await?;
         let step = DialStep::Connect;
         self.start(ConnectStep::Dial(target, step))?;
         let term = self.term();
         let end = self.plan.end.clone();
-        let ask = Dial::new(target, peer, list, means, end, term.report());
+        let ask = Dial::new(target, peer, list, means.clone(), end, term.report());
         let stream = network.connect(ask).await;
         drop(term);
         let stream = stream.map_err(self.undialled(target, step))?;
@@ -647,7 +650,10 @@ impl ProxyConnector {
         };
         let means = Means {
             driver,
-            keepalive: self.keepalive,
+            options: DialOptions {
+                keepalive: self.keepalive,
+                ..DialOptions::default()
+            },
             needs_socket,
         };
         let opened = self.open(target, None, means, plan);
@@ -728,7 +734,7 @@ impl ProxyConnector {
                 let error = if whole { &plan } else { &share }.timeout(ConnectStep::Routes);
                 return Err(ConnectError::new(error, None, Arc::new(earlier)));
             }
-            let failure = match self.attempt(route, &asked, means, share).await {
+            let failure = match self.attempt(route, &asked, &means, share).await {
                 Ok((inner, forward)) => {
                     let way = Way {
                         route: route.into(),
@@ -769,7 +775,7 @@ impl ProxyConnector {
         &self,
         route: &Route,
         target: &Target,
-        means: Means,
+        means: &Means,
         plan: Plan,
     ) -> std::result::Result<Reached, Failure> {
         let mode = plan.mode;
@@ -817,7 +823,7 @@ impl ProxyConnector {
         &self,
         proxy: &Proxy,
         target: &Target,
-        means: Means,
+        means: &Means,
         mode: Mode,
         seen: &mut AttemptProgress,
     ) -> Result<Reached> {
@@ -832,7 +838,7 @@ impl ProxyConnector {
             let v4 = proxy.scheme == crate::Scheme::Socks4;
             let peer = (&*bare(&target.host), target.port);
             let list = attempt
-                .lookup(self.network.as_ref(), DialTarget::Origin, peer, true)
+                .lookup(self.network.as_ref(), DialTarget::Origin, peer, true, means)
                 .await?;
             attempt.start(ConnectStep::Login)?;
             let list: Vec<_> = list
@@ -917,7 +923,7 @@ impl ProxyConnector {
         }
     }
     /// A stream to the proxy itself.
-    async fn reach(&self, proxy: &Proxy, means: Means, seen: &AttemptProgress) -> Result<Inner> {
+    async fn reach(&self, proxy: &Proxy, means: &Means, seen: &AttemptProgress) -> Result<Inner> {
         let host = bare(&proxy.host);
         let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
         // Built before the proxy is dialled, so a TLS setting that cannot be

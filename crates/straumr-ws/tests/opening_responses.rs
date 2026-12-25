@@ -777,7 +777,7 @@ async fn failed_opening_write_finds_a_reply_through_the_dialler() {
 
     struct Answered;
     impl Connector for Answered {
-        fn connect(&self, _: Target) -> Connect {
+        fn connect(&self, _: Target) -> Connect<'_> {
             Box::pin(async {
                 let (socket, _server) = answered_unheard();
                 let broken = Broken { socket, _server };
@@ -805,7 +805,7 @@ fn failed_opening_write_preserves_the_diallers_tls_peer() {
 
     struct Alert;
     impl Connector for Alert {
-        fn connect(&self, _: Target) -> Connect {
+        fn connect(&self, _: Target) -> Connect<'_> {
             Box::pin(async {
                 let alert = TlsError::AlertReceived(AlertDescription::CertificateRequired);
                 let stream = Ended {

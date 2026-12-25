@@ -237,7 +237,7 @@ struct Local {
 }
 
 impl straumr_ws::Connector for Local {
-    fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect {
+    fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect<'_> {
         assert!(target.origin.dial_host().eq_ignore_ascii_case(&self.host));
         let peer = Peer {
             request: Vec::new(),

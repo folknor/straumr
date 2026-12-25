@@ -3,15 +3,15 @@ use crate::{DialError, DialTarget, util::lock};
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     fmt, io,
-    net::{IpAddr, SocketAddr, TcpStream},
+    net::{SocketAddr, TcpStream},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
 use straumr_http::{
-    Cutoff, Driver,
-    socket::{Socket, Wait, Waits, dial, resolve},
+    Cutoff, DialOptions, Driver,
+    socket::{Socket, Wait, Waits},
 };
 
 /// What [`Network::lookup`] returns.
@@ -122,6 +122,7 @@ macro_rules! peer {
 #[derive(Clone)]
 pub struct Lookup {
     peer: Peer,
+    options: DialOptions,
     needs_address: bool,
 }
 impl Lookup {
@@ -129,6 +130,7 @@ impl Lookup {
         target: DialTarget,
         (host, port): (&str, u16),
         needs_address: bool,
+        options: DialOptions,
         end: Cutoff,
         report: Report,
     ) -> Self {
@@ -140,10 +142,16 @@ impl Lookup {
                 end,
                 report,
             },
+            options,
             needs_address,
         }
     }
     peer!();
+    /// What the client has set for lookups, such as a resolver of its own. [`SystemNetwork`]
+    /// goes by it. Another network that does not pass the request on has to do so itself.
+    pub fn options(&self) -> &DialOptions {
+        &self.options
+    }
     /// The address itself is asked for, to be sent to a SOCKS proxy that takes no names.
     /// Otherwise it is only for [`Network::connect`].
     pub fn needs_address(&self) -> bool {
@@ -200,10 +208,10 @@ impl Dial {
     pub fn driver(&self) -> Driver {
         self.means.driver
     }
-    /// The TCP keepalive that is asked for, with the meaning of
-    /// [`Config::tcp_keepalive`](straumr_http::Config::tcp_keepalive).
-    pub fn keepalive(&self) -> Option<Duration> {
-        self.means.keepalive
+    /// What the client has set for connections: the TCP keepalive, and the time between
+    /// two addresses.
+    pub fn options(&self) -> &DialOptions {
+        &self.means.options
     }
     /// Only a stream of [`SystemNetwork`] will do, since blocking code gets its socket.
     /// Any other fails with
@@ -242,10 +250,10 @@ impl Peer {
 }
 
 /// What kind of connection the caller can use.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Means {
     pub driver: Driver,
-    pub keepalive: Option<Duration>,
+    pub options: DialOptions,
     pub needs_socket: bool,
 }
 
@@ -324,19 +332,6 @@ impl Drop for Term {
     }
 }
 
-/// Whether a host is known without a lookup.
-pub(crate) fn is_known(host: &str) -> bool {
-    host.parse::<IpAddr>().is_ok()
-        || straumr_http_core::grammar::Host::Name(host)
-            .loopback()
-            .is_some()
-}
-/// The addresses of a host that [is known](is_known).
-pub(crate) async fn known(host: &str, port: u16) -> Result<Found, DialError> {
-    let list = resolve(host, port, &Waits::default()).await?;
-    Ok(Found::Addresses(list))
-}
-
 /// The resolver and the TCP sockets of this host. Another [`Network`] can pass a request
 /// on to it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -346,7 +341,8 @@ impl Network for SystemNetwork {
         let term = ask.peer.report.part();
         Box::pin(async move {
             let waits = term.waits(ask.cutoff());
-            let list = resolve(ask.host(), ask.port(), &waits).await?;
+            let lookup = ask.options.resolve(ask.host(), ask.port(), &waits);
+            let list = lookup.await?;
             Ok(Found::Addresses(list))
         })
     }
@@ -358,10 +354,11 @@ impl Network for SystemNetwork {
                 return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
             }
             let Means {
-                driver, keepalive, ..
+                driver, options, ..
             } = ask.means;
             let waits = term.waits(&ask.peer.end);
-            let socket = dial(ask.addresses, driver, keepalive, &ask.peer.end, &waits).await?;
+            let dial = options.dial(ask.addresses, driver, &ask.peer.end, &waits);
+            let socket = dial.await?;
             Ok(NetworkStream(Kind::Socket(socket)))
         })
     }

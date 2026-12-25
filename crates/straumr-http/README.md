@@ -123,7 +123,12 @@ on invalid settings.
 - **Resumable transfers**: The `resume` module provides `download`,
   `download_sized`, `upload`, `probe`, `acknowledged`, and `next_expected` for
   range-based downloads and Drive/Graph-style resumable uploads.
+- **Lookups and dials**: `Config::resolver`, `ClientLimits::dns`,
+  `ClientLimits::attempt_delay` and `Config::tcp_keepalive` reach every connector
+  as `Target::options`. The built-in ones and `straumr-proxy`'s go by them.
 - **Custom connectors**: Implement `Connector` to supply a custom `Transport`.
+  The client ends it at the connect timeout. One that wraps another passes the
+  target on, and with it the options and the deadline.
   Its `route` is a `TransportRoute`: `Origin` with the negotiated `Protocol` for a
   stream that reaches the origin, or `Forward` with a `ForwardProxy` (and its
   `ForwardExchange`) for a proxy that takes requests in absolute form.

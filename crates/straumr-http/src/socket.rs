@@ -2,12 +2,14 @@
 use crate::Cutoff;
 use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
 mod connect;
+mod options;
 #[cfg(feature = "blocking")]
 mod reactor;
 pub(crate) mod tuning;
 pub use connect::{DialError, Wait, Waits};
 #[cfg(all(unix, feature = "high-level-client"))]
 pub(crate) use connect::{connect_unix, unix_address};
+pub use options::{DialOptions, Resolve, Resolver, known_host};
 #[cfg(feature = "blocking")]
 pub use reactor::AsyncIoStream;
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE, DnsPool};
@@ -15,7 +17,7 @@ pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEE
 use std::{
     future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -93,66 +95,39 @@ impl Socket {
     }
 }
 
-/// `localhost` and every name below it are loopback without asking DNS
-/// (RFC 6761 section 6.3), so a resolver or a network cannot point them
-/// elsewhere. Version 4 first: a local server bound only to 127.0.0.1 is
-/// the common case.
-pub async fn resolve(host: &str, port: u16, waits: &Waits) -> Result<Vec<SocketAddr>, DialError> {
-    DnsPool::default().resolve(host, port, waits).await
-}
-
 impl DnsPool {
-    /// `waits` hears nothing for a name that needs no lookup.
-    pub async fn resolve(
+    /// Asks the system, and returns what it says, also if that is nothing.
+    async fn lookup(
         &self,
         host: &str,
         port: u16,
         waits: &Waits,
     ) -> Result<Vec<SocketAddr>, DialError> {
-        let list = match host.parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_)
-                if straumr_http_core::grammar::Host::Name(host)
-                    .loopback()
-                    .is_some() =>
-            {
-                vec![
-                    SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
-                    SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
-                ]
-            }
-            Err(_) => {
-                // The OS resolver is synchronous. Keep the permit in the work
-                // item so cancelling its waiter cannot admit another lookup
-                // until the OS call has actually returned.
-                // The network is waited on only once a worker makes that
-                // call: until then the work is queued on this side.
-                waits.on(Wait::Local);
-                let permit = match self.0.try_acquire_arc() {
-                    Some(permit) => permit,
-                    None => {
-                        straumr_diagnostics::report!(straumr_diagnostics::Event::HttpLookupQueued);
-                        self.0.acquire_arc().await
-                    }
-                };
-                let (host, waits) = (host.to_owned(), waits.clone());
-                crate::offload::run(move || {
-                    use std::net::ToSocketAddrs;
-                    let _permit = permit;
-                    waits.on(Wait::Resolver);
-                    Ok((host.as_str(), port)
-                        .to_socket_addrs()
-                        .map(Iterator::collect))
-                })
-                .await
-                .map_err(DialError::Local)?
-                .map_err(DialError::lookup)?
+        // The OS resolver is synchronous. Keep the permit in the work
+        // item so cancelling its waiter cannot admit another lookup
+        // until the OS call has actually returned.
+        // The network is waited on only once a worker makes that
+        // call: until then the work is queued on this side.
+        waits.on(Wait::Local);
+        let permit = match self.0.try_acquire_arc() {
+            Some(permit) => permit,
+            None => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpLookupQueued);
+                self.0.acquire_arc().await
             }
         };
-        if list.is_empty() {
-            return Err(DialError::Unreachable(io::ErrorKind::NotFound.into()));
-        }
-        Ok(list)
+        let (host, waits) = (host.to_owned(), waits.clone());
+        crate::offload::run(move || {
+            use std::net::ToSocketAddrs;
+            let _permit = permit;
+            waits.on(Wait::Resolver);
+            Ok((host.as_str(), port)
+                .to_socket_addrs()
+                .map(Iterator::collect))
+        })
+        .await
+        .map_err(DialError::Local)?
+        .map_err(DialError::lookup)
     }
 }
 /// Alternate the address families, starting with that of the first.
@@ -170,44 +145,6 @@ fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
         out.extend(pair.1);
     }
 }
-/// The first address to accept wins. Another attempt joins whenever one fails
-/// or 250 ms pass, as in RFC 8305. If none does, a [`DialError::Local`] among
-/// the failures is the result, then a [`DialError::Expired`], then a
-/// [`DialError::Silent`], then a [`DialError::Unreachable`], and finally
-/// [`DialError::NoRoute`]. Neither the order
-/// of the addresses nor that of their failures changes which of these it is.
-///
-/// Past `cutoff` no further address is tried. It does not end the tries under
-/// way: the caller waits for it.
-///
-/// `waits` hears `Peer` at the first address and at the last one, and `Local`
-/// for good at the first local failure: from then on a deadline cuts short a
-/// dial that this side had already spoiled.
-pub async fn dial(
-    list: Vec<SocketAddr>,
-    reactor: Driver,
-    keepalive: Option<Duration>,
-    cutoff: &Cutoff,
-    waits: &Waits,
-) -> Result<Socket, DialError> {
-    let delay = DEFAULT_ATTEMPT_DELAY;
-    dial_with_delay(list, reactor, keepalive, delay, cutoff, waits).await
-}
-
-pub(crate) async fn dial_with_delay(
-    list: Vec<SocketAddr>,
-    reactor: Driver,
-    keepalive: Option<Duration>,
-    delay: Duration,
-    cutoff: &Cutoff,
-    waits: &Waits,
-) -> Result<Socket, DialError> {
-    let connect = |addr| -> Attempt<Socket> {
-        Box::pin(connect::connect(addr, reactor, keepalive, cutoff.clone()))
-    };
-    race(list, delay, cutoff, waits, connect).await
-}
-
 type Attempt<T> = Pin<Box<dyn Future<Output = Result<T, DialError>> + Send>>;
 
 async fn race<T>(
@@ -320,7 +257,9 @@ mod tests {
         futures_lite::future::block_on(async {
             let start = Instant::now();
             let waits = Waits::default();
-            let s = dial(vec![dead, live], Driver::Blocking, None, &long(), &waits)
+            let options = DialOptions::default();
+            let s = options
+                .dial(vec![dead, live], Driver::Blocking, &long(), &waits)
                 .await
                 .unwrap();
             assert_eq!(s.into_std().unwrap().peer_addr().unwrap(), live);
@@ -329,7 +268,8 @@ mod tests {
                 (vec![dead], io::ErrorKind::ConnectionRefused),
                 (vec![], io::ErrorKind::NotFound),
             ] {
-                let error = dial(list, Driver::Blocking, None, &long(), &waits)
+                let error = options
+                    .dial(list, Driver::Blocking, &long(), &waits)
                     .await
                     .unwrap_err();
                 assert!(
@@ -603,10 +543,21 @@ mod tests {
 
     #[test]
     fn localhost_names_never_reach_dns() {
+        struct Elsewhere;
+        impl Resolver for Elsewhere {
+            fn resolve(&self, host: &str, _: u16) -> Resolve {
+                panic!("asked about {host}")
+            }
+        }
+        let options = DialOptions {
+            resolver: Some(Arc::new(Elsewhere)),
+            ..DialOptions::default()
+        };
         let loopback: Vec<SocketAddr> =
             vec!["127.0.0.1:8".parse().unwrap(), "[::1]:8".parse().unwrap()];
         for name in ["localhost", "LocalHost.", "app.localhost", "a.b.localhost."] {
-            let got = futures_lite::future::block_on(resolve(name, 8, &Waits::default())).unwrap();
+            let got = futures_lite::future::block_on(options.resolve(name, 8, &Waits::default()))
+                .unwrap();
             assert_eq!(got, loopback, "{name}");
         }
         for name in ["localhost.example", "notlocalhost", "localhostx"] {
@@ -643,14 +594,18 @@ mod tests {
         use futures_lite::future::{block_on, poll_once};
         let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
         let clone = pool.clone();
+        let options = DialOptions {
+            dns: clone,
+            ..DialOptions::default()
+        };
         let _guard = pool.0.try_acquire().unwrap();
         // Waiting for a place in the queue is a wait on this side.
         let heard = std::sync::Arc::new(std::sync::Mutex::new(None));
         let log = std::sync::Arc::clone(&heard);
         let waits = Waits::new(move |w| *log.lock().unwrap() = Some(w));
-        assert!(block_on(poll_once(clone.resolve("example.invalid", 80, &waits))).is_none());
+        assert!(block_on(poll_once(options.resolve("example.invalid", 80, &waits))).is_none());
         assert_eq!(*heard.lock().unwrap(), Some(Wait::Local));
-        let local = block_on(clone.resolve("localhost", 80, &waits)).unwrap();
+        let local = block_on(options.resolve("localhost", 80, &waits)).unwrap();
         assert_eq!(local.len(), 2);
     }
 }

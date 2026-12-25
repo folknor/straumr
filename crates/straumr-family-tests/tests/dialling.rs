@@ -1,0 +1,264 @@
+//! What a client or a WebSocket dialer is told of names and addresses holds whichever
+//! connector it has: the resolver, the pool that lookups wait for, and the time between two addresses.
+use std::{
+    io::{Read, Write},
+    net::SocketAddr,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+use straumr_http::{
+    BlockingClient, Clock, Config, ConnectStage, Connector, Direct, ErrorKind, Request, Resolve,
+    Sleep, SystemClock, TlsPolicy,
+    socket::{DialOptions, DnsPool, Wait, Waits},
+};
+use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
+use straumr_ws as ws;
+
+#[expect(dead_code, reason = "the tunnel is for the other tests")]
+mod common;
+use common::{LIMIT, Served, serve};
+
+/// Longer than any other time there is here.
+const DELAY: Duration = Duration::from_secs(3 * 3600);
+
+/// Knows every name, and keeps those it was asked for. Everybody is at two addresses, or
+/// there would be no time between them.
+#[derive(Default)]
+struct Known(Mutex<Vec<String>>);
+impl straumr_http::Resolver for Known {
+    fn resolve(&self, host: &str, port: u16) -> Resolve {
+        self.0.lock().unwrap().push(host.to_owned());
+        let list = vec![SocketAddr::from(([127, 0, 0, 1], port)); 2];
+        Box::pin(async move { Ok(list) })
+    }
+}
+
+/// Keeps how far ahead the timers are.
+#[derive(Default)]
+struct Timers(Mutex<Vec<Duration>>);
+impl Clock for Timers {
+    fn now(&self) -> Instant {
+        SystemClock.now()
+    }
+    fn sleep_until(&self, at: Instant) -> Sleep {
+        let ahead = at.saturating_duration_since(self.now());
+        self.0.lock().unwrap().push(ahead);
+        SystemClock.sleep_until(at)
+    }
+}
+
+/// A connector, whose names it looks up, and what the peer at the first of them hears
+/// first, from a request and from a WebSocket, which is always tunnelled.
+struct Way {
+    name: &'static str,
+    connector: Arc<dyn Connector>,
+    looked_up: &'static [&'static str],
+    request: String,
+    websocket: String,
+}
+
+/// The peer is the origin, or the proxy in front of it.
+fn ways(peer: SocketAddr) -> Vec<Way> {
+    let port = peer.port();
+    let through = |route| HttpConnector::new(ProxyConnector::new(Resolver::routes(vec![route])));
+    let proxy = |scheme| {
+        let url = format!("{scheme}://proxy.test:{port}");
+        through(Route::Proxy(Proxy::parse(&url).unwrap()))
+    };
+    let get = || "GET / HTTP/1.1".to_owned();
+    // The proxy hears the name of the origin, which nobody has looked up here.
+    let tunnel = || format!("CONNECT origin.test:{port} HTTP/1.1");
+    vec![
+        Way {
+            name: "direct",
+            connector: Arc::new(Direct(TlsPolicy::default())),
+            looked_up: &["origin.test"],
+            request: get(),
+            websocket: get(),
+        },
+        Way {
+            name: "no proxy",
+            connector: Arc::new(through(Route::Direct)),
+            looked_up: &["origin.test"],
+            request: get(),
+            websocket: get(),
+        },
+        Way {
+            name: "tunnel",
+            connector: Arc::new(proxy("http")),
+            looked_up: &["proxy.test"],
+            request: tunnel(),
+            websocket: tunnel(),
+        },
+        Way {
+            name: "forwarded",
+            connector: Arc::new(proxy("http").forward_http()),
+            looked_up: &["proxy.test"],
+            request: format!("GET http://origin.test:{port}/ HTTP/1.1"),
+            websocket: tunnel(),
+        },
+        Way {
+            // This one takes addresses only, so the origin is looked up here too.
+            name: "socks5",
+            connector: Arc::new(proxy("socks5")),
+            looked_up: &["origin.test", "proxy.test"],
+            request: SOCKS.to_owned(),
+            websocket: SOCKS.to_owned(),
+        },
+    ]
+}
+
+/// To whom the SOCKS proxy is asked to connect.
+const SOCKS: &str = "127.0.0.1 by SOCKS";
+/// Greeting and request, and the answers to both.
+fn socks(stream: &mut (impl Read + Write)) -> std::io::Result<()> {
+    let (mut greeting, mut request) = ([0; 2], [0; 10]);
+    stream.read_exact(&mut greeting)?;
+    stream.read_exact(&mut vec![0; greeting[1].into()])?;
+    stream.write_all(&[5, 0])?;
+    stream.read_exact(&mut request)?;
+    assert_eq!(request[..8], [5, 1, 0, 1, 127, 0, 0, 1]);
+    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+}
+
+fn head(stream: &mut impl Read) -> String {
+    let (mut head, mut byte) = (Vec::new(), [0]);
+    while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+/// An origin and a proxy in one, that keeps the first line of each connection.
+fn peer(count: usize) -> (SocketAddr, Arc<Mutex<Vec<String>>>, Served) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&lines);
+    let (address, task) = serve(count, move |mut socket| {
+        let mut first = [0];
+        socket.peek(&mut first)?;
+        let is_socks = first == [5];
+        if is_socks {
+            socks(&mut socket)?;
+        }
+        let mut asked = head(&mut socket);
+        let line = asked.lines().next().unwrap_or_default();
+        let line = if is_socks { SOCKS } else { line };
+        log.lock().unwrap().push(line.to_owned());
+        if asked.starts_with("CONNECT ") {
+            socket.write_all(b"HTTP/1.1 200 Open\r\n\r\n")?;
+            asked = head(&mut socket);
+        }
+        assert!(asked.starts_with("GET "), "{asked}");
+        // No answer that a WebSocket wants, but it is there to say so.
+        socket.write_all(b"HTTP/1.1 204 Empty\r\nConnection: close\r\n\r\n")
+    });
+    (address, lines, task)
+}
+
+#[test]
+fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
+    let (address, lines, task) = peer(10);
+    for way in ways(address) {
+        for websocket in [false, true] {
+            let (known, timers) = (Arc::<Known>::default(), Arc::<Timers>::default());
+            let connector = Arc::clone(&way.connector);
+            let first_line = if websocket {
+                let dialer = ws::Dialer::new()
+                    .with_connector(connector)
+                    .with_resolver(Arc::<Known>::clone(&known))
+                    .with_attempt_delay(DELAY)
+                    .with_clock(Arc::<Timers>::clone(&timers))
+                    .with_timeout(LIMIT);
+                let url = format!("ws://origin.test:{}/", address.port());
+                let request = ws::ClientHandshake::template();
+                let refused = ws::blocking::dial(&url, &request, &dialer).unwrap_err();
+                let refused = match refused {
+                    ws::DialError::Refused(refused) => refused,
+                    other => panic!("{}: {other:?}", way.name),
+                };
+                assert_eq!(refused.status(), 204, "{}", way.name);
+                &way.websocket
+            } else {
+                let mut config = Config {
+                    connector,
+                    resolver: Some(Arc::<Known>::clone(&known)),
+                    clock: Some(Arc::<Timers>::clone(&timers)),
+                    total_timeout: LIMIT,
+                    idle_pool: None,
+                    ..Config::default()
+                };
+                config.limits.attempt_delay = DELAY;
+                let url = format!("http://origin.test:{}/", address.port());
+                let sent = BlockingClient::new(config).send(Request::get(&url).unwrap());
+                assert_eq!(sent.unwrap().status, 204, "{}", way.name);
+                &way.request
+            };
+            assert_eq!(*known.0.lock().unwrap(), way.looked_up, "{}", way.name);
+            assert_eq!(lines.lock().unwrap().pop().as_ref(), Some(first_line));
+            let timers = timers.0.lock().unwrap();
+            assert!(
+                timers.iter().any(|ahead| *ahead > DELAY / 2),
+                "{}: {timers:?}",
+                way.name
+            );
+        }
+    }
+    task.join().unwrap().unwrap();
+}
+
+/// The one place of the pool is taken, so no lookup can begin.
+#[test]
+fn every_connector_waits_for_the_clients_pool() {
+    let pool = DnsPool::new(NonZeroUsize::MIN);
+    let (taken, is_taken) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let own = DialOptions {
+        dns: pool.clone(),
+        ..DialOptions::default()
+    };
+    let holder = thread::spawn(move || {
+        let waits = Waits::new(move |wait| {
+            // Said by the thread that is about to ask the system, which has the place.
+            if wait == Wait::Resolver {
+                taken.send(()).unwrap();
+                let _closed = released.lock().unwrap().recv();
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        drop(runtime.block_on(own.resolve("a.invalid", 1, &waits)));
+    });
+    is_taken.recv_timeout(LIMIT).unwrap();
+    let short = Duration::from_millis(300);
+    for way in ways(([127, 0, 0, 1], 9).into()) {
+        let dialer = ws::Dialer::new()
+            .with_connector(Arc::clone(&way.connector))
+            .with_dns_pool(pool.clone())
+            .with_timeout(short);
+        let request = ws::ClientHandshake::template();
+        let error = ws::blocking::dial("ws://a.invalid/", &request, &dialer).unwrap_err();
+        let stage = ws::Stage::Resolve;
+        assert!(
+            matches!(&error, ws::DialError::Timeout { stage: s, .. } if *s == stage),
+            "{}: {error:?}",
+            way.name
+        );
+        let mut config = Config {
+            connector: way.connector,
+            connect_timeout: short,
+            total_timeout: LIMIT,
+            ..Config::default()
+        };
+        config.limits.dns = pool.clone();
+        let sent = BlockingClient::new(config).send(Request::get("http://a.invalid/").unwrap());
+        let error = sent.err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::ConnectTimeout, "{}", way.name);
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
+    }
+    drop(release);
+    holder.join().unwrap();
+}

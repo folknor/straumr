@@ -423,7 +423,7 @@ fn tokio_socket_belongs_to_the_runtime_of_its_connection() {
 }
 struct Never(AtomicUsize);
 impl Connector for Never {
-    fn connect(&self, _: Target) -> Connect {
+    fn connect(&self, _: Target) -> Connect<'_> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(std::future::pending())
     }
@@ -531,16 +531,8 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
         own: bool,
     }
     impl Connector for Slow {
-        fn connect(&self, _: Target) -> Connect {
-            unreachable!("the client brings a deadline")
-        }
         /// It does not say where it was.
-        fn connect_until<'a>(
-            &'a self,
-            _: Target,
-            _: Option<&'a dyn Resolver>,
-            _: &'a ClientLimits,
-        ) -> ConnectUntil<'a> {
+        fn connect(&self, _: Target) -> Connect<'_> {
             self.dials.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 assert!(self.fail.recv().await.is_err());
@@ -611,7 +603,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
         fail: async_channel::Receiver<()>,
     }
     impl Connector for Refused {
-        fn connect(&self, _: Target) -> Connect {
+        fn connect(&self, _: Target) -> Connect<'_> {
             self.dials.fetch_add(1, Ordering::SeqCst);
             let (clock, fail) = (Arc::clone(&self.clock), self.fail.clone());
             Box::pin(async move {
@@ -733,7 +725,7 @@ impl Connector for Asked {
         self.clock.advance(*self.hold.lock().unwrap());
         false
     }
-    fn connect(&self, target: Target) -> Connect {
+    fn connect(&self, target: Target) -> Connect<'_> {
         self.dials.fetch_add(1, Ordering::SeqCst);
         Tcp.connect(target)
     }
@@ -1714,7 +1706,7 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
         Arc<AtomicUsize>,
     );
     impl Connector for Dial {
-        fn connect(&self, _: Target) -> Connect {
+        fn connect(&self, _: Target) -> Connect<'_> {
             let before = self.2.fetch_add(1, Ordering::SeqCst);
             assert_eq!(before, 0, "two sockets with one connection allowed");
             let io = Closing {
@@ -2141,7 +2133,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         }
     }
     impl Connector for Foreign {
-        fn connect(&self, target: Target) -> Connect {
+        fn connect(&self, target: Target) -> Connect<'_> {
             let (error, at) = (self.0.clone(), self.1);
             Box::pin(async move {
                 if at == At::Connector {
@@ -2251,7 +2243,7 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
     }
     struct Shared(Arc<Gate>);
     impl Connector for Shared {
-        fn connect(&self, target: Target) -> Connect {
+        fn connect(&self, target: Target) -> Connect<'_> {
             let gate = Arc::clone(&self.0);
             Box::pin(async move {
                 if target.origin.url().host_str() != Some("other.invalid") {
@@ -2312,7 +2304,7 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
 fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
     struct Route(Error);
     impl Connector for Route {
-        fn connect(&self, target: Target) -> Connect {
+        fn connect(&self, target: Target) -> Connect<'_> {
             let error = self.0.clone();
             Box::pin(async move {
                 if target.origin.url().host_str() == Some("other.invalid") {
@@ -2448,7 +2440,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         }
     }
     impl Connector for Fail {
-        fn connect(&self, target: Target) -> Connect {
+        fn connect(&self, target: Target) -> Connect<'_> {
             if target.origin.url().host_str() != Some("other.invalid") {
                 return Tcp.connect(target);
             }
@@ -2649,7 +2641,7 @@ fn driver_wire_limit_and_no_content_framing() {
 fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
     struct Slow(Arc<Manual>);
     impl Connector for Slow {
-        fn connect(&self, target: Target) -> Connect {
+        fn connect(&self, target: Target) -> Connect<'_> {
             assert!(target.deadline.left() <= T);
             let clock = Arc::clone(&self.0);
             Box::pin(async move {
@@ -2817,7 +2809,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
         }
     }
     impl Connector for Route {
-        fn connect(&self, target: Target) -> Connect {
+        fn connect(&self, target: Target) -> Connect<'_> {
             let login = Route(std::sync::Arc::<_>::clone(&self.0));
             Box::pin(async move {
                 let mut stream = Tcp.connect(target).await?;

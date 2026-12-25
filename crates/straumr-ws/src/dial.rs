@@ -14,8 +14,9 @@ use std::{
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
-    ClientLimits, ConnectStage, Connector, Direct, Driver, Duplex, Error as HttpError, ErrorKind,
-    InvalidRequest, LocalKind, Protocol, Target, TlsPeer, TlsPolicy, TransportRoute,
+    ConnectStage, Connector, DialOptions, Direct, Driver, Duplex, Error as HttpError, ErrorKind,
+    InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TlsPolicy, TransportRoute,
+    socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
 use straumr_time::{Clock, Cutoff, poll_stream};
@@ -60,7 +61,7 @@ pub struct Dialer {
     clock: Option<Arc<dyn Clock>>,
     entropy: Option<Arc<Entropy>>,
     timeout: Duration,
-    keepalive: Option<Duration>,
+    options: DialOptions,
     address: Option<SocketAddr>,
 }
 
@@ -68,7 +69,7 @@ impl fmt::Debug for Dialer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dialer")
             .field("timeout", &self.timeout)
-            .field("tcp_keepalive", &self.keepalive)
+            .field("tcp_keepalive", &self.options.keepalive)
             .field("address", &self.address)
             .finish_non_exhaustive()
     }
@@ -96,7 +97,7 @@ impl Dialer {
             clock: None,
             entropy: None,
             timeout: Self::DEFAULT_TIMEOUT,
-            keepalive: Some(straumr_http::socket::DEFAULT_TCP_KEEPALIVE),
+            options: DialOptions::default(),
             address: None,
         }
     }
@@ -211,7 +212,73 @@ impl Dialer {
     /// ```
     #[must_use]
     pub fn with_tcp_keepalive(mut self, idle: Option<Duration>) -> Self {
-        self.keepalive = idle;
+        self.options.keepalive = idle;
+        self
+    }
+
+    /// Looks names up in place of the system: that of the server on a direct
+    /// connection, and that of a proxy. The name of a server behind a proxy goes
+    /// to the proxy, unless that takes addresses only. A connector of the
+    /// application's own gets the resolver with the target, as it does the two
+    /// settings below.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{net::SocketAddr, sync::Arc};
+    /// use straumr_http::{Resolve, Resolver};
+    ///
+    /// struct Fixed(SocketAddr);
+    /// impl Resolver for Fixed {
+    ///     fn resolve(&self, _host: &str, port: u16) -> Resolve {
+    ///         let address = SocketAddr::new(self.0.ip(), port);
+    ///         Box::pin(async move { Ok(vec![address]) })
+    ///     }
+    /// }
+    ///
+    /// let known = Fixed(([192, 0, 2, 1], 0).into());
+    /// let dialer = straumr_ws::Dialer::new().with_resolver(Arc::new(known));
+    /// # let _ = dialer;
+    /// ```
+    #[must_use]
+    pub fn with_resolver(mut self, resolver: Arc<dyn Resolver>) -> Self {
+        self.options.resolver = Some(resolver);
+        self
+    }
+
+    /// Whose permits a lookup by the system takes. By default they are the 16
+    /// that everything here shares.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::num::NonZeroUsize;
+    /// use straumr_http::socket::DnsPool;
+    ///
+    /// let own = DnsPool::new(NonZeroUsize::MIN);
+    /// let dialer = straumr_ws::Dialer::new().with_dns_pool(own);
+    /// # let _ = dialer;
+    /// ```
+    #[must_use]
+    pub fn with_dns_pool(mut self, pool: DnsPool) -> Self {
+        self.options.dns = pool;
+        self
+    }
+
+    /// Time between the starts of two attempts at different addresses, 250 ms
+    /// by default. [`Duration::MAX`] waits for one to fail before the next.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// let dialer = straumr_ws::Dialer::new().with_attempt_delay(Duration::from_millis(100));
+    /// # let _ = dialer;
+    /// ```
+    #[must_use]
+    pub fn with_attempt_delay(mut self, delay: Duration) -> Self {
+        self.options.attempt_delay = delay;
         self
     }
 
@@ -258,7 +325,7 @@ impl Dialer {
             .ok_or(DialError::Url(crate::UrlError::Connector))?,
             address: self.address,
             protocol: Protocol::Http1,
-            keepalive: self.keepalive,
+            options: self.options.clone(),
             driver,
             deadline,
             requirement: straumr_http::RouteRequirement::Tunnel,
@@ -282,10 +349,7 @@ impl Dialer {
         let deadline = target.deadline.clone();
         #[cfg(feature = "tokio")]
         let driver = target.driver;
-        let transport = self
-            .connector
-            .connect_until(target, None, &ClientLimits::default())
-            .await?;
+        let transport = target.connect(self.connector.as_ref()).await?;
         if !matches!(transport.route, TransportRoute::Origin(Protocol::Http1)) {
             return Err(DialError::Connector(HttpError::with_source(
                 ErrorKind::Invalid,

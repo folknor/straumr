@@ -9,7 +9,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 use straumr_http::{
     Cutoff,
-    socket::{Driver, Waits, dial},
+    socket::{DialOptions, Driver, Waits},
 };
 
 /// No default of ours or of a system.
@@ -65,7 +65,12 @@ async fn check(driver: Driver) {
         (Some(IDLE), Some(IDLE)),
         (Some(longest + IDLE), Some(longest)),
     ] {
-        let socket = dial(vec![to], driver, keepalive, &cutoff, &Waits::default())
+        let options = DialOptions {
+            keepalive,
+            ..DialOptions::default()
+        };
+        let socket = options
+            .dial(vec![to], driver, &cutoff, &Waits::default())
             .await
             .unwrap()
             .into_std()

@@ -1,0 +1,151 @@
+//! What a caller has said about lookups and dials, in one piece, so that none of it is
+//! lost on the way to the socket.
+use super::{DEFAULT_ATTEMPT_DELAY, DEFAULT_TCP_KEEPALIVE, DialError, DnsPool, Driver, Socket};
+use super::{Wait, Waits};
+use crate::Cutoff;
+use std::{
+    fmt, io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+
+/// What [`Resolver::resolve`] returns.
+pub type Resolve = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DialError>> + Send>>;
+
+/// A name lookup in place of the system's. It is asked for the name of whatever is
+/// dialled from here: the origin of a direct connection, a proxy, and the origin behind a
+/// SOCKS proxy that takes addresses only. It is not asked about a [known host](known_host).
+///
+/// [`DialError::lookup`] makes the error of an I/O error. An empty list is a name that did
+/// not resolve. A resolver does not know the deadline of the request, so
+/// [`Expired`](DialError::Expired) can only mean a limit of its own, and is taken for
+/// [`Silent`](DialError::Silent).
+///
+/// Which error it is decides whether a proxy connector goes on to its next route, and
+/// whether a proxy whose name was asked for counts as down. [`Local`](DialError::Local) does
+/// neither. It is for a failure on this side, such as a queue that is full, and for a name
+/// that nobody may connect to. `Silent` is for a question that got no answer.
+pub trait Resolver: Send + Sync {
+    fn resolve(&self, host: &str, port: u16) -> Resolve;
+}
+
+/// The addresses of a host that no lookup is needed for: an address without brackets,
+/// `localhost` and every name below it.
+///
+/// Those names are loopback without asking DNS (RFC 6761 section 6.3), so a resolver or a
+/// network cannot point them elsewhere. Version 4 first: a local server bound only to
+/// 127.0.0.1 is the common case.
+pub fn known_host(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(vec![SocketAddr::new(ip, port)]);
+    }
+    let name = straumr_http_core::grammar::Host::Name(host);
+    name.loopback().map(|_| {
+        vec![
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
+        ]
+    })
+}
+
+/// How names are looked up and sockets are opened. A connector is given these with its
+/// target and passes them on to whatever it dials.
+#[derive(Clone)]
+pub struct DialOptions {
+    /// Asked in place of the system.
+    /// Default: none.
+    pub resolver: Option<Arc<dyn Resolver>>,
+    /// Whose permits a lookup by the system takes.
+    /// Default: the 16 that are shared.
+    pub dns: DnsPool,
+    /// Time between the starts of two attempts at different addresses.
+    /// [`Duration::MAX`] waits for one to fail before the next.
+    /// Default: 250 ms.
+    pub attempt_delay: Duration,
+    /// Idle time before TCP probes the peer. `None` and [`Duration::MAX`] leave it to the
+    /// system. Any other time is rounded up to a positive whole second on Unix or
+    /// millisecond on Windows, and down to 32767 seconds.
+    /// Default: 60 s.
+    pub keepalive: Option<Duration>,
+}
+impl Default for DialOptions {
+    fn default() -> Self {
+        Self {
+            resolver: None,
+            dns: DnsPool::default(),
+            attempt_delay: DEFAULT_ATTEMPT_DELAY,
+            keepalive: Some(DEFAULT_TCP_KEEPALIVE),
+        }
+    }
+}
+impl fmt::Debug for DialOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DialOptions")
+            .field("attempt_delay", &self.attempt_delay)
+            .field("keepalive", &self.keepalive)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DialOptions {
+    /// The addresses of a host, at least one. `waits` hears nothing for a
+    /// [known host](known_host).
+    pub async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        waits: &Waits,
+    ) -> Result<Vec<SocketAddr>, DialError> {
+        if let Some(list) = known_host(host, port) {
+            return Ok(list);
+        }
+        let list = if let Some(resolver) = &self.resolver {
+            // Before the call, which can already do some of the work.
+            waits.on(Wait::Resolver);
+            match resolver.resolve(host, port).await {
+                Err(DialError::Expired) => Err(DialError::Silent(DialError::Expired.into())),
+                result => result,
+            }
+        } else {
+            self.dns.lookup(host, port, waits).await
+        }?;
+        if list.is_empty() {
+            return Err(DialError::Unreachable(io::ErrorKind::NotFound.into()));
+        }
+        Ok(list)
+    }
+
+    /// The first address to accept wins. Another attempt joins whenever one fails or
+    /// [`Self::attempt_delay`] passes, as in RFC 8305. If none does, a
+    /// [`DialError::Local`] among the failures is the result, then a
+    /// [`DialError::Expired`], then a [`DialError::Silent`], then a
+    /// [`DialError::Unreachable`], and finally [`DialError::NoRoute`]. Neither the order
+    /// of the addresses nor that of their failures changes which of these it is.
+    ///
+    /// Past `cutoff` no further address is tried. It does not end the tries under
+    /// way: the caller waits for it.
+    ///
+    /// `waits` hears `Peer` at the first address and at the last one, and `Local`
+    /// for good at the first local failure: from then on a deadline cuts short a
+    /// dial that this side had already spoiled.
+    pub async fn dial(
+        &self,
+        list: Vec<SocketAddr>,
+        reactor: Driver,
+        cutoff: &Cutoff,
+        waits: &Waits,
+    ) -> Result<Socket, DialError> {
+        let keepalive = self.keepalive;
+        let connect = |addr| -> super::Attempt<Socket> {
+            Box::pin(super::connect::connect(
+                addr,
+                reactor,
+                keepalive,
+                cutoff.clone(),
+            ))
+        };
+        super::race(list, self.attempt_delay, cutoff, waits, connect).await
+    }
+}

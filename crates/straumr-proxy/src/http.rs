@@ -7,9 +7,8 @@ use crate::{
     route::Way,
 };
 use straumr_http::{
-    ClientLimits, Connect, ConnectStage, ConnectUntil, Connector, Cutoff, Deadline, Dispatch,
-    Error as HttpError, ErrorKind, ForwardExchange, ForwardProxy, LocalKind, PreparedForward,
-    TlsPeer, Transport, TransportRoute,
+    Connect, ConnectStage, Connector, Cutoff, Deadline, Dispatch, Error as HttpError, ErrorKind,
+    ForwardExchange, ForwardProxy, LocalKind, PreparedForward, TlsPeer, Transport, TransportRoute,
 };
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
@@ -87,7 +86,7 @@ impl HttpConnector {
         let session = session.map_err(ConnectError::without_route)?;
         let means = Means {
             driver: request.driver,
-            keepalive: request.keepalive,
+            options: request.options.clone(),
             needs_socket: false,
         };
         let opened = self.routes.open(target, request.address, means, plan);
@@ -195,19 +194,9 @@ impl Connector for HttpConnector {
     fn path_dependent(&self, url: &url::Url) -> bool {
         self.routes.resolver().path_dependent(url)
     }
-    fn connect(&self, target: straumr_http::Target) -> Connect {
-        let this = self.clone();
-        Box::pin(async move { this.open(target).await })
-    }
-
     /// Every step of `open` ends at the deadline by itself. Ended from outside
     /// it would leave no error to report, nor to say what took so long.
-    fn connect_until<'a>(
-        &'a self,
-        target: straumr_http::Target,
-        _: Option<&'a dyn straumr_http::Resolver>,
-        _: &'a ClientLimits,
-    ) -> ConnectUntil<'a> {
+    fn connect(&self, target: straumr_http::Target) -> Connect<'_> {
         Box::pin(self.open(target))
     }
 }

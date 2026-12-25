@@ -17,9 +17,8 @@
 //! with a direct route, and `connect` the same through a proxy.
 //!
 //! The endpoint that is looked up and dialled is the origin, but for `connect`
-//! the proxy: the origin then is a number and only the proxy has a name.
-//! Whether a resolver that was set for origins should be asked for the name of
-//! a proxy is for the crates to decide. The arm says whom it asked.
+//! the proxy: the origin then is a number and only the proxy has a name. The
+//! client's resolver is asked for that too, and `resolver_calls` says so.
 //!
 //! The name server's counts are of the window. `dns_most` is the most names that
 //! had an open question at one time: more than the shared pool allows, or the

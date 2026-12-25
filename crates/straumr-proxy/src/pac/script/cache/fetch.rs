@@ -170,7 +170,7 @@ struct Heard {
     line: Line,
 }
 impl straumr_http::Connector for Listening {
-    fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect {
+    fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect<'_> {
         let (connect, line) = (self.connector.connect(target), self.line.clone());
         Box::pin(async move {
             let transport = connect.await?;
@@ -180,15 +180,6 @@ impl straumr_http::Connector for Listening {
                 ..transport
             })
         })
-    }
-    /// The connector ends at the deadline by itself.
-    fn connect_until<'a>(
-        &'a self,
-        target: straumr_http::Target,
-        _: Option<&'a dyn straumr_http::Resolver>,
-        _: &'a straumr_http::ClientLimits,
-    ) -> straumr_http::ConnectUntil<'a> {
-        self.connect(target)
     }
 }
 impl AsyncRead for Heard {

@@ -150,10 +150,10 @@ pub struct ClientLimits {
     pub h2_stream_window: u32,
     /// Default: 8 MiB.
     pub h2_connection_window: u32,
-    /// Delay between concurrent direct address attempts.
+    /// Delay between concurrent attempts at the addresses of an origin or a proxy.
     /// Default: 250 ms.
     pub attempt_delay: std::time::Duration,
-    /// Shared OS lookup permits for direct connections.
+    /// Shared permits for lookups by the system, whichever connector asks.
     /// Default: 16 shared permits.
     pub dns: crate::socket::DnsPool,
     /// Maximum bytes collected by response buffering helpers.

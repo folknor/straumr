@@ -46,9 +46,8 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use straumr_http::{
-    BlockingClient, BlockingResponse, Client, ClientLimits, Config, Connect, ConnectUntil,
-    Connector, Direct, Duplex, Protocol, Request, Resolver, Response, StatusCode, Target,
-    TlsPolicy, Url,
+    BlockingClient, BlockingResponse, Client, Config, Connect, Connector, Direct, Duplex, Protocol,
+    Request, Response, StatusCode, Target, TlsPolicy, Url,
 };
 use straumr_tls::tls::{self, RootCertStore, SigningKey};
 use straumr_tls::x509::{AnyPrivateKey, Pkcs8ReadOptions};
@@ -578,20 +577,7 @@ impl Connector for Dialer {
         self.direct.path_dependent(url)
     }
 
-    fn connect(&self, target: Target) -> Connect {
-        let dialer = self.clone();
-        Box::pin(async move {
-            let limits = ClientLimits::default();
-            dialer.connect_until(target, None, &limits).await
-        })
-    }
-
-    fn connect_until<'a>(
-        &'a self,
-        target: Target,
-        resolver: Option<&'a dyn Resolver>,
-        limits: &'a ClientLimits,
-    ) -> ConnectUntil<'a> {
+    fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
             let before = self.dials.begun.fetch_add(1, Relaxed);
             if let Some(parking) = self.dials.parking.as_ref().filter(|_| before > 0) {
@@ -600,7 +586,7 @@ impl Connector for Dialer {
                 drop(parking.permits.acquire().await);
                 parking.parked.fetch_sub(1, Relaxed);
             }
-            let mut transport = self.direct.connect_until(target, resolver, limits).await?;
+            let mut transport = self.direct.connect(target).await?;
             let counts = Arc::<Io>::default();
             let connections = &self.dials.connections;
             connections

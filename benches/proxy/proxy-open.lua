@@ -14,12 +14,8 @@
 -- --connector http is straumr-http without straumr-proxy, which takes all three
 -- settings: the reference, and what is to be had. direct is HttpConnector with a
 -- direct route. connect goes through a proxy, and the name and the addresses are
--- the proxy's. When this was written straumr-proxy passed none of the settings
--- on, so its two arms waited in full: this is the baseline for that change.
---
--- Whether a resolver that was set for origins should be asked for the name of a
--- proxy is undecided, so read `--setting resolver --connector connect` as who was
--- asked (resolver_calls against dns_names) and not as a target.
+-- the proxy's. Both are to come close to http with every setting, also for the
+-- name of the proxy: resolver_calls against dns_names says who was asked for it.
 --
 -- dns_most is the most names that waited for the name server at a time. For
 -- `dns` it says how far a pool got: 16 with the shared one. With the room for 64

@@ -426,6 +426,30 @@ overrides built-in logins for both `CONNECT` and forwarding. Call
 response instead of an error (the login is still judged and `on_failure` is
 still called).
 
+### Name lookups
+
+Under an HTTP client or a WebSocket dialer, `HttpConnector` goes by what that has
+set: `Config::resolver`, `limits.dns`, `limits.attempt_delay` and `tcp_keepalive`
+of `straumr-http`, or `with_resolver`, `with_dns_pool`, `with_attempt_delay` and
+`with_tcp_keepalive` of `straumr-ws`.
+
+- The client's resolver is asked for the origin of a direct connection, for the
+  name of the proxy itself, and for the origin behind a `socks4://` or `socks5://`
+  proxy, which takes addresses only.
+- The name of an origin behind any other proxy goes to that proxy. Nothing here
+  looks it up.
+- No resolver is asked about an address, `localhost` or a name below it.
+- A resolver's error decides about failover as that of the system does.
+  `DialError::Local` tries no other route and marks no proxy as down. Return it
+  also for a name that nobody may connect to.
+- PAC scripts, and the fetch of one, use the system's resolver.
+- A `Network` of your own gets these settings with each request
+  (`Lookup::options`, `Dial::options`) and has to go by them itself, unless it
+  passes the request on to `SystemNetwork`.
+
+`ProxyConnector` without such a client uses the system's resolver, the shared
+lookup permits and the default delay.
+
 ### Pooled connections
 
 `straumr-http` looks up a route when it opens a connection, not when it reuses
@@ -544,8 +568,10 @@ Configured with `ProxyConnector::with_login(Arc<dyn LoginProvider>)`:
   `Ntlm` answers with NTLM.
 
 Both authenticate only to proxies permitted by their `LoginPolicy`, which is
-empty by default. `LoginPolicy::new` accepts exact hostnames and `*.suffix`
-(subdomains only, not the apex). Plain `http://` proxies require
+empty by default. `LoginPolicy::new` accepts host names, addresses and `*.suffix`
+(subdomains only, not the apex). An entry is read as the host of a proxy URL is,
+so an international name, `[::1]` and `127.1` work. Anything else, such as an entry
+with a port, is refused with `InvalidInput::LoginHost`. Plain `http://` proxies require
 `LoginPolicy::allow_plain_http()`, except at literal loopback IP addresses
 (`127.0.0.1`, `::1`, IPv4-mapped loopback; `localhost` by name does not
 qualify). A proxy disallowed by the policy is skipped by the provider alone:

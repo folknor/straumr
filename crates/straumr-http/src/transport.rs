@@ -51,8 +51,10 @@ pub struct Target {
     pub origin: OriginHost,
     pub address: Option<SocketAddr>,
     pub protocol: Protocol,
-    /// As [`Config::tcp_keepalive`].
-    pub keepalive: Option<Duration>,
+    /// For every lookup and every dial on the way to the origin, that of a proxy
+    /// included. A connector that has another one do the work passes them on with the
+    /// target.
+    pub options: DialOptions,
     pub driver: Driver,
     /// The time for resolution, every route and both TLS layers together,
     /// with the clock that all of them are judged by.
@@ -234,24 +236,14 @@ pub struct Transport {
     /// never that with a proxy.
     pub origin_handshake: Option<HandshakeInfo>,
 }
-/// A lookup used by the built-in direct connectors for unpinned hosts.
-///
-/// [`DialError::lookup`](socket::DialError::lookup) makes the error of an I/O
-/// error. A resolver does not know the deadline of the request, so
-/// [`Expired`](socket::DialError::Expired) can only mean a limit of its own, and
-/// is taken for [`Silent`](socket::DialError::Silent). An empty list is a name
-/// that did not resolve.
-pub type Resolve = Pin<Box<dyn Future<Output = DialResult<Vec<SocketAddr>>> + Send>>;
-type DialResult<T> = std::result::Result<T, socket::DialError>;
-pub trait Resolver: Send + Sync {
-    fn resolve(&self, host: &str, port: u16) -> Resolve;
-}
-
-pub type Connect = Pin<Box<dyn Future<Output = Result<Transport>> + Send>>;
-pub type ConnectUntil<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Send + 'a>>;
+pub type Connect<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Send + 'a>>;
 /// Establish a ready origin stream. A TLS connector authenticates the URL
 /// host even if the physical address is overridden. Proxy setup, including
 /// any CONNECT negotiation, finishes before returning.
+///
+/// Whoever wants a connection calls [`Target::connect`], which holds the connector
+/// to the deadline. A connector around another one calls that one's
+/// [`connect`](Self::connect) with the target it was given.
 pub trait Connector: Send + Sync {
     /// Validate settings independent of the target without blocking.
     fn check(&self) -> Result<()> {
@@ -267,59 +259,31 @@ pub trait Connector: Send + Sync {
     fn path_dependent(&self, _url: &Url) -> bool {
         false
     }
-    /// This may leave it to [`Self::connect_until`] to end it at the target's
-    /// deadline.
-    fn connect(&self, target: Target) -> Connect;
 
-    /// Enforce the target deadline. Custom connectors own their DNS policy.
+    /// The [options](Target::options) of the target are what the caller has set. A
+    /// connector that looks names up or dials goes by them.
     ///
-    /// A connector that needs to report which step timed out can enforce
-    /// the deadline at each step. The HTTP client leaves that reporting to
-    /// the connector, so an override must end the wait itself. The request's
-    /// total timeout can still cancel the dial before it reports anything. A
-    /// timeout of a limit that the connector has itself says so with
+    /// It can leave it to [`Target::connect`] to end it at the target's deadline, which
+    /// is then a timeout in [`ConnectStage::Connector`]. One that wants to report which
+    /// step ran out of time asks the deadline before each step and ends by itself. It
+    /// still can when the deadline is seen to have passed: it is polled once more after
+    /// that. Nothing new may begin then, nor in a first poll that comes too late.
+    ///
+    /// A timeout of a limit that the connector has itself says so with
     /// [`Error::of_own_limit`], and one that used up the target's deadline with
     /// [`Error::of_deadline`].
-    fn connect_until<'a>(
-        &'a self,
-        target: Target,
-        _resolver: Option<&'a dyn Resolver>,
-        _limits: &'a ClientLimits,
-    ) -> ConnectUntil<'a> {
-        Box::pin(async move {
-            let deadline = target.deadline.clone();
-            deadline
-                .race(
-                    async { self.connect(target).await },
-                    Error::timeout(ConnectStage::Connector, deadline.end()),
-                )
-                .await
-                .map_err(Error::connector_failure)
-        })
-    }
+    fn connect(&self, target: Target) -> Connect<'_>;
 }
 
 /// Plain TCP only.
 pub struct Tcp;
 impl Connector for Tcp {
-    fn connect(&self, target: Target) -> Connect {
-        Box::pin(async move {
-            Tcp.connect_until(target, None, &ClientLimits::default())
-                .await
-        })
-    }
-
-    fn connect_until<'a>(
-        &'a self,
-        target: Target,
-        resolver: Option<&'a dyn Resolver>,
-        limits: &'a ClientLimits,
-    ) -> ConnectUntil<'a> {
+    fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
             if target.origin.scheme() != Scheme::Http {
                 return Err(Error::invalid(InvalidRequest::Scheme));
             }
-            let io = target.dial(resolver, limits).await?;
+            let io = target.dial().await?;
             Ok(Transport::origin(io, target.protocol))
         })
     }
@@ -335,25 +299,11 @@ impl Connector for Direct {
             .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
     }
 
-    fn connect(&self, target: Target) -> Connect {
-        let direct = self.clone();
-        Box::pin(async move {
-            direct
-                .connect_until(target, None, &ClientLimits::default())
-                .await
-        })
-    }
-
-    fn connect_until<'a>(
-        &'a self,
-        target: Target,
-        resolver: Option<&'a dyn Resolver>,
-        limits: &'a ClientLimits,
-    ) -> ConnectUntil<'a> {
+    fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
             // First, so that a policy that cannot be used reaches nobody.
             let session = target.session(&self.0).await?;
-            let io = target.dial(resolver, limits).await?;
+            let io = target.dial().await?;
             target.start(session, io).await
         })
     }
@@ -361,8 +311,8 @@ impl Connector for Direct {
 /// Every connection goes to one Unix socket, such as a local daemon's API.
 /// The URL still names the host, which the request carries in `Host`, and an
 /// `https` URL still authenticates that host with the TLS policy. Timeouts
-/// apply as over TCP. The socket path replaces the TCP address, and TCP
-/// keepalive has no effect on a Unix socket.
+/// apply as over TCP. The socket path replaces the TCP address, and the
+/// [options](Target::options) for lookups and TCP have no effect.
 #[cfg(unix)]
 #[derive(Clone)]
 pub struct Unix {
@@ -397,20 +347,7 @@ impl Connector for Unix {
             .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
     }
 
-    fn connect(&self, target: Target) -> Connect {
-        let unix = self.clone();
-        Box::pin(async move {
-            unix.connect_until(target, None, &ClientLimits::default())
-                .await
-        })
-    }
-
-    fn connect_until<'a>(
-        &'a self,
-        target: Target,
-        _: Option<&'a dyn Resolver>,
-        _: &'a ClientLimits,
-    ) -> ConnectUntil<'a> {
+    fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
             // Settings first: one that cannot be used reaches nobody.
             let address = socket::unix_address(&self.path)
@@ -440,32 +377,31 @@ impl Transport {
     }
 }
 impl Target {
-    async fn resolve(
-        &self,
-        resolver: Option<&dyn Resolver>,
-        dns: &socket::DnsPool,
-        waits: &socket::Waits,
-    ) -> DialResult<Vec<SocketAddr>> {
-        use socket::DialError;
-        let host = self.origin.dial_host();
-        let port = self.origin.port();
-        let Some(resolver) = resolver else {
-            return dns.resolve(host, port, waits).await;
+    /// Has `connector` open a connection, and gives up at the deadline whatever the
+    /// connector does about that. A stream that comes too late is a timeout as well.
+    pub async fn connect(self, connector: &dyn Connector) -> Result<Transport> {
+        use futures_lite::future::{or, poll_once};
+        let deadline = self.deadline.clone();
+        let mut work = connector.connect(self);
+        let ended = async { Some((&mut work).await) };
+        let expired = async {
+            deadline.wait().await;
+            None
         };
-        match resolver.resolve(host, port).await {
-            Ok(list) if list.is_empty() => {
-                Err(DialError::Unreachable(io::ErrorKind::NotFound.into()))
-            }
-            Err(DialError::Expired) => Err(DialError::Silent(DialError::Expired.into())),
-            result => result,
+        // Once more after the end was seen: the connector judges the same deadline, and
+        // may have looked just before, but it alone knows what it was waiting for.
+        let result = match or(ended, expired).await {
+            Some(result) => Some(result),
+            None => poll_once(&mut work).await,
+        };
+        match result {
+            Some(Err(error)) => Err(error.connector_failure()),
+            Some(Ok(transport)) if !deadline.expired() => Ok(transport),
+            _ => Err(Error::timeout(ConnectStage::Connector, deadline.end())),
         }
     }
 
-    async fn dial(
-        &self,
-        resolver: Option<&dyn Resolver>,
-        limits: &ClientLimits,
-    ) -> Result<socket::Socket> {
+    async fn dial(&self) -> Result<socket::Socket> {
         let list = match self.address {
             Some(addr) => vec![addr],
             None => {
@@ -477,7 +413,8 @@ impl Target {
                     state.store(matches!(wait, socket::Wait::Local), Ordering::Release);
                 });
                 let lookup = async {
-                    let list = self.resolve(resolver, &limits.dns, &waits).await;
+                    let (host, port) = (self.origin.dial_host(), self.origin.port());
+                    let list = self.options.resolve(host, port, &waits).await;
                     list.map_err(|e| Error::from_dial(stage, e))
                 };
                 self.phase(stage, lookup).await.map_err(|error| {
@@ -501,15 +438,8 @@ impl Target {
         let stage = ConnectStage::Dial;
         self.phase(stage, async {
             let waits = socket::Waits::default();
-            let socket = socket::dial_with_delay(
-                list,
-                self.driver,
-                self.keepalive,
-                limits.attempt_delay,
-                &self.deadline,
-                &waits,
-            )
-            .await;
+            let dial = self.options.dial(list, self.driver, &self.deadline, &waits);
+            let socket = dial.await;
             // A dial that expired did so at this very deadline.
             socket.map_err(|e| Error::from_dial(stage, e).of_deadline(self.deadline.end()))
         })
@@ -609,7 +539,7 @@ impl OriginSession {
 mod tests {
     use crate::*;
     use futures_lite::future;
-    use std::sync::Arc;
+    use std::{sync::Arc, task::Poll};
     #[test]
     fn origin_views_keep_wire_and_dial_identity() {
         for url in [
@@ -654,13 +584,13 @@ mod tests {
     }
 
     fn run(connector: &dyn Connector, target: Target) -> Result<Transport> {
-        future::block_on(connector.connect_until(target, None, &ClientLimits::default()))
+        future::block_on(target.connect(connector))
     }
 
     struct FailingConnector(Error);
 
     impl Connector for FailingConnector {
-        fn connect(&self, _: Target) -> Connect {
+        fn connect(&self, _: Target) -> Connect<'_> {
             let error = self.0.clone();
             Box::pin(async move { Err(error) })
         }
@@ -671,7 +601,7 @@ mod tests {
             origin: OriginHost::from_url(Url::parse(url).unwrap()).unwrap(),
             address: Some("127.0.0.1:1".parse().unwrap()),
             protocol: Protocol::Http1,
-            keepalive: None,
+            options: DialOptions::default(),
             driver: Driver::Blocking,
             deadline: Cutoff::after(Driver::Blocking.clock(), Duration::from_secs(1)),
             requirement: RouteRequirement::Any,
@@ -793,6 +723,58 @@ mod tests {
                 let result = future::block_on(connector.connect(target));
                 assert_eq!(result.is_ok(), open);
             }
+        }
+    }
+
+    /// What the driver makes of a connector that does nothing about the deadline, of one
+    /// that says where it was once the time is over, and of a stream that comes too late.
+    #[test]
+    fn whoever_drives_a_connector_holds_it_to_the_deadline() {
+        use straumr_test_support::HandClock;
+        const TIME: Duration = Duration::from_secs(1);
+        #[derive(Clone, Copy)]
+        enum Do {
+            Hang,
+            Say,
+            Succeed,
+        }
+        /// The time passes after it has looked at the clock.
+        struct Late(Do, Arc<HandClock>, Arc<std::sync::atomic::AtomicUsize>);
+        impl Connector for Late {
+            fn connect(&self, target: Target) -> Connect<'_> {
+                Box::pin(std::future::poll_fn(move |_| {
+                    self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let expired = target.deadline.expired();
+                    self.1.advance(TIME);
+                    match self.0 {
+                        Do::Succeed => {
+                            let io = futures_lite::io::Cursor::new(Vec::new());
+                            Poll::Ready(Ok(Transport::origin(io, target.protocol)))
+                        }
+                        Do::Say if expired => {
+                            let end = target.deadline.end();
+                            Poll::Ready(Err(Error::timeout(ConnectStage::Dial, end)))
+                        }
+                        Do::Hang | Do::Say => Poll::Pending,
+                    }
+                }))
+            }
+        }
+        for (what, stage, polls) in [
+            (Do::Hang, ConnectStage::Connector, 2),
+            (Do::Say, ConnectStage::Dial, 2),
+            (Do::Succeed, ConnectStage::Connector, 1),
+        ] {
+            let clock = HandClock::new();
+            let polled = Arc::default();
+            let late = Late(what, Arc::clone(&clock), Arc::clone(&polled));
+            let mut target = target("http://example.test");
+            target.deadline = Cutoff::after(clock.handle(), TIME);
+            let error = run(&late, target).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+            assert_eq!(error.connect_stage(), Some(stage));
+            assert!(!error.is_shared());
+            assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), polls);
         }
     }
 

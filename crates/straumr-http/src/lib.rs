@@ -91,7 +91,7 @@ mod session;
 mod transport;
 
 driver_items! {
-    pub use socket::Driver;
+    pub use socket::{DialOptions, Driver, Resolve, Resolver};
     pub use shown::SafeDebug;
     pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
     pub use tls::{TlsPeer, TlsPolicy, TlsSession, TlsStream};
@@ -113,9 +113,9 @@ driver_items! {
     #[cfg(unix)]
     pub use transport::Unix;
     pub use transport::{
-        Connect, ConnectUntil, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, OriginHost,
-        OriginSession, PreparedForward, Protocol, Resolve, Resolver, RouteRequirement, Target, Tcp,
-        Transport, TransportRoute,
+        Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, OriginHost,
+        OriginSession, PreparedForward, Protocol, RouteRequirement, Target, Tcp, Transport,
+        TransportRoute,
     };
     pub use url::Url;
     pub use error::{
