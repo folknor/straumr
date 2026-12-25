@@ -1305,7 +1305,7 @@ fn window_credit_is_bounded_even_after_useful_work() {
         let other = c.send_request(&get("/"), true).unwrap();
         c.reset(other, ErrorCode::CANCEL);
         for _ in 0..2000 {
-            c.record_work();
+            let _paid = c.ledger.work();
         }
         let mut wire = vec![];
         frame::encode(
@@ -2116,4 +2116,157 @@ fn adaptive_window_grows_when_the_connection_limits_the_stream() {
     to_server(&mut c, &mut s);
     assert_eq!(s.connection_send_window(), 2 * 65_535);
     assert_eq!(s.stream_send_window(stream), 256 * 1024 - 65_535);
+}
+
+// ---- The budgets, each at its last frame that passes and the first that does
+// not.
+
+fn client(config: Config) -> ClientConn {
+    let mut c = ClientConn::new(config);
+    let mut wire = vec![];
+    frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+    c.feed(&wire);
+    assert!(drain_client(&mut c).is_empty());
+    c.consume_output(usize::MAX);
+    c
+}
+
+fn encoded(f: &Frame<'_>) -> Vec<u8> {
+    let mut wire = vec![];
+    frame::encode(f, 16_384, &mut wire).unwrap();
+    wire
+}
+
+fn error_of(c: &mut ClientConn, wire: &[u8]) -> Option<ConnErrorKind> {
+    assert_eq!(c.feed(wire), wire.len());
+    match drain_client(c).pop() {
+        Some(C::Error(e)) => Some(e),
+        _ => None,
+    }
+}
+
+const PING: Frame<'static> = Frame::Ping {
+    ack: false,
+    payload: [7; 8],
+};
+
+/// The request does, so that the control frames of a server whose answer was
+/// not waited for are paid for. The response does not pay again.
+#[test]
+fn a_request_and_its_body_pay_for_control_frames() {
+    let mut c = client(Config::new().control_budget(1, 1));
+    let ping = encoded(&PING);
+    assert_eq!(error_of(&mut c, &ping), None);
+    let id = c.send_request(&get("/"), true).unwrap().value();
+    assert_eq!(error_of(&mut c, &ping), None);
+    let ok = [(&b":status"[..], &b"200"[..])];
+    headers(&mut c, &mut Encoder::new(4096), id, &ok, false);
+    c.feed(&data(id, false));
+    assert_eq!(drain_client(&mut c).len(), 1);
+    assert_eq!(error_of(&mut c, &ping), None);
+    assert_eq!(error_of(&mut c, &ping), Some(ConnErrorKind::ControlFlood));
+
+    let mut c = client(Config::new().control_budget(1, 1));
+    let id = c.send_request(&get("/"), true).unwrap().value();
+    assert_eq!(error_of(&mut c, &ping), None);
+    headers(&mut c, &mut Encoder::new(4096), id, &ok, false);
+    assert_eq!(error_of(&mut c, &ping), Some(ConnErrorKind::ControlFlood));
+}
+
+/// A page is left: all its requests are cancelled at once, and the server has
+/// answered each of them already. More of them than the control budget has.
+#[test]
+fn answers_to_cancelled_requests_are_no_flood() {
+    let mut c = client(Config::new());
+    let ids: Vec<u32> = (0..1500)
+        .map(|_| c.send_request(&get("/"), true).unwrap().value())
+        .collect();
+    for &id in &ids {
+        c.reset(sid(id), ErrorCode::CANCEL);
+    }
+    c.consume_output(usize::MAX);
+    let mut enc = Encoder::new(4096);
+    for &id in &ids {
+        let fields = [(&b":status"[..], &b"200"[..])];
+        assert!(headers(&mut c, &mut enc, id, &fields, false).is_empty());
+        let mut wire = encoded(&Frame::Data {
+            stream: sid(id),
+            end_stream: true,
+            data: b"",
+            padding: None,
+        });
+        wire.extend(encoded(&Frame::RstStream {
+            stream: sid(id),
+            code: ErrorCode::NO_ERROR,
+        }));
+        assert_eq!(error_of(&mut c, &wire), None);
+    }
+    assert!(c.recent_resets.is_empty());
+}
+
+#[test]
+fn a_cancelled_request_has_only_so_many_sections_to_come() {
+    // Interim heads, the final one, and the trailers, less what has come.
+    for (come, due) in [(0, 4), (1, 3), (2, 2), (3, 1)] {
+        let mut c = client(Config::new().max_interim(2).control_budget(0, 0));
+        let id = c.send_request(&get("/"), true).unwrap().value();
+        let mut enc = Encoder::new(4096);
+        for i in 0..come {
+            let status: &[u8] = if i == 2 { b"200" } else { b"103" };
+            let events = headers(&mut c, &mut enc, id, &[(b":status", status)], false);
+            assert_eq!(events.len(), 1);
+        }
+        c.reset(sid(id), ErrorCode::CANCEL);
+        for _ in 0..due {
+            let events = headers(&mut c, &mut enc, id, &[(b"x", b"1")], false);
+            assert!(events.is_empty(), "{come}: {events:?}");
+        }
+        assert_eq!(
+            headers(&mut c, &mut enc, id, &[(b"x", b"1")], false),
+            [C::Error(ConnErrorKind::ControlFlood)]
+        );
+    }
+}
+
+/// Like any other reset for a fault of the server, and before anything of it is
+/// written.
+#[test]
+fn too_many_interim_heads_are_charged_as_a_reset() {
+    let mut c = client(Config::new().max_interim(0).reset_budget(1, 0));
+    let mut enc = Encoder::new(4096);
+    let early = [(&b":status"[..], &b"103"[..])];
+    for last in [false, true] {
+        let id = c.send_request(&get("/"), true).unwrap().value();
+        c.consume_output(usize::MAX);
+        let events = headers(&mut c, &mut enc, id, &early, false);
+        let expected = if last {
+            C::Error(ConnErrorKind::RapidReset)
+        } else {
+            C::Rejected {
+                stream: id,
+                reason: Rejection::TooManyInterim,
+            }
+        };
+        assert_eq!(events, [expected]);
+        let kind = c.output()[3];
+        assert_eq!(kind, if last { 7 } else { 3 }, "GOAWAY or RST_STREAM");
+    }
+}
+
+/// Every response received allows for the resets it is set to, up to the burst.
+#[test]
+fn received_responses_pay_for_resets() {
+    let mut c = client(Config::new().reset_budget(3, 2));
+    let mut enc = Encoder::new(4096);
+    let mut respond = |status: &[u8]| {
+        let id = c.send_request(&get("/"), true).unwrap().value();
+        let events = headers(&mut c, &mut enc, id, &[(b":status", status)], true);
+        c.consume_output(usize::MAX);
+        !matches!(events.last(), Some(C::Error(_)))
+    };
+    for (good, bad) in [(1, 3), (1, 2), (2, 3)] {
+        assert!((0..good).all(|_| respond(b"204")));
+        assert!((0..bad).all(|_| respond(b"20")));
+    }
+    assert!(!respond(b"20"));
 }

@@ -11,10 +11,18 @@ impl sealed::Sealed for Client {
     fn untouched(state: &ClientStream) -> bool {
         state.interim == 0
     }
-    fn headers(conn: &mut ClientConn, stream: StreamId, end: bool) -> Result<Step, Fail> {
+    fn sections_due(state: &ClientStream, answered: bool, max_interim: u16) -> u32 {
+        if answered {
+            // The trailers.
+            1
+        } else {
+            u32::from(max_interim.saturating_sub(state.interim)) + 2
+        }
+    }
+    fn headers(conn: &mut ClientConn, stream: StreamId, end: bool) -> Handled {
         conn.response_block(stream, end)
     }
-    fn priority_update(_: &mut ClientConn, _: StreamId, _: &[u8]) -> Result<Step, Fail> {
+    fn priority_update(_: &mut ClientConn, _: StreamId, _: &[u8]) -> Handled {
         // RFC 9218 section 7.1 allows only clients to send PRIORITY_UPDATE.
         Err(ConnErrorKind::Protocol(Violation::PriorityUpdate))
     }
@@ -23,33 +31,26 @@ impl sealed::Sealed for Client {
 impl Connection<Client> {
     /// Client: a field block on one of this side's streams: a response
     /// head (informational or final) or trailers.
-    fn response_block(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
+    fn response_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
         let id = stream.value();
         let Some(s) = self.streams.get_mut(&id) else {
-            if self.recently_reset(id) {
-                self.charge_control()?;
-                return Ok(Step::Nothing);
-            }
             if self.is_idle(id) {
                 return Err(ConnErrorKind::Protocol(Violation::IdleStream {
                     kind: frame::FrameType::HEADERS,
                     stream,
                 }));
             }
-            if self.maybe_forgotten(id) {
-                self.charge_control()?;
-                return Ok(Step::Nothing);
+            if self.recently_reset(id) || self.maybe_forgotten(id) {
+                return Ok((Step::Nothing, self.late_section(stream, end_stream)?));
             }
             return Err(ConnErrorKind::StreamClosed { stream });
         };
         if s.peer_ended {
-            self.reset_for_peer(stream, StreamError::StreamClosed)?;
-            return Ok(Step::Nothing);
+            return self.reset_for_peer(stream, StreamError::StreamClosed, end_stream);
         }
-        let reject = |this: &mut Self, reason: Rejection| -> Result<Step, Fail> {
+        let reject = |this: &mut Self, reason: Rejection| -> Handled {
             this.events.push_back(Queued::Rejected { stream, reason });
-            this.reset_for_peer(stream, StreamError::Fields(reason))?;
-            Ok(Step::Nothing)
+            this.reset_for_peer(stream, StreamError::Fields(reason), end_stream)
         };
         if self.list.is_oversized() {
             return reject(self, Rejection::HeadersTooLarge);
@@ -66,7 +67,7 @@ impl Connection<Client> {
                 return reject(self, Rejection::Malformed(m));
             }
             self.end_peer(stream);
-            return Ok(Step::Trailers(stream));
+            return Ok((Step::Trailers(stream), Paid::by(Bound::Stream)));
         }
         let (status, framing) = match fields::check_response(&self.list, s.method) {
             Ok(v) => v,
@@ -81,28 +82,28 @@ impl Connection<Client> {
                     stream,
                     reason: Rejection::TooManyInterim,
                 });
-                self.reset(stream, ErrorCode::CANCEL);
-                return Ok(Step::Nothing);
+                return self.give_up(stream, ErrorCode::CANCEL, None, false);
             }
             s.role.interim += 1;
-            return Ok(Step::Informational { stream, status });
+            let step = Step::Informational { stream, status };
+            return Ok((step, Paid::by(Bound::Stream)));
         }
         let content_length = framing.data_length();
         if end_stream && content_length.is_some_and(|n| n > 0) {
             return reject(self, Rejection::Malformed(Malformed::ContentLength));
         }
-        self.record_work();
         if let Some(s) = self.streams.get_mut(&id) {
             s.response = Some(framing);
         }
         if end_stream {
             self.end_peer(stream);
         }
-        Ok(Step::Response {
+        let step = Step::Response {
             stream,
             status,
             end_stream,
-        })
+        };
+        Ok((step, Paid::by(Bound::Stream)))
     }
 
     /// A connection that has just connected (after TLS and ALPN `h2`). The
@@ -186,6 +187,9 @@ impl Connection<Client> {
             ended_at: 0,
         };
         let _ = self.streams.insert(stream.value(), s);
+        // It pays for the control frames that come of it, even if it is given up
+        // before the server answers.
+        let _paid = self.ledger.work();
         Ok(stream)
     }
 }

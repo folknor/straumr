@@ -2904,15 +2904,16 @@ fn reset_ratio_counts_completed_responses() {
 
 #[test]
 fn control_ratio_counts_actual_work() {
-    let (mut conn, _) = open(Config::new().control_budget(0, 1));
+    let (mut conn, _) = open(Config::new().control_budget(1, 1));
     let mut c = Client::bare();
-    run(&mut conn, &c.get(1, "/").take());
     let ping = c
         .frame(&Frame::Ping {
             ack: false,
             payload: [1; 8],
         })
         .take();
+    assert!(run(&mut conn, &ping).is_empty());
+    run(&mut conn, &c.get(1, "/").take());
     assert!(run(&mut conn, &ping).is_empty());
     assert_eq!(
         run(&mut conn, &ping),
@@ -2987,4 +2988,591 @@ fn a_refused_section_has_the_code_that_its_rejection_documents() {
     ] {
         assert_eq!(StreamError::Fields(reason).code(), code);
     }
+}
+
+// ---- The budgets, each at its last frame that passes and the first that does
+// not.
+
+/// How often `wire` can be fed before the connection ends, with all output read,
+/// and why it does.
+fn passes(conn: &mut ServerConn, wire: &[u8]) -> (u32, ConnErrorKind) {
+    for n in 0..100_000 {
+        if let Some(Ev::Error(e)) = run(conn, wire).last() {
+            return (n, *e);
+        }
+        conn.consume_output(usize::MAX);
+    }
+    panic!("nothing bounds it")
+}
+
+fn update(stream: u32, increment: u32) -> Vec<u8> {
+    let stream = StreamId::masked(stream);
+    Client::bare()
+        .frame(&Frame::WindowUpdate { stream, increment })
+        .take()
+}
+
+fn rst(stream: u32) -> Vec<u8> {
+    Client::bare()
+        .frame(&Frame::RstStream {
+            stream: sid(stream),
+            code: ErrorCode::CANCEL,
+        })
+        .take()
+}
+
+fn ping() -> Vec<u8> {
+    Client::bare()
+        .frame(&Frame::Ping {
+            ack: false,
+            payload: [0; 8],
+        })
+        .take()
+}
+
+/// `WINDOW_UPDATE` with an increment of zero, an error of its stream.
+fn zero_update(stream: u8) -> Vec<u8> {
+    vec![0, 0, 4, 8, 0, 0, 0, 0, stream, 0, 0, 0, 0]
+}
+
+#[test]
+fn every_control_frame_costs_the_same() {
+    let mut settings = vec![];
+    frame::settings_frame(&[], 16_384, &mut settings).unwrap();
+    let mut c = Client::bare();
+    let frames = [
+        ping(),
+        settings,
+        // An acknowledgment of no PING sent.
+        c.frame(&Frame::Ping {
+            ack: true,
+            payload: [0; 8],
+        })
+        .take(),
+        c.frame(&Frame::Priority {
+            stream: sid(1),
+            priority: Priority {
+                exclusive: false,
+                depends_on: StreamId::ZERO,
+                weight: 3,
+            },
+        })
+        .take(),
+        c.frame(&Frame::PriorityUpdate {
+            prioritized: sid(1),
+            field: b"u=0",
+        })
+        .take(),
+        // An unknown type.
+        vec![0, 0, 0, 0xfa, 0, 0, 0, 0, 0],
+        c.data(1, b"", false).take(),
+        // No DATA was sent that they could answer.
+        update(0, 1),
+        update(1, 1),
+        // On streams that are over.
+        rst(3),
+        zero_update(3),
+    ];
+    for (i, frame) in frames.iter().enumerate() {
+        let (mut conn, _) = open(Config::new().control_budget(5, 1));
+        let mut c = Client::bare();
+        let wire = c.post(1, &[]).get(3, "/").take();
+        assert_eq!(run(&mut conn, &wire).len(), 2);
+        let sent = conn.send_headers(sid(3), crate::status::NO_CONTENT, &[], true);
+        assert_eq!(sent, Ok(ResponsePlan::Ended));
+        conn.consume_output(usize::MAX);
+        assert_eq!(
+            passes(&mut conn, frame),
+            (5, ConnErrorKind::ControlFlood),
+            "{i}"
+        );
+    }
+    let (mut conn, _) = open(Config::new());
+    assert_eq!(
+        passes(&mut conn, &ping()),
+        (1000, ConnErrorKind::ControlFlood)
+    );
+}
+
+/// One is due from every peer.
+#[test]
+fn the_first_goaway_is_free() {
+    let (mut conn, _) = open(Config::new().control_budget(2, 0));
+    let goaway = Frame::GoAway {
+        last_stream: StreamId::ZERO,
+        code: ErrorCode::NO_ERROR,
+        debug: b"",
+    };
+    run(&mut conn, &Client::bare().get(1, "/").take());
+    let wire = Client::bare().frame(&goaway).take();
+    assert_eq!(passes(&mut conn, &wire), (3, ConnErrorKind::ControlFlood));
+}
+
+/// An acknowledgment of what this side sent answers it, also that of the `PING`
+/// of a shutdown.
+#[test]
+fn acknowledgments_that_are_due_are_free() {
+    let (mut conn, _) = open(Config::new().control_budget(0, 0));
+    let mut c = Client::bare();
+    run(&mut conn, &c.get(1, "/").take());
+    run(
+        &mut conn,
+        &c.frame(&Frame::Settings(Settings::ack())).take(),
+    );
+    conn.shutdown();
+    let ack = c
+        .frame(&Frame::Ping {
+            ack: true,
+            payload: SHUTDOWN_PING,
+        })
+        .take();
+    assert_eq!(passes(&mut conn, &ack), (1, ConnErrorKind::ControlFlood));
+}
+
+/// Only a request that reaches the application is work, and so is a body.
+#[test]
+fn work_pays_for_control_frames() {
+    let big = [b'a'; 300];
+    let c = Client::bare;
+    let cases = [
+        (c().get(1, "/").take(), 2),
+        (c().post(1, &[]).take(), 2),
+        (c().post(1, &[]).data(1, b"x", false).take(), 4),
+        (c().post(1, &[]).data(1, b"", true).take(), 2),
+        (c().headers(1, &[(b":method", b"GET")], true).take(), 0),
+        (c().headers(1, &[(b"x", &big)], true).take(), 0),
+        (c().headers(1, &[(b"x", &big)], false).take(), 0),
+    ];
+    for (i, (wire, paid)) in cases.iter().enumerate() {
+        let config = Config::new().max_header_list_size(200).control_budget(5, 2);
+        let (mut conn, _) = open(config);
+        assert!(run(&mut conn, &ping().repeat(5)).is_empty());
+        assert!(!run(&mut conn, wire).is_empty());
+        let end = (*paid, ConnErrorKind::ControlFlood);
+        assert_eq!(passes(&mut conn, &ping()), end, "{i}");
+    }
+}
+
+/// The defaults leave room for two full sets of requests that are cancelled one
+/// after the other, however many a set is.
+#[test]
+fn resets_in_a_row_are_allowed_up_to_the_burst() {
+    for (config, burst) in [
+        (Config::new(), 200),
+        (Config::new().max_concurrent_streams(300), 600),
+        (Config::new().reset_budget(7, 4), 7),
+    ] {
+        assert!(rapid_reset(config, burst).is_empty());
+        let error = [Ev::Error(ConnErrorKind::RapidReset)];
+        assert_eq!(rapid_reset(config, burst + 1), error);
+    }
+}
+
+/// A long good history buys no more than one burst.
+#[test]
+fn completed_responses_pay_for_resets_up_to_the_burst() {
+    for (good, resets) in [(1, 2), (2, 4), (3, 5), (50, 5)] {
+        let (mut conn, _) = open(Config::new().reset_budget(5, 2));
+        let mut c = Client::bare();
+        let mut id = 1;
+        let mut cancelled = |conn: &mut ServerConn, id: &mut u32| {
+            let mut wire = c.get(*id, "/").take();
+            wire.extend(rst(*id));
+            *id += 2;
+            !matches!(run(conn, &wire).last(), Some(Ev::Error(_)))
+        };
+        assert!((0..5).all(|_| cancelled(&mut conn, &mut id)));
+        for _ in 0..good {
+            conn.ledger.completed();
+        }
+        assert!((0..resets).all(|_| cancelled(&mut conn, &mut id)));
+        assert!(!cancelled(&mut conn, &mut id), "{good}");
+    }
+}
+
+/// All that goes out for a frame that is not paid for is the `GOAWAY`. It names a
+/// request that was refused, as it does when the refusal was paid for.
+#[test]
+fn a_frame_without_credit_has_no_effect() {
+    let base = Config::new().max_header_list_size(300);
+    let big = [b'a'; 400];
+    let mut settings = vec![];
+    frame::settings_frame(
+        &[(SettingId::MAX_FRAME_SIZE, 20_000)],
+        16_384,
+        &mut settings,
+    )
+    .unwrap();
+    let no_control = base.control_budget(0, 0);
+    let no_resets = base.reset_budget(0, 4);
+    let head = |fields: &[(&[u8], &[u8])], end| Client::bare().headers(3, fields, end).take();
+    for (config, wire, error) in [
+        (no_control, ping(), ConnErrorKind::ControlFlood),
+        (no_control, settings, ConnErrorKind::ControlFlood),
+        (no_resets, rst(1), ConnErrorKind::RapidReset),
+        (no_resets, zero_update(1), ConnErrorKind::RapidReset),
+        (no_resets, update(1, MAX_WINDOW), ConnErrorKind::RapidReset),
+        (
+            no_resets,
+            head(&[(b"x", &big)], true),
+            ConnErrorKind::RapidReset,
+        ),
+        (
+            no_resets,
+            head(&[(b"x", &big)], false),
+            ConnErrorKind::RapidReset,
+        ),
+        (
+            no_resets,
+            head(&[(b"x", b"1")], true),
+            ConnErrorKind::RapidReset,
+        ),
+    ] {
+        let (mut conn, mut reader) = open(config);
+        let mut c = Client::bare();
+        run(&mut conn, &c.post(1, &[]).data(1, &[0; 10], false).take());
+        assert_eq!(run(&mut conn, &wire), [Ev::Error(error)]);
+        let out = reader.read(&mut conn);
+        // HEADERS open stream 3 here.
+        let last = if wire[3] == 1 { 3 } else { 1 };
+        let code = ErrorCode::ENHANCE_YOUR_CALM;
+        assert_eq!(out, [Out::GoAway { last, code }]);
+        assert_eq!(conn.peer.max_frame_size, 16_384);
+    }
+}
+
+/// One reset for each request, with a body to come and without.
+#[test]
+fn an_automatic_431_costs_one_reset() {
+    for end in [true, false] {
+        let (mut conn, _) = open(Config::new().max_header_list_size(50).reset_budget(3, 4));
+        let mut c = Client::bare();
+        let mut n = 0;
+        let error = loop {
+            let path = request("GET", "/");
+            let fields: Vec<(&[u8], &[u8])> = path
+                .iter()
+                .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
+                .collect();
+            let wire = c.headers(2 * n + 1, &fields, end).take();
+            if let Some(Ev::Error(e)) = run(&mut conn, &wire).last() {
+                break *e;
+            }
+            conn.consume_output(usize::MAX);
+            n += 1;
+        };
+        assert_eq!((n, error), (3, ConnErrorKind::RapidReset));
+    }
+}
+
+/// A client that reads a body in small steps gives each back to the stream and
+/// to the connection, long after the last of it was sent. Go's does so every
+/// 4 KiB, in a stream window of 4 MiB.
+#[test]
+fn updates_for_a_body_can_all_come_after_it() {
+    const BODY: u32 = 4 << 20;
+    let mut wire = Client::new();
+    wire.wire.clear();
+    wire.wire.extend_from_slice(PREFACE);
+    frame::settings_frame(
+        &[(SettingId::INITIAL_WINDOW_SIZE, BODY)],
+        16_384,
+        &mut wire.wire,
+    )
+    .unwrap();
+    wire.wire.extend(update(0, 1 << 30));
+    let mut conn = ServerConn::new(Config::new().max_output(8 << 20));
+    let evs = run(&mut conn, &wire.get(1, "/big").take());
+    assert_eq!(evs.len(), 1);
+    let sent = conn.send_headers(sid(1), crate::status::OK, &[], false);
+    assert_eq!(sent, Ok(ResponsePlan::Body));
+    let body = vec![0; BODY as usize];
+    assert_eq!(conn.send_data(sid(1), &body, true), Ok(body.len()));
+    assert_eq!(conn.open_streams(), 0);
+    conn.consume_output(usize::MAX);
+    let step = [update(0, 4096), update(1, 4096)].concat();
+    for _ in 0..BODY / 4096 {
+        assert!(run(&mut conn, &step).is_empty());
+    }
+}
+
+/// Two for each KiB begun, and then they are control frames like others. It does
+/// not matter which stream they name, as long as it is not idle: one that
+/// closed unused looks like any other.
+#[test]
+fn updates_beyond_the_body_sent_are_control_frames() {
+    for stream in [0, 1, 5] {
+        let (mut conn, _) = open(Config::new().control_budget(3, 0));
+        let mut c = Client::bare();
+        run(&mut conn, &c.get(5, "/").take());
+        let sent = conn.send_headers(sid(5), crate::status::OK, &[], false);
+        assert_eq!(sent, Ok(ResponsePlan::Body));
+        assert_eq!(conn.send_data(sid(5), &[0; 1025], true), Ok(1025));
+        conn.consume_output(usize::MAX);
+        let end = (4 + 3, ConnErrorKind::ControlFlood);
+        assert_eq!(passes(&mut conn, &update(stream, 1)), end);
+    }
+}
+
+/// Both levels draw on the same credit, whichever comes first.
+#[test]
+fn updates_of_both_windows_share_their_credit() {
+    for order in [[1, 1, 0], [0, 0, 1], [0, 1, 1]] {
+        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        run(&mut conn, &Client::bare().get(1, "/").take());
+        let sent = conn.send_headers(sid(1), crate::status::OK, &[], false);
+        assert_eq!(sent, Ok(ResponsePlan::Body));
+        assert_eq!(conn.send_data(sid(1), &[0; 1024], true), Ok(1024));
+        let [first, second, third] = order.map(|stream| update(stream, 1));
+        assert!(run(&mut conn, &[first, second].concat()).is_empty());
+        let end = [Ev::Error(ConnErrorKind::ControlFlood)];
+        assert_eq!(run(&mut conn, &third), end, "{order:?}");
+    }
+}
+
+/// Trailers that were refused still ended the stream.
+#[test]
+fn nothing_follows_refused_trailers_for_free() {
+    let bad = |c: &mut Client| c.headers(1, &[(b":status", b"1")], true).take();
+    let after = [
+        Client::bare().data(1, b"x", false).take(),
+        Client::bare().headers(1, &[(b"x", b"1")], true).take(),
+    ];
+    for frame in after {
+        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        let mut c = Client::bare();
+        run(&mut conn, &c.post(1, &[]).take());
+        let evs = run(&mut conn, &bad(&mut c));
+        assert!(matches!(evs.as_slice(), [Ev::Reset { .. }]), "{evs:?}");
+        let end = [Ev::Error(ConnErrorKind::ControlFlood)];
+        assert_eq!(run(&mut conn, &frame), end);
+    }
+}
+
+/// A `GOAWAY` that is refused does not replace the one before it.
+#[test]
+fn a_refused_goaway_is_not_the_latest() {
+    let goaway = |last, code| {
+        Client::bare()
+            .frame(&Frame::GoAway {
+                last_stream: StreamId::masked(last),
+                code,
+                debug: b"",
+            })
+            .take()
+    };
+    for (last, error) in [
+        (3, ConnErrorKind::ControlFlood),
+        (7, ConnErrorKind::Protocol(Violation::GoAwayRaised)),
+    ] {
+        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        run(&mut conn, &goaway(5, ErrorCode::NO_ERROR));
+        run(&mut conn, &Client::bare().get(1, "/").take());
+        let refused = goaway(last, ErrorCode::INTERNAL_ERROR);
+        assert_eq!(run(&mut conn, &refused), [Ev::Error(error)]);
+        let latest = conn.peer_goaway().unwrap();
+        assert_eq!(latest.last_stream, sid(5));
+        assert_eq!(latest.code, ErrorCode::NO_ERROR);
+    }
+}
+
+/// What a client can have sent before it read that its stream was given up.
+#[test]
+fn what_is_still_to_come_of_a_stream_is_free_once() {
+    let trailers = || Client::bare().headers(1, &[(b"x", b"1")], true).take();
+    let data = |bytes: &[u8], end| Client::bare().data(1, bytes, end).take();
+    let cases: [(&str, bool, Vec<Vec<u8>>); 9] = [
+        ("body", true, vec![data(b"x", true), rst(1), rst(1)]),
+        ("trailers", true, vec![trailers(), rst(1), rst(1)]),
+        (
+            "trailers twice",
+            true,
+            vec![data(b"x", false), trailers(), trailers()],
+        ),
+        ("an empty end", true, vec![data(b"", true), data(b"", true)]),
+        ("empty data", true, vec![data(b"", false)]),
+        (
+            "data past the end",
+            true,
+            vec![data(b"x", true), data(b"x", false)],
+        ),
+        ("ended, with data", false, vec![data(b"x", false)]),
+        ("ended, with trailers", false, vec![trailers()]),
+        ("ended, with resets", false, vec![rst(1), rst(1)]),
+    ];
+    for refused in [false, true] {
+        let cap = if refused { 0 } else { 100 };
+        let config = Config::new()
+            .control_budget(0, 0)
+            .max_concurrent_streams(cap);
+        for (name, open_body, frames) in &cases {
+            let (mut conn, _) = open(config);
+            let mut c = Client::bare();
+            let request = if *open_body {
+                c.post(1, &[]).take()
+            } else {
+                c.get(1, "/").take()
+            };
+            assert_eq!(run(&mut conn, &request).len(), 1);
+            conn.reset(sid(1), ErrorCode::CANCEL);
+            conn.consume_output(usize::MAX);
+            let (last, free) = frames.split_last().unwrap();
+            for frame in free {
+                assert!(run(&mut conn, frame).is_empty(), "{name}, {refused}");
+            }
+            let end = [Ev::Error(ConnErrorKind::ControlFlood)];
+            assert_eq!(run(&mut conn, last), end, "{name}, {refused}");
+        }
+    }
+}
+
+/// The client may cancel while the end of the response is on its way, and it
+/// costs nothing but the place in the output that the response has.
+#[test]
+fn a_reset_after_the_response_is_free_once() {
+    for (end, unread) in [(true, true), (false, true), (false, false)] {
+        let config = Config::new().control_budget(0, 0).reset_budget(0, 0);
+        let (mut conn, _) = open(config);
+        let mut c = Client::bare();
+        let request = if end { c.get(1, "/") } else { c.post(1, &[]) };
+        run(&mut conn, &request.take());
+        let sent = conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], true);
+        assert_eq!(sent, Ok(ResponsePlan::Ended));
+        if !unread {
+            conn.consume_output(usize::MAX);
+        }
+        run(&mut conn, &rst(1));
+        assert_eq!(conn.unread_answers.len(), usize::from(unread));
+        let end = [Ev::Error(ConnErrorKind::ControlFlood)];
+        assert_eq!(run(&mut conn, &rst(1)), end);
+    }
+}
+
+#[test]
+fn unread_answers_are_allowed_up_to_their_limit() {
+    let free = Config::new().control_budget(u32::MAX, 0);
+    for (config, limit) in [
+        (free, 1000),
+        (free.max_concurrent_streams(200), 2000),
+        (free.max_unread_answers(3), 3),
+        (free.max_unread_answers(1), 1),
+    ] {
+        let (mut conn, _) = open(config);
+        assert!(run(&mut conn, &ping().repeat(limit)).is_empty());
+        let end = [Ev::Error(ConnErrorKind::OutputBacklog)];
+        assert_eq!(run(&mut conn, &ping()), end);
+    }
+}
+
+/// One response holds the only place, and one more counts as an answer. There is
+/// no way to a third while neither has been read.
+#[test]
+fn abandoned_responses_are_bounded_while_unread() {
+    let config = Config::new()
+        .max_concurrent_streams(1)
+        .max_unread_answers(1);
+    let begin = |conn: &mut ServerConn, wire: &[u8], id| {
+        assert!(matches!(run(conn, wire).as_slice(), [Ev::Request { .. }]));
+        let sent = conn.send_headers(sid(id), crate::status::EARLY_HINTS, &[], false);
+        assert_eq!(sent, Ok(ResponsePlan::Interim));
+        conn.reset(sid(id), ErrorCode::CANCEL);
+    };
+    let (mut conn, _) = open(config);
+    let mut c = Client::bare();
+    begin(&mut conn, &c.get(1, "/").take(), 1);
+    assert!(run(&mut conn, &rst(1)).is_empty());
+    begin(&mut conn, &c.get(3, "/").take(), 3);
+    assert_eq!(
+        run(&mut conn, &rst(3)),
+        [Ev::Error(ConnErrorKind::OutputBacklog)]
+    );
+
+    // Nor does giving it up here free its place.
+    let (mut conn, _) = open(config);
+    let mut c = Client::bare();
+    begin(&mut conn, &c.get(1, "/").take(), 1);
+    assert_eq!(
+        run(&mut conn, &c.get(3, "/").take()),
+        [Ev::Rejected {
+            stream: 3,
+            reason: Rejection::TooManyStreams
+        }]
+    );
+}
+
+/// The application can release at any time, so its updates are found too many at
+/// the next frame that matters.
+#[test]
+fn released_credit_counts_at_the_next_data() {
+    let config = Config::new()
+        .stream_window(65_535)
+        .connection_window(65_535)
+        .max_unread_answers(1);
+    let (mut conn, _) = open(config);
+    let mut c = Client::bare();
+    c.post(1, &[]);
+    for _ in 0..3 {
+        c.data(1, &[0; 16_384], false);
+    }
+    assert_eq!(run(&mut conn, &c.take()).len(), 4);
+    conn.release(sid(1), 3 * 16_384);
+    assert_eq!(conn.unread_answers.len(), 2);
+    assert!(run(&mut conn, &[]).is_empty());
+    assert_eq!(
+        run(&mut conn, &c.data(1, b"x", false).take()),
+        [Ev::Error(ConnErrorKind::OutputBacklog)]
+    );
+}
+
+#[test]
+fn a_field_block_may_be_as_large_as_its_limits() {
+    let block = Client::bare().block(&[
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":authority", b"a"),
+        (b":path", b"/"),
+    ]);
+    let size = u32::try_from(block.len()).unwrap();
+    // The names and values, and 32 for each field.
+    let list = 7 + 3 + 7 + 5 + 10 + 1 + 5 + 1 + 4 * 32;
+    let request = |config: Config, empty: usize| {
+        let (mut conn, _) = open(config);
+        let mut c = Client::bare();
+        c.frame(&Frame::Headers {
+            stream: sid(1),
+            end_stream: true,
+            end_headers: false,
+            priority: None,
+            fragment: &block[..2],
+            padding: None,
+        });
+        for n in 0..=empty {
+            c.frame(&Frame::Continuation {
+                stream: sid(1),
+                end_headers: n == empty,
+                fragment: if n == empty { &block[2..] } else { b"" },
+            });
+        }
+        run(&mut conn, &c.take()).pop()
+    };
+    let error = |kind| Some(Ev::Error(kind));
+    let fits = |config, empty| matches!(request(config, empty), Some(Ev::Request { .. }));
+    assert!(fits(Config::new(), 31));
+    assert_eq!(
+        request(Config::new(), 32),
+        error(ConnErrorKind::ContinuationFlood)
+    );
+    assert!(fits(Config::new().max_header_block(size), 0));
+    assert_eq!(
+        request(Config::new().max_header_block(size - 1), 0),
+        error(ConnErrorKind::HeaderBlockTooLarge)
+    );
+    assert!(fits(Config::new().max_header_list_size(list), 0));
+    assert_eq!(
+        request(Config::new().max_header_list_size(list - 1), 0),
+        Some(Ev::Rejected {
+            stream: 1,
+            reason: Rejection::HeadersTooLarge
+        })
+    );
 }

@@ -21,7 +21,8 @@
 //!
 //! What a peer can make this side do has a budget, and none of them
 //! needs a clock: each weighs what the peer costs against the work it asked
-//! for. See [`Config`] for the defaults and what each one costs. The one
+//! for, or against what it has yet to read. See [`Config`] for the defaults and
+//! what each one costs. The one
 //! clock is opt-in: the [adaptive window](Config::adaptive_window) reads the
 //! time the driver hands to [`set_time`](Connection::set_time).
 //!
@@ -72,6 +73,7 @@
 //! ```
 
 mod bdp;
+mod budget;
 mod client;
 mod server;
 pub use client::{RequestMarks, RequestParts};
@@ -89,6 +91,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind, redact::Hidden};
+use budget::{Bound, Ledger, Paid};
 pub use error::{
     ConnError, ConnErrorKind, Malformed, PeerGoAway, Rejection, StreamError, Violation,
 };
@@ -126,11 +129,11 @@ pub struct Config {
     max_header_block: u32,
     max_continuations: u32,
     encoder_table_size: u32,
-    reset_floor: u32,
-    reset_ratio: u32,
-    control_floor: u32,
-    control_ratio: u32,
-    max_unread_answers: u32,
+    reset_burst: Option<u32>,
+    reset_rate: u32,
+    control_burst: Option<u32>,
+    control_rate: u32,
+    max_unread_answers: Option<u32>,
     max_output: u32,
     auto_release: bool,
     connect_protocol: bool,
@@ -158,11 +161,11 @@ impl Config {
             max_header_block: 64 * 1024,
             max_continuations: 32,
             encoder_table_size: 4096,
-            reset_floor: 200,
-            reset_ratio: 4,
-            control_floor: 1000,
-            control_ratio: 10,
-            max_unread_answers: 1000,
+            reset_burst: None,
+            reset_rate: 4,
+            control_burst: None,
+            control_rate: 10,
+            max_unread_answers: None,
             max_output: 256 * 1024,
             auto_release: false,
             connect_protocol: false,
@@ -195,6 +198,13 @@ impl Config {
     /// [`output`](Connection::output): a client that never reads cannot make
     /// it grow by one response after another. A stream over the cap is reset
     /// with `REFUSED_STREAM` (and counts as a reset).
+    ///
+    /// The defaults of [`reset_budget`](Self::reset_budget),
+    /// [`control_budget`](Self::control_budget) and
+    /// [`max_unread_answers`](Self::max_unread_answers) grow with it. A client
+    /// sends no such setting and is held to that of the server, so there it
+    /// serves for those alone: set it to the requests it will have open, if
+    /// they are more than 100.
     #[must_use]
     pub const fn max_concurrent_streams(mut self, n: u32) -> Self {
         self.max_concurrent_streams = n;
@@ -256,7 +266,8 @@ impl Config {
         self
     }
 
-    /// Maximum informational response heads accepted per client stream.
+    /// Maximum informational response heads accepted per client stream. One
+    /// more, and the stream is reset with `CANCEL` (and counts as a reset).
     #[must_use]
     pub const fn max_interim(mut self, count: u16) -> Self {
         self.max_interim = count;
@@ -290,52 +301,110 @@ impl Config {
         self
     }
 
-    /// The reset budget (default 200 and 4): the connection ends once
-    /// resets exceed `floor` and also exceed
-    /// `ratio` times the responses completed: those a server sent, its own
-    /// `431`s apart, and those a client received. Both roles count resets
-    /// sent for peer errors, but for a client's `CANCEL` over
-    /// [`max_interim`](Self::max_interim). Only the server also counts
-    /// incoming resets, before the response completes. A browser that cancels a
-    /// navigation now and then stays far below; a rapid-reset client
-    /// crosses it after `floor` streams. Cost: two counters.
+    /// The reset budget: how many streams may be reset in a row (`burst`, by
+    /// default two for each of the
+    /// [`max_concurrent_streams`](Self::max_concurrent_streams), and at least
+    /// 200), and how many more each completed response allows (`per_response`,
+    /// default 4), never to more than `burst`. One reset more ends the
+    /// connection.
+    ///
+    /// A server counts the streams that the client resets before the response
+    /// is complete, and both roles count every stream they reset for a fault of
+    /// the peer, a request refused with `431` among them. A response is
+    /// completed once a server has sent it, a `431` of its own apart, or once a
+    /// client has received it. What [`reset`](Connection::reset) gives up is not
+    /// counted, nor are the resets a client receives: each costs it a request of
+    /// its own.
+    ///
+    /// A browser that cancels a navigation now and then stays far below; a
+    /// rapid-reset client crosses it after `burst` streams. It is a policy and
+    /// no rule of the protocol: by default a correct client that cancels more
+    /// than 200 requests before any response is complete loses the connection
+    /// too.
     #[must_use]
-    pub const fn reset_budget(mut self, floor: u32, ratio: u32) -> Self {
-        self.reset_floor = floor;
-        self.reset_ratio = ratio;
+    pub const fn reset_budget(mut self, burst: u32, per_response: u32) -> Self {
+        self.reset_burst = Some(burst);
+        self.reset_rate = per_response;
         self
     }
 
-    /// The control frame budget (default 1000 and 10): `SETTINGS` after
-    /// the first, `PING`, `PRIORITY`, `PRIORITY_UPDATE`, empty `DATA`
-    /// without `END_STREAM`, frames of unknown type, and frames for closed
-    /// streams, plus all window updates. `DATA` that was on its way when this
-    /// side reset its stream is not counted: the window that stream still had
-    /// is its bound. Neither is `DATA` that was on its way when a server's
-    /// final `GOAWAY` left its stream out, up to the connection window of that
-    /// moment. Burst credit is capped at the largest
-    /// of 1000, floor and ratio, replenished by work. The connection ends
-    /// on credit exhaustion or once control frames exceed `floor` and also
-    /// `ratio` times the request or final response heads and `DATA` frames
-    /// received and the `DATA`
-    /// frames sent (a peer's late `WINDOW_UPDATE`s answer those).
+    /// The control frame budget: how many frames that carry no message may come
+    /// in a row (`burst`, by default ten for each of the
+    /// [`max_concurrent_streams`](Self::max_concurrent_streams), and at least
+    /// 1000), and how many more each piece of work allows (`per_work`, default
+    /// 10), never to more than `burst`. One frame more ends the connection. Work
+    /// is a request, which a server accepted or a client sent, and a `DATA`
+    /// frame with at least one byte in it, received or sent.
+    ///
+    /// These are counted: `PING`, every `SETTINGS` and `GOAWAY` but the first,
+    /// `PRIORITY`, `PRIORITY_UPDATE`, frames of unknown type, `DATA` with
+    /// neither bytes nor `END_STREAM`, and frames for streams that are over. An
+    /// idle peer that sends a `PING` every ten seconds gets through the default
+    /// in more than two hours.
+    ///
+    /// These are not, because something else bounds them:
+    ///
+    /// - An acknowledgment of what this side sent.
+    /// - Window updates that answer `DATA` this side sent: two for each KiB
+    ///   begun of a frame, up to 32,768 of them. They can come long after the
+    ///   last of that `DATA`. Updates beyond that are counted.
+    /// - What a peer had sent before it read that this side gave a stream up: as
+    ///   much `DATA` as the stream's window still allowed, the field sections it
+    ///   still had to come, the end of the stream, and one `RST_STREAM`. This
+    ///   needs a record of the stream. Those of the latest 256 streams are kept,
+    ///   or of twice as many as may be open at once, if that is more. Without
+    ///   one the frame is counted, but `DATA` and `HEADERS` are an error to a
+    ///   server.
+    /// - `DATA` that was on its way when a server's final `GOAWAY` left its
+    ///   stream out, up to the connection window of that moment.
     #[must_use]
-    pub const fn control_budget(mut self, floor: u32, ratio: u32) -> Self {
-        self.control_floor = floor;
-        self.control_ratio = ratio;
+    pub const fn control_budget(mut self, burst: u32, per_work: u32) -> Self {
+        self.control_burst = Some(burst);
+        self.control_rate = per_work;
         self
     }
 
-    /// Answers (`PING` and `SETTINGS` acknowledgments, resets, window updates
-    /// for the `DATA` received, and responses to requests the peer has since
-    /// reset) that may wait in the output
-    /// unread (default 1000). A peer that sends `PING` or `DATA` and never
-    /// reads would otherwise grow the output without bound. An answer counts
-    /// until [`consume_output`](Connection::consume_output) has passed it.
+    /// Answers that may wait in the output unread (by default ten for each of
+    /// the [`max_concurrent_streams`](Self::max_concurrent_streams), and at
+    /// least 1000): `PING` and `SETTINGS` acknowledgments, resets for the peer's
+    /// faults, window updates for the `DATA` received, and responses to requests
+    /// that the peer has reset, each of them as one. A peer that sends such
+    /// frames and never reads would otherwise grow the output without bound. An
+    /// answer counts until [`consume_output`](Connection::consume_output) has
+    /// passed it. One more ends the connection, at the frame that asks for it.
+    /// The window updates that [`release`](Connection::release) and
+    /// [`discard`](Connection::discard) write can go over the limit, and count
+    /// at the next answer or `DATA`.
+    ///
+    /// Memory: as long as the connection is open, the output of a server holds
+    /// field sections of no more responses than this and `max_concurrent_streams` together. How large they are is up
+    /// to the application. The `DATA` in it is bounded by
+    /// [`max_output`](Self::max_output).
     #[must_use]
     pub const fn max_unread_answers(mut self, n: u32) -> Self {
-        self.max_unread_answers = n;
+        self.max_unread_answers = Some(n);
         self
+    }
+
+    /// What was set, or `per_stream` for each concurrent stream, as if there
+    /// were at least 100 of them.
+    const fn per_stream(&self, set: Option<u32>, per_stream: u32) -> u32 {
+        match set {
+            Some(n) => n,
+            None => clamp(self.max_concurrent_streams, 100, u32::MAX).saturating_mul(per_stream),
+        }
+    }
+
+    const fn reset_burst(&self) -> u32 {
+        self.per_stream(self.reset_burst, 2)
+    }
+
+    const fn control_burst(&self) -> u32 {
+        self.per_stream(self.control_burst, 10)
+    }
+
+    const fn unread_limit(&self) -> u32 {
+        self.per_stream(self.max_unread_answers, 10)
     }
 
     /// Output budget for [`send_data`](ServerConn::send_data), including
@@ -759,6 +828,22 @@ struct Late {
     /// What was left of its receive window: the most `DATA` that can still
     /// be on its way.
     window: i64,
+    /// How many field sections can still be on their way.
+    sections: u32,
+    /// The peer has ended the stream, so neither can.
+    ended: bool,
+}
+
+impl Late {
+    /// A request refused at its head: the body and the trailers can follow it.
+    fn unopened(stream: StreamId, window: u32, end_stream: bool) -> Self {
+        Self {
+            id: stream.value(),
+            window: i64::from(window),
+            sections: 1,
+            ended: end_stream,
+        }
+    }
 }
 
 /// A stream that is over for this side, while the peer has yet to read so.
@@ -821,14 +906,13 @@ mod sealed {
         /// Whether nothing on the stream contradicts a peer that says it did
         /// nothing with the request. Never for a server, which has the request.
         fn untouched(state: &Self::StreamState) -> bool;
-        fn headers(conn: &mut Connection<Self>, stream: StreamId, end: bool) -> Result<Step, Fail>
+        /// How many field sections the peer can still send on a stream that it
+        /// has not ended. `answered` is whether there was a final response head.
+        fn sections_due(state: &Self::StreamState, answered: bool, max_interim: u16) -> u32;
+        fn headers(conn: &mut Connection<Self>, stream: StreamId, end: bool) -> Handled
         where
             Self: Role;
-        fn priority_update(
-            conn: &mut Connection<Self>,
-            stream: StreamId,
-            field: &[u8],
-        ) -> Result<Step, Fail>
+        fn priority_update(conn: &mut Connection<Self>, stream: StreamId, field: &[u8]) -> Handled
         where
             Self: Role;
     }
@@ -939,15 +1023,10 @@ pub struct Connection<R: Role> {
     last_peer_stream: u32,
     peer: SettingValues,
     settings_unacked: u32,
-    settings_seen: u32,
     recv_window: i64,
     unreleased: u32,
     send_window: i64,
-    resets: u32,
-    completed: u32,
-    control: u64,
-    work: u64,
-    credit: u32,
+    ledger: Ledger,
     /// The peer's latest `GOAWAY`.
     peer_goaway: Option<PeerGoAway>,
     probe: Option<[u8; 8]>,
@@ -1031,6 +1110,9 @@ impl Queued {
 
 type Fail = ConnErrorKind;
 
+/// What a frame led to, and that it was paid for.
+type Handled = Result<(Step, Paid), Fail>;
+
 impl<R: Role> Connection<R> {
     /// A connection that has accepted a socket (after TLS and ALPN `h2`,
     /// or with prior knowledge). Its `SETTINGS` are already
@@ -1086,15 +1168,10 @@ impl<R: Role> Connection<R> {
             last_peer_stream: 0,
             peer: SettingValues::default(),
             settings_unacked: 0,
-            settings_seen: 0,
             recv_window: 65_535,
             unreleased: 0,
             send_window: 65_535,
-            resets: 0,
-            completed: 0,
-            control: 0,
-            work: 0,
-            credit: config.control_floor.max(config.control_ratio).max(1000),
+            ledger: Ledger::new(&config),
             peer_goaway: None,
             probe: None,
             probes: 0,
@@ -1579,7 +1656,7 @@ impl<R: Role> Connection<R> {
     }
 
     fn check_backlog(&self) -> Result<(), Fail> {
-        if self.unread_answers.len() > self.config.max_unread_answers as usize {
+        if self.unread_answers.len() > self.config.unread_limit() as usize {
             return Err(ConnErrorKind::OutputBacklog);
         }
         Ok(())
@@ -1594,45 +1671,19 @@ impl<R: Role> Connection<R> {
         let _ = self.unread_answers.insert(self.written());
     }
 
-    fn record_work(&mut self) {
-        self.work = self.work.saturating_add(1);
-        // A long transfer cannot bank an unbounded future burst.
-        self.credit = self.credit.saturating_add(self.config.control_ratio).min(
-            self.config
-                .control_floor
-                .max(self.config.control_ratio)
-                .max(1000),
-        );
+    /// Remembers a stream this side gave up, for what the peer can still send
+    /// before it learns of that.
+    fn remember(&mut self, stream: StreamId, s: &Stream<R::StreamState>) {
+        let answered = s.response.is_some();
+        self.remember_late(Late {
+            id: stream.value(),
+            window: s.recv_window,
+            sections: R::sections_due(&s.role, answered, self.config.max_interim),
+            ended: s.peer_ended,
+        });
     }
 
-    fn charge_control(&mut self) -> Result<(), Fail> {
-        self.credit = self
-            .credit
-            .checked_sub(1)
-            .ok_or(ConnErrorKind::ControlFlood)?;
-        self.control = self.control.saturating_add(1);
-        let allowed = u64::from(self.config.control_ratio).saturating_mul(self.work);
-        if self.control > u64::from(self.config.control_floor) && self.control > allowed {
-            return Err(ConnErrorKind::ControlFlood);
-        }
-        Ok(())
-    }
-
-    fn charge_reset(&mut self) -> Result<(), Fail> {
-        self.resets = self.resets.saturating_add(1);
-        let allowed = u64::from(self.config.reset_ratio) * u64::from(self.completed);
-        if self.resets > self.config.reset_floor && u64::from(self.resets) > allowed {
-            return Err(ConnErrorKind::RapidReset);
-        }
-        Ok(())
-    }
-
-    /// Remembers a stream this side reset, with what was left of its receive
-    /// window.
-    fn remember_reset(&mut self, id: u32, window: i64) {
-        if self.recently_reset(id) {
-            return;
-        }
+    fn remember_late(&mut self, late: Late) {
         // A client has as many streams as the server allows, which can be more
         // than its own cap, and can give them all up at once.
         let open = self.streams.len().saturating_add(1);
@@ -1642,7 +1693,7 @@ impl<R: Role> Connection<R> {
         {
             self.forgotten = self.forgotten.max(late.id);
         }
-        self.recent_resets.push_back(Late { id, window });
+        self.recent_resets.push_back(late);
     }
 
     /// Client: whether this side may have reset stream `id`, which is closed,
@@ -1656,23 +1707,93 @@ impl<R: Role> Connection<R> {
         self.recent_resets.iter().any(|late| late.id == id)
     }
 
-    /// Resets a stream for the peer's error, charging the reset budget.
-    fn reset_for_peer(&mut self, stream: StreamId, error: StreamError) -> Result<(), Fail> {
-        self.send_reset(stream, error.code(), Some(error))
+    /// `DATA` on a stream that is not open. What the peer sent before it read
+    /// that this side gave the stream up is not its fault, and a large window
+    /// can hold more frames of it than there is credit for.
+    fn late_data(&mut self, stream: StreamId, flow: i64, end: bool) -> Result<Paid, Fail> {
+        if self.excluded(stream) {
+            if flow > 0 && flow <= self.excluded_window {
+                self.excluded_window -= flow;
+                return Ok(Paid::by(Bound::Window));
+            }
+            return self.ledger.control();
+        }
+        let id = stream.value();
+        if let Some(late) = self.recent_resets.iter_mut().find(|late| late.id == id) {
+            if late.ended || flow > late.window || (flow == 0 && !end) {
+                return self.ledger.control();
+            }
+            late.window -= flow;
+            late.ended = end;
+            let bound = if flow > 0 {
+                Bound::Window
+            } else {
+                Bound::Stream
+            };
+            return Ok(Paid::by(bound));
+        }
+        if self.is_idle(id) {
+            return Err(ConnErrorKind::Protocol(Violation::IdleStream {
+                kind: frame::FrameType::DATA,
+                stream,
+            }));
+        }
+        if self.maybe_forgotten(id) {
+            return self.ledger.control();
+        }
+        Err(ConnErrorKind::StreamClosed { stream })
     }
 
-    /// A request rejected before delivery already has its own event.
-    fn send_reset(
+    /// A field section on a stream that this side gave up.
+    fn late_section(&mut self, stream: StreamId, end: bool) -> Result<Paid, Fail> {
+        let id = stream.value();
+        if let Some(late) = self.recent_resets.iter_mut().find(|late| late.id == id)
+            && !late.ended
+            && late.sections > 0
+        {
+            late.sections -= 1;
+            late.ended = end;
+            return Ok(Paid::by(Bound::Stream));
+        }
+        self.ledger.control()
+    }
+
+    /// `RST_STREAM` on a stream that is not open. The peer sends one at most.
+    fn late_reset(&mut self, stream: StreamId) -> Result<Paid, Fail> {
+        let id = stream.value();
+        let late = self.recent_resets.iter().position(|late| late.id == id);
+        let late = late.and_then(|at| self.recent_resets.remove(at));
+        if let Some(at) = self.closing.iter().position(|c| c.id == id) {
+            // The peer gave the stream up without reading its end, which frees
+            // the slot. The response still waits in the output, so from here on
+            // it counts as an answer, or this would be the way to pile them up.
+            let closing = self.closing.swap_remove(at);
+            self.count_answer(closing.at)?;
+        } else if late.is_none() {
+            return self.ledger.control();
+        }
+        Ok(Paid::by(Bound::Stream))
+    }
+
+    /// Resets an open stream for the peer's error. `ended` is whether the frame
+    /// at fault also ended the stream, so that nothing can follow it.
+    fn reset_for_peer(&mut self, stream: StreamId, error: StreamError, ended: bool) -> Handled {
+        self.give_up(stream, error.code(), Some(error), ended)
+    }
+
+    /// Without a `cause` there is no event: the rejection had its own.
+    fn give_up(
         &mut self,
         stream: StreamId,
         code: ErrorCode,
         cause: Option<StreamError>,
-    ) -> Result<(), Fail> {
+        ended: bool,
+    ) -> Handled {
+        let paid = self.ledger.reset()?;
         self.answer(&Frame::RstStream { stream, code })?;
-        // A stream refused at its head has all of its window left.
-        let mut window = i64::from(self.config.stream_window);
-        if let Some(s) = self.streams.remove(&stream.value()) {
-            window = s.recv_window;
+        if let Some(mut s) = self.streams.remove(&stream.value()) {
+            s.peer_ended |= ended;
+            self.remember(stream, &s);
             self.release_connection(s.held);
             if let Some(error) = cause {
                 self.events.push_back(Queued::Reset {
@@ -1682,8 +1803,7 @@ impl<R: Role> Connection<R> {
                 });
             }
         }
-        self.remember_reset(stream.value(), window);
-        self.charge_reset()
+        Ok((Step::Nothing, paid))
     }
 
     /// Reads and handles one frame; `None` when the input holds no whole
@@ -1725,36 +1845,13 @@ impl<R: Role> Connection<R> {
                     return Err(ConnErrorKind::Protocol(Violation::ContinuationExpected));
                 }
                 self.start += len;
-                if self.excluded(stream) {
-                    self.charge_control()?;
-                    return Ok(Some(Step::Nothing));
-                }
-                if self.is_idle(stream.value()) {
-                    // PRIORITY can name an idle stream, but RST_STREAM must
-                    // not (RFC 9113 section 6.4), so a bad one cannot be
-                    // answered on its stream.
-                    return Err(if error == FrameError::ZeroIncrement {
-                        ConnErrorKind::Protocol(Violation::IdleStream {
-                            kind: frame::FrameType::WINDOW_UPDATE,
-                            stream,
-                        })
-                    } else {
-                        ConnErrorKind::Frame(error)
-                    });
-                }
-                if !self.streams.contains_key(&stream.value()) {
-                    // Closed: there is nothing left to reset. Such a frame
-                    // costs no more than any other for a closed stream.
-                    self.charge_control()?;
-                    return Ok(Some(Step::Nothing));
-                }
-                self.reset_for_peer(stream, StreamError::Frame(error))?;
-                return Ok(Some(Step::Nothing));
+                let (step, _paid) = self.stream_error(stream, error)?;
+                return Ok(Some(step));
             }
             Err(e) => return Err(ConnErrorKind::Frame(e)),
         };
         let at = self.start;
-        let step = self.handle(frame, at, len)?;
+        let (step, _paid) = self.handle(frame, at)?;
         if matches!(step, Step::Data { .. }) {
             self.pending_consume = len;
         } else {
@@ -1763,9 +1860,36 @@ impl<R: Role> Connection<R> {
         Ok(Some(step))
     }
 
+    /// A frame that breaks a rule of its stream only.
+    fn stream_error(&mut self, stream: StreamId, error: FrameError) -> Handled {
+        if !self.excluded(stream) {
+            if self.is_idle(stream.value()) {
+                // PRIORITY can name an idle stream, but RST_STREAM must
+                // not (RFC 9113 section 6.4), so a bad one cannot be
+                // answered on its stream.
+                return Err(if error == FrameError::ZeroIncrement {
+                    ConnErrorKind::Protocol(Violation::IdleStream {
+                        kind: frame::FrameType::WINDOW_UPDATE,
+                        stream,
+                    })
+                } else {
+                    ConnErrorKind::Frame(error)
+                });
+            }
+            if self.streams.contains_key(&stream.value()) {
+                return self.reset_for_peer(stream, StreamError::Frame(error), false);
+            }
+        }
+        // Closed: there is nothing left to reset. Such a frame costs no more
+        // than any other for a closed stream.
+        Ok((Step::Nothing, self.ledger.control()?))
+    }
+
+    /// What a frame costs is paid before anything goes out for it.
     #[allow(clippy::too_many_lines)]
-    fn handle(&mut self, f: Frame<'_>, at: usize, len: usize) -> Result<Step, Fail> {
-        if self.preface == Preface::FirstSettings {
+    fn handle(&mut self, f: Frame<'_>, at: usize) -> Handled {
+        let first = self.preface == Preface::FirstSettings;
+        if first {
             match f {
                 Frame::Settings(s) if !s.is_ack() => self.preface = Preface::Complete,
                 _ => return Err(ConnErrorKind::Protocol(Violation::SettingsFirst)),
@@ -1793,53 +1917,24 @@ impl<R: Role> Connection<R> {
                 let pad = u32::try_from(flow)
                     .unwrap_or(0)
                     .saturating_sub(u32::try_from(data.len()).unwrap_or(u32::MAX));
+                let size = u32::try_from(flow).unwrap_or(0);
                 let Some(s) = self.streams.get_mut(&stream.value()) else {
                     // Not open: the whole frame goes back to the window.
-                    self.release_connection(u32::try_from(flow).unwrap_or(0));
-                    if self.excluded(stream) {
-                        // As for a stream that was reset, below: the client
-                        // has yet to read the final GOAWAY.
-                        if flow > 0 && flow <= self.excluded_window {
-                            self.excluded_window -= flow;
-                        } else {
-                            self.charge_control()?;
-                        }
-                        return Ok(Step::Nothing);
-                    }
-                    let mut resets = self.recent_resets.iter_mut();
-                    if let Some(late) = resets.find(|late| late.id == stream.value()) {
-                        // What the peer sent before it read the reset is not
-                        // its fault, and a large window can hold more frames
-                        // of it than there is credit for.
-                        if flow > 0 && flow <= late.window {
-                            late.window -= flow;
-                        } else {
-                            self.charge_control()?;
-                        }
-                        return Ok(Step::Nothing);
-                    }
-                    if self.is_idle(stream.value()) {
-                        return Err(ConnErrorKind::Protocol(Violation::IdleStream {
-                            kind: frame::FrameType::DATA,
-                            stream,
-                        }));
-                    }
-                    if self.maybe_forgotten(stream.value()) {
-                        self.charge_control()?;
-                        return Ok(Step::Nothing);
-                    }
-                    return Err(ConnErrorKind::StreamClosed { stream });
+                    let paid = self.late_data(stream, flow, end_stream)?;
+                    self.release_connection(size);
+                    return Ok((Step::Nothing, paid));
                 };
-                if s.peer_ended {
-                    self.release_connection(u32::try_from(flow).unwrap_or(0));
-                    self.reset_for_peer(stream, StreamError::StreamClosed)?;
-                    return Ok(Step::Nothing);
-                }
                 // DATA before the final response head is malformed.
-                if R::CLIENT && s.response.is_none() {
-                    self.release_connection(u32::try_from(flow).unwrap_or(0));
-                    self.reset_for_peer(stream, StreamError::DataBeforeResponse)?;
-                    return Ok(Step::Nothing);
+                let early = R::CLIENT && s.response.is_none();
+                if s.peer_ended || early {
+                    let error = if s.peer_ended {
+                        StreamError::StreamClosed
+                    } else {
+                        StreamError::DataBeforeResponse
+                    };
+                    let handled = self.reset_for_peer(stream, error, end_stream)?;
+                    self.release_connection(size);
+                    return Ok(handled);
                 }
                 s.recv_window -= flow;
                 if s.recv_window < 0 {
@@ -1852,10 +1947,18 @@ impl<R: Role> Connection<R> {
                     None => true,
                 };
                 if !length_ok {
-                    self.release_connection(u32::try_from(flow).unwrap_or(0));
-                    self.reset_for_peer(stream, StreamError::BodyLength)?;
-                    return Ok(Step::Nothing);
+                    let handled =
+                        self.reset_for_peer(stream, StreamError::BodyLength, end_stream)?;
+                    self.release_connection(size);
+                    return Ok(handled);
                 }
+                let paid = if !data.is_empty() {
+                    self.ledger.work()
+                } else if end_stream {
+                    Paid::by(Bound::Stream)
+                } else {
+                    self.ledger.control()?
+                };
                 let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
                 s.held = s.held.saturating_add(data_len);
                 // Padding is never handed out, so it goes back at once. Even
@@ -1864,10 +1967,8 @@ impl<R: Role> Connection<R> {
                 self.stream_released(stream, pad);
                 self.release_connection(pad);
                 if data.is_empty() && !end_stream {
-                    self.charge_control()?;
-                    return Ok(Step::Nothing);
+                    return Ok((Step::Nothing, paid));
                 }
-                self.record_work();
                 if self.state == State::Open
                     && let (Some(b), Some(now)) = (&mut self.bdp, self.now)
                     && b.data(data.len(), now)
@@ -1884,12 +1985,13 @@ impl<R: Role> Connection<R> {
                 if end_stream {
                     self.end_peer(stream);
                 }
-                Ok(Step::Data {
+                let step = Step::Data {
                     stream,
                     at: payload_at,
                     len: data.len(),
                     end_stream,
-                })
+                };
+                Ok((step, paid))
             }
             Frame::Headers {
                 stream,
@@ -1908,7 +2010,7 @@ impl<R: Role> Connection<R> {
                         end_stream,
                         continuations: 0,
                     });
-                    Ok(Step::Nothing)
+                    Ok((Step::Nothing, Paid::by(Bound::Block)))
                 }
             }
             Frame::Continuation {
@@ -1923,28 +2025,24 @@ impl<R: Role> Connection<R> {
                 if b.continuations > self.config.max_continuations {
                     return Err(ConnErrorKind::ContinuationFlood);
                 }
+                let (stream, end_stream) = (b.stream, b.end_stream);
                 self.append_block(fragment)?;
                 if end_headers {
-                    let Some(b) = self.collecting.take() else {
-                        return Ok(Step::Nothing);
-                    };
-                    self.field_block(b.stream, b.end_stream)
+                    self.collecting = None;
+                    self.field_block(stream, end_stream)
                 } else {
-                    Ok(Step::Nothing)
+                    Ok((Step::Nothing, Paid::by(Bound::Block)))
                 }
             }
             Frame::PriorityUpdate { prioritized, field } => {
-                self.charge_control()?;
                 R::priority_update(self, prioritized, field)
             }
             Frame::Priority { .. } | Frame::Unknown { .. } => {
-                self.charge_control()?;
-                Ok(Step::Nothing)
+                Ok((Step::Nothing, self.ledger.control()?))
             }
             Frame::RstStream { stream, code } => {
                 if self.excluded(stream) {
-                    self.charge_control()?;
-                    return Ok(Step::Nothing);
+                    return Ok((Step::Nothing, self.ledger.control()?));
                 }
                 if self.is_idle(stream.value()) {
                     return Err(ConnErrorKind::Protocol(Violation::IdleStream {
@@ -1952,41 +2050,32 @@ impl<R: Role> Connection<R> {
                         stream,
                     }));
                 }
-                match self.streams.remove(&stream.value()) {
-                    Some(s) => {
-                        // Body bytes the application still held go back to
-                        // the connection window.
-                        self.release_connection(s.held);
-                        if !R::CLIENT {
-                            if !s.local_ended {
-                                self.charge_reset()?;
-                            }
-                            // Part of the response may still wait in the
-                            // output, where no slot stands for it any more.
-                            self.count_answer(s.ended_at)?;
-                        }
-                        self.events.push_back(Queued::Reset {
-                            stream,
-                            cause: ResetCause::Peer(code),
-                            unprocessed: code == ErrorCode::REFUSED_STREAM
-                                && s.response.is_none()
-                                && R::untouched(&s.role),
-                        });
-                    }
-                    None => {
-                        // The peer gave the stream up without reading its
-                        // end, which frees the slot. The response still waits
-                        // in the output, so from here on it counts as an
-                        // answer, or this would be the way to pile them up.
-                        let id = stream.value();
-                        if let Some(at) = self.closing.iter().position(|c| c.id == id) {
-                            let closing = self.closing.swap_remove(at);
-                            self.count_answer(closing.at)?;
-                        }
-                        self.charge_control()?;
-                    }
+                let paid = match self.streams.get(&stream.value()) {
+                    None => self.late_reset(stream)?,
+                    // A client paid for the stream with a request of its own, and
+                    // the server is done with a request that it has answered.
+                    Some(s) if R::CLIENT || s.local_ended => Paid::by(Bound::Stream),
+                    Some(_) => self.ledger.reset()?,
+                };
+                let Some(s) = self.streams.remove(&stream.value()) else {
+                    return Ok((Step::Nothing, paid));
+                };
+                if !R::CLIENT {
+                    // Part of the response may still wait in the
+                    // output, where no slot stands for it any more.
+                    self.count_answer(s.ended_at)?;
                 }
-                Ok(Step::Nothing)
+                // Body bytes the application still held go back to
+                // the connection window.
+                self.release_connection(s.held);
+                self.events.push_back(Queued::Reset {
+                    stream,
+                    cause: ResetCause::Peer(code),
+                    unprocessed: code == ErrorCode::REFUSED_STREAM
+                        && s.response.is_none()
+                        && R::untouched(&s.role),
+                });
+                Ok((Step::Nothing, paid))
             }
             Frame::Settings(s) => {
                 if s.is_ack() {
@@ -1996,12 +2085,13 @@ impl<R: Role> Connection<R> {
                     self.settings_unacked -= 1;
                     self.decoder
                         .set_max_size(self.config.header_table_size as usize);
-                    return Ok(Step::Nothing);
+                    return Ok((Step::Nothing, Paid::by(Bound::Once)));
                 }
-                self.settings_seen = self.settings_seen.saturating_add(1);
-                if self.settings_seen > 1 {
-                    self.charge_control()?;
-                }
+                let paid = if first {
+                    Paid::by(Bound::Once)
+                } else {
+                    self.ledger.control()?
+                };
                 // A setting may repeat. Preserve intermediate evictions and
                 // overflow checks in one pass, then visit each stream once.
                 let initial = self.peer.initial_window_size;
@@ -2020,8 +2110,7 @@ impl<R: Role> Connection<R> {
                             return Err(ConnErrorKind::Protocol(Violation::ConnectDisabled));
                         }
                         SettingId::NO_RFC7540_PRIORITIES
-                            if self.settings_seen > 1
-                                && self.peer.no_rfc7540_priorities != (value == 1) =>
+                            if !first && self.peer.no_rfc7540_priorities != (value == 1) =>
                         {
                             return Err(ConnErrorKind::Protocol(Violation::PrioritiesChanged));
                         }
@@ -2047,14 +2136,14 @@ impl<R: Role> Connection<R> {
                 if delta > 0 {
                     self.check_writable = true;
                 }
-                Ok(Step::Nothing)
+                Ok((Step::Nothing, paid))
             }
             Frame::PushPromise { .. } => Err(ConnErrorKind::Protocol(Violation::PushPromise)),
             Frame::Ping { ack, payload } => {
                 if ack {
                     if self.probe == Some(payload) {
                         self.probe = None;
-                        return Ok(Step::Nothing);
+                        return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }
                     // Our own sample's answer, at most one per one sent.
                     if payload == BDP_PING
@@ -2065,7 +2154,7 @@ impl<R: Role> Connection<R> {
                         if let Some(window) = grown {
                             self.grow_window(window);
                         }
-                        return Ok(Step::Nothing);
+                        return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }
                     if payload == SHUTDOWN_PING
                         && let State::Draining { ping_acked, .. } = &mut self.state
@@ -2083,26 +2172,31 @@ impl<R: Role> Connection<R> {
                             code: ErrorCode::NO_ERROR,
                             debug: b"",
                         });
+                        return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }
-                    self.charge_control()?;
+                    Ok((Step::Nothing, self.ledger.control()?))
                 } else {
-                    self.charge_control()?;
+                    let paid = self.ledger.control()?;
                     self.answer(&Frame::Ping { ack: true, payload })?;
+                    Ok((Step::Nothing, paid))
                 }
-                Ok(Step::Nothing)
             }
             Frame::GoAway {
                 code, last_stream, ..
             } => {
-                match self.peer_goaway.replace(PeerGoAway { code, last_stream }) {
-                    None => self.events.push_back(Queued::GoAway(code)),
+                let paid = match self.peer_goaway {
+                    None => {
+                        self.events.push_back(Queued::GoAway(code));
+                        Paid::by(Bound::Once)
+                    }
                     // The requests above the earlier one may have been sent
                     // again already.
                     Some(earlier) if last_stream.value() > earlier.last_stream.value() => {
                         return Err(ConnErrorKind::Protocol(Violation::GoAwayRaised));
                     }
-                    Some(_) => self.charge_control()?,
-                }
+                    Some(_) => self.ledger.control()?,
+                };
+                self.peer_goaway = Some(PeerGoAway { code, last_stream });
                 if R::CLIENT {
                     let left_out: Vec<u32> = self
                         .streams
@@ -2112,7 +2206,7 @@ impl<R: Role> Connection<R> {
                     for id in left_out {
                         if let Some(s) = self.streams.remove(&id) {
                             // A server that had begun to answer it may go on.
-                            self.remember_reset(id, s.recv_window);
+                            self.remember(StreamId::masked(id), &s);
                             self.release_connection(s.held);
                             self.events.push_back(Queued::Reset {
                                 stream: StreamId::masked(id),
@@ -2122,21 +2216,22 @@ impl<R: Role> Connection<R> {
                         }
                     }
                 }
-                Ok(Step::Nothing)
+                Ok((Step::Nothing, paid))
             }
             Frame::WindowUpdate { stream, increment } => {
-                self.charge_control()?;
                 let inc = i64::from(increment);
                 if stream.is_zero() {
-                    self.send_window += inc;
-                    if self.send_window > i64::from(MAX_WINDOW) {
+                    if self.send_window + inc > i64::from(MAX_WINDOW) {
                         return Err(ConnErrorKind::FlowControl);
                     }
+                    let paid = self.ledger.update()?;
+                    self.send_window += inc;
                     self.check_writable = true;
-                    return Ok(Step::Nothing);
+                    return Ok((Step::Nothing, paid));
                 }
                 if self.excluded(stream) {
-                    return Ok(Step::Nothing);
+                    // This side never sent anything there.
+                    return Ok((Step::Nothing, self.ledger.control()?));
                 }
                 if self.is_idle(stream.value()) {
                     return Err(ConnErrorKind::Protocol(Violation::IdleStream {
@@ -2146,24 +2241,20 @@ impl<R: Role> Connection<R> {
                 }
                 let room = self.has_data_room();
                 let Some(s) = self.streams.get_mut(&stream.value()) else {
-                    return Ok(Step::Nothing);
+                    // It gives back what was sent before the stream closed. A
+                    // stream that closed unused cannot be told from one that
+                    // carried that, and the credit is bounded either way.
+                    return Ok((Step::Nothing, self.ledger.update()?));
                 };
+                if s.send_window + inc > i64::from(MAX_WINDOW) {
+                    return self.reset_for_peer(stream, StreamError::FlowControl, false);
+                }
+                let paid = self.ledger.update()?;
                 s.send_window += inc;
-                if s.send_window > i64::from(MAX_WINDOW) {
-                    self.reset_for_peer(stream, StreamError::FlowControl)?;
-                    return Ok(Step::Nothing);
-                }
                 if room && self.send_window > 0 && s.take_writable() {
-                    return Ok(Step::Writable(stream));
+                    return Ok((Step::Writable(stream), paid));
                 }
-                Ok(Step::Nothing)
-            }
-            // `Frame` is non-exhaustive for callers, not for this crate.
-            #[allow(unreachable_patterns)]
-            _ => {
-                let _ = len;
-                self.charge_control()?;
-                Ok(Step::Nothing)
+                Ok((Step::Nothing, paid))
             }
         }
     }
@@ -2177,7 +2268,7 @@ impl<R: Role> Connection<R> {
     }
 
     /// A complete field block: a new request, or trailers.
-    fn field_block(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
+    fn field_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
         self.field_blocks = self.field_blocks.wrapping_add(1);
         // Decode first, whatever happens to the stream: the HPACK table must
         // stay in step with the peer's.
@@ -2188,8 +2279,7 @@ impl<R: Role> Connection<R> {
         self.block = block;
         decoded.map_err(ConnErrorKind::Hpack)?;
         if self.excluded(stream) {
-            self.charge_control()?;
-            return Ok(Step::Nothing);
+            return Ok((Step::Nothing, self.ledger.control()?));
         }
         // RFC 9113 section 8.5 forbids HEADERS on a connected stream.
         // As with any stream error, decode the entire block before resetting.
@@ -2205,11 +2295,11 @@ impl<R: Role> Connection<R> {
                     reason: Rejection::Malformed(Malformed::TunnelHeaders),
                 });
             }
-            self.reset_for_peer(
+            return self.reset_for_peer(
                 stream,
                 StreamError::Fields(Rejection::Malformed(Malformed::TunnelHeaders)),
-            )?;
-            return Ok(Step::Nothing);
+                end_stream,
+            );
         }
         R::headers(self, stream, end_stream)
     }
@@ -2220,7 +2310,7 @@ impl<R: Role> Connection<R> {
             s.peer_ended = true;
         }
         if R::CLIENT {
-            self.completed = self.completed.saturating_add(1);
+            self.ledger.completed();
         }
         self.close_if_done(stream);
     }
@@ -2238,7 +2328,7 @@ impl<R: Role> Connection<R> {
             s.local_ended = true;
         }
         if !R::CLIENT {
-            self.completed = self.completed.saturating_add(1);
+            self.ledger.completed();
         }
         self.close_if_done(stream);
     }
@@ -2478,9 +2568,7 @@ impl<R: Role> Connection<R> {
             let mut chunks = taken.chunks(max_frame.max(1)).peekable();
             while let Some(chunk) = chunks.next() {
                 let last = chunks.peek().is_none();
-                // The peer's `WINDOW_UPDATE`s answer these, and may arrive
-                // after the stream closed: they are weighed against them.
-                self.record_work();
+                self.ledger.sent(chunk.len());
                 self.write_frame(&Frame::Data {
                     stream,
                     end_stream: end && last,
@@ -2546,7 +2634,7 @@ impl<R: Role> Connection<R> {
         if let Some(s) = self.streams.remove(&stream.value()) {
             self.write_frame(&Frame::RstStream { stream, code });
             self.hold_slot(stream, self.written());
-            self.remember_reset(stream.value(), s.recv_window);
+            self.remember(stream, &s);
             self.release_connection(s.held);
         }
     }

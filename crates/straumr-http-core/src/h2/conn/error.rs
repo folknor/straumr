@@ -136,16 +136,17 @@ pub enum ConnErrorKind {
         /// The stream.
         stream: StreamId,
     },
-    /// Budget: streams reset (by this side for the peer's errors, and on a
-    /// server also by the client) outnumber the responses completed
-    /// (CVE-2023-44487 and the resets a peer provokes with bad frames).
+    /// Budget: a stream was reset (by this side for the peer's error, or on a
+    /// server by the client) with no credit for resets left (CVE-2023-44487 and the resets a peer provokes with bad frames). See
+    /// [`Config::reset_budget`](super::Config::reset_budget).
     RapidReset,
     /// Budget: more `CONTINUATION` frames in one field block than allowed.
     ContinuationFlood,
     /// Budget: a field block's bytes over the block budget.
     HeaderBlockTooLarge,
-    /// Budget: `SETTINGS`, `PING`, priority, empty `DATA`, unknown, and
-    /// similar frames outnumber the useful work done.
+    /// Budget: a `SETTINGS`, `PING`, priority, empty `DATA`, unknown, or similar
+    /// frame with no credit for control frames left. See
+    /// [`Config::control_budget`](super::Config::control_budget).
     ControlFlood,
     /// Budget: answers to the peer's frames (`PING` and `SETTINGS`
     /// acknowledgments, resets, window updates, and responses to requests it

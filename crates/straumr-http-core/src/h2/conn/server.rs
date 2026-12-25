@@ -30,20 +30,20 @@ impl sealed::Sealed for Server {
     fn untouched(_: &ServerStream) -> bool {
         false
     }
-    fn headers(conn: &mut ServerConn, stream: StreamId, end: bool) -> Result<Step, Fail> {
+    fn sections_due(_: &ServerStream, _: bool, _: u16) -> u32 {
+        // The trailers.
+        1
+    }
+    fn headers(conn: &mut ServerConn, stream: StreamId, end: bool) -> Handled {
         conn.request_block(stream, end)
     }
-    fn priority_update(
-        conn: &mut ServerConn,
-        stream: StreamId,
-        field: &[u8],
-    ) -> Result<Step, Fail> {
+    fn priority_update(conn: &mut ServerConn, stream: StreamId, field: &[u8]) -> Handled {
         conn.update_priority(stream, field)
     }
 }
 
 impl Connection<Server> {
-    fn update_priority(&mut self, prioritized: StreamId, field: &[u8]) -> Result<Step, Fail> {
+    fn update_priority(&mut self, prioritized: StreamId, field: &[u8]) -> Handled {
         if !prioritized.is_client_initiated() {
             // A server never pushes, so an even stream is wrong
             // (RFC 9218 section 7.1).
@@ -51,11 +51,12 @@ impl Connection<Server> {
                 stream: prioritized,
             }));
         }
+        let paid = self.ledger.control()?;
         if self.excluded(prioritized) {
-            return Ok(Step::Nothing);
+            return Ok((Step::Nothing, paid));
         }
         let Some(priority) = PriorityParams::try_parse(field) else {
-            return Ok(Step::Nothing);
+            return Ok((Step::Nothing, paid));
         };
         let id = prioritized.value();
         if let Some(s) = self.streams.get_mut(&id) {
@@ -68,12 +69,60 @@ impl Connection<Server> {
         {
             let _ = self.pending_priority.insert(id, priority);
         }
-        Ok(Step::Nothing)
+        Ok((Step::Nothing, paid))
     }
-    fn request_block(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
+
+    /// Resets a request that never became a stream here, for the client's fault.
+    fn refuse(&mut self, stream: StreamId, code: ErrorCode, end_stream: bool) -> Handled {
+        let paid = self.ledger.reset()?;
+        self.reset_unopened(stream, code, end_stream)?;
+        Ok((Step::Nothing, paid))
+    }
+
+    fn reset_unopened(
+        &mut self,
+        stream: StreamId,
+        code: ErrorCode,
+        end_stream: bool,
+    ) -> Result<(), Fail> {
+        self.answer(&Frame::RstStream { stream, code })?;
+        let window = self.config.stream_window;
+        self.remember_late(Late::unopened(stream, window, end_stream));
+        Ok(())
+    }
+
+    /// Answers a request that is over the limit. The application never sees it.
+    fn refuse_oversized(&mut self, stream: StreamId, end_stream: bool) -> Handled {
+        self.events.push_back(Queued::Rejected {
+            stream,
+            reason: Rejection::HeadersTooLarge,
+        });
+        // It is charged as a reset, and is no response completed: that would pay
+        // for the charge, several times over.
+        let paid = self.ledger.reset()?;
+        let status = crate::status::REQUEST_HEADER_FIELDS_TOO_LARGE.into();
+        let section = Section::response(Kind::Other, status, &[], true);
+        debug_assert!(section.is_ok(), "there are no fields to refuse");
+        if let Ok((section, _)) = section {
+            let _ = self.write_section(stream, section);
+        }
+        if end_stream {
+            self.hold_slot(stream, self.written());
+        } else {
+            // Ask the client to stop sending the body (RFC 9113 8.1).
+            self.reset_unopened(stream, ErrorCode::NO_ERROR, end_stream)?;
+        }
+        Ok((Step::Nothing, paid))
+    }
+
+    fn request_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
         let id = stream.value();
-        if self.streams.contains_key(&id) {
-            return self.trailers(stream, end_stream);
+        if let Some(s) = self.streams.get(&id) {
+            if let Some(error) = self.trailers_error(s, end_stream) {
+                return self.reset_for_peer(stream, error, end_stream);
+            }
+            self.end_peer(stream);
+            return Ok((Step::Trailers(stream), Paid::by(Bound::Stream)));
         }
         // Whatever came before it: no such stream was ever open or closed.
         if !stream.is_client_initiated() {
@@ -81,8 +130,7 @@ impl Connection<Server> {
         }
         if id <= self.last_peer_stream {
             if self.recently_reset(id) {
-                self.charge_control()?;
-                return Ok(Step::Nothing);
+                return Ok((Step::Nothing, self.late_section(stream, end_stream)?));
             }
             return Err(ConnErrorKind::StreamClosed { stream });
         }
@@ -102,10 +150,11 @@ impl Connection<Server> {
                 stream,
                 reason: Rejection::TooManyStreams,
             });
-            self.send_reset(stream, ErrorCode::REFUSED_STREAM, None)?;
-            return Ok(Step::Nothing);
+            return self.refuse(stream, ErrorCode::REFUSED_STREAM, end_stream);
         }
-        self.record_work();
+        if self.list.is_oversized() {
+            return self.refuse_oversized(stream, end_stream);
+        }
         let mut s = Stream {
             peer_ended: end_stream,
             local_ended: false,
@@ -122,35 +171,6 @@ impl Connection<Server> {
             wants_write: false,
             ended_at: 0,
         };
-        if self.list.is_oversized() {
-            // Answered here; the application never sees it.
-            let _ = self.streams.insert(id, s);
-            self.events.push_back(Queued::Rejected {
-                stream,
-                reason: Rejection::HeadersTooLarge,
-            });
-            // It is charged as a reset below. To count it as a response
-            // completed too would pay for that charge, several times over.
-            let completed = self.completed;
-            // Nothing here can be refused: the stream is new and the head
-            // has no regular fields.
-            let sent = self.send_head(
-                stream,
-                crate::status::REQUEST_HEADER_FIELDS_TOO_LARGE.into(),
-                &[],
-                true,
-            );
-            debug_assert_eq!(sent, Ok(ResponsePlan::Ended));
-            self.completed = completed;
-            if !end_stream {
-                // Ask the client to stop sending the body (RFC 9113 8.1).
-                self.send_reset(stream, ErrorCode::NO_ERROR, None)?;
-            } else {
-                self.charge_reset()?;
-            }
-            let _ = self.streams.remove(&id);
-            return Ok(Step::Nothing);
-        }
         let mapped = match fields::map_request(
             &self.list,
             end_stream,
@@ -165,8 +185,7 @@ impl Connection<Server> {
                     stream,
                     reason: Rejection::Malformed(reason),
                 });
-                self.send_reset(stream, ErrorCode::PROTOCOL_ERROR, None)?;
-                return Ok(Step::Nothing);
+                return self.refuse(stream, ErrorCode::PROTOCOL_ERROR, end_stream);
             }
         };
         s.request_length = mapped.request_length;
@@ -175,13 +194,14 @@ impl Connection<Server> {
         s.role.priority = pending.unwrap_or_else(|| self.field_priority());
         let priority = s.role.priority;
         let _ = self.streams.insert(id, s);
-        Ok(Step::Request {
+        let step = Step::Request {
             stream,
             head: mapped.head,
             scheme: mapped.scheme,
             priority,
             end_stream,
-        })
+        };
+        Ok((step, self.ledger.work()))
     }
 
     /// The `priority` field of the request just decoded; several fields
@@ -203,13 +223,10 @@ impl Connection<Server> {
         PriorityParams::parse(&joined)
     }
 
-    fn trailers(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
-        let Some(s) = self.streams.get(&stream.value()) else {
-            return Ok(Step::Nothing);
-        };
+    /// What is wrong with a section on an open stream, if it is not its trailers.
+    fn trailers_error(&self, s: &Stream<ServerStream>, end_stream: bool) -> Option<StreamError> {
         if s.peer_ended {
-            self.reset_for_peer(stream, StreamError::StreamClosed)?;
-            return Ok(Step::Nothing);
+            return Some(StreamError::StreamClosed);
         }
         let problem = if !end_stream {
             Some(Rejection::Malformed(Malformed::TrailersWithoutEnd))
@@ -222,16 +239,9 @@ impl Connection<Server> {
                 .err()
                 .map(Rejection::Malformed)
         };
-        if let Some(reason) = problem {
-            self.reset_for_peer(stream, StreamError::Fields(reason))?;
-            return Ok(Step::Nothing);
-        }
-        self.end_peer(stream);
-        Ok(Step::Trailers(stream))
+        problem.map(StreamError::Fields)
     }
 
-    /// The server's response head (`send_headers`, and the connection's
-    /// own `431`).
     fn send_head(
         &mut self,
         stream: StreamId,
