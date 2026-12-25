@@ -1,1 +1,77 @@
-# -- ws: WebSocket messages in volume, and blocking connections (ws-idle is in benches-http.toml)
+# -- ws: WebSocket messages in volume, openings, and blocking connections at rest
+#
+# ws-messages and ws-handshake do fixed work through straumr_ws's drivers, the
+# other end being raw frames in another process or in memory. ws-blocking-idle
+# is a fixed observation. What each measures, how to read it and which arms to
+# compare is in its script's header comment. ws-idle, the one for the Tokio
+# server at rest, is in benches-http.toml.
+
+[bench.ws-messages]
+script_file = "../benches/ws/ws-messages.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "WebSocket messages over one connection, by driver, side, direction, size and way to receive and send"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.driver = { choices = ["blocking", "tokio", "tokio-split"], default = "blocking", help = "blocking: over a TimedSocket; tokio: on a current-thread runtime; tokio-split: its two halves in two tasks" }
+params.side = { choices = ["server", "client"], default = "server", help = "the measured end; a client masks what it sends, a server unmasks what it receives" }
+params.flow = { choices = ["echo", "recv", "send"], default = "echo", help = "echo: a closed loop, latency; recv, send: one way, as fast as it goes" }
+params.content = { choices = ["text", "wide", "binary", "ping"], default = "text", help = "text: ASCII; wide: UTF-8 of two to four bytes a character; ping: Pings, answered by the connection itself" }
+params.size = { integer = "u32", min = 1, max = 1048576, default = "200", help = "payload bytes of a message" }
+params.frame = { integer = "u32", min = 0, max = 1048575, default = "0", help = "payload bytes of a frame, both ways; 0: a message is one frame, else 125 or more and less than the size" }
+params.recv = { choices = ["owned", "into"], default = "owned", help = "owned: read, recv; into: read_into, recv_into with one buffer" }
+params.send = { choices = ["each", "queued", "prepared"], default = "each", help = "each: send; queued: a batch of depth, then one flush; prepared: send_prepared, servers only" }
+params.depth = { integer = "u32", min = 1, max = 1024, default = "1", help = "echo: messages in a batch, all received before the first is sent back; send: messages in a queued batch" }
+params.empty = { integer = "u32", min = 0, max = 10000, default = "0", help = "echo: receives that find nothing between a batch and its answers" }
+params.keepalive = { choices = ["off", "armed"], default = "off", help = "armed: a ping interval and an idle timeout of hours, so the timers run and none is due" }
+params.transport = { choices = ["tcp", "memory"], default = "tcp", help = "tcp: a peer process over loopback; memory: no socket and no peer, for differences too small for loopback" }
+params.messages = { integer = "u64", min = 1, help = "messages in the window, a multiple of depth; by default about 20 seconds of them in calibration" }
+
+[bench.ws-handshake]
+script_file = "../benches/ws/ws-handshake.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Opening handshakes of a WebSocket server or client, one after another over one stream"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "the driver that accepts or connects" }
+params.side = { choices = ["server", "client"], default = "server", help = "the measured end" }
+params.entries = { integer = "u32", min = 0, max = 1024, default = "0", help = "server: this many hosts, origins and subprotocols in the policy, the last of each matching; 0: the default policy" }
+params.offers = { integer = "u32", min = 0, max = 64, default = "2", help = "subprotocols the client offers, the last one known to the server" }
+params.transport = { choices = ["tcp", "memory"], default = "tcp", help = "tcp: a peer process over loopback; memory: no socket and no peer" }
+params.handshakes = { integer = "u64", min = 1, default = "1000000", help = "handshakes in the window (11 to 14 us each over tcp in calibration, 2 to 4 in memory, where ten million make a steady run)" }
+
+[bench.ws-blocking-idle]
+script_file = "../benches/ws/ws-blocking-idle.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+# A fixed observation, not a ranked wall: one iteration, and its record is
+# the result.
+iterations = 1
+description = "Memory, reads, wakes and answers of blocking WebSocket connections at rest over a fixed observation"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.side = { choices = ["server", "client"], default = "server", help = "the measured end" }
+params.connections = { integer = "u32", min = 1, max = 4096, default = "100", help = "connections, each with a thread that reads; raise the descriptor limit first for many" }
+params.traffic = { choices = ["silent", "ping", "messages"], default = "silent", help = "what the peer sends each connection every interval: nothing, a Ping, or a burst of text messages, which are sent back" }
+params.interval = { integer = "u32", min = 1, max = 600000, default = "1000", help = "milliseconds between two of them" }
+params.burst = { integer = "u32", min = 1, max = 1024, default = "10", help = "messages in a burst" }
+params.size = { integer = "u32", min = 1, max = 65536, default = "200", help = "payload bytes of a message" }
+params.read-timeout = { integer = "u32", min = 0, max = 600000, default = "1000", help = "the read timeout of each stream in milliseconds; 0: none" }
+params.ping-interval = { integer = "u32", min = 0, max = 600000, default = "0", help = "the ping interval of the measured keepalive in milliseconds; 0: off" }
+params.seconds = { integer = "u32", min = 2, max = 600, default = "20", help = "the observation, in seconds" }

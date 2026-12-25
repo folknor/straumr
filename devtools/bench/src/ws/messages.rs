@@ -1,0 +1,676 @@
+//! `ws-messages`: a fixed number of messages over one connection, on the side
+//! and through the driver asked for.
+//!
+//! * `--flow echo`: a closed loop. A batch of `--depth` messages arrives, the
+//!   measured side receives all of it, then makes `--empty` receives that find
+//!   nothing, and then sends as many messages back. Only the last of them lets
+//!   the other end send the next batch, so the empty receives are certain and
+//!   neither end can fill the buffers of the other while both write.
+//! * `--flow recv`: messages arrive as fast as they are taken. One small
+//!   message at the end acknowledges them.
+//! * `--flow send`: messages are sent as fast as the other end takes and checks
+//!   them. Its acknowledgment ends the window.
+//!
+//! An echo sends the received message itself where the receive gave it away
+//! (`--recv owned`). Everything else that is sent is made in setup, and Tokio's
+//! `send` and `feed`, which take a message for good, get a clone.
+//!
+//! The Tokio drivers run on a current-thread runtime. With `tokio-split` the
+//! halves belong to two tasks in an echo, where a received batch goes to the
+//! sender through a channel and the receiver goes back to receive at once, and
+//! in a send, where the receiver waits for the acknowledgment all the time. A
+//! one-way receive has one task and an idle sending half.
+//!
+//! A sender that fails leaves nobody waiting: its connection has failed, which
+//! wakes the other half. The bench's deadline ends what is wrong otherwise.
+//!
+//! The connection skips the opening handshake, which has a workload of its own.
+
+use super::peer::{self, Peer};
+use super::shape::{ACK, Content, Flow, Plan, Side};
+use super::wire::{Counted, Counts, Impatient, Memory, PATIENCE};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use std::future::poll_fn;
+use std::io::{Read, Write};
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+use straumr_ws::{
+    Connection, Keepalive, Limits, Message, MessageKind, NonZeroDuration, PreparedMessage,
+    Received, blocking, tokio as ws,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Driver {
+    Blocking,
+    Tokio,
+    Split,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sending {
+    Each,
+    Queued,
+    Prepared,
+}
+
+/// What the measured side does.
+struct Load {
+    plan: Plan,
+    into: bool,
+    sending: Sending,
+    empty: usize,
+    keepalive: bool,
+    message: Message,
+    prepared: PreparedMessage,
+}
+
+impl Load {
+    /// Whether an echo sends back what it received.
+    fn keeps(&self) -> bool {
+        self.plan.flow == Flow::Echo
+            && self.plan.content != Content::Ping
+            && !self.into
+            && self.sending != Sending::Prepared
+    }
+
+    fn limits(plan: &Plan) -> Result<Limits, Failure> {
+        if plan.frame == 0 {
+            return Ok(Limits::new());
+        }
+        Limits::new()
+            .try_with_send_frame(plan.frame as u64)
+            .map_err(|e| e.to_string())
+    }
+
+    fn connection(&self) -> Result<Connection, Failure> {
+        let connection = match self.plan.side {
+            Side::Server => Connection::server(),
+            Side::Client => Connection::try_client().map_err(|e| e.to_string())?,
+        };
+        let connection = connection.with_limits(Self::limits(&self.plan)?);
+        if !self.keepalive {
+            return Ok(connection);
+        }
+        // Armed on every connection, and due on none.
+        let hour = NonZeroDuration::new(Duration::from_secs(3600)).ok_or("an hour is not zero")?;
+        Ok(connection.with_keepalive(
+            Keepalive::new()
+                .with_ping_interval(hour)
+                .with_idle_timeout(2 * hour.get()),
+        ))
+    }
+
+    /// The length and the kind. The bytes come back in an echo, where the other
+    /// end compares them, and text was validated by the connection.
+    fn check(&self, message: &Message) -> Outcome {
+        let len = match (message, self.plan.content) {
+            (Message::Text(text), Content::Text | Content::Wide) => text.len(),
+            (Message::Binary(data), Content::Binary) => data.len(),
+            (Message::Ping(data), Content::Ping) => data.as_ref().len(),
+            _ => return Err(format!("received {message:?}")),
+        };
+        self.check_len(len)
+    }
+
+    fn check_into(&self, received: &Received, buf: &[u8]) -> Outcome {
+        match (received, self.plan.content) {
+            (Received::Data(MessageKind::Text), Content::Text | Content::Wide)
+            | (Received::Data(MessageKind::Binary), Content::Binary) => self.check_len(buf.len()),
+            (Received::Control(message), _) => self.check(message),
+            _ => Err(format!("received {received:?}")),
+        }
+    }
+
+    fn check_len(&self, len: usize) -> Outcome {
+        if len == self.plan.size {
+            Ok(())
+        } else {
+            Err(format!("received a message of {len} bytes"))
+        }
+    }
+}
+
+fn check_ack(message: &Message) -> Outcome {
+    match message {
+        Message::Binary(data) if data == ACK => Ok(()),
+        _ => Err(format!("received {message:?}, not the acknowledgment")),
+    }
+}
+
+/// The measured window with the calls that fell into it.
+struct Window<'a> {
+    phases: Phases<'a>,
+    counts: Arc<Counts>,
+    before: [u64; 3],
+    calls: [u64; 3],
+    took: Duration,
+}
+
+impl Window<'_> {
+    fn open(&mut self) {
+        self.before = self.counts.now();
+        self.phases.open_window();
+    }
+
+    fn close(&mut self) {
+        self.took = self.phases.close_window();
+        let after = self.counts.now();
+        for ((calls, after), before) in self.calls.iter_mut().zip(after).zip(self.before) {
+            *calls = after - before;
+        }
+    }
+
+    fn empty(&self) -> u64 {
+        let [_, empty, _] = self.counts.now();
+        empty
+    }
+
+    /// A forced receive must have read exactly once and found nothing.
+    fn found_nothing(&self, before: u64) -> Outcome {
+        let reads = self.empty() - before;
+        if reads == 1 {
+            Ok(())
+        } else {
+            Err(format!("a receive found nothing in {reads} reads"))
+        }
+    }
+}
+
+pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    let plan = Plan::parse(args)?;
+    let driver_name = args.choice("driver", &["blocking", "tokio", "tokio-split"])?;
+    let driver = match driver_name.as_str() {
+        "tokio" => Driver::Tokio,
+        "tokio-split" => Driver::Split,
+        _ => Driver::Blocking,
+    };
+    let recv = args.choice("recv", &["owned", "into"])?;
+    let send = args.choice("send", &["each", "queued", "prepared"])?;
+    let sending = match send.as_str() {
+        "queued" => Sending::Queued,
+        "prepared" => Sending::Prepared,
+        _ => Sending::Each,
+    };
+    let empty = usize::try_from(args.u64("empty")?).map_err(|e| format!("--empty: {e}"))?;
+    let keepalive = args.choice("keepalive", &["off", "armed"])?;
+    let transport = args.choice("transport", &["tcp", "memory"])?;
+    if empty > 0 && (plan.flow != Flow::Echo || plan.content == Content::Ping) {
+        return Err("--empty is for an echo of messages".to_owned());
+    }
+    if plan.flow == Flow::Send && recv == "into" {
+        return Err("--recv into: a send receives nothing".to_owned());
+    }
+    if sending != Sending::Each && (plan.flow == Flow::Recv || plan.content == Content::Ping) {
+        return Err("--send is for messages that are sent".to_owned());
+    }
+    if sending == Sending::Prepared && plan.side == Side::Client {
+        return Err("--send prepared is for a server: a client masks every frame".to_owned());
+    }
+
+    let phases = Phases::start(markers);
+    let limits = Load::limits(&plan)?;
+    let (message, prepared) = match plan.content {
+        Content::Text | Content::Wide => {
+            let text = String::from_utf8(plan.payload()).map_err(|e| e.to_string())?;
+            let prepared = PreparedMessage::text_with(&text, &limits);
+            (Message::Text(text), prepared)
+        }
+        Content::Binary | Content::Ping => {
+            let data = plan.payload();
+            let prepared = PreparedMessage::binary_with(&data, &limits);
+            (Message::Binary(data), prepared)
+        }
+    };
+    let load = Arc::new(Load {
+        into: recv == "into",
+        sending,
+        empty,
+        keepalive: keepalive == "armed",
+        message,
+        prepared,
+        plan,
+    });
+    let counts = Arc::new(Counts::default());
+    let mut window = Window {
+        phases,
+        counts: Arc::clone(&counts),
+        before: [0; 3],
+        calls: [0; 3],
+        took: Duration::ZERO,
+    };
+    let peer = if transport == "tcp" {
+        Some(Peer::start("ws-peer", &load.plan.args())?)
+    } else {
+        None
+    };
+    if driver == Driver::Blocking {
+        if let Some(peer) = &peer {
+            let socket = peer::timed(peer.dial()?).map_err(|e| e.to_string())?;
+            run_blocking(&load, Counted::new(socket, &counts), &mut window)?;
+        } else {
+            let memory = Memory::new(&load.plan);
+            run_blocking(&load, Counted::new(memory, &counts), &mut window)?;
+        }
+    } else {
+        let split = driver == Driver::Split;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(async {
+            if let Some(peer) = &peer {
+                let socket = peer.dial()?;
+                socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+                let socket = tokio::net::TcpStream::from_std(socket).map_err(|e| e.to_string())?;
+                run_tokio(&load, Counted::new(socket, &counts), &mut window, split).await
+            } else {
+                let memory = Memory::new(&load.plan);
+                run_tokio(&load, Counted::new(memory, &counts), &mut window, split).await
+            }
+        })?;
+    }
+    if let Some(peer) = peer {
+        peer.finish(report)?;
+    }
+
+    let plan = &load.plan;
+    let Window {
+        phases,
+        calls: [reads, empty_reads, writes],
+        took,
+        ..
+    } = window;
+    phases.finish(report);
+    report.put("driver", driver_name);
+    report.put("recv", recv);
+    report.put("send", send);
+    report.put("empty", empty);
+    report.put("keepalive", keepalive);
+    report.put("transport", transport);
+    for [name, value] in plan.args().as_chunks::<2>().0 {
+        report.put(name.trim_start_matches('-'), value);
+    }
+    report.put("warmup_messages", plan.warmup());
+    let messages = plan.messages as f64;
+    let seconds = took.as_secs_f64();
+    report.put("us_per_message", format!("{:.4}", seconds * 1e6 / messages));
+    report.put(
+        "payload_mb_per_s",
+        format!("{:.1}", messages * plan.size as f64 / seconds / 1e6),
+    );
+    for (name, calls) in [
+        ("reads_per_message", reads),
+        ("empty_reads_per_message", empty_reads),
+        ("writes_per_message", writes),
+    ] {
+        report.put(name, format!("{:.4}", calls as f64 / messages));
+    }
+    Ok(())
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "it is given to map_err")]
+fn failed(e: straumr_ws::Error) -> Failure {
+    format!("the measured side: {e}")
+}
+
+// ---------------------------------------------------------------------------
+// Blocking
+
+type Blocking<S> = blocking::WebSocket<Counted<S>>;
+
+fn run_blocking<S: Read + Write + Impatient>(
+    load: &Load,
+    stream: Counted<S>,
+    window: &mut Window<'_>,
+) -> Outcome {
+    let mut ws = blocking::WebSocket::from_upgraded(stream, &[], load.connection()?);
+    let plan = &load.plan;
+    let depth = plan.depth as u64;
+    let (warmup, total) = (plan.warmup(), plan.total());
+    let mut buf = Vec::new();
+    let mut held = Vec::with_capacity(plan.depth);
+    match plan.flow {
+        Flow::Echo => {
+            for round in 0..total / depth {
+                if round * depth == warmup {
+                    window.open();
+                }
+                for _ in 0..depth {
+                    blocking_receive(&mut ws, load, &mut buf, &mut held)?;
+                }
+                if load.empty > 0 {
+                    ws.get_mut().stream.wait(false);
+                    for _ in 0..load.empty {
+                        let before = window.empty();
+                        match ws.read() {
+                            Err(e) if e.is_timeout() => {}
+                            other => return Err(format!("an empty read gave {other:?}")),
+                        }
+                        window.found_nothing(before)?;
+                    }
+                    ws.get_mut().stream.wait(true);
+                }
+                blocking_send(&mut ws, load, &mut held)?;
+            }
+        }
+        Flow::Recv => {
+            for message in 0..total {
+                if message == warmup {
+                    window.open();
+                }
+                blocking_receive(&mut ws, load, &mut buf, &mut held)?;
+            }
+            ws.send_binary(ACK).map_err(failed)?;
+        }
+        Flow::Send => {
+            for round in 0..total / depth {
+                if round * depth == warmup {
+                    window.open();
+                }
+                blocking_send(&mut ws, load, &mut held)?;
+            }
+            check_ack(&ws.read().map_err(failed)?)?;
+        }
+    }
+    window.close();
+    Ok(())
+}
+
+fn blocking_receive<S: Read + Write>(
+    ws: &mut Blocking<S>,
+    load: &Load,
+    buf: &mut Vec<u8>,
+    held: &mut Vec<Message>,
+) -> Outcome {
+    if load.into {
+        let received = ws.read_into(buf).map_err(failed)?;
+        return load.check_into(&received, buf);
+    }
+    let message = ws.read().map_err(failed)?;
+    load.check(&message)?;
+    if load.keeps() {
+        held.push(message);
+    }
+    Ok(())
+}
+
+/// Sends one batch: what is held, or the message made in setup.
+fn blocking_send<S: Read + Write>(
+    ws: &mut Blocking<S>,
+    load: &Load,
+    held: &mut Vec<Message>,
+) -> Outcome {
+    if load.plan.content == Content::Ping {
+        return Ok(());
+    }
+    for i in 0..load.plan.depth {
+        let message = held.get(i).unwrap_or(&load.message);
+        match load.sending {
+            Sending::Each => ws.send(message).map_err(failed)?,
+            Sending::Queued => ws
+                .connection_mut()
+                .send(message)
+                .map_err(|e| e.to_string())?,
+            Sending::Prepared => {
+                ws.connection_mut()
+                    .send_prepared(&load.prepared)
+                    .map_err(|e| e.to_string())?;
+                ws.flush().map_err(failed)?;
+            }
+        }
+    }
+    held.clear();
+    if load.sending == Sending::Queued {
+        ws.flush().map_err(failed)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tokio
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for S {}
+
+/// The same work on the whole socket and on its halves, which share no trait
+/// for all of these methods.
+macro_rules! tokio_work {
+    ($receive:ident, $empty:ident, $From:ident, $send:ident, $To:ident) => {
+        async fn $receive<S: Stream>(
+            ws: &mut ws::$From<S>,
+            load: &Load,
+            buf: &mut Vec<u8>,
+            held: &mut Vec<Message>,
+        ) -> Outcome {
+            const OVER: &str = "the connection is over";
+            if load.into {
+                let received = ws.recv_into(buf).await.ok_or(OVER)?.map_err(failed)?;
+                return load.check_into(&received, buf);
+            }
+            let message = ws.recv().await.ok_or(OVER)?.map_err(failed)?;
+            load.check(&message)?;
+            if load.keeps() {
+                held.push(message);
+            }
+            Ok(())
+        }
+
+        /// Polls one receive that finds nothing `load.empty` times. Outside of
+        /// tokio's budget, since a poll without any left never reads.
+        async fn $empty<S: Stream>(
+            ws: &mut ws::$From<S>,
+            load: &Load,
+            window: &Window<'_>,
+        ) -> Outcome {
+            if load.empty == 0 {
+                return Ok(());
+            }
+            let mut receive = pin!(ws.recv());
+            let polls = poll_fn(|cx| {
+                for _ in 0..load.empty {
+                    let before = window.empty();
+                    if let Poll::Ready(received) = receive.as_mut().poll(cx) {
+                        return Poll::Ready(Err(format!("an empty poll gave {received:?}")));
+                    }
+                    window.found_nothing(before)?;
+                }
+                Poll::Ready(Ok(()))
+            });
+            tokio::task::unconstrained(polls).await
+        }
+
+        /// Sends one batch: what is held, or clones of the message made in setup.
+        async fn $send<S: Stream>(
+            ws: &mut ws::$To<S>,
+            load: &Load,
+            held: &mut Vec<Message>,
+        ) -> Outcome {
+            if load.plan.content == Content::Ping {
+                return Ok(());
+            }
+            let mut held = held.drain(..);
+            for _ in 0..load.plan.depth {
+                if load.sending == Sending::Prepared {
+                    ws.send_prepared(&load.prepared).await.map_err(failed)?;
+                    continue;
+                }
+                let message = held.next().unwrap_or_else(|| load.message.clone());
+                if load.sending == Sending::Each {
+                    ws.send(message).await.map_err(failed)?;
+                } else {
+                    ws.feed(message).await.map_err(failed)?;
+                }
+            }
+            if load.sending == Sending::Queued {
+                ws.flush().await.map_err(failed)?;
+            }
+            Ok(())
+        }
+    };
+}
+
+tokio_work!(receive, find_nothing, WebSocket, send, WebSocket);
+tokio_work!(
+    receive_half,
+    find_nothing_half,
+    RecvHalf,
+    send_half,
+    SendHalf
+);
+
+async fn run_tokio<S: Stream>(
+    load: &Arc<Load>,
+    stream: S,
+    window: &mut Window<'_>,
+    split: bool,
+) -> Outcome {
+    let ws = ws::WebSocket::from_upgraded(stream, &[], load.connection()?);
+    if split {
+        halves(load, ws, window).await
+    } else {
+        whole(load, ws, window).await
+    }
+}
+
+/// Waits for the last message of the other end.
+async fn acknowledged(
+    receive: impl Future<Output = Option<Result<Message, straumr_ws::Error>>>,
+) -> Outcome {
+    let last = tokio::time::timeout(PATIENCE, receive)
+        .await
+        .map_err(|e| format!("no acknowledgment: {e}"))?;
+    let last = last.ok_or("closed without an acknowledgment")?;
+    check_ack(&last.map_err(failed)?)
+}
+
+async fn whole<S: Stream>(
+    load: &Load,
+    mut ws: ws::WebSocket<S>,
+    window: &mut Window<'_>,
+) -> Outcome {
+    let plan = &load.plan;
+    let depth = plan.depth as u64;
+    let (warmup, total) = (plan.warmup(), plan.total());
+    let mut buf = Vec::new();
+    let mut held = Vec::with_capacity(plan.depth);
+    match plan.flow {
+        Flow::Echo => {
+            for round in 0..total / depth {
+                if round * depth == warmup {
+                    window.open();
+                }
+                for _ in 0..depth {
+                    receive(&mut ws, load, &mut buf, &mut held).await?;
+                }
+                find_nothing(&mut ws, load, window).await?;
+                send(&mut ws, load, &mut held).await?;
+            }
+        }
+        Flow::Recv => {
+            for message in 0..total {
+                if message == warmup {
+                    window.open();
+                }
+                receive(&mut ws, load, &mut buf, &mut held).await?;
+            }
+            ws.send(ACK).await.map_err(failed)?;
+        }
+        Flow::Send => {
+            for round in 0..total / depth {
+                if round * depth == warmup {
+                    window.open();
+                }
+                send(&mut ws, load, &mut held).await?;
+            }
+            acknowledged(ws.recv()).await?;
+        }
+    }
+    window.close();
+    Ok(())
+}
+
+async fn halves<S: Stream>(
+    load: &Arc<Load>,
+    ws: ws::WebSocket<S>,
+    window: &mut Window<'_>,
+) -> Outcome {
+    let (mut from, mut to) = ws.split();
+    let plan = &load.plan;
+    let depth = plan.depth as u64;
+    let (warmup, total) = (plan.warmup(), plan.total());
+    let mut buf = Vec::new();
+    let mut held = Vec::with_capacity(plan.depth);
+    let over = |e: tokio::task::JoinError| format!("the sending task: {e}");
+    match plan.flow {
+        Flow::Echo => {
+            // A message to send back, or none for one that setup made.
+            let (batch, mut batches) = mpsc::channel::<Option<Message>>(plan.depth);
+            let sender = tokio::spawn({
+                let load = Arc::clone(load);
+                async move {
+                    let mut held = Vec::with_capacity(load.plan.depth);
+                    for _ in 0..total / depth {
+                        for _ in 0..depth {
+                            let next = batches.recv().await;
+                            held.extend(next.ok_or("the receiving task ended")?);
+                        }
+                        send_half(&mut to, &load, &mut held).await?;
+                    }
+                    Ok::<_, Failure>(to)
+                }
+            });
+            'rounds: for round in 0..total / depth {
+                if round * depth == warmup {
+                    window.open();
+                }
+                for _ in 0..depth {
+                    receive_half(&mut from, load, &mut buf, &mut held).await?;
+                }
+                find_nothing_half(&mut from, load, window).await?;
+                let mut held = held.drain(..);
+                for _ in 0..depth {
+                    if batch.send(held.next()).await.is_err() {
+                        // The sender has failed, and says why below.
+                        break 'rounds;
+                    }
+                }
+            }
+            drop(batch);
+            let _to = sender.await.map_err(over)??;
+        }
+        Flow::Recv => {
+            for message in 0..total {
+                if message == warmup {
+                    window.open();
+                }
+                receive_half(&mut from, load, &mut buf, &mut held).await?;
+            }
+            to.send(ACK).await.map_err(failed)?;
+        }
+        Flow::Send => {
+            let send_all = |mut to: ws::SendHalf<S>, messages: u64| {
+                let load = Arc::clone(load);
+                tokio::spawn(async move {
+                    let mut none = Vec::new();
+                    for _ in 0..messages / depth {
+                        send_half(&mut to, &load, &mut none).await?;
+                    }
+                    Ok::<_, Failure>(to)
+                })
+            };
+            let to = send_all(to, warmup).await.map_err(over)??;
+            window.open();
+            let sender = send_all(to, plan.messages);
+            // Waits all the time that the other half sends.
+            let last = from.recv().await;
+            let _to = sender.await.map_err(over)??;
+            acknowledged(std::future::ready(last)).await?;
+        }
+    }
+    window.close();
+    Ok(())
+}
