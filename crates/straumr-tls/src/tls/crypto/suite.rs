@@ -2,6 +2,7 @@
 //! and AEAD.
 
 use super::schedule::HashAlg;
+use crate::cipher::AeadAlgorithm;
 use crate::tls::{ProtocolVersion, codec::CipherSuite};
 use alloc::vec::Vec;
 
@@ -19,6 +20,27 @@ pub(crate) enum AeadAlg {
 }
 
 impl AeadAlg {
+    /// What computes it.
+    pub(crate) const fn algorithm(self) -> AeadAlgorithm {
+        match self {
+            Self::Aes128Gcm => AeadAlgorithm::Aes128Gcm,
+            Self::Aes256Gcm => AeadAlgorithm::Aes256Gcm,
+            Self::ChaCha20Poly1305 => AeadAlgorithm::ChaCha20Poly1305,
+        }
+    }
+
+    /// The AEAD of a suite that a key is for.
+    ///
+    /// Every algorithm belongs to a suite today. One that does not has to make
+    /// this return an `Option`, and not some other algorithm's limits.
+    pub(crate) const fn of(algorithm: AeadAlgorithm) -> Self {
+        match algorithm {
+            AeadAlgorithm::Aes128Gcm => Self::Aes128Gcm,
+            AeadAlgorithm::Aes256Gcm => Self::Aes256Gcm,
+            AeadAlgorithm::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
+        }
+    }
+
     /// The most records one key may protect on the write side, in TLS
     /// records of at most 2^14 plaintext bytes - the hard ceiling both the
     /// TLS 1.2 and the TLS 1.3 record crypters enforce (RFC 8446 §5.5,
@@ -209,6 +231,20 @@ fn ranked(version: ProtocolVersion, aes_gcm_accelerated: bool) -> Vec<SuiteParam
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Written out, since two of them take keys of the same length: exchanged
+    /// in both directions, they would run under each other's limits.
+    #[test]
+    fn a_suite_and_its_algorithm_name_each_other() {
+        for (alg, algorithm) in [
+            (AeadAlg::Aes128Gcm, AeadAlgorithm::Aes128Gcm),
+            (AeadAlg::Aes256Gcm, AeadAlgorithm::Aes256Gcm),
+            (AeadAlg::ChaCha20Poly1305, AeadAlgorithm::ChaCha20Poly1305),
+        ] {
+            assert!(alg.algorithm() == algorithm);
+            assert!(AeadAlg::of(algorithm) == alg);
+        }
+    }
 
     #[test]
     fn implemented_suites_round_trip_and_partition_by_version() {

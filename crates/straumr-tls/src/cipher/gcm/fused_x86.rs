@@ -375,9 +375,10 @@ fn tls_gcm_dispatch() {
 
 #[cfg(test)]
 fn tls_records_use_the_fused_kernel() {
+    use crate::cipher::{AeadAlgorithm, AeadKey};
     use crate::tls::{
         ContentType,
-        crypto::{AeadAlg, AeadKey, HashAlg, RecordCrypter, Secret, aead12::RecordCrypter12},
+        crypto::{AeadAlg, HashAlg, RecordCrypter, Secret, aead12::RecordCrypter12},
     };
     let data = [42; 16384];
     let alg = AeadAlg::Aes128Gcm;
@@ -404,10 +405,12 @@ fn tls_records_use_the_fused_kernel() {
             assert_eq!(COMPLETED.take(), expected);
         }};
     }
-    exchange!(RecordCrypter12::new(
-        AeadKey::Aes128(crate::Zeroizing::new([1; 16])),
-        &[2; 4]
-    ));
+    let key = || {
+        let mut key = AeadKey::zeroed(AeadAlgorithm::Aes128Gcm);
+        key.bytes_mut().fill(1);
+        key
+    };
+    exchange!(RecordCrypter12::new(key(), &[2; 4]));
     exchange!(RecordCrypter::new(
         HashAlg::Sha256,
         alg,

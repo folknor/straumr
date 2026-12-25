@@ -1,5 +1,6 @@
 //! Record protection and key storage primitives.
 
+mod aead;
 mod aes;
 mod cbc;
 mod chacha20;
@@ -12,13 +13,19 @@ mod wide_x86;
 #[cfg(test)]
 pub(crate) use aes::AesKey;
 pub(crate) use aes::{Aes128, Aes256};
-pub use cbc::Cbc;
-pub use chacha20poly1305::ChaCha20Poly1305;
-pub use gcm::Gcm;
+pub(crate) use cbc::Cbc;
+pub(crate) use chacha20poly1305::ChaCha20Poly1305;
+pub(crate) use gcm::Gcm;
+// What callers above use: the operation on the types below, and the question
+// that follows. The ciphers themselves are for this half of the crate alone.
+pub use aead::{Aead, AeadAlgorithm, AeadKey};
 
-/// Whether AES-GCM runs on hardware AES and carry-less multiplies here,
-/// asked of the dispatcher that picks each key's backend.
-pub(crate) fn aes_gcm_accelerated() -> bool {
+/// Whether AES-GCM with a key expanded now would run on the CPU's AES and
+/// carry-less multiply instructions, asked of the dispatcher that picks each
+/// key's backend. Without them it is many times slower than
+/// ChaCha20-Poly1305, which a caller with a choice between the two wants to
+/// know. It promises no speed and no particular kernel.
+pub fn aes_gcm_accelerated() -> bool {
     aes::gcm_accelerated()
 }
 
@@ -128,7 +135,7 @@ impl AeadTag {
 
 /// A length or authentication error from a fallible AEAD operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AeadError {
+pub enum AeadError {
     /// The nonce is outside the range accepted by the GCM vector harness.
     #[cfg(test)]
     InvalidNonceLength,
@@ -149,6 +156,8 @@ impl core::fmt::Display for AeadError {
         }
     }
 }
+
+impl core::error::Error for AeadError {}
 
 impl From<TagMismatch> for AeadError {
     fn from(_: TagMismatch) -> Self {

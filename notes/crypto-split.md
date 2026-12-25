@@ -135,11 +135,14 @@ under the verdict.
 
 ## Schedule
 
-Eight agents, one after the other, and a ninth that can be left out. Each starts without
+Seven agents, one after the other, and one more for slice 9, which can be left out. Each starts without
 context, so give it this whole file and the number of its slice.
 
+No slice runs a bench, and none is held to a speed. The owner decided so: optimizing straumr has not
+started, so there is no baseline that a number could be compared with.
+
 **Before the first:** the work under way in `straumr-tls` and in the crates that depend on it is finished
-and committed, `brokkr check` is green, and nobody else edits `straumr-tls` until slice 8 is done. Slice 7
+and committed, `brokkr check` is green, and nobody else edits `straumr-tls` until slice 7 is done. Slice 7
 touches manifests and callers in nearly every crate, so it needs the tree for itself.
 
 **For every slice:**
@@ -168,12 +171,7 @@ Done, see "Handoff".
 
 ### Slice 4: the AEAD and the padding
 
-- **Covers:** `Aead` and `AeadKey` from `tls/crypto/aead.rs` become an operation of `cipher`, with an algorithm type of
-  its own. TLS maps its suites to that explicitly and exhaustively, both ways, since the TLS
-  1.2 record layer asks a key for its algorithm. The padding scan moves to `ct`, with its tests.
-- **Not:** touch a kernel, the order of undoing a failed open, wiping, record limits or alerts.
-- **Done when:** `tls` names nothing of `cipher` but the operation, and nothing of `ct::barrier`.
-  `tls-bulk` with `--record-bytes 256,16384` is no slower than at A.
+Done, see "Handoff".
 
 ### Slice 5: the rest of the interface
 
@@ -216,7 +214,7 @@ One slice, since a test may leave the ordinary run only in the commit in which i
   integration test as well, which links the library without `cfg(test)`. The evidence check of
   `HANDSHAKE.md` only looks for the name of a test in the source, so it stays green if a test no longer runs.
 - **Done when:** the text rules `tls-crypto-names-nothing-above` and `tls-crypto-docs-point-at-nothing-above` hold for tests too (without `test_code`), and the list of tests from
-  slice 1 is accounted for by name. The commit before slice 7 is **B**.
+  slice 1 is accounted for by name.
 
 ### Slice 7: the move
 
@@ -236,18 +234,13 @@ One slice, since a test may leave the ordinary run only in the commit in which i
   items, stop, take back your own uncommitted changes and report: that is evidence against the split.
 - **Done when:** the gate and `brokkr check --script release` pass (the second on the clean tree after the commit);
   the clippy sweeps `windows-all`, `macos-all`, `aarch64` and `riscv64` pass or their absence is reported;
-  the crypto suite runs by itself; no test is missing against slice 6. This commit is **C**.
+  the crypto suite runs by itself; no test is missing against slice 6.
 
-### Slice 8: comparison
+### Slice 8: left out
 
-- **Covers:** `brokkr bench --rounds N --commit A --commit B --commit C`, a few minutes at a time, for `tls-bulk`
-  (`--record-bytes 256,16384`), `tls-negotiation`, `signature`, `key-agreement`, `digest`, `mlkem`, `ct-eq`,
-  `key-load`, `cert-issue` and `x509-parse`, with the `kernel_NAME` lines and, where they matter,
-  `--build allocations`. A to B shows the cost of the new interface, B to C that of the border.
-- **Repairs:** only what these commits made slower, such as a missing `#[inline]`. Whatever else
-  could be faster goes to `bz`.
-- **Done when:** every difference is explained or repaired, the same kernels run, and the numbers are under "Handoff".
-  Whether the new profile makes the tests faster belongs there too (**guess**: somewhat).
+It was to compare the speed of the commits before, between and after these slices, and is void for the reason at the
+head of this schedule. That the same kernels run is checked by the tests that slice 6 keeps. The number stays
+empty, since the slices are cited by number.
 
 ### Slice 9, optional: straumr-ws without straumr-tls (straumr#87)
 
@@ -431,3 +424,48 @@ nowhere else. The documentation of straumr-tls builds without a warning. No benc
   `cipher/gcm/fused_x86.rs`, and `deterministic_pss_issuance_does_not_repeat_the_blinding` in `rsa/tests/boxed.rs`.
 - Slice 7: both rules go, since the compiler does it. If the split stops before that, their weak point is
   the list of names that `lib.rs` hands on from above: nothing notices one that is missing.
+
+### Slice 4
+
+**Commit:** one, the one that adds this section.
+
+**Contracts:**
+
+- `cipher` has `Aead`, `AeadAlgorithm` and `AeadKey`, in `cipher/aead.rs`, beside `Nonce96`, `AeadTag` and `AeadError`. All are
+  `pub` in a module that is still private, so slice 7 only opens the module. `Gcm`, `Cbc`, `ChaCha20Poly1305`, `Aes128` and
+  `Aes256` are `pub(crate)`, for PBES2 and the vectors.
+- `Aead` and `AeadKey` do not show what is inside. `Aead::open` says what the two ciphers had said: the buffer comes back as it was,
+  but must be private while this runs. A key is made as zeros and filled in place, as before. A constructor that takes a closure was turned
+  down: it proves no more, and hands the filled key out of one more function.
+- `AeadAlg` of `tls/crypto/suite.rs` stays, for what TLS decides about an AEAD, with `algorithm()` and `of()` to go
+  down and up. One enum for both was turned down: TLS would have to state limits for whatever AEAD the lower crate may get.
+- The scan is `ct::last_nonzero`, in `ct/last_nonzero.rs`, and returns an `Option`. Its code did not change. It is `pub(crate)`, since
+  `ct` is public already. The TLS 1.3 record layer makes `UnexpectedMessage` of `None`.
+
+**Beside the operation** `tls` names one more thing of `cipher`: `aes_gcm_accelerated`, by which it ranks the suites when no list is
+configured. The first plan had missed it. It is no method of `AeadAlgorithm`, since for ChaCha20-Poly1305
+neither answer would mean anything. Of `ct::barrier` nothing above names anything. Both were looked up in the source, and no rule
+keeps it so before slice 7.
+
+**Tests:** seven moved from `tls::crypto::aead::tests` to `ct::last_nonzero::tests` with their names, the four `last_nonzero_*` and
+`ct_padding_strip_no_padding`, `_with_padding` and `_zero_byte_in_content_still_finds_last_nonzero`. `ct_padding_strip_empty_signals_error`
+moved and is `ct_padding_strip_empty_finds_nothing`. `ct_padding_strip_all_zero_signals_error` stayed, since it asserts the
+alert, for an empty record too. New, and those of the record layer passed on the old code before anything moved:
+
+- `a_refused_record_keeps_its_bytes_and_its_number` in `tls::crypto::aead::tests` and in `tls::crypto::aead12::tests`
+- `tls::crypto::aead::tests::the_first_fault_of_a_record_decides`
+- `tls::crypto::suite::tests::a_suite_and_its_algorithm_name_each_other`
+- `cipher::aead::tests::each_algorithm_is_its_cipher_and_a_refused_message_is_restored`
+
+Three older ones look at the sequence number as well, or at which of two faults comes first. That makes 1922 in `all`.
+
+**Checks:** `brokkr check -p straumr-tls` passed on the finished code with 1950 tests: the 1922, the doctests and the two lanes with a
+CPU mask. The clippy sweeps `aarch64` and `riscv64` found nothing in this crate, and failed in straumr-proxy, where another
+agent was at work. The commit waited for a full `brokkr check` that passed. No bench counts here, for the reason at the
+head of the schedule.
+
+**Left for others:**
+
+- Slice 5: these are on the list of what crosses: the six types above, `aes_gcm_accelerated` and `ct::last_nonzero`.
+- Slice 6: `tls_records_use_the_fused_kernel` still stands below and makes records.
+- Slice 7: `pub mod cipher`, and `pub use` for `last_nonzero` in `ct/mod.rs`.

@@ -17,8 +17,10 @@
 //! source level, and pass every secret-derived mask through the one
 //! optimisation barrier in `barrier`.
 //!
-//! Converting a [`Choice`] into a plain [`bool`] is the one deliberately
-//! *variable-time* operation - do it only once a value is no longer secret.
+//! Converting a [`Choice`] into a plain [`bool`] is deliberately *variable
+//! time* - do it only once a value is no longer secret. An operation whose
+//! result is a plain value instead of a [`Choice`] releases it in the same way,
+//! and says so.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -38,10 +40,12 @@ pub(crate) fn declassify_value<T: Copy>(value: T) -> T {
 
 pub(crate) mod barrier;
 mod eq;
+mod last_nonzero;
 mod ord;
 mod pkcs7;
 mod select;
 pub use eq::ConstantTimeEq;
+pub(crate) use last_nonzero::last_nonzero;
 pub use ord::{ConstantTimeGreater, ConstantTimeLess};
 pub(crate) use pkcs7::pkcs7_unpad;
 pub use select::ConditionallySelectable;

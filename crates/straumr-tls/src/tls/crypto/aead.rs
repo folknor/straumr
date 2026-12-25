@@ -17,89 +17,10 @@
 
 use super::schedule::{HashAlg, Secret, traffic_key_iv};
 use super::suite::AeadAlg;
-use crate::cipher::{AeadError, AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
-use crate::ct::barrier::{mask_from_bit, opaque};
+use crate::cipher::{Aead, AeadTag, Nonce96};
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::{ContentType, Error};
 use alloc::vec::Vec;
-
-/// An unexpanded record key, wiped after the cipher absorbs it.
-pub(crate) enum AeadKey {
-    Aes128(crate::Zeroizing<[u8; 16]>),
-    Aes256(crate::Zeroizing<[u8; 32]>),
-    ChaCha20Poly1305(crate::Zeroizing<[u8; 32]>),
-}
-
-impl AeadKey {
-    pub(crate) fn new(alg: AeadAlg) -> Self {
-        match alg {
-            AeadAlg::Aes128Gcm => Self::Aes128(crate::Zeroizing::new([0; 16])),
-            AeadAlg::Aes256Gcm => Self::Aes256(crate::Zeroizing::new([0; 32])),
-            AeadAlg::ChaCha20Poly1305 => Self::ChaCha20Poly1305(crate::Zeroizing::new([0; 32])),
-        }
-    }
-
-    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
-        match self {
-            Self::Aes128(key) => &mut key[..],
-            Self::Aes256(key) | Self::ChaCha20Poly1305(key) => &mut key[..],
-        }
-    }
-
-    pub(crate) fn algorithm(&self) -> AeadAlg {
-        match self {
-            Self::Aes128(_) => AeadAlg::Aes128Gcm,
-            Self::Aes256(_) => AeadAlg::Aes256Gcm,
-            Self::ChaCha20Poly1305(_) => AeadAlg::ChaCha20Poly1305,
-        }
-    }
-}
-
-/// The record-protection AEAD, keyed for the negotiated suite.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "keep the expanded schedule inline and avoid another allocation per record key"
-)]
-pub(crate) enum Aead {
-    AesGcm(Gcm),
-    ChaCha20Poly1305(ChaCha20Poly1305),
-}
-
-impl Aead {
-    pub(crate) fn encrypt(
-        &self,
-        nonce: &[u8; 12],
-        aad: &[u8],
-        buf: &mut [u8],
-    ) -> Result<AeadTag, Error> {
-        match self {
-            Aead::AesGcm(g) => g.try_encrypt(Nonce96(*nonce), aad, buf),
-            Aead::ChaCha20Poly1305(c) => c.try_encrypt(Nonce96(*nonce), aad, buf),
-        }
-        .map_err(|_| Error::RecordOverflow)
-    }
-
-    pub(crate) fn decrypt(
-        &self,
-        nonce: &[u8; 12],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag: &AeadTag,
-    ) -> Result<(), AeadError> {
-        match self {
-            Aead::AesGcm(g) => g.try_decrypt(Nonce96(*nonce), aad, buf, tag),
-            Aead::ChaCha20Poly1305(c) => c.try_decrypt(Nonce96(*nonce), aad, buf, tag),
-        }
-    }
-
-    pub(crate) fn from_key(key: &AeadKey) -> Self {
-        match key {
-            AeadKey::Aes128(key) => Self::AesGcm(Gcm::new(Aes128::new(key))),
-            AeadKey::Aes256(key) => Self::AesGcm(Gcm::new(Aes256::new(key))),
-            AeadKey::ChaCha20Poly1305(key) => Self::ChaCha20Poly1305(ChaCha20Poly1305::new(key)),
-        }
-    }
-}
 
 /// Read-side ceiling on the record sequence number. RFC 8446 §5.5 bounds
 /// what a *sender* may protect under one key (it is the sender's plaintext
@@ -143,7 +64,7 @@ impl RecordCrypter {
     /// cipher construction and the static IV is wiped on teardown.
     pub(crate) fn new(hash: HashAlg, alg: AeadAlg, secret: &Secret) -> Self {
         let (key, iv) = traffic_key_iv(hash, secret, alg);
-        let aead = Aead::from_key(&key);
+        let aead = Aead::new(&key);
         RecordCrypter {
             aead,
             iv,
@@ -245,7 +166,10 @@ impl RecordCrypter {
         let inner_start = out.len();
         out.extend_from_slice(content);
         out.push(content_type.as_u8());
-        let sealed = self.aead.encrypt(&nonce, &header, &mut out[inner_start..]);
+        let sealed = self
+            .aead
+            .seal(Nonce96(nonce), &header, &mut out[inner_start..])
+            .map_err(|_| Error::RecordOverflow);
         // Never leave the plaintext in what goes to the peer.
         let tag = sealed.inspect_err(|_| out.truncate(inner_start - RECORD_HEADER_LEN))?;
         out.extend_from_slice(&tag.0);
@@ -288,7 +212,7 @@ impl RecordCrypter {
         // Peek, don't consume: the sequence number advances only once the
         // AEAD has actually accepted the record (see `peek_nonce`).
         let nonce = self.peek_nonce(MAX_READ_SEQ)?;
-        if self.aead.decrypt(&nonce, header, buf, &tag).is_err() {
+        if self.aead.open(Nonce96(nonce), header, buf, &tag).is_err() {
             return Err(Error::BadRecordMac);
         }
         self.seq += 1;
@@ -305,7 +229,9 @@ impl RecordCrypter {
         // Walk the buffer ONCE front-to-back,
         // tracking the most recent non-zero position and value in
         // constant time.
-        let (content_type_byte, end) = ct_find_last_nonzero(buf)?;
+        // RFC 8446 §5.4 names the alert for a record without a type.
+        let (content_type_byte, end) =
+            crate::ct::last_nonzero(buf).ok_or(Error::UnexpectedMessage)?;
         let content_type = ContentType::from_u8(content_type_byte);
         Ok((content_type, end))
     }
@@ -320,276 +246,9 @@ impl Drop for RecordCrypter {
     }
 }
 
-/// Finds the last non-zero byte of `buf` and returns it with its position:
-/// the true content type of a TLS 1.3 `TLSInnerPlaintext`, and the length of
-/// the content before it once the type and the zero padding are stripped.
-///
-/// Until the verdict that there is such a byte, the work and the addresses
-/// read depend on `buf.len()` alone, so the time does not tell how much of
-/// the record is padding. The result itself is released to the caller, but
-/// that does not make a search from the end acceptable, nor one that reads
-/// where a part of the answer points: both would show the padding here, also
-/// for a record the caller goes on to refuse unread.
-///
-/// One rule applies to blocks of [`SCAN_BLOCK`] bytes, then to the words of
-/// the last block that is not zero, then to the halves of the last word that
-/// is not. In order, each unit replaces what is kept if it is not zero:
-///
-/// ```text
-/// mask = all ones if unit != 0, else zero
-/// kept = (kept & !mask) | unit
-/// ```
-///
-/// `unit` needs no mask of its own, because where the mask is zero so is the
-/// unit. What is kept is thus the last non-zero unit, or zero if all were
-/// zero, and at the end it is the byte itself.
-///
-/// # Errors
-/// [`Error::UnexpectedMessage`] if every byte is zero or there is none, the
-/// alert RFC 8446 §5.4 asks for. That there was no type is public.
-pub(crate) fn ct_find_last_nonzero(buf: &[u8]) -> Result<(u8, usize), Error> {
-    /// The last non-zero word so far, and the position of its first byte.
-    struct Last {
-        word: u64,
-        at: u64,
-    }
-    impl Last {
-        #[inline(always)]
-        fn see(&mut self, word: u64, at: u64) {
-            let mask = nonzero_mask(word);
-            self.word = (self.word & !mask) | word;
-            self.at = (self.at & !mask) | (at & mask);
-        }
-    }
-
-    let (blocks, rest) = buf.as_chunks::<SCAN_BLOCK>();
-    let (words, tail) = rest.as_chunks::<8>();
-
-    let mut last = Last { word: 0, at: 0 };
-    if !blocks.is_empty() {
-        let (mut block, block_at) = ct_last_nonzero_block(blocks);
-        for (i, word) in (0u64..).zip(block.as_chunks::<8>().0) {
-            // `block_at` is a multiple of the block, a power of two.
-            last.see(u64::from_le_bytes(*word), block_at | (i * 8));
-        }
-        // It can hold all of a short message.
-        crate::Zeroize::zeroize(&mut block);
-    }
-    let mut at = blocks.as_flattened().len() as u64;
-    for word in words {
-        last.see(u64::from_le_bytes(*word), at);
-        at += 8;
-    }
-    let mut end = [0u8; 8];
-    end[..tail.len()].copy_from_slice(tail);
-    last.see(u64::from_le_bytes(end), at);
-
-    let Last { mut word, mut at } = last;
-    for bytes in [4u64, 2, 1] {
-        let upper = word >> (8 * bytes);
-        let mask = nonzero_mask(upper);
-        word = (word & !mask) | upper;
-        at |= bytes & mask;
-    }
-
-    // Public from here: whether there was a type is answered with an alert,
-    // and the type and the length are what the caller asked for.
-    let byte = crate::ct::declassify_value(word.to_le_bytes()[0]);
-    if byte == 0 {
-        return Err(Error::UnexpectedMessage);
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a position in a slice fits a usize"
-    )]
-    let at = crate::ct::declassify_value(at) as usize;
-    Ok((byte, at))
-}
-
-/// Bytes in a block of [`ct_find_last_nonzero`], a power of two: what eight
-/// SSE2 registers keep. Twice as much was slower, for full records and short.
-const SCAN_BLOCK: usize = 128;
-const _: () = assert!(SCAN_BLOCK >= 8 && SCAN_BLOCK.is_power_of_two());
-
-/// All ones if `x` is not zero, else zero.
-///
-/// The barrier stands on both sides of the test. Before it, to keep the
-/// compiler from stopping at the first part of `x` that settles the answer,
-/// and after it, to keep it from applying the mask with a branch.
-#[inline(always)]
-fn nonzero_mask(x: u64) -> u64 {
-    let x = opaque(x);
-    mask_from_bit((x | x.wrapping_neg()) >> 63)
-}
-
-/// The block step of [`ct_find_last_nonzero`]: the last block that is not
-/// zero, or a zero one, and the position of its first byte.
-///
-/// This reads nearly all of every full TLS 1.3 record received, so it counts
-/// beside a fast cipher: as a loop over words in general registers it took
-/// about 30% of the cycles of the AES-GCM record path on Zen 5, and more when
-/// it was inlined into a large caller and spilled what it keeps. Written over
-/// bytes, both loops were compiled to vector operations, where the same code
-/// over eight words stayed scalar. Look at the machine code before changing
-/// their shape. The function is not inlined, to keep its register allocation
-/// apart from its caller's.
-#[inline(never)]
-fn ct_last_nonzero_block(blocks: &[[u8; SCAN_BLOCK]]) -> ([u8; SCAN_BLOCK], u64) {
-    let mut kept = [0u8; SCAN_BLOCK];
-    let (mut at, mut kept_at) = (0u64, 0u64);
-    for block in blocks {
-        let any = block.iter().fold(0, |any, byte| any | byte);
-        let mask = nonzero_mask(u64::from(any));
-        let keep = (!mask).to_le_bytes()[0];
-        for (kept, byte) in kept.iter_mut().zip(block) {
-            *kept = (*kept & keep) | byte;
-        }
-        kept_at = (kept_at & !mask) | (at & mask);
-        at += SCAN_BLOCK as u64;
-    }
-    (kept, kept_at)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq};
-
-    /// The scan a byte at a time, the oracle for the block-at-a-time
-    /// [`ct_find_last_nonzero`].
-    fn ct_find_last_nonzero_bytewise(buf: &[u8]) -> Result<(u8, usize), Error> {
-        if buf.is_empty() {
-            return Err(Error::UnexpectedMessage);
-        }
-        let mut found_any = Choice::from(0);
-        let mut cur_byte: u8 = 0;
-        let mut cur_end: usize = 0;
-        for (i, &b) in buf.iter().enumerate() {
-            let nonzero = !b.ct_eq(&0u8);
-            cur_byte = u8::conditional_select(&b, &cur_byte, nonzero);
-            cur_end = usize::conditional_select(&(i + 1), &cur_end, nonzero);
-            found_any |= nonzero;
-        }
-        if !found_any.declassify() {
-            return Err(Error::UnexpectedMessage);
-        }
-        Ok((cur_byte, cur_end - 1))
-    }
-
-    fn same_result(buf: &[u8]) {
-        let got = ct_find_last_nonzero(buf);
-        let want = ct_find_last_nonzero_bytewise(buf);
-        match (got, want) {
-            (Ok(g), Ok(w)) => assert_eq!(g, w, "buf = {buf:02x?}"),
-            (Err(g), Err(w)) => assert_eq!(g, w),
-            (g, w) => panic!("{g:?} vs {w:?} for {buf:02x?}"),
-        }
-    }
-
-    /// Every length up to 72, the last nonzero byte at every position, and an
-    /// earlier one at every position before it.
-    #[test]
-    fn last_nonzero_matches_bytewise_on_all_pairs() {
-        for len in 1..=72usize {
-            for pos in 0..len {
-                for v in [0x01u8, 0x7f, 0x80, 0xff, 0x17] {
-                    let mut b = alloc::vec![0u8; len];
-                    b[pos] = v;
-                    same_result(&b);
-                    for q in 0..pos {
-                        b[q] = 0x80;
-                        same_result(&b);
-                        b[q] = 0;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Edge values: the lengths around none, one and two blocks, the last
-    /// nonzero byte at every position, and byte values with only the lowest
-    /// or the highest bit, with zero and nonzero bytes before them.
-    #[test]
-    fn last_nonzero_matches_bytewise_on_edges() {
-        const B: usize = SCAN_BLOCK;
-        for len in (0..=25).chain(B - 9..=B + 17).chain(2 * B - 1..=2 * B + 9) {
-            same_result(&alloc::vec![0u8; len]);
-            for pos in 0..len {
-                for v in [0x01u8, 0x80, 0x17] {
-                    let mut b = alloc::vec![0u8; len];
-                    b[pos] = v;
-                    same_result(&b);
-                    // An earlier nonzero byte in the same word, the word
-                    // before, the block before, and at the start.
-                    for back in [1, 8, B, pos] {
-                        if let Some(q) = pos.checked_sub(back)
-                            && back > 0
-                        {
-                            let mut c = b.clone();
-                            c[q] = 0xff;
-                            same_result(&c);
-                        }
-                    }
-                    // Every earlier byte.
-                    b[..pos].fill(0xff);
-                    same_result(&b);
-                }
-            }
-        }
-    }
-
-    /// Whole records: the type byte at the ends of the largest inner
-    /// plaintext, and around the edges of blocks and words inside it.
-    #[test]
-    fn last_nonzero_in_the_largest_records() {
-        const B: usize = SCAN_BLOCK;
-        for len in [16384usize, 16385] {
-            let mut buf = alloc::vec![0u8; len];
-            same_result(&buf);
-            for pos in [
-                0,
-                1,
-                B - 1,
-                B,
-                8191,
-                8192,
-                16383 - B,
-                16384 - B,
-                16376,
-                16383,
-                16384,
-            ] {
-                if pos < len {
-                    buf.fill(0);
-                    buf[..pos].fill(0xa5);
-                    buf[pos] = 23;
-                    same_result(&buf);
-                }
-            }
-        }
-    }
-
-    /// Deterministic random sweep over lengths and sparsities.
-    #[test]
-    fn last_nonzero_matches_bytewise_random() {
-        let mut x = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || crate::hash::test_rng::xorshift(&mut x);
-        for _ in 0..20_000 {
-            let len = (next() % 300) as usize;
-            let density = next() % 5;
-            let buf: Vec<u8> = (0..len)
-                .map(|_| {
-                    let r = next();
-                    if r % 8 < density {
-                        r.to_le_bytes()[1]
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-            same_result(&buf);
-        }
-    }
     use crate::test_util::from_hex_vec;
 
     // RFC 8448 §3: the server's first encrypted handshake record (the flight
@@ -651,7 +310,7 @@ mod tests {
     fn inner_plaintext_limit_includes_padding() {
         let secret = Secret::new(&[0x77; 32]);
         let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, AeadAlg::Aes128Gcm);
-        let aead = Aead::from_key(&key);
+        let aead = Aead::new(&key);
         for size in [16385, 16386] {
             let mut inner = alloc::vec![0;size];
             inner[0] = 42;
@@ -659,7 +318,7 @@ mod tests {
             let [hi, lo] = u16::try_from(size + AEAD_TAG_LEN).unwrap().to_be_bytes();
             // Authenticate the received legacy version even when it differs from 0303.
             let header = [23, 3, 1, hi, lo];
-            let tag = aead.encrypt(&iv, &header, &mut inner).unwrap();
+            let tag = aead.seal(Nonce96(iv), &header, &mut inner).unwrap();
             inner.extend_from_slice(&tag.0);
             let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
             let result = reader.decrypt(&header, &inner);
@@ -668,7 +327,71 @@ mod tests {
             } else {
                 assert_eq!(result, Err(Error::RecordOverflow));
             }
+            assert_eq!(reader.seq(), 1, "both are authentic and use their number");
         }
+    }
+
+    /// Opened in place, a record with a bad tag is left as it came and uses no
+    /// sequence number, so that the right one still opens.
+    #[test]
+    fn a_refused_record_keeps_its_bytes_and_its_number() {
+        let secret = Secret::new(&[0x77; 32]);
+        for alg in [
+            AeadAlg::Aes128Gcm,
+            AeadAlg::Aes256Gcm,
+            AeadAlg::ChaCha20Poly1305,
+        ] {
+            for len in [0, 40, 5000, crate::tls::codec::MAX_PLAINTEXT_FRAGMENT] {
+                let content = alloc::vec![0x5a; len];
+                let mut writer = RecordCrypter::new(HashAlg::Sha256, alg, &secret);
+                let mut reader = RecordCrypter::new(HashAlg::Sha256, alg, &secret);
+                let mut wire = writer
+                    .encrypt(ContentType::ApplicationData, &content)
+                    .unwrap();
+                let header: RecordHeader = wire[..RECORD_HEADER_LEN].try_into().unwrap();
+                let fragment = &mut wire[RECORD_HEADER_LEN..];
+                *fragment.last_mut().unwrap() ^= 1;
+                let sent = fragment.to_vec();
+                assert_eq!(
+                    reader.decrypt_in_place(&header, fragment),
+                    Err(Error::BadRecordMac)
+                );
+                assert!(fragment == sent, "{len}");
+                assert_eq!(reader.seq(), 0);
+
+                *fragment.last_mut().unwrap() ^= 1;
+                assert_eq!(
+                    reader.decrypt_in_place(&header, fragment),
+                    Ok((ContentType::ApplicationData, len))
+                );
+                assert!(fragment[..len] == content, "{len}");
+                assert_eq!(reader.seq(), 1);
+            }
+        }
+    }
+
+    /// Where a record is wrong in two ways, the first check decides.
+    #[test]
+    fn the_first_fault_of_a_record_decides() {
+        let secret = Secret::new(&[0x77; 32]);
+        let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
+        let header = [23, 3, 3, 0, 0];
+
+        reader.set_seq_for_test(MAX_READ_SEQ);
+        let mut short = [0; AEAD_TAG_LEN - 1];
+        assert_eq!(
+            reader.decrypt_in_place(&header, &mut short),
+            Err(Error::Decode)
+        );
+
+        reader.set_seq_for_test(7);
+        let inner_max = usize::from(crate::tls::codec::extension::RECORD_SIZE_LIMIT_MAX);
+        let mut long = alloc::vec![0; inner_max + 1 + AEAD_TAG_LEN];
+        assert_eq!(
+            reader.decrypt_in_place(&header, &mut long),
+            Err(Error::BadRecordMac)
+        );
+        assert_eq!(reader.seq(), 7);
     }
 
     /// RFC 8446 §5.5 caps what a *sender* protects under one key; a receiver
@@ -680,7 +403,7 @@ mod tests {
     fn read_side_accepts_records_past_the_write_side_cap() {
         let secret = Secret::new(&[0x77u8; 32]);
         let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, AeadAlg::Aes128Gcm);
-        let aead = Aead::from_key(&key);
+        let aead = Aead::new(&key);
 
         // A peer that never rekeyed: its record five past our write cap.
         let cap = AeadAlg::Aes128Gcm.max_tls_write_records_per_key();
@@ -692,7 +415,7 @@ mod tests {
         let mut inner = b"still readable".to_vec();
         inner.push(ContentType::ApplicationData.as_u8());
         let header = [23u8, 3, 3, 0, u8::try_from(inner.len() + 16).unwrap()];
-        let tag = aead.encrypt(&nonce, &header, &mut inner).unwrap();
+        let tag = aead.seal(Nonce96(nonce), &header, &mut inner).unwrap();
         let mut fragment = inner;
         fragment.extend_from_slice(&tag.0);
 
@@ -758,43 +481,17 @@ mod tests {
         ));
     }
 
-    // ----- Constant-time padding strip regression tests -----
-    //
-    // We can't measure timing here; what we can pin is functional
-    // correctness across the corner cases the constant-time helper
-    // must handle: a zero inside the content (last non-zero, not first)
-    // and the all-zero malformed record.
-
-    #[test]
-    fn ct_padding_strip_no_padding() {
-        // content (3 bytes) || type=Handshake(22) || no padding.
-        let buf = alloc::vec![0xAA, 0xBB, 0xCC, 22u8];
-        let (ty, end) = super::ct_find_last_nonzero(&buf).expect("nonzero present");
-        assert_eq!(ty, 22);
-        assert_eq!(end, 3);
-    }
-
-    #[test]
-    fn ct_padding_strip_with_padding() {
-        // content (2 bytes) || type=ApplicationData(23) || 10 zero pad.
-        let mut buf = alloc::vec![0x11, 0x22, 23u8];
-        buf.extend(core::iter::repeat_n(0u8, 10));
-        let (ty, end) = super::ct_find_last_nonzero(&buf).expect("nonzero present");
-        assert_eq!(ty, 23);
-        assert_eq!(end, 2);
-    }
-
     #[test]
     fn ct_padding_strip_all_zero_signals_error() {
         // All-zero plaintext (no type byte): RFC 8446 §5.4 names the alert.
         let secret = Secret::new(&[0x77; 32]);
         let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, AeadAlg::Aes128Gcm);
-        let aead = Aead::from_key(&key);
+        let aead = Aead::new(&key);
         for len in [0usize, 1, 32, 64, 200] {
             let mut inner = alloc::vec![0u8; len];
             let [hi, lo] = u16::try_from(len + AEAD_TAG_LEN).unwrap().to_be_bytes();
             let header = [23, 3, 3, hi, lo];
-            let tag = aead.encrypt(&iv, &header, &mut inner).unwrap();
+            let tag = aead.seal(Nonce96(iv), &header, &mut inner).unwrap();
             inner.extend_from_slice(&tag.0);
             let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &secret);
             let refused = reader.decrypt(&header, &inner).unwrap_err();
@@ -803,27 +500,7 @@ mod tests {
                 refused.alert(),
                 crate::tls::AlertDescription::UnexpectedMessage
             );
+            assert_eq!(reader.seq(), 1, "it is authentic and uses its number");
         }
-    }
-
-    #[test]
-    fn ct_padding_strip_empty_signals_error() {
-        // Empty buffer: same protocol violation, same verdict.
-        let buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        assert!(matches!(
-            super::ct_find_last_nonzero(&buf),
-            Err(Error::UnexpectedMessage)
-        ));
-    }
-
-    #[test]
-    fn ct_padding_strip_zero_byte_in_content_still_finds_last_nonzero() {
-        // Content has an internal zero - the helper MUST identify
-        // the LAST non-zero byte (the type), not the first. This is
-        // the regression a forward-scan with early-exit could break.
-        let buf = alloc::vec![0xAA, 0u8, 0xBB, 0u8, 23u8, 0u8, 0u8];
-        let (ty, end) = super::ct_find_last_nonzero(&buf).expect("nonzero present");
-        assert_eq!(ty, 23);
-        assert_eq!(end, 4);
     }
 }

@@ -31,7 +31,8 @@
 //! string, `TLS client CertificateVerify`, followed by the wire version and
 //! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
-use super::{aead::AeadKey, suite::AeadAlg};
+use super::suite::AeadAlg;
+use crate::cipher::AeadKey;
 use crate::hash::{Digest, HashId, Hmac, IdentifiedDigest};
 use crate::kdf::{Prk, hkdf_expand, hkdf_extract};
 use crate::tls::Error;
@@ -365,7 +366,7 @@ pub(crate) fn next_traffic_secret(alg: HashAlg, prev: &Secret) -> Secret {
 
 /// Derives the AEAD write key and IV from a traffic secret (RFC 8446 §7.3).
 pub(crate) fn traffic_key_iv(alg: HashAlg, secret: &Secret, aead: AeadAlg) -> (AeadKey, [u8; 12]) {
-    let mut key = AeadKey::new(aead);
+    let mut key = AeadKey::zeroed(aead.algorithm());
     expand_label_dyn(alg, secret.as_slice(), b"key", &[], key.bytes_mut());
     let mut iv = [0u8; 12];
     expand_label_dyn(alg, secret.as_slice(), b"iv", &[], &mut iv);
@@ -411,6 +412,7 @@ pub(crate) fn verify_finished(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cipher::AeadAlgorithm;
     use crate::test_util::from_hex;
 
     #[test]
@@ -479,17 +481,21 @@ mod tests {
         );
 
         // Server handshake key/iv (AES-128 → 16-byte key).
-        let (AeadKey::Aes128(skey), siv) = traffic_key_iv(alg, &shts, AeadAlg::Aes128Gcm) else {
-            panic!("expected an AES-128 key");
-        };
-        assert_eq!(*skey, from_hex::<16>("3fce516009c21727d0f2e4e86ee403bc"));
+        let (mut skey, siv) = traffic_key_iv(alg, &shts, AeadAlg::Aes128Gcm);
+        assert_eq!(skey.algorithm(), AeadAlgorithm::Aes128Gcm);
+        assert_eq!(
+            skey.bytes_mut(),
+            from_hex::<16>("3fce516009c21727d0f2e4e86ee403bc")
+        );
         assert_eq!(siv, from_hex::<12>("5d313eb2671276ee13000b30"));
 
         // Client handshake key/iv.
-        let (AeadKey::Aes128(ckey), civ) = traffic_key_iv(alg, &chts, AeadAlg::Aes128Gcm) else {
-            panic!("expected an AES-128 key");
-        };
-        assert_eq!(*ckey, from_hex::<16>("dbfaa693d1762c5b666af5d950258d01"));
+        let (mut ckey, civ) = traffic_key_iv(alg, &chts, AeadAlg::Aes128Gcm);
+        assert_eq!(ckey.algorithm(), AeadAlgorithm::Aes128Gcm);
+        assert_eq!(
+            ckey.bytes_mut(),
+            from_hex::<16>("dbfaa693d1762c5b666af5d950258d01")
+        );
         assert_eq!(civ, from_hex::<12>("5bd3c71b836e0b76bb73265f"));
 
         // Server finished_key.

@@ -27,6 +27,4 @@ pub(crate) use suite::{
 };
 
 #[cfg(test)]
-pub(crate) use aead::AeadKey;
-#[cfg(test)]
 pub(crate) use suite::{AeadAlg, lookup_any as lookup_any_suite};

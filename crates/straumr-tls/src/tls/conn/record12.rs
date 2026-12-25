@@ -550,12 +550,12 @@ fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::crypto::{AeadAlg, AeadKey};
+    use crate::cipher::{AeadAlgorithm, AeadKey};
+    use crate::tls::crypto::AeadAlg;
 
     #[test]
     fn close_notify_at_write_cap_latches_error() {
-        let mut write =
-            RecordCrypter12::new(AeadKey::Aes128(crate::Zeroizing::new([0; 16])), &[0; 4]);
+        let mut write = RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]);
         write.set_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key());
         let mut records = Records12::new();
         records.write = Some(write.into());
