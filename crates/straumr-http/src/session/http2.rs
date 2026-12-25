@@ -228,6 +228,15 @@ impl Engine for H2Engine {
         })
     }
 
+    fn farewell(&mut self, error: &Error) -> bool {
+        // If the core has found the error itself, its GOAWAY is there already.
+        match error.kind() {
+            ErrorKind::PingTimeout => self.conn.close_with(ErrorCode::NO_ERROR, "ping timeout"),
+            _ => self.conn.close(ErrorCode::INTERNAL_ERROR),
+        }
+        true
+    }
+
     fn poll<'a>(
         &'a mut self,
         _: bool,

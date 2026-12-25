@@ -100,11 +100,26 @@ impl Origin {
             .any(|c| c.route == *route && c.protocol == Protocol::Http1)
     }
 
-    fn reserve(&self, route: &RouteKey, now: Instant) -> Option<Reservation> {
+    /// A `waiter` leaves the places alone that are offered to others.
+    fn reserve(
+        &self,
+        route: &RouteKey,
+        now: Instant,
+        waiter: Option<&Waiter>,
+    ) -> Option<Reservation> {
         self.connections
             .iter()
             .filter(|c| c.route == *route)
-            .find_map(|c| c.entry.reserve_at(now))
+            .find_map(|c| c.entry.reserve_at(now, waiter))
+    }
+
+    /// Whether a caller that has just found no place should not dial for one yet:
+    /// there is a place that is offered to somebody else, or it has an offer
+    /// itself by now. If not, it gets no offer from here on.
+    fn worth_waiting(&self, route: &RouteKey, waiter: &Waiter) -> bool {
+        let mut connections = self.connections.iter();
+        let hidden = connections.any(|c| c.route == *route && c.entry.has_room());
+        hidden || !waiter.resign()
     }
 
     fn dialing(&self) -> usize {
@@ -146,7 +161,8 @@ pub(super) enum Checkout<'a> {
 enum Entered<'a> {
     Ahead(Checkout<'a>),
     /// The gate also pins its origin while it is waited for, until its dial fails.
-    Behind(Arc<Gate>, RouteKey, Waiter),
+    /// Who has it already waits for a place that is offered to somebody else.
+    Behind(Arc<Gate>, Option<Guard>, RouteKey, Waiter),
 }
 
 // The gate stays locked through checkin so concurrent HTTP/2 callers can
@@ -186,7 +202,7 @@ impl DialTicket<'_> {
         let mut origins = pool.lock()?;
         let origin = origins.get_mut(key).ok_or_else(|| Error::invariant())?;
         let waiting = origin.waiting(&route);
-        entry.join(Arc::clone(&origin.idle_room), Arc::clone(&waiting));
+        entry.join(Arc::clone(&origin.idle_room), waiting);
         origin.connections.push(Connection {
             route,
             protocol,
@@ -194,10 +210,10 @@ impl DialTicket<'_> {
         });
         // Replace the dial with its connection atomically for the host cap.
         drop(pending);
-        // Another waiter can take the gate and start another dial before
-        // the rest run. They must see the new connection as well.
+        // Whoever gets the gate next can start another dial at once. As many of
+        // the rest as there are places have to see the new connection as well.
         drop(origins);
-        drop(waiting.call());
+        reservation.share();
         Ok(reservation)
     }
 
@@ -289,23 +305,26 @@ impl Pool {
         waiter = shares.then(|| origin.waiting(&route).join());
         // A place can have come free since somebody had to dial for want of one.
         // Whoever can have it neither waits for that dial nor shares its failure.
-        if let Some(reservation) = origin.reserve(&route, now) {
+        if let Some(reservation) = origin.reserve(&route, now, waiter.as_ref()) {
             return Ok(Entered::Ahead(Checkout::Reused(reservation)));
         }
         let gate = shares.then(|| origin.gate(&route));
         let guard = gate.as_ref().and_then(Gate::try_lock_arc);
-        if guard.is_none()
+        let waits = waiter
+            .as_ref()
+            .is_some_and(|waiter| guard.is_none() || origin.worth_waiting(&route, waiter));
+        if waits
             && let Some(gate) = gate
             && let Some(waiter) = waiter
         {
-            return Ok(Entered::Behind(gate, route, waiter));
+            return Ok(Entered::Behind(gate, guard, route, waiter));
         }
         self.take(key, route, home, guard, now, origins)
             .map(Entered::Ahead)
     }
 
     /// Keep the original place in the gate queue while watching matching
-    /// connections. A wake promises nothing: another checkout may win it.
+    /// connections. A wake promises nothing: the connection may be gone again.
     async fn available(
         &self,
         key: &Arc<url::Origin>,
@@ -314,12 +333,66 @@ impl Pool {
         clock: &dyn Clock,
     ) -> Result<Reservation> {
         std::future::poll_fn(|cx| {
-            waiter.watch(cx.waker());
-            let now = clock.now();
-            // Only a detached, failed gate can outlive its origin. If there is
-            // another by now, its connections do not wake us, but that gate will.
-            let place = self.lock()?.get(key).and_then(|o| o.reserve(route, now));
-            place.map_or(Poll::Pending, |place| Poll::Ready(Ok(place)))
+            loop {
+                waiter.watch(cx.waker());
+                let now = clock.now();
+                // Only a detached, failed gate can outlive its origin. If there is
+                // another by now, its connections do not wake us, but that gate will.
+                let place = self
+                    .lock()?
+                    .get(key)
+                    .and_then(|o| o.reserve(route, now, Some(waiter)));
+                if let Some(place) = place {
+                    return Poll::Ready(Ok(place));
+                }
+                if !waiter.offered() {
+                    return Poll::Pending;
+                }
+            }
+        })
+        .await
+    }
+
+    /// With the gate. A place that is only hidden by an offer to somebody else is
+    /// worth a short wait, for that one to take it or not. Then this takes any
+    /// that is free, or dials.
+    async fn place_or_dial<'a>(
+        &'a self,
+        key: &'a Arc<url::Origin>,
+        route: &RouteKey,
+        home: &'a Home,
+        guard: Guard,
+        waiter: &Waiter,
+        clock: &Arc<dyn Clock>,
+    ) -> Result<Checkout<'a>> {
+        let mut guard = Some(guard);
+        let mut patience = Cutoff::after(Arc::clone(clock), OFFER_TIME).alarm();
+        let mut over = false;
+        std::future::poll_fn(|cx| {
+            loop {
+                waiter.lead();
+                waiter.watch(cx.waker());
+                let now = clock.now();
+                let origins = self.lock()?;
+                let origin = origins.get(key).ok_or_else(|| Error::invariant())?;
+                if let Some(place) = origin.reserve(route, now, Some(waiter)) {
+                    return Poll::Ready(Ok(Checkout::Reused(place)));
+                }
+                // After a fallback nobody waits for anybody.
+                if origin.fell_back(route)
+                    || !origin.worth_waiting(route, waiter)
+                    || over && waiter.resign()
+                {
+                    let route = route.clone();
+                    return Poll::Ready(self.take(key, route, home, guard.take(), now, origins));
+                }
+                drop(origins);
+                if waiter.offered() {
+                    continue;
+                }
+                std::task::ready!(patience.poll(cx));
+                over = true;
+            }
         })
         .await
     }
@@ -349,7 +422,7 @@ impl Pool {
             Entered::Ahead(checkout) => checkout,
             // The waiter stays until this has looked for a place for the last time:
             // the gate can open as one comes free.
-            Entered::Behind(gate, route, waiter) => {
+            Entered::Behind(gate, guard, route, waiter) => {
                 enum Ready {
                     Dial(Guard),
                     Place(Reservation),
@@ -362,7 +435,11 @@ impl Pool {
                             .map(Ready::Place)
                     },
                 );
-                let guard = match deadline.race(wait, timeout()).await? {
+                let ready = match guard {
+                    Some(guard) => Ready::Dial(guard),
+                    None => deadline.race(wait, timeout()).await?,
+                };
+                let guard = match ready {
                     Ready::Dial(guard) => guard,
                     Ready::Place(place) => return Ok(Checkout::Reused(place)),
                 };
@@ -371,14 +448,19 @@ impl Pool {
                     drop(guard);
                     // As in `enter`: that dial may not be needed any more. Nothing
                     // pins the origin behind a failed gate, so it can be gone.
-                    let reused = self.lock()?.get(key).and_then(|o| o.reserve(&route, now));
+                    let reused = self
+                        .lock()?
+                        .get(key)
+                        .and_then(|o| o.reserve(&route, now, None));
                     if let Some(reservation) = reused {
                         return Ok(Checkout::Reused(reservation));
                     }
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailureReused);
                     return Err(error);
                 }
-                self.take(key, route, home, Some(guard), now, self.lock()?)?
+                let clock = deadline.clock();
+                let dial = self.place_or_dial(key, &route, home, guard, &waiter, clock);
+                deadline.race(dial, timeout()).await?
             }
         };
         if let Checkout::Dial(ticket) = &checkout
@@ -409,7 +491,7 @@ impl Pool {
         let origin = origins.get_mut(key).ok_or_else(|| Error::invariant())?;
         let fell_back = origin.fell_back(&route);
         origin.prune();
-        if let Some(reservation) = origin.reserve(&route, now) {
+        if let Some(reservation) = origin.reserve(&route, now, None) {
             return Ok(Checkout::Reused(reservation));
         }
         if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
@@ -768,8 +850,9 @@ mod tests {
     }
 
     /// Somebody has to dial for want of a place. One that comes free then is
-    /// there for all others, whatever becomes of that dial.
-    #[tokio::test]
+    /// there for all others, whatever becomes of that dial. The one that is first
+    /// is not polled here, and costs the next no more than a moment.
+    #[tokio::test(start_paused = true)]
     async fn a_place_that_comes_free_is_used_beside_a_dial() {
         let mut cfg = Config {
             protocol: Protocol::Http2,
@@ -784,8 +867,11 @@ mod tests {
         let Checkout::Dial(first) = checkout().await.unwrap() else {
             panic!()
         };
-        let transport =
-            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+        let (io, _peer) = tokio::io::duplex(4096);
+        let transport = Transport::origin(
+            tokio_util::compat::TokioAsyncReadCompatExt::compat(io),
+            Protocol::Http2,
+        );
         let held = first
             .connected(transport, &settings(&cfg), end.clock())
             .unwrap();
@@ -795,11 +881,93 @@ mod tests {
         let mut waiter = checkout();
         assert!(poll_once(&mut waiter).await.is_none());
         drop(held);
-        let next = poll_once(checkout()).await;
-        assert!(matches!(next, Some(Ok(Checkout::Reused(_)))));
+        let mut next = checkout();
+        assert!(poll_once(&mut next).await.is_none(), "it is offered");
+        let asked = tokio::time::Instant::now();
+        let next = next.await;
+        assert!(matches!(next, Ok(Checkout::Reused(_))));
+        assert!(asked.elapsed() < OFFER_TIME * 2);
         drop(next);
         second.failed(Error::new(ErrorKind::Connect));
         assert!(matches!(waiter.await, Ok(Checkout::Reused(_))));
+    }
+
+    /// Each caller goes again as soon as it is done, before anybody whom that
+    /// woke has run. The dial that they wait behind hangs, or is given up again and
+    /// again, and then the gate is open for a moment.
+    #[tokio::test(start_paused = true)]
+    async fn callers_that_come_back_take_turns_with_those_that_wait() {
+        const CALLERS: usize = 8;
+        const TURNS: usize = 20;
+        for given_up in [false, true] {
+            let mut cfg = Config {
+                protocol: Protocol::Http2,
+                max_connections_per_host: 2,
+                ..Config::default()
+            };
+            cfg.limits.h2_streams = 2;
+            let pool = Arc::new(Pool::new(&cfg));
+            let a = key("a.test");
+            let home = home();
+            let end = Cutoff::after(Driver::Tokio.clock(), Duration::MAX);
+            let Checkout::Dial(first) = pool.checkout(&a, Shared, &home, &end).await.unwrap()
+            else {
+                panic!()
+            };
+            let (io, _peer) = tokio::io::duplex(4096);
+            let transport = Transport::origin(
+                tokio_util::compat::TokioAsyncReadCompatExt::compat(io),
+                Protocol::Http2,
+            );
+            let held = first
+                .connected(transport, &settings(&cfg), end.clock())
+                .unwrap();
+            let Checkout::Reused(other) = pool.checkout(&a, Shared, &home, &end).await.unwrap()
+            else {
+                panic!()
+            };
+            let Checkout::Dial(stalled) = pool.checkout(&a, Shared, &home, &end).await.unwrap()
+            else {
+                panic!()
+            };
+            let done = Arc::new([const { AtomicUsize::new(0) }; CALLERS]);
+            for i in 0..CALLERS {
+                let (pool, a, end) = (Arc::clone(&pool), Arc::clone(&a), end.clone());
+                let (home, done) = (home.clone(), Arc::clone(&done));
+                tokio::spawn(async move {
+                    loop {
+                        let place = pool.checkout(&a, Shared, &home, &end).await;
+                        let place = match place.unwrap() {
+                            Checkout::Reused(place) => place,
+                            Checkout::Dial(ticket) => {
+                                assert!(given_up);
+                                tokio::time::sleep(Duration::from_millis(3)).await;
+                                drop(ticket);
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                                continue;
+                            }
+                        };
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        done[i].fetch_add(1, Relaxed);
+                        drop(place);
+                    }
+                });
+            }
+            tokio::task::yield_now().await;
+            let begun = tokio::time::Instant::now();
+            let _stalled = (!given_up).then_some(stalled);
+            drop((held, other));
+            while done.iter().any(|n| n.load(Relaxed) < TURNS) {
+                let turns = done.each_ref().map(|n| n.load(Relaxed));
+                assert!(begun.elapsed() < Duration::from_secs(1), "{turns:?}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let turns = done.each_ref().map(|n| n.load(Relaxed));
+            let most = turns.iter().max().unwrap();
+            // Who dials has no turn meanwhile.
+            let more = if given_up { TURNS } else { 2 };
+            assert!(*most <= TURNS + more, "{turns:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

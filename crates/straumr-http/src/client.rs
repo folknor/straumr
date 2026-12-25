@@ -5,7 +5,7 @@ use straumr_http_core::{self as h1, h2};
 mod pool;
 
 use super::*;
-use crate::limits::{BodyBudget, BodyFailure, CHUNK, DEFAULT_REPRESENTATION_LIMIT};
+use crate::limits::{BodyBudget, BodyFailure, CHUNK, DEFAULT_REPRESENTATION_LIMIT, OFFER_TIME};
 use crate::{
     body::Reader,
     session::{self, Entry, Home, Reservation, Slot, Slots, Waiter, Waiting},

@@ -8,9 +8,22 @@ use std::{
 /// Shared by the callers that wait and by the connections of the route, those
 /// that come later too, so no connection has to be told who waits for it.
 ///
-/// A place that comes free is not given to one of the callers. Everybody is
-/// woken and the first to look has it: nobody can say whether the one that waited
-/// longest is still polled.
+/// A place that comes free is offered to the caller that has waited longest, and
+/// only that one is woken. The offer is no claim: the place stays free in its
+/// connection, which can go idle, expire or be evicted as if there were none. All
+/// it does is that other callers that can wait do not see the place. Without it a
+/// caller that comes back for the next request has its old place again before
+/// anybody who was woken has run, each time.
+///
+/// Nobody can say whether that caller is still polled. A future that is kept and
+/// not polled, in a `select!` for one, must not cost others the place. So an offer
+/// lapses after [`OFFER_TIME`], for which the pump of the connection wakes, and
+/// that caller gets no other until it is polled again. It keeps its turn.
+///
+/// There are two who take a place without a look at offers: a caller that cannot
+/// wait for one, and one that is about to return the failure of a shared dial.
+/// Whoever has the gate, and so may dial, waits for a place that only an offer
+/// hides from it, but no longer than an offer lasts.
 ///
 /// This lock is the last in the order: pool, slots, capacity, waiting.
 #[derive(Default)]
@@ -19,14 +32,81 @@ pub(crate) struct Waiting(Mutex<Table>);
 #[derive(Default)]
 struct Table {
     last: u64,
-    waiters: BTreeMap<u64, Option<Waker>>,
+    /// In the order in which they came.
+    waiters: BTreeMap<u64, Seat>,
+    /// At most one for each of them, and for each connection no more than it has
+    /// places free.
+    offers: Vec<Offer>,
+    /// The one that has the gate and only waits because of an offer to another. It
+    /// is woken when anybody leaves, since that can be what it waits for.
+    first: Option<u64>,
     /// Connections that are idle beyond the limit of the origin and stay open for
     /// the callers above. Never more than those, and each at most once.
     spares: Vec<Weak<Capacity>>,
 }
 
+#[derive(Default)]
+struct Seat {
+    waker: Option<Waker>,
+    /// It gets no offer: it is about to leave, or let one lapse and was not polled
+    /// since.
+    absent: bool,
+}
+
+struct Offer {
+    waiter: u64,
+    cap: Weak<Capacity>,
+    /// Set by the pump when it first sees the offer.
+    end: Option<Deadline>,
+}
+
+impl Table {
+    /// Takes back the offers of a connection that are more than its free places, the
+    /// latest first, and returns how many are left. Whoever loses one was woken for
+    /// it and has not looked since, so it needs no other wake.
+    fn trim(&mut self, cap: &Weak<Capacity>, free: usize) -> usize {
+        let mut held = 0;
+        self.offers.retain(|offer| {
+            let own = offer.cap.ptr_eq(cap);
+            held += usize::from(own);
+            !own || held <= free
+        });
+        held.min(free)
+    }
+
+    /// Brings the offers of a connection in line with its free places.
+    fn align(&mut self, cap: &Weak<Capacity>, free: usize) -> Calls {
+        let mut held = self.trim(cap, free);
+        let mut calls = Calls::default();
+        if held == free {
+            return calls;
+        }
+        for (&waiter, seat) in &mut self.waiters {
+            if seat.absent || self.offers.iter().any(|offer| offer.waiter == waiter) {
+                continue;
+            }
+            self.offers.push(Offer {
+                waiter,
+                cap: Weak::clone(cap),
+                end: None,
+            });
+            calls.offered = true;
+            calls.wakers.extend(seat.waker.take());
+            held += 1;
+            if held == free {
+                break;
+            }
+        }
+        calls
+    }
+
+    fn offer_to(&self, waiter: u64) -> Option<&Offer> {
+        self.offers.iter().find(|offer| offer.waiter == waiter)
+    }
+}
+
 /// A caller that waits. What comes free from here on is kept for it, or for
-/// whoever is faster, until this is dropped. So keep it until the last look for
+/// whoever is before it, until this is dropped. So keep it until the last look for
 /// a place, and drop it without the lock of the pool.
 pub(crate) struct Waiter {
     waiting: Arc<Waiting>,
@@ -37,11 +117,16 @@ pub(crate) struct Waiter {
 /// may be held.
 #[derive(Default)]
 #[must_use]
-pub(crate) struct Calls(Vec<Waker>);
+pub(crate) struct Calls {
+    wakers: Vec<Waker>,
+    /// There is a new offer, also if its caller has left no waker yet. The pump has
+    /// to be woken for it, to see to its end.
+    pub(super) offered: bool,
+}
 
 impl Drop for Calls {
     fn drop(&mut self) {
-        to_each(std::mem::take(&mut self.0), Waker::wake);
+        to_each(std::mem::take(&mut self.wakers), Waker::wake);
     }
 }
 
@@ -54,20 +139,76 @@ impl Waiting {
         let mut table = self.lock();
         table.last += 1;
         let id = table.last;
-        table.waiters.insert(id, None);
+        table.waiters.insert(id, Seat::default());
         drop(table);
         Waiter { waiting: self, id }
     }
 
-    pub(crate) fn call(&self) -> Calls {
+    /// The connection has `free` places. Its capacity is locked here and in all
+    /// that follows with a `cap`, so that the number is right.
+    pub(super) fn offer(&self, cap: &Weak<Capacity>, free: usize) -> Calls {
+        self.lock().align(cap, free)
+    }
+
+    /// The connection has no more than `free` places. Offers none.
+    pub(super) fn trim(&self, cap: &Weak<Capacity>, free: usize) {
+        self.lock().trim(cap, free);
+    }
+
+    /// Whether one of the `free` places is there for `waiter`, who then takes it.
+    pub(super) fn take(&self, cap: &Weak<Capacity>, free: usize, waiter: &Waiter) -> bool {
         let mut table = self.lock();
-        Calls(
+        let others = table
+            .offers
+            .iter()
+            .filter(|offer| offer.cap.ptr_eq(cap) && offer.waiter != waiter.id);
+        let there = others.count() < free;
+        if there {
             table
-                .waiters
-                .values_mut()
-                .filter_map(Option::take)
-                .collect(),
-        )
+                .offers
+                .retain(|offer| offer.waiter != waiter.id || !offer.cap.ptr_eq(cap));
+        }
+        there
+    }
+
+    /// The caller does not use its offer, which goes on to the next.
+    pub(super) fn withdraw(&self, cap: &Weak<Capacity>, free: usize, waiter: u64) -> Calls {
+        let mut table = self.lock();
+        table
+            .offers
+            .retain(|offer| offer.waiter != waiter || !offer.cap.ptr_eq(cap));
+        table.align(cap, free)
+    }
+
+    /// Passes on the offers that have lapsed. Returns when the next one does.
+    pub(super) fn lapse(
+        &self,
+        cap: &Weak<Capacity>,
+        free: usize,
+        now: Instant,
+    ) -> (Calls, Deadline) {
+        let mut table = self.lock();
+        let Table {
+            waiters, offers, ..
+        } = &mut *table;
+        offers.retain(|offer| {
+            let over = offer.cap.ptr_eq(cap) && offer.end.is_some_and(|end| end.passed(now));
+            if over && let Some(seat) = waiters.get_mut(&offer.waiter) {
+                seat.absent = true;
+            }
+            !over
+        });
+        let calls = table.align(cap, free);
+        let mut next = Deadline::NEVER;
+        for offer in &mut table.offers {
+            if offer.cap.ptr_eq(cap) {
+                let end = offer
+                    .end
+                    .get_or_insert_with(|| Deadline::after(now, OFFER_TIME));
+                next = next.min(*end);
+            }
+        }
+        (calls, next)
     }
 
     /// Whether the idle connection may stay open for a caller that waits.
@@ -93,19 +234,75 @@ impl Waiter {
     /// would wake nobody.
     pub(crate) fn watch(&self, waker: &Waker) {
         let mut waker = Some(waker.clone());
-        if let Some(slot) = self.waiting.lock().waiters.get_mut(&self.id) {
-            std::mem::swap(slot, &mut waker);
+        if let Some(seat) = self.waiting.lock().waiters.get_mut(&self.id) {
+            seat.absent = false;
+            std::mem::swap(&mut seat.waker, &mut waker);
         }
         // What was there before is dropped here, without the lock.
         drop(waker);
+    }
+
+    /// Before the look of a caller that has the gate.
+    pub(crate) fn lead(&self) {
+        self.waiting.lock().first = Some(self.id);
+    }
+
+    /// Whether it has an offer, and so has to look again if it found no place: a
+    /// connection that can no longer keep an offer takes it back, so this one came
+    /// during that look.
+    pub(crate) fn offered(&self) -> bool {
+        self.waiting.lock().offer_to(self.id).is_some()
+    }
+
+    /// Hands an offer that it does not use on to the next, for whom it is hidden
+    /// until then. It gets no other, so none is lost with it.
+    fn leave(&self) -> Calls {
+        let mut table = self.waiting.lock();
+        if let Some(seat) = table.waiters.get_mut(&self.id) {
+            seat.absent = true;
+        }
+        let cap = table.offer_to(self.id).map(|offer| Weak::clone(&offer.cap));
+        drop(table);
+        let Some(cap) = cap else {
+            return Calls::default();
+        };
+        if let Some(cap) = cap.upgrade() {
+            return cap.withdraw(self.id);
+        }
+        let mut table = self.waiting.lock();
+        table.offers.retain(|offer| offer.waiter != self.id);
+        Calls::default()
+    }
+
+    /// It found no place and goes on without one, so it gets no offer any more.
+    /// False if one came during the look, which then has to be made again. The pool
+    /// is locked from that look to here.
+    pub(crate) fn resign(&self) -> bool {
+        let mut table = self.waiting.lock();
+        if table.offer_to(self.id).is_some() {
+            return false;
+        }
+        if let Some(seat) = table.waiters.get_mut(&self.id) {
+            seat.absent = true;
+        }
+        true
     }
 }
 
 impl Drop for Waiter {
     fn drop(&mut self) {
+        // Dropped last. They can panic, and the connection must be seen to first.
+        let mut first = Calls::default();
+        let _next = self.leave();
         let mut table = self.waiting.lock();
-        // Dropped last. That can panic, and the connection must be seen to first.
-        let _waker = table.waiters.remove(&self.id);
+        let _seat = table.waiters.remove(&self.id);
+        if table.first == Some(self.id) {
+            table.first = None;
+        }
+        let id = table.first;
+        if let Some(seat) = id.and_then(|id| table.waiters.get_mut(&id)) {
+            first.wakers.extend(seat.waker.take());
+        }
         let excess = table.spares.len() > table.waiters.len();
         let spare = excess.then(|| table.spares.pop()).flatten();
         drop(table);
@@ -233,17 +430,138 @@ mod tests {
             }
         }
         let route = Route::new(0);
+        let (entry, held, _line) = route.open();
+        entry.capacity().set_max(3);
+        let others = [(); 2].map(|()| entry.reserve().unwrap());
         let waiters = [(); 3].map(|()| route.join());
         let woken = Arc::new(Woken::default());
         waiters[0].watch(&Arc::new(Bad).into());
         waiters[1].watch(&Arc::new(Bad).into());
         waiters[2].watch(&Arc::clone(&woken).into());
-        let (entry, held, _line) = route.open();
         let pump = Arc::new(Woken::default());
-        entry.capacity().wake.register(&Arc::clone(&pump).into());
-        let dropped = std::panic::AssertUnwindSafe(|| drop(held));
-        assert!(std::panic::catch_unwind(dropped).is_err());
-        assert!(woken.0.load(SeqCst) && pump.0.load(SeqCst));
+        for held in others.into_iter().chain([held]) {
+            entry.capacity().wake.register(&Arc::clone(&pump).into());
+            // The first two are offered to one that panics each.
+            let dropped = std::panic::AssertUnwindSafe(|| drop(held));
+            let panicked = std::panic::catch_unwind(dropped).is_err();
+            assert_eq!(panicked, !woken.0.load(SeqCst));
+            assert!(pump.0.swap(false, SeqCst));
+        }
         assert!(entry.idle());
+
+        // One that takes no part any more panics as well, and is gone.
+        waiters[1].watch(&Arc::new(Bad).into());
+        let [first, second, third] = waiters;
+        let taken = [&second, &third].map(|w| entry.reserve_at(Instant::now(), Some(w)));
+        assert!(taken.iter().all(Option::is_some));
+        let last = entry.reserve_at(Instant::now(), Some(&second));
+        assert!(last.is_none(), "it is offered to the first");
+        let dropped = std::panic::AssertUnwindSafe(|| drop(first));
+        assert!(std::panic::catch_unwind(dropped).is_err());
+        assert_eq!(route.waiting.lock().waiters.len(), 2);
+    }
+
+    impl Route {
+        fn offers(&self) -> Vec<u64> {
+            let table = self.waiting.lock();
+            table.offers.iter().map(|offer| offer.waiter).collect()
+        }
+    }
+    fn look(entry: &Entry, waiter: &Waiter) -> Option<Reservation> {
+        entry.reserve_at(Instant::now(), Some(waiter))
+    }
+
+    #[test]
+    fn a_place_is_offered_in_the_order_of_arrival() {
+        let route = Route::new(1);
+        let (entry, held, _line) = route.open();
+        let [first, second] = [(); 2].map(|()| route.join());
+        drop(held);
+        let late = route.join();
+        assert!(look(&entry, &second).is_none() && look(&entry, &late).is_none());
+        assert!(entry.idle(), "an offer is no claim");
+        let held = look(&entry, &first).unwrap();
+        assert!(route.offers().is_empty());
+        drop(first);
+        drop(held);
+        // One that gives up hands it on.
+        assert_eq!(route.offers(), [second.id]);
+        drop(second);
+        assert_eq!(route.offers(), [late.id]);
+        // Who cannot wait takes it all the same, and the offer is over.
+        let held = entry.reserve().unwrap();
+        assert!(route.offers().is_empty());
+        drop(held);
+        assert_eq!(route.offers(), [late.id]);
+        // So it is with a connection that takes no more requests.
+        entry.capacity().drain(Retirement::GoAway);
+        assert!(route.offers().is_empty() && !late.offered());
+    }
+
+    /// The one that goes has its offer from the one connection. That lowers its
+    /// limit, and the other has a place free.
+    #[test]
+    fn who_is_about_to_go_gets_no_offer() {
+        let route = Route::new(2);
+        let [(one, held, _line), (two, busy, _other)] = [(); 2].map(|()| route.open());
+        let [first, second] = [(); 2].map(|()| route.join());
+        drop(held);
+        assert_eq!(route.offers(), [first.id]);
+        route
+            .waiting
+            .lock()
+            .waiters
+            .get_mut(&first.id)
+            .unwrap()
+            .absent = true;
+        one.capacity().set_max(0);
+        assert!(route.offers().is_empty());
+        drop(busy);
+        assert_eq!(route.offers(), [second.id]);
+        drop(first);
+        assert!(look(&two, &second).is_some());
+    }
+
+    /// A caller that has the gate decides to dial while a place comes free.
+    #[test]
+    fn an_offer_that_comes_during_the_last_look_is_seen() {
+        let route = Route::new(1);
+        let (entry, held, _line) = route.open();
+        let waiter = route.join();
+        assert!(look(&entry, &waiter).is_none());
+        drop(held);
+        assert!(!waiter.resign());
+        let held = look(&entry, &waiter).unwrap();
+        assert!(waiter.resign());
+        drop(held);
+        assert!(route.offers().is_empty(), "it goes on without one");
+        waiter.watch(Waker::noop());
+        assert!(look(&entry, &waiter).is_some());
+    }
+
+    #[test]
+    fn an_offer_that_nobody_takes_goes_on_to_the_next() {
+        let route = Route::new(1);
+        let (entry, held, _line) = route.open();
+        let [parked, second] = [(); 2].map(|()| route.join());
+        drop(held);
+        let cap = entry.capacity();
+        let start = Instant::now();
+        let end = Deadline::after(start, OFFER_TIME);
+        assert_eq!(cap.lapse(start), end);
+        assert_eq!(cap.lapse(start + OFFER_TIME / 2), end);
+        assert_eq!(route.offers(), [parked.id]);
+        let late = start + OFFER_TIME;
+        assert_eq!(cap.lapse(late), Deadline::after(late, OFFER_TIME));
+        assert_eq!(route.offers(), [second.id]);
+        // With nobody else there it is free for all, and the pump has no more to do.
+        assert_eq!(cap.lapse(late + OFFER_TIME), Deadline::NEVER);
+        assert!(route.offers().is_empty());
+        // Polled again, it is before the other as it was.
+        let held = entry.reserve().unwrap();
+        second.watch(Waker::noop());
+        parked.watch(Waker::noop());
+        drop(held);
+        assert_eq!(route.offers(), [parked.id]);
     }
 }

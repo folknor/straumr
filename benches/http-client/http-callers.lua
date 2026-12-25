@@ -13,8 +13,9 @@
 -- Over HTTP/2 a caller waits only while another one dials the same host, for
 -- that dial or for a place that comes free. --dial stalled keeps it that way for
 -- the whole window: a second dial, begun in setup, does not come back, and all
--- callers share the --streams places of the first connection. Every place that
--- comes free wakes all who wait, and the first to look has it. Read
+-- callers share the --streams places of the first connection. A place that
+-- comes free is offered to the caller that has waited longest, which is the only
+-- one woken for it. Read
 --
 --   polls_per_send              Tokio: how often the future of a request was
 --                               polled until it had its answer. Wake-ups that
@@ -26,7 +27,8 @@
 --                               for blocking callers, among others
 --   mean_in_flight              callers with a request at hand, over time
 --
--- Wake-ups grow with callers less streams, so compare several --callers.
+-- Neither the wake-ups nor the spread between callers may grow with the number
+-- of those that wait, so compare several --callers.
 --
 -- The checks: no request failed; with stalled all of it went over one
 -- connection while the second dial was held, and most callers always had a

@@ -2330,3 +2330,64 @@ fn received_responses_pay_for_resets() {
     }
     assert!(!respond(b"20"));
 }
+
+/// Wherever the writing has got to, the peer reads whole frames and whole field
+/// blocks up to the `GOAWAY`, and nothing of a request that had not begun.
+#[test]
+fn a_client_that_ends_sends_nothing_that_had_not_begun() {
+    let long = "v".repeat(40_000);
+    let build = || {
+        let mut c = ClientConn::new(Config::new());
+        let fields = [HeaderField::new(b"x-long", long.as_bytes())];
+        let parts = RequestParts {
+            fields: &fields,
+            ..get("/long")
+        };
+        c.send_request(&parts, true).unwrap();
+        c.send_request(&get("/next"), true).unwrap();
+        c
+    };
+    let whole = build().output().to_vec();
+    let mut starts = Vec::new();
+    let mut at = crate::H2_PREFACE.len();
+    while let Some(header) = frame::FrameHeader::parse(&whole[at..]) {
+        starts.push((at, header));
+        at += frame::HEADER_LEN + header.len as usize;
+    }
+    assert_eq!(at, whole.len());
+    let continues = |kind| kind == frame::FrameType::CONTINUATION;
+    assert!(starts.iter().any(|(_, header)| continues(header.kind)));
+    // Where it can stop. What comes before the first request is never left out.
+    let first = starts
+        .iter()
+        .position(|(_, header)| header.kind == frame::FrameType::HEADERS)
+        .unwrap();
+    let mut ends: Vec<usize> = starts[first..]
+        .iter()
+        .filter(|(_, header)| !continues(header.kind))
+        .map(|(at, _)| *at)
+        .collect();
+    ends.push(whole.len());
+    let near = starts.iter().map(|(at, _)| *at).chain([whole.len()]);
+    let cuts = near.flat_map(|at| [at - 1, at, at + 1, at + 8, at + 9]);
+    for written in cuts.chain([0, 1]).filter(|n| *n <= whole.len()) {
+        for step in [written.max(1), 7] {
+            let mut c = build();
+            let mut left = written;
+            while left > 0 {
+                let n = left.min(step);
+                c.consume_output(n);
+                left -= n;
+            }
+            c.close_with(ErrorCode::INTERNAL_ERROR, "why");
+            let end = *ends.iter().find(|end| **end >= written).unwrap();
+            let kept = c.output().strip_prefix(&whole[written..end]);
+            let goaway = encoded(&Frame::GoAway {
+                last_stream: StreamId::ZERO,
+                code: ErrorCode::INTERNAL_ERROR,
+                debug: b"why",
+            });
+            assert_eq!(kept, Some(&goaway[..]), "after {written}");
+        }
+    }
+}

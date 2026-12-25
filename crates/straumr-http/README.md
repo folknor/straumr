@@ -97,7 +97,9 @@ on invalid settings.
 
 - **Pooling**: Clone a client to share its connection pool. Set
   `Config::idle_pool` to `None` to disable connection reuse. A Tokio connection
-  is reused only from the runtime that opened it.
+  is reused only from the runtime that opened it. Requests that wait for a place
+  on an HTTP/2 connection get one in the order in which they came. One whose
+  future is not polled when its turn comes loses it to the next after a moment.
 - **Streaming responses**: Read a response through EOF to observe framing and
   decoder errors and return its slot to the pool. Dropping an unfinished
   HTTP/1.1 response retires its connection; HTTP/2 cancels the stream. Use

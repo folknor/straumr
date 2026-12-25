@@ -99,7 +99,10 @@ use outgoing::Section;
 pub use priority::PriorityParams;
 
 use crate::h2::error::{ErrorCode, FrameError};
-use crate::h2::frame::{self, Decoded, Frame, MAX_WINDOW, SettingId, SettingValues, StreamId};
+use crate::h2::frame::{
+    self, Decoded, Frame, FrameHeader, FrameType, MAX_WINDOW, SettingId, SettingValues, StreamId,
+    flags,
+};
 use crate::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList, MAX_TABLE_SIZE};
 
 /// The connection's limits and budgets. Every value has a secure default;
@@ -1206,6 +1209,10 @@ pub struct Connection<R: Role> {
     out: Vec<u8>,
     /// The bytes that have left `out`, over the life of the connection.
     consumed: u64,
+    /// Client: what is at the front of `out` and has to go out before a last
+    /// `GOAWAY` can: the preface, or the rest of a frame or of a whole field block
+    /// that has begun to.
+    begun: usize,
     /// Where each answer still in `out` ends, counted like `consumed`.
     unread_answers: BTreeSet<u64>,
     decoder: Decoder,
@@ -1321,6 +1328,9 @@ impl Queued {
 
 type Fail = ConnErrorKind;
 
+/// The most debug data in a `GOAWAY`, which fits into a frame for any peer.
+const MAX_DEBUG: usize = 1024;
+
 /// What a frame led to, and that it was paid for.
 type Handled = Result<(Step, Paid), Fail>;
 
@@ -1342,6 +1352,7 @@ impl<R: Role> Connection<R> {
             pending_consume: 0,
             out: Vec::new(),
             consumed: 0,
+            begun: 0,
             unread_answers: BTreeSet::new(),
             // Both directions start at 4096. Even an increased limit
             // takes effect only on SETTINGS ACK (RFC 9113 section 4.3.1).
@@ -1387,6 +1398,7 @@ impl<R: Role> Connection<R> {
             now: None,
         };
         conn.send_preface();
+        conn.begun = conn.out.len();
         conn
     }
 
@@ -1502,6 +1514,12 @@ impl<R: Role> Connection<R> {
     pub fn consume_output(&mut self, n: usize) {
         let full = !self.has_data_room();
         let n = n.min(self.out.len());
+        if R::CLIENT {
+            while self.begun < n {
+                self.begun = self.unit_end(self.begun);
+            }
+            self.begun -= n;
+        }
         let _ = self.out.drain(..n);
         if full {
             self.check_writable = true;
@@ -1516,6 +1534,20 @@ impl<R: Role> Connection<R> {
             let _ = self.unread_answers.pop_first();
         }
         self.closing.retain(|c| c.at > consumed);
+    }
+
+    /// Where the frame at `at` in the output ends, with the rest of its field
+    /// block: no other frame may come in between.
+    fn unit_end(&self, mut at: usize) -> usize {
+        // The output is only ever added to by whole frames.
+        while let Some(header) = self.out.get(at..).and_then(FrameHeader::parse) {
+            at += frame::HEADER_LEN + header.len as usize;
+            let fields = matches!(header.kind, FrameType::HEADERS | FrameType::CONTINUATION);
+            if !fields || header.flags & flags::END_HEADERS != 0 {
+                return at.min(self.out.len());
+            }
+        }
+        self.out.len()
     }
 
     /// Where the output ends, in all the bytes ever written.
@@ -1674,7 +1706,7 @@ impl<R: Role> Connection<R> {
             let step = match self.step() {
                 Ok(Some(step)) => step,
                 Ok(None) => return Ok(None),
-                Err(kind) => return Err(self.fail(kind)),
+                Err(kind) => return Err(self.fail(kind, "")),
             };
             // A step that lends a part of the connection returns it now. It
             // is the only event there is: the queue was empty before the
@@ -1747,9 +1779,16 @@ impl<R: Role> Connection<R> {
 
     /// Ends the connection with `kind`: a `GOAWAY` goes out and every later
     /// call reports the error.
-    fn fail(&mut self, kind: ConnErrorKind) -> ConnError {
+    ///
+    /// What a client has in its output is requests, of which nobody will read the
+    /// answers. Those that have not begun to go out do not, so their callers can
+    /// safely send them elsewhere. A server has answers there that are waited for.
+    fn fail(&mut self, kind: ConnErrorKind, debug: &str) -> ConnError {
         let error = ConnError::new(kind);
         if self.state != State::Closed {
+            if R::CLIENT {
+                self.out.truncate(self.begun);
+            }
             // Streams that came after the final GOAWAY of a shutdown were left
             // out by it. The peer may have sent them again elsewhere, so no
             // later one takes them back (RFC 9113 section 6.8).
@@ -1760,7 +1799,10 @@ impl<R: Role> Connection<R> {
             self.write_frame(&Frame::GoAway {
                 last_stream: StreamId::masked(last),
                 code: error.code(),
-                debug: b"",
+                debug: debug
+                    .as_bytes()
+                    .get(..MAX_DEBUG)
+                    .unwrap_or(debug.as_bytes()),
             });
         }
         self.state = State::Closed;
@@ -1772,10 +1814,17 @@ impl<R: Role> Connection<R> {
 
     /// Ends the connection now with `code` (for a driver's timeouts, or
     /// `INTERNAL_ERROR`). A `GOAWAY` goes out; later calls report
-    /// [`ConnErrorKind::Closed`].
+    /// [`ConnErrorKind::Closed`]. A client sends nothing else that has not begun to
+    /// go out.
     pub fn close(&mut self, code: ErrorCode) {
+        self.close_with(code, "");
+    }
+
+    /// [`close`](Self::close), with a few words for the peer's log, where the code
+    /// alone does not say why. Of a long text only the first 1024 bytes go out.
+    pub fn close_with(&mut self, code: ErrorCode, debug: &str) {
         if self.error.is_none() {
-            let _ = self.fail(ConnErrorKind::Closed { code });
+            let _ = self.fail(ConnErrorKind::Closed { code }, debug);
         }
     }
 

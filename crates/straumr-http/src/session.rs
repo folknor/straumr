@@ -3,7 +3,10 @@ use super::*;
 use crate::{
     body::Reader,
     client::Settings,
-    limits::{OUTPUT_HIGH_WATER, PUMP_STEPS_PER_POLL, READ_BLOCK, UPLOAD_BLOCK},
+    limits::{
+        FAREWELL_BYTES, FAREWELL_TIME, OFFER_TIME, OUTPUT_HIGH_WATER, PUMP_STEPS_PER_POLL,
+        READ_BLOCK, UPLOAD_BLOCK,
+    },
 };
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
@@ -148,8 +151,25 @@ mod pipe {
         }
     }
     impl Shared {
-        fn available(&self) -> bool {
-            self.state == ConnState::Open && self.used < self.max
+        /// Places that a new request can have.
+        fn free(&self) -> usize {
+            match self.state {
+                ConnState::Open => self.max.saturating_sub(self.used),
+                _ => 0,
+            }
+        }
+        /// Offers what is free to the callers that wait.
+        fn offer(&self) -> Calls {
+            match &self.site {
+                Some(site) => site.waiting.offer(&site.cap, self.free()),
+                None => Calls::default(),
+            }
+        }
+        /// There may be fewer places than were offered.
+        fn trim(&self) {
+            if let Some(site) = &self.site {
+                site.waiting.trim(&site.cap, self.free());
+            }
         }
         /// Returns what stage the place was at. Unless the connection is retired,
         /// one that comes free takes [`Capacity::release`] before the lock goes.
@@ -205,6 +225,7 @@ mod pipe {
         fn drain(&mut self, reason: Retirement) {
             self.leave_idle();
             self.state.drain(reason);
+            self.trim();
         }
         fn idle(&self) -> bool {
             self.state == ConnState::Open && self.used == 0
@@ -317,15 +338,36 @@ mod pipe {
             }
             let _released = Self::release(shared);
         }
-        /// There may be a free place. Returns whether the connection is leaving, and
+        /// There may be a free place. Returns whether the pump has to be woken, and
         /// what wakes the callers that wait for a place.
         fn release(mut shared: std::sync::MutexGuard<'_, Shared>) -> (bool, Calls) {
             shared.rest();
+            let calls = shared.offer();
+            (shared.leaving() || calls.offered, calls)
+        }
+        /// A caller does not take the place that it was offered.
+        pub(super) fn withdraw(&self, waiter: u64) -> Calls {
+            let shared = self.lock();
             let calls = match &shared.site {
-                Some(site) if shared.available() => site.waiting.call(),
-                _ => Calls::default(),
+                Some(site) => site.waiting.withdraw(&site.cap, shared.free(), waiter),
+                None => Calls::default(),
             };
-            (shared.leaving(), calls)
+            drop(shared);
+            if calls.offered {
+                self.wake.wake();
+            }
+            calls
+        }
+        /// Sees to the offers whose time is over. Returns when the next one's is.
+        pub(super) fn lapse(&self, now: Instant) -> Deadline {
+            let shared = self.lock();
+            let Some(site) = &shared.site else {
+                return Deadline::NEVER;
+            };
+            let (calls, next) = site.waiting.lapse(&site.cap, shared.free(), now);
+            drop(shared);
+            drop(calls);
+            next
         }
         /// Somebody no longer waits, for whom this connection may have stayed open.
         pub(super) fn rest(&self) {
@@ -459,6 +501,7 @@ mod pipe {
             let settling = std::mem::take(&mut shared.settling);
             shared.leave_idle();
             shared.state = ConnState::Closed(reason);
+            shared.trim();
             let failure = ending.as_ref().map(|ending| ending.failure);
             let code = shared.goaway.map(|goaway| goaway.code.value());
             let word = self.last_word();
@@ -602,8 +645,8 @@ mod pipe {
                         shared.reap = true;
                     }
                     Stage::Read => {
-                        let (leaving, _calls) = Capacity::release(shared);
-                        if leaving {
+                        let (wake, _calls) = Capacity::release(shared);
+                        if wake {
                             cap.wake.wake();
                         }
                         return;
@@ -687,9 +730,14 @@ mod pipe {
         }
         #[cfg(test)]
         pub fn reserve(&self) -> Option<Reservation> {
-            self.reserve_at(Instant::now())
+            self.reserve_at(Instant::now(), None)
         }
-        pub fn reserve_at(&self, now: Instant) -> Option<Reservation> {
+        /// Whether a place is free, for whomever.
+        pub fn has_room(&self) -> bool {
+            self.cap.lock().free() > 0
+        }
+        /// A `waiter` leaves the places alone that are offered to others.
+        pub fn reserve_at(&self, now: Instant, waiter: Option<&Waiter>) -> Option<Reservation> {
             let mut shared = self.cap.lock();
             if shared.state != ConnState::Open {
                 return None;
@@ -700,7 +748,20 @@ mod pipe {
                 self.cap.wake.wake();
                 return None;
             }
-            shared.available().then(|| self.place(&mut shared))
+            let free = shared.free();
+            if free == 0 {
+                return None;
+            }
+            if let (Some(waiter), Some(site)) = (waiter, &shared.site)
+                && !site.waiting.take(&site.cap, free, waiter)
+            {
+                return None;
+            }
+            let place = self.place(&mut shared);
+            if waiter.is_none() {
+                shared.trim();
+            }
+            Some(place)
         }
         fn place(&self, shared: &mut Shared) -> Reservation {
             shared.leave_idle();
@@ -786,6 +847,16 @@ mod pipe {
         #[cfg(test)]
         pub(super) fn place(&self) -> Arc<Place> {
             Arc::clone(&self.hold.0)
+        }
+        /// Offers what else is free on the connection, which is new, to the callers
+        /// that wait. The pool must not be locked.
+        pub fn share(&self) {
+            let cap = &self.hold.0.cap;
+            let (wake, calls) = Capacity::release(cap.lock());
+            if wake {
+                cap.wake.wake();
+            }
+            drop(calls);
         }
         /// What tells the caller how far the request came if it fails.
         pub fn progress(&self) -> Arc<Progress> {
@@ -1470,6 +1541,12 @@ trait Engine: Send + 'static {
     fn consume(&mut self, n: usize, now: Instant);
     /// A write of the output failed, and may have taken some of it all the same.
     fn write_failed(&mut self) {}
+    /// The connection ends over `error`, which this side has found. Whether there
+    /// is something in the output to tell the peer. All else that has not begun to
+    /// go out is gone from there: those requests are told that they were not sent.
+    fn farewell(&mut self, _error: &Error) -> bool {
+        false
+    }
 }
 
 pub(crate) fn request_path(url: &Url) -> &str {
@@ -1786,7 +1863,8 @@ impl<E: Engine> Session<E> {
                 }
             }
         }
-        Ok(Some(next))
+        // Last, since what is done above can free a place.
+        Ok(Some(next.min(self.cap.lapse(now))))
     }
 
     /// The limits on a peer that makes no progress: the head timeout, the idle
@@ -2088,6 +2166,9 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     let mut buf = vec![0; READ_BLOCK];
     let mut flush = false;
     let mut retried_read = false;
+    // The error is one that this side has found, on a connection that can still
+    // be written to.
+    let mut parting = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
         s.cap.wake.register(cx.waker());
         // Limit work per wake even when both ends are continuously ready.
@@ -2114,6 +2195,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                         // What failed first is what the exchanges are told, and
                         // the other can be from a hook of a forward proxy.
                         bin.keep(error.clone());
+                        parting = s.dead.is_none();
                         return Poll::Ready(Err(s.dead.take().unwrap_or(error)));
                     }
                     progress = true;
@@ -2212,7 +2294,9 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             // Not before everything that was ready is done, but once in every
             // poll: others on the connection may always have more.
             if !progress || left == 0 {
-                let verdict = s.judge(begun, clock.now())?;
+                let verdict = s
+                    .judge(begun, clock.now())
+                    .inspect_err(|_| parting = s.dead.is_none())?;
                 if progress || verdict.acted {
                     continue;
                 }
@@ -2251,6 +2335,88 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         x.job.delivery.finish(None, x.answered, result.clone());
         bin.keep((x.upload, x.job.req));
     }
+    // Everybody has an answer, so this holds up nobody but who waits for the slot.
+    // A connection that ends for another reason just closes: a client takes no
+    // streams, so its `GOAWAY` without an error would say no more than that does.
+    if parting
+        && let Err(error) = &result
+        && s.wire.farewell(error)
+    {
+        farewell(&mut *s.wire, io, &mut buf, &clock).await;
+    }
+}
+
+/// Writes what the engine has left to say and closes. What the peer still sends is
+/// read until it ends too: a system that gets anything for a closed socket answers
+/// with a reset, and the peer may lose what it has not read yet. The peer can also
+/// be one that reads only once it has written.
+async fn farewell<E: Engine>(
+    wire: &mut E,
+    io: &mut Box<dyn Duplex>,
+    buf: &mut [u8],
+    clock: &Arc<dyn Clock>,
+) {
+    let mut alarm = Cutoff::after(Arc::clone(clock), FAREWELL_TIME).alarm();
+    let (mut writing, mut flushed, mut reading) = (true, false, true);
+    let mut left = FAREWELL_BYTES;
+    std::future::poll_fn(|cx| {
+        for _ in 0..PUMP_STEPS_PER_POLL {
+            let mut progress = false;
+            if writing {
+                let mut io = Pin::new(&mut *io);
+                let output = wire.output();
+                let step = if !output.is_empty() {
+                    match io.as_mut().poll_write(cx, output) {
+                        Poll::Ready(Ok(0)) => return Poll::Ready(()),
+                        Poll::Ready(Ok(n)) => {
+                            // No request counts these bytes: all were answered.
+                            wire.consume(n, clock.now());
+                            Poll::Ready(Ok(()))
+                        }
+                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                        Poll::Pending => Poll::Pending,
+                    }
+                } else if !flushed {
+                    let step = io.as_mut().poll_flush(cx);
+                    flushed = step.is_ready();
+                    step
+                } else {
+                    let step = io.as_mut().poll_close(cx);
+                    writing = step.is_pending();
+                    step
+                };
+                match step {
+                    Poll::Ready(Ok(())) => progress = true,
+                    Poll::Ready(Err(_)) => return Poll::Ready(()),
+                    Poll::Pending => {}
+                }
+            }
+            if reading {
+                match Pin::new(&mut *io).poll_read(cx, buf) {
+                    Poll::Ready(Ok(n)) => {
+                        reading = n > 0;
+                        left = left.saturating_sub(n);
+                        if left == 0 {
+                            return Poll::Ready(());
+                        }
+                        progress = true;
+                    }
+                    Poll::Ready(Err(_)) => return Poll::Ready(()),
+                    Poll::Pending => {}
+                }
+            }
+            if !writing && !reading {
+                return Poll::Ready(());
+            }
+            if !progress {
+                return alarm.poll(cx);
+            }
+        }
+        // Whatever was ready last has left no waker behind.
+        cx.waker().wake_by_ref();
+        alarm.poll(cx)
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -3229,7 +3395,7 @@ mod tests {
         assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
 
         // Reserved and dropped between two looks: a new idle period.
-        drop(entry.reserve_at(idle + step).unwrap());
+        drop(entry.reserve_at(idle + step, None).unwrap());
         let idle = idle + step;
         assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
         assert_eq!(s.tick(idle + step).unwrap(), until(idle + timeout));
@@ -3237,7 +3403,8 @@ mod tests {
         // The time is up just as a caller has the connection, and still when
         // its request is queued. The request is served.
         let late = idle + timeout;
-        let reservation = entry.reserve_at(late - Duration::from_nanos(1)).unwrap();
+        let just = late - Duration::from_nanos(1);
+        let reservation = entry.reserve_at(just, None).unwrap();
         assert_eq!(s.tick(late).unwrap(), never);
         let mut send = std::pin::pin!(reservation.start(
             Request::get("http://example.test/").unwrap(),
@@ -3726,7 +3893,8 @@ mod tests {
                 p.push(&ping);
             }
             p.run();
-            assert_eq!(p.output().len() > output.len(), ready);
+            let requests = frames(&p.output()).into_iter().filter(|f| f.0 == 1);
+            assert_eq!(requests.count(), 1 + usize::from(ready));
             if ready {
                 assert_eq!(call.place.stage(), Stage::Admitted);
             } else {
@@ -4489,6 +4657,114 @@ mod tests {
         // A redirect that led to no connection has none of the one before.
         let earlier = [Arc::clone(&call.pipe.progress)];
         assert_eq!(Progress::evidence(None, &earlier).1.goaway, None);
+    }
+
+    /// The type, flags and payload of every frame in the output behind the preface.
+    fn frames(output: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
+        let mut rest = output.strip_prefix(straumr_http_core::H2_PREFACE).unwrap();
+        let mut frames = Vec::new();
+        while let Some((&[a, b, c, kind, flags, ..], behind)) = rest.split_first_chunk::<9>() {
+            let len = u32::from_be_bytes([0, a, b, c]) as usize;
+            let (payload, next) = behind.split_at(len);
+            frames.push((kind, flags, payload.to_vec()));
+            rest = next;
+        }
+        assert!(rest.is_empty(), "a frame is cut off");
+        frames
+    }
+    /// PING with a payload of one byte.
+    const BAD: [u8; 10] = [0, 0, 1, 6, 0, 0, 0, 0, 0, 0];
+
+    /// The callers know at once. The peer is told after them and gets a moment to
+    /// read it. A request whose caller was told that it was not sent is not sent.
+    #[test]
+    fn a_connection_that_fails_tells_the_peer_why() {
+        // The first turn writes nothing, or everything, before the fault comes.
+        for written in [false, true] {
+            let (mut p, mut call) = pumped(h2, Duration::MAX, Body::bytes(b"abc"));
+            p.script.0.lock().unwrap().writes = written;
+            p.push(&SETTINGS);
+            p.run();
+            p.push(&BAD);
+            p.turn();
+            assert_eq!(call.refusal(), ErrorKind::Protocol);
+            let sent = if written {
+                Dispatch::Sent
+            } else {
+                Dispatch::NotSent
+            };
+            assert_eq!(evidence(&call).dispatch, sent);
+            assert!(p.entry.leaving() && !p.done);
+            p.script.0.lock().unwrap().writes = true;
+            p.run();
+            let frames = frames(&p.output());
+            assert_eq!(frames[0].0, 4, "SETTINGS come first");
+            assert_eq!(frames.iter().any(|frame| frame.0 == 1), written);
+            // FRAME_SIZE_ERROR.
+            let last = (7, 0, vec![0, 0, 0, 0, 0, 0, 0, 6]);
+            assert_eq!(frames.last(), Some(&last));
+            // It reads on until the peer ends as well.
+            p.push(&SETTINGS);
+            p.run();
+            assert!(!p.done && p.script.0.lock().unwrap().input.is_empty());
+            p.push(b"");
+            p.run();
+            assert!(p.done);
+        }
+    }
+
+    #[test]
+    fn a_goodbye_has_an_end() {
+        let failed = |writes| {
+            let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+            p.push(&SETTINGS);
+            p.run();
+            p.script.0.lock().unwrap().writes = writes;
+            p.push(&BAD);
+            p.run();
+            assert_eq!(call.refusal(), ErrorKind::Protocol);
+            assert!(!p.done);
+            p
+        };
+        // The peer reads nothing, or does not end.
+        for writes in [false, true] {
+            let mut p = failed(writes);
+            p.script.0.lock().unwrap().now += FAREWELL_TIME;
+            p.run();
+            assert!(p.done);
+        }
+        // It sends on and on.
+        let mut p = failed(true);
+        for _ in 0..FAREWELL_BYTES / READ_BLOCK {
+            assert!(!p.done);
+            p.push(&[0; READ_BLOCK]);
+            p.run();
+        }
+        assert!(p.done);
+        // It is gone.
+        let mut p = failed(false);
+        {
+            let mut script = p.script.0.lock().unwrap();
+            script.writes = true;
+            script.breaks = Some(Vec::new());
+        }
+        p.run();
+        assert!(p.done);
+    }
+
+    #[test]
+    fn a_ping_timeout_is_told_to_the_peer() {
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        p.push(&SETTINGS);
+        p.run();
+        for wait in [IDLE, PING] {
+            p.pass(wait);
+            p.run();
+        }
+        assert_eq!(call.refusal(), ErrorKind::PingTimeout);
+        let (kind, _, payload) = frames(&p.output()).pop().unwrap();
+        assert_eq!((kind, &payload[..8]), (7, &[0; 8][..]));
+        assert_eq!(&payload[8..], b"ping timeout");
     }
 
     /// The runtime can go away with the pump, or something of the caller's panic

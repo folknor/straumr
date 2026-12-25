@@ -1368,6 +1368,32 @@ fn driver_h2_framing_floods_and_refusal() {
         assert!(h2_result(bytes).is_err());
     }
 }
+/// The peer has a body on its way that nobody reads any more, and looks for the
+/// reason only once that is written.
+#[test]
+fn driver_h2_a_server_is_told_why_the_connection_ends() {
+    let (url, peer) = h2_peer(|s| {
+        // DATA on a stream that was never opened, and a lot behind it.
+        s.write_all(&frame(0, 0, 7, b"x")).unwrap();
+        s.write_all(&vec![0; 512 * 1024]).unwrap();
+        loop {
+            let (ty, bytes) = read_frame(s);
+            if ty == 7 {
+                assert_eq!(bytes, [0, 0, 0, 0, 0, 0, 0, 1], "PROTOCOL_ERROR");
+                break;
+            }
+        }
+        until_closed(s);
+    });
+    let client = BlockingClient::new(Config {
+        protocol: Protocol::Http2,
+        ..setup()
+    });
+    let error = client.send(Request::get(&url).unwrap()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+    peer.join().unwrap();
+}
+
 #[test]
 fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
     for refused in [true, false] {
