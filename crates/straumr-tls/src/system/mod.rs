@@ -1,9 +1,10 @@
 //! Trust from the platform verifier or an installed root bundle.
 use crate::tls::{
-    ClientConfigBuilder, RootCertStore,
+    ClientConfigBuilder, RootCertStore, StoreError,
     config::{PathVerifier, PlatformVerifier},
+    pki::TrustAnchor,
 };
-use crate::x509::Certificate;
+use crate::x509::{Certificate, Validity};
 use alloc::{sync::Arc, vec::Vec};
 use std::io;
 
@@ -110,7 +111,9 @@ impl SystemTrust {
 
     /// Also trust these DER certificates, for a private CA or a self-signed
     /// server. Each must name itself as its issuer. One that may not issue
-    /// certificates only vouches for itself. Anything else is `InvalidInput`.
+    /// certificates only vouches for itself. Anything else is `InvalidInput`, and so is
+    /// what a [`RootCertStore`] would not take, such as a root with a critical extension that
+    /// is unknown here. That holds on every platform, also where the system knows more.
     ///
     /// What the machine distrusts or knows to be revoked stays refused on
     /// Windows, below an extra root too. macOS applies the keychain settings.
@@ -156,11 +159,9 @@ impl SystemTrust {
             let extras = roots;
             let mut roots = RootCertStore::new();
             for (index, der) in extras.into_iter().enumerate() {
-                let parsed =
+                let (anchor, _) =
                     parse_extra(&der).map_err(|error| ExtraRootError::input(index, error))?;
-                roots.add_parsed(parsed).map_err(|error| {
-                    ExtraRootError::input(index, ExtraRootFault::Refused(error))
-                })?;
+                roots.add_anchor(anchor);
             }
             let report = match sources {
                 None => roots.add_native_roots_reporting(),
@@ -205,10 +206,10 @@ impl ClientConfigBuilder {
 #[cfg(any(windows, target_os = "macos", test))]
 struct Extra {
     der: Vec<u8>,
-    /// May sign other certificates. The same rule as in `RootCertStore`.
+    /// May sign other certificates, as its [`TrustAnchor`] says.
     issues: bool,
     #[cfg(any(target_os = "macos", test))]
-    validity: crate::x509::Validity,
+    validity: Validity,
 }
 
 /// A root handed to [`SystemTrust`] that it does not take. It is the payload of
@@ -224,7 +225,7 @@ pub struct ExtraRootError {
 #[non_exhaustive]
 pub enum ExtraRootFault {
     /// It is not a certificate that can be a trust anchor.
-    Refused(crate::tls::StoreError),
+    Refused(StoreError),
     /// Its subject and issuer differ, so it is not a root.
     NotSelfIssued,
 }
@@ -270,13 +271,17 @@ impl core::error::Error for ExtraRootError {
     }
 }
 
-fn parse_extra(der: &[u8]) -> Result<crate::x509::cert::ParsedCert<'_>, ExtraRootFault> {
+/// Every extra root comes through here, whoever verifies with it. Subject and issuer have
+/// to be the same name, which a `RootCertStore` does not ask of a pin.
+fn parse_extra(der: &[u8]) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
     let parsed = Certificate::decode_checked(der)
-        .map_err(|error| ExtraRootFault::Refused(crate::tls::StoreError::Certificate(error)))?;
+        .map_err(|error| ExtraRootFault::Refused(StoreError::Certificate(error)))?;
     if !parsed.fields.self_issued {
         return Err(ExtraRootFault::NotSelfIssued);
     }
-    Ok(parsed)
+    let validity = parsed.fields.validity.clone();
+    let anchor = TrustAnchor::new(parsed).map_err(ExtraRootFault::Refused)?;
+    Ok((anchor, validity))
 }
 
 /// The machine's own certificate verification could not be asked: a call to
@@ -331,16 +336,15 @@ fn platform_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<E
 #[cfg(any(windows, target_os = "macos", test))]
 impl Extra {
     fn parse(der: Vec<u8>) -> Result<Self, ExtraRootFault> {
-        let cert = parse_extra(&der)?.fields;
-        let issues = cert
-            .constraints
-            .status
-            .permits(cert.usage, crate::x509::cert::CaRole::Anchor);
+        let (anchor, validity) = parse_extra(&der)?;
+        // Windows judges the validity of a pin by itself.
+        #[cfg(not(any(target_os = "macos", test)))]
+        let _ = validity;
         Ok(Self {
             #[cfg(any(target_os = "macos", test))]
-            validity: cert.validity,
+            validity,
             der,
-            issues,
+            issues: anchor.issues(),
         })
     }
 }

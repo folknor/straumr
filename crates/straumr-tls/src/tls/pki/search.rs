@@ -582,7 +582,7 @@ impl<'a> Issuer<'a> {
                 name: &a.subject_der,
                 spki: &a.spki_der,
                 key: &a.key,
-                usage: a.key_usage,
+                usage: a.usage(),
             },
             Self::Intermediate(c) => IssuerView {
                 position: Some(c.index),

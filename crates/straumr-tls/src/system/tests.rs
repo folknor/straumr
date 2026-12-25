@@ -96,6 +96,71 @@ fn system_extra_roots_are_checked() {
     }
 }
 
+/// What the store refuses as an anchor no platform is given either, for the same
+/// reason, whether it could issue or stand for itself alone.
+#[test]
+fn system_extra_roots_are_what_a_store_takes() {
+    use crate::{mldsa, tls::StoreError, x509::KeyUsageBit};
+    let ec = key();
+    let ml = mldsa::PrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[4; 32]);
+    let (ec, ml) = (CertSigner::Ecdsa(&ec), CertSigner::MlDsa(&ml));
+    let critical = |arcs: &[u64], value: &[u8]| Extension {
+        oid: arcs.to_vec(),
+        critical: true,
+        value: value.to_vec(),
+    };
+    // One policy, 1.2.3. A certificate that a peer sends may have it.
+    let policies = critical(oid::CERTIFICATE_POLICIES, &[48, 6, 48, 4, 6, 2, 42, 3]);
+    let unknown = critical(&[1, 2, 3, 4], &[5, 0]);
+    let good = root("good", &key(), true, Ku::KEY_CERT_SIGN);
+    for ca in [true, false] {
+        let usage = if ca {
+            Ku::KEY_CERT_SIGN
+        } else {
+            Ku::DIGITAL_SIGNATURE
+        };
+        let make = |signer: &CertSigner<'_>, usage, more: Option<Extension>| {
+            let mut extensions = vec![basic_constraints(ca, None), key_usage(usage)];
+            extensions.extend(more);
+            let name = Name::common_name("extra");
+            let valid = years(2024, 2044);
+            Certificate::self_signed_with_extensions(signer, &name, &valid, 1, &extensions)
+                .unwrap()
+                .to_der()
+                .to_vec()
+        };
+        for fine in [make(&ec, usage, None), make(&ml, usage, None)] {
+            assert_eq!(Extra::parse(fine).unwrap().issues, ca);
+        }
+        for (der, unsupported) in [
+            (make(&ec, usage, Some(unknown.clone())), Some(&unknown.oid)),
+            (
+                make(&ec, usage, Some(policies.clone())),
+                Some(&policies.oid),
+            ),
+            (make(&ml, usage | Ku::KEY_AGREEMENT, None), None),
+        ] {
+            let refusal = crate::tls::RootCertStore::new()
+                .add_der(der.clone())
+                .unwrap_err();
+            match (&refusal, unsupported) {
+                (StoreError::UnsupportedCritical(found), Some(oid)) => {
+                    assert_eq!(found.arcs(), oid);
+                }
+                (StoreError::ForbiddenKeyUsage(KeyUsageBit::KeyAgreement), None) => {}
+                other => panic!("{other:?}"),
+            }
+            let refused = super::ExtraRootFault::Refused(refusal);
+            assert_eq!(Extra::parse(der.clone()).err(), Some(refused.clone()));
+            let roots = [good.to_der().to_vec(), der.clone()];
+            let error = SystemTrust::with_extra_roots(roots).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            let error = error.downcast::<super::ExtraRootError>().unwrap();
+            assert_eq!((error.index(), error.fault()), (1, &refused));
+        }
+    }
+}
+
 fn says(code: u32) -> Answer {
     Answer { code, place: None }
 }

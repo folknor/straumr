@@ -58,6 +58,8 @@ pub(crate) use revocation::STAPLE_MAX_AGE;
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 #[allow(unused_imports)]
 pub use store::RootCertStore;
+#[cfg(feature = "system-trust")]
+pub(crate) use store::TrustAnchor;
 pub use verify::CertificatePolicy;
 #[allow(unused_imports)]
 pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};

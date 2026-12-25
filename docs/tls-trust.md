@@ -81,7 +81,9 @@ same `SystemTrust` to `TlsPolicy::with_system_trust(trust)`.
 `SystemTrust::with_extra_roots` adds private CAs or self-signed leaves on top of
 system trust. Every extra root must be self-issued (subject equals issuer); a
 non-issuing certificate only vouches for itself. `SystemTrust` does not accept a
-pin of a CA-issued leaf.
+pin of a leaf whose issuer has another name. On every platform it refuses a root that
+`RootCertStore::add_der` refuses, and does so when it is constructed (see
+[below](#private-roots-pins-and-client-authentication)).
 
 ### Private roots, pins, and client authentication
 
@@ -89,6 +91,12 @@ pin of a CA-issued leaf.
   `native()?`) and call `add_der` or `add_pem`. An issuing v3 anchor must carry
   CA basic constraints and, if `keyUsage` is present, `keyCertSign`. An issuing
   anchor's own validity dates are not checked.
+- **Refused roots:** a root, pins included, is refused if it has a critical
+  extension that `straumr-tls` does not recognize on a trust anchor
+  (`StoreError::UnsupportedCritical`). `certificatePolicies` and `policyMappings`
+  are not recognized there, although a certificate that a peer sends may have them.
+  An ML-DSA root is also refused if its `keyUsage` asserts encryption or key
+  agreement (`StoreError::ForbiddenKeyUsage`).
 - **Exact pins:** adding a non-issuing certificate to `RootCertStore` pins that
   exact certificate. A pin on a CA-issued leaf bypasses issuer discovery and
   CRLs, while still checking the leaf's validity dates, usage, and SAN. Put pins

@@ -455,6 +455,8 @@ pub enum StoreError {
     Certificate(crate::x509::Error),
     /// The trust anchor has a critical extension that this crate does not know.
     UnsupportedCritical(UnsupportedExtension),
+    /// The trust anchor asserts a key usage that its kind of key cannot have.
+    ForbiddenKeyUsage(KeyUsageBit),
     /// The CRL cannot be read or used.
     Crl(crate::x509::CrlError),
     /// The CRL's signature algorithm is unreadable or stated in two ways.
@@ -470,6 +472,7 @@ impl core::fmt::Display for StoreError {
             Self::UnsupportedCritical(_) => {
                 "the trust anchor has an unsupported critical extension"
             }
+            Self::ForbiddenKeyUsage(_) => "the trust anchor asserts a forbidden key usage",
             Self::Crl(_) => "the CRL cannot be used",
             Self::CrlAlgorithm(_) => "the signature algorithm of the CRL is invalid",
             Self::CrlIssuer(_) => "the issuer of the CRL cannot be read",
@@ -482,7 +485,7 @@ impl core::error::Error for StoreError {
         match self {
             Self::Certificate(e) | Self::CrlAlgorithm(e) | Self::CrlIssuer(e) => Some(e),
             Self::Crl(e) => Some(e),
-            Self::UnsupportedCritical(_) => None,
+            Self::UnsupportedCritical(_) | Self::ForbiddenKeyUsage(_) => None,
         }
     }
 }

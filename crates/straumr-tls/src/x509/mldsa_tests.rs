@@ -7,7 +7,7 @@ use crate::der::{
 use crate::mldsa::{ParameterSet, PrivateKey};
 use crate::rng::{CryptoRng, HmacDrbg, RngCore, RngError};
 use crate::signature_registry::{AlgorithmId, SignaturePolicy, Use, find_by_id, find_by_oid};
-use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore};
+use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore, StoreError};
 use ocsp::OcspCheckError;
 
 const SETS: [(ParameterSet, AlgorithmId); 3] = [
@@ -265,7 +265,10 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
         (Ku::DECIPHER_ONLY, DecipherOnly),
     ] {
         let bad = certificate(legal | bits);
-        assert!(RootCertStore::new().add_der(bad.clone()).is_err());
+        assert_eq!(
+            RootCertStore::new().add_der(bad.clone()),
+            Err(StoreError::ForbiddenKeyUsage(bit))
+        );
         let error = verify
             .verify_server_path(&[bad], &Time::from_unix(100))
             .unwrap_err();

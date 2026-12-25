@@ -35,13 +35,44 @@ pub(crate) struct TrustAnchor {
     /// the store: the root certificate itself is not part of the validated
     /// path and is otherwise never hashed.
     pub(crate) cert_sha256: [u8; 32],
-    pub(crate) key_usage: KeyUsage,
+    /// Private, so that [`TrustAnchor::new`] is the only way to an anchor.
+    key_usage: KeyUsage,
     pub(super) constraints: CaConstraints,
     pub(super) policy_limits: PolicyLimits,
 }
 
 impl TrustAnchor {
-    pub(super) fn issues(&self) -> bool {
+    /// The one check of whether a certificate can be a trust anchor, whoever
+    /// builds the paths that end at it. The anchors handed to a platform's verifier
+    /// pass it too.
+    ///
+    /// An anchor may carry a smaller key than the default policy permits.
+    /// Verification applies the active signature policy before using it.
+    pub(crate) fn new(parsed: ParsedCert<'_>) -> Result<Self, StoreError> {
+        let ParsedCert { fields: cert, key } = parsed;
+        if let Some(bit) = key.forbidden_usage(cert.usage) {
+            return Err(StoreError::ForbiddenKeyUsage(bit));
+        }
+        CaRole::Anchor
+            .check_critical_extensions(&cert)
+            .map_err(StoreError::UnsupportedCritical)?;
+        Ok(Self {
+            subject_der: cert.subject.to_vec(),
+            key: IssuerKey::new(key),
+            spki_der: cert.spki.to_vec(),
+            cert_sha256: crate::hash::sha256(cert.der),
+            key_usage: cert.usage,
+            constraints: cert.constraints,
+            policy_limits: cert.policies.limits,
+        })
+    }
+
+    pub(super) fn usage(&self) -> KeyUsage {
+        self.key_usage
+    }
+
+    /// Whether it may issue certificates. If not, it is trusted as itself alone.
+    pub(crate) fn issues(&self) -> bool {
         self.constraints
             .status
             .permits(self.key_usage, CaRole::Anchor)
@@ -120,7 +151,8 @@ impl RootCertStore {
     /// parse is rejected rather than added with its constraints silently
     /// ignored.
     ///
-    /// [`StoreError`] distinguishes invalid certificates from unsupported critical extensions.
+    /// [`StoreError`] distinguishes invalid certificates, unsupported critical
+    /// extensions and key usages that the kind of key rules out.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
         let cert = Certificate::from_der(der).map_err(StoreError::Certificate)?;
         self.add_certificate(&cert)
@@ -133,50 +165,25 @@ impl RootCertStore {
     }
 
     fn add_certificate(&mut self, cert: &Certificate) -> Result<(), StoreError> {
-        self.add_parsed(
-            Certificate::decode_checked(cert.to_der()).map_err(StoreError::Certificate)?,
-        )
+        let parsed = Certificate::decode_checked(cert.to_der()).map_err(StoreError::Certificate)?;
+        self.add_anchor(TrustAnchor::new(parsed)?);
+        Ok(())
     }
 
-    pub(crate) fn add_parsed(&mut self, parsed: ParsedCert<'_>) -> Result<(), StoreError> {
-        let ParsedCert { fields: cert, key } = parsed;
-        if key.forbidden_usage(cert.usage).is_some() {
-            return Err(StoreError::Certificate(crate::x509::Error::Malformed));
-        }
-        // An anchor may carry a smaller key than the default policy permits.
-        // Verification applies the active signature policy before using it.
-        CaRole::Anchor
-            .check_critical_extensions(&cert)
-            .map_err(StoreError::UnsupportedCritical)?;
-        let cert_sha256 = crate::hash::sha256(cert.der);
+    pub(crate) fn add_anchor(&mut self, anchor: TrustAnchor) {
         // Bundled, installed and caller-supplied roots can overlap. A renewal
         // can share both name and key, so compare the whole certificate.
         if self
-            .anchors_with_subject(cert.subject)
-            .any(|anchor| anchor.cert_sha256 == cert_sha256)
+            .anchors_with_subject(&anchor.subject_der)
+            .any(|known| known.cert_sha256 == anchor.cert_sha256)
         {
-            return Ok(());
+            return;
         }
-        let subject_der = cert.subject.to_vec();
-        let spki_der = cert.spki.to_vec();
-        let constraints = cert.constraints;
-        let key_usage = cert.usage;
-        let policy_limits = cert.policies.limits;
         Arc::make_mut(&mut self.by_subject)
-            .entry(subject_der.clone())
+            .entry(anchor.subject_der.clone())
             .or_default()
             .push(self.anchors.len());
-        let anchor = TrustAnchor {
-            subject_der,
-            key: IssuerKey::new(key),
-            spki_der,
-            cert_sha256,
-            constraints,
-            key_usage,
-            policy_limits,
-        };
         Arc::make_mut(&mut self.anchors).push(anchor);
-        Ok(())
     }
 
     /// Whether anybody here may issue certificates and is not distrusted. All
