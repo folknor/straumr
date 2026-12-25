@@ -320,7 +320,36 @@ paths = ["crates/straumr-tls/src/tls/conn/**/*.rs"]
 test_code = "skip"
 message = "keep state derived together in one type and fail with an Error, not a panic on call order"
 
-# Every object identifier is in one table, so that a wrong arc has one place to be and a
+# The cryptography of straumr-tls does not know who uses it. Its modules name nothing of the
+# certificates, of the protocol or of what stands on those, neither in code nor in a link of
+# their documentation. Whatever is not excluded here counts as cryptography, so a new module
+# is held to this until it is listed, here and in the patterns. So are the names that lib.rs
+# hands on from the modules above: nothing notices one that is missing from the patterns.
+# The first rule sees a path, a module taken by itself and one in a group, also under another
+# name. The second also reads strings, since documentation can be an attribute.
+[[textlint]]
+name = "tls-crypto-names-nothing-above"
+pattern = '\b(?:tls|x509|signature_registry|system|connector|stream|roots|ident)\s*::|::\s*(?:r#)?(?:tls|x509|signature_registry|system|connector|stream|roots|ident)\b|\b(?:crate|super)\s*::\s*\{[^;]*\b(?:tls|x509|signature_registry|system|connector|stream|roots|ident)\b|\b(?:Awaited|SignerPause|SignerWait|TlsStream|transport_error|Secured|TlsConnector|UreqFailure|CertSha256|InvalidFingerprint|SpkiSha256|NativeRoots|RootSetting|RootsError|SkipReason|Skipped|SkippedRoot|WebpkiRoots|ExtraRootError|ExtraRootFault|PlatformError|PlatformOperation|SystemTrust|ALPN_\w+)\b'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-tls/src/lib.rs", "crates/straumr-tls/src/tls/**", "crates/straumr-tls/src/x509/**", "crates/straumr-tls/src/signature_registry/**", "crates/straumr-tls/src/system/**", "crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/ident.rs"]
+must_scan = ["crates/straumr-tls/src/algorithm_oid.rs", "crates/straumr-tls/src/bench.rs", "crates/straumr-tls/src/cipher/gcm/fused_x86.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-tls/src/keys/public.rs", "crates/straumr-tls/src/rng/host_fill.rs", "crates/straumr-tls/src/rng/mod.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "the cryptography names nothing above it: move what both need below, or this code above"
+
+[[textlint]]
+name = "tls-crypto-docs-point-at-nothing-above"
+pattern = '\b(?:tls|x509|signature_registry|system|connector|stream|roots|ident)::|::(?:r#)?(?:tls|x509|signature_registry|system|connector|stream|roots|ident)\b|::(?:Awaited|SignerPause|SignerWait|TlsStream|transport_error|Secured|TlsConnector|UreqFailure|CertSha256|InvalidFingerprint|SpkiSha256|NativeRoots|RootSetting|RootsError|SkipReason|Skipped|SkippedRoot|WebpkiRoots|ExtraRootError|ExtraRootFault|PlatformError|PlatformOperation|SystemTrust|ALPN_\w+)\b'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-tls/src/lib.rs", "crates/straumr-tls/src/tls/**", "crates/straumr-tls/src/x509/**", "crates/straumr-tls/src/signature_registry/**", "crates/straumr-tls/src/system/**", "crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/ident.rs"]
+test_code = "skip"
+message = "say what this does by itself: the cryptography does not point at the modules above it"
+
+# Every object identifier is in one of two tables, those of algorithms and keys below and those
+# that only certificates know above, so that a wrong arc has one place to be and a
 # reader one place to look. This goes by the forms in which one is declared or encoded.
 # An array of numbers anywhere else is none of its business, and tests write arcs out,
 # since they check the table too.
@@ -329,11 +358,11 @@ name = "tls-oid-owner"
 pattern = '&(?:.static )?\[u64\]\s*=\s*&?\[\s*[0-2]\s*,\s*[0-9]|\[u64;[^\]]*\]\s*=\s*\[\s*[12]\s*,\s*[0-9]|\[&(?:.static )?\[u64\];[^\]]*\]\s*=\s*\[\s*&\[|\b(?:oid_tlv|encode_oid_arcs|algorithm_identifier|from_static)\(\s*&\[\s*[0-2]\s*,'
 require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-tls/src/x509/mod.rs"]
+exclude = ["crates/straumr-tls/src/algorithm_oid.rs", "crates/straumr-tls/src/x509/oid.rs"]
 region = "code"
 multiline = true
 test_code = "skip"
-message = "add the identifier to crate::x509::oid and use its name"
+message = "add the identifier to crate::algorithm_oid, or to crate::x509::oid if only certificates know it, and use its name"
 
 # Not adopted: a rule against `map_err(|_|` in the readers of keys and certificates of
 # straumr-tls, with a marker for the deliberate ones. Most of what it finds is right. A

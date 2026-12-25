@@ -1,4 +1,4 @@
-//! Digest algorithms, SHAKE and HMAC for keys, X.509 and TLS.
+//! Digest algorithms, SHAKE and HMAC.
 mod block;
 mod hmac;
 pub(crate) mod keccak;
@@ -64,7 +64,7 @@ pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 5] {
     ]
 }
 
-/// Identity of a SHA-2 digest used by the TLS and signature registries.
+/// Which SHA-2 digest: SHA-256, SHA-384 or SHA-512.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HashId {
     /// SHA-256.
@@ -78,11 +78,11 @@ pub enum HashId {
 impl HashId {
     /// The digest's `AlgorithmIdentifier` OID arcs.
     pub const fn oid(self) -> &'static [u64] {
-        use crate::x509::oid;
+        use crate::algorithm_oid;
         match self {
-            HashId::Sha256 => oid::ID_SHA256,
-            HashId::Sha384 => oid::ID_SHA384,
-            HashId::Sha512 => oid::ID_SHA512,
+            HashId::Sha256 => algorithm_oid::ID_SHA256,
+            HashId::Sha384 => algorithm_oid::ID_SHA384,
+            HashId::Sha512 => algorithm_oid::ID_SHA512,
         }
     }
 

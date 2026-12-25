@@ -24,6 +24,7 @@
 //!
 //! On Unix, [`Readiness`] wraps an OS file descriptor.
 
+use crate::rng::EntropySource;
 use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -78,7 +79,7 @@ pub trait HandshakeSigner: Send + Sync {
         &self,
         scheme: SignatureScheme,
         message: &[u8],
-        entropy: &dyn super::EntropySource,
+        entropy: &dyn EntropySource,
     ) -> Result<Box<dyn SignOp>, Error>;
 
     /// The DER `SubjectPublicKeyInfo` of the public half of this key, when the
@@ -367,9 +368,9 @@ impl HandshakeSigner for LocalSigner {
         &self,
         scheme: SignatureScheme,
         message: &[u8],
-        entropy: &dyn super::EntropySource,
+        entropy: &dyn EntropySource,
     ) -> Result<Box<dyn SignOp>, Error> {
-        struct Source<'a>(&'a dyn super::EntropySource);
+        struct Source<'a>(&'a dyn EntropySource);
         // EntropySource requires a cryptographically secure source.
         impl crate::rng::CryptoRng for Source<'_> {}
         impl crate::rng::RngCore for Source<'_> {

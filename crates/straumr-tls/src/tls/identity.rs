@@ -386,8 +386,9 @@ impl Identity {
 mod tests {
     use super::*;
     use crate::ec::CurveId;
+    use crate::rng::EntropySource;
     use crate::test_util::p384_key;
-    use crate::tls::{EntropySource, Error, LocalSigner, SignOp};
+    use crate::tls::{Error, LocalSigner, SignOp};
     use crate::x509::{CertSigner, DistinguishedName, Time, Validity};
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
     use alloc::vec;

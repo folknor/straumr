@@ -16,11 +16,12 @@
 //! §8.1 lets it differ).
 
 use super::SignatureAlgorithm;
+use crate::algorithm_oid;
 use crate::hash::{HashId, IdentifiedDigest};
 use crate::hash::{Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
 use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
 use crate::rsa::{BoxedRsaPublicKey, Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
-use crate::x509::{Error, SignatureParams, oid};
+use crate::x509::{Error, SignatureParams};
 
 /// Which RSA key forms an entry accepts, and how it checks an
 /// `id-RSASSA-PSS` key's restriction.
@@ -185,21 +186,21 @@ rsa_pkcs1_entry!(
     /// this entry exists in the registry for opt-in interop only and is
     /// **not** on the default whitelist.
     Pkcs1Sha1,
-    oid::SHA1_WITH_RSA,
+    algorithm_oid::SHA1_WITH_RSA,
     Sha1
 );
 rsa_pkcs1_entry!(
     /// `rsa_pkcs1_sha256` - RSASSA-PKCS1-v1_5 with SHA-256.
     /// X.509 OID `1.2.840.113549.1.1.11`; TLS scheme `0x0401`.
     Pkcs1Sha256,
-    oid::SHA256_WITH_RSA,
+    algorithm_oid::SHA256_WITH_RSA,
     Sha256
 );
 rsa_pkcs1_entry!(
     /// `rsa_pkcs1_sha384` - RSASSA-PKCS1-v1_5 with SHA-384.
     /// X.509 OID `1.2.840.113549.1.1.12`; TLS scheme `0x0501`.
     Pkcs1Sha384,
-    oid::SHA384_WITH_RSA,
+    algorithm_oid::SHA384_WITH_RSA,
     Sha384
 );
 rsa_pkcs1_entry!(
@@ -207,7 +208,7 @@ rsa_pkcs1_entry!(
     /// X.509 OID `1.2.840.113549.1.1.13`; TLS scheme `0x0601`. The default
     /// policy has it for certificate signatures only.
     Pkcs1Sha512,
-    oid::SHA512_WITH_RSA,
+    algorithm_oid::SHA512_WITH_RSA,
     Sha512
 );
 
@@ -310,14 +311,14 @@ rsa_pss_shake_entry!(
     /// `id-RSASSA-PSS-SHAKE128` (`1.3.6.1.5.5.7.6.30`): RSASSA-PSS with
     /// SHAKE128 as hash (32 octets) and MGF, salt 32 (RFC 8702 §3.1).
     PssShake128,
-    oid::ID_RSASSA_PSS_SHAKE128,
+    algorithm_oid::ID_RSASSA_PSS_SHAKE128,
     Shake128
 );
 rsa_pss_shake_entry!(
     /// `id-RSASSA-PSS-SHAKE256` (`1.3.6.1.5.5.7.6.31`): RSASSA-PSS with
     /// SHAKE256 as hash (64 octets) and MGF, salt 64 (RFC 8702 §3.1).
     PssShake256,
-    oid::ID_RSASSA_PSS_SHAKE256,
+    algorithm_oid::ID_RSASSA_PSS_SHAKE256,
     Shake256
 );
 
@@ -338,15 +339,15 @@ mod tests {
         // (RSA-PSS in X.509 is `id-RSASSA-PSS`).
         for (o, id) in [
             (
-                oid::SHA256_WITH_RSA,
+                algorithm_oid::SHA256_WITH_RSA,
                 crate::signature_registry::AlgorithmId::Pkcs1Sha256,
             ),
             (
-                oid::SHA384_WITH_RSA,
+                algorithm_oid::SHA384_WITH_RSA,
                 crate::signature_registry::AlgorithmId::Pkcs1Sha384,
             ),
             (
-                oid::SHA512_WITH_RSA,
+                algorithm_oid::SHA512_WITH_RSA,
                 crate::signature_registry::AlgorithmId::Pkcs1Sha512,
             ),
         ] {
@@ -367,7 +368,7 @@ mod tests {
         }
         // `id-RSASSA-PSS` names no digest by itself: the OID lookup resolves
         // nothing, the signature's parameters pick the entry.
-        assert!(find_by_oid(oid::ID_RSASSA_PSS).is_none());
+        assert!(find_by_oid(algorithm_oid::ID_RSASSA_PSS).is_none());
     }
 
     fn boxed_pk_from_rsa_test_key() -> BoxedRsaPublicKey {
@@ -408,7 +409,11 @@ mod tests {
             .unwrap();
         let rsae_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
         let unrestricted = pss_spki(None);
-        let restricted = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA256, 32)));
+        let restricted = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA256,
+            algorithm_oid::ID_SHA256,
+            32,
+        )));
         let rsae = find_by_id(crate::signature_registry::AlgorithmId::PssRsaeSha256);
         let pss = find_by_id(crate::signature_registry::AlgorithmId::PssPssSha256);
         rsae.verify(&rsae_spki, b"hi", &sig).unwrap();
@@ -440,18 +445,22 @@ mod tests {
             .unwrap();
         let rsae_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
         let unrestricted = pss_spki(None);
-        let restricted = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA256, 32)));
+        let restricted = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA256,
+            algorithm_oid::ID_SHA256,
+            32,
+        )));
 
         for (id, o, sig, other) in [
             (
                 crate::signature_registry::AlgorithmId::PssShake128,
-                oid::ID_RSASSA_PSS_SHAKE128,
+                algorithm_oid::ID_RSASSA_PSS_SHAKE128,
                 &sig128,
                 &sig256,
             ),
             (
                 crate::signature_registry::AlgorithmId::PssShake256,
-                oid::ID_RSASSA_PSS_SHAKE256,
+                algorithm_oid::ID_RSASSA_PSS_SHAKE256,
                 &sig256,
                 &sig128,
             ),
@@ -536,7 +545,7 @@ mod tests {
     fn pss_spki_der(params: Option<alloc::vec::Vec<u8>>) -> alloc::vec::Vec<u8> {
         use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
         let pkcs1 = boxed_pk_from_rsa_test_key().to_pkcs1_der();
-        let mut algid = oid_tlv(oid::ID_RSASSA_PSS);
+        let mut algid = oid_tlv(algorithm_oid::ID_RSASSA_PSS);
         if let Some(p) = params {
             algid.extend_from_slice(&p);
         }
@@ -549,7 +558,8 @@ mod tests {
         use crate::der::{encode_context, encode_integer, encode_null, encode_sequence, oid_tlv};
         let hash_algid = encode_sequence(&[oid_tlv(hash), encode_null()].concat());
         let mgf1_hash_algid = encode_sequence(&[oid_tlv(mgf1_hash), encode_null()].concat());
-        let mgf_algid = encode_sequence(&[oid_tlv(oid::ID_MGF1), mgf1_hash_algid].concat());
+        let mgf_algid =
+            encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), mgf1_hash_algid].concat());
         // DER leaves the default out.
         let salt = if salt_len == 20 {
             alloc::vec::Vec::new()
@@ -579,7 +589,7 @@ mod tests {
         // Absent parameters: unrestricted key, accepted.
         algo.verify(&pss_spki(None), b"hi", &sig).unwrap();
         // The supported parameter set (SHA-256 / MGF1-SHA-256 / salt 32).
-        let good = pss_params(oid::ID_SHA256, oid::ID_SHA256, 32);
+        let good = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32);
         algo.verify(&pss_spki(Some(good)), b"hi", &sig).unwrap();
 
         // An empty params SEQUENCE means ALL fields take their DER DEFAULTs -
@@ -590,17 +600,17 @@ mod tests {
             Some(crate::keys::PublicKeyError::UnsupportedAlgorithm)
         );
         // Mismatched hash or MGF1 hash must each reject.
-        let bad_hash = pss_params(oid::ID_SHA384, oid::ID_SHA256, 32);
+        let bad_hash = pss_params(algorithm_oid::ID_SHA384, algorithm_oid::ID_SHA256, 32);
         assert!(algo.verify(&pss_spki(Some(bad_hash)), b"hi", &sig).is_err());
-        let bad_mgf = pss_params(oid::ID_SHA256, oid::ID_SHA384, 32);
+        let bad_mgf = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA384, 32);
         assert!(algo.verify(&pss_spki(Some(bad_mgf)), b"hi", &sig).is_err());
         // RFC 4055 §3.3: the signature's salt (32 here) must be at least the
         // key's - a key restricted to salt 20 accepts it, one restricted to
         // salt 48 does not.
-        let short_salt = pss_params(oid::ID_SHA256, oid::ID_SHA256, 20);
+        let short_salt = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 20);
         algo.verify(&pss_spki(Some(short_salt)), b"hi", &sig)
             .unwrap();
-        let long_salt = pss_params(oid::ID_SHA256, oid::ID_SHA256, 48);
+        let long_salt = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 48);
         assert!(
             algo.verify(&pss_spki(Some(long_salt)), b"hi", &sig)
                 .is_err()
@@ -703,8 +713,16 @@ mod tests {
         );
         // A key restricted to salt 32 refuses a salt-20 signature even with
         // honest parameters; a key restricted to salt 20 accepts both.
-        let r32 = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA256, 32)));
-        let r20 = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA256, 20)));
+        let r32 = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA256,
+            algorithm_oid::ID_SHA256,
+            32,
+        )));
+        let r20 = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA256,
+            algorithm_oid::ID_SHA256,
+            20,
+        )));
         assert_eq!(
             algo.verify_with_params(&r32, b"hi", &sig20, params(20))
                 .err(),
@@ -751,8 +769,16 @@ mod tests {
             })
         };
         let unrestricted = pss_spki(None);
-        let r_mixed = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA384, 32)));
-        let r_plain = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA256, 32)));
+        let r_mixed = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA256,
+            algorithm_oid::ID_SHA384,
+            32,
+        )));
+        let r_plain = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA256,
+            algorithm_oid::ID_SHA256,
+            32,
+        )));
         let rsa_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
 
         for spki in [&unrestricted, &r_mixed, &rsa_spki] {
@@ -829,7 +855,11 @@ mod tests {
         let a512 = find_by_id(crate::signature_registry::AlgorithmId::PssPssSha512);
         a512.verify_with_params(&unrestricted, b"hi", &sig, p)
             .unwrap();
-        let r = pss_spki(Some(pss_params(oid::ID_SHA512, oid::ID_SHA256, 32)));
+        let r = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA512,
+            algorithm_oid::ID_SHA256,
+            32,
+        )));
         a512.verify_with_params(&r, b"hi", &sig, p).unwrap();
         assert!(a512.verify_with_params(&r, b"other", &sig, p).is_err());
         assert!(
@@ -876,9 +906,21 @@ mod tests {
         let a512 = find_by_id(crate::signature_registry::AlgorithmId::PssPssSha512);
         assert!(a384.x509_oids().is_empty() && a512.x509_oids().is_empty());
 
-        let r384 = pss_spki(Some(pss_params(oid::ID_SHA384, oid::ID_SHA384, 48)));
-        let r512 = pss_spki(Some(pss_params(oid::ID_SHA512, oid::ID_SHA512, 64)));
-        let r256 = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA256, 32)));
+        let r384 = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA384,
+            algorithm_oid::ID_SHA384,
+            48,
+        )));
+        let r512 = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA512,
+            algorithm_oid::ID_SHA512,
+            64,
+        )));
+        let r256 = pss_spki(Some(pss_params(
+            algorithm_oid::ID_SHA256,
+            algorithm_oid::ID_SHA256,
+            32,
+        )));
         a384.verify(&pss_spki(None), b"hi", &sig384).unwrap();
         a384.verify(&r384, b"hi", &sig384).unwrap();
         a512.verify(&pss_spki(None), b"hi", &sig512).unwrap();

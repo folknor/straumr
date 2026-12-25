@@ -1,7 +1,6 @@
 //! The `Connection` loopback harness seeds its configs from `rng::OsRng` and
 //! the external-signer cases model a device over unix fds, so the suite as a
 //! whole needs `std`. The engine itself does not.
-use super::super::config::EntropySource;
 use super::*;
 use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
 use crate::hash::Sha256;

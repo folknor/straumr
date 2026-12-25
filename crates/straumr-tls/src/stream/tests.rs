@@ -1,11 +1,12 @@
 use super::*;
 use crate::{
+    rng::EntropySource,
     signature_registry::SignatureScheme,
     tls::{
         AlertDescription, CertificateVerifier, ClientAuth, ClientConfig, ClientPolicy,
-        EntropySource, HandshakeSigner, Identity, KeyLog, LocalSigner, PeerCertificates,
-        ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, SignOp, SignProgress,
-        SignerFailure, SigningKey, VerifierError,
+        HandshakeSigner, Identity, KeyLog, LocalSigner, PeerCertificates, ProtocolVersion,
+        RootCertStore, ServerConfig, ServerPolicy, SignOp, SignProgress, SignerFailure, SigningKey,
+        VerifierError,
     },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };

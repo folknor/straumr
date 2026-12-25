@@ -2,12 +2,12 @@ use crate::hash::Sha256;
 use crate::test_util::rsa_test_key_a;
 
 use crate::Zeroizing;
+use crate::algorithm_oid::RSA_ENCRYPTION;
 use crate::bignum::{BoxedUint, Uint};
 use crate::der::{
     Reader, encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv,
 };
 use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error};
-use crate::x509::oid::RSA_ENCRYPTION;
 use alloc::vec::Vec;
 
 fn rsa_encryption_algid() -> Vec<u8> {

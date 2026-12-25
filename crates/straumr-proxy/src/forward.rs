@@ -156,7 +156,7 @@ impl Forward {
         mut self,
         method: &http::Method,
         uri: &str,
-        entropy: &dyn straumr_tls::tls::EntropySource,
+        entropy: &dyn straumr_tls::rng::EntropySource,
     ) -> Result<(Option<http::HeaderValue>, Forwarded)> {
         let seen = self.nonces.look();
         let known = || self.proxy.credentials.as_ref().zip(self.nonces.unasked());

@@ -1,8 +1,7 @@
 //! Runtime multi-curve ECDSA and ECDH ([`BoxedUint`] keys and signatures;
 //! arithmetic runs on the stack through the selected curve backend).
 //!
-//! This is what the TLS and X.509 layers use, where the peer's curve is known
-//! only at parse time.
+//! For keys whose curve is known only once they are parsed.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -11,11 +10,11 @@
 use super::Error;
 use super::curves::{CurveId, with_curve};
 use super::ecdsa::{self, CurveArith};
+use crate::algorithm_oid;
 use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeLess;
 use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngCore, RngError};
-use crate::x509::oid;
 use crate::zeroize::Zeroizing;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -108,7 +107,7 @@ impl BoxedEcPublicKey {
         use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
         let algid = encode_sequence(
             &[
-                oid_tlv(oid::EC_PUBLIC_KEY),
+                oid_tlv(algorithm_oid::EC_PUBLIC_KEY),
                 oid_tlv(self.curve().named_curve_oid()),
             ]
             .concat(),
@@ -469,7 +468,7 @@ impl BoxedEcdsaPrivateKey {
         use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
         let algid = encode_sequence(
             &[
-                oid_tlv(oid::EC_PUBLIC_KEY),
+                oid_tlv(algorithm_oid::EC_PUBLIC_KEY),
                 self.curve.to_ec_parameters_der(),
             ]
             .concat(),
@@ -515,7 +514,7 @@ impl BoxedEcdsaPrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, Error> {
-        if info.alg_oid != oid::EC_PUBLIC_KEY {
+        if info.alg_oid != algorithm_oid::EC_PUBLIC_KEY {
             return Err(Error::Malformed);
         }
         let curve = CurveId::from_ec_parameters_der(info.alg_params.ok_or(Error::Malformed)?)?;
@@ -881,7 +880,8 @@ mod tests {
         };
         for &curve in CurveId::ALL {
             let params = curve.to_ec_parameters_der();
-            let alg = encode_sequence(&[oid_tlv(oid::EC_PUBLIC_KEY), params.clone()].concat());
+            let alg =
+                encode_sequence(&[oid_tlv(algorithm_oid::EC_PUBLIC_KEY), params.clone()].concat());
             let width = curve.order_len();
             let public = |scalar: u8| {
                 BoxedEcdsaPrivateKey::from_bytes(curve, &[scalar])
@@ -970,7 +970,7 @@ mod tests {
         let pkcs8 = |inner: Vec<u8>| {
             let algid = encode_sequence(
                 &[
-                    oid_tlv(oid::EC_PUBLIC_KEY),
+                    oid_tlv(algorithm_oid::EC_PUBLIC_KEY),
                     oid_tlv(CurveId::P256.named_curve_oid()),
                 ]
                 .concat(),

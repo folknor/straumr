@@ -65,7 +65,7 @@ fn derive_seed(limbs: &[u64]) -> [u8; 32] {
 
 /// The salt mixed into one private operation's blinder, drawn from the
 /// caller's entropy source. Every private operation that is handed a source
-/// (PSS signing, `sign_pkcs1v15_with_rng`, the TLS handshake signer) takes
+/// (key generation, PSS signing, `sign_pkcs1v15_with_rng`) takes
 /// its salt here, so an injected source governs the blinding as well as the
 /// PSS salt, and its failure is reported instead of degrading.
 pub(super) fn salt_from<R: crate::rng::RngCore + ?Sized>(

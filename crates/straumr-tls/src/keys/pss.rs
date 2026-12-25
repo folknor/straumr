@@ -3,11 +3,11 @@
 #[cfg(doc)]
 use super::AnyPublicKey;
 use super::PublicKeyError;
+use crate::algorithm_oid;
 use crate::der::{
     Reader, encode_context, encode_integer, encode_sequence, oid_tlv, parse_oid, tag,
 };
 use crate::hash::HashId;
-use crate::x509::oid;
 use alloc::vec::Vec;
 
 /// The `RSASSA-PSS-params` (RFC 4055 §3.1) an `id-RSASSA-PSS` SPKI carries
@@ -68,7 +68,7 @@ impl PssParams {
         }
         let body = params.read_tlv(tag::context(1))?;
         let mut mgf = Reader::only_sequence(body)?;
-        if parse_oid(mgf.read_oid()?)?.as_slice() != oid::ID_MGF1 {
+        if parse_oid(mgf.read_oid()?)?.as_slice() != algorithm_oid::ID_MGF1 {
             return Err(PublicKeyError::UnsupportedAlgorithm);
         }
         let mgf1_hash = decode_hash_algid(mgf.read_element()?)?;
@@ -115,7 +115,7 @@ impl PssParams {
         let hash = encode_sequence(&oid_tlv(self.hash.oid()));
         body.extend_from_slice(&encode_context(0, &hash));
         let mgf1_hash = encode_sequence(&oid_tlv(self.mgf1_hash.oid()));
-        let mgf = encode_sequence(&[oid_tlv(oid::ID_MGF1), mgf1_hash].concat());
+        let mgf = encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), mgf1_hash].concat());
         body.extend_from_slice(&encode_context(1, &mgf));
         if self.salt_len != 20 {
             let salt = encode_integer(&self.salt_len.to_be_bytes());

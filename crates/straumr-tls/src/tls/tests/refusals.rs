@@ -189,7 +189,7 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
     torn[outer + 7] = 0x03;
     // One whose algorithm is listed, and whose key cannot be read.
     let mut blurred = own.clone();
-    let on_curve = crate::der::oid_tlv(crate::x509::oid::SECP384R1);
+    let on_curve = crate::der::oid_tlv(crate::algorithm_oid::SECP384R1);
     let curve = blurred
         .windows(on_curve.len())
         .position(|w| w == on_curve)
@@ -541,8 +541,8 @@ fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
     let mut off_curve = vec![4];
     off_curve.resize(65, 0);
     let p256 = [
-        oid_tlv(crate::x509::oid::EC_PUBLIC_KEY),
-        oid_tlv(crate::x509::oid::PRIME256V1),
+        oid_tlv(crate::algorithm_oid::EC_PUBLIC_KEY),
+        oid_tlv(crate::algorithm_oid::PRIME256V1),
     ]
     .concat();
     let impossible =

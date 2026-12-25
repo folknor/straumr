@@ -65,6 +65,7 @@
 //! See [`OcspResponse`] for the read API and [`OcspResponseBuilder`] for the
 //! builder for a single certificate status.
 
+use crate::algorithm_oid;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Bound;
@@ -1008,7 +1009,8 @@ fn reject_unknown_critical_exts(wrapper: &[u8]) -> Result<(), Error> {
 /// Digest for the two issuer hashes in an OCSP CertID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OcspHash {
-    /// RFC 6960 interoperability default.
+    /// The default for interoperability: RFC 6960 §4.3 has every client support it, whatever
+    /// newer responders prefer.
     Sha1,
     /// SHA-256.
     Sha256,
@@ -1021,10 +1023,10 @@ pub enum OcspHash {
 impl OcspHash {
     fn oid(self) -> &'static [u64] {
         match self {
-            Self::Sha1 => oid::ID_SHA1,
-            Self::Sha256 => oid::ID_SHA256,
-            Self::Sha384 => oid::ID_SHA384,
-            Self::Sha512 => oid::ID_SHA512,
+            Self::Sha1 => algorithm_oid::ID_SHA1,
+            Self::Sha256 => algorithm_oid::ID_SHA256,
+            Self::Sha384 => algorithm_oid::ID_SHA384,
+            Self::Sha512 => algorithm_oid::ID_SHA512,
         }
     }
 
@@ -1617,7 +1619,10 @@ mod tests {
             .unwrap()
             .sign(&signer)
             .unwrap();
-            assert_eq!(resp.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
+            assert_eq!(
+                resp.signature_algorithm_oid().unwrap(),
+                algorithm_oid::ID_RSASSA_PSS
+            );
             assert_eq!(
                 resp.signature_algorithm().unwrap().pss_params(),
                 Some(&PssParams::for_hash(hash))
@@ -2451,7 +2456,7 @@ mod tests {
             encode_sequence(&body)
         }
 
-        let mut cert_id_body = ocsp_hash_algid(oid::ID_SHA1);
+        let mut cert_id_body = ocsp_hash_algid(algorithm_oid::ID_SHA1);
         cert_id_body.extend_from_slice(&encode_octet_string(&[0x11u8; 20]));
         cert_id_body.extend_from_slice(&encode_octet_string(&[0x22u8; 20]));
         cert_id_body.extend_from_slice(&encode_integer(&[0x2a]));
@@ -2636,7 +2641,7 @@ mod tests {
             .sign(&signer)
             .unwrap();
         let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
-        assert_eq!(single.hash_alg_oid.as_slice(), oid::ID_SHA256);
+        assert_eq!(single.hash_alg_oid.as_slice(), algorithm_oid::ID_SHA256);
         // 32-byte SHA-256 outputs.
         assert_eq!(single.issuer_name_hash.len(), 32);
         assert_eq!(single.issuer_key_hash.len(), 32);

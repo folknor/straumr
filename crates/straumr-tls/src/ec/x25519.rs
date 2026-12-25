@@ -9,10 +9,10 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
+use crate::algorithm_oid;
 use crate::ct::ConstantTimeEq;
 use crate::ec::curve25519::field::{Fe, mask_from_bit};
 use crate::rng::RngCore;
-use crate::x509::oid;
 use crate::zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// An X25519 Diffie-Hellman failure mode. Currently only one: the peer
@@ -286,7 +286,7 @@ impl X25519PublicKey {
 impl X25519PrivateKey {
     /// Encodes the key as a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn to_pkcs8_der(&self) -> alloc::vec::Vec<u8> {
-        crate::der::pkcs8::encode_curve_private_key(oid::ID_X25519, &self.scalar)
+        crate::der::pkcs8::encode_curve_private_key(algorithm_oid::ID_X25519, &self.scalar)
     }
 
     /// Encodes the key as a PKCS#8 PEM document (`-----BEGIN PRIVATE KEY-----`).
@@ -305,7 +305,7 @@ impl X25519PrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, crate::der::Error> {
-        let key = Self::from_bytes(*info.curve_private_key(oid::ID_X25519)?);
+        let key = Self::from_bytes(*info.curve_private_key(algorithm_oid::ID_X25519)?);
         if info
             .public_key
             .is_some_and(|bits| bits != key.public_key().as_bytes())
@@ -429,7 +429,7 @@ mod tests {
         // PKCS#8 v2 (RFC 5958) with the OPTIONAL `[1]` publicKey present as a
         // primitive IMPLICIT BIT STRING (tag 0x81), the OpenSSL spelling.
         let version = encode_integer(&[1]);
-        let algid = encode_sequence(&oid_tlv(oid::ID_X25519));
+        let algid = encode_sequence(&oid_tlv(algorithm_oid::ID_X25519));
         let privkey = encode_octet_string(&encode_octet_string(&scalar));
         let mut pub_bitstring = alloc::vec![0u8]; // 0 unused bits
         pub_bitstring.extend_from_slice(pub_enc.as_bytes());
@@ -455,7 +455,7 @@ mod tests {
         let der = encode_sequence(
             &[
                 encode_integer(&[0]),
-                encode_sequence(&oid_tlv(oid::ID_X25519)),
+                encode_sequence(&oid_tlv(algorithm_oid::ID_X25519)),
                 privkey,
             ]
             .concat(),

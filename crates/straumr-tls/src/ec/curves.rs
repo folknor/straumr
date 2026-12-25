@@ -30,8 +30,8 @@ pub(super) struct Params {
 }
 
 impl CurveId {
-    /// Preferred ECDSA digest for signing on this curve. Verification
-    /// permissions for other pairings belong to the signature registry.
+    /// Preferred ECDSA digest for signing on this curve. Which
+    /// other pairings a verifier permits is not decided here.
     pub const fn natural_hash(self) -> crate::hash::HashId {
         use crate::hash::HashId;
         match self {
@@ -116,14 +116,14 @@ impl CurveId {
     /// Every supported curve, in declaration order.
     pub const ALL: &'static [CurveId] = &[CurveId::P256, CurveId::P384, CurveId::P521];
 
-    /// The X.509 / SEC1 named-curve OID arcs, from the one OID table in
-    /// [`crate::x509::oid`].
+    /// The arcs of its `namedCurve` identifier (RFC 5480 §2.1.1), from
+    /// [`crate::algorithm_oid`].
     pub(crate) fn named_curve_oid(self) -> &'static [u64] {
-        use crate::x509::oid;
+        use crate::algorithm_oid;
         match self {
-            CurveId::P256 => oid::PRIME256V1,
-            CurveId::P384 => oid::SECP384R1,
-            CurveId::P521 => oid::SECP521R1,
+            CurveId::P256 => algorithm_oid::PRIME256V1,
+            CurveId::P384 => algorithm_oid::SECP384R1,
+            CurveId::P521 => algorithm_oid::SECP521R1,
         }
     }
 

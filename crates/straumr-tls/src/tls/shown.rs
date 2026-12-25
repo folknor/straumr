@@ -122,6 +122,7 @@ impl ShownChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algorithm_oid;
     use crate::der::{encode_bit_string, encode_context, encode_null, encode_sequence, oid_tlv};
     use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
     use crate::hash::Sha1;
@@ -131,7 +132,7 @@ mod tests {
     use crate::x509::cert::{build_tbs_raw, legacy_extensions};
     use crate::x509::extension::{basic_constraints, key_usage};
     use crate::x509::{
-        CertSigner, DistinguishedName, Error, Extension, KeyUsageBits, Time, Validity, oid,
+        CertSigner, DistinguishedName, Error, Extension, KeyUsageBits, Time, Validity,
     };
     use alloc::vec;
 
@@ -318,18 +319,19 @@ mod tests {
             encode_sequence(&[oid_tlv(arcs), null].concat())
         };
         let hash = |arcs: &[u64]| plain(arcs, false);
-        let mgf = |arcs: &[u64]| encode_sequence(&[oid_tlv(oid::ID_MGF1), hash(arcs)].concat());
+        let mgf =
+            |arcs: &[u64]| encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), hash(arcs)].concat());
         let pss = |fields: &[Vec<u8>]| {
             let params = encode_sequence(&fields.concat());
-            encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params].concat())
+            encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params].concat())
         };
-        let (sha1, sha256) = (oid::ID_SHA1, oid::ID_SHA256);
+        let (sha1, sha256) = (algorithm_oid::ID_SHA1, algorithm_oid::ID_SHA256);
         let sound = [
             encode_context(0, &hash(sha256)),
             encode_context(1, &mgf(sha256)),
         ];
         for (algorithm, broken) in [
-            (plain(oid::SHA1_WITH_RSA, true), true),
+            (plain(algorithm_oid::SHA1_WITH_RSA, true), true),
             (plain(&[1, 2, 840, 113549, 1, 1, 4], true), true),
             (plain(&[1, 2, 840, 10045, 4, 1], false), true),
             (plain(&[1, 2, 840, 10040, 4, 3], false), true),
@@ -343,9 +345,9 @@ mod tests {
                 true,
             ),
             (pss(&sound), false),
-            (plain(oid::SHA256_WITH_RSA, true), false),
+            (plain(algorithm_oid::SHA256_WITH_RSA, true), false),
             // Others may know what this crate does not.
-            (plain(oid::ID_ED25519, false), false),
+            (plain(algorithm_oid::ID_ED25519, false), false),
             (plain(&[1, 2, 3, 4], false), false),
         ] {
             let nothing = |_: &[u8]| vec![0; 64];
@@ -362,7 +364,7 @@ mod tests {
 
         // One that signed itself vouches for nothing, and only that is exempt: the names
         // are the same in both.
-        let sha1 = plain(oid::SHA1_WITH_RSA, true);
+        let sha1 = plain(algorithm_oid::SHA1_WITH_RSA, true);
         let sign = |tbs: &[u8]| rsa().sign_pkcs1v15::<Sha1>(tbs).unwrap();
         let root = signed_as(&sha1, "root", "root", &own, sign);
         let rollover = signed_as(&sha1, "root", "root", &key, sign);

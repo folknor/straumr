@@ -175,6 +175,26 @@ impl<R: RngCore + ?Sized> RngCore for &mut R {
 
 impl<R: CryptoRng + ?Sized> CryptoRng for &mut R {}
 
+/// A shared source of cryptographically secure bytes: [`OsRng`], or one that the
+/// application brings, such as the generator of a TPM or HSM.
+///
+/// Implementations MUST be cryptographically secure - the bytes seed keys,
+/// nonces, and signature salts. There is one way to draw, and it can fail, so a
+/// source that fails has to say so. It takes `&self` (not `&mut self` as
+/// [`RngCore`] does) so whoever draws can share one source behind an `Arc`.
+pub trait EntropySource: Send + Sync {
+    /// Fills all of `dest` with cryptographically secure random bytes.
+    ///
+    /// An implementation returns `Ok` only once every byte is written. If it
+    /// cannot do that, it returns an error, and does not panic or pass off
+    /// other bytes as random. After an error `dest` can hold anything, and the
+    /// caller discards it.
+    ///
+    /// Calls can come from several threads at once. The implementation owns
+    /// any synchronization that its source needs.
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError>;
+}
+
 /// Best-effort OS entropy for defence-in-depth paths that must stay
 /// infallible (currently the RSA blinding salts).
 ///
@@ -190,7 +210,7 @@ pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
     platform::fill(dest)
 }
 
-pub(crate) fn platform_source() -> Option<std::sync::Arc<dyn crate::tls::EntropySource>> {
+pub(crate) fn platform_source() -> Option<std::sync::Arc<dyn EntropySource>> {
     platform::source()
 }
 
@@ -469,8 +489,7 @@ mod tests {
 
 #[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
 mod platform {
-    use super::{OsRng, RngCore, RngError};
-    use crate::tls::EntropySource;
+    use super::{EntropySource, OsRng, RngCore, RngError};
     use std::sync::Arc;
 
     pub(super) fn source() -> Option<Arc<dyn EntropySource>> {
@@ -490,7 +509,7 @@ mod platform {
 
 #[cfg(not(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown"))))]
 mod platform {
-    pub(super) fn source() -> Option<std::sync::Arc<dyn crate::tls::EntropySource>> {
+    pub(super) fn source() -> Option<std::sync::Arc<dyn super::EntropySource>> {
         None
     }
 

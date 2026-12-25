@@ -8,6 +8,7 @@
 
 use super::super::translate::{ClientEngines, ServerEngine, ServerEngines};
 use super::options::{HOST, now, roots_of, validity};
+use crate::algorithm_oid;
 use crate::der::algorithm_identifier;
 use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
 use crate::hash::{Sha256, Sha384, Sha512};
@@ -197,7 +198,7 @@ impl Party {
             (Some(signer), _) => signer.public_key().to_spki_der(),
             (None, Ed25519) => encode_sequence(
                 &[
-                    encode_sequence(&oid_tlv(oid::ID_ED25519)),
+                    encode_sequence(&oid_tlv(algorithm_oid::ID_ED25519)),
                     encode_bit_string(&[9; 32]),
                 ]
                 .concat(),
@@ -213,9 +214,9 @@ impl Party {
     fn certify(&self, subject: &Self, serial: u64, extensions: &[Extension]) -> Vec<u8> {
         let algorithm = match (self.signer(), self.kind) {
             (Some(signer), _) => signer.algorithm_identifier(),
-            (None, Ed25519) => algorithm_identifier(oid::ID_ED25519, false),
+            (None, Ed25519) => algorithm_identifier(algorithm_oid::ID_ED25519, false),
             // It cannot sign, so it says whatever is permitted.
-            (None, _) => algorithm_identifier(oid::ECDSA_WITH_SHA384, false),
+            (None, _) => algorithm_identifier(algorithm_oid::ECDSA_WITH_SHA384, false),
         };
         self.certify_with(subject, serial, extensions, algorithm, |tbs| {
             self.signer()
@@ -308,7 +309,7 @@ impl HandshakeSigner for Forger {
         &self,
         scheme: SignatureScheme,
         message: &[u8],
-        _: &dyn crate::tls::EntropySource,
+        _: &dyn crate::rng::EntropySource,
     ) -> Result<Box<dyn SignOp>, Error> {
         let signed = signature(self.0.as_ref(), scheme.0, message);
         Ok(Box::new(Forged(Some(signed))))
@@ -836,9 +837,9 @@ fn a_profile_takes_more_certificates_than_it_can_name() {
     assert_eq!(advice, Some(vec![SignatureScheme(0x0503)]));
     let extensions = crate::x509::cert::legacy_extensions(false, &[HOST]);
     for (algorithm, scheme) in [
-        (oid::ECDSA_WITH_SHA256, 0x0403),
-        (oid::ECDSA_WITH_SHA384, 0x0503),
-        (oid::ECDSA_WITH_SHA512, 0x0603),
+        (algorithm_oid::ECDSA_WITH_SHA256, 0x0403),
+        (algorithm_oid::ECDSA_WITH_SHA384, 0x0503),
+        (algorithm_oid::ECDSA_WITH_SHA512, 0x0603),
     ] {
         let algorithm = algorithm_identifier(algorithm, false);
         let sign = |tbs: &[u8]| signature(ca.key.as_ref(), scheme, tbs);
@@ -2181,8 +2182,8 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
 
 #[test]
 fn mldsa_signing_entropy_is_fallible_on_either_side() {
+    use crate::rng::EntropySource;
     use crate::rng::RngError;
-    use crate::tls::EntropySource;
     use core::sync::atomic::{AtomicUsize, Ordering};
     struct FailOnSignature(AtomicUsize);
     impl EntropySource for FailOnSignature {

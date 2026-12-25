@@ -1060,7 +1060,7 @@ fn forward_waits_for_digest_if_basic_cannot_carry_the_user() {
 #[test]
 fn a_forwarded_request_without_random_numbers_is_not_sent() {
     use straumr_http::{Dispatch, ErrorKind, LocalKind};
-    use straumr_tls::{rng::RngError, tls::EntropySource};
+    use straumr_tls::rng::{EntropySource, RngError};
     let (addr, heads) = until_gone(|head| {
         if head.contains("proxy-authorization: Digest ") {
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned()

@@ -8,8 +8,8 @@ use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
 
 use crate::Zeroizing;
+use crate::algorithm_oid::RSA_ENCRYPTION;
 use crate::der::{pem_decode, pem_encode};
-use crate::x509::oid::RSA_ENCRYPTION;
 use alloc::string::String;
 const PUBLIC_LABEL: &str = "RSA PUBLIC KEY";
 

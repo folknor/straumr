@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 use straumr_http_core::{LimitKind, Limits as HttpLimits};
-use straumr_tls::tls::EntropySource;
+use straumr_tls::rng::EntropySource;
 
 pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
 

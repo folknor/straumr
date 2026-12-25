@@ -14,8 +14,7 @@ use straumr_proxy::{
     Error, LoginPolicy, Ntlm, Proxy, ProxyConnector, Resolver, Route, Target,
     straumr_tls::{
         hash::{Digest, Sha256},
-        rng::RngError,
-        tls::EntropySource,
+        rng::{EntropySource, RngError},
     },
 };
 use straumr_test_support::Peer;

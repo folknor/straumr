@@ -30,6 +30,7 @@
 //! by [`Sct::signed_data_for_precert`] / [`Sct::signed_data_for_x509`]; see
 //! those for the byte layout.
 
+use crate::algorithm_oid;
 use alloc::vec::Vec;
 
 use super::{Certificate, Error, oid};
@@ -325,8 +326,8 @@ impl Sct {
         }
         // TLS SignatureAlgorithm: rsa = 1, ecdsa = 3.
         let sig_alg_oid: &[u64] = match self.sig_alg {
-            1 => oid::SHA256_WITH_RSA,
-            3 => oid::ECDSA_WITH_SHA256,
+            1 => algorithm_oid::SHA256_WITH_RSA,
+            3 => algorithm_oid::ECDSA_WITH_SHA256,
             _ => return false,
         };
         let Ok(key) = crate::keys::AnyPublicKey::from_spki_der(&log.spki_der) else {

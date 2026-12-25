@@ -1352,6 +1352,7 @@ mod tests {
     use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 
     use super::*;
+    use crate::algorithm_oid;
     use crate::der::algorithm_identifier;
     use crate::der::oid_tlv;
     use crate::der::{encode_bit_string, encode_sequence};
@@ -1658,7 +1659,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
 
         // Inner algid = sha256WithRSAEncryption (what we actually sign with).
-        let inner_algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let inner_algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
         let mut body = alloc::vec::Vec::new();
         body.extend_from_slice(&encode_integer(&1u64.to_be_bytes())); // serial
         body.extend_from_slice(&inner_algid);
@@ -1671,7 +1672,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
 
         // Outer algid = sha1WithRSAEncryption - a *different* OID. The
         // signature itself still validates over the TBS bytes.
-        let outer_algid = algorithm_identifier(oid::SHA1_WITH_RSA, true);
+        let outer_algid = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
         let der = encode_sequence(&[tbs, outer_algid, encode_bit_string(&sig)].concat());
         let cert = Certificate::from_der(der).unwrap();
 
@@ -1743,7 +1744,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let rsa = AnyPublicKey::Rsa(rsa_test_key_a().public_key()).to_spki_der();
         let mut rsa = Reader::new(&rsa).read_sequence().unwrap();
         let known = Fields {
-            algorithm: algorithm_identifier(oid::SHA256_WITH_RSA, true),
+            algorithm: algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true),
             spki: vec![
                 rsa.read_element().unwrap().to_vec(),
                 rsa.read_element().unwrap().to_vec(),
@@ -1861,7 +1862,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// against the certificate, unless something else is wrong with it.
     #[test]
     fn well_formed_does_not_ask_who_can_verify_it() {
-        let algorithm = encode_sequence(&oid_tlv(oid::ID_RSASSA_PSS));
+        let algorithm = encode_sequence(&oid_tlv(algorithm_oid::ID_RSASSA_PSS));
         let build = |validity: &Validity| {
             let key = rsa_test_key_a();
             let name = DistinguishedName::common_name("pss");
@@ -1925,7 +1926,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     /// The `id-RSASSA-PSS` `AlgorithmIdentifier` naming `params`.
     fn pss_algid(params: crate::keys::PssParams) -> Vec<u8> {
         let params = params.encode();
-        encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params].concat())
+        encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params].concat())
     }
 
     /// RFC 4055 §3.1: the digest of an `id-RSASSA-PSS` certificate signature
@@ -1982,7 +1983,10 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 alg,
                 SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(hash))
             );
-            assert_eq!(leaf.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
+            assert_eq!(
+                leaf.signature_algorithm_oid().unwrap(),
+                algorithm_oid::ID_RSASSA_PSS
+            );
             leaf.check_signature_algid_consistent().unwrap();
             leaf.verify_signature_with(&ca_rsa).unwrap();
             let algo = crate::signature_registry::resolve(&ca_rsa, &alg).unwrap();
@@ -2060,7 +2064,10 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 .unwrap()
         });
         let pub_key = cert.subject_public_key().unwrap();
-        assert_eq!(cert.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
+        assert_eq!(
+            cert.signature_algorithm_oid().unwrap(),
+            algorithm_oid::ID_RSASSA_PSS
+        );
         assert_eq!(
             cert.signature_algorithm()
                 .unwrap()
@@ -2160,15 +2167,20 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         use crate::rng::HmacDrbg;
         let key = rsa_test_key_a();
         let mut rng = HmacDrbg::<Sha256>::fixed(b"cert-pss-noparams", b"n", &[]);
-        let bare = encode_sequence(&oid_tlv(oid::ID_RSASSA_PSS));
-        let empty = encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), encode_sequence(&[])].concat());
+        let bare = encode_sequence(&oid_tlv(algorithm_oid::ID_RSASSA_PSS));
+        let empty = encode_sequence(
+            &[oid_tlv(algorithm_oid::ID_RSASSA_PSS), encode_sequence(&[])].concat(),
+        );
         for algid in [bare, empty] {
             let cert = assemble_rsa_cert(&algid, &algid, |tbs| {
                 PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
                     .sign(&key, tbs, &mut rng)
                     .unwrap()
             });
-            assert_eq!(cert.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
+            assert_eq!(
+                cert.signature_algorithm_oid().unwrap(),
+                algorithm_oid::ID_RSASSA_PSS
+            );
             assert_eq!(
                 cert.signature_algorithm().err(),
                 Some(Error::UnsupportedAlgorithm)
@@ -2911,7 +2923,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("forged");
-        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
         let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
         let mut body = alloc::vec::Vec::new();
         // version [0] EXPLICIT INTEGER. Only emit when caller asks for a non-default
@@ -2980,7 +2992,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("spliced");
-        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
         let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
         let mut body = alloc::vec::Vec::new();
         body.extend_from_slice(&encode_context(0, &encode_integer(&[2])));
@@ -3089,7 +3101,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("serial-test");
-        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
         let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
 
         // 21 magnitude bytes all = 0x01: high bit clear so no sign-byte pad
@@ -3119,7 +3131,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("serial-test");
-        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
         let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
 
         // 20 magnitude bytes with the high bit set on the first; encode_integer
@@ -3152,7 +3164,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("neg-serial");
-        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
         let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
 
         // Forge a negative INTEGER serial (high bit set, no leading 0x00).

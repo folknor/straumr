@@ -8,7 +8,7 @@
 use super::digest::Session;
 use crate::{Credentials, Result};
 use std::sync::{Arc, Mutex, MutexGuard};
-use straumr_tls::tls::EntropySource;
+use straumr_tls::rng::EntropySource;
 
 #[derive(Default)]
 pub(crate) struct Nonces(Mutex<Known>);

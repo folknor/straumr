@@ -237,7 +237,7 @@ fn a_forwarded_refusal_without_a_socket() {
 #[test]
 fn a_login_that_cannot_be_made_gives_up_its_turn() {
     use straumr_http::{Connector, Cutoff, Driver, LocalKind, OriginHost, Protocol, Transport};
-    use straumr_proxy::straumr_tls::tls::EntropySource;
+    use straumr_proxy::straumr_tls::rng::EntropySource;
     let (fake, _) =
         Fake::peers(|| Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes()));
     let source = Arc::new(support::Halting::default());

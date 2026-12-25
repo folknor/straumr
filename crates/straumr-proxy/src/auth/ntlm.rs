@@ -10,8 +10,7 @@ use straumr_tls::{
         Digest, Hmac, HmacKey,
         legacy::{Md4, Md5},
     },
-    rng::OsRng,
-    tls::EntropySource,
+    rng::{EntropySource, OsRng},
 };
 
 type Result<T> = std::result::Result<T, Error>;

@@ -956,7 +956,7 @@ mod tests {
     #[test]
     fn a_certificate_needs_the_scheme_of_the_key_that_signed_it() {
         use crate::keys::PssParams;
-        use crate::x509::{SignatureAlgorithmIdentifier as Algorithm, oid};
+        use crate::{algorithm_oid, x509::SignatureAlgorithmIdentifier as Algorithm};
         let rsa = AnyPublicKey::Rsa(rsa_key_of(2048));
         let pss = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Unrestricted);
         let names = |algorithm: &Algorithm, issuer: Option<&AnyPublicKey>| {
@@ -966,9 +966,9 @@ mod tests {
         let by_oid = |oid: &[u64]| names(&Algorithm::from_oid(oid), None);
         assert_eq!(by_oid(&[1, 2, 840, 113_549, 1, 1, 5]).unwrap(), [0x0201]);
         assert_eq!(by_oid(&[1, 2, 840, 113_549, 1, 1, 11]).unwrap(), [0x0401]);
-        assert_eq!(by_oid(oid::ECDSA_WITH_SHA256).unwrap(), [0x0403]);
-        assert_eq!(by_oid(oid::ECDSA_WITH_SHA512).unwrap(), [0x0603]);
-        assert_eq!(by_oid(oid::ID_ED25519), None);
+        assert_eq!(by_oid(algorithm_oid::ECDSA_WITH_SHA256).unwrap(), [0x0403]);
+        assert_eq!(by_oid(algorithm_oid::ECDSA_WITH_SHA512).unwrap(), [0x0603]);
+        assert_eq!(by_oid(algorithm_oid::ID_ED25519), None);
         let mut params = PssParams::for_hash(HashId::Sha256);
         let sha256 = Algorithm::rsa_pss(params);
         assert_eq!(names(&sha256, Some(&rsa)).unwrap(), [0x0804]);
@@ -1113,7 +1113,7 @@ mod tests {
             SignaturePolicy::empty().try_permit("ed25519"),
             Err(Error::UnsupportedAlgorithm)
         ));
-        assert!(find_by_oid(crate::x509::oid::ID_ED25519).is_none());
+        assert!(find_by_oid(crate::algorithm_oid::ID_ED25519).is_none());
         let policy = SignaturePolicy::empty()
             .try_permit("ecdsa-secp384r1-sha384")
             .unwrap()
@@ -1206,7 +1206,7 @@ mod tests {
             assert_eq!(algo.id(), *id);
             // Every OID but `id-RSASSA-PSS` (whose digest lives in the
             // parameters) also resolves by bare OID lookup.
-            if alg.oid() != crate::x509::oid::ID_RSASSA_PSS {
+            if alg.oid() != crate::algorithm_oid::ID_RSASSA_PSS {
                 assert_eq!(find_by_oid(alg.oid()).unwrap().id(), *id);
             } else {
                 assert!(find_by_oid(alg.oid()).is_none());
@@ -1357,7 +1357,7 @@ mod tests {
         // An Ed25519 SubjectPublicKeyInfo names no key this crate has.
         let ed25519 = crate::der::encode_sequence(
             &[
-                crate::der::encode_sequence(&crate::der::oid_tlv(crate::x509::oid::ID_ED25519)),
+                crate::der::encode_sequence(&crate::der::oid_tlv(crate::algorithm_oid::ID_ED25519)),
                 crate::der::encode_bit_string(&[9; 32]),
             ]
             .concat(),

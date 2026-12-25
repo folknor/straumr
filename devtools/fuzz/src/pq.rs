@@ -8,10 +8,10 @@ use straumr_tls::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},
     hash::Sha256,
     mldsa::{ParameterSet, PrivateKey, PublicKey},
-    rng::{HmacDrbg, RngError},
+    rng::{EntropySource, HmacDrbg, RngError},
     tls::{
-        ClientConfig, ClientPolicy, Connection, EntropySource, Identity, PrivateAuthentication,
-        PrivateExchange, RootCertStore, ServerConfig, ServerPolicy, SigningKey,
+        ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
+        RootCertStore, ServerConfig, ServerPolicy, SigningKey,
     },
     x509::{Certificate, Time, Validity},
 };

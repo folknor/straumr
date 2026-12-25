@@ -2,6 +2,7 @@
 //! configuration is built, plus the verifier a client engine runs. Nothing in here can
 //! fail for a peer.
 
+use crate::rng::EntropySource;
 use crate::tls::ReferenceName;
 use alloc::sync::Arc;
 
@@ -14,8 +15,8 @@ use super::super::opts::{ClientCommon, EngineCommon, EngineIdentity, ServerCommo
 use super::super::plan::{ClientPlan, ServerPlan};
 use super::super::policy::{Offer, Resolved};
 use super::super::{
-    CertificateError, CertificateReason, CertificateVerifier, ConfigError, EntropySource,
-    HandshakeSigner, VerifierError,
+    CertificateError, CertificateReason, CertificateVerifier, ConfigError, HandshakeSigner,
+    VerifierError,
 };
 use super::ConfigRng;
 

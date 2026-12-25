@@ -48,7 +48,7 @@ pub struct TlsPolicy {
     configured: Arc<async_lock::Mutex<Option<RootCertStore>>>,
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
-    entropy: Option<Arc<dyn straumr_tls::tls::EntropySource>>,
+    entropy: Option<Arc<dyn straumr_tls::rng::EntropySource>>,
     clock: Option<Arc<dyn straumr_tls::tls::Clock>>,
     issuers: Option<IssuerPolicy>,
 }
@@ -165,7 +165,7 @@ impl TlsPolicy {
         }
     }
     /// Overrides the TLS entropy source for any trust policy.
-    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::tls::EntropySource>) -> Self {
+    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::rng::EntropySource>) -> Self {
         self.entropy = Some(entropy);
         self
     }

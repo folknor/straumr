@@ -40,9 +40,9 @@ impl Poly {
 impl ParameterSet {
     pub(crate) const fn oid(self) -> &'static [u64] {
         match self {
-            Self::MlDsa44 => crate::x509::oid::ID_ML_DSA_44,
-            Self::MlDsa65 => crate::x509::oid::ID_ML_DSA_65,
-            Self::MlDsa87 => crate::x509::oid::ID_ML_DSA_87,
+            Self::MlDsa44 => crate::algorithm_oid::ID_ML_DSA_44,
+            Self::MlDsa65 => crate::algorithm_oid::ID_ML_DSA_65,
+            Self::MlDsa87 => crate::algorithm_oid::ID_ML_DSA_87,
         }
     }
 

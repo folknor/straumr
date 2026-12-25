@@ -23,11 +23,12 @@
 //! is walked once, by [`keys`](crate::keys), and never again here.
 
 use super::SignatureAlgorithm;
+use crate::algorithm_oid;
 use crate::ec::{BoxedEcPublicKey, BoxedEcdsaSignature, CurveId};
 use crate::hash::{Sha256, Sha384, Sha512};
 use crate::keys::AnyPublicKey;
 use crate::tls::codec::SignatureScheme;
-use crate::x509::{Error, oid};
+use crate::x509::Error;
 
 /// The ECDSA key inside `key` - on `curve` when one is named, on any
 /// supported curve otherwise.
@@ -83,19 +84,19 @@ any_curve_ecdsa_entry!(
     /// X.509 `ecdsa-with-SHA256` - the OID-keyed dispatch entry for the
     /// chain verifier. Accepts any supported curve; the hash is SHA-256.
     EcdsaSha256AnyCurve,
-    oid::ECDSA_WITH_SHA256,
+    algorithm_oid::ECDSA_WITH_SHA256,
     Sha256
 );
 any_curve_ecdsa_entry!(
     /// X.509 `ecdsa-with-SHA384` - OID-keyed dispatch entry.
     EcdsaSha384AnyCurve,
-    oid::ECDSA_WITH_SHA384,
+    algorithm_oid::ECDSA_WITH_SHA384,
     Sha384
 );
 any_curve_ecdsa_entry!(
     /// X.509 `ecdsa-with-SHA512` - OID-keyed dispatch entry.
     EcdsaSha512AnyCurve,
-    oid::ECDSA_WITH_SHA512,
+    algorithm_oid::ECDSA_WITH_SHA512,
     Sha512
 );
 
@@ -205,7 +206,7 @@ mod tests {
         );
 
         // The X.509 OID resolves to the any-curve entry.
-        let by_oid = find_by_oid(oid::ECDSA_WITH_SHA256).unwrap();
+        let by_oid = find_by_oid(algorithm_oid::ECDSA_WITH_SHA256).unwrap();
         assert_eq!(
             by_oid.id(),
             crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve

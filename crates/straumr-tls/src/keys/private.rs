@@ -8,6 +8,7 @@
 //! front. Encrypted keys (PBES2 `EncryptedPrivateKeyInfo`) are decrypted
 //! transparently when a password is supplied via [`Pkcs8ReadOptions`].
 
+use crate::algorithm_oid;
 use crate::der::{
     Reader, pem_decode,
     pkcs8::{
@@ -18,7 +19,6 @@ use crate::der::{
 };
 use crate::ec::{BoxedEcdsaPrivateKey, X25519PrivateKey};
 use crate::rsa::BoxedRsaPrivateKey;
-use crate::x509::oid;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
@@ -195,12 +195,12 @@ impl AnyPrivateKey {
 
         let info = PrivateKeyInfo::parse(plain)?;
         let alg = info.alg_oid.as_slice();
-        if alg == oid::RSA_ENCRYPTION {
+        if alg == algorithm_oid::RSA_ENCRYPTION {
             Ok(AnyPrivateKey::Rsa(BoxedRsaPrivateKey::from_pkcs8_info(
                 &info,
                 &opts.rsa_policy,
             )?))
-        } else if alg == oid::EC_PUBLIC_KEY {
+        } else if alg == algorithm_oid::EC_PUBLIC_KEY {
             Ok(AnyPrivateKey::Ecdsa(
                 BoxedEcdsaPrivateKey::from_pkcs8_info(&info).map_err(PrivateKeyError::Ec)?,
             ))
@@ -210,7 +210,7 @@ impl AnyPrivateKey {
             Ok(Self::MlDsa(crate::mldsa::PrivateKey::from_pkcs8_der(
                 plain,
             )?))
-        } else if alg == oid::ID_X25519 {
+        } else if alg == algorithm_oid::ID_X25519 {
             Ok(AnyPrivateKey::X25519(X25519PrivateKey::from_pkcs8_info(
                 &info,
             )?))
@@ -328,7 +328,7 @@ mod tests {
         };
         let key = X25519PrivateKey::from_bytes([42; 32]);
         let check = |params: Vec<u8>, public: [u8; 32]| {
-            let alg = encode_sequence(&[oid_tlv(oid::ID_X25519), params].concat());
+            let alg = encode_sequence(&[oid_tlv(algorithm_oid::ID_X25519), params].concat());
             let private = encode_octet_string(&encode_octet_string(&key.to_bytes()));
             let bits = encode_tlv(0x81, &[&[0][..], &public].concat());
             let der = encode_sequence(&[encode_integer(&[1]), alg, private, bits].concat());
@@ -553,7 +553,8 @@ x2dqVh/sT12MnE=\n\
             Err(PrivateKeyError::UnsupportedAlgorithm)
         ));
         // A well-formed Ed25519 key is one of them.
-        let ed25519 = crate::der::pkcs8::encode_curve_private_key(oid::ID_ED25519, &[7; 32]);
+        let ed25519 =
+            crate::der::pkcs8::encode_curve_private_key(algorithm_oid::ID_ED25519, &[7; 32]);
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&ed25519, Pkcs8ReadOptions::new()),
             Err(PrivateKeyError::UnsupportedAlgorithm)

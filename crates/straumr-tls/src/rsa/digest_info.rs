@@ -48,7 +48,7 @@ const fn prefix<const N: usize>(oid: &[u64], len: usize) -> [u8; N] {
 
 impl Pkcs1Digest for crate::hash::Sha1 {
     const DIGEST_INFO_PREFIX: &'static [u8] =
-        &prefix::<15>(crate::x509::oid::ID_SHA1, Self::OUTPUT_LEN);
+        &prefix::<15>(crate::algorithm_oid::ID_SHA1, Self::OUTPUT_LEN);
 }
 
 impl<D: crate::hash::IdentifiedDigest> Pkcs1Digest for D {
@@ -57,9 +57,9 @@ impl<D: crate::hash::IdentifiedDigest> Pkcs1Digest for D {
 
 #[test]
 fn prefixes_match_der_writer() {
+    use crate::algorithm_oid;
     use crate::der::{encode_null, encode_octet_string, encode_sequence, oid_tlv};
     use crate::hash::{Sha1, Sha256, Sha384, Sha512};
-    use crate::x509::oid;
 
     fn check<D: Pkcs1Digest>(oid: &[u64]) {
         let digest = D::digest(b"message");
@@ -68,8 +68,8 @@ fn prefixes_match_der_writer() {
         assert_eq!([D::DIGEST_INFO_PREFIX, digest.as_ref()].concat(), expected);
     }
 
-    check::<Sha1>(oid::ID_SHA1);
-    check::<Sha256>(oid::ID_SHA256);
-    check::<Sha384>(oid::ID_SHA384);
-    check::<Sha512>(oid::ID_SHA512);
+    check::<Sha1>(algorithm_oid::ID_SHA1);
+    check::<Sha256>(algorithm_oid::ID_SHA256);
+    check::<Sha384>(algorithm_oid::ID_SHA384);
+    check::<Sha512>(algorithm_oid::ID_SHA512);
 }

@@ -16,11 +16,8 @@ use straumr_proxy::{
     straumr_tls::{
         TlsStream,
         ec::{BoxedEcdsaPrivateKey, CurveId},
-        rng::{OsRng, RngError},
-        tls::{
-            Connection, EntropySource, Identity, RootCertStore, ServerConfig, ServerPolicy,
-            SigningKey,
-        },
+        rng::{EntropySource, OsRng, RngError},
+        tls::{Connection, Identity, RootCertStore, ServerConfig, ServerPolicy, SigningKey},
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     },
 };

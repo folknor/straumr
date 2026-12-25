@@ -12,6 +12,7 @@
 //! can pick the registry entry for the *signature's* digest and hand its
 //! salt length to the verifier.
 
+use crate::algorithm_oid;
 use alloc::vec::Vec;
 
 use super::{Error, oid};
@@ -73,7 +74,7 @@ impl SignatureAlgorithmIdentifier {
     /// `id-RSASSA-PSS` with explicit `RSASSA-PSS-params`.
     pub fn rsa_pss(params: PssParams) -> Self {
         SignatureAlgorithmIdentifier {
-            oid: oid::ID_RSASSA_PSS.to_vec(),
+            oid: algorithm_oid::ID_RSASSA_PSS.to_vec(),
             params: SignatureParams::RsaPss(params),
         }
     }
@@ -103,7 +104,7 @@ impl SignatureAlgorithmIdentifier {
     pub fn from_der(der: &[u8]) -> Result<Self, Error> {
         let mut algid = Reader::only_sequence(der)?;
         let oid = parse_oid(algid.read_oid()?)?;
-        let params = if oid.as_slice() == oid::ID_RSASSA_PSS {
+        let params = if oid.as_slice() == algorithm_oid::ID_RSASSA_PSS {
             // RFC 4055 §3.1: a signature AlgorithmIdentifier MUST carry
             // RSASSA-PSS-params; absent ones would mean the SHA-1
             // defaults, which the crate does not implement.
@@ -148,7 +149,7 @@ impl SignatureAlgorithmIdentifier {
 fn is_pkcs1_v15_oid(oid: &[u64]) -> bool {
     oid.len() == oid::PKCS1_ARC.len() + 1
         && oid[..oid::PKCS1_ARC.len()] == *oid::PKCS1_ARC
-        && oid != oid::ID_RSASSA_PSS
+        && oid != algorithm_oid::ID_RSASSA_PSS
 }
 
 /// The OID arcs of a DER `AlgorithmIdentifier` TLV, parameters ignored.
@@ -163,7 +164,7 @@ pub(crate) fn algid_oid(der: &[u8]) -> Result<Vec<u64>, Error> {
 pub(crate) fn uses_broken_hash(der: &[u8]) -> Result<bool, Error> {
     let mut algid = Reader::only_sequence(der)?;
     let oid = parse_oid(algid.read_oid()?)?;
-    if oid == oid::ID_RSASSA_PSS {
+    if oid == algorithm_oid::ID_RSASSA_PSS {
         let mut params = algid.read_sequence()?;
         algid.finish()?;
         return pss_uses_broken_hash(&mut params);
@@ -183,7 +184,7 @@ pub(crate) fn uses_broken_hash(der: &[u8]) -> Result<bool, Error> {
 fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
     let broken = |algid: &[u8]| -> Result<bool, Error> {
         let oid = algid_oid(algid)?;
-        Ok(oid == oid::ID_SHA1
+        Ok(oid == algorithm_oid::ID_SHA1
             || matches!(oid.split_last(), Some((2 | 4 | 5, arc)) if arc == oid::DIGESTS))
     };
     let mut field = |number| -> Result<Option<&[u8]>, Error> {
@@ -205,7 +206,7 @@ fn pss_uses_broken_hash(params: &mut Reader<'_>) -> Result<bool, Error> {
     };
     let mut mask = Reader::only_sequence(mask)?;
     // Another mask than MGF1 has no such digest.
-    let mgf1 = parse_oid(mask.read_oid()?)? == oid::ID_MGF1;
+    let mgf1 = parse_oid(mask.read_oid()?)? == algorithm_oid::ID_MGF1;
     Ok(broken(message)? || (mgf1 && broken(mask.read_element()?)?))
 }
 
@@ -217,7 +218,7 @@ mod tests {
     use crate::keys::{AnyPublicKey, PssRestriction};
 
     fn pss_algid(params: &[u8]) -> Vec<u8> {
-        encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params.to_vec()].concat())
+        encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params.to_vec()].concat())
     }
 
     fn pss_params(hash: &[u64], mgf1_hash: &[u64], salt_len: u8) -> Vec<u8> {
@@ -232,7 +233,8 @@ mod tests {
     ) -> Vec<u8> {
         let hash_algid = encode_sequence(&[oid_tlv(hash), encode_null()].concat());
         let mgf1_hash_algid = encode_sequence(&[oid_tlv(mgf1_hash), encode_null()].concat());
-        let mgf_algid = encode_sequence(&[oid_tlv(oid::ID_MGF1), mgf1_hash_algid].concat());
+        let mgf_algid =
+            encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), mgf1_hash_algid].concat());
         encode_sequence(
             &[
                 encode_context(0, &hash_algid),
@@ -247,12 +249,12 @@ mod tests {
     #[test]
     fn decodes_pss_params_and_rejects_defaults() {
         let alg = SignatureAlgorithmIdentifier::from_der(&pss_algid(&pss_params(
-            oid::ID_SHA384,
-            oid::ID_SHA384,
+            algorithm_oid::ID_SHA384,
+            algorithm_oid::ID_SHA384,
             48,
         )))
         .unwrap();
-        assert_eq!(alg.oid(), oid::ID_RSASSA_PSS);
+        assert_eq!(alg.oid(), algorithm_oid::ID_RSASSA_PSS);
         assert_eq!(
             alg.pss_params(),
             Some(&PssParams::for_hash(crate::hash::HashId::Sha384))
@@ -272,11 +274,12 @@ mod tests {
             Some(Error::UnsupportedAlgorithm)
         );
         // Trailing junk after the parameters is rejected.
-        let mut junk = pss_params(oid::ID_SHA256, oid::ID_SHA256, 32);
+        let mut junk = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32);
         junk.extend_from_slice(&encode_null());
         assert!(SignatureAlgorithmIdentifier::from_der(&pss_algid(&junk)).is_err());
         // A trailer field other than 1 is malformed.
-        let bad_trailer = pss_params_with_trailer(oid::ID_SHA256, oid::ID_SHA256, 32, 2);
+        let bad_trailer =
+            pss_params_with_trailer(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32, 2);
         assert_eq!(
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&bad_trailer)).err(),
             Some(Error::Malformed)
@@ -305,8 +308,8 @@ mod tests {
         assert_eq!(in_key(&[]), Ok(PssRestriction::Unrestricted));
         assert_eq!(in_signature(&[]), Err(Error::UnsupportedAlgorithm));
 
-        let good = pss_params(oid::ID_SHA256, oid::ID_SHA384, 32);
-        let hash = encode_sequence(&oid_tlv(oid::ID_SHA256));
+        let good = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA384, 32);
+        let hash = encode_sequence(&oid_tlv(algorithm_oid::ID_SHA256));
         let salt = encode_context(2, &encode_integer(&[32]));
         let null = encode_null();
         let wrong_tag = |found| {
@@ -333,11 +336,11 @@ mod tests {
                 Err(Error::UnsupportedAlgorithm),
             ),
             (
-                pss_params(oid::ID_SHA256, oid::ID_SHA256, 20),
+                pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 20),
                 Err(Error::Malformed),
             ),
             (
-                pss_params_with_trailer(oid::ID_SHA256, oid::ID_SHA256, 32, 2),
+                pss_params_with_trailer(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32, 2),
                 Err(Error::Malformed),
             ),
             // What is in the structure is looked at before what follows it.
@@ -346,7 +349,11 @@ mod tests {
                 Err(Error::Der(DerError::TrailingData)),
             ),
             (
-                [pss_params(oid::ID_SHA1, oid::ID_SHA1, 32), null].concat(),
+                [
+                    pss_params(algorithm_oid::ID_SHA1, algorithm_oid::ID_SHA1, 32),
+                    null,
+                ]
+                .concat(),
                 Err(Error::UnsupportedAlgorithm),
             ),
             // The tag before the length.
@@ -362,8 +369,8 @@ mod tests {
     #[test]
     fn pss_salt_length_has_one_encoding() {
         use crate::der::{encode_tlv, tag};
-        let hash = encode_sequence(&oid_tlv(oid::ID_SHA256));
-        let mgf = encode_sequence(&[oid_tlv(oid::ID_MGF1), hash.clone()].concat());
+        let hash = encode_sequence(&oid_tlv(algorithm_oid::ID_SHA256));
+        let mgf = encode_sequence(&[oid_tlv(algorithm_oid::ID_MGF1), hash.clone()].concat());
         let read = |salt: Option<&[u8]>| {
             let salt = salt.map_or_else(Vec::new, |body| {
                 encode_context(2, &encode_tlv(tag::INTEGER, body))
@@ -397,24 +404,24 @@ mod tests {
     #[test]
     fn other_oids_carry_no_params() {
         let alg = SignatureAlgorithmIdentifier::from_der(&encode_sequence(
-            &[oid_tlv(oid::SHA256_WITH_RSA), encode_null()].concat(),
+            &[oid_tlv(algorithm_oid::SHA256_WITH_RSA), encode_null()].concat(),
         ))
         .unwrap();
-        assert_eq!(alg.oid(), oid::SHA256_WITH_RSA);
+        assert_eq!(alg.oid(), algorithm_oid::SHA256_WITH_RSA);
         assert_eq!(alg.params(), SignatureParams::None);
         assert!(alg.pss_params().is_none());
         assert_eq!(
             alg,
-            SignatureAlgorithmIdentifier::from_oid(oid::SHA256_WITH_RSA)
+            SignatureAlgorithmIdentifier::from_oid(algorithm_oid::SHA256_WITH_RSA)
         );
         let alg = SignatureAlgorithmIdentifier::from_der(&encode_sequence(&oid_tlv(
-            oid::ECDSA_WITH_SHA256,
+            algorithm_oid::ECDSA_WITH_SHA256,
         )))
         .unwrap();
-        assert_eq!(alg.oid(), oid::ECDSA_WITH_SHA256);
+        assert_eq!(alg.oid(), algorithm_oid::ECDSA_WITH_SHA256);
         assert_eq!(
-            algid_oid(&encode_sequence(&oid_tlv(oid::ID_ED25519))).unwrap(),
-            oid::ID_ED25519
+            algid_oid(&encode_sequence(&oid_tlv(algorithm_oid::ID_ED25519))).unwrap(),
+            algorithm_oid::ID_ED25519
         );
     }
 
@@ -429,26 +436,26 @@ mod tests {
             ))
         };
         // PKCS#1 v1.5: absent or NULL, nothing more.
-        assert!(with(oid::SHA256_WITH_RSA, &[]).is_ok());
-        assert!(with(oid::SHA256_WITH_RSA, &encode_null()).is_ok());
-        assert!(with(oid::SHA1_WITH_RSA, &encode_null()).is_ok());
+        assert!(with(algorithm_oid::SHA256_WITH_RSA, &[]).is_ok());
+        assert!(with(algorithm_oid::SHA256_WITH_RSA, &encode_null()).is_ok());
+        assert!(with(algorithm_oid::SHA1_WITH_RSA, &encode_null()).is_ok());
         assert!(
             with(
-                oid::SHA256_WITH_RSA,
+                algorithm_oid::SHA256_WITH_RSA,
                 &[encode_null(), encode_null()].concat()
             )
             .is_err()
         );
-        assert!(with(oid::SHA256_WITH_RSA, &encode_integer(&[0])).is_err());
-        assert!(with(oid::SHA256_WITH_RSA, &encode_sequence(&[])).is_err());
+        assert!(with(algorithm_oid::SHA256_WITH_RSA, &encode_integer(&[0])).is_err());
+        assert!(with(algorithm_oid::SHA256_WITH_RSA, &encode_sequence(&[])).is_err());
         // ECDSA, and OIDs this crate does not implement: absent only.
         for o in [
-            oid::ECDSA_WITH_SHA256,
-            oid::ECDSA_WITH_SHA384,
-            oid::ECDSA_WITH_SHA512,
-            oid::ID_ED25519,
+            algorithm_oid::ECDSA_WITH_SHA256,
+            algorithm_oid::ECDSA_WITH_SHA384,
+            algorithm_oid::ECDSA_WITH_SHA512,
+            algorithm_oid::ID_ED25519,
             oid::ID_ED448,
-            oid::ID_ML_DSA_65,
+            algorithm_oid::ID_ML_DSA_65,
         ] {
             assert!(with(o, &[]).is_ok());
             assert!(with(o, &encode_null()).is_err(), "{o:?} with NULL");

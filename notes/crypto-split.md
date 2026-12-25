@@ -60,7 +60,7 @@ that one crate cannot have:
 |---|---|
 | `cipher`, `hash`, `kdf`, `rng`, `ec`, `rsa`, `mldsa`, `mlkem`, `bignum`, `ct`, `cpu`, `zeroize` | record layer, key schedule, engines, drivers, connector |
 | the traits and sources of randomness, `EntropySource` included | the configuration that picks a source, `ConfigRng` |
-| `der`, PEM, PKCS#8, PBES2, and identifiers of algorithms, curves and digests | identifiers of extensions, names, policies and revocation |
+| `der`, PEM, PKCS#8, PBES2, and `algorithm_oid`: the identifiers that the cryptography or its key formats use, those of the signature algorithms that `signature_registry` supports, and what both sides name, tests included | `x509::oid`: the identifiers of extensions, names, policies and revocation, and those of algorithms that only certificate code names, to check a grammar or to refuse them |
 | a new module `keys`: `AnyPublicKey`, `AnyPrivateKey`, their loading options, SPKI, PSS parameters and restrictions, an error for each of the two | `CertSigner`, `KeyUsage`, identities, certificates, CRLs, OCSP |
 | what a key can do: parse it, sign, verify, whether a signature fits its modulus | what is allowed: `signature_registry`, `SignaturePolicy`, TLS code points |
 | `jose`, on top of `keys`: PS256 | path validation, roots, platform trust, `ident` with `idna` |
@@ -164,14 +164,7 @@ Done, see "Handoff".
 
 ### Slice 3: the last references upward
 
-- **Covers:** identifiers of algorithms, curves and digests move beside `der`, the rest stays in
-  `x509::oid`; the text rule `tls-oid-owner` gets two owner files; `EntropySource` moves to `rng`;
-  links in comments no longer point up.
-- **Adds:** a text rule that shipped code of the lower modules names nothing above. The tests are
-  exempt until slice 6. A file that is a test only through a `mod` line elsewhere does not look like one to the
-  rule, so check what it really covers by breaking it once.
-- **Not:** introduce an `Oid` type (TLS-001), or choose between `getrandom` and our own (SHR-002).
-- **Done when:** the rule is in the gate and has been seen to fail.
+Done, see "Handoff".
 
 ### Slice 4: the AEAD and the padding
 
@@ -222,7 +215,7 @@ One slice, since a test may leave the ordinary run only in the commit in which i
 - **Beware:** inside one crate a probe can pass because `cfg(test)` is on. Exercise it from an
   integration test as well, which links the library without `cfg(test)`. The evidence check of
   `HANDSHAKE.md` only looks for the name of a test in the source, so it stays green if a test no longer runs.
-- **Done when:** the text rule of slice 3 holds for tests too, and the list of tests from
+- **Done when:** the text rules `tls-crypto-names-nothing-above` and `tls-crypto-docs-point-at-nothing-above` hold for tests too (without `test_code`), and the list of tests from
   slice 1 is accounted for by name. The commit before slice 7 is **B**.
 
 ### Slice 7: the move
@@ -403,3 +396,38 @@ on straumr-server. After the last small edits clippy and the tests they touch pa
   and the macro `hash::with_digest!`, which `signature_registry/rsa.rs`, `tls/crypto/sign.rs` and `x509/signer.rs` use.
 - Entries of the hygiene notes and of `bugs.md` that say `x509/pubkey.rs`, `x509/privkey.rs` or `rsa/jose.rs` mean `keys/public.rs` and
   `keys/pss.rs`, `keys/private.rs` and `jose.rs`.
+
+### Slice 3
+
+**Commit:** one, the one that adds this section.
+
+**Contracts:**
+
+- `algorithm_oid` is a module at the root with 32 of the 86 identifiers, values unchanged. It is not called `oid`, since
+  many files above need both tables and would otherwise have to rename one. The other 54 stay in `x509::oid`, which is a file of its own now.
+- What stays above though it names an algorithm: the three prefixes `PKCS1_ARC`, `OIW` and `DIGESTS`, `DSA_WITH_SHA1`,
+  `ECDSA_WITH_SHA1`, and nine under `cfg(test)`. All have users above only. ECDSA over SHA-1 can be computed below. That
+  no certificate may use it is decided above, so its identifier is there. `ID_ED25519` went down as a name, since a test of `keys` uses it.
+- `EntropySource` is in `rng` and unchanged. `ConfigRng`, which reports the failure, stayed.
+
+**Text rules:** `tls-crypto-names-nothing-above` for code and `tls-crypto-docs-point-at-nothing-above` for links and paths in
+comments, both without tests. Every file of `src` counts as lower unless it is excluded. `test_code = "skip"` follows
+`mod` lines, so a file that is a test only through one elsewhere is recognized: `rsa/tests/boxed.rs` and
+`wycheproof/pq.rs` pass with a reference upward. Seen to fail, with code that only Windows would compile: a
+wrapped group under `super` with another name, `super::tls as t`, a comment inside the path with `r#tls`, a name that `lib.rs` hands on, `bench.rs`,
+`rng/host_fill.rs`, code after a test module, a link to a module and to a name of the root, and a link in `#[doc = ..]`.
+Seen to pass: the word in a comment inside a permitted import. `tls-oid-owner` fails in `x509/mod.rs` now, which it exempted before.
+
+**Tests:** none is new, renamed, moved or given another `cfg`. The list is that of slice 2, 1917 in `all`.
+
+**Checks:** a full `brokkr check` passed, 5403 tests, on a tree in which other agents were at work, and `crypto-split-tests.py` lists the same
+1917. `macos-all` is clean. `windows-all` fails in a test of straumr-server that another agent had under way, and
+nowhere else. The documentation of straumr-tls builds without a warning. No bench was run, as no code that computes changed.
+
+**Left for others:**
+
+- Slice 5: these cross the border as `pub(crate)`: `rng::platform_source`, called by `tls/config.rs`. All of `algorithm_oid` is public.
+- Slice 6: drop `test_code` from both rules. Two places name something above: `tls_records_use_the_fused_kernel` in
+  `cipher/gcm/fused_x86.rs`, and `deterministic_pss_issuance_does_not_repeat_the_blinding` in `rsa/tests/boxed.rs`.
+- Slice 7: both rules go, since the compiler does it. If the split stops before that, their weak point is
+  the list of names that `lib.rs` hands on from above: nothing notices one that is missing.

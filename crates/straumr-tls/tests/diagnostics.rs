@@ -6,12 +6,12 @@ use std::sync::{
 };
 use straumr_diagnostics::{Event, TlsRole};
 use straumr_tls::{
-    rng::{OsRng, RngError},
+    rng::{EntropySource, OsRng, RngError},
     rsa::BoxedRsaPrivateKey,
     signature_registry::SignatureScheme,
     tls::{
-        ClientConfig, ClientPolicy, Connection, EntropySource, Error, HandshakeSigner, Identity,
-        KeyLog, LocalSigner, ServerConfig, ServerPolicy, SignOp, SigningKey,
+        ClientConfig, ClientPolicy, Connection, Error, HandshakeSigner, Identity, KeyLog,
+        LocalSigner, ServerConfig, ServerPolicy, SignOp, SigningKey,
     },
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };

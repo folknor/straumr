@@ -13,7 +13,7 @@ use crate::tls::SupportedCipherSuite;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::rng::{CryptoRng, RngCore};
+use crate::rng::{CryptoRng, EntropySource, RngCore};
 
 use super::config::{ClientConfig, ServerConfig, Versions};
 use super::error::{AlertDescription, Error, OfferRefused};
@@ -37,29 +37,29 @@ use engine::SessionEngine;
 use session::Session;
 
 /// Type-erased RNG the public [`Connection`] hands to its engines: the
-/// caller-supplied [`EntropySource`](super::config::EntropySource), wrapped so
+/// caller-supplied [`EntropySource`], wrapped so
 /// it satisfies the `R: RngCore + CryptoRng` bound the per-(version, role) engines are
 /// generic over (the public enum itself cannot be generic).
 ///
 /// The protocol engines receive the selected source through their constructors.
-pub(super) struct ConfigRng(alloc::sync::Arc<dyn super::config::EntropySource>);
+pub(super) struct ConfigRng(alloc::sync::Arc<dyn EntropySource>);
 
 impl ConfigRng {
-    pub(super) fn new(source: &Arc<dyn super::EntropySource>) -> Self {
+    pub(super) fn new(source: &Arc<dyn EntropySource>) -> Self {
         Self(Arc::clone(source))
     }
 }
 
 impl RngCore for ConfigRng {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
-        super::EntropySource::try_fill(self, dest)
+        EntropySource::try_fill(self, dest)
     }
 }
 
 /// For a [`HandshakeSigner`](super::HandshakeSigner), which is given the source itself. The
 /// failure is reported where it was asked for bytes: an error that a signer returns need
 /// not be about this source, and one that copes without it returns none.
-impl super::EntropySource for ConfigRng {
+impl EntropySource for ConfigRng {
     fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
         self.0.try_fill(dest).inspect_err(|_| {
             straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);

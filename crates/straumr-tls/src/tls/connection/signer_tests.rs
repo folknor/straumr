@@ -5,8 +5,8 @@ use crate::ec::BoxedEcdsaPrivateKey;
 use crate::hash::Sha384;
 use crate::tls::pair::drive_pair;
 use crate::tls::{
-    ClientAuth, ClientPolicy, EntropySource, HandshakeSigner, Identity, RootCertStore,
-    ServerPolicy, SignOp, SignProgress, SignerFailure, SigningKey,
+    ClientAuth, ClientPolicy, HandshakeSigner, Identity, RootCertStore, ServerPolicy, SignOp,
+    SignProgress, SignerFailure, SigningKey,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 use alloc::{string::ToString, vec};

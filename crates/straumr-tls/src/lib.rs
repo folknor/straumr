@@ -8,6 +8,7 @@ extern crate alloc;
 // Keep the built-in test attribute unambiguous for source scanners.
 #[cfg_attr(test, macro_use(vec, format, println))]
 extern crate std;
+pub mod algorithm_oid;
 // The benchmark instruments' way in (devtools/bench), compiled only when a
 // bench's rustflags pass the cfg: the CPU mask outside tests and the
 // selected-kernel report. No other build has this module.

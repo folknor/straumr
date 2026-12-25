@@ -842,7 +842,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 csr.signature_algorithm_oid().unwrap(),
-                crate::x509::oid::ID_RSASSA_PSS
+                crate::algorithm_oid::ID_RSASSA_PSS
             );
             assert_eq!(
                 csr.signature_algorithm().unwrap().pss_params(),

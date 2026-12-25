@@ -600,7 +600,7 @@ mod tests {
                 &self,
                 _: straumr_tls::signature_registry::SignatureScheme,
                 _: &[u8],
-                _: &dyn tls::EntropySource,
+                _: &dyn straumr_tls::rng::EntropySource,
             ) -> Result<Box<dyn tls::SignOp>, tls::Error> {
                 Err(tls::Error::InappropriateState)
             }

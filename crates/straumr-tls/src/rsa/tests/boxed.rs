@@ -1,4 +1,5 @@
 use super::*;
+use crate::algorithm_oid::RSA_ENCRYPTION;
 use crate::bignum::SecretExponent;
 use crate::bignum::prime::{TrialDivision, is_prime_boxed};
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
@@ -10,7 +11,6 @@ use crate::rsa::fixtures::{
 use crate::rsa::private_op::{derive_blinder_boxed, fresh_blinding_base, raw_private_crt_blinded};
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 use crate::test_util::rsa_test_key_a;
-use crate::x509::oid::RSA_ENCRYPTION;
 
 fn raw_public(key: &BoxedRsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
     let mut buf = raw_input_be(key.k, &key.n, input)?;

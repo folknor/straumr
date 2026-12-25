@@ -2,10 +2,11 @@
 //! to the entry that verifies it.
 
 use super::{AlgorithmId, SignatureAlgorithm, find_by_id, find_by_oid};
+use crate::algorithm_oid;
 use crate::hash::HashId;
 use crate::keys::{AnyPublicKey, PssRestriction};
 use crate::mldsa::ParameterSet;
-use crate::x509::{Error, SignatureAlgorithmIdentifier, oid};
+use crate::x509::{Error, SignatureAlgorithmIdentifier};
 
 /// Verifies `signature` over `message` by `key`, as `algorithm` says that it was made: the
 /// entry that they [resolve](resolve()) to, with the parameters of `algorithm`
@@ -74,7 +75,7 @@ pub fn resolve(
             None,
         ) => {}
     }
-    if algorithm.oid() == oid::ID_RSASSA_PSS {
+    if algorithm.oid() == algorithm_oid::ID_RSASSA_PSS {
         let params = algorithm.pss_params()?;
         if params.trailer_field != 1 {
             return None;
@@ -100,8 +101,8 @@ pub fn resolve(
     }
     match key {
         AnyPublicKey::RsaPss(_, restriction) => {
-            let shake = algorithm.oid() == oid::ID_RSASSA_PSS_SHAKE128
-                || algorithm.oid() == oid::ID_RSASSA_PSS_SHAKE256;
+            let shake = algorithm.oid() == algorithm_oid::ID_RSASSA_PSS_SHAKE128
+                || algorithm.oid() == algorithm_oid::ID_RSASSA_PSS_SHAKE256;
             if !(shake && *restriction == PssRestriction::Unrestricted) {
                 return None;
             }
@@ -119,6 +120,7 @@ mod tests {
     use super::super::{ALGORITHMS, AlgorithmId as Id, SignatureRefusal, operation};
     use super::super::{SignatureAlgorithm, SignaturePolicy, Use, find_by_id};
     use super::{resolve, verify};
+    use crate::algorithm_oid;
     use crate::ec::{BoxedEcdsaPrivateKey, CurveId, X25519PublicKey};
     use crate::hash::{HashId, Sha256, Sha384, Sha512};
     use crate::keys::{AnyPublicKey, PssParams, PssRestriction};
@@ -195,27 +197,27 @@ mod tests {
         let nobody = [no; 5];
         let rows = [
             (
-                by_oid(oid::SHA1_WITH_RSA),
+                by_oid(algorithm_oid::SHA1_WITH_RSA),
                 [Some(Id::Pkcs1Sha1), NONE, NONE, Some(Id::Pkcs1Sha1)],
                 pkcs1,
             ),
             (
-                by_oid(oid::SHA256_WITH_RSA),
+                by_oid(algorithm_oid::SHA256_WITH_RSA),
                 [Some(Id::Pkcs1Sha256), NONE, NONE, Some(Id::Pkcs1Sha256)],
                 pkcs1,
             ),
             (
-                by_oid(oid::SHA384_WITH_RSA),
+                by_oid(algorithm_oid::SHA384_WITH_RSA),
                 [Some(Id::Pkcs1Sha384), NONE, NONE, Some(Id::Pkcs1Sha384)],
                 pkcs1,
             ),
             (
-                by_oid(oid::SHA512_WITH_RSA),
+                by_oid(algorithm_oid::SHA512_WITH_RSA),
                 [Some(Id::Pkcs1Sha512), NONE, NONE, Some(Id::Pkcs1Sha512)],
                 pkcs1,
             ),
             (
-                by_oid(oid::ECDSA_WITH_SHA256),
+                by_oid(algorithm_oid::ECDSA_WITH_SHA256),
                 [
                     Some(Id::EcdsaSha256AnyCurve),
                     NONE,
@@ -225,7 +227,7 @@ mod tests {
                 ec,
             ),
             (
-                by_oid(oid::ECDSA_WITH_SHA384),
+                by_oid(algorithm_oid::ECDSA_WITH_SHA384),
                 [
                     Some(Id::EcdsaSha384AnyCurve),
                     NONE,
@@ -235,7 +237,7 @@ mod tests {
                 ec,
             ),
             (
-                by_oid(oid::ECDSA_WITH_SHA512),
+                by_oid(algorithm_oid::ECDSA_WITH_SHA512),
                 [
                     Some(Id::EcdsaSha512AnyCurve),
                     NONE,
@@ -245,7 +247,7 @@ mod tests {
                 ec,
             ),
             (
-                by_oid(oid::ID_RSASSA_PSS_SHAKE128),
+                by_oid(algorithm_oid::ID_RSASSA_PSS_SHAKE128),
                 [
                     Some(Id::PssShake128),
                     Some(Id::PssShake128),
@@ -255,7 +257,7 @@ mod tests {
                 shake,
             ),
             (
-                by_oid(oid::ID_RSASSA_PSS_SHAKE256),
+                by_oid(algorithm_oid::ID_RSASSA_PSS_SHAKE256),
                 [
                     Some(Id::PssShake256),
                     Some(Id::PssShake256),
@@ -329,9 +331,9 @@ mod tests {
             // A trailer that is not allowed, the defaults of SHA-1, and identifiers that
             // nothing here verifies.
             (pss_sha256(HashId::Sha256, 32, 2), [NONE; 4], nobody),
-            (by_oid(oid::ID_RSASSA_PSS), [NONE; 4], nobody),
+            (by_oid(algorithm_oid::ID_RSASSA_PSS), [NONE; 4], nobody),
             (by_oid(oid::ECDSA_WITH_SHA1), [NONE; 4], nobody),
-            (by_oid(oid::ID_ED25519), [NONE; 4], nobody),
+            (by_oid(algorithm_oid::ID_ED25519), [NONE; 4], nobody),
             (by_oid(&[1, 2, 3]), [NONE; 4], nobody),
         ];
 
@@ -414,38 +416,53 @@ mod tests {
         for (key, algorithm, by_modern, by_private) in [
             // Another kind of key than the entry is for.
             (&p384, &sha256, OK, ALGORITHM),
-            (&p384, &by_oid(oid::SHA256_WITH_RSA), OK, ALGORITHM),
-            (&p384, &by_oid(oid::SHA1_WITH_RSA), ALGORITHM, ALGORITHM),
             (
                 &p384,
-                &by_oid(oid::ID_RSASSA_PSS_SHAKE128),
+                &by_oid(algorithm_oid::SHA256_WITH_RSA),
+                OK,
+                ALGORITHM,
+            ),
+            (
+                &p384,
+                &by_oid(algorithm_oid::SHA1_WITH_RSA),
+                ALGORITHM,
+                ALGORITHM,
+            ),
+            (
+                &p384,
+                &by_oid(algorithm_oid::ID_RSASSA_PSS_SHAKE128),
                 ALGORITHM,
                 ALGORITHM,
             ),
             (&x25519, &sha256, KEY, ALGORITHM),
-            (&x25519, &by_oid(oid::ECDSA_WITH_SHA256), KEY, KEY),
-            (&rsa, &by_oid(oid::ECDSA_WITH_SHA256), OK, KEY),
+            (&x25519, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), KEY, KEY),
+            (&rsa, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), OK, KEY),
             // No entry at all.
             (
                 &unrestricted,
-                &by_oid(oid::SHA256_WITH_RSA),
+                &by_oid(algorithm_oid::SHA256_WITH_RSA),
                 UNKNOWN,
                 UNKNOWN,
             ),
             (&ml, &sha256, UNKNOWN, UNKNOWN),
             (&rsa, &by_oid(ParameterSet::MlDsa44.oid()), UNKNOWN, UNKNOWN),
             // The hash is permitted with some curve, and this key is on another one.
-            (&p256, &by_oid(oid::ECDSA_WITH_SHA256), OK, KEY),
-            (&p256, &by_oid(oid::ECDSA_WITH_SHA384), OK, KEY),
-            (&p256, &by_oid(oid::ECDSA_WITH_SHA512), OK, KEY),
-            (&p384, &by_oid(oid::ECDSA_WITH_SHA256), OK, OK),
-            (&p384, &by_oid(oid::ECDSA_WITH_SHA384), OK, OK),
-            (&p384, &by_oid(oid::ECDSA_WITH_SHA512), OK, OK),
-            (&p521, &by_oid(oid::ECDSA_WITH_SHA256), OK, KEY),
-            (&p521, &by_oid(oid::ECDSA_WITH_SHA384), OK, KEY),
-            (&p521, &by_oid(oid::ECDSA_WITH_SHA512), OK, KEY),
+            (&p256, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), OK, KEY),
+            (&p256, &by_oid(algorithm_oid::ECDSA_WITH_SHA384), OK, KEY),
+            (&p256, &by_oid(algorithm_oid::ECDSA_WITH_SHA512), OK, KEY),
+            (&p384, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), OK, OK),
+            (&p384, &by_oid(algorithm_oid::ECDSA_WITH_SHA384), OK, OK),
+            (&p384, &by_oid(algorithm_oid::ECDSA_WITH_SHA512), OK, OK),
+            (&p521, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), OK, KEY),
+            (&p521, &by_oid(algorithm_oid::ECDSA_WITH_SHA384), OK, KEY),
+            (&p521, &by_oid(algorithm_oid::ECDSA_WITH_SHA512), OK, KEY),
             (&rsa, &sha256, OK, ALGORITHM),
-            (&rsa, &by_oid(oid::SHA1_WITH_RSA), ALGORITHM, ALGORITHM),
+            (
+                &rsa,
+                &by_oid(algorithm_oid::SHA1_WITH_RSA),
+                ALGORITHM,
+                ALGORITHM,
+            ),
             // Room for the salt is looked for with what the key demands. That of the
             // signature is for the verification.
             (&rsa, &long, OK, ALGORITHM),
@@ -489,9 +506,9 @@ mod tests {
     fn ec_spki_roundtrip_and_verify() {
         // Each supported curve round-trips through SPKI and verifies a signature.
         for (curve, sig_alg) in [
-            (CurveId::P256, oid::ECDSA_WITH_SHA256),
-            (CurveId::P384, oid::ECDSA_WITH_SHA384),
-            (CurveId::P521, oid::ECDSA_WITH_SHA512),
+            (CurveId::P256, algorithm_oid::ECDSA_WITH_SHA256),
+            (CurveId::P384, algorithm_oid::ECDSA_WITH_SHA384),
+            (CurveId::P521, algorithm_oid::ECDSA_WITH_SHA512),
         ] {
             let mut rng = HmacDrbg::<Sha256>::fixed(b"spki-ec", b"n", &[]);
             let sk = BoxedEcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
@@ -546,7 +563,7 @@ mod tests {
             salt_len: 20,
             trailer_field: 1,
         });
-        let bare = Algorithm::from_oid(oid::ID_RSASSA_PSS);
+        let bare = Algorithm::from_oid(algorithm_oid::ID_RSASSA_PSS);
 
         let unrestricted = AnyPublicKey::RsaPss(key.clone(), PssRestriction::Unrestricted);
         let r256 = AnyPublicKey::RsaPss(key.clone(), PssRestriction::for_hash(HashId::Sha256));
@@ -580,9 +597,9 @@ mod tests {
         }
         for k in [&unrestricted, &r256, &r384] {
             for pkcs1_oid in [
-                oid::SHA256_WITH_RSA,
-                oid::SHA384_WITH_RSA,
-                oid::SHA1_WITH_RSA,
+                algorithm_oid::SHA256_WITH_RSA,
+                algorithm_oid::SHA384_WITH_RSA,
+                algorithm_oid::SHA1_WITH_RSA,
             ] {
                 let alg = Algorithm::from_oid(pkcs1_oid);
                 assert!(resolve(k, &alg).is_none());
@@ -671,7 +688,7 @@ mod tests {
         assert!(resolve(&r256, &odd_alg).is_none());
         assert!(verify(&r256, &odd_alg, b"hi", &pss256_mgf384).is_err());
         // The unrestricted `rsaEncryption` form of the same key is not bound.
-        let pkcs1_alg = Algorithm::from_oid(oid::SHA256_WITH_RSA);
+        let pkcs1_alg = Algorithm::from_oid(algorithm_oid::SHA256_WITH_RSA);
         verify(&plain, &pkcs1_alg, b"hi", &pkcs1).unwrap();
         verify(&plain, &alg256, b"hi", &pss256).unwrap();
         verify(&plain, &alg384, b"hi", &pss384).unwrap();

@@ -188,8 +188,7 @@ impl Zeroize for Box<str> {
     }
 }
 
-// Here and not with the key exchange in `tls::crypto`, because `ec::x25519` and
-// `mlkem` return it. They know nothing of TLS, and the key exchange builds on them.
+// Here because both `ec::x25519` and `mlkem` return it.
 /// A key agreement result. Its bytes are wiped on drop, including
 /// when another contribution to a hybrid exchange fails.
 #[derive(Debug)]

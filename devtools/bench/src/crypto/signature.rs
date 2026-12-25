@@ -23,11 +23,11 @@ use straumr_tls::ec::{
 use straumr_tls::hash::Sha256;
 use straumr_tls::keys::AnyPublicKey;
 use straumr_tls::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
-use straumr_tls::rng::{HmacDrbg, OsRng, RngError};
+use straumr_tls::rng::{EntropySource, HmacDrbg, OsRng, RngError};
 use straumr_tls::rsa::BoxedRsaPrivateKey;
 use straumr_tls::signature_registry::{Use, find_by_tls_scheme};
 use straumr_tls::tls::{
-    EntropySource, HandshakeSigner as _, LocalSigner, ProtocolVersion, SignProgress, SigningKey,
+    HandshakeSigner as _, LocalSigner, ProtocolVersion, SignProgress, SigningKey,
 };
 
 /// Draws of randomness that `sign` cycles through.

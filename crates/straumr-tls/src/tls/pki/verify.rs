@@ -281,6 +281,7 @@ impl CertificatePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algorithm_oid;
     use crate::test_util::{from_hex_vec, rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::test_support::*;
     use crate::tls::pki::verify_hostname;
@@ -953,7 +954,8 @@ mod tests {
             oid::BRAINPOOL_P384R1,
             oid::BRAINPOOL_P512R1,
         ] {
-            let alg = encode_sequence(&[oid_tlv(oid::EC_PUBLIC_KEY), oid_tlv(curve)].concat());
+            let alg =
+                encode_sequence(&[oid_tlv(algorithm_oid::EC_PUBLIC_KEY), oid_tlv(curve)].concat());
             let spki = encode_sequence(&[alg, encode_bit_string(&[4; 65])].concat());
             // Reject the algorithm identifier before attempting point decoding.
             for usage in [Use::Handshake, Use::Chain] {
@@ -1000,7 +1002,7 @@ mod tests {
         )
         .unwrap();
         let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
-        let algid = algorithm_identifier(oid::SHA1_WITH_RSA, true);
+        let algid = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
         let exts = crate::x509::cert::legacy_extensions(true, &[]);
         let tbs = build_tbs_raw(
             1,
@@ -1076,8 +1078,8 @@ mod tests {
         let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
         // Inner = SHA-256, outer = SHA-1 - historically common in attempted
         // algorithm-substitution attacks.
-        let inner = algorithm_identifier(oid::SHA256_WITH_RSA, true);
-        let outer = algorithm_identifier(oid::SHA1_WITH_RSA, true);
+        let inner = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+        let outer = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
         let exts = crate::x509::cert::legacy_extensions(true, &[]);
         let tbs = build_tbs_raw(
             1,
@@ -2346,7 +2348,7 @@ mod tests {
         ));
         assert_eq!(
             root.signature_algorithm_oid().unwrap().as_slice(),
-            oid::ID_RSASSA_PSS
+            algorithm_oid::ID_RSASSA_PSS
         );
         let int = Certificate::issue_general(
             &ca_signer,

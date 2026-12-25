@@ -29,10 +29,9 @@ pub use emsa::{Mgf1Scheme, PssHasher, PssShake, ShakeScheme};
 /// applies: one value, passed to the `*_with_policy` form of each parser,
 /// instead of a separate entry point per floor.
 ///
-/// These are sanity bounds on the key itself, not a signature policy: what
-/// a TLS peer's or a certificate's key must reach is
-/// [`SignaturePolicy`](crate::signature_registry::SignaturePolicy)'s job,
-/// and its default floor (2048 bits) is above [`RsaPolicy::DEFAULT`]'s.
+/// These are sanity bounds on the key itself, not a signature policy: whoever
+/// decides which signatures to trust sets a floor of their own, which can well
+/// be above that of [`RsaPolicy::DEFAULT`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RsaPolicy {
     /// Smallest modulus accepted, in bits.

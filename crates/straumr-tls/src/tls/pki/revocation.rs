@@ -1229,6 +1229,7 @@ mod ocsp_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algorithm_oid;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::search::{ChainPurpose, Verifier};
     use crate::tls::pki::test_support::*;
@@ -2085,7 +2086,7 @@ mod tests {
         // sha1WithRSAEncryption; the signature is computed under SHA-1
         // so it would verify under the issuer key - except `policy()`
         // refuses SHA-1, so the CRL is silently dropped.
-        let algid_sha1 = algorithm_identifier(oid::SHA1_WITH_RSA, true);
+        let algid_sha1 = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
         // Revoked-certificates SEQUENCE: one entry { serial=99, revoked_at }.
         let serial = crate::der::encode_integer(&[99]);
         let revoked_at = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap();

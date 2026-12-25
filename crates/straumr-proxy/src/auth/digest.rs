@@ -10,7 +10,7 @@ use std::sync::{
 };
 use straumr_tls::{
     hash::{Digest, Sha256, legacy::Md5},
-    tls::EntropySource,
+    rng::EntropySource,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

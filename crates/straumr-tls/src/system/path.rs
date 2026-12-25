@@ -168,6 +168,7 @@ const VERSION: u8 = 0xa0;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algorithm_oid;
     use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity, oid};
 
@@ -218,7 +219,7 @@ mod tests {
 
         let named = |kind: &[u64]| crate::der::algorithm_identifier(kind, false);
         let spki = Parts::of(&certs[0]).unwrap().spki;
-        let good = named(oid::ECDSA_WITH_SHA256);
+        let good = named(algorithm_oid::ECDSA_WITH_SHA256);
         for versioned in [false, true] {
             let old = bare(versioned, &good, &good, spki);
             assert_eq!(judged(&old, &old), None);
@@ -228,10 +229,10 @@ mod tests {
         let child = bare(true, &sha1, &sha1, spki);
         let refused = Some(CertificateReason::DisallowedAlgorithm);
         assert_eq!(judged(&child, &certs[1]), refused);
-        let ed25519 = named(oid::ID_ED25519);
+        let ed25519 = named(algorithm_oid::ID_ED25519);
         for (inner, outer) in [
             (&ed25519, &ed25519),
-            (&good, &named(oid::ECDSA_WITH_SHA384)),
+            (&good, &named(algorithm_oid::ECDSA_WITH_SHA384)),
         ] {
             let child = bare(true, inner, outer, spki);
             assert_eq!(judged(&child, &certs[0]), unknown);
@@ -251,7 +252,10 @@ mod tests {
         let key = crate::test_util::rsa_test_key_a().public_key();
         let plain = AnyPublicKey::Rsa(key.clone());
         let pss = AnyPublicKey::RsaPss(key, PssRestriction::Unrestricted);
-        for shake in [oid::ID_RSASSA_PSS_SHAKE128, oid::ID_RSASSA_PSS_SHAKE256] {
+        for shake in [
+            algorithm_oid::ID_RSASSA_PSS_SHAKE128,
+            algorithm_oid::ID_RSASSA_PSS_SHAKE256,
+        ] {
             let algorithm = SignatureAlgorithmIdentifier::from_oid(shake);
             assert_eq!(policy.check_chain_signature(&pss, &algorithm), Ok(()));
             assert_eq!(
@@ -273,16 +277,16 @@ mod tests {
         let mut fields = Reader::new(&spki).read_sequence().unwrap();
         fields.read_element().unwrap();
         let point = fields.read_element().unwrap();
-        let signature = crate::der::algorithm_identifier(oid::ECDSA_WITH_SHA256, false);
+        let signature = crate::der::algorithm_identifier(algorithm_oid::ECDSA_WITH_SHA256, false);
         let has_key = |algorithm: &[u8]| {
             let spki = encode_sequence(&[algorithm, point].concat());
             let cert = bare(true, &signature, &signature, &spki);
             Parts::of(&cert).unwrap().key(&policy).is_some()
         };
         let curve = |parameters: &[u8]| {
-            encode_sequence(&[&oid_tlv(oid::EC_PUBLIC_KEY)[..], parameters].concat())
+            encode_sequence(&[&oid_tlv(algorithm_oid::EC_PUBLIC_KEY)[..], parameters].concat())
         };
-        assert!(has_key(&curve(&oid_tlv(oid::SECP384R1))));
+        assert!(has_key(&curve(&oid_tlv(algorithm_oid::SECP384R1))));
         for other in [
             oid::SECP256K1,
             oid::SM2_P256V1,
@@ -294,7 +298,11 @@ mod tests {
         }
         // Explicit parameters can spell out any curve.
         assert!(!has_key(&curve(&encode_sequence(&[2, 1, 1]))));
-        for kind in [oid::ID_ED25519, oid::ID_ED448, oid::ID_ML_DSA_65] {
+        for kind in [
+            algorithm_oid::ID_ED25519,
+            oid::ID_ED448,
+            algorithm_oid::ID_ML_DSA_65,
+        ] {
             assert!(!has_key(&encode_sequence(&oid_tlv(kind))), "{kind:?}");
         }
         assert!(Parts::of(&[0x30, 0]).is_none());

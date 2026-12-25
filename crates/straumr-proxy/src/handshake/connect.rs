@@ -7,7 +7,7 @@ use crate::{
 };
 use std::sync::Arc;
 use straumr_http_core::{ClientConn, ClientEvent, PeerError, Request};
-use straumr_tls::tls::EntropySource;
+use straumr_tls::rng::EntropySource;
 
 pub(super) struct Connect {
     proxy: Proxy,

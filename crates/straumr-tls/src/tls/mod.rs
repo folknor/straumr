@@ -34,8 +34,8 @@ pub use crate::ident::{DnsName, ReferenceName};
 pub(crate) use config::Versions;
 pub use config::{
     CertificateVerification, CertificateVerifier, ClientAuth, ClientConfig, ClientConfigBuilder,
-    Clock, ConfigError, EntropySource, PeerCertificates, RecordSizeLimit, ServerConfig,
-    ServerConfigBuilder, SystemClock,
+    Clock, ConfigError, PeerCertificates, RecordSizeLimit, ServerConfig, ServerConfigBuilder,
+    SystemClock,
 };
 pub use connection::{Connection, HandshakeInfo, SignatureRequest, Step};
 pub use crypto::SupportedCipherSuite;

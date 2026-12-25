@@ -1,10 +1,11 @@
 //! A signing key for issuing certificates and certification requests - RSA
 //! (PKCS#1 v1.5 or PSS), ECDSA or pure ML-DSA.
 
+use crate::algorithm_oid;
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use alloc::vec::Vec;
 
-use super::{Error, oid};
+use super::Error;
 use crate::der::algorithm_identifier;
 use crate::der::{encode_sequence, oid_tlv};
 use crate::ec::BoxedEcdsaPrivateKey;
@@ -99,15 +100,15 @@ impl SignatureAlgId {
     /// The `signatureAlgorithm` OID arcs for this algorithm.
     pub(crate) fn sig_alg_oid(self) -> &'static [u64] {
         match self {
-            SignatureAlgId::RsaPkcs1Sha256 => oid::SHA256_WITH_RSA,
-            SignatureAlgId::RsaPkcs1Sha384 => oid::SHA384_WITH_RSA,
-            SignatureAlgId::RsaPkcs1Sha512 => oid::SHA512_WITH_RSA,
+            SignatureAlgId::RsaPkcs1Sha256 => algorithm_oid::SHA256_WITH_RSA,
+            SignatureAlgId::RsaPkcs1Sha384 => algorithm_oid::SHA384_WITH_RSA,
+            SignatureAlgId::RsaPkcs1Sha512 => algorithm_oid::SHA512_WITH_RSA,
             SignatureAlgId::RsaPssSha256
             | SignatureAlgId::RsaPssSha384
-            | SignatureAlgId::RsaPssSha512 => oid::ID_RSASSA_PSS,
-            SignatureAlgId::EcdsaSha256 => oid::ECDSA_WITH_SHA256,
-            SignatureAlgId::EcdsaSha384 => oid::ECDSA_WITH_SHA384,
-            SignatureAlgId::EcdsaSha512 => oid::ECDSA_WITH_SHA512,
+            | SignatureAlgId::RsaPssSha512 => algorithm_oid::ID_RSASSA_PSS,
+            SignatureAlgId::EcdsaSha256 => algorithm_oid::ECDSA_WITH_SHA256,
+            SignatureAlgId::EcdsaSha384 => algorithm_oid::ECDSA_WITH_SHA384,
+            SignatureAlgId::EcdsaSha512 => algorithm_oid::ECDSA_WITH_SHA512,
             Self::MlDsa(set) => set.oid(),
         }
     }
@@ -143,7 +144,7 @@ impl SignatureAlgId {
 
 fn rsassa_pss_algid(hash: HashId) -> Vec<u8> {
     let params = PssParams::for_hash(hash).encode();
-    encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params].concat())
+    encode_sequence(&[oid_tlv(algorithm_oid::ID_RSASSA_PSS), params].concat())
 }
 
 /// Signs `tbs` with RSASSA-PSS over `D` and a deterministic salt as long as
@@ -240,9 +241,9 @@ mod tests {
     #[test]
     fn ecdsa_signing_and_identifier_agree_on_every_curve() {
         for (curve, oid) in [
-            (CurveId::P256, oid::ECDSA_WITH_SHA256),
-            (CurveId::P384, oid::ECDSA_WITH_SHA384),
-            (CurveId::P521, oid::ECDSA_WITH_SHA512),
+            (CurveId::P256, algorithm_oid::ECDSA_WITH_SHA256),
+            (CurveId::P384, algorithm_oid::ECDSA_WITH_SHA384),
+            (CurveId::P521, algorithm_oid::ECDSA_WITH_SHA512),
         ] {
             let key = BoxedEcdsaPrivateKey::from_bytes(curve, &[1]).unwrap();
             let signer = CertSigner::Ecdsa(&key);
