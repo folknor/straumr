@@ -224,7 +224,7 @@ fn http2_is_negotiated_with_the_origin() {
     let connector =
         ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(policy);
     let c = BlockingClient::new(Config {
-        protocol: straumr_http::Protocol::Http2,
+        protocol: straumr_http::ProtocolPolicy::NegotiateHttp2OverTls,
         connector: Arc::new(HttpConnector::new(connector)),
         ..Config::default()
     });
@@ -576,7 +576,7 @@ mod clocks {
     /// of the first is only its own, and the second goes on to dial.
     #[test]
     fn only_the_connectors_own_limit_ends_the_wait_of_others() {
-        use straumr_http::{ErrorKind, Protocol};
+        use straumr_http::{ErrorKind, ProtocolPolicy};
         let second = Duration::from_secs(1);
         for (own, client, dials) in [(second, second * 60, 1), (second * 60, second, 2)] {
             let held = Arc::new(Mutex::new(Vec::new()));
@@ -599,7 +599,7 @@ mod clocks {
             let c = BlockingClient::new(Config {
                 clock: Some(clock.handle()),
                 connector: Arc::new(HttpConnector::new(routes.with_timeout(own))),
-                protocol: Protocol::Http2,
+                protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
                 connect_timeout: client,
                 ..Config::default()
             });
@@ -838,6 +838,55 @@ fn forward_absolute_form_and_redirect_isolation() {
     assert!(contains(&log, "connection: close\r\n"));
     assert!(contains(&seen, "GET /target "));
     assert!(!contains(&seen, "authorization"));
+}
+
+/// Forwarding is for HTTP/1.1, which plain `http` stays unless HTTP/2 is known to be
+/// spoken there.
+#[test]
+fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
+    use std::io::Write;
+    use straumr_http::{Protocol, ProtocolPolicy};
+    let forwarded = &["GET http://o.test/a HTTP/1.1"][..];
+    // In the tunnel, HTTP/2 begins with what looks like a head.
+    let tunnelled = &["CONNECT o.test:80 HTTP/1.1", "PRI * HTTP/2.0"][..];
+    for (policy, expected) in [
+        (ProtocolPolicy::Http1, forwarded),
+        (ProtocolPolicy::NegotiateHttp2OverTls, forwarded),
+        (ProtocolPolicy::Http2PriorKnowledgeOnHttp, tunnelled),
+    ] {
+        let log = Log::default();
+        let heads = Arc::clone(&log);
+        let addr = serve(move |mut s| {
+            let first = head(&mut s);
+            let tunnel = first.starts_with(b"CONNECT ");
+            heads.lock().unwrap().push(first);
+            if tunnel {
+                s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                // And no more, so the request fails.
+                heads.lock().unwrap().push(head(&mut s));
+            } else {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let routes = ProxyConnector::new(explicit(&format!("http://{addr}")));
+        let c = BlockingClient::new(Config {
+            protocol: policy,
+            connector: Arc::new(HttpConnector::new(routes).forward_http()),
+            ..Config::default()
+        });
+        let response = c.send(Request::get("http://o.test/a").unwrap());
+        if policy == ProtocolPolicy::Http2PriorKnowledgeOnHttp {
+            assert!(response.is_err());
+        } else {
+            assert_eq!(response.unwrap().protocol, Protocol::Http1);
+        }
+        let heads = log.lock().unwrap();
+        let lines = heads
+            .iter()
+            .map(|head| std::str::from_utf8(head).unwrap().lines().next().unwrap());
+        assert!(lines.eq(expected.iter().copied()), "{policy:?} {heads:?}");
+    }
 }
 
 #[test]
@@ -1272,19 +1321,27 @@ fn one_connection_serves_every_path_without_a_script() {
 #[test]
 #[ignore = "requires public Internet and trusted roots"]
 fn public_https_through_local_tunnels() {
-    use straumr_http::Protocol;
+    use straumr_http::{Protocol, ProtocolPolicy};
     let (addr, log) = proxy(Rules::default());
     for scheme in ["http", "socks5h"] {
-        for (url, protocol) in [
-            ("https://example.com/", Protocol::Http1),
-            ("https://www.cloudflare.com/", Protocol::Http2),
+        for (url, policy, protocol) in [
+            (
+                "https://example.com/",
+                ProtocolPolicy::Http1,
+                Protocol::Http1,
+            ),
+            (
+                "https://www.cloudflare.com/",
+                ProtocolPolicy::NegotiateHttp2OverTls,
+                Protocol::Http2,
+            ),
         ] {
             let connector =
                 HttpConnector::new(ProxyConnector::new(explicit(&format!("{scheme}://{addr}"))))
                     .forward_http();
             let c = BlockingClient::new(Config {
                 connector: Arc::new(connector),
-                protocol,
+                protocol: policy,
                 ..Config::default()
             });
             let r = c.send(Request::get(url).unwrap()).unwrap();

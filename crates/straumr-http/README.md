@@ -4,8 +4,9 @@ Pure-Rust pooled HTTP/1.1 and HTTP/2 client built on `straumr-http-core` and
 `straumr-tls`, with blocking and optional Tokio drivers.
 
 The default client speaks HTTP/1.1 over plain TCP or authenticated TLS. Set
-`Config::protocol` to `Protocol::Http2` to negotiate HTTP/2 via ALPN (with
-HTTP/1.1 fallback) over TLS, or to use HTTP/2 prior knowledge over plain TCP.
+`Config::protocol` to `ProtocolPolicy::NegotiateHttp2OverTls` to offer HTTP/2 to
+`https` servers via ALPN, with HTTP/1.1 fallback. It speaks
+HTTP/1.1 to `http` servers, so one client can talk to both.
 Neither driver consults proxy settings (pair with `straumr-proxy` for that) or
 retries requests automatically.
 
@@ -32,12 +33,12 @@ with IO and time drivers enabled):
 ```rust,no_run
 # #[cfg(feature = "tokio")]
 async fn fetch() -> straumr_http::Result<()> {
-    use straumr_http::{Client, Config, Method, Protocol, Request};
+    use straumr_http::{Client, Config, Method, ProtocolPolicy, Request};
     let client = Client::tokio(Config {
-        protocol: Protocol::Http2,
+        protocol: ProtocolPolicy::NegotiateHttp2OverTls,
         ..Config::default()
     });
-    let request = Request::new(Method::POST, "http://localhost/events")?
+    let request = Request::new(Method::POST, "https://example.com/events")?
         .json(&["one", "two"])?;
     let mut response = client.send(request).await?;
     while let Some(chunk) = response.chunk().await? {
@@ -95,6 +96,11 @@ on invalid settings.
 
 ## Streaming, pooling, and policy
 
+- **HTTP versions**: `ProtocolPolicy::Http2PriorKnowledgeOnHttp` negotiates over TLS
+  as well, and speaks HTTP/2 without asking to every `http` server the client gets
+  to, by a redirect too. Use it only if every one of them accepts that on its
+  `http` port.
+  `Response::protocol` is what was spoken.
 - **Pooling**: Clone a client to share its connection pool. Set
   `Config::idle_pool` to `None` to disable connection reuse. A Tokio connection
   is reused only from the runtime that opened it. Requests that wait for a place
@@ -131,6 +137,8 @@ on invalid settings.
 - **Custom connectors**: Implement `Connector` to supply a custom `Transport`.
   The client ends it at the connect timeout. One that wraps another passes the
   target on, and with it the options and the deadline.
+  `Target::preferred_protocol` is what to ask for: over TLS the head of the ALPN
+  offer, and on `http` what to speak.
   Its `route` is a `TransportRoute`: `Origin` with the negotiated `Protocol` for a
   stream that reaches the origin, or `Forward` with a `ForwardProxy` (and its
   `ForwardExchange`) for a proxy that takes requests in absolute form.

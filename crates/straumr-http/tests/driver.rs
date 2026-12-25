@@ -186,11 +186,18 @@ impl Clock for Recorder {
         self.clock.sleep_until(self.clock.now() + ahead)
     }
 }
+/// What makes a client speak this to the `http` servers here.
+fn spoken(protocol: Protocol) -> ProtocolPolicy {
+    match protocol {
+        Protocol::Http1 => ProtocolPolicy::Http1,
+        Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+    }
+}
 /// Every timeout off, or as long as a finite one can be.
 fn patient(protocol: Protocol, timeout: Duration, clock: &Arc<Recorder>) -> Config {
     let mut cfg = Config {
         clock: Some(Arc::<Recorder>::clone(clock)),
-        protocol,
+        protocol: spoken(protocol),
         connect_timeout: timeout,
         head_timeout: timeout,
         idle_timeout: timeout,
@@ -475,10 +482,19 @@ impl Clock for Manual {
 /// waits, for the dial or for whoever has it.
 #[test]
 fn driver_callers_share_a_dial_and_its_timeout() {
+    // Wherever the dial can bring HTTP/2.
+    for (protocol, url) in [
+        (ProtocolPolicy::Http2PriorKnowledgeOnHttp, "http://dummy/"),
+        (ProtocolPolicy::NegotiateHttp2OverTls, "https://dummy/"),
+    ] {
+        callers_share_a_dial(protocol, url);
+    }
+}
+fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let clock = Manual::new();
     let c = BlockingClient::new(Config {
-        protocol: Protocol::Http2,
+        protocol,
         connector: Arc::<Never>::clone(&never),
         connect_timeout: T,
         clock: Some(Arc::<Manual>::clone(&clock)),
@@ -488,7 +504,7 @@ fn driver_callers_share_a_dial_and_its_timeout() {
     thread::scope(|s| {
         let callers = [(); 4].map(|()| {
             s.spawn(|| {
-                let sent = c.send(Request::get("http://dummy/").unwrap());
+                let sent = c.send(Request::get(url).unwrap());
                 let error = sent.err().unwrap();
                 assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
                 error.connect_stage().unwrap()
@@ -554,7 +570,7 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
         });
         let clock = Manual::new();
         let c = BlockingClient::new(Config {
-            protocol: Protocol::Http2,
+            protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             connector: Arc::<Slow>::clone(&slow),
             connect_timeout: T,
             clock: Some(Arc::<Manual>::clone(&clock)),
@@ -623,7 +639,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
         fail,
     });
     let c = BlockingClient::new(Config {
-        protocol: Protocol::Http2,
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         connector: Arc::<Refused>::clone(&route),
         connect_timeout: Duration::MAX,
         clock: Some(Arc::<Manual>::clone(&clock)),
@@ -673,7 +689,7 @@ fn driver_a_total_timeout_says_what_it_ended() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let clock = Manual::new();
     let c = BlockingClient::new(Config {
-        protocol: Protocol::Http2,
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         connector: Arc::<Never>::clone(&never),
         connect_timeout: Duration::MAX,
         clock: Some(Arc::<Manual>::clone(&clock)),
@@ -1228,7 +1244,7 @@ fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
         until_closed(s);
     });
     let result = BlockingClient::new(Config {
-        protocol: Protocol::Http2,
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         ..setup()
     })
     .send(Request::get(&url).unwrap())
@@ -1386,7 +1402,7 @@ fn driver_h2_a_server_is_told_why_the_connection_ends() {
         until_closed(s);
     });
     let client = BlockingClient::new(Config {
-        protocol: Protocol::Http2,
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         ..setup()
     });
     let error = client.send(Request::get(&url).unwrap()).err().unwrap();
@@ -1411,7 +1427,7 @@ fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
             until_closed(s);
         });
         let client = BlockingClient::new(Config {
-            protocol: Protocol::Http2,
+            protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             redirects: Redirect::SameOrigin(std::num::NonZeroUsize::new(1).unwrap()),
             ..setup()
         });
@@ -1448,7 +1464,7 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
         });
         let client = BlockingClient::new(Config {
             clock: Some(Arc::<Manual>::clone(&clock)),
-            protocol: Protocol::Http2,
+            protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             total_timeout: T * 2,
             ..setup()
         });
@@ -1492,7 +1508,7 @@ fn driver_h2_ping_timeout() {
         hold(s);
     });
     let c = BlockingClient::new(Config {
-        protocol: Protocol::Http2,
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         clock: Some(clock),
         ping_timeout: T,
         ping_interval: straumr_http::NonZeroDuration::new(T),
@@ -1518,7 +1534,7 @@ fn driver_h2_expect_rejected_and_cancel() {
         }
     });
     let c = BlockingClient::new(Config {
-        protocol: Protocol::Http2,
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         ..setup()
     });
     let mut r = Request::new(Method::PUT, &url)
@@ -1657,7 +1673,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
         drop(io::copy(s, &mut io::sink()));
     });
     let mut cfg = Config {
-        protocol: Protocol::Http2,
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         max_connections_per_host: 1,
         redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
         total_timeout: Duration::from_secs(60),
@@ -2296,7 +2312,7 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
         .block_on(async {
             let gate = Arc::new(Gate::default());
             let c = Client::tokio(Config {
-                protocol: Protocol::Http2,
+                protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
                 connector: Arc::new(Shared(Arc::clone(&gate))),
                 redirects: Redirect::Follow(std::num::NonZeroUsize::MIN),
                 ..setup()
@@ -2704,7 +2720,7 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let c = Client::tokio(Config {
         connector: std::sync::Arc::<Never>::clone(&never),
-        protocol: Protocol::Http2,
+        protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         max_connections_per_host: 1,
         ..setup()
     });
@@ -2756,7 +2772,7 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
             .body(Body::bytes(b"not sent"));
         request.expect_continue = true;
         let response = BlockingClient::new(Config {
-            protocol,
+            protocol: spoken(protocol),
             // However slow the peer is, the upload does not start without it.
             continue_timeout: Duration::MAX,
             ..setup()
@@ -3257,7 +3273,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
         for (name, set, refused, accepted) in &cases {
             let with = |n| {
                 let mut cfg = Config {
-                    protocol,
+                    protocol: spoken(protocol),
                     ..setup()
                 };
                 set(&mut cfg, n);
@@ -3396,7 +3412,7 @@ fn driver_smallest_response_heads_fit() {
             drop(io::copy(s, &mut io::sink()));
         });
         let mut cfg = Config {
-            protocol: Protocol::Http2,
+            protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             ..setup()
         };
         cfg.limits.h2_response_header_list_size = 42;
@@ -3624,7 +3640,7 @@ fn driver_h2_a_reset_keeps_the_code_of_the_goaway() {
             assert_eq!(s.peek(&mut [0]).unwrap(), 1);
         });
         let error = BlockingClient::new(Config {
-            protocol: Protocol::Http2,
+            protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             ..setup()
         })
         .send(Request::get(&url).unwrap())

@@ -63,8 +63,8 @@ compiled in. No TLS connection succeeds with it, one to an `https` proxy include
 
 `HttpConnector` defaults to `CONNECT` even for plain HTTP. Call
 `HttpConnector::new(proxies).forward_http()` for proxies that require
-absolute-form plain HTTP/1.1 requests (HTTPS origins, HTTP/2, address
-overrides, custom `CONNECT` headers, and connection-bound authentication still
+absolute-form plain HTTP/1.1 requests (HTTPS origins, HTTP/2 with prior
+knowledge, address overrides, custom `CONNECT` headers, and connection-bound authentication still
 use tunnels). Call `refusals_as_responses()` to receive forwarded `407` replies
 as HTTP responses instead of errors.
 

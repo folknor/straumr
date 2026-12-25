@@ -47,7 +47,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use straumr_http::{
     BlockingClient, BlockingResponse, Client, Config, Connect, Connector, Direct, Duplex, Protocol,
-    Request, Response, StatusCode, Target, TlsPolicy, Url,
+    ProtocolPolicy, Request, Response, StatusCode, Target, TlsPolicy, Url,
 };
 use straumr_tls::keys::{AnyPrivateKey, Pkcs8ReadOptions};
 use straumr_tls::tls::{self, RootCertStore, SigningKey};
@@ -330,6 +330,14 @@ impl Wire {
             h2: args.choice("protocol", &["h1", "h2"])? == "h2",
             tls: args.choice("tls", &["no", "yes"])? == "yes",
         })
+    }
+
+    fn policy(self) -> ProtocolPolicy {
+        match (self.h2, self.tls) {
+            (false, _) => ProtocolPolicy::Http1,
+            (true, true) => ProtocolPolicy::NegotiateHttp2OverTls,
+            (true, false) => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+        }
     }
 
     fn protocol(self) -> Protocol {
@@ -692,7 +700,7 @@ impl Bench {
             TlsPolicy::default()
         };
         let mut config = Config {
-            protocol: self.wire.protocol(),
+            protocol: self.wire.policy(),
             connector: Arc::new(Dialer {
                 direct: Direct(policy),
                 dials: Arc::clone(&self.dials),

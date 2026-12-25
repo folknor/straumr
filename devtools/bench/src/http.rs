@@ -36,7 +36,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use straumr_http::{
-    BlockingResponse, Config, Connect, Connector, Protocol, StatusCode, Target, Tcp,
+    BlockingResponse, Config, Connect, Connector, Protocol, ProtocolPolicy, StatusCode, Target, Tcp,
 };
 
 /// This family's subcommands.
@@ -82,6 +82,13 @@ impl Wire {
         match self {
             Self::H1 => "h1",
             Self::H2 => "h2",
+        }
+    }
+
+    fn policy(self) -> ProtocolPolicy {
+        match self {
+            Self::H1 => ProtocolPolicy::Http1,
+            Self::H2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         }
     }
 
@@ -176,7 +183,7 @@ impl Connector for Dialer {
 /// keepalive ping, which would add frames and wakes of its own.
 fn config(wire: Wire, dialed: &Arc<AtomicU64>) -> Config {
     Config {
-        protocol: wire.protocol(),
+        protocol: wire.policy(),
         connector: Arc::new(Dialer {
             dialed: Arc::clone(dialed),
         }),

@@ -244,7 +244,12 @@ impl straumr_ws::Connector for Local {
             reply: io::Cursor::new(Vec::new()),
             stream: self.stream.clone(),
         };
-        Box::pin(async move { Ok(straumr_http::Transport::origin(peer, target.protocol)) })
+        Box::pin(async move {
+            Ok(straumr_http::Transport::origin(
+                peer,
+                target.preferred_protocol,
+            ))
+        })
     }
 }
 

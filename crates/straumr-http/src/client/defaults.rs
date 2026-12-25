@@ -87,8 +87,9 @@ fn actual() -> Vec<Row> {
     assert!(clock.is_none() && resolver.is_none() && user_agent.is_none());
     assert!(addresses.is_empty());
     let protocol = match protocol {
-        Protocol::Http1 => "HTTP/1.1",
-        Protocol::Http2 => "HTTP/2",
+        ProtocolPolicy::Http1 => "HTTP/1.1",
+        ProtocolPolicy::NegotiateHttp2OverTls => "HTTP/2 by ALPN",
+        ProtocolPolicy::Http2PriorKnowledgeOnHttp => "HTTP/2 by ALPN or prior knowledge",
     };
     let redirects = match redirects {
         Redirect::Manual => "manual",

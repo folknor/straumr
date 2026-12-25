@@ -108,7 +108,7 @@ fn an_answer_cut_off_is_truncated_with_and_without_tls() {
 #[test]
 fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
-        for protocol in [Protocol::Http1, Protocol::Http2] {
+        for protocol in [ProtocolPolicy::Http1, ProtocolPolicy::NegotiateHttp2OverTls] {
             // Over TLS 1.2 a server of ours takes HTTP/1.1 from the offer for HTTP/2.
             let ((server, trusted), (client, _), (_, other)) = (identity(), identity(), identity());
             let ours = ClientConfig::builder(ClientPolicy::public())

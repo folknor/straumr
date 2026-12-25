@@ -172,7 +172,7 @@ fn client_config(roots: RootCertStore, proxy: Option<SocketAddr>) -> http::Confi
 /// The same for a client that would rather have HTTP/2.
 fn newer(config: http::Config) -> http::Config {
     http::Config {
-        protocol: Protocol::Http2,
+        protocol: http::ProtocolPolicy::NegotiateHttp2OverTls,
         ..config
     }
 }

@@ -1,13 +1,18 @@
-//! Stream a response to stdout. Pass --h2 before the URL for ALPN or cleartext prior knowledge.
-use straumr_http::{BlockingClient, Config, Protocol, Request};
+//! Stream a response to stdout. Before the URL, --h2 offers HTTP/2 to an `https`
+//! server, and --h2-prior-knowledge also speaks it to an `http` one without asking.
+use straumr_http::{BlockingClient, Config, ProtocolPolicy, Request};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).peekable();
     let protocol = if args.next_if(|arg| arg == "--h2").is_some() {
-        Protocol::Http2
+        ProtocolPolicy::NegotiateHttp2OverTls
+    } else if args.next_if(|arg| arg == "--h2-prior-knowledge").is_some() {
+        ProtocolPolicy::Http2PriorKnowledgeOnHttp
     } else {
-        Protocol::Http1
+        ProtocolPolicy::Http1
     };
-    let url = args.next().ok_or("usage: straumr-fetch [--h2] URL")?;
+    let url = args
+        .next()
+        .ok_or("usage: straumr-fetch [--h2 | --h2-prior-knowledge] URL")?;
     let client = BlockingClient::new(Config {
         protocol,
         ..Config::default()

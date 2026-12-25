@@ -499,9 +499,13 @@ mod tests {
         assert_eq!(engine.tick_at(end).unwrap(), Deadline::NEVER);
         assert_eq!(engine.output().len(), quiet);
 
-        // No time to answer in is refused for either protocol: a connector
-        // can return HTTP/2 where HTTP/1 was asked for.
-        for protocol in [Protocol::Http1, Protocol::Http2] {
+        // No time to answer in is refused whatever is asked for: a connector
+        // can return HTTP/2 where HTTP/1 was.
+        for protocol in [
+            ProtocolPolicy::Http1,
+            ProtocolPolicy::NegotiateHttp2OverTls,
+            ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+        ] {
             let mut cfg = Config {
                 protocol,
                 ping_timeout: Duration::ZERO,

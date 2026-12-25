@@ -71,6 +71,39 @@ pub enum SchemePolicy {
     HttpsOrLoopback,
 }
 
+/// Which version of HTTP to ask a server for. [`Response::protocol`] says which one
+/// it was.
+///
+/// A connector of the application's own can return a connection that speaks another
+/// version than it was asked for, and that is used as it is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolPolicy {
+    #[default]
+    Http1,
+    /// Offer HTTP/2 and HTTP/1.1 to `https` servers by ALPN, and speak what they
+    /// select, or HTTP/1.1 if they select nothing. Speak HTTP/1.1 to `http` servers.
+    NegotiateHttp2OverTls,
+    /// Treat `https` servers as [`Self::NegotiateHttp2OverTls`] does, with the fallback to
+    /// HTTP/1.1. Speak HTTP/2 to `http` servers without asking.
+    ///
+    /// That goes for every `http` server that the client gets to, by a redirect too.
+    /// Use this only if every one of them accepts that on its `http` port. That a server
+    /// selects HTTP/2 over TLS does not tell.
+    Http2PriorKnowledgeOnHttp,
+}
+
+impl ProtocolPolicy {
+    /// For [`Target::preferred_protocol`](crate::Target::preferred_protocol).
+    fn preferred(self, scheme: h2::conn::Scheme) -> Protocol {
+        match (self, scheme) {
+            (Self::Http1, _) | (Self::NegotiateHttp2OverTls, h2::conn::Scheme::Http) => {
+                Protocol::Http1
+            }
+            (Self::NegotiateHttp2OverTls | Self::Http2PriorKnowledgeOnHttp, _) => Protocol::Http2,
+        }
+    }
+}
+
 /// Retention policy for idle pooled connections. Each idle connection on the
 /// blocking driver keeps its own system thread with the default stack.
 #[derive(Debug, Clone, Copy)]
@@ -104,7 +137,7 @@ pub struct Config {
     /// Default: system clock for blocking, current runtime clock for Tokio.
     pub clock: Option<Arc<dyn Clock>>,
     /// Default: HTTP/1.1.
-    pub protocol: Protocol,
+    pub protocol: ProtocolPolicy,
     /// Not zero: every request needs a connection.
     /// Default: 10 s.
     pub connect_timeout: Duration,
@@ -319,7 +352,7 @@ impl Default for Config {
         Self {
             limits: crate::ClientLimits::default(),
             clock: None,
-            protocol: Protocol::Http1,
+            protocol: ProtocolPolicy::Http1,
             connect_timeout: crate::socket::DEFAULT_CONNECT_TIMEOUT,
             head_timeout: secs(120),
             idle_timeout: secs(30),
@@ -475,7 +508,10 @@ impl Client {
             } else {
                 RoutePartition::Shared
             };
-        let checkout = self.pool.checkout(&origin, partition, home, &deadline);
+        let preferred = cfg.protocol.preferred(host.scheme());
+        let checkout = self
+            .pool
+            .checkout(&origin, preferred, partition, home, &deadline);
         let ticket = match in_time(total, &deadline, checkout.await)? {
             Checkout::Reused(r) => {
                 call.stage = None;
@@ -489,7 +525,7 @@ impl Client {
             address: match route {
                 Route::Configured(addr) | Route::Loopback(addr) => addr,
             },
-            protocol: cfg.protocol,
+            preferred_protocol: preferred,
             options: DialOptions {
                 resolver: cfg.resolver.clone(),
                 dns: cfg.limits.dns.clone(),

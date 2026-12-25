@@ -258,7 +258,7 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
         connector.connect(straumr_http::Target {
             origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
             address: None,
-            protocol: Protocol::Http1,
+            preferred_protocol: Protocol::Http1,
             options: straumr_http::DialOptions::default(),
             driver: Driver::Blocking,
             deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
@@ -356,7 +356,7 @@ fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
             connector.connect(straumr_http::Target {
                 origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
                 address: None,
-                protocol: Protocol::Http1,
+                preferred_protocol: Protocol::Http1,
                 options: straumr_http::DialOptions::default(),
                 driver: Driver::Blocking,
                 deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),

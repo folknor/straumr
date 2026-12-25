@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use straumr_diagnostics::{Event, HttpFailure, HttpRetirement as Retirement};
-use straumr_http::{BlockingClient, BlockingResponse, Config, Protocol, Request};
+use straumr_http::{BlockingClient, BlockingResponse, Config, ProtocolPolicy, Request};
 use straumr_test_support::Peer;
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -81,7 +81,7 @@ fn a_connection_that_fails_while_idle_tells_why() {
             assert!(done.recv_timeout(LIMIT).is_err());
         });
         let client = BlockingClient::new(Config {
-            protocol: Protocol::Http2,
+            protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             total_timeout: LIMIT,
             ..Config::default()
         });

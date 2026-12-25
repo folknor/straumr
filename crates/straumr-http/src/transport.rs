@@ -4,9 +4,10 @@ use futures_lite::{AsyncRead, AsyncWrite};
 use std::{net::SocketAddr, pin::Pin, sync::Arc};
 use straumr_tls::tls::HandshakeInfo;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// The version of HTTP that a connection speaks. What a client asks for is a
+/// [`ProtocolPolicy`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Protocol {
-    #[default]
     Http1,
     Http2,
 }
@@ -50,7 +51,11 @@ pub enum RouteRequirement {
 pub struct Target {
     pub origin: OriginHost,
     pub address: Option<SocketAddr>,
-    pub protocol: Protocol,
+    /// The version to ask for. Over TLS it heads the ALPN offer, with HTTP/1.1 after
+    /// HTTP/2, and what the connection speaks is what the server selected: HTTP/1.1
+    /// if it selected nothing. An `http` origin is asked nothing, so there this is what
+    /// is spoken from the first byte, and HTTP/2 is prior knowledge.
+    pub preferred_protocol: Protocol,
     /// For every lookup and every dial on the way to the origin, that of a proxy
     /// included. A connector that has another one do the work passes them on with the
     /// target.
@@ -284,7 +289,7 @@ impl Connector for Tcp {
                 return Err(Error::invalid(InvalidRequest::Scheme));
             }
             let io = target.dial().await?;
-            Ok(Transport::origin(io, target.protocol))
+            Ok(Transport::origin(io, target.preferred_protocol))
         })
     }
 }
@@ -462,7 +467,7 @@ impl Target {
         if self.origin.scheme() == Scheme::Http {
             return Ok(OriginSession {
                 tls: None,
-                protocol: self.protocol,
+                protocol: self.preferred_protocol,
             });
         }
         self.phase(ConnectStage::Tls, async {
@@ -493,7 +498,7 @@ impl Target {
     /// [`ErrorKind::TlsSetup`], whatever TLS error its cause has. Apply the
     /// deadline to the whole future.
     pub async fn origin_session(&self, policy: &TlsPolicy) -> io::Result<OriginSession> {
-        let protocol = self.protocol;
+        let protocol = self.preferred_protocol;
         let tls = if self.origin.scheme() == Scheme::Http {
             None
         } else {
@@ -600,7 +605,7 @@ mod tests {
         Target {
             origin: OriginHost::from_url(Url::parse(url).unwrap()).unwrap(),
             address: Some("127.0.0.1:1".parse().unwrap()),
-            protocol: Protocol::Http1,
+            preferred_protocol: Protocol::Http1,
             options: DialOptions::default(),
             driver: Driver::Blocking,
             deadline: Cutoff::after(Driver::Blocking.clock(), Duration::from_secs(1)),
@@ -749,7 +754,7 @@ mod tests {
                     match self.0 {
                         Do::Succeed => {
                             let io = futures_lite::io::Cursor::new(Vec::new());
-                            Poll::Ready(Ok(Transport::origin(io, target.protocol)))
+                            Poll::Ready(Ok(Transport::origin(io, target.preferred_protocol)))
                         }
                         Do::Say if expired => {
                             let end = target.deadline.end();

@@ -331,7 +331,7 @@ impl Dialer {
             )
             .ok_or(DialError::Url(crate::UrlError::Connector))?,
             address: self.address,
-            protocol: Protocol::Http1,
+            preferred_protocol: Protocol::Http1,
             options: self.options.clone(),
             driver,
             deadline,

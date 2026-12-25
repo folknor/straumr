@@ -46,7 +46,10 @@ impl Peer {
     }
     fn config(&self) -> Config {
         Config {
-            protocol: self.protocol,
+            protocol: match self.protocol {
+                Protocol::Http1 => ProtocolPolicy::Http1,
+                Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+            },
             total_timeout: Duration::from_secs(5),
             redirects: Redirect::Follow(std::num::NonZeroUsize::new(3).unwrap()),
             ..Config::default()
@@ -256,12 +259,20 @@ fn interop_byte_streams() {
 #[test]
 #[ignore = "requires public Internet and trusted roots"]
 fn interop_public_https() {
-    for (host, protocol) in [
-        ("https://example.com/", Protocol::Http1),
-        ("https://www.cloudflare.com/", Protocol::Http2),
+    for (host, policy, protocol) in [
+        (
+            "https://example.com/",
+            ProtocolPolicy::Http1,
+            Protocol::Http1,
+        ),
+        (
+            "https://www.cloudflare.com/",
+            ProtocolPolicy::NegotiateHttp2OverTls,
+            Protocol::Http2,
+        ),
     ] {
         let cfg = Config {
-            protocol,
+            protocol: policy,
             total_timeout: Duration::from_secs(20),
             ..Config::default()
         };
@@ -394,7 +405,7 @@ lines.on("close",()=>process.exit(0))
         };
         let address = format!("127.0.0.1:{}", port.trim()).parse().unwrap();
         let mut cfg = Config {
-            protocol: Protocol::Http2,
+            protocol: ProtocolPolicy::NegotiateHttp2OverTls,
             addresses: [
                 ("localhost".into(), address),
                 ("wrong.invalid".into(), address),

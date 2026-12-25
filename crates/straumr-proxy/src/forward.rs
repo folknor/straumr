@@ -36,7 +36,7 @@ impl Mode {
                 crate::TargetScheme::Web(straumr_http_core::WebScheme::Http)
             )
             && request.address.is_none()
-            && request.protocol == straumr_http::Protocol::Http1
+            && request.preferred_protocol == straumr_http::Protocol::Http1
         {
             Self::Forward
         } else {
