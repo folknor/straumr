@@ -204,22 +204,30 @@ impl Server {
         self.events.stop.clone()
     }
 
+    /// Check this application, listener set and admission policy before serving.
+    /// Zero workers can deliberately exclude synchronous work. Zero timeouts
+    /// expire immediately, even when only one kind of reply needs the budget.
+    pub fn validate(&self) -> io::Result<()> {
+        self.app.check_blocking()?;
+        self.admission.validate_listeners(0, self.places.len())
+    }
+
+    /// Bytes a parked session can leave to the server, including the minimum
+    /// needed to accept one block.
+    pub fn effective_session_output(&self) -> usize {
+        Outbox::capacity(self.session_output)
+    }
+
     /// Serve until stopped, then drain. Returns the number of connections that
     /// were still registered when the server stopped waiting for them: none
     /// are left, the drain time has ended, or it was aborted. One counts from
     /// its handshake on until it is closed, with a request in progress or as
     /// an upgraded session.
     pub fn serve(self) -> io::Result<usize> {
-        self.app.check_blocking()?;
-        if self.places.is_empty() {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "the server needs at least one listener",
-            ));
-        }
+        self.validate()?;
         self.events
             .stop
-            .initialize_clock(self.config.transport.clocks.monotonic);
+            .configure(self.config.transport.clocks.monotonic, self.admission);
         let threads = super::Threads::new(self.worker_idle_timeout);
         // Dropped however this ends, once the listener has cut off whoever is left.
         let (poller, _watcher) = Poller::start(
@@ -1727,6 +1735,56 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_settings_and_effective_intervals() {
+        let mut app = App::default();
+        app.max_workers(0);
+        let mut server = Server::new(app);
+        assert_eq!(
+            server.validate().unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        server = server.tcp(TcpListener::bind("127.0.0.1:0").unwrap());
+        server.session_output = 0;
+        assert_eq!(server.effective_session_output(), crate::BLOCK);
+        server.session_output = crate::BLOCK + 1;
+        assert_eq!(server.effective_session_output(), crate::BLOCK + 1);
+        for (silence, heartbeat, expected) in [
+            (0, 1, Some(0)),
+            (1, 1, Some(0)),
+            (10, 9, Some(5)),
+            (10, 2, Some(2)),
+        ] {
+            server.config.silence = Duration::from_nanos(silence);
+            server.config.heartbeat =
+                crate::NonZeroDuration::new(Duration::from_nanos(heartbeat)).unwrap();
+            server.validate().unwrap();
+            assert_eq!(
+                server.config.effective_heartbeat(),
+                expected.map(Duration::from_nanos)
+            );
+        }
+        server.config.heartbeat = crate::NonZeroDuration::new(Duration::MAX).unwrap();
+        assert_eq!(server.config.effective_heartbeat(), None);
+        server.admission.accept_retry = Duration::ZERO;
+        server.shutdown_handle().shutdown();
+        assert_eq!(server.serve().unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn stop_before_the_final_clock_accepts_nobody() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut server = Server::new(App::default()).tcp(listener);
+        let stop = server.shutdown_handle();
+        stop.shutdown();
+        server.config.transport.clocks.monotonic = || Instant::now() + Duration::from_secs(3600);
+        server.admission.drain_timeout = Duration::ZERO;
+        assert_eq!(server.serve().unwrap(), 0);
+        assert_eq!(stop.active(), 0);
+        assert_eq!(stop.rejected(), 0);
+    }
 
     #[cfg(feature = "tokio")]
     #[test]

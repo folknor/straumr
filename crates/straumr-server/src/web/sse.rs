@@ -44,6 +44,14 @@ pub fn event(id: Option<&str>, name: Option<&str>, data: &str) -> io::Result<Str
 /// A comment, which clients ignore. Write it between two events only.
 pub const HEARTBEAT: &[u8] = b": keep-alive\n\n";
 
+impl super::Config {
+    /// Actual heartbeat interval for a quiet event stream. None disables
+    /// heartbeats. Half the silence budget can round down to zero.
+    pub fn effective_heartbeat(&self) -> Option<std::time::Duration> {
+        self.beat()
+    }
+}
+
 impl Reply {
     /// An event stream written from a closure, as [`writer`](Self::writer).
     /// Format events with [`event`] and `flush` after each. Between

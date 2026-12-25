@@ -156,10 +156,7 @@ fn an_exchange_in_memory_speaks_what_the_input_does() {
     let refused = block_on(app.exchange(&input, Config::default())).unwrap();
     assert!(refused.starts_with(b"HTTP/1.1 505 "), "{refused:?}");
 
-    let http2 = Http2 {
-        prior_knowledge: true,
-        ..Http2::default()
-    };
+    let http2 = Http2::default().with_prior_knowledge(true);
     // All of the input is there at once, and its end is nobody's departure.
     let config = Config {
         http2: Some(http2),
@@ -362,10 +359,7 @@ fn an_engine_generated_431_also_needs_confirmation() {
     let mut conn = Conn::new(Start {
         app: &app,
         cfg: Config::default(),
-        http2: Http2 {
-            limits: crate::h2::conn::Config::default().max_header_list_size(64),
-            ..Http2::default()
-        },
+        http2: Http2::default().max_header_list_size(64),
         info: &info,
         whose: Whose::default(),
         threads: &threads,
@@ -1250,4 +1244,19 @@ fn h2_a_stop_after_eof_sends_the_reply_without_a_probe() {
         assert!(!matches!(frame, Frame::Ping { .. }));
         rest = &rest[len..];
     }
+}
+
+#[test]
+fn listener_settings_preserve_dependent_engine_defaults() {
+    let requests = crate::Limits::new().with_max_body(BodyLimit(123));
+    let limits = Http2::default()
+        .max_concurrent_streams(321)
+        .max_header_list_size(100_000)
+        .limits(requests);
+    assert_eq!(limits.get_request_limits().max_body(), BodyLimit(123));
+    assert_eq!(limits.get_max_header_block(), 100_000);
+    assert_eq!(limits.get_max_unread_answers(), 3210);
+    assert!(!limits.get_auto_release());
+    assert!(!limits.get_connect_protocol());
+    assert_eq!(limits.get_max_output(), 2 * OUTPUT);
 }

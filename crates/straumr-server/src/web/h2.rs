@@ -51,7 +51,7 @@ use straumr_http_core::{
 /// others. The same application serves both versions. What is different:
 ///
 /// - A connection carries many requests at a time, as many as
-///   `limits.max_concurrent_streams`. Work that goes on although its client has
+///   [`max_concurrent_streams`](Self::max_concurrent_streams). Work that goes on although its client has
 ///   cancelled it counts too: that of a request which
 ///   [`on_disconnect`](Config::on_disconnect) lets go on, and synchronous code,
 ///   which cannot be interrupted. A task of your own counts from when it calls
@@ -72,13 +72,7 @@ use straumr_http_core::{
 /// well, with the authority as its `host`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Http2 {
-    /// What a client may do, and how much it may have under way. The server
-    /// sets four of these itself: `auto_release`, `connect_protocol`, `max_output`
-    /// and `request_limits`. Those are the
-    /// [`limits`](crate::ExchangeConfig::limits) of [`Config::exchange`], so that a
-    /// request meets the same ones in both versions. With `max_header_list_size`
-    /// there can be a lower one here.
-    pub limits: crate::h2::conn::Config,
+    engine: crate::h2::conn::Config,
     /// Also speak HTTP/2 with a client that begins with that, without having
     /// asked. This is for connections whose encryption the server knows nothing
     /// of: cleartext, or a stream from the hook of a
@@ -93,6 +87,118 @@ pub struct Http2 {
     /// a proxy for one: HTTP/2 asks more of a TLS connection than HTTP/1.1 does,
     /// and nobody checks that here.
     pub prior_knowledge: bool,
+}
+
+impl Http2 {
+    /// Set [prior knowledge](Self::prior_knowledge) on cleartext connections.
+    #[must_use]
+    pub const fn with_prior_knowledge(mut self, on: bool) -> Self {
+        self.prior_knowledge = on;
+        self
+    }
+
+    /// The engine settings used with the given [request limits](crate::ExchangeConfig::limits).
+    /// The server releases upload bytes itself, does not offer extended
+    /// CONNECT and reserves room for a frame whenever it takes more output.
+    /// The engine computes dependent defaults after all settings are applied.
+    pub const fn limits(&self, request_limits: crate::Limits) -> crate::h2::conn::Config {
+        self.engine
+            .auto_release(false)
+            .connect_protocol(false)
+            .request_limits(request_limits)
+            .max_output(2 * OUTPUT)
+    }
+
+    /// Set [`adaptive_window`](crate::h2::conn::Config::adaptive_window).
+    #[must_use]
+    pub const fn adaptive_window(mut self, on: bool) -> Self {
+        self.engine = self.engine.adaptive_window(on);
+        self
+    }
+
+    /// Set [`max_concurrent_streams`](crate::h2::conn::Config::max_concurrent_streams).
+    #[must_use]
+    pub const fn max_concurrent_streams(mut self, n: u32) -> Self {
+        self.engine = self.engine.max_concurrent_streams(n);
+        self
+    }
+
+    /// Set [`stream_window`](crate::h2::conn::Config::stream_window).
+    #[must_use]
+    pub const fn stream_window(mut self, n: u32) -> Self {
+        self.engine = self.engine.stream_window(n);
+        self
+    }
+
+    /// Set [`connection_window`](crate::h2::conn::Config::connection_window).
+    #[must_use]
+    pub const fn connection_window(mut self, n: u32) -> Self {
+        self.engine = self.engine.connection_window(n);
+        self
+    }
+
+    /// Set [`max_frame_size`](crate::h2::conn::Config::max_frame_size).
+    #[must_use]
+    pub const fn max_frame_size(mut self, n: u32) -> Self {
+        self.engine = self.engine.max_frame_size(n);
+        self
+    }
+
+    /// Set [`header_table_size`](crate::h2::conn::Config::header_table_size).
+    #[must_use]
+    pub const fn header_table_size(mut self, n: u32) -> Self {
+        self.engine = self.engine.header_table_size(n);
+        self
+    }
+
+    /// Set [`max_header_list_size`](crate::h2::conn::Config::max_header_list_size).
+    #[must_use]
+    pub const fn max_header_list_size(mut self, n: u32) -> Self {
+        self.engine = self.engine.max_header_list_size(n);
+        self
+    }
+
+    /// Set [`max_header_block`](crate::h2::conn::Config::max_header_block).
+    #[must_use]
+    pub const fn max_header_block(mut self, n: u32) -> Self {
+        self.engine = self.engine.max_header_block(n);
+        self
+    }
+
+    /// Set [`max_continuations`](crate::h2::conn::Config::max_continuations).
+    #[must_use]
+    pub const fn max_continuations(mut self, n: u32) -> Self {
+        self.engine = self.engine.max_continuations(n);
+        self
+    }
+
+    /// Set [`encoder_table_size`](crate::h2::conn::Config::encoder_table_size).
+    #[must_use]
+    pub const fn encoder_table_size(mut self, n: u32) -> Self {
+        self.engine = self.engine.encoder_table_size(n);
+        self
+    }
+
+    /// Set [`reset_budget`](crate::h2::conn::Config::reset_budget).
+    #[must_use]
+    pub const fn reset_budget(mut self, burst: u32, per_response: u32) -> Self {
+        self.engine = self.engine.reset_budget(burst, per_response);
+        self
+    }
+
+    /// Set [`control_budget`](crate::h2::conn::Config::control_budget).
+    #[must_use]
+    pub const fn control_budget(mut self, burst: u32, per_work: u32) -> Self {
+        self.engine = self.engine.control_budget(burst, per_work);
+        self
+    }
+
+    /// Set [`max_unread_answers`](crate::h2::conn::Config::max_unread_answers).
+    #[must_use]
+    pub const fn max_unread_answers(mut self, n: u32) -> Self {
+        self.engine = self.engine.max_unread_answers(n);
+        self
+    }
 }
 
 /// Bytes to have ready for the socket at once.
@@ -457,13 +563,7 @@ impl<'a> Conn<'a> {
             input,
             since,
         } = start;
-        let limits = http2
-            .limits
-            .auto_release(false)
-            .connect_protocol(false)
-            .request_limits(cfg.exchange.limits)
-            // A frame always fits while there is room at all.
-            .max_output(2 * OUTPUT);
+        let limits = http2.limits(cfg.exchange.limits);
         Self {
             app,
             #[cfg(feature = "tokio")]

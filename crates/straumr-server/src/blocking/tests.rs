@@ -806,3 +806,46 @@ fn a_malformed_head_is_malformed_however_late_it_is_found() {
     let polled = exchange.poll(&mut conn).unwrap();
     assert!(matches!(polled, Head::Failed(HeadFailure::Parse(_))));
 }
+
+#[test]
+fn listener_configuration_precedes_address_resolution() {
+    struct Unreachable;
+    impl std::net::ToSocketAddrs for Unreachable {
+        type Iter = std::iter::Empty<std::net::SocketAddr>;
+        fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
+            panic!("resolved before validating")
+        }
+    }
+    for (monitor, persistent, retry, fault) in [
+        (false, true, Duration::MAX, None),
+        (true, false, Duration::from_nanos(1), None),
+        (false, false, Duration::ZERO, Some("accept_retry")),
+        (true, true, Duration::MAX, Some("cancel_on_disconnect")),
+    ] {
+        let mut config = Config {
+            cancel_on_disconnect: monitor,
+            body_timeout: Duration::ZERO,
+            ..Config::default()
+        };
+        config.exchange.keep_alive = persistent;
+        config.admission.accept_retry = retry;
+        config.transport.write_timeout = Duration::ZERO;
+        config.transport.connection_timeout = Some(Duration::ZERO);
+        config.exchange.head_timeouts.head = Duration::ZERO;
+        config.admission.handshake_timeout = Duration::ZERO;
+        assert_eq!(config.validate_simple().is_err(), monitor);
+        let Some(field) = fault else {
+            config.validate().unwrap();
+            continue;
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for error in [
+            config.validate().unwrap_err(),
+            Server::bind(Unreachable, config).err().unwrap(),
+            Server::from_listener(listener, config).err().unwrap(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(field));
+        }
+    }
+}

@@ -428,10 +428,7 @@ fn web_config(plan: Plan) -> Config {
     config.exchange.head_timeouts = patient();
     config.transport.write_timeout = DAY;
     config.idle_buffer_timeout = RETAIN;
-    config.http2 = Some(Http2 {
-        prior_knowledge: plan.h2,
-        ..Http2::default()
-    });
+    config.http2 = Some(Http2::default().with_prior_knowledge(plan.h2));
     config
 }
 fn patient() -> HeadTimeouts {

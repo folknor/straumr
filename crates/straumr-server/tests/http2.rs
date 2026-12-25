@@ -1724,7 +1724,7 @@ fn work_that_outlives_its_stream_keeps_its_place() {
         let (app, begun, dropped) = endless();
         let server = start_with(at, app, |setup| {
             setup.config.on_disconnect = OnDisconnect::Ignore;
-            let limits = &mut setup.config.http2.as_mut().unwrap().limits;
+            let limits = setup.config.http2.as_mut().unwrap();
             *limits = limits.max_concurrent_streams(3);
             setup.admission.drain_timeout = MOMENT;
             setup.left = 1;
@@ -1883,10 +1883,7 @@ fn http2_is_agreed_on() {
         for http2 in [
             None,
             Some(Http2::default()),
-            Some(Http2 {
-                prior_knowledge: true,
-                ..Http2::default()
-            }),
+            Some(Http2::default().with_prior_knowledge(true)),
         ] {
             let server = start_with((kind, tls), app(), |setup| setup.config.http2 = http2);
             let read = |alpn: &[&[u8]], sent: &[u8]| {
@@ -2403,7 +2400,7 @@ fn a_synchronous_handler_keeps_its_place_until_it_returns() {
             ok()
         });
         let server = start_with(at, app, |setup| {
-            let limits = &mut setup.config.http2.as_mut().unwrap().limits;
+            let limits = setup.config.http2.as_mut().unwrap();
             *limits = limits.max_concurrent_streams(1);
         });
         let mut client = server.client();
@@ -2465,7 +2462,7 @@ fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
         });
         let server = start_with(at, app, |setup| {
             setup.config.on_disconnect = OnDisconnect::Ignore;
-            let limits = &mut setup.config.http2.as_mut().unwrap().limits;
+            let limits = setup.config.http2.as_mut().unwrap();
             *limits = limits.max_concurrent_streams(1);
         });
         let mut client = server.client();

@@ -23,6 +23,9 @@ struct Registry {
 #[derive(Clone, Copy)]
 enum Stop {
     No,
+    /// Stopped before configuration. No connection could have registered,
+    /// and none can register now, so there is no drain deadline.
+    BeforeStart,
     /// Since then.
     Draining(Instant),
     /// Whatever is left is cut off, for the `reason` that came first: nobody
@@ -68,7 +71,7 @@ impl Registry {
     /// Never while there is no stop. This looks at no clock.
     fn deadline(&self) -> Result<Deadline, Cancelled> {
         match self.stop {
-            Stop::No => Ok(Deadline::NEVER),
+            Stop::No | Stop::BeforeStart => Ok(Deadline::NEVER),
             Stop::Draining(start) => Ok(Deadline::after(start, self.drain)),
             Stop::Over { reason, .. } => Err(reason.into()),
         }
@@ -133,24 +136,37 @@ type EvictHook = Arc<dyn Fn(u64) + Send + Sync>;
 pub struct ShutdownHandle(Arc<Shared>);
 
 impl ShutdownHandle {
+    #[cfg(test)]
     pub(crate) fn detached() -> Self {
-        Self(Arc::default())
+        let stop = Self(Arc::default());
+        stop.configure(Instant::now, crate::Admission::default());
+        stop
     }
 
-    pub(crate) fn with_clock(clock: fn() -> Instant) -> Self {
-        Self(Arc::new(Shared {
-            clock: OnceLock::from(clock),
-            ..Shared::default()
-        }))
+    /// Publish the clock and both budgets before admitting anyone. The web
+    /// server can hand out handles while all three are still mutable.
+    pub(crate) fn configure(&self, clock: fn() -> Instant, admission: crate::Admission) {
+        let mut state = self.lock();
+        state.drain = admission.drain_timeout;
+        state.places.grace = admission.head_grace;
+        self.0.clock.set(clock).expect("listener configured twice");
     }
 
     pub(crate) fn now(&self) -> Instant {
-        self.0.clock.get().copied().unwrap_or(Instant::now)()
+        self.0.clock.get().expect("configured before admission")()
     }
 
-    #[cfg(feature = "web")]
-    pub(crate) fn initialize_clock(&self, clock: fn() -> Instant) {
-        let _configured = self.0.clock.get_or_init(|| clock);
+    /// An untimed stop holds the lock continuously from the clock lookup
+    /// through the stop, so configuration and admission cannot pass it.
+    /// A configured clock can itself call back into the registry.
+    fn stopping_at(&self) -> (MutexGuard<'_, Registry>, Option<Instant>) {
+        let state = self.lock();
+        let Some(clock) = self.0.clock.get() else {
+            return (state, None);
+        };
+        drop(state);
+        let now = clock();
+        (self.lock(), Some(now))
     }
 
     fn wake_accept(&self) {
@@ -172,13 +188,11 @@ impl ShutdownHandle {
     /// Stop admission and wake idle and partial head readers. Admitted
     /// exchanges get the drain budget measured from the first stop.
     pub fn shutdown(&self) {
-        // The application's clock can itself ask how many slots are taken.
-        let now = self.now();
-        let mut state = self.lock();
+        let (mut state, now) = self.stopping_at();
         if state.stopped() {
             return;
         }
-        state.stop = Stop::Draining(now);
+        state.stop = now.map_or(Stop::BeforeStart, Stop::Draining);
         for entry in state.places.holders_mut() {
             if entry.reading_head {
                 entry.wake(false);
@@ -191,11 +205,12 @@ impl ShutdownHandle {
     /// What is cut off is told [`Cancelled::Forced`], unless the drain time has
     /// ended before.
     pub fn abort(&self) {
-        let now = self.now();
-        let mut state = self.lock();
+        let (mut state, now) = self.stopping_at();
         // If it has, that is what ended them. One that ends as this comes may
         // be either, but the same for everybody.
-        let _end = state.check(now);
+        if let Some(now) = now {
+            let _end = state.check(now);
+        }
         self.cut(state, Reason::Forced);
     }
 
@@ -206,7 +221,7 @@ impl ShutdownHandle {
         let reason = match state.stop {
             Stop::Over { cut: true, .. } => return,
             Stop::Over { reason, .. } => reason,
-            Stop::No | Stop::Draining(_) => reason,
+            Stop::No | Stop::BeforeStart | Stop::Draining(_) => reason,
         };
         state.stop = Stop::Over { reason, cut: true };
         // Nobody is left to cut off, and nobody comes after a stop.
@@ -291,6 +306,7 @@ impl ShutdownHandle {
 
     /// Give the connections `drain` for the rest of their work after a stop,
     /// also after one that has come already.
+    #[cfg(test)]
     pub(crate) fn set_drain(&self, drain: Duration) {
         self.lock().drain = drain;
     }
@@ -349,7 +365,11 @@ impl ShutdownHandle {
     /// Zero is final only after stop. A handler counts itself, so wait from
     /// outside handlers. Application-owned worker threads need their own join.
     pub fn wait(&self, timeout: Duration) -> usize {
-        let deadline = Deadline::after(self.now(), timeout);
+        let Some(clock) = self.0.clock.get() else {
+            // Registration cannot begin until the clock is published.
+            return 0;
+        };
+        let deadline = Deadline::after(clock(), timeout);
         loop {
             let left = deadline.left(self.now());
             let state = self.lock();
@@ -448,7 +468,7 @@ pub(crate) struct Events {
 impl Default for Events {
     fn default() -> Self {
         Self {
-            stop: ShutdownHandle::detached(),
+            stop: ShutdownHandle(Arc::default()),
             sink: EventSink::default(),
         }
     }
@@ -662,7 +682,10 @@ pub(crate) enum Fate {
 #[cfg(all(test, feature = "tls"))]
 impl Slot {
     pub fn register(socket: Endpoint, reading_head: bool) -> Self {
-        let events = Events::default();
+        let events = Events {
+            stop: ShutdownHandle::detached(),
+            sink: EventSink::default(),
+        };
         let entry = Entry {
             socket: socket.clone(),
             reading_head,
@@ -749,18 +772,25 @@ pub struct Server {
 
 impl Server {
     pub fn bind(addr: impl ToSocketAddrs, config: Config) -> io::Result<Self> {
-        Self::from_listener(TcpListener::bind(addr)?, config)
+        config.validate()?;
+        Self::open(TcpListener::bind(addr)?, config)
     }
 
     pub fn from_listener(listener: TcpListener, config: Config) -> io::Result<Self> {
+        config.validate()?;
+        Self::open(listener, config)
+    }
+
+    fn open(listener: TcpListener, config: Config) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
+        let events = Events::default();
+        events
+            .stop
+            .configure(config.transport.clocks.monotonic, config.admission);
         Ok(Self {
             listener,
             config,
-            events: Events {
-                stop: ShutdownHandle::with_clock(config.transport.clocks.monotonic),
-                ..Events::default()
-            },
+            events,
             security: Security::Plain,
         })
     }
@@ -810,12 +840,7 @@ impl Server {
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>,
     {
-        if self.config.cancel_on_disconnect && self.config.exchange.keep_alive {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "disconnect monitoring requires a single exchange",
-            ));
-        }
+        // Both constructors validated the immutable listener configuration.
         let (listen, config) = self.into_listener();
         listen.serve(move |slot, origin| {
             let mut driver = Driver::new(config, origin.start, Some(slot), Whose::default());
@@ -882,7 +907,6 @@ impl Listen {
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<usize> {
         let stop = self.events.stop.clone();
-        stop.set_drain(self.admission.drain_timeout);
         let _guard = Guard(stop.clone());
         let result = self.accept(run);
         drop(
@@ -913,7 +937,6 @@ impl Listen {
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<()> {
         let mut waiting = AdmissionQueue::new(self.admission, self.transport.connection_timeout);
-        self.events.stop.lock().places.grace = self.admission.head_grace;
         let result = self.accept_loop(&Arc::new(run), &mut waiting);
         for peer in waiting.drain() {
             self.reject(peer.id, &peer.origin);
@@ -1253,7 +1276,8 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
         HANDLE.with(|handle| assert!(handle.get().unwrap().0.state.try_lock().is_ok()));
         Instant::now()
     }
-    let stop = ShutdownHandle::with_clock(clock);
+    let stop = Events::default().stop;
+    stop.configure(clock, crate::Admission::default());
     HANDLE.with(|handle| assert!(handle.set(stop.clone()).is_ok()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1352,4 +1376,59 @@ fn nobody_is_cut_off_after_a_clean_drain() {
     stop.cut(stop.lock(), Reason::Expired);
     stop.abort();
     assert_eq!(told.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn configuration_and_stop_have_a_single_order() {
+    fn ahead() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+    let admission = crate::Admission {
+        drain_timeout: Duration::from_secs(7),
+        head_grace: Duration::from_secs(3),
+        ..Default::default()
+    };
+    for forced in [false, true] {
+        let stop = Events::default().stop;
+        assert_eq!(stop.wait(Duration::MAX), 0);
+        if forced {
+            stop.abort();
+        } else {
+            stop.shutdown();
+        }
+        stop.configure(ahead, admission);
+        if forced {
+            assert_eq!(stop.check(ahead), Err(Cancelled::Forced));
+        } else {
+            assert!(matches!(stop.lock().stop, Stop::BeforeStart));
+        }
+    }
+    let stop = Events::default().stop;
+    stop.configure(ahead, admission);
+    let before = ahead();
+    stop.shutdown();
+    let state = stop.lock();
+    assert_eq!(state.places.grace, admission.head_grace);
+    assert_eq!(state.drain, admission.drain_timeout);
+    assert!(matches!(state.stop, Stop::Draining(start) if start >= before));
+}
+
+#[cfg(test)]
+#[test]
+fn abort_during_clock_sampling_wins() {
+    thread_local! {
+        static HANDLE: std::cell::Cell<Option<ShutdownHandle>> = const { std::cell::Cell::new(None) };
+    }
+    fn clock() -> Instant {
+        if let Some(stop) = HANDLE.with(std::cell::Cell::take) {
+            stop.abort();
+        }
+        Instant::now()
+    }
+    let stop = Events::default().stop;
+    stop.configure(clock, crate::Admission::default());
+    HANDLE.with(|handle| handle.set(Some(stop.clone())));
+    stop.shutdown();
+    assert_eq!(stop.check(clock), Err(Cancelled::Forced));
 }

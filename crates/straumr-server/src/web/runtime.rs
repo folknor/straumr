@@ -1029,6 +1029,13 @@ impl Server {
             events: EventSink::default(),
         }
     }
+    /// Check admission and the range of listener numbers for this many
+    /// listeners. Zero workers can deliberately exclude synchronous work.
+    /// A zero timeout expires immediately.
+    pub fn validate(&self, count: usize) -> io::Result<()> {
+        self.admission.validate_listeners(self.listener, count)
+    }
+
     /// Attach a bounded channel for what goes wrong, as on the blocking
     /// servers. A receiver that is slow or gone loses events, which
     /// [`AdmissionStats::dropped_events`] counts, and holds up nothing. The
@@ -1206,12 +1213,7 @@ impl Server {
     {
         use straumr_diagnostics::{Event as Diagnostic, report};
         let Listeners(listeners) = listeners;
-        if listeners.is_empty() || self.listener.checked_add(listeners.len() - 1).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid listener range",
-            ));
-        }
+        self.validate(listeners.len())?;
         let mut tasks = JoinSet::new();
         // Closed once no request has a task any more.
         let (alive, requests) = async_channel::bounded(1);
@@ -2024,4 +2026,21 @@ async fn idle_buffers_expire_even_with_empty_lines_ready() {
         .unwrap();
     assert_eq!(&buf[..n], b"\r\n");
     assert!(shrunk);
+}
+
+#[test]
+fn listener_settings_use_the_last_number() {
+    let mut server = Server::new(App::default());
+    server.listener = usize::MAX;
+    for (count, field) in [(0, "at least one listener"), (2, "Server::listener")] {
+        let error = server.validate(count).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(field));
+    }
+    server.validate(1).unwrap();
+    server.admission.accept_retry = Duration::ZERO;
+    assert_eq!(
+        server.validate(1).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
 }

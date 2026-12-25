@@ -126,6 +126,10 @@ pub(crate) enum Rest {
 }
 
 impl Outbox {
+    pub(super) fn capacity(limit: usize) -> usize {
+        limit.max(BLOCK)
+    }
+
     pub fn new(
         (socket, key): (Endpoint, u64),
         poller: &Arc<Poller>,
@@ -141,7 +145,7 @@ impl Outbox {
             stop,
             total,
             clock,
-            limit: limit.max(BLOCK),
+            limit: Self::capacity(limit),
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 pumping: false,

@@ -31,10 +31,9 @@ impl Serving {
         let mut config = Config::default();
         // Only an eviction ends a connection that is idle.
         config.exchange.head_timeouts.idle = Some(Duration::MAX);
-        config.http2 = common.h2.then(|| Http2 {
-            prior_knowledge: !common.tls,
-            ..Http2::default()
-        });
+        config.http2 = common
+            .h2
+            .then(|| Http2::default().with_prior_knowledge(!common.tls));
         let (tx, events) = mpsc::sync_channel(1024);
         let failed = |e: io::Error| format!("starting the server: {e}");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(failed)?;

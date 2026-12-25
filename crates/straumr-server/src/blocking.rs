@@ -184,11 +184,26 @@ pub enum Decision<F = fn(Result<Vec<u8>, BodyError>) -> Response> {
 }
 
 impl Config {
+    /// Check the settings shared by both listener entry points. Monitoring
+    /// also requires [Server::serve_with_context], which receives cancellation.
+    /// A zero timeout is an immediate deadline, including for writes and
+    /// collection. A request without a body needs no collection time.
+    pub fn validate(&self) -> io::Result<()> {
+        self.admission.validate()?;
+        if self.cancel_on_disconnect && self.exchange.keep_alive {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cancel_on_disconnect requires exchange.keep_alive to be false",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_simple(self) -> io::Result<()> {
         if self.cancel_on_disconnect {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "disconnect monitoring requires Server::serve_with_context",
+                "cancel_on_disconnect requires Server::serve_with_context",
             ));
         }
         Ok(())
