@@ -16,21 +16,29 @@
 //!   AEADs offered in a chosen order, counting which suite each selected.
 //! - `tls-key-exchange`: TLS 1.3 ClientHellos, or whole handshakes, by which
 //!   groups the client sends key shares for.
+//! - `tls-negotiation` ([`negotiation`]): whole handshakes by the versions, groups
+//!   and identities of the two ends, and refused ones.
+//! - `signature`, `key-agreement` ([`signature`]): the public-key operations by
+//!   themselves.
 //! - `digest`: one streaming hash over a fixed number of bytes.
-//! - `mlkem`: ML-KEM-768 key generation, encapsulation or decapsulation.
+//! - `mlkem`: ML-KEM-768 or ML-KEM-1024 key generation, encapsulation or decapsulation.
 //! - `ct-eq`: `[u8]::ct_eq` over a batch of buffer pairs.
+
+mod negotiation;
+mod signature;
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::hint::black_box;
 use std::path::Path;
 use straumr_tls::ct::ConstantTimeEq as _;
+use straumr_tls::ec::CurveId;
 use straumr_tls::hash::{
     Digest, ExtendableOutput as _, Sha1, Sha3_256, Sha256, Sha384, Sha512, Shake128, XofReader as _,
 };
-use straumr_tls::mlkem::{MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey};
+use straumr_tls::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
 use straumr_tls::tls::{
-    self, ClientConfig, ClientPolicy, Connection, NamedGroup, ProtocolVersion, RootCertStore,
-    ServerConfig, ServerPolicy, SigningKey, SupportedCipherSuite,
+    self, ClientConfig, ClientPolicy, Connection, IssuerPolicy, NamedGroup, ProtocolVersion,
+    RootCertStore, ServerConfig, ServerPolicy, SigningKey, SupportedCipherSuite,
 };
 use straumr_tls::x509::{AnyPrivateKey, Pkcs8ReadOptions};
 
@@ -40,6 +48,9 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "tls-bulk" => tls_bulk(args, report, markers),
         "tls-handshake" => tls_handshake(args, report, markers),
         "tls-key-exchange" => tls_key_exchange(args, report, markers),
+        "tls-negotiation" => negotiation::run(args, report, markers),
+        "signature" => signature::signature(args, report, markers),
+        "key-agreement" => signature::agreement(args, report, markers),
         "digest" => digest(args, report, markers),
         "mlkem" => mlkem(args, report, markers),
         "ct-eq" => ct_eq(args, report, markers),
@@ -94,6 +105,7 @@ fn hex(bytes: &[u8]) -> String {
 /// directory's three files.
 struct Identity {
     own: tls::Identity,
+    key: SigningKey,
     roots: RootCertStore,
     kind: &'static str,
 }
@@ -108,14 +120,25 @@ impl Identity {
         let (key, kind) = match parsed {
             AnyPrivateKey::Rsa(k) => (SigningKey::Rsa(k), "rsa"),
             AnyPrivateKey::Ecdsa(k) => (SigningKey::Ecdsa(k), "ecdsa"),
+            AnyPrivateKey::MlDsa(k) => (SigningKey::MlDsa(k), "mldsa"),
             other => return Err(format!("{}: {other:?} cannot sign", key.display())),
         };
         let mut roots = RootCertStore::new();
         roots
             .add_der(root)
             .map_err(|e| format!("root certificate: {e:?}"))?;
-        let own = tls::Identity::new(vec![leaf], key).map_err(|e| format!("identity: {e:?}"))?;
-        Ok(Self { own, roots, kind })
+        let own =
+            tls::Identity::new(vec![leaf], key.clone()).map_err(|e| format!("identity: {e:?}"))?;
+        Ok(Self {
+            own,
+            key,
+            roots,
+            kind,
+        })
+    }
+
+    fn has_curve(&self, curve: CurveId) -> bool {
+        matches!(&self.key, SigningKey::Ecdsa(key) if key.curve() == curve)
     }
 
     fn from_args(args: &mut Args) -> Result<Self, Failure> {
@@ -144,8 +167,10 @@ const BULK_SUITES: &[(&str, SupportedCipherSuite)] = &[
     ),
 ];
 
+/// The issuer of the default identity has a P-256 key, which the policy may
+/// refuse by default one day. The runs before and after that must compare.
 fn client_config(identity: &Identity, policy: ClientPolicy) -> Result<ClientConfig, Failure> {
-    ClientConfig::builder(policy)
+    ClientConfig::builder(policy.issuers(IssuerPolicy::accept_p256()))
         .roots(identity.roots.clone())
         .server_name("localhost")
         .build()
@@ -511,50 +536,67 @@ fn seed(base: u8, i: u64) -> [u8; 32] {
     s
 }
 
+/// The instrument for one parameter set. The two have separate types.
+macro_rules! mlkem_set {
+    ($name:ident, $key:ident) => {
+        fn $name(op: &str, count: u64, report: &mut Report, markers: &Markers) -> Outcome {
+            let mut phases = Phases::start(markers);
+            let (dk, ek) = $key::from_seeds(&[1; 32], &[2; 32]);
+            let (ct, shared) = ek.encapsulate_deterministic(&[3; 32]);
+            // Decapsulation recovers the encapsulated secret, outside the window.
+            if dk.decapsulate(&ct)[..] != shared[..] {
+                return Err("decapsulation did not recover the shared secret".to_owned());
+            }
+            report.put("op", op);
+            report.put("public_key_bytes", ek.to_bytes().len());
+            put_kernels(report);
+
+            let mut fold = 0u8;
+            phases.open_window();
+            match op {
+                "keygen" => {
+                    for i in 0..count {
+                        let (dk, ek) = $key::from_seeds(&seed(1, i), &[2; 32]);
+                        fold ^= black_box(&dk).to_bytes()[0] ^ black_box(ek).to_bytes()[0];
+                    }
+                }
+                "encapsulate" => {
+                    for i in 0..count {
+                        let (ct, ss) = black_box(&ek).encapsulate_deterministic(&seed(3, i));
+                        fold ^= black_box(ct).to_bytes()[0] ^ ss[0];
+                    }
+                }
+                _ => {
+                    for _ in 0..count {
+                        let ss = black_box(&dk).decapsulate(black_box(&ct));
+                        fold ^= ss[0];
+                    }
+                }
+            }
+            phases.close_window();
+            report.put("count", count);
+            report.put("fold", black_box(fold));
+            phases.finish(report);
+            Ok(())
+        }
+    };
+}
+
+mlkem_set!(mlkem_768, MlKem768DecapsKey);
+mlkem_set!(mlkem_1024, MlKem1024DecapsKey);
+
 fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let op = args.choice("op", &["keygen", "encapsulate", "decapsulate"])?;
     let count = args.u64("count")?;
     if count == 0 {
         return Err("--count must be positive".to_owned());
     }
-    let mut phases = Phases::start(markers);
-    let (dk, ek): (MlKem768DecapsKey, MlKem768EncapsKey) =
-        MlKem768DecapsKey::from_seeds(&[1; 32], &[2; 32]);
-    let (ct, shared): (MlKem768Ciphertext, _) = ek.encapsulate_deterministic(&[3; 32]);
-    // Decapsulation recovers the encapsulated secret, outside the window.
-    if dk.decapsulate(&ct)[..] != shared[..] {
-        return Err("decapsulation did not recover the shared secret".to_owned());
+    // Without --set it is the one that this instrument had before it had two.
+    match args.optional("set").as_deref() {
+        None => mlkem_768(&op, count, report, markers),
+        Some("1024") => mlkem_1024(&op, count, report, markers),
+        Some(other) => Err(format!("--set {other:?}: expected 1024 or nothing")),
     }
-    report.put("op", op.as_str());
-    put_kernels(report);
-
-    let mut fold = 0u8;
-    phases.open_window();
-    match op.as_str() {
-        "keygen" => {
-            for i in 0..count {
-                let (dk, ek) = MlKem768DecapsKey::from_seeds(&seed(1, i), &[2; 32]);
-                fold ^= black_box(&dk).to_bytes()[0] ^ black_box(ek).to_bytes()[0];
-            }
-        }
-        "encapsulate" => {
-            for i in 0..count {
-                let (ct, ss) = black_box(&ek).encapsulate_deterministic(&seed(3, i));
-                fold ^= black_box(ct).to_bytes()[0] ^ ss[0];
-            }
-        }
-        _ => {
-            for _ in 0..count {
-                let ss = black_box(&dk).decapsulate(black_box(&ct));
-                fold ^= ss[0];
-            }
-        }
-    }
-    phases.close_window();
-    report.put("count", count);
-    report.put("fold", black_box(fold));
-    phases.finish(report);
-    Ok(())
 }
 
 // ---- constant-time comparison ----

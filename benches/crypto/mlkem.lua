@@ -1,4 +1,5 @@
--- mlkem: --count deterministic ML-KEM-768 operations of one --op through
+-- mlkem: --count deterministic ML-KEM-768 operations, or with --set 1024
+-- ML-KEM-1024 ones, of one --op through
 -- the public straumr_tls::mlkem API: keygen (from_seeds, a fresh seed each
 -- time), encapsulate (encapsulate_deterministic, a fresh message each time)
 -- or decapsulate (one ciphertext, checked outside the window to recover the
@@ -14,24 +15,32 @@
 -- a minute on a modern x86 host. fold= is the XOR of one byte of every
 -- result, so the work is consumed.
 --
+-- Without --set nothing is passed on, so runs of ML-KEM-768 pair with those from
+-- before there was a choice, and revisions from then still run.
+--
 --   brokkr bench --dry-run mlkem --op decapsulate --mask none
 
 local result = require("result")
 
-function bench(params)
+function bench(params, keys)
     local r = binary_with(result.options(params.mask), "mlkem", {
         op = params.op,
         count = params.count,
+        set = params.set,
     }):ok()
     local child = result.parse(r, {
         "setup_ms", "window_ms", "teardown_ms", "op", "count", "fold",
         "kernel_keccak_x4",
-    })
+    }, keys)
     if child.op ~= params.op then
         fail("the child ran " .. tostring(child.op) .. ", not " .. params.op)
     end
     if child.count ~= tonumber(params.count) then
         fail("the child ran " .. tostring(child.count) .. " operations, not " .. params.count)
     end
+    if params.set ~= nil and child.public_key_bytes ~= 1568 then
+        fail("the child did not run ML-KEM-1024")
+    end
     record.child = child
+    result.per_op(child, child.count)
 end

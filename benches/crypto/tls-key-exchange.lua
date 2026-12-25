@@ -18,7 +18,13 @@
 
 local result = require("result")
 
-function bench(params)
+function validate(params, keys)
+    if keys.identity == "mldsa65" then
+        fail("--identity mldsa65 needs the private policy, which only tls-negotiation has")
+    end
+end
+
+function bench(params, keys)
     local r = binary_with(result.options(params.mask), "tls-key-exchange", {
         work = params.work,
         shares = params.shares,
@@ -31,7 +37,7 @@ function bench(params)
     local child = result.parse(r, {
         "setup_ms", "window_ms", "teardown_ms", "work", "shares", "server", "identity",
         "count", "retried", "hello_bytes",
-    })
+    }, keys)
     if child.work ~= params.work or child.shares ~= params.shares or child.server ~= params.server then
         fail("the child ran other work than was asked for")
     end
@@ -49,4 +55,5 @@ function bench(params)
         fail("the child built no ClientHello")
     end
     record.child = child
+    result.per_op(child, count)
 end

@@ -8,7 +8,8 @@
 -- with hardware acceleration and ChaCha20 without it. Software AES-GCM
 -- was slower than scalar ChaCha20 in bulk tests on x86. Comparing the
 -- two orders shows whose preference wins. The wall is the handshakes'
--- cost, mostly the ECDHE and ECDSA work.
+-- cost, mostly the ECDHE and ECDSA work. Other versions, groups and identities
+-- are for tls-negotiation.
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
 -- Sandy Bridge baseline would get; kernel_NAME= lines name what was
@@ -26,7 +27,7 @@ function validate(params, keys)
     end
 end
 
-function bench(params)
+function bench(params, keys)
     local r = binary_with(result.options(params.mask), "tls-handshake", {
         order = params.order,
         count = params.count,
@@ -37,7 +38,7 @@ function bench(params)
     local child = result.parse(r, {
         "setup_ms", "window_ms", "teardown_ms", "order", "offered", "handshakes",
         "selected_aes128gcm", "selected_chacha20", "kernel_aes",
-    })
+    }, keys)
     local count = tonumber(params.count)
     if child.handshakes ~= count then
         fail("the child ran " .. tostring(child.handshakes) .. " handshakes, not " .. count)
@@ -46,4 +47,5 @@ function bench(params)
         fail("the selected suites do not add up to the handshakes")
     end
     record.child = child
+    result.per_op(child, count)
 end

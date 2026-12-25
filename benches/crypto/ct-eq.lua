@@ -23,7 +23,7 @@ local function count_for(params)
     return math.floor(DEFAULT_BYTES / tonumber(params.len))
 end
 
-function bench(params)
+function bench(params, keys)
     local count = count_for(params)
     local r = binary_with(result.options(), "ct-eq", {
         len = params.len,
@@ -32,7 +32,7 @@ function bench(params)
     }):ok()
     local child = result.parse(r, {
         "setup_ms", "window_ms", "teardown_ms", "len", "equal", "count", "bytes", "matched",
-    })
+    }, keys)
     if child.count ~= count then
         fail("the child compared " .. tostring(child.count) .. " times, not " .. count)
     end
@@ -40,4 +40,5 @@ function bench(params)
         fail("the child compared other buffers than asked for")
     end
     record.child = child
+    result.per_op(child, count)
 end

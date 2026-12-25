@@ -43,12 +43,16 @@ end
 
 local BULK_KERNELS = { "kernel_gcm=fused-xmm", "kernel_chacha20=scalar", "kernel_poly1305=scalar" }
 
-local function bulk_stderr(suite, bytes, records)
-    local lines = {
-        "suite=" .. suite, "protocol=TLSv1_2", "identity=ecdsa", "record_bytes=256",
-        "bytes=" .. bytes, "sends=" .. records, "records=" .. records,
-        "wire_bytes=" .. (bytes + records * 29), "reverse_bytes=0",
+local function bulk_stderr(suite, bytes, records, changes)
+    local old = string.find(suite, "ECDHE", 1, true) ~= nil
+    local all = {
+        suite = suite, protocol = old and "TLSv1_2" or "TLSv1_3", identity = "ecdsa",
+        record_bytes = bytes / records, bytes = bytes, sends = records, records = records,
+        wire_bytes = bytes + records * (old and 21 or 22), reverse_bytes = 0,
     }
+    for key, value in pairs(changes or {}) do all[key] = value end
+    local lines = {}
+    for key, value in pairs(all) do lines[#lines + 1] = key .. "=" .. value end
     for _, k in ipairs(BULK_KERNELS) do lines[#lines + 1] = k end
     return with_phases(lines)
 end
@@ -114,6 +118,20 @@ test("tls-bulk fails a child that negotiated another suite", function()
     }
     assert(r.outcome == "failed", r.outcome)
     assert(string.find(r.reason, "negotiated", 1, true), r.reason)
+end)
+
+test("tls-bulk fails a child that sent other records or spoke another version", function()
+    for _, changes in ipairs({
+        { protocol = "TLSv1_2" }, { record_bytes = 128 }, { sends = 9 }, { records = 9 },
+        { bytes = 2304 },
+    }) do
+        local r = run {
+            bench = "tls-bulk", params = { "--record-bytes", "256", "--bytes", "2560" },
+            files = identity_files("ecdsa-p256"),
+            calls = { { stderr = bulk_stderr("TLS_CHACHA20_POLY1305_SHA256", 2560, 10, changes) } },
+        }
+        assert(r.stage == "bench" and r.outcome == "failed", r.stage .. " " .. r.outcome)
+    end
 end)
 
 -- tls-handshake
@@ -219,6 +237,197 @@ test("tls-key-exchange fails a missing retry and a child without ClientHellos", 
     end
 end)
 
+test("the older TLS benches refuse the ML-DSA identity", function()
+    for _, name in ipairs({ "tls-bulk", "tls-handshake", "tls-key-exchange" }) do
+        local r = run {
+            bench = name, params = { "--identity", "mldsa65" }, files = identity_files("mldsa65"),
+        }
+        assert(r.stage == "validate" and r.outcome == "refused", name .. " " .. r.stage)
+    end
+end)
+
+-- tls-negotiation
+
+local CLIENT = project_root .. "/benches/crypto/client/"
+
+local function both_identities(kind)
+    local files = identity_files(kind)
+    files[CLIENT .. kind .. "/root.der"] = ""
+    files[CLIENT .. kind .. "/leaf.der"] = ""
+    return files
+end
+
+-- What the child prints for 100 handshakes, with `changes` over a default one.
+local function negotiation_stderr(changes)
+    local all = {
+        versions = "both", group = "default", outcome = "completed", client_auth = "no",
+        identity = "ecdsa-p256", profile = "public", client_versions = "TLSv1_3:TLSv1_2",
+        server_versions = "TLSv1_3:TLSv1_2", agreed_version = "TLSv1_3",
+        agreed_group = "X25519MLKEM768", count = 100, retried = 0,
+        client_bytes = 200000, server_bytes = 210000,
+    }
+    for key, value in pairs(changes or {}) do all[key] = value end
+    local lines = {}
+    for key, value in pairs(all) do lines[#lines + 1] = key .. "=" .. value end
+    return with_phases(lines)
+end
+
+test("tls-negotiation passes its settings and both identities", function()
+    local r = run {
+        bench = "tls-negotiation",
+        params = { "--versions", "server-tls12", "--group", "x25519", "--identity", "rsa3072",
+            "--client-auth", "yes", "--count", "100" },
+        files = both_identities("rsa3072"),
+        calls = { { stderr = negotiation_stderr({
+            versions = "server-tls12", group = "x25519", identity = "rsa3072", client_auth = "yes",
+            agreed_version = "TLSv1_2", agreed_group = "x25519", server_versions = "TLSv1_2",
+        }) } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    local call = r.calls[1]
+    assert(call.argv[1] == "tls-negotiation", call.argv[1])
+    local f = flags(call.argv)
+    assert(f.versions == "server-tls12" and f.group == "x25519", "wrong argv")
+    assert(f.outcome == "completed" and f["client-auth"] == "yes" and f.count == "100", "wrong argv")
+    assert(f.root == FIXTURES .. "rsa3072/root.der", tostring(f.root))
+    assert(f.leaf == FIXTURES .. "rsa3072/leaf.der", tostring(f.leaf))
+    assert(f.key == FIXTURES .. "rsa3072/leaf-key.p8", tostring(f.key))
+    assert(f["client-root"] == CLIENT .. "rsa3072/root.der", tostring(f["client-root"]))
+    assert(f["client-leaf"] == CLIENT .. "rsa3072/leaf.der", tostring(f["client-leaf"]))
+    assert(call.measured == true, "the call is not measured")
+    assert(call.env.STRAUMR_TEST_CPU == "sandybridge", tostring(call.env.STRAUMR_TEST_CPU))
+    assert(r.record.kv.server_bytes_per_handshake == 2100, "wrong bytes")
+end)
+
+test("tls-negotiation fails handshakes that took another way", function()
+    for _, case in ipairs({
+        { {}, { agreed_version = "TLSv1_2" } },
+        { {}, { client_versions = "TLSv1_3" } },
+        { {}, { server_versions = "TLSv1_3" } },
+        { { "--versions", "server-tls12" },
+            { versions = "server-tls12", agreed_version = "TLSv1_2" } },
+        { { "--group", "p384" }, { group = "p384", agreed_group = "secp384r1", retried = 100 } },
+        { { "--group", "p384" }, { group = "p384" } },
+        { { "--outcome", "no-group" }, {} },
+        { { "--client-auth", "yes" }, {} },
+        { {}, { identity = "rsa2048" } },
+        { {}, { count = 99 } },
+        { {}, { client_bytes = 0 } },
+    }) do
+        local params = { "--count", "100" }
+        for _, word in ipairs(case[1]) do params[#params + 1] = word end
+        local r = run {
+            bench = "tls-negotiation", params = params, files = both_identities("ecdsa-p256"),
+            calls = { { stderr = negotiation_stderr(case[2]) } },
+        }
+        assert(r.stage == "bench" and r.outcome == "failed", r.stage .. " " .. r.outcome)
+    end
+end)
+
+test("tls-negotiation refuses settings that cannot go together", function()
+    for _, case in ipairs({
+        { "mldsa65" },
+        { "mldsa65", "--versions", "tls13", "--group", "x25519" },
+        { "ecdsa-p256", "--versions", "tls13", "--group", "secp384r1mlkem1024" },
+        { "ecdsa-p384", "--group", "secp384r1mlkem1024" },
+        { "ecdsa-p256", "--versions", "client-tls12", "--group", "x25519mlkem768" },
+        { "ecdsa-p256", "--group", "x25519mlkem768" },
+        { "ecdsa-p256", "--outcome", "unknown-issuer", "--client-auth", "yes" },
+        { "ecdsa-p256", "--outcome", "no-certificate", "--group", "p384" },
+        { "rsa2048", "--outcome", "no-group" },
+    }) do
+        local params = { "--identity", case[1] }
+        for i = 2, #case do params[#params + 1] = case[i] end
+        local r = run {
+            bench = "tls-negotiation", params = params, files = both_identities(case[1]),
+        }
+        assert(r.stage == "validate" and r.outcome == "refused", r.stage .. " " .. r.outcome)
+    end
+end)
+
+-- signature and key-agreement
+
+local RSA = project_root .. "/devtools/bench/fixtures/rsa/"
+
+local function signature_stderr(op, key, threads, count, busy, scheme)
+    local lines = {
+        "op=" .. op, "key=" .. key, "scheme=" .. (scheme or "x0804"), "signature_bytes=256",
+        "threads=" .. threads, "count=" .. count, "fold=1",
+    }
+    if busy ~= nil then lines[#lines + 1] = "cache_busy=" .. busy end
+    return with_phases(lines)
+end
+
+test("signature passes the RSA key and the threads, and counts the busy cache", function()
+    local r = run {
+        bench = "signature", params = { "--key", "rsa2048", "--threads", "4", "--count", "1000" },
+        files = { [RSA .. "rsa2048.pem"] = "" },
+        calls = { { stderr = signature_stderr("sign", "rsa2048", 4, 1000, 250) } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    local f = flags(r.calls[1].argv)
+    assert(r.calls[1].argv[1] == "signature", r.calls[1].argv[1])
+    assert(f.op == "sign" and f.key == "rsa2048" and f.threads == "4", "wrong argv")
+    assert(f.count == "1000" and f.pem == RSA .. "rsa2048.pem", "wrong argv")
+    assert(r.record.kv.busy_per_op == 0.25, tostring(r.record.kv.busy_per_op))
+    assert(r.record.kv.ops_per_second == 20, tostring(r.record.kv.ops_per_second))
+end)
+
+test("signature passes no file for a key that has none", function()
+    local r = run {
+        bench = "signature",
+        params = { "--key", "mldsa87", "--op", "keygen", "--count", "10" },
+        calls = { { stderr = signature_stderr("keygen", "mldsa87", 1, 10, nil, "x0906") } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    assert(flags(r.calls[1].argv).pem == nil, "a file")
+    assert(r.record.kv.busy_per_op == nil, "no RSA key, no cache")
+end)
+
+test("signature refuses RSA key generation and a count that does not split", function()
+    for _, params in ipairs({
+        { "--key", "rsa2048", "--op", "keygen" },
+        { "--key", "rsa2048", "--op", "keygen", "--count", "1" },
+        { "--key", "rsa2048", "--threads", "3", "--count", "100" },
+    }) do
+        local r = run {
+            bench = "signature", params = params, files = { [RSA .. "rsa2048.pem"] = "" },
+        }
+        assert(r.stage == "validate" and r.outcome == "refused", r.stage .. " " .. r.outcome)
+    end
+end)
+
+test("signature fails a child that ran other work or did not count", function()
+    for _, stderr in ipairs({
+        signature_stderr("verify", "rsa2048", 1, 100, 0),
+        signature_stderr("sign", "rsa3072", 1, 100, 0),
+        signature_stderr("sign", "rsa2048", 2, 100, 0),
+        signature_stderr("sign", "rsa2048", 1, 99, 0),
+        signature_stderr("sign", "rsa2048", 1, 100),
+        signature_stderr("sign", "rsa2048", 1, 100, 0, "x0805"),
+    }) do
+        local r = run {
+            bench = "signature", params = { "--key", "rsa2048", "--count", "100" },
+            files = { [RSA .. "rsa2048.pem"] = "" }, calls = { { stderr = stderr } },
+        }
+        assert(r.stage == "bench" and r.outcome == "failed", r.stage .. " " .. r.outcome)
+    end
+end)
+
+test("key-agreement passes group and count, and fails another curve", function()
+    for _, case in ipairs({ { 65, "completed" }, { 97, "failed" } }) do
+        local r = run {
+            bench = "key-agreement", params = { "--group", "p256", "--count", "100" },
+            calls = { { stderr = with_phases({
+                "group=p256", "share_bytes=" .. case[1], "count=100", "fold=3", "kernel_x25519=scalar",
+            }) } },
+        }
+        assert(r.stage == "bench" and r.outcome == case[2], tostring(r.reason))
+        local f = flags(r.calls[1].argv)
+        assert(f.group == "p256" and f.count == "100", "wrong argv")
+    end
+end)
+
 -- digest
 
 local function digest_stderr(algo, bytes, updates)
@@ -268,7 +477,7 @@ test("mlkem passes op and count", function()
     assert(r.outcome == "completed", r.reason)
     local f = flags(r.calls[1].argv)
     assert(r.calls[1].argv[1] == "mlkem", r.calls[1].argv[1])
-    assert(f.op == "decapsulate" and f["param-set"] == nil and f.count == "1000", "wrong argv")
+    assert(f.op == "decapsulate" and f.set == nil and f.count == "1000", "wrong argv")
     assert(r.record.child.kernel_keccak_x4 == "scalar", tostring(r.record.child.kernel_keccak_x4))
 end)
 
@@ -280,6 +489,20 @@ test("mlkem fails a child that ran another count", function()
         }) } },
     }
     assert(r.outcome == "failed", r.outcome)
+end)
+
+test("mlkem passes --set only if it is given, and checks it", function()
+    for _, case in ipairs({ { 1568, "completed" }, { 1184, "failed" } }) do
+        local r = run {
+            bench = "mlkem", params = { "--set", "1024", "--count", "1000" },
+            calls = { { stderr = with_phases({
+                "op=keygen", "public_key_bytes=" .. case[1], "kernel_keccak_x4=scalar",
+                "count=1000", "fold=0",
+            }) } },
+        }
+        assert(r.outcome == case[2], tostring(r.reason))
+        assert(flags(r.calls[1].argv).set == "1024", "wrong argv")
+    end
 end)
 
 -- ct-eq

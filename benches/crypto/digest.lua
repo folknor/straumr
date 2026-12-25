@@ -49,7 +49,7 @@ function validate(params)
     end
 end
 
-function bench(params)
+function bench(params, keys)
     local bytes = bytes_for(params)
     local r = binary_with(result.options(params.mask), "digest", {
         algo = params.algo,
@@ -59,7 +59,7 @@ function bench(params)
     local child = result.parse(r, {
         "setup_ms", "window_ms", "teardown_ms", "algo", "bytes", "updates",
         "digest_prefix", "kernel_sha256",
-    })
+    }, keys)
     if child.algo ~= params.algo then
         fail("the child hashed " .. tostring(child.algo) .. ", not " .. params.algo)
     end
@@ -67,4 +67,5 @@ function bench(params)
         fail("the child hashed " .. tostring(child.bytes) .. " bytes, not " .. bytes)
     end
     record.child = child
+    result.per_op(child, child.updates)
 end

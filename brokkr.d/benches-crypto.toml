@@ -1,4 +1,5 @@
-# -- crypto: symmetric crypto, digests, ML-KEM and constant-time comparison
+# -- crypto: handshakes and records in memory, public-key operations, digests
+# and constant-time comparison
 #
 # Compare CPU masks to see which kernels Sandy Bridge can use. For ct-eq,
 # vary the length to measure how word and tail processing scale with a
@@ -17,6 +18,11 @@
 # generator, one directory per kind: the CA certificate, the leaf for
 # "localhost" and its PKCS#8 key. Each file is its own file entry, bound by
 # the `root`, `leaf` and `key` params under the `identity` the run picks.
+# benches/crypto/client has a certificate for client authentication for each of
+# those keys, with its own root (benches/crypto/client/make.sh).
+#
+# The Poly1305 of ChaCha20-Poly1305 cannot be measured by itself: nothing public
+# reaches it. tls-bulk has it together with the cipher.
 
 [data.tls_identity.ecdsa-p256.root.der]
 file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
@@ -32,14 +38,74 @@ file = "devtools/bench/fixtures/tls/rsa2048/leaf.der"
 [data.tls_identity.rsa2048.key.p8]
 file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
 
+[data.tls_identity.ecdsa-p384.root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/root.der"
+[data.tls_identity.ecdsa-p384.leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf.der"
+[data.tls_identity.ecdsa-p384.key.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf-key.p8"
+
+[data.tls_identity.rsa3072.root.der]
+file = "devtools/bench/fixtures/tls/rsa3072/root.der"
+[data.tls_identity.rsa3072.leaf.der]
+file = "devtools/bench/fixtures/tls/rsa3072/leaf.der"
+[data.tls_identity.rsa3072.key.p8]
+file = "devtools/bench/fixtures/tls/rsa3072/leaf-key.p8"
+
+[data.tls_identity.mldsa65.root.der]
+file = "devtools/bench/fixtures/tls/mldsa65/root.der"
+[data.tls_identity.mldsa65.leaf.der]
+file = "devtools/bench/fixtures/tls/mldsa65/leaf.der"
+[data.tls_identity.mldsa65.key.p8]
+file = "devtools/bench/fixtures/tls/mldsa65/leaf-key.p8"
+
+[data.tls_client.ecdsa-p256.root.der]
+file = "benches/crypto/client/ecdsa-p256/root.der"
+[data.tls_client.ecdsa-p256.leaf.der]
+file = "benches/crypto/client/ecdsa-p256/leaf.der"
+
+[data.tls_client.ecdsa-p384.root.der]
+file = "benches/crypto/client/ecdsa-p384/root.der"
+[data.tls_client.ecdsa-p384.leaf.der]
+file = "benches/crypto/client/ecdsa-p384/leaf.der"
+
+[data.tls_client.rsa2048.root.der]
+file = "benches/crypto/client/rsa2048/root.der"
+[data.tls_client.rsa2048.leaf.der]
+file = "benches/crypto/client/rsa2048/leaf.der"
+
+[data.tls_client.rsa3072.root.der]
+file = "benches/crypto/client/rsa3072/root.der"
+[data.tls_client.rsa3072.leaf.der]
+file = "benches/crypto/client/rsa3072/leaf.der"
+
+[data.tls_client.mldsa65.root.der]
+file = "benches/crypto/client/mldsa65/root.der"
+[data.tls_client.mldsa65.leaf.der]
+file = "benches/crypto/client/mldsa65/leaf.der"
+
+# The keys of the signature bench. Only the RSA ones are files: the instrument
+# makes the others from fixed bytes, which gives the same key on any revision.
+[data.signature_key.ecdsa-p256.none]
+[data.signature_key.ecdsa-p384.none]
+[data.signature_key.mldsa44.none]
+[data.signature_key.mldsa65.none]
+[data.signature_key.mldsa87.none]
+[data.signature_key.rsa2048.pem]
+file = "devtools/bench/fixtures/rsa/rsa2048.pem"
+[data.signature_key.rsa3072.pem]
+file = "devtools/bench/fixtures/rsa/rsa3072.pem"
+[data.signature_key.rsa4096.pem]
+file = "devtools/bench/fixtures/rsa/rsa4096.pem"
+
 [bench_params.crypto_build]
-build = { from = "data.build", default = "sandybridge", help = "compile for this CPU (native), Sandy Bridge (sandybridge) or the generic x86-64 baseline (x86-64)" }
+build = { from = "data.build", default = "sandybridge", help = "compile for this CPU (native), Sandy Bridge (sandybridge) or the generic x86-64 baseline (x86-64), or count allocations instead of timing (allocations)" }
 
 [bench_params.crypto_mask]
 mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 
 [bench_params.tls_identity]
-identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity; tls-handshake and TLS 1.2 bulk suites require ecdsa-p256" }
+identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity; tls-handshake and TLS 1.2 bulk suites require ecdsa-p256, and mldsa65 is for tls-negotiation alone" }
 root = { from = "data.tls_identity.{identity}.root", default_only = true, help = "the CA certificate (bound from identity)" }
 leaf = { from = "data.tls_identity.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
 key = { from = "data.tls_identity.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }
@@ -57,7 +123,7 @@ profile = "release"
 uses = ["crypto_build", "crypto_mask", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 params.suite = { choices = ["tls13-aes128-gcm", "tls13-aes256-gcm", "tls13-chacha20", "tls12-ecdhe-ecdsa-aes128-gcm", "tls12-ecdhe-ecdsa-chacha20"], default = "tls13-chacha20", help = "the suite both sides are restricted to" }
-params.record-bytes = { integer = "u32", min = 1, max = 16384, default = "16384", help = "plaintext bytes per send, one record each: 16384 full records, 256 small ones" }
+params.record-bytes = { integer = "u32", min = 1, max = 16384, default = "16384", help = "plaintext bytes per send, one record each: 16384 full records, 256 small ones; the script says which sizes reach which ChaCha20 and Poly1305 code" }
 params.bytes = { integer = "u64", min = 1, help = "plaintext bytes moved in the window, a multiple of record-bytes; unset, the script's per-suite default" }
 
 [bench.tls-handshake]
@@ -92,6 +158,59 @@ params.shares = { choices = ["hybrid", "hybrid-p384", "p384"], default = "hybrid
 params.server = { choices = ["hybrid", "p384", "x25519"], default = "hybrid", help = "the one group the server accepts; without a share for it there is a retry" }
 params.count = { integer = "u64", min = 1, default = "50000", help = "ClientHellos or handshakes in the window" }
 
+[bench.tls-negotiation]
+script_file = "../benches/crypto/tls-negotiation.lua"
+description = "Whole TLS handshakes by the versions, group and identity of the ends, with client authentication, or refused"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "Added: a fixed count of handshakes between two Connections, each held to what the first one settled" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["crypto_build", "crypto_mask", "tls_identity"]
+rustflags = [{ from_param = "build" }]
+params.versions = { choices = ["both", "tls12", "tls13", "server-tls12", "client-tls12"], default = "both", help = "what the ends permit: both of them both versions, or one version, or one end TLS 1.2 alone" }
+params.group = { choices = ["default", "x25519mlkem768", "p384", "x25519", "secp384r1mlkem1024"], default = "default", help = "default leaves both ends their groups; a name is all that either exchanges keys with. No server of the crate takes P-256" }
+params.client-auth = { choices = ["no", "yes"], default = "no", help = "yes: the client has a certificate too, with a key of the same kind" }
+params.outcome = { choices = ["completed", "no-group", "unknown-issuer", "no-certificate"], default = "completed", help = "how it ends: no-group (the client has P-256 alone), unknown-issuer (the client refuses the server) or no-certificate (the server refuses the client)" }
+params.client-root = { from = "data.tls_client.{identity}.root", default_only = true, help = "the CA of the client (bound from identity)" }
+params.client-leaf = { from = "data.tls_client.{identity}.leaf", default_only = true, help = "the client certificate (bound from identity)" }
+params.count = { integer = "u64", min = 1, help = "handshakes in the window; unset, the script's default for the outcome and identity" }
+
+[bench.signature]
+script_file = "../benches/crypto/signature.lua"
+description = "Sign, verify or generate a key as a TLS 1.3 handshake does, on one or more threads that share the key"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "Added: LocalSigner and the signature registry over fixed keys, messages and randomness" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["crypto_build", "crypto_mask"]
+rustflags = [{ from_param = "build" }]
+params.op = { choices = ["sign", "verify", "keygen"], default = "sign", help = "the operation; there is no keygen for RSA, whose time is luck" }
+params.key = { from = "data.signature_key", default = "ecdsa-p256", help = "the kind of key" }
+params.pem = { from = "data.signature_key.{key}", default_only = true, help = "the RSA key, none for the others (bound from key)" }
+params.threads = { integer = "u32", min = 1, max = 256, default = "1", help = "threads that share the key and split the count evenly" }
+params.count = { integer = "u64", min = 1, help = "operations of all threads together, a multiple of threads; unset, the script's default for the key and operation, the same for every number of threads" }
+
+[bench.key-agreement]
+script_file = "../benches/crypto/key-agreement.lua"
+description = "One end of an X25519, P-256 or P-384 key exchange: a new key, its share and the secret"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "Added: straumr_tls::ec, the only way to a P-256 exchange, which no server of the crate takes" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["crypto_build", "crypto_mask"]
+rustflags = [{ from_param = "build" }]
+params.group = { choices = ["x25519", "p256", "p384"], default = "p256", help = "the curve" }
+params.count = { integer = "u64", min = 1, help = "key exchanges in the window; unset, the script's default for the group" }
+
 [bench.digest]
 script_file = "../benches/crypto/digest.lua"
 description = "One streaming hash over a fixed byte count through straumr_tls::hash"
@@ -110,10 +229,11 @@ params.bytes = { integer = "u64", min = 1, help = "bytes hashed in the window, a
 
 [bench.mlkem]
 script_file = "../benches/crypto/mlkem.lua"
-description = "A fixed count of ML-KEM-768 keygen, encapsulate or decapsulate through straumr_tls::mlkem"
+description = "A fixed count of ML-KEM-768 or -1024 keygen, encapsulate or decapsulate through straumr_tls::mlkem"
 version = 1
 date = 2026-12-21
 changelog = [
+  { date = 2026-12-25, note = "Added --set 1024. Without it the work, and what runs pair on, is as before" },
   { version = 1, date = 2026-12-21, note = "Added: deterministic ML-KEM-768 operations, the public caller of the multi-lane Keccak" },
 ]
 target = "straumr-bench"
@@ -121,6 +241,7 @@ profile = "release"
 uses = ["crypto_build", "crypto_mask"]
 rustflags = [{ from_param = "build" }]
 params.op = { choices = ["keygen", "encapsulate", "decapsulate"], default = "keygen", help = "the operation" }
+params.set = { choices = ["1024"], help = "ML-KEM-1024; unset, ML-KEM-768, whose runs then go on from the earlier ones" }
 params.count = { integer = "u64", min = 1, default = "3000000", help = "operations in the window (about a minute at the 19 to 24 us an operation took in calibration)" }
 
 [bench.ct-eq]
