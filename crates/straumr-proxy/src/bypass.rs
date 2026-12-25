@@ -121,7 +121,7 @@ impl Bypass {
                 && match &entry.rule {
                     Rule::Everything => true,
                     Rule::Local => ip.is_none() && !host.contains('.'),
-                    Rule::Host(pattern) => ip.is_none() && pattern.matches(host),
+                    Rule::Host(pattern) => pattern.matches(&target.host),
                     Rule::Glob(pattern) => glob(pattern, host),
                     Rule::AddressGlob(pattern) => ip.is_some_and(|a| glob(pattern, &a.to_string())),
                     Rule::Network(network, bits) => {
@@ -161,8 +161,9 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
         let (bits, port) = split_port(rest)?;
         return Some((network(address, bits)?, port));
     }
-    let (host, port) = split_port(&entry)?;
-    let host = host.strip_suffix('.').unwrap_or(host);
+    let (written, port) = split_port(&entry)?;
+    // A pattern of a name takes the root dot off by itself, and only one.
+    let host = written.strip_suffix('.').unwrap_or(written);
     let literal = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
@@ -175,20 +176,17 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
     if host.contains(['[', ']', '<', '>', '@', '\\', ':']) {
         return None;
     }
-    let below = host.strip_prefix("*.").or(host.strip_prefix('.'));
+    let below = written.strip_prefix("*.").or(written.strip_prefix('.'));
     if let Some(name) = below
+        // `*.` is every host with a root dot, and no domain.
+        && !name.is_empty()
         && !name.contains(['*', '?'])
     {
-        return Some((
-            Rule::Host(HostPattern::Domain {
-                name: idna(name)?,
-                // To Windows this is a wildcard before a dot like any other.
-                // The CFNetwork that Apple published wants a label there too,
-                // and a test in `system::cfnetwork` asks the present one.
-                apex: !matches!(dialect, Dialect::WinInet | Dialect::MacOs),
-            }),
-            port,
-        ));
+        // To Windows this is a wildcard before a dot like any other.
+        // The CFNetwork that Apple published wants a label there too,
+        // and a test in `system::cfnetwork` asks the present one.
+        let apex = !matches!(dialect, Dialect::WinInet | Dialect::MacOs);
+        return Some((Rule::Host(HostPattern::below(name, apex)?), port));
     }
     if host.contains(['*', '?']) {
         let numeric = host
@@ -201,24 +199,18 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
         };
         return Some((rule, port));
     }
-    let name = idna(host)?;
     let covers = matches!(
         dialect,
         Dialect::NoProxy | Dialect::Kde | Dialect::KdeReversed
     );
-    let rule = if covers {
-        Rule::Host(HostPattern::Domain { name, apex: true })
+    let pattern = if covers {
+        HostPattern::below(written, true)
     } else {
-        Rule::Host(HostPattern::Exact(name))
+        HostPattern::exact(written)
     };
-    Some((rule, port))
-}
-/// Targets are in their ASCII form, so a listed name has to be as well.
-fn idna(name: &str) -> Option<String> {
-    match url::Host::parse(name).ok()? {
-        url::Host::Domain(d) => Some(d),
-        _ => None,
-    }
+    // What is left can still be the short form of an address, such as `10.1`. It more
+    // likely means a prefix than 10.0.0.1, so it is skipped, which can be asked about.
+    Some((Rule::Host(pattern.filter(HostPattern::is_name)?), port))
 }
 /// `10.0.0.0/8`, `[2001:db8::]/32` and the macOS short form `169.254/16`.
 fn network(address: &str, bits: &str) -> Option<Rule> {
@@ -516,6 +508,10 @@ mod tests {
             (".example.com", "http://a.example.com/", true),
             ("*.example.com", "http://a.example.com/", true),
             ("example.com.", "http://example.com/", true),
+            ("example.com..", "http://example.com/", false),
+            ("*.", "http://anywhere.x/", true),
+            // The short form of an address could as well be meant as a prefix.
+            ("10.1", "http://10.0.0.1/", false),
             ("a.x, b.x c.x", "http://c.x/", true),
             ("a.x,,  ,b.x", "http://b.x/", true),
             ("", "http://b.x/", false),

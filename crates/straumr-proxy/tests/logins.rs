@@ -344,7 +344,7 @@ fn ntlm_on_one_connection() {
             .unwrap();
         be_target(&mut s);
     });
-    let ntlm = Arc::new(Ntlm::new(LoginPolicy::new(["127.0.0.1"])));
+    let ntlm = Arc::new(Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap()));
     let c = through(&format!("http://Domain%5CUser:Password@{addr}")).with_login(ntlm);
     greet(&mut c.connect_blocking(&at(25)).unwrap());
     assert_eq!(connections.load(SeqCst), 1);
@@ -402,7 +402,7 @@ fn ntlm_without_random_numbers_sends_no_answer() {
         }
     });
     let source = Arc::new(Halting::default());
-    let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]))
+    let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap())
         .with_sources(Arc::clone(&source) as Arc<dyn EntropySource>, || {
             std::time::UNIX_EPOCH
         });

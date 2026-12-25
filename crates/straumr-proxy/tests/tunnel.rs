@@ -1144,7 +1144,7 @@ fn a_login_is_judged_only_by_answers_to_a_proof() {
             ));
         }
     });
-    let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]));
+    let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap());
     let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(ntlm));
     for _ in 0..2 {
         let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));

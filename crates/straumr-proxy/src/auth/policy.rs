@@ -1,5 +1,5 @@
 use crate::{
-    Proxy,
+    Error, InvalidInput, Proxy, Result,
     host::{HostPattern, Loopback, loopback},
 };
 
@@ -11,24 +11,28 @@ pub struct LoginPolicy {
     plain: bool,
 }
 impl LoginPolicy {
-    /// Host names, or `*.suffix` for every host below a domain.
-    pub fn new<S: AsRef<str>>(hosts: impl IntoIterator<Item = S>) -> Self {
-        Self {
-            hosts: hosts
-                .into_iter()
-                .map(|h| {
-                    let name = h.as_ref().trim_end_matches('.').to_ascii_lowercase();
-                    match name.strip_prefix("*.") {
-                        Some(suffix) => HostPattern::Domain {
-                            name: suffix.into(),
-                            apex: false,
-                        },
-                        None => HostPattern::Exact(name),
-                    }
-                })
-                .collect(),
+    /// Hosts, or `*.suffix` for every host below a domain. A host is a name or an
+    /// address, with no port, and is read as that of a proxy's URL is: `B\u{fc}cher.example`,
+    /// `[::1]` and `127.1` mean what they mean there.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidInput::LoginHost`] if an entry is neither. It could never match, and a
+    /// proxy that is not listed can be sent the password as Basic instead.
+    pub fn new<S: AsRef<str>>(hosts: impl IntoIterator<Item = S>) -> Result<Self> {
+        let pattern = |entry: S| {
+            let entry = entry.as_ref();
+            // A wildcard grants access to subdomains only. List the apex separately.
+            let pattern = match entry.strip_prefix("*.") {
+                Some(suffix) => HostPattern::below(suffix, false),
+                None => HostPattern::exact(entry),
+            };
+            pattern.ok_or(Error::Invalid(InvalidInput::LoginHost))
+        };
+        Ok(Self {
+            hosts: hosts.into_iter().map(pattern).collect::<Result<_>>()?,
             plain: false,
-        }
+        })
     }
     /// Also log in over plain HTTP, where the exchange can be relayed. An
     /// `https` proxy and a loopback address need no permission.
@@ -40,10 +44,7 @@ impl LoginPolicy {
         if proxy.scheme.is_socks() {
             return false;
         }
-        let host = proxy.host();
-        let host = host.as_str();
-        // A wildcard grants access to subdomains only. List the apex separately.
-        let listed = self.hosts.iter().any(|pattern| pattern.matches(host));
+        let listed = self.hosts.iter().any(|entry| entry.matches(&proxy.host));
         listed
             && (self.plain
                 || proxy.scheme == crate::Scheme::Https
@@ -66,7 +67,8 @@ mod tests {
             "localhost",
             "*.localhost",
             "::ffff:127.0.0.1",
-        ]);
+        ])
+        .unwrap();
         for (url, expected) in [
             ("https://p.corp", true),
             ("http://p.corp", false),
@@ -82,5 +84,45 @@ mod tests {
             assert_eq!(allows(&policy, url), expected, "{url}");
         }
         assert!(allows(&policy.allow_plain_http(), "http://p.corp"));
+    }
+
+    /// Whichever way a host is written, it is the one that the proxy's URL names.
+    #[test]
+    fn an_entry_is_read_as_the_host_of_a_proxy_is() {
+        for (entry, url) in [
+            ("b\u{fc}cher.corp", "https://b\u{fc}cher.corp"),
+            ("*.b\u{fc}cher.corp", "https://p.xn--bcher-kva.corp"),
+            ("[::1]", "https://[::1]"),
+            ("0:0:0:0:0:0:0:1", "https://[::1]"),
+            ("127.1", "https://127.0.0.1"),
+            ("10.0.0.1", "https://[::ffff:10.0.0.1]"),
+            ("::ffff:10.0.0.1", "https://10.0.0.1"),
+        ] {
+            let policy = LoginPolicy::new([entry]).unwrap();
+            assert!(policy.allows(&Proxy::parse(url).unwrap()), "{entry}");
+        }
+    }
+
+    /// One that could not match says so, whatever the others are.
+    #[test]
+    fn an_entry_that_is_no_host_is_an_error() {
+        for entry in [
+            "",
+            "*",
+            "*.",
+            "*.*.corp",
+            "p*.corp",
+            "p.corp:8080",
+            "https://p.corp",
+            "[::1]:8080",
+            "*.10.0.0.1",
+            "p..corp",
+        ] {
+            let policy = LoginPolicy::new(["p.corp", entry]);
+            assert!(
+                matches!(policy, Err(Error::Invalid(InvalidInput::LoginHost))),
+                "{entry}"
+            );
+        }
     }
 }

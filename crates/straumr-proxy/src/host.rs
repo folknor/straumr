@@ -39,15 +39,16 @@ pub(crate) fn parse_host(text: &str) -> Option<Host<String>> {
             if d.ends_with('.') {
                 d.pop();
             }
-            // After IDNA and removal of the root dot, DNS wire format
-            // costs two more bytes (the first length and the root).
-            if d.len() > 253 || d.split('.').any(|label| !(1..=63).contains(&label.len())) {
-                return None;
-            }
-            Some(Host::Domain(d))
+            fits_dns(&d, 0).then_some(Host::Domain(d))
         }
         host => Some(host),
     }
+}
+/// Whether DNS can have this name, which is in ASCII and without the root dot, with
+/// `reserved` more bytes in front of it.
+pub(crate) fn fits_dns(name: &str, reserved: usize) -> bool {
+    // The wire format costs two more bytes: the first length and the root.
+    reserved + name.len() <= 253 && name.split('.').all(|label| (1..=63).contains(&label.len()))
 }
 pub(crate) fn parse_port(port: &str) -> Option<u16> {
     if !port.bytes().all(|b| b.is_ascii_digit()) {
@@ -71,25 +72,61 @@ pub(crate) fn split_port(text: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
-/// A DNS label match. Callers normalize names according to their own syntax.
+/// The hosts that an entry of a list means. Made from text only here, by the rules that
+/// the hosts it is compared with have gone through too: any others, and an entry could
+/// be one that never matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HostPattern {
-    Exact(String),
-    Domain { name: String, apex: bool },
+pub(crate) struct HostPattern {
+    host: Host<String>,
+    reach: Reach,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    Itself,
+    Below { apex: bool },
 }
 
 impl HostPattern {
-    pub(crate) fn matches(&self, host: &str) -> bool {
-        match self {
-            Self::Exact(name) => host == name,
-            Self::Domain { name, apex } => {
-                (*apex && host == name)
+    /// This host alone. None if it is none.
+    pub(crate) fn exact(text: &str) -> Option<Self> {
+        Some(Self {
+            host: literal(text)?,
+            reach: Reach::Itself,
+        })
+    }
+    /// Every host below this domain, and with `apex` the domain itself. None for an
+    /// address, which has nothing below it.
+    pub(crate) fn below(text: &str, apex: bool) -> Option<Self> {
+        let host = literal(text)?;
+        matches!(host, Host::Domain(_)).then_some(Self {
+            host,
+            reach: Reach::Below { apex },
+        })
+    }
+    pub(crate) fn is_name(&self) -> bool {
+        matches!(self.host, Host::Domain(_))
+    }
+    /// Addresses are compared as peers, so a mapped one is its IPv4 address.
+    pub(crate) fn matches(&self, host: &Host<String>) -> bool {
+        let (Host::Domain(name), Host::Domain(host)) = (&self.host, host) else {
+            return ip(&self.host).is_some_and(|own| Some(own) == ip(host));
+        };
+        match self.reach {
+            Reach::Itself => host == name,
+            Reach::Below { apex } => {
+                (apex && host == name)
                     || host
                         .strip_suffix(name.as_str())
                         .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
             }
         }
     }
+}
+/// URLs allow a `*` in a host. In a list it is a wildcard in a place where there can be
+/// none. It is looked for afterwards, since IDNA and percent-encoding can write it in
+/// other ways.
+fn literal(text: &str) -> Option<Host<String>> {
+    parse_host(text).filter(|host| !matches!(host, Host::Domain(name) if name.contains('*')))
 }
 
 #[cfg(test)]
@@ -118,13 +155,34 @@ mod tests {
     #[test]
     fn apex_policy_and_label_boundary() {
         for apex in [false, true] {
-            let pattern = HostPattern::Domain {
-                name: "example.test".into(),
-                apex,
-            };
-            assert_eq!(pattern.matches("example.test"), apex);
-            assert!(pattern.matches("sub.example.test"));
-            assert!(!pattern.matches("notexample.test"));
+            let pattern = HostPattern::below("example.test", apex).unwrap();
+            let matches = |host| pattern.matches(&parse_host(host).unwrap());
+            assert_eq!(matches("example.test"), apex);
+            assert!(matches("sub.example.test"));
+            assert!(!matches("notexample.test"));
+        }
+    }
+
+    #[test]
+    fn a_pattern_is_a_host_and_an_address_has_nothing_below_it() {
+        for text in [
+            "",
+            ".",
+            "a..",
+            "a..b",
+            "*",
+            "a.*",
+            "a%2Ab.x",
+            "\u{ff0a}.x",
+            "a:1",
+            "a b",
+        ] {
+            assert_eq!(HostPattern::exact(text), None, "{text}");
+            assert_eq!(HostPattern::below(text, true), None, "{text}");
+        }
+        for text in ["127.0.0.1", "127.1", "::1", "[::1]"] {
+            assert!(HostPattern::exact(text).is_some(), "{text}");
+            assert_eq!(HostPattern::below(text, true), None, "{text}");
         }
     }
 }

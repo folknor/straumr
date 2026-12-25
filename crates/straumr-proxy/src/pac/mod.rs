@@ -73,8 +73,8 @@ fn parse_entry(entry: &str) -> Option<Route> {
     let scheme = Scheme::from_vocabulary(word, Vocabulary::Pac)?;
     // A host, an address literal and a port, nothing else: a second address,
     // a login, a path, a query or a fragment would make `Proxy::parse` read
-    // something the script did not plainly name, and a name longer than DNS
-    // allows is no host.
+    // something the script did not plainly name. The length only spares the
+    // parser what cannot be a host: whether DNS can have the name it decides.
     let allowed = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']');
     if place.len() > 300 || !place.chars().all(allowed) {
         return None;

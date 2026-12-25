@@ -6,6 +6,7 @@ use crate::{
         Unanswered, aside,
         bounded::{Unread, read_within},
     },
+    host::fits_dns,
     system::process::run_unless,
     tuning::files,
 };
@@ -35,9 +36,7 @@ fn domains(fqdn: &str) -> Vec<String> {
     let mut candidates = std::iter::successors(Some(domain.as_str()), |domain| {
         domain.split_once('.').map(|(_, parent)| parent)
     })
-    .filter(|domain| {
-        "wpad.".len() + domain.len() <= 253 && domain.split('.').all(|label| label.len() <= 63)
-    })
+    .filter(|domain| fits_dns(domain, "wpad.".len()))
     .peekable();
     // Skip overlong candidates before parsing, so a usable parent survives.
     // Judge the name that would be asked for: the list may know a suffix only by

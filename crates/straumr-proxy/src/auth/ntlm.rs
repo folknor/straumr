@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn direct_start_enforces_login_policy() {
-        let client = Ntlm::new(LoginPolicy::new(["listed"]));
+        let client = Ntlm::new(LoginPolicy::new(["listed"]).unwrap());
         for url in ["https://u:p@other", "http://u:p@listed"] {
             let proxy = Proxy::parse(url).unwrap();
             assert!(client.start(LoginScheme::Ntlm, &proxy).is_err());

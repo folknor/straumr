@@ -65,7 +65,7 @@ fn host_suffix_semantics() {
     use straumr_proxy::{Bypass, Dialect, LoginPolicy, Proxy};
 
     let bypass = Bypass::parse("*.edge.example", Dialect::NoProxy);
-    let login = LoginPolicy::new(["*.edge.example"]);
+    let login = LoginPolicy::new(["*.edge.example"]).unwrap();
     let pac = script(
         "function FindProxyForURL(url, host) { return '' + dnsDomainIs(host, 'edge.example'); }",
     );

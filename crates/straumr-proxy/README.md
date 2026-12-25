@@ -107,7 +107,8 @@ and `socks5h://` delegate DNS resolution to the proxy.
 - **Negotiate and NTLM**: Provide a `LoginProvider` via
   `ProxyConnector::with_login`: `Sspi` on Windows (Negotiate/NTLM) or `Ntlm`
   (NTLMv2 in pure Rust on all platforms, using `DOMAIN\user` credentials). Both
-  authenticate only to proxies allowed by their `LoginPolicy`; plain HTTP
+  authenticate only to proxies allowed by their `LoginPolicy`, which refuses an
+  entry that is no host; plain HTTP
   requires explicit opt-in outside loopback.
 - **Refusal memory**: Refused credentials are remembered and not re-sent until
   `ProxyConnector::clear_refusals()`, preventing retries from locking accounts.
