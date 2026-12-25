@@ -4,7 +4,7 @@ use crate::hash::sha256;
 use crate::rng::OsRng;
 use crate::test_util::from_hex;
 use std::fs;
-use straumr_test_support::{Scratch, fixtures, require_path};
+use straumr_test_support::{Scratch, fixtures, require_peer};
 const SETS: [ParameterSet; 3] = [
     ParameterSet::MlDsa44,
     ParameterSet::MlDsa65,
@@ -232,9 +232,8 @@ fn openssl() {
         }
     }
     let dir = Scratch::new("mldsa");
-    let exe = require_path("openssl");
     let run = |args: &[&str]| {
-        let output = std::process::Command::new(&exe)
+        let output = require_peer("openssl")
             .args(args)
             .current_dir(dir.path())
             .output()
@@ -246,17 +245,6 @@ fn openssl() {
         );
         output.stdout
     };
-    let version = run(&["version"]);
-    let version = core::str::from_utf8(&version).unwrap();
-    eprintln!("{exe:?} {version}");
-    let mut fields = version.split_whitespace();
-    assert_eq!(fields.next(), Some("OpenSSL"));
-    let mut numbers = fields
-        .next()
-        .unwrap()
-        .split('.')
-        .map(|n| n.parse::<u32>().unwrap());
-    assert!((numbers.next().unwrap(), numbers.next().unwrap()) >= (3, 5));
     let msg = b"Straumr ML-DSA interop";
     let write = |file: &str, data: &[u8]| fs::write(dir.path().join(file), data).unwrap();
     write("msg", msg);

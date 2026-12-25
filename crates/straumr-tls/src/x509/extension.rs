@@ -47,7 +47,7 @@ impl Extension {
 
 /// One entry in `subjectAltName` / `issuerAltName` / a `nameConstraints`
 /// permitted / excluded subtree. Mirrors RFC 5280 §4.2.1.6 `GeneralName`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum GeneralName {
     /// `dNSName` (`[2] IA5String`). Encoded as ASCII.
     Dns(String),
@@ -64,6 +64,19 @@ pub enum GeneralName {
     /// of (RFC 5280 §4.2.1.10), an empty one all of them. In a
     /// `subjectAltName` it cannot be empty.
     DirectoryName(Name),
+}
+
+impl core::fmt::Debug for GeneralName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Dns(_) => "Dns(..)",
+            Self::IpV4(_) => "IpV4(..)",
+            Self::IpV6(_) => "IpV6(..)",
+            Self::Email(_) => "Email(..)",
+            Self::Uri(_) => "Uri(..)",
+            Self::DirectoryName(_) => "DirectoryName(..)",
+        })
+    }
 }
 
 impl GeneralName {

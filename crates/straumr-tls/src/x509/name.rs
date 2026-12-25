@@ -144,7 +144,7 @@ impl core::fmt::Debug for NameAttribute<'_> {
         for (i, arc) in self.arcs.iter().enumerate() {
             write!(f, "{}{arc}", if i == 0 { "" } else { "." })?;
         }
-        write!(f, "={:?}", self.value())
+        Ok(())
     }
 }
 
@@ -187,7 +187,7 @@ impl<T: ToName + ?Sized> ToName for &T {
 /// Nothing that is read is given as this type, and there is no way to it from a
 /// [`Name`]: what these fields leave out would be missing from the name that is
 /// written again, and that would be the name of somebody else.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct DistinguishedName {
     /// `countryName` (C).
     pub country: Option<String>,
@@ -200,6 +200,12 @@ pub struct DistinguishedName {
     /// PKCS#9 `emailAddress` (RFC 5280 §4.1.2.6 legacy attribute; encoded
     /// as an IA5String and placed last, after the CN).
     pub email_address: Option<String>,
+}
+
+impl core::fmt::Debug for DistinguishedName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DistinguishedName").finish_non_exhaustive()
+    }
 }
 
 impl DistinguishedName {
@@ -434,7 +440,7 @@ impl ValueKind {
 }
 
 /// The value of a [`NameAttribute`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NameValue<'a> {
     /// A string, whichever type it is encoded in. A TeletexString is taken for
@@ -443,6 +449,15 @@ pub enum NameValue<'a> {
     /// The contents of a BIT STRING, the first octet of which is the number of
     /// unused bits at the end.
     Bits(&'a [u8]),
+}
+
+impl core::fmt::Debug for NameValue<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Text(_) => "Text(..)",
+            Self::Bits(_) => "Bits(..)",
+        })
+    }
 }
 
 impl<'a> NameValue<'a> {
@@ -804,9 +819,7 @@ mod tests {
         assert!(name.attributes().eq(name.rdns().flatten()));
         assert_eq!(
             alloc::format!("{name:?}"),
-            "[[2.5.4.11=Text(\"North\")], \
-             [2.5.4.7=Text(\"O\"), 1.3.6.1.4.1.99999.1=Text(\"n\")], \
-             [2.5.4.11=Text(\"North\")], [2.5.4.45=Bits([4, 160])]]"
+            "[[2.5.4.11], [2.5.4.7, 1.3.6.1.4.1.99999.1], [2.5.4.11], [2.5.4.45]]"
         );
         // One name and nothing else.
         assert!(Name::from_der(&[&der[..], &[0]].concat()).is_err());

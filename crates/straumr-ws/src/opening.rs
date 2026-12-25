@@ -36,7 +36,7 @@ pub(crate) trait OpeningIo {
 /// returns Interrupted. The race owns the timeout and its error type.
 fn permit(io: &impl OpeningIo, cx: &Context<'_>, calls: &mut usize) -> Poll<()> {
     if let Some(end) = io.cutoff() {
-        if *calls >= 64 || end.expired() {
+        if *calls >= crate::tuning::TURN || end.expired() {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
@@ -59,7 +59,7 @@ async fn receive<T>(
     mut parse: impl FnMut(&[u8]) -> Option<T>,
 ) -> io::Result<T> {
     poll_fn(|cx| {
-        let mut chunk = [0; 4096];
+        let mut chunk = [0; crate::tuning::STACK_READ];
         let mut calls = 0;
         loop {
             ready!(permit(io, cx, &mut calls));

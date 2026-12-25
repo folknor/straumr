@@ -34,15 +34,10 @@ pub trait Zeroize {
     /// cannot elide.
     fn zeroize(&mut self);
 
-    /// Wipes a whole slice of `Self`.
-    ///
-    /// This exists so that [`Zeroize for [Z]`](Zeroize#impl-Zeroize-for-%5BZ%5D)
-    /// can pick a better strategy per element type than "call
-    /// [`zeroize`](Zeroize::zeroize) on each element" - which costs one
-    /// compiler fence per element. Plain-data types go through
-    /// [`DefaultIsZeroes::zeroize_slice_impl`] instead, which fences once for
-    /// the whole slice. Not part of the stable surface; override
-    /// `DefaultIsZeroes::zeroize_slice_impl` rather than this.
+    /// Slice dispatch stays on the element trait so downstream types can
+    /// implement `Zeroize` directly. A private supertrait would seal it.
+    /// An override controls only slices of the implementor's own type.
+    /// Plain data uses one fence per slice through `DefaultIsZeroes`.
     #[doc(hidden)]
     #[inline]
     fn zeroize_slice(slice: &mut [Self])
@@ -66,21 +61,12 @@ pub trait ZeroizeOnDrop {}
 /// pattern, which is the only thing needed to wipe them.
 ///
 /// Implemented for every primitive integer, `bool`, `char`, `f32` and `f64`.
-/// Implementing it for your own `Copy + Default` types (a `#[repr(C)]` struct
-/// of integers, say) gives them [`Zeroize`] for free through the blanket impl.
-/// It is deliberately **not** implemented for arrays, which are wiped
-/// element-wise by their own [`Zeroize`] impl.
+/// This marker is private to the crate. Its slice hook lets primitives
+/// and fixed-width integers share the blanket implementation while each
+/// supplies the layout proof for its own raw-byte wipe.
 pub trait DefaultIsZeroes: Copy + Default {
-    /// Wipes a whole slice of `Self` with a single compiler fence at the end.
-    ///
-    /// The default body stores [`Default::default()`] into each element, which
-    /// is sound for any implementor. The primitives below override it with a
-    /// word-at-a-time raw-byte wipe: a volatile store is never merged or
-    /// vectorized by the compiler, so a byte-typed slice would otherwise cost
-    /// one store per byte. Override this only if `Self`'s all-zero *bit
-    /// pattern* is a valid value (it is for plain integers and `#[repr(C)]`
-    /// structs of them) - and see `volatile::zero_bytes_of` for the exact
-    /// contract. Not part of the stable surface.
+    /// Store a valid default per element unless the implementation proves
+    /// the stronger contract of `volatile::zero_bytes_of`.
     #[doc(hidden)]
     #[inline]
     fn zeroize_slice_impl(slice: &mut [Self]) {

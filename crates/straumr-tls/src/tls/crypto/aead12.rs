@@ -45,6 +45,7 @@ use super::prf;
 use super::schedule::HashAlg;
 use super::suite::AeadAlg;
 use crate::cipher::AeadTag;
+use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::{Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
 
@@ -55,16 +56,6 @@ pub(crate) fn fixed_iv_len(alg: AeadAlg) -> usize {
     match alg {
         AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => 4,
         AeadAlg::ChaCha20Poly1305 => 12,
-    }
-}
-
-#[cfg(test)]
-/// `SecurityParameters.record_iv_length`: the explicit nonce bytes at the
-/// front of every record fragment - 8 for GCM, none for ChaCha20-Poly1305.
-pub(crate) fn record_iv_len(alg: AeadAlg) -> usize {
-    match alg {
-        AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => 8,
-        AeadAlg::ChaCha20Poly1305 => 0,
     }
 }
 
@@ -256,7 +247,7 @@ impl RecordCrypter12 {
         self.check_application_capacity(1)
     }
 
-    fn check_read(&self, header: &[u8; 5]) -> Result<(), Error> {
+    fn check_read(&self, header: &RecordHeader) -> Result<(), Error> {
         // The local write policy does not specify the peer's send limit.
         if self.seq == u64::MAX {
             return Err(Error::TooManyRecords);
@@ -272,23 +263,12 @@ impl RecordCrypter12 {
     fn aad(seq: u64, content_type: ContentType, plaintext_len: u16) -> [u8; 13] {
         let mut aad = [0u8; 13];
         aad[..8].copy_from_slice(&seq.to_be_bytes());
-        aad[8] = content_type.as_u8();
-        aad[9..11].copy_from_slice(&ProtocolVersion::TLSv1_2.as_u16().to_be_bytes());
-        aad[11..13].copy_from_slice(&plaintext_len.to_be_bytes());
+        let header = encode_header(content_type, ProtocolVersion::TLSv1_2, plaintext_len);
+        aad[8..].copy_from_slice(&header);
         aad
     }
 
-    #[cfg(test)]
-    /// Seals `payload` as the record numbered `seq` under `aad`, returning
-    /// the fragment: the explicit nonce (GCM only) followed by the
-    /// ciphertext and tag.
-    fn seal(&self, seq: u64, aad: &[u8], payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.explicit_len() + payload.len() + AeadTag::LEN);
-        self.seal_into(seq, aad, payload, &mut out);
-        out
-    }
-
-    /// [`Self::seal`] appended to `out`: the explicit nonce (GCM only),
+    /// Appends a sealed fragment to `out`: the explicit nonce (GCM only),
     /// then the payload, encrypted where it lands, then the tag. One copy
     /// of the payload, into its final place.
     fn seal_into(&self, seq: u64, aad: &[u8], payload: &[u8], out: &mut Vec<u8>) {
@@ -303,46 +283,10 @@ impl RecordCrypter12 {
         out.extend_from_slice(&tag.0);
     }
 
-    #[cfg(test)]
-    /// Opens the record numbered `seq`. `fragment` is the bytes after the
-    /// record header; `aad_for(plaintext_len)` supplies the AAD once the
-    /// ciphertext length is known. Fails with `Decode` on a fragment too
-    /// short to hold the explicit nonce and tag, `RecordOverflow` past the
-    /// 2^14 plaintext limit, and `BadRecordMac` on an authentication failure.
-    fn open<A: AsRef<[u8]>>(
-        &self,
-        seq: u64,
-        fragment: &[u8],
-        aad_for: impl FnOnce(u16) -> A,
-    ) -> Result<Vec<u8>, Error> {
-        let explicit_len = self.explicit_len();
-        if fragment.len() < explicit_len + AeadTag::LEN {
-            return Err(Error::Decode);
-        }
-        let (explicit, body) = fragment.split_at(explicit_len);
-        let (ct_bytes, tag_bytes) = body.split_at(body.len() - AeadTag::LEN);
-        let tag = AeadTag(tag_bytes.try_into().map_err(|_| Error::Decode)?);
-        let plaintext_len = ct_bytes.len();
-        if plaintext_len > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
-            return Err(Error::RecordOverflow);
-        }
-        let aad = aad_for(u16::try_from(plaintext_len).map_err(|_| Error::RecordOverflow)?);
-        let nonce = self.aead_nonce(seq, explicit);
-        let mut buf = ct_bytes.to_vec();
-        if self
-            .aead
-            .decrypt(&nonce, aad.as_ref(), &mut buf, &tag)
-            .is_err()
-        {
-            return Err(Error::BadRecordMac);
-        }
-        Ok(buf)
-    }
-
-    /// [`Self::open`] in place: on success the plaintext occupies
+    /// Opens in place: on success the plaintext occupies
     /// `fragment[r]` for the returned range `r` (the explicit nonce and the
     /// tag stay around it), so a record is decrypted where it was read
-    /// rather than copied out first. Same errors as [`Self::open`].
+    /// rather than copied out first.
     fn open_in_place<A: AsRef<[u8]>>(
         &self,
         seq: u64,
@@ -396,21 +340,12 @@ impl RecordCrypter12 {
         content_type: ContentType,
         payload: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        if payload.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
-            return Err(Error::RecordOverflow);
-        }
-        self.check_write(content_type, payload)?;
-        let aad = Self::aad(
-            self.seq,
-            content_type,
-            u16::try_from(payload.len()).map_err(|_| Error::RecordOverflow)?,
-        );
-        let out = self.seal(self.seq, &aad, payload);
-        self.seq += 1;
-        Ok(out)
+        let mut record = Vec::new();
+        self.encrypt_into(content_type, payload, &mut record)?;
+        Ok(record.split_off(RECORD_HEADER_LEN))
     }
 
-    /// [`Self::encrypt`] framed as a complete TLS record appended to `out`:
+    /// The payload framed as a complete TLS record appended to `out`:
     /// the 5-byte header (`content_type`, `version`, fragment length), the
     /// explicit nonce, the payload encrypted in place and the tag. The
     /// payload is copied once, into the output buffer, instead of into a
@@ -432,11 +367,9 @@ impl RecordCrypter12 {
         );
         let fragment_len = self.expansion() + payload.len();
         let wire_len = u16::try_from(fragment_len).map_err(|_| Error::RecordOverflow)?;
-        out.reserve(5 + fragment_len);
-        out.push(content_type.as_u8());
-        out.extend_from_slice(&ProtocolVersion::TLSv1_2.as_u16().to_be_bytes());
-        // Fits: at most 2^14 + 8 + 16.
-        out.extend_from_slice(&wire_len.to_be_bytes());
+        out.reserve(RECORD_HEADER_LEN + fragment_len);
+        let header = encode_header(content_type, ProtocolVersion::TLSv1_2, wire_len);
+        out.extend_from_slice(&header);
         self.seal_into(self.seq, &aad, payload, out);
         self.seq += 1;
         Ok(())
@@ -454,22 +387,19 @@ impl RecordCrypter12 {
     /// inner content type) and the decrypted plaintext.
     pub(crate) fn decrypt(
         &mut self,
-        record_header: &[u8; 5],
+        record_header: &RecordHeader,
         fragment: &[u8],
     ) -> Result<(ContentType, Vec<u8>), Error> {
-        let content_type = ContentType::from_u8(record_header[0]);
-        self.check_read(record_header)?;
-        let seq = self.seq;
-        let buf = self.open(seq, fragment, |len| Self::aad(seq, content_type, len))?;
-        self.seq += 1;
-        Ok((content_type, buf))
+        let mut buf = fragment.to_vec();
+        let (ct, range) = self.decrypt_in_place(record_header, &mut buf)?;
+        Ok((ct, buf[range].to_vec()))
     }
 
-    /// [`Self::decrypt`] in place: the plaintext is left in `fragment[r]`
+    /// Decrypts in place: the plaintext is left in `fragment[r]`
     /// for the returned range `r`, with no copy of the record.
     pub(crate) fn decrypt_in_place(
         &mut self,
-        record_header: &[u8; 5],
+        record_header: &RecordHeader,
         fragment: &mut [u8],
     ) -> Result<(ContentType, core::ops::Range<usize>), Error> {
         let content_type = ContentType::from_u8(record_header[0]);
@@ -513,8 +443,8 @@ mod tests {
         )
     }
 
-    /// A 5-byte TLS 1.2 record header for `fragment`.
-    fn header(content_type: ContentType, fragment: &[u8]) -> [u8; 5] {
+    /// Independent expected wire bytes for the production encoder.
+    fn header(content_type: ContentType, fragment: &[u8]) -> RecordHeader {
         let len = u16::try_from(fragment.len()).unwrap().to_be_bytes();
         [content_type.as_u8(), 0x03, 0x03, len[0], len[1]]
     }
@@ -540,7 +470,7 @@ mod tests {
             let (mut enc, mut dec) = pair(alg, &key, &iv_for(alg));
 
             let wire = enc.encrypt(ContentType::ApplicationData, &payload).unwrap();
-            assert_eq!(wire.len(), record_iv_len(alg) + payload.len() + 16);
+            assert_eq!(wire.len(), enc.explicit_len() + payload.len() + 16);
 
             let (ct, plain) = dec
                 .decrypt(&header(ContentType::ApplicationData, &wire), &wire)
@@ -669,7 +599,7 @@ mod tests {
             ("1503030012", "a7ebff71130d181113f922d47b0990c8b8fc", "0100"),
         ];
         for (hdr, frag, plain) in records {
-            let hdr: [u8; 5] = hex(hdr).try_into().unwrap();
+            let hdr: RecordHeader = hex(hdr).try_into().unwrap();
             let (ct, got) = client.decrypt(&hdr, &hex(frag)).expect("authentic");
             assert_eq!(ct, ContentType::from_u8(hdr[0]));
             assert_eq!(got, hex(plain));
@@ -684,7 +614,7 @@ mod tests {
             ("1503030012", "a29863441bc4748db492dd2a48d13f1c22df", "0100"),
         ];
         for (hdr, frag, plain) in records {
-            let hdr: [u8; 5] = hex(hdr).try_into().unwrap();
+            let hdr: RecordHeader = hex(hdr).try_into().unwrap();
             let (ct, got) = server.decrypt(&hdr, &hex(frag)).expect("authentic");
             assert_eq!(ct, ContentType::from_u8(hdr[0]));
             assert_eq!(got, hex(plain));
@@ -860,7 +790,8 @@ mod tests {
         // A peer can use a different send policy. Its record still has to
         // authenticate at exactly the expected sequence and record version.
         let seq = MAX_RECORDS_GCM + 1;
-        let data = writer.seal(seq, &RecordCrypter12::aad(seq, ct, 1), b"x");
+        let mut data = Vec::new();
+        writer.seal_into(seq, &RecordCrypter12::aad(seq, ct, 1), b"x", &mut data);
         reader.set_seq_for_test(seq);
         let mut wrong = header(ct, &data);
         wrong[2] = 1;
@@ -878,8 +809,10 @@ mod tests {
             r.set_seq_for_test(u64::MAX - 1);
             let mut wire = Vec::new();
             w.encrypt_into(ty, &[1, 0], &mut wire).unwrap();
-            let h = header(ty, &wire[5..]);
-            r.decrypt_in_place(&h, &mut wire[5..]).unwrap();
+            let h = header(ty, &wire[RECORD_HEADER_LEN..]);
+            assert_eq!(&wire[..RECORD_HEADER_LEN], &h);
+            r.decrypt_in_place(&h, &mut wire[RECORD_HEADER_LEN..])
+                .unwrap();
             let n = wire.len();
             assert_eq!(
                 w.encrypt_into(ty, &[1, 0], &mut wire),
@@ -887,10 +820,24 @@ mod tests {
             );
             assert_eq!(wire.len(), n);
             assert_eq!(
-                r.decrypt_in_place(&h, &mut wire[5..]),
+                r.decrypt_in_place(&h, &mut wire[RECORD_HEADER_LEN..]),
                 Err(Error::TooManyRecords)
             );
         }
+    }
+
+    #[test]
+    fn overflow_does_not_advance_either_direction() {
+        let (mut writer, mut reader) = pair(AeadAlg::Aes128Gcm, &[7; 16], &[0; 4]);
+        let ct = ContentType::ApplicationData;
+        let mut bytes = alloc::vec![0; crate::tls::codec::MAX_PLAINTEXT_FRAGMENT + 1];
+        assert_eq!(writer.encrypt(ct, &bytes), Err(Error::RecordOverflow));
+        bytes.resize(bytes.len() + reader.expansion(), 0);
+        assert_eq!(
+            reader.decrypt(&header(ct, &bytes), &bytes),
+            Err(Error::RecordOverflow)
+        );
+        assert_eq!((writer.seq(), reader.seq()), (0, 0));
     }
 
     /// Decrypting a fragment shorter than `explicit_nonce + tag` returns

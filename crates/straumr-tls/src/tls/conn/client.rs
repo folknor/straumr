@@ -2350,10 +2350,13 @@ mod tests {
         }
         /// Takes one record off `wire`.
         fn open(&mut self, wire: &mut Vec<u8>) -> (ContentType, Vec<u8>) {
-            let header: [u8; 5] = wire[..5].try_into().unwrap();
-            let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
-            let mut record: Vec<u8> = wire.drain(..5 + len).skip(5).collect();
-            let (ct, end) = self.crypter.decrypt_in_place(&header, &mut record).unwrap();
+            let rec = read_record(wire).unwrap().unwrap();
+            let mut record = rec.fragment.to_vec();
+            let (ct, end) = self
+                .crypter
+                .decrypt_in_place(&rec.header, &mut record)
+                .unwrap();
+            drop(wire.drain(..rec.len));
             record.truncate(end);
             (ct, record)
         }

@@ -154,8 +154,12 @@ impl Keepalive {
     }
 
     /// Fail the connection when no byte has arrived for `timeout`. Set it
-    /// above the ping interval plus a round trip. In the blocking driver a Ping can be late
-    /// by the read timeout of the stream, so add that.
+    /// above the ping interval plus a round trip and scheduling delay.
+    /// On the blocking driver set both stream timeouts. Allow for the read
+    /// timeout and every write wait before the Ping gets through. Several writes may block,
+    /// so a per-call timeout alone cannot bound this delay. An idle timeout
+    /// at or below the interval can drop a quiet peer before a Ping is sent.
+    /// Idle detection also works with pings disabled.
     ///
     /// It measures what was received, not whether a Ping was answered. The
     /// drivers judge it when a read finds nothing: a caller that stayed away

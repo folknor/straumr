@@ -282,22 +282,6 @@ its computation then go.
 Enforce: a test over list sizes, that a literal block of exactly that list size is
 accepted with only that setting changed.
 
-## BUG-022 - A list limit above 16 MiB is accepted, advertised, and then not kept
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`Config::max_header_list_size` takes any `u32` and `send_preface` advertises it.
-The request is then parsed with `synthetic_bytes`, capped at 16 MiB. A section
-between the two is refused as `Malformed::Http(HeadersTooLarge)`, that is with
-`PROTOCOL_ERROR` as malformed, and not with the `431` that the setting documents.
-It needs a caller who sets that much, and `max_header_block` as well (see BUG-021) or
-a section that HPACK compresses well. The list would also hold up to that size
-decoded: the doc comment gives the memory cost of every other setting and not of
-this one.
-
-Move: cap the setting at what the parser takes. Enforce: HTTP-004, if the constructor
-gives back the effective value.
-
 ## BUG-023 - `HttpHeadRejected` is reported for the wrong things and not for the right ones
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -654,21 +638,3 @@ they are.
 Enforce: by the type of the queue. `Session::close_abandoned` would then be called for
 transient handles only. A test beside `a_dropped_file_is_closed_before_the_next_operation`,
 whose file is opened for reading.
-
-## BUG-064 - The Autobahn runner drops the reason of every failure
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed by reading.** `run.py` prints, for each case that is not OK, a line with its id and a JSON object that has
-`why`, `whyClose` or `violation`. `all.py` captures that output and keeps only lines that
-contain `cases run` or `NOT OK`. The JSON line contains `FAILED`, not `NOT OK`, so what an operator
-sees is "NOT OK 7.1.3" and no reason. The informational ones disappear as well.
-
-Beside it in `all.py`:
-- In the client role the peer is started without looking at its exit. If it dies early, the suite waits
-  for a `/done` that never comes, and after 120 seconds `communicate` raises `TimeoutExpired`: a
-  traceback that names neither role nor driver, and the output so far is lost.
-- The timeout in the server role has the same end.
-
-Fix: print the captured output whole when a run fails; catch the timeout and say which run and what the peer returned.
-Enforceable: no, short of a test of the harness against a fake peer.

@@ -5,9 +5,20 @@
 //! `application_data` and protects the fragment with AEAD (handled in the
 //! record-protection layer); here we only frame the opaque payload.
 
-use super::{put_u8, put_u16};
 use crate::tls::{ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
+
+/// Content type, legacy version and fragment length.
+pub(crate) const RECORD_HEADER_LEN: usize = 5;
+
+/// Preserve the received legacy version for authentication.
+pub(crate) type RecordHeader = [u8; RECORD_HEADER_LEN];
+
+pub(crate) fn encode_header(ct: ContentType, version: ProtocolVersion, len: u16) -> RecordHeader {
+    let [major, minor] = version.as_u16().to_be_bytes();
+    let [high, low] = len.to_be_bytes();
+    [ct.as_u8(), major, minor, high, low]
+}
 
 /// Maximum plaintext fragment length: `2^14` (RFC 5246 §6.2.1 / RFC 8446
 /// §5.1). A sender whose message is longer - a certificate chain of several
@@ -23,6 +34,7 @@ pub(crate) const MAX_FRAGMENT: usize = MAX_PLAINTEXT_FRAGMENT + 256;
 
 /// One parsed record: its content type, fragment, and total wire length.
 pub(crate) struct ParsedRecord<'a> {
+    pub(crate) header: RecordHeader,
     pub(crate) content_type: ContentType,
     /// Received record version. Only TLS 1.2 uses it for version checks.
     pub(crate) version: u16,
@@ -48,23 +60,25 @@ pub(crate) fn read_record_with_max(
     buf: &[u8],
     max_fragment: usize,
 ) -> Result<Option<ParsedRecord<'_>>, Error> {
-    if buf.len() < 5 {
+    let Some((header, _)) = buf.split_first_chunk::<RECORD_HEADER_LEN>() else {
         return Ok(None);
-    }
-    let content_type = ContentType::from_u8(buf[0]);
-    let version = u16::from_be_bytes([buf[1], buf[2]]);
-    let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    };
+    let [kind, major, minor, high, low] = *header;
+    let content_type = ContentType::from_u8(kind);
+    let version = u16::from_be_bytes([major, minor]);
+    let len = usize::from(u16::from_be_bytes([high, low]));
     if len > max_fragment {
         return Err(Error::RecordOverflow);
     }
-    let total = 5 + len;
+    let total = RECORD_HEADER_LEN + len;
     if buf.len() < total {
         return Ok(None);
     }
     Ok(Some(ParsedRecord {
         content_type,
         version,
-        fragment: &buf[5..total],
+        header: *header,
+        fragment: &buf[RECORD_HEADER_LEN..total],
         len: total,
     }))
 }
@@ -93,9 +107,7 @@ pub(crate) fn write_record(
         return Err(Error::RecordOverflow);
     }
     let len = u16::try_from(fragment.len()).map_err(|_| Error::RecordOverflow)?;
-    put_u8(out, ct.as_u8());
-    put_u16(out, version.as_u16());
-    put_u16(out, len);
+    out.extend_from_slice(&encode_header(ct, version, len));
     out.extend_from_slice(fragment);
     Ok(())
 }
@@ -132,6 +144,7 @@ mod tests {
         assert_eq!(&out[3..5], &[0x00, 0x05]);
 
         let rec = read_record(&out).unwrap().unwrap();
+        assert_eq!(rec.header, [22, 3, 3, 0, 5]);
         assert_eq!(rec.content_type, ContentType::Handshake);
         assert_eq!(rec.version, 0x0303);
         assert_eq!(rec.fragment, b"hello");
@@ -200,7 +213,7 @@ mod tests {
             &max,
         )
         .unwrap();
-        assert_eq!(out.len(), 5 + MAX_FRAGMENT);
+        assert_eq!(out.len(), RECORD_HEADER_LEN + MAX_FRAGMENT);
     }
 
     /// `fragments` splits at the cap, keeps order, and still yields one

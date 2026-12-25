@@ -277,8 +277,7 @@ fn entry(context: &mut Context) -> JsResult<JsFunction> {
         .and_then(JsFunction::from_object)
         .ok_or_else(|| JsError::from_opaque(JsValue::undefined()))
 }
-/// `DoesNotLoad` is about the text alone. Whatever else ended the load would
-/// have ended that of a good script too.
+/// Keep engine execution limits distinct from shortages reported by host functions.
 fn load(text: &str) -> std::result::Result<Context, ScriptFailure> {
     let mut context = engine().map_err(|_| ScriptFailure::Engine)?;
     let loaded = context
@@ -291,7 +290,7 @@ fn load(text: &str) -> std::result::Result<Context, ScriptFailure> {
     // failure further on.
     let shortage = BUDGET.with_borrow(|budget| budget.as_ref().and_then(|b| b.shortage));
     Err(shortage.unwrap_or_else(|| match error.as_engine() {
-        Some(EngineError::RuntimeLimit(_)) => ScriptFailure::Limit,
+        Some(EngineError::RuntimeLimit(_)) => ScriptFailure::ExecutionLimit,
         Some(_) => ScriptFailure::Engine,
         None => ScriptFailure::DoesNotLoad,
     }))
@@ -747,6 +746,7 @@ impl Cause {
                 | ScriptFailure::Quarantined
                 | ScriptFailure::NoAnswer
                 | ScriptFailure::Engine
+                | ScriptFailure::ExecutionLimit
                 | ScriptFailure::DoesNotLoad
                 | ScriptFailure::Threw
                 | ScriptFailure::NotText
@@ -1748,7 +1748,12 @@ mod tests {
                 BROKEN,
             ),
             // Stopped by a limit of this side, so nobody knows what it was.
-            ("deep", ok("function f() { f(); } f();"), LIMIT, LIMIT),
+            (
+                "deep",
+                ok("function f() { f(); } f();"),
+                "Evaluate(ExecutionLimit)",
+                "Evaluate(ExecutionLimit)",
+            ),
             (
                 "glob",
                 ok("shExpMatch('a'.repeat(7000000), '*' + 'a'.repeat(900000) + '?b*');"),
@@ -2289,6 +2294,16 @@ mod tests {
         assert!(run(body, "http://a.x/").is_err());
         assert!(start.elapsed() < Duration::from_secs(4));
     }
+    #[test]
+    fn a_loop_at_load_hits_a_cacheable_execution_limit() {
+        arm(Cutoff::after(Arc::new(straumr_http::SystemClock), LONG));
+        let Err(why) = load("while (true) {}") else {
+            panic!("loop loaded");
+        };
+        assert_eq!(why, ScriptFailure::ExecutionLimit);
+        assert!(Cause::Evaluate(why).is_about_source(false));
+    }
+
     #[test]
     fn limits_are_per_call() {
         let text = "function FindProxyForURL(u, h) {

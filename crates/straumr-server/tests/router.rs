@@ -50,25 +50,23 @@ fn test_routes_match_method_and_path_and_report_allow() {
 }
 
 #[test]
-fn asterisks_remain_literal_in_the_standalone_router() {
+fn rest_captures_require_a_name_and_take_the_remaining_path() {
+    use straumr_server::Method;
     let mut router = Router::default();
-    router.insert(straumr_server::Method::GET, "/files/*", 1);
-    router.insert(straumr_server::Method::GET, "/files/*name", 2);
-    router.insert(straumr_server::Method::GET, "/files/*/page", 3);
-    for (path, value) in [
-        ("*", Some(1)),
-        ("*name", Some(2)),
-        ("*/page", Some(3)),
-        ("a", None),
-    ] {
-        let mut conn = ServerConn::new();
-        let wire = format!("GET /files/{path} HTTP/1.1\r\nHost: example\r\n\r\n");
-        assert_eq!(conn.feed(wire.as_bytes()), wire.len());
-        let ServerEvent::Request(head) = conn.poll().unwrap() else {
-            panic!()
-        };
-        assert_eq!(router.resolve(&head).ok().map(|r| *r.value), value);
-    }
+    assert!(router.try_insert(Method::GET, "/files/*", ()).is_err());
+    assert!(
+        router
+            .try_insert(Method::GET, "/files/*name/page", ())
+            .is_err()
+    );
+    router.insert(Method::GET, "/files/*name", ());
+    let mut conn = ServerConn::new();
+    let wire = b"GET /files/a/b HTTP/1.1\r\nHost: example\r\n\r\n";
+    assert_eq!(conn.feed(wire), wire.len());
+    let ServerEvent::Request(head) = conn.poll().unwrap() else {
+        panic!("expected request head")
+    };
+    assert_eq!(router.resolve(&head).unwrap().params, [("name", "a/b")]);
 }
 
 #[test]
@@ -97,13 +95,21 @@ fn get_only_route_allows_and_advertises_head() {
 }
 
 #[test]
-fn replacement_preserves_other_methods_capture_names() {
+#[should_panic(expected = "duplicate route")]
+fn insert_panics_on_duplicate_shape() {
+    let mut router = Router::default();
+    router.insert(straumr_server::Method::GET, "/:id", ());
+    router.insert(straumr_server::Method::GET, "/:other", ());
+}
+
+#[test]
+fn duplicate_shape_preserves_the_original_handlers() {
     use straumr_server::Method;
     let mut router = Router::default();
     router.insert(Method::GET, "/:original", 1);
     router.insert(Method::POST, "/:original", 2);
-    router.insert(Method::GET, "/:replacement", 3);
-    for (method, name, value) in [("HEAD", "replacement", 3), ("POST", "original", 2)] {
+    assert!(router.try_insert(Method::GET, "/:replacement", 3).is_err());
+    for (method, name, value) in [("HEAD", "original", 1), ("POST", "original", 2)] {
         let mut conn = ServerConn::new();
         let wire = format!("{method} /x HTTP/1.1\r\nHost: example\r\n\r\n");
         assert_eq!(conn.feed(wire.as_bytes()), wire.len());

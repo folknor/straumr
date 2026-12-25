@@ -386,11 +386,14 @@ pub(crate) fn operation(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> Opti
 /// the issuer allows. Its exact length is checked during verification.
 pub(crate) fn rsa_fits(usage: Use, id: AlgorithmId, bits: usize, min_salt: u32) -> bool {
     use crate::hash::{Sha1, Sha256, Sha384, Sha512};
-    use crate::rsa::Pkcs1Digest;
+    use crate::rsa::{Mgf1Scheme, Pkcs1Digest, PssHasher, ShakeScheme, pkcs1_fits, pss_fits};
     use AlgorithmId as Id;
 
     fn pkcs1<D: Pkcs1Digest>(bits: usize) -> bool {
-        bits.div_ceil(8) >= D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
+        pkcs1_fits(
+            D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN,
+            bits.div_ceil(8),
+        )
     }
 
     let hash = match id {
@@ -398,9 +401,11 @@ pub(crate) fn rsa_fits(usage: Use, id: AlgorithmId, bits: usize, min_salt: u32) 
         Id::Pkcs1Sha256 => return pkcs1::<Sha256>(bits),
         Id::Pkcs1Sha384 => return pkcs1::<Sha384>(bits),
         Id::Pkcs1Sha512 => return pkcs1::<Sha512>(bits),
-        Id::PssRsaeSha256 | Id::PssPssSha256 | Id::PssShake128 => 32,
-        Id::PssRsaeSha384 | Id::PssPssSha384 => 48,
-        Id::PssRsaeSha512 | Id::PssPssSha512 | Id::PssShake256 => 64,
+        Id::PssRsaeSha256 | Id::PssPssSha256 => Mgf1Scheme::<Sha256>::H_LEN,
+        Id::PssRsaeSha384 | Id::PssPssSha384 => Mgf1Scheme::<Sha384>::H_LEN,
+        Id::PssRsaeSha512 | Id::PssPssSha512 => Mgf1Scheme::<Sha512>::H_LEN,
+        Id::PssShake128 => ShakeScheme::<crate::hash::Shake128>::H_LEN,
+        Id::PssShake256 => ShakeScheme::<crate::hash::Shake256>::H_LEN,
         _ => return false,
     };
     let fixed = usage == Use::Handshake || matches!(id, Id::PssShake128 | Id::PssShake256);
@@ -408,7 +413,7 @@ pub(crate) fn rsa_fits(usage: Use, id: AlgorithmId, bits: usize, min_salt: u32) 
         return false;
     };
     let salt = if fixed { hash } else { min_salt };
-    salt >= min_salt && bits.saturating_sub(1).div_ceil(8) >= salt.saturating_add(hash + 2)
+    salt >= min_salt && pss_fits(hash, salt, bits.saturating_sub(1).div_ceil(8))
 }
 
 fn has_room(usage: Use, id: AlgorithmId, key: &AnyPublicKey) -> bool {

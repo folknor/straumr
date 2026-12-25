@@ -7,15 +7,6 @@ use straumr_http_core::h2::{
     hpack::HeaderField,
 };
 
-/// The least that the encoded fields of one response may take. With the smallest
-/// list size a peer is still told of a list that is too long, by a reset of its
-/// stream and not of the connection.
-const FIELD_BLOCK: u32 = 64 * 1024;
-
-/// `CONTINUATION` frames of one response head beyond those that full frames
-/// would take.
-const SPARE_CONTINUATIONS: u32 = 32;
-
 /// A complete DATA frame or field block produces an exchange event. Until
 /// then, attribute reads to its stream as soon as the frame header identifies
 /// it. Only count bytes accepted by the core, which alone validates the input.
@@ -75,12 +66,17 @@ impl H2Engine {
         // The field blocks are bounded before they are decoded too. That must
         // not refuse what the setting allows, by its bytes or by the frames
         // they take, which a peer can fill to 16 KiB each. What comes on top
-        // of those is what the engine allows by itself.
-        let block = FIELD_BLOCK.max(cfg.limits.h2_response_header_list_size);
-        let frames = SPARE_CONTINUATIONS + block / DEFAULT_MAX_FRAME_SIZE;
+        // of those is what the engine allows by itself. Its own block size is
+        // the least here, so that with a small list size a list that is too
+        // long resets its stream and not the connection.
+        let engine = conn::Config::new();
+        let block = engine
+            .get_max_header_block()
+            .max(cfg.limits.h2_response_header_list_size);
+        let frames = engine.get_max_continuations() + block / DEFAULT_MAX_FRAME_SIZE;
         Self {
             conn: conn::ClientConn::new(
-                conn::Config::new()
+                engine
                     .max_concurrent_streams(
                         u32::try_from(cfg.limits.h2_streams).expect("validated h2_streams"),
                     )

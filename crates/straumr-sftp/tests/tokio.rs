@@ -1,5 +1,9 @@
 //! The Tokio driver, and futures dropped at every point.
 #![cfg(all(unix, feature = "tokio"))]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test peers and callers can stall independently of the session clock"
+)]
 
 mod common;
 

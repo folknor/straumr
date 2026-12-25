@@ -132,10 +132,7 @@ use crate::{
 #[cfg(feature = "dial")]
 pub use crate::dial::tokio::{Stream, dial};
 
-/// One read into a connection that holds no buffer.
-const STACK_READ: usize = 4096;
-/// Transport calls one poll may make before it lets other tasks run.
-const BUDGET: u32 = 64;
+use crate::tuning::{STACK_READ, TURN};
 
 // ---------------------------------------------------------------------------
 // Wakers
@@ -295,7 +292,7 @@ where
         cx: &mut Context::from_waker(&both),
         wakers,
         side,
-        budget: BUDGET,
+        budget: TURN,
         spent: false,
         tell_other: false,
     };
@@ -369,7 +366,7 @@ struct Turn<'a, 'b> {
     cx: &'a mut Context<'b>,
     wakers: &'a Wakers,
     side: Side,
-    budget: u32,
+    budget: usize,
     /// The budget ran out: this side is woken to go on.
     spent: bool,
     /// The other side may have something to do now.

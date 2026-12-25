@@ -320,7 +320,12 @@ and an `io::Error` without a payload. Of any other it shows at most the `io::Err
 `source()` always has the original. `straumr_http::SafeDebug` is this rule for an
 `io::Error`, and `Error::with_plain_source` vouches for a source that straumr-http cannot
 know. Requests, responses and heads show no header values, targets with their queries or
-bodies, only names or lengths of them.
+bodies, only names or lengths of them. An authority of straumr-http-core shows no host.
+
+Certificates, requests for one, CRLs and OCSP responses of straumr-tls show the length of
+their DER and none of it, and a name shows which attributes it has and not their values.
+The identifier of an unsupported extension is not printed either:
+`UnsupportedExtension` gives it to whoever asks.
 
 ## Decided against
 

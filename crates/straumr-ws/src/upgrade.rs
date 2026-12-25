@@ -108,6 +108,8 @@ impl Upgrade {
     ///
     /// Returns [`io::ErrorKind::InvalidInput`] if the state is not a server
     /// WebSocket connection.
+    // The server erases route state before handing it back. Only the
+    // server can tie the response and callback types together before erasure.
     pub fn recover(state: Box<dyn Any + Send>) -> io::Result<Connection> {
         match state.downcast::<Connection>() {
             Ok(connection) if connection.role() == Role::Server => Ok(*connection),

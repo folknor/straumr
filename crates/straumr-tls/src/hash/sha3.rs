@@ -16,6 +16,8 @@ macro_rules! keccak_hash {
             keccak: Keccak,
         }
 
+        impl super::sealed::FastPaths<[u8; $out]> for $name {}
+
         impl Digest for $name {
             type Output = [u8; $out];
             type Block = [u8; $rate];
@@ -45,15 +47,7 @@ macro_rules! keccak_hash {
                 let mut out = [0u8; $out];
                 self.keccak.finalize($pad);
                 self.keccak.squeeze(&mut out);
-                // `self` is consumed and has no `Drop`; the sponge (which
-                // still holds the absorbed tail via the invertible
-                // permutation) is wiped before returning.
-                self.keccak.zeroize();
                 out
-            }
-            #[inline]
-            fn zeroize(&mut self) {
-                self.keccak.zeroize();
             }
         }
 

@@ -13,10 +13,6 @@
 //! [`Client::begin`] and [`Client::deliver`], which is where a call hands over
 //! what it knows. One that is dropped never gets there.
 
-// A v3 peer must accept 34000-byte packets. Leave room for request
-// fields and the handle even when the configured chunk grows.
-const UNSTATED_LIMIT: u32 = 32 * 1024;
-
 mod atomic;
 mod transfer;
 use atomic::Atomic;
@@ -33,20 +29,18 @@ use crate::change::{
 use crate::error::{
     Capability, Change, Error, Failure, Fault, Limit, LocalOp, Op, Res, Result, Timeout, Violation,
 };
+use crate::limits::{CLOSE_RESERVE, OVERHEAD, UNSTATED_LIMIT};
 use crate::login::Verdict;
 use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, StatVfs};
 use crate::process::ProcessFailure;
 use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
-use crate::session::{Answer, CLOSE_RESERVE, Call, Session, Ticket, calls};
+use crate::session::{Answer, Call, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, SessionOptions, UploadCheckpoint, UploadOptions,
 };
 use crate::{ForeignText, PathPair, RemoteName, RemotePath, SymlinkTarget};
-
-/// Room for everything in a write request besides its data.
-pub(crate) const OVERHEAD: u64 = 1024;
 
 type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
 

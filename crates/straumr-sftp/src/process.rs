@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp};
+use crate::limits::{REAP_BACKOFF_INITIAL, REAP_BACKOFF_MAX, STDERR_TAIL};
 use crate::login::{Login, Verdict};
 
 /// Process outcome and bounded stderr collected independently by the driver.
@@ -251,10 +252,6 @@ pub(crate) fn report_stop_failure(error: &io::Error) {
         kind: error.kind()
     });
 }
-
-pub(crate) const STDERR_TAIL: usize = 16 * 1024;
-const REAP_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
-const REAP_BACKOFF_MAX: Duration = Duration::from_millis(50);
 
 pub(crate) fn pipe_stdio(command: &mut std::process::Command) {
     command

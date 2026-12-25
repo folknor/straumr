@@ -161,7 +161,7 @@ impl App {
     where
         F: Future<Output: Into<Reply>> + Send + 'static,
     {
-        self.routes.insert_app(
+        self.routes.try_insert(
             method,
             path,
             RouteEntry {

@@ -199,7 +199,7 @@ mod pipe {
                 && let Some(site) = &mut self.site
                 && !site.stay()
             {
-                self.drain(Retirement::PoolDropped);
+                self.drain(Retirement::IdleLimit);
             }
         }
         fn drain(&mut self, reason: Retirement) {
@@ -479,6 +479,15 @@ mod pipe {
             }
         }
     }
+
+    #[test]
+    fn entry_drop_preserves_explicit_retirement() {
+        let mut state = ConnState::Open;
+        state.drain(Retirement::EvictedForHost);
+        state.drain(Retirement::PoolDropped);
+        assert_eq!(state, ConnState::Draining(Retirement::EvictedForHost));
+    }
+
     /// How far an exchange has come, as far as its connection is concerned.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Stage {
@@ -665,6 +674,12 @@ mod pipe {
                 // The line is there: the connection still takes requests.
                 last_word: self.cap.last_word(),
             }
+        }
+    }
+    impl Entry {
+        // Drop wakes the pump. Draining preserves the first reason.
+        pub(crate) fn retire(self, reason: Retirement) {
+            self.cap.drain(reason);
         }
     }
     impl Drop for Entry {
@@ -2172,7 +2187,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     // The last frames can have ended in a failure.
     s.update_capacity();
     let (reason, ending) = match &result {
-        Ok(()) => (Retirement::PoolDropped, None),
+        Ok(()) => (Retirement::PumpEnded, None),
         Err(error) => {
             let ending = Ending {
                 refusal: s.refusal(error),

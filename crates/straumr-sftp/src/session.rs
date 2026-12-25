@@ -7,6 +7,8 @@
 //! nobody has collected.
 
 use crate::error::protocol;
+pub use crate::limits::MAX_OUTSTANDING;
+use crate::limits::{CLOSE_RESERVE, OUTPUT_COMPACT_AT};
 use crate::model::{Attrs, Handle, Limits, StatVfs};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,17 +18,6 @@ use crate::proto::{
     self, Decoder, Extension, Extensions, Hidden, Message, Name, Reply, Request, Status, StatusCode,
 };
 use std::fmt;
-
-/// How many requests may await a reply.
-pub const MAX_OUTSTANDING: usize = 1024;
-
-/// How many more may be outstanding to close handles during cleanup.
-pub(crate) const CLOSE_RESERVE: usize = 1024;
-
-/// Compact the consumed prefix when another maximum-size frame would cross this threshold.
-/// Outstanding request slots and the per-frame encoder bound the queued bytes.
-const OUTPUT_COMPACT_AT: usize =
-    MAX_OUTSTANDING * proto::frame_len(proto::MAX_PACKET) + CLOSE_RESERVE * proto::MAX_CLOSE_FRAME;
 
 /// Names one request and its response type.
 #[derive(Debug)]

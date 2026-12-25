@@ -151,7 +151,6 @@ fn getnoise_xn<P: Permute<L>, const L: usize>(
     for (p, block) in out.iter_mut().zip(blocks.iter()) {
         *p = poly::cbd2(block.first_chunk().unwrap());
     }
-    xof.zeroize();
 }
 
 /// Both key generation and encryption start with 2K consecutive PRF streams.

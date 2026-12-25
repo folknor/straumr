@@ -92,7 +92,8 @@ impl std::fmt::Debug for WsUrl {
 impl WsUrl {
     /// Parses `url`.
     ///
-    /// Refused: a scheme other than `ws` and `wss`, an empty host, userinfo
+    /// Refused: a scheme other than `ws` and `wss`, an empty host, a lone root dot,
+    /// multiple trailing dots, userinfo
     /// (send credentials with
     /// [`ClientHandshake::with_header`](crate::ClientHandshake::with_header)),
     /// a fragment (RFC 6455 section 3), a `%` without two hex digits, and any
@@ -185,6 +186,11 @@ impl WsUrl {
             Host::V4(a) => a.to_string(),
             Host::V6(a) => format!("[{a}]"),
         };
+        // Match OriginHost even without the dial feature. Removing one
+        // root dot must leave a name with no further root dot to strip.
+        if name == "." || name.ends_with("..") {
+            return Err(UrlError::InvalidAuthority);
+        }
         Ok(Self {
             scheme,
             host_len: name.len(),
@@ -205,19 +211,18 @@ impl WsUrl {
 
     /// Project the validated components into the connector's HTTP URL.
     /// HostPort excludes escaped names and noncanonical numeric hosts.
-    /// Set the port separately so no path or query can change the authority.
-    /// Only the routing view normalizes dot segments and query escapes.
+    /// Parse only the validated authority and explicit port. Set the path
+    /// and query separately to keep the routing and wire views distinct.
     #[cfg(feature = "dial")]
     pub(crate) fn connector_url(&self) -> Result<straumr_http::Url, UrlError> {
-        let base = match self.scheme {
-            Scheme::Ws => "http://example.invalid/",
-            Scheme::Wss => "https://example.invalid/",
+        let scheme = match self.scheme {
+            Scheme::Ws => "http",
+            Scheme::Wss => "https",
         };
-        let mut url = straumr_http::Url::parse(base).map_err(|_| UrlError::Connector)?;
-        url.set_host(Some(&self.authority[..self.host_len]))
-            .map_err(|_| UrlError::Connector)?;
-        url.set_port(Some(self.port))
-            .map_err(|()| UrlError::Connector)?;
+        let host = &self.authority[..self.host_len];
+        // budget: caller: the validated host and a fixed scheme and port
+        let base = format!("{scheme}://{host}:{}/", self.port);
+        let mut url = straumr_http::Url::parse(&base).map_err(|_| UrlError::Connector)?;
         let (path, query) = self
             .target
             .split_once('?')
@@ -370,6 +375,8 @@ mod tests {
             ("ws://[::1]:65536", UrlError::InvalidPort),
             ("ws://[::1", UrlError::InvalidAuthority),
             ("ws://::1/", UrlError::InvalidAuthority),
+            ("ws://a../", UrlError::InvalidAuthority),
+            ("ws://./", UrlError::InvalidAuthority),
             ("ws://127.1/", UrlError::InvalidAuthority),
             ("ws://%61/", UrlError::InvalidAuthority),
             ("ws://a/[x]", UrlError::InvalidTarget),

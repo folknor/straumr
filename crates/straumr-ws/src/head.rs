@@ -4,8 +4,7 @@
 use crate::{HeadReadError, RequestRefusal, ResponseRejected};
 use straumr_http_core::{PeerError, UpgradeHeadScan as Scan};
 
-/// The largest head accepted, request line and fields together.
-pub(crate) const MAX_HEAD: usize = 16 * 1024;
+pub(crate) use crate::tuning::{MAX_HEAD, MAX_PARTS};
 
 /// A resumable reader for the raw handshake head, for a server or a client
 /// reading from a socket in pieces.
@@ -105,10 +104,6 @@ impl<E> HeadReader<E> {
         *self = Self::default();
     }
 }
-
-// A parts adapter may need both the full retained-text allowance and
-// a separate allowance for field names, separators and unretained fields.
-pub(crate) const MAX_PARTS: usize = 2 * MAX_HEAD;
 
 pub(crate) const fn exceeds_budget(error: PeerError) -> bool {
     matches!(

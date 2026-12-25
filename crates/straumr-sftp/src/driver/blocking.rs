@@ -32,6 +32,7 @@ use super::Timer;
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Res, Result};
+use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
 use crate::local::{BlockingFile, open_blocking_upload};
 use crate::login::Login;
 use crate::process::ProcessFailure;
@@ -41,14 +42,6 @@ use crate::transport::{Blocking, StepError, Transport, checked_read, checked_wri
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
-
-/// Received bytes held for the caller before the reader stops reading.
-const RECEIVE_BUFFER: usize = 1024 * 1024;
-
-/// Once this much is held for the writer, the rest stays in the session. A
-/// default window fits, so a caller that blocks in its own source has left nothing
-/// behind.
-const SEND_BUFFER: usize = 4 * 1024 * 1024;
 
 /// What the threads and the caller share. No I/O happens under the lock.
 #[derive(Default)]

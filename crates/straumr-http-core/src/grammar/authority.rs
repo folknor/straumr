@@ -30,7 +30,7 @@ impl<T: AsRef<str>> Host<T> {
 }
 
 /// A concrete HTTP authority with its original wire spelling.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Authority<'a> {
     text: &'a str,
     endpoint: HostPort<'a>,
@@ -52,7 +52,7 @@ impl<'a> Authority<'a> {
 
 /// A concrete authority that can outlive a request buffer. Retain the
 /// validated spelling so a retry uses exactly the same target and Host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OwnedAuthority {
     text: String,
     host: Host<usize>,
@@ -107,7 +107,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 /// A host (RFC 3986 section 3.2.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Host<T> {
     /// A registered name, as sent. Never holds `%`: browsers decode before
     /// they send, and a raw comparison would miss `%61dmin.example` for
@@ -173,7 +173,7 @@ impl Host<&[u8]> {
 }
 
 /// `uri-host [ ":" port ]`, the host never empty.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HostPort<'a> {
     pub host: Host<&'a [u8]>,
     pub port: Option<u16>,
@@ -213,7 +213,7 @@ impl<'a> HostPort<'a> {
 
 /// A serialized origin (RFC 6454 section 7): `scheme "://" host [ ":" port ]`,
 /// with no path, query, fragment, userinfo, or empty port. `null` is `None`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Origin<'a> {
     pub scheme: &'a [u8],
     pub host: Host<&'a [u8]>,
@@ -233,6 +233,49 @@ impl<'a> Origin<'a> {
             host: authority.host,
             port: authority.port,
         })
+    }
+}
+
+// CONNECT uses the authority as its entire target. Keep host text and
+// addresses private even when logged separately from the request.
+impl<T> std::fmt::Debug for Host<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Name(_) => "Name(<hidden>)",
+            Self::V4(_) => "V4(<hidden>)",
+            Self::V6(_) => "V6(<hidden>)",
+        })
+    }
+}
+
+impl std::fmt::Debug for Authority<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::redact::Hidden(self.text.as_bytes()).fmt(f)
+    }
+}
+
+impl std::fmt::Debug for OwnedAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::redact::Hidden(self.text.as_bytes()).fmt(f)
+    }
+}
+
+impl std::fmt::Debug for HostPort<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostPort")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Origin<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Origin")
+            .field("scheme", &crate::redact::Hidden(self.scheme))
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .finish()
     }
 }
 

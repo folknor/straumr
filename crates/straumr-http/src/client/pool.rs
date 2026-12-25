@@ -5,6 +5,7 @@ use std::sync::{
     Mutex, MutexGuard, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
+use straumr_diagnostics::HttpRetirement as Retirement;
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
 
@@ -119,9 +120,13 @@ impl Origin {
     // Reservations and evictions both run under the topology lock, so a
     // connection that is idle or leaving stays so here. An entry that is
     // dropped retires its connection.
-    fn evict(&mut self) -> bool {
+    fn evict(&mut self, reason: Retirement) -> bool {
         let spare = self.connections.iter().position(|c| !c.entry.busy());
-        spare.map(|at| self.connections.swap_remove(at)).is_some()
+        let Some(at) = spare else {
+            return false;
+        };
+        self.connections.swap_remove(at).entry.retire(reason);
+        true
     }
 
     fn prune(&mut self) {
@@ -265,7 +270,11 @@ impl Pool {
                 .map(|(k, _)| Arc::clone(k))
                 .ok_or_else(|| full(PoolLimit::Origins))?;
             // Dropping the connections makes room at once.
-            *evicted = origins.remove(&victim).is_some();
+            let removed = origins.remove(&victim).ok_or_else(Error::invariant)?;
+            for connection in removed.connections {
+                connection.entry.retire(Retirement::EvictedForClient);
+            }
+            *evicted = true;
         }
         let origin = origins
             .entry(Arc::clone(key))
@@ -334,9 +343,7 @@ impl Pool {
         let mut evicted = false;
         let entered = self.enter(key, partition, home, now, &mut evicted);
         if evicted {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpOriginsEvicted {
-                count: 1
-            });
+            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpOriginEvicted);
         }
         let checkout = match entered? {
             Entered::Ahead(checkout) => checkout,
@@ -406,7 +413,7 @@ impl Pool {
             return Ok(Checkout::Reused(reservation));
         }
         if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
-            && !origin.evict()
+            && !origin.evict(Retirement::EvictedForHost)
         {
             return Err(full(PoolLimit::ConnectionsPerHost));
         }
@@ -417,7 +424,10 @@ impl Pool {
             if let Some(slot) = self.slots.claim() {
                 break slot;
             }
-            if !origins.values_mut().any(Origin::evict) {
+            if !origins
+                .values_mut()
+                .any(|origin| origin.evict(Retirement::EvictedForClient))
+            {
                 return Err(full(PoolLimit::Connections));
             }
         };

@@ -27,7 +27,13 @@ pub enum Ev {
 /// opcode), the payload is masked with `KEY` when `mask` is set, and the
 /// length is minimally encoded.
 pub fn raw(b0: u8, mask: bool, payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![b0];
+    let mut out = Vec::new();
+    raw_into(&mut out, b0, mask, payload);
+    out
+}
+
+pub fn raw_into(out: &mut Vec<u8>, b0: u8, mask: bool, payload: &[u8]) {
+    out.push(b0);
     let m = if mask { 0x80 } else { 0 };
     let len = payload.len();
     if len < 126 {
@@ -45,9 +51,10 @@ pub fn raw(b0: u8, mask: bool, payload: &[u8]) -> Vec<u8> {
     let start = out.len();
     out.extend_from_slice(payload);
     if mask {
-        apply_mask(&mut out[start..], KEY, 0);
+        for (i, byte) in out[start..].iter_mut().enumerate() {
+            *byte ^= KEY[i % KEY.len()];
+        }
     }
-    out
 }
 
 /// A masked frame as a client sends it.

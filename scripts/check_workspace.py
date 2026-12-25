@@ -166,6 +166,25 @@ def ci_errors(rust):
         yield f"expected one shared nextest version, found {sorted(versions)}"
 
 
+def fuzz_errors():
+    # Cargo and brokkr read these from the directory a run starts in, so each fuzz
+    # package has its own. They may differ in the package's name, its target
+    # directory and comments.
+    for name in (".cargo/config.toml", "brokkr.toml"):
+        configs = []
+        for directory, package in (("fuzz", "straumr-fuzz"), ("fuzz-ws", "straumr-ws-fuzz")):
+            config = read(ROOT / "devtools" / directory / name)
+            if "project" in config and config["project"] != package:
+                yield f"devtools/{directory}/{name}: expected project {package}"
+            config.pop("project", None)
+            build = config.get("build", {})
+            if "target-dir" in build and build.pop("target-dir") != f"../../target/{directory}":
+                yield f"devtools/{directory}/{name}: expected target-dir ../../target/{directory}"
+            configs.append(config)
+        if configs[0] != configs[1]:
+            yield f"devtools/fuzz and devtools/fuzz-ws differ in {name}"
+
+
 def main():
     check_tokio_policy()
     inventory = workspace()
@@ -178,6 +197,7 @@ def main():
     package_info = read(ROOT / "Cargo.toml")["workspace"]["package"]
     errors = list(version_errors(package_info))
     errors.extend(ci_errors(package_info["rust-version"]))
+    errors.extend(fuzz_errors())
     for filename in LICENSES:
         if not (ROOT / filename).is_file():
             errors.append(f"missing {filename}")

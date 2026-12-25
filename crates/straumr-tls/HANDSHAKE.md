@@ -308,9 +308,8 @@ They decline renegotiation.
   the queue past 4 MiB, counting framing and key updates. On
   `Error::OutputBufferFull`, drain the queue and retry the whole write.
   An empty queue can take a single larger write.
-* The public peeker and version selector allow 64 KiB of wire bytes
-  through the record completing the ClientHello. Later records in the same
-  read do not count. Handshake
+* Servers and the public peeker allow a 64 KiB ClientHello including its
+  handshake header. Record headers and later messages do not count. Handshake
   reassembly is bounded at 128 KiB and a chain at 64 certificates within
   that byte budget. At most 4 MiB of plaintext may await collection.
 * The receiver permits 32 consecutive empty application records. A separate

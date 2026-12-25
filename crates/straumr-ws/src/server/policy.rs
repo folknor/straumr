@@ -55,7 +55,7 @@ pub struct OriginPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum OriginRule {
     SameOrigin,
-    AllowList(Vec<WebOrigin<Vec<u8>>>),
+    AllowList(std::sync::Arc<[WebOrigin<Vec<u8>>]>),
     Any,
 }
 
@@ -160,7 +160,7 @@ impl OriginPolicy {
             );
         }
         Ok(Self {
-            rule: OriginRule::AllowList(list),
+            rule: OriginRule::AllowList(list.into()),
             allow_missing: true,
         })
     }
@@ -260,12 +260,13 @@ impl OriginPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AcceptPolicy {
     origins: OriginPolicy,
-    protocols: Vec<Subprotocol>,
+    // Opening a connection clones the policy. Share all validated lists.
+    protocols: std::sync::Arc<[Subprotocol]>,
     require_protocol: bool,
     limits: Limits,
     keepalive: Keepalive,
     /// Allowed `Host` authorities, validated; empty means any.
-    hosts: Vec<Authority<String>>,
+    hosts: std::sync::Arc<[Authority<String>]>,
     /// Whether the endpoint is reached over TLS, when known.
     endpoint: Endpoint,
 }
@@ -343,19 +344,30 @@ impl<'a> Decision<'a> {
         for (name, value) in extra {
             check_extra(name, value)?;
         }
-        self.write_response(out);
-        // Insert the extra fields before the blank line that ends the head.
-        let end = out.len() - 2;
-        let mut tail = Vec::new();
-        for (name, value) in extra {
-            // budget: caller: the extra headers the caller passes
-            tail.extend_from_slice(name.as_bytes());
-            tail.extend_from_slice(b": ");
-            tail.extend_from_slice(value);
-            tail.extend_from_slice(b"\r\n");
-        }
-        let _ = out.splice(end..end, tail);
+        self.write_fields(out, extra);
         Ok(())
+    }
+
+    fn write_fields(&self, out: &mut Vec<u8>, extra: &[(&str, &[u8])]) {
+        // budget: max_head: status, fixed headers, accept and one protocol
+        straumr_http_core::status::write_status_line(
+            out,
+            straumr_http_core::status::SWITCHING_PROTOCOLS,
+        );
+        let mut write_field = |name: &str, value: &[u8]| {
+            // budget: caller: extra fields beyond the fixed handshake
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value);
+            out.extend_from_slice(b"\r\n");
+        };
+        for (name, value) in self.response_fields() {
+            write_field(name, value);
+        }
+        for (name, value) in extra {
+            write_field(name, value);
+        }
+        out.extend_from_slice(b"\r\n");
     }
 
     /// The `101` response's header fields as `(name, value)` pairs, for an
@@ -415,18 +427,7 @@ impl<'a> Decision<'a> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
-        // budget: max_head: fixed lines, the accept value, and one protocol from the request
-        straumr_http_core::status::write_status_line(
-            out,
-            straumr_http_core::status::SWITCHING_PROTOCOLS,
-        );
-        for (name, value) in self.response_fields() {
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(b": ");
-            out.extend_from_slice(value);
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(b"\r\n");
+        self.write_fields(out, &[]);
     }
 }
 
@@ -515,7 +516,7 @@ impl AcceptPolicy {
     /// assert_eq!(AcceptPolicy::new().with_protocols(&["a b"]), Err(ConfigError::InvalidProtocol));
     /// ```
     pub fn with_protocols(mut self, preference: &[&str]) -> Result<Self, ConfigError> {
-        self.protocols = Subprotocol::list(preference)?;
+        self.protocols = Subprotocol::list(preference)?.into();
         self.require_protocol = false;
         Ok(self)
     }
@@ -572,7 +573,7 @@ impl AcceptPolicy {
     /// Removes the Host restriction, restoring the default of accepting any valid Host.
     #[must_use]
     pub fn any_host(mut self) -> Self {
-        self.hosts = Vec::new();
+        self.hosts = Default::default();
         self
     }
 
@@ -615,7 +616,7 @@ impl AcceptPolicy {
                 _ => return Err(ConfigError::InvalidHost),
             }
         }
-        self.hosts = list;
+        self.hosts = list.into();
         Ok(self)
     }
 

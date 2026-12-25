@@ -1,4 +1,4 @@
-"""Runs the fuzz targets, one process at a time: run_all.py [SECONDS] [SEED] [TARGET...]
+"""Runs the fuzz targets of a package, one process at a time: run_all.py [SECONDS] [SEED] [TARGET...]
 
 SECONDS is for each target: 10 by default. Every target is a
 `brokkr run` of its own, so it waits for the brokkr lock, holds it while it
@@ -19,13 +19,11 @@ import os
 import subprocess
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-COMMAND = ["brokkr", "run", "straumr-fuzz", "--"]
 
-
-def targets():
+def targets(package, directory):
     run = subprocess.run(
-        [*COMMAND, "--list"], cwd=HERE, stdout=subprocess.PIPE, text=True, check=True
+        ["brokkr", "run", package, "--", "--list"],
+        cwd=directory, stdout=subprocess.PIPE, text=True, check=True,
     )
     names = [
         line.removeprefix("target:")
@@ -33,19 +31,21 @@ def targets():
         if line.startswith("target:")
     ]
     if not names:
-        raise SystemExit("straumr-fuzz --list returned no targets")
+        raise SystemExit(f"{package} --list returned no targets")
     return names
 
 
-def main(argv):
+def main(argv, package, directory):
+    """Run from `directory`, whose .cargo/config.toml turns the coverage on."""
     if "-h" in argv or "--help" in argv:
         print(__doc__)
         return 0
     seconds = int(argv[1]) if len(argv) > 1 else 10
     seed = [argv[2]] if len(argv) > 2 and argv[2] != "-" else []
     failed = []
-    for name in argv[3:] or targets():
-        run = subprocess.run([*COMMAND, name, str(seconds), *seed], cwd=HERE)
+    for name in argv[3:] or targets(package, directory):
+        command = ["brokkr", "run", package, "--", name, str(seconds), *seed]
+        run = subprocess.run(command, cwd=directory)
         if run.returncode:
             failed.append(name)
     if failed:
@@ -54,4 +54,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main(sys.argv, "straumr-fuzz", os.path.dirname(os.path.abspath(__file__))))

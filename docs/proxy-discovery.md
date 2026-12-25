@@ -309,7 +309,9 @@ entry would put `DIRECT` first.
 A failure of the script or its source is remembered for `PacTuning::failure_ttl`. One that
 says nothing about them is not, and the next lookup tries again at once: no free reader or
 worker, a thread that could not start, a deadline that other work had already used part
-of, or a limit reached while the script was loaded (`ScriptFailure::Limit`).
+of, or a host function shortage during loading (`ScriptFailure::Limit`). Boa's
+execution limits, such as the loop count during loading, produce
+`ScriptFailure::ExecutionLimit` and are remembered for the failure TTL.
 
 ### How the engines differ
 

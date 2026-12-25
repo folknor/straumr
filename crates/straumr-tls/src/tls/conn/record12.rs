@@ -13,8 +13,9 @@
 use super::common::CloseReason;
 use super::records::RecordBuffers;
 use crate::tls::codec::{
-    AlertAction, InboundAlertPolicy, MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, Random,
-    fragments, is_legal_record_version, read_record_with_max, write_record,
+    AlertAction, InboundAlertPolicy, MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
+    RECORD_HEADER_LEN, Random, RecordHeader, fragments, is_legal_record_version,
+    read_record_with_max, write_record,
 };
 use crate::tls::crypto::SuiteParams;
 use crate::tls::crypto::aead12::RecordCrypter12;
@@ -220,10 +221,11 @@ impl Records12 {
             });
         let chunks = fragments(data, cap);
         let write = self.write.as_ref().ok_or(Error::InappropriateState)?;
-        self.io.check_output(
-            data.len()
-                .saturating_add(chunks.len().saturating_mul(5 + write.expansion())),
-        )?;
+        let overhead = RECORD_HEADER_LEN + write.expansion();
+        let wire_len = data
+            .len()
+            .saturating_add(chunks.len().saturating_mul(overhead));
+        self.io.check_output(wire_len)?;
         write.check_application_capacity(chunks.len())?;
         for chunk in chunks {
             self.emit_encrypted(ContentType::ApplicationData, chunk)?;
@@ -246,7 +248,7 @@ impl Records12 {
 
     /// Removes the peer's protection from the fragment at `frag` in place,
     /// once its key is in, and returns where the plaintext lies in `inbuf`.
-    fn open(&mut self, header: &[u8; 5], frag: Range<usize>) -> Result<Range<usize>, Error> {
+    fn open(&mut self, header: &RecordHeader, frag: Range<usize>) -> Result<Range<usize>, Error> {
         let Some(c) = self.read.as_mut() else {
             return Ok(frag);
         };
@@ -298,6 +300,7 @@ impl Records12 {
                 MAX_PLAINTEXT_FRAGMENT
             };
             let Some(ParsedRecord {
+                header,
                 content_type,
                 version,
                 fragment: _,
@@ -321,9 +324,7 @@ impl Records12 {
                 });
             }
             // The header is the AAD; the fragment is decrypted where it is.
-            let mut header = [0u8; 5];
-            header.copy_from_slice(&self.io.inbuf[self.io.in_off..self.io.in_off + 5]);
-            let frag = self.io.in_off + 5..self.io.in_off + len;
+            let frag = self.io.in_off + RECORD_HEADER_LEN..self.io.in_off + len;
             self.io.in_off += len;
 
             match content_type {

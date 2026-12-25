@@ -7,9 +7,10 @@ run passes.
 """
 
 import pathlib
+import selectors
 import subprocess
 import sys
-import selectors
+import time
 from contextlib import ExitStack
 
 RUN = pathlib.Path(__file__).resolve().parent / "run.py"
@@ -42,6 +43,29 @@ def ready_port(process):
     return port
 
 
+def collect(suite, peer, role):
+    deadline = time.monotonic() + 120
+    while True:
+        remaining = deadline - time.monotonic()
+        status = peer.poll()
+        if remaining <= 0 or status is not None:
+            reason = "timeout" if remaining <= 0 else "peer failed"
+            if remaining > 0 and role == "client" and status == 0:
+                # The peer can finish /done just before the suite prints its summary.
+                try:
+                    return suite.communicate(timeout=min(remaining, 2))[0], None
+                except subprocess.TimeoutExpired:
+                    reason = "peer exited before suite completion"
+            if suite.poll() is None:
+                suite.kill()
+            return suite.communicate()[0], reason
+        try:
+            out, _ = suite.communicate(timeout=min(remaining, 0.25))
+            return out, None
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def main(argv):
     if len(argv) != 3:
         raise SystemExit(__doc__)
@@ -54,21 +78,35 @@ def main(argv):
     failed = 0
     for driver in ("blocking", "tokio"):
         for role in ("server", "client"):
-            run = [sys.executable, RUN, cases, role]
+            run = [sys.executable, "-u", RUN, cases, role]
             peer = [binary, role, driver]
             with ExitStack() as processes:
-                if role == "server":
-                    server = start(processes, [*peer, "0"])
-                    port = ready_port(server)
-                    suite = start(processes, [*run, "127.0.0.1", port])
-                else:
-                    suite = start(processes, [*run, "0"])
-                    port = ready_port(suite)
-                    start(processes, [*peer, port], capture=False)
-                out, _ = suite.communicate(timeout=120)
-            failed |= suite.returncode
-            lines = [line for line in out.splitlines() if "cases run" in line or "NOT OK" in line]
-            print(f"{role} {driver}: exit {suite.returncode}", *lines, sep="\n  ", flush=True)
+                remote = suite = None
+                out = ""
+                try:
+                    if role == "server":
+                        remote = start(processes, [*peer, "0"], capture=True)
+                        suite = start(processes, [*run, "127.0.0.1", ready_port(remote)])
+                    else:
+                        suite = start(processes, [*run, "0"])
+                        remote = start(processes, [*peer, ready_port(suite)], capture=False)
+                    out, reason = collect(suite, remote, role)
+                    if role == "client" and reason is None and suite.returncode == 0:
+                        remote.wait(timeout=15)
+                except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                    reason = str(error)
+                    if suite is not None and suite.stdout and not suite.stdout.closed:
+                        suite.kill()
+                        out = suite.communicate()[0]
+                status = remote.poll() if remote else None
+                code = suite.poll() if suite else None
+                bad = bool(reason or code or status)
+                failed |= bad
+                state = "running" if remote else "not started"
+                if status is not None:
+                    state = str(status)
+                print(f"{role} {driver}: suite {code}, peer {state}", reason or "", flush=True)
+                print(out, end="" if out.endswith("\n") else "\n", flush=True)
     return 1 if failed else 0
 
 

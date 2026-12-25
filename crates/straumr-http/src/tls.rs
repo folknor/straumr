@@ -21,8 +21,6 @@ pub enum TlsPeer {
     Proxy,
 }
 
-type ConfiguredRoots = Result<RootCertStore, Arc<io::Error>>;
-
 type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<ClientConfig> + Send + Sync;
 
 /// Where the configuration comes from, and with it who is trusted.
@@ -40,14 +38,14 @@ enum Source {
 }
 /// How a TLS peer is authenticated. The default trusts the root sets that
 /// are compiled in, see the `webpki-roots` and `native-roots` features and
-/// [`RootCertStore::configured`]. The first lookup caches its configured roots or its error for this policy and
-/// its clones.
+/// [`RootCertStore::configured`]. This policy and its clones share the first successful
+/// load. After a failure the next lookup tries again.
 #[derive(Clone, Default)]
 pub struct TlsPolicy {
     source: Source,
     /// Not set is the public profile, and a factory's own policy.
     client: Option<ClientPolicy>,
-    configured: Arc<async_lock::Mutex<Option<ConfiguredRoots>>>,
+    configured: Arc<async_lock::Mutex<Option<RootCertStore>>>,
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
     entropy: Option<Arc<dyn straumr_tls::tls::EntropySource>>,
@@ -218,7 +216,9 @@ impl TlsPolicy {
                 }
                 config.to_builder()
             }
-            Source::Configured => ours().roots(self.configured_roots().await?),
+            Source::Configured => {
+                ours().roots(self.configured_roots(RootCertStore::configured).await?)
+            }
             Source::Roots(roots) => ours().roots(roots.clone()),
             #[cfg(feature = "system-trust")]
             Source::System(trust) => ours().system_trust(trust),
@@ -228,19 +228,16 @@ impl TlsPolicy {
         self.overridden(builder).build().map_err(unusable)
     }
 
-    async fn configured_roots(&self) -> io::Result<RootCertStore> {
+    async fn configured_roots(
+        &self,
+        load: impl FnOnce() -> io::Result<RootCertStore> + Send + 'static,
+    ) -> io::Result<RootCertStore> {
         let mut cache = self.configured.lock().await;
-        let roots = if let Some(roots) = cache.as_ref() {
-            roots
-        } else {
-            let roots = crate::offload::run(RootCertStore::configured)
-                .await
-                .map_err(Arc::new);
-            cache.insert(roots)
-        };
-        roots
-            .clone()
-            .map_err(|error| io::Error::new(error.kind(), error))
+        if let Some(roots) = cache.as_ref() {
+            return Ok(roots.clone());
+        }
+        let roots = crate::offload::run(load).await?;
+        Ok(cache.insert(roots).clone())
     }
 
     fn overrides(&self) -> bool {
@@ -361,6 +358,26 @@ mod tests {
         },
         x509::{Certificate, Time, Validity},
     };
+
+    #[test]
+    fn clones_retry_failed_root_loads_and_share_success() {
+        futures_lite::future::block_on(async {
+            let policy = TlsPolicy::default();
+            let other = policy.clone();
+            let failed = policy
+                .configured_roots(|| Err(io::ErrorKind::Interrupted.into()))
+                .await;
+            assert_eq!(failed.err().unwrap().kind(), io::ErrorKind::Interrupted);
+            other
+                .configured_roots(|| Ok(RootCertStore::new()))
+                .await
+                .unwrap();
+            policy
+                .configured_roots(|| panic!("already loaded"))
+                .await
+                .unwrap();
+        });
+    }
 
     #[cfg(feature = "system-trust")]
     mod trust {

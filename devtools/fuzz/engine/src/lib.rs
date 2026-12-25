@@ -167,17 +167,8 @@ fn fuzz(
     let corpus_dir = root.join("corpus").join(name);
     let mut queue: Vec<Vec<u8>> = vec![Vec::new()];
     queue.extend(seeds.iter().cloned());
-    let entries = match fs::read_dir(&corpus_dir) {
-        Ok(entries) => Some(entries),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    if let Some(entries) = entries {
-        let mut files = entries.collect::<std::io::Result<Vec<_>>>()?;
-        files.sort_by_key(fs::DirEntry::file_name);
-        for entry in files {
-            queue.push(fs::read(entry.path())?);
-        }
+    for entry in inputs(&corpus_dir)? {
+        queue.push(fs::read(entry.path())?);
     }
     let initial = queue.len();
     let mut rng = Rng::from_seed(seed);
@@ -266,6 +257,38 @@ pub type Target = (
     &'static [&'static [u8]],
     &'static [u8],
 );
+
+fn inputs(directory: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut files = entries.collect::<std::io::Result<Vec<_>>>()?;
+    files.sort_by_key(fs::DirEntry::file_name);
+    Ok(files)
+}
+
+/// Replay each built-in seed and committed regression without coverage or mutation.
+/// Save a reproducer as raw bytes in the package's `regressions/TARGET/`.
+pub fn smoke(targets: &[Target], root: &Path) -> std::io::Result<()> {
+    for &(name, target, _, seed) in targets {
+        eprintln!("{name}: built-in seed");
+        target(seed);
+    }
+    for directory in inputs(&root.join("regressions"))? {
+        let name = directory.file_name();
+        let Some(&(_, target, _, _)) = targets.iter().find(|entry| name == entry.0) else {
+            return Err(std::io::Error::other(format!("unknown target {name:?}")));
+        };
+        for file in inputs(&directory.path())? {
+            let path = file.path();
+            eprintln!("replaying {}", path.display());
+            target(&fs::read(path)?);
+        }
+    }
+    Ok(())
+}
 
 /// Runs from the package root supplied by the caller for corpus and artifact paths.
 /// `BINARY TARGET SECONDS [SEED]`, or `BINARY replay TARGET FILE`.

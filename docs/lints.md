@@ -87,27 +87,26 @@ a bug, so each cast is a `try_from` or a sited `expect` with its proof.
 
 ## Dependencies: deny.toml
 
-`deny.toml` is cargo-deny's file, and `scripts/check_deps.py` enforces the subset below in
-`brokkr check` (the `deps` script check) without cargo-deny or the network,
-against every lockfile in the repository:
+The `deps` check runs `scripts/check_deps.py` offline against every repository
+lockfile. It reads the repository policy in `deny.toml` and rejects unknown keys.
+It checks the following rules:
 
 - registries listed in `[sources] allow-registry` and repository path packages;
 - wildcard policy for repository dependency declarations and duplicate-version
-  policy per lockfile;
+  policy per lockfile. Brokkr shows duplicate warnings in the check notes.
 - no crate in `[bans] deny`: the C toolchain crates (`cc`, `cmake`,
   `pkg-config`), the C TLS and crypto stacks, the C compression libraries;
-- no `-sys` crate and no `links` key, except the ones the script lists as pure
+- no `-sys` crate and no `links` key, except the ones `[bans] pure-rust-sys` lists as pure
   Rust (`linux-raw-sys`, `windows-sys`: OS interfaces bound in Rust, with no
-  C build);
+  C build). Each entry must occur in a lockfile.
 - every licence expression satisfied by `[licenses] allow`, which lists only
-  what the closure uses, plus one per-crate exception each for `MPL-2.0` (the
+  licences whose removal would reject a locked package, plus one per-crate exception each for `MPL-2.0` (the
   Public Suffix List data in `straumr-tls`) and `CDLA-Permissive-2.0` (the
   Mozilla roots in `webpki-root-certs`). An exception for a crate that has
   left the lockfile fails, so a stale one is removed.
 
 The gate requires cached registry manifests for all locked packages, including
-other targets, so it can verify every licence and `links` field offline. Cargo-deny graph and
-organization settings apply only when running cargo-deny. A new dependency with a new licence
+other targets, so it can verify every licence and `links` field offline. A new dependency with a new licence
 is added to `allow` only after reading its licence, with the crate named in a
 comment if only one crate needs it.
 
@@ -119,7 +118,7 @@ and that each nextest run has time to report after its global timeout.
 It also checks dependency inheritance, production
 features that mention dev-only dependencies, that Tokio is optional in every published
 crate and no default feature turns it on even through sibling features, that a crate's own `clippy.toml` has the
-root's list, and that the sweeps with every
+root's list, that the two fuzz packages build and run alike, and that the sweeps with every
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
 packages) list every package and feature.
 
@@ -168,6 +167,8 @@ In `brokkr.toml`, all text-only and fast:
   accelerated kernels inside the scheme `src/cpu.rs` describes, where the
   compiler compares a kernel's instructions with what was probed. They are
   tripwires for the ways around it, not the check itself.
+- `ct-barrier-owner`: a mask from a secret bit is made in `ct/barrier.rs` of `straumr-tls`,
+  by the `asm!` barrier or, in a `const fn`, by `const_mask_from_bit`.
 - `tls-wipe-owner`: no `black_box` in the symmetric code of `straumr-tls`, where it once
   stood in for a wipe. Secrets are wiped with volatile stores. The one exception carries
   the marker `// measured: per-block wipe` and its reason.
@@ -188,12 +189,22 @@ In `brokkr.toml`, all text-only and fast:
   use the crate's names for extensions and message kinds. `tests/wire.rs` spells them out,
   since it checks them. All of these rules leave other tests free to write wire bytes, but
   for the two of SFTP.
+- `sftp-limits-owner`: the resource limits of `straumr-sftp` are in `src/limits.rs`, beside
+  the assertions that relate them. It goes by the names: `MAX_`, `MIN_` and `MOST_` in
+  front, `_BUFFER` and `_TAIL` at the end. `MAX_CLOSE_FRAME` follows from the wire format
+  and stays in the codec.
+- `ws-tuning-owner`: a constant of `straumr-ws` that is not public and is a bare number or
+  time is in `src/tuning.rs`. Public defaults stay with the setting they belong to, and
+  what is derived from the protocol stays with the protocol.
 - `proxy-login-status-name`: `straumr-proxy` compares with the named status and
   not with a bare 407. Comments and tests may write the number.
-- `tls-features` (a script check, `scripts/check_tls_features.py`): no
-  `straumr-tls` cfg, doc or README names a Cargo feature the crate does not
-  declare. The crate was cut from a larger one whose features its prose kept
-  describing.
+- `features` (`scripts/check_features.py`) checks Cargo feature names in Rust
+  and Markdown under crates and devtools, docs, reference, the root README and
+  changelog. Shared text can use any workspace feature. A qualified name such
+  as `straumr-ws/tokio` selects its crate. Bare names within a member belong to it.
+- `ci-required-tests` (`scripts/ci_required_tests.py --check-sources`) looks for
+  each platform's required test by its final name in the library sources or
+  integration test file. CI checks the complete path and result in JUnit.
 - `no-audit-labels`: a comment does not carry the number that some old review gave
   its subject, since nobody can look it up. The rule knows the forms that were found
   here. The numbers in `straumr-ws`'s `tests/attacks.rs` are its own.
@@ -217,11 +228,22 @@ Not adopted:
   `Hidden` in `straumr-http-core` and its counterpart in `straumr-sftp`. It would find
   only a copy that prints the same. What does harm, a type that prints the text itself or
   its length in some other form, it cannot see. The redaction tests look at the output.
+- A rule that versions of OpenSSH are written only in `ssh.rs` of `straumr-sftp` and in the
+  READMEs. What `SshConfig` requires is stated there. The versions in `login.rs` are
+  history: they say since when a line of the log has the form that is parsed next to them.
+  A rule could not tell the two apart, or `10.0` from the start of an address.
+- A rule against `elapsed() <` in `tests/hostile.rs` of `straumr-sftp`, whose time limits run
+  on a clock moved by hand. The tests beside it use the same bound rightly, to show that
+  something did not wait in real time, and a rule for a single file would miss the same
+  bound written in another way.
 
 ## Formatting
 
 `rustfmt` defaults; there is no `rustfmt.toml`.
 Run `brokkr fmt` before committing.
+rustfmt finds the file of a `mod` in plain code and in `cfg_select!`, and not of one that is
+an argument of a macro of ours: it skips that file and says nothing. So modules are declared
+outside of such macros.
 
 ## Package file inventory
 

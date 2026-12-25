@@ -437,6 +437,12 @@ pub(crate) fn interpret_response(
             proxy_connection,
         },
     )?;
+    // A length on a 1xx, a 101 included, is a server's mistake (RFC 9110
+    // section 8.6) and stays without effect. RFC 9112 section 6.3 ends a
+    // 1xx at its blank line whatever its fields say, so readers that follow
+    // it agree on where the next byte belongs. Refusing the length would
+    // fail WebSocket openings to servers that send `Content-Length: 0` with
+    // a 101. HTTP/2 does refuse it: there it is a malformed message.
     let framing = body_framing(&facts, version, limits, Some(kind))?;
     let persistence = match kind {
         ResponseKind::HandOff(kind) => Persistence::HandOff(kind),

@@ -356,7 +356,6 @@ std::thread_local! {
 
 /// TLS records of both versions go through the fused kernel of the tier each
 /// capability level has, seal and open, whole.
-#[cfg(test)]
 #[test]
 fn tls_gcm_dispatch() {
     // The run on a real Sandy Bridge says so: the host itself must be one, and

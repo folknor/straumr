@@ -1262,10 +1262,10 @@ mod tests {
         let rng = HmacDrbg::<Sha256>::fixed(b"s12-reasm", b"nonce", &[]);
         let mut s = ServerConnection12::new(cfg, rng);
 
-        // First fragment: a handshake header claiming a ~16 MiB ClientHello
+        // First fragment: a handshake header claiming a ~16 MiB Certificate
         // (0xFFFFFF body), with a small slice of body so `pop_handshake`
         // can never complete. Subsequent records dribble more body bytes.
-        let mut first = alloc::vec![hs_type::CLIENT_HELLO, 0xFF, 0xFF, 0xFF];
+        let mut first = alloc::vec![hs_type::CERTIFICATE, 0xFF, 0xFF, 0xFF];
         first.extend_from_slice(&[0u8; 16 * 1024 - 4]);
         let mut rec = Vec::new();
         write_record(

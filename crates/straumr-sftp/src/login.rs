@@ -9,14 +9,17 @@
 //! its own cannot be mistaken for this one.
 //!
 //! Where that mark is missing there is no verdict, only a connection that failed:
-//! OpenSSH before 8.7 does not write the ID, a script that runs `ssh` as a child has
+//! Older clients (see `SshConfig`) omit the ID, a script that runs `ssh` as a child has
 //! another one, and `ssh` cuts the mark off after 127 bytes. Since 10.0 the program's
-//! path is in it, and a long one can use them up.
+//! path is in it, and a long one can use them up. (A version in this file says since when
+//! the log has a form. Those that are required are at `SshConfig`.)
 //!
 //! An own log file with `-E` would keep the texts apart as well. But OpenSSH closes
 //! every descriptor it inherits, so it takes a path that `ssh` can open too. That
 //! needs a place to write, a file there can be filled by the server, and on Windows
 //! nobody can read it while `ssh` runs.
+
+use crate::limits::LINE_MAX;
 
 /// The functions of OpenSSH that are made to mark what they say, and their files.
 const PLACES: [(&str, &str); 5] = [
@@ -37,9 +40,6 @@ const LOGIN: &str = "ssh_userauth2";
 const FATAL: &str = "sshpkt_vfatal";
 /// Says that a new host key was recorded.
 const CHECK: &str = "check_host_key";
-
-/// `ssh` never writes a longer line, so one that is longer is not looked at.
-const LINE_MAX: usize = 1024;
 
 /// The value of `LogVerbose` that [`Login`] needs. `ssh` takes only the first one it
 /// is given, so it is a single list.

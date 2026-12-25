@@ -10,7 +10,7 @@ use std::{fmt, sync::Arc, vec::Vec};
 
 use straumr_tls::hash::{Digest, Sha1};
 
-use crate::{EntropyError, WsError};
+use crate::{EntropyError, WsError, tuning::OS_BATCH};
 
 /// The GUID RFC 6455 section 1.3 appends to the client's key.
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -138,9 +138,6 @@ pub(crate) fn opening_nonce(source: Option<&Entropy>) -> Result<[u8; 16], WsErro
     fill_entropy(source, &mut nonce).map_err(WsError::RandomUnavailable)?;
     Ok(nonce)
 }
-
-/// Keys per refill from either source: 256 keys.
-const OS_BATCH: usize = 1024;
 
 pub(crate) struct MaskGen {
     pool: Vec<u8>,

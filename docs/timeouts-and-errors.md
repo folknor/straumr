@@ -91,11 +91,28 @@ Every timeout below accepts `Duration::MAX` to disable it.
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `Dialer::with_timeout` (`dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
-| `Dialer::with_keepalive` (`dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
+| `Dialer::with_tcp_keepalive` (`dial` feature) | `Some(60 s)` | OS TCP keepalive idle time on dialled sockets. |
 | `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
 | `Keepalive::with_close_timeout` | 5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`) | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
 | `Keepalive::with_message_timeout` | 60 s (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`) | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). Raise it along with `Limits::with_max_message`. |
+
+The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
+`AcceptPolicy`, `ClientHandshake` or `Connection`.
+
+| Setter | Default | Controls |
+|---|---:|---|
+| `try_with_max_frame` | 16 MiB | Incoming frame payload |
+| `with_max_message` | 16 MiB | Reassembled message |
+| `try_with_send_frame` | 1 MiB | Outgoing data fragment |
+| `with_max_output` | 32 MiB | Pending output before control headroom |
+| `try_with_input_buffer` | 64 KiB | Input buffer (256 B to 1 MiB) |
+| `with_retain` | 64 KiB | Capacity kept per reusable buffer |
+| `with_send_ahead` | 64 KiB | Tokio queued message allowance |
+| `with_close_search` | 1 MiB | Late Close search, charging at least 1 KiB per read |
+
+`Dialer` also accepts `with_address`, `with_clock`,
+`with_entropy`, `with_connector` and `with_tls`.
 
 `Dialer::with_timeout` covers only the opening handshake; for raw blocking
 streams, `blocking::accept_until` and `blocking::connect_until` take an opening
@@ -105,8 +122,7 @@ streams, `blocking::accept_until` and `blocking::connect_until` take an opening
   read and write timeouts (set on `TimedSocket` or on the stream returned by
   `blocking::dial`). `Keepalive` timers run around each `read` call, not while a
   read is blocked: give the stream both a read timeout and a write timeout, loop
-  on `read`, and set `idle_timeout` longer than `ping_interval` plus the read
-  timeout, write timeout(s), and a round trip.
+  on `read`, and follow the [idle timeout rule](https://docs.rs/straumr-ws/latest/straumr_ws/struct.Keepalive.html#method.with_idle_timeout).
 - On the **Tokio driver**, there is no background task: `recv` drives automatic
   Pongs, Close echoes, and `Keepalive` timers. Split the socket (`split`) so a
   slow send does not stall `recv`.

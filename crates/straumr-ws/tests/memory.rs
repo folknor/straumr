@@ -80,21 +80,10 @@ fn allocations() -> usize {
     ALLOCATIONS.load(Ordering::SeqCst)
 }
 
-/// A masked client frame, built without allocating during measurement.
+mod common;
+
 fn frame_into(out: &mut Vec<u8>, b0: u8, payload: &[u8]) {
-    out.push(b0);
-    let len = payload.len();
-    if len < 126 {
-        out.push(0x80 | u8::try_from(len).unwrap());
-    } else if len <= 0xFFFF {
-        out.push(0x80 | 126);
-        out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
-    } else {
-        out.push(0x80 | 127);
-        out.extend_from_slice(&(len as u64).to_be_bytes());
-    }
-    out.extend_from_slice(&[0, 0, 0, 0]); // zero key: payload unchanged
-    out.extend_from_slice(payload);
+    common::raw_into(out, b0, true, payload);
 }
 
 fn drive(conn: &mut Connection, wire: &[u8]) -> usize {

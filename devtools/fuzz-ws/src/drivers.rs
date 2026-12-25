@@ -16,6 +16,7 @@ use straumr_ws::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+#[derive(Clone)]
 struct Stream {
     /// One byte for each call, round and round.
     answers: Vec<u8>,
@@ -176,6 +177,7 @@ fn check(input: &[u8], messages: &[Message], end: End, output: &[u8]) {
 
 pub fn blocking(data: &[u8]) {
     let Some(stream) = stream(data) else { return };
+    dialled(stream.clone());
     let input = stream.input.clone();
     let mut ws = blocking::WebSocket::from_upgraded(stream, &[], Connection::server());
     let mut messages = Vec::new();
@@ -225,4 +227,122 @@ pub fn async_driver(data: &[u8]) {
         }
         panic!("no end");
     });
+}
+
+/// Route through the real dialer without DNS or a socket. For the driver
+/// target the connector also takes the opening and supplies the fuzz stream.
+struct Local {
+    host: String,
+    stream: Option<Stream>,
+}
+
+impl straumr_ws::Connector for Local {
+    fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect {
+        assert!(target.origin.dial_host().eq_ignore_ascii_case(&self.host));
+        let peer = Peer {
+            request: Vec::new(),
+            reply: io::Cursor::new(Vec::new()),
+            stream: self.stream.clone(),
+        };
+        Box::pin(async move { Ok(straumr_http::Transport::origin(peer, target.protocol)) })
+    }
+}
+
+struct Peer {
+    request: Vec<u8>,
+    reply: io::Cursor<Vec<u8>>,
+    stream: Option<Stream>,
+}
+
+impl futures_lite::AsyncRead for Peer {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.reply.position() < self.reply.get_ref().len() as u64 {
+            return Poll::Ready(self.reply.read(buf));
+        }
+        match &mut self.stream {
+            Some(stream) => poll(cx, stream.read(buf)),
+            None => Poll::Ready(Ok(0)),
+        }
+    }
+}
+
+impl futures_lite::AsyncWrite for Peer {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.reply.get_ref().is_empty() {
+            self.request.extend_from_slice(bytes);
+            if let Ok(Some(accepted)) = straumr_ws::accept(&self.request) {
+                self.reply = io::Cursor::new(accepted.response);
+            }
+            return Poll::Ready(Ok(bytes.len()));
+        }
+        match &mut self.stream {
+            Some(stream) => poll(cx, stream.write(bytes)),
+            None => Poll::Ready(Ok(bytes.len())),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.stream {
+            Some(stream) => poll(cx, stream.flush()),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn local(host: &str, stream: Option<Stream>) -> straumr_ws::Dialer {
+    straumr_ws::Dialer::new()
+        .with_entropy(|bytes| {
+            bytes.fill(0);
+            Ok(())
+        })
+        .with_connector(std::sync::Arc::new(Local {
+            host: host.to_owned(),
+            stream,
+        }))
+}
+
+pub fn route(url: &str) {
+    let parsed = straumr_ws::WsUrl::parse(url).unwrap();
+    let dialer = local(parsed.host(), None);
+    let result = blocking::dial(url, &straumr_ws::ClientHandshake::template(), &dialer);
+    if let Err(straumr_ws::DialError::Url(error)) = result {
+        // WsUrl does not check international names, such as `xn--a`. Nothing
+        // but a host the URL parser refuses may fail here.
+        assert_eq!(error, straumr_ws::UrlError::Connector, "{url}");
+        let refused = format!("http://{}/", parsed.authority());
+        assert!(straumr_http::Url::parse(&refused).is_err(), "{url}");
+    }
+}
+
+fn dialled(stream: Stream) {
+    let (mut ws, _) = blocking::dial(
+        "ws://peer.invalid/",
+        &straumr_ws::ClientHandshake::template(),
+        &local("peer.invalid", Some(stream)),
+    )
+    .unwrap();
+    ws.get_mut()
+        .set_read_timeout(Some(std::time::Duration::ZERO));
+    ws.get_mut()
+        .set_write_timeout(Some(std::time::Duration::ZERO));
+    for _ in 0..128 {
+        match ws.read() {
+            Ok(_) => {}
+            Err(e) if e.is_timeout() => {}
+            Err(_) => break,
+        }
+    }
+    let _outcome = ws.get_mut().shutdown();
 }

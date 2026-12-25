@@ -2,14 +2,16 @@
 
 The all-feature gate on Unix requires OpenSSL 3.6 or later, curl, Node.js,
 gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. OpenSSL 3.6 is
-the first whose `s_server` staples for a whole chain (`-status_all`). Node.js has to
+the first whose `s_server` staples for a whole chain (`-status_all`). `require_peer`
+of the test support crate refuses an older one, or another project's `openssl`. Node.js has to
 be 22.15 or later: `crates/straumr-ws/tests/node.rs` runs its built-in `WebSocket`, which
 is on by default since 22.0, and the HTTP tests its zstd. The CI workflows use the Node.js
 of the runner image and print its version with those of the other peers. The OpenSSH
 tests also use the usual Unix utilities. The test support crate checks the peer
 paths in the full sweep. Its resolver searches PATH and the customary OpenSSH
-server directories. The SFTP tests need an ssh of 8.7 or later: older ones do not
-mark their messages with a process ID, so no login failure has a category. Tests
+server directories. The SFTP tests need an ssh that marks messages with its
+process ID for login failure classification. See the version requirements in
+[straumr-sftp](../crates/straumr-sftp/README.md). Tests
 that support standalone skips print a missing-peer message. Required peers fail
 with the program name. The proxy tests need `::1` as well as `127.0.0.1` on the
 loopback interface, and on Linux a TLS test needs `127.0.0.2`.
@@ -61,8 +63,10 @@ path to `brokkr run autobahn-suite CASES BINARY`. This runs the
 Python 3 harness under the global lock.
 `CASES` is the `autobahntestsuite/autobahntestsuite/case` directory from the
 [upstream checkout](https://github.com/crossbario/autobahn-testsuite).
-The harness pins revision `9afe7cf359e27cc6bdadc2a3d6926439b215abc9` and
-uses ephemeral loopback ports.
+The harness accepts only the revision that `SUITE_REVISION` in
+`crates/straumr-ws/autobahn/all.py` names, and uses ephemeral loopback ports.
+The gate runs the unit tests of the harness itself,
+`crates/straumr-ws/autobahn/test_all.py`, which need neither the suite nor a peer.
 
 The gate also runs a client that is not ours: `crates/straumr-ws/tests/node.rs` starts
 Node.js, whose `WebSocket` sends messages of several sizes to an echo server on the

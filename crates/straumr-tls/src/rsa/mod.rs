@@ -12,6 +12,7 @@ mod keygen;
 mod private_op;
 // Allocation-free: works entirely in caller-supplied buffers.
 mod emsa;
+pub(crate) use emsa::{pkcs1_fits, pss_fits};
 #[cfg(test)]
 #[path = "tests/encoding.rs"]
 mod encoding_tests;

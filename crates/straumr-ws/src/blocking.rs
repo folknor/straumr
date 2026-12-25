@@ -85,12 +85,9 @@
 //! The [`Keepalive`](crate::Keepalive) runs on `std::time::Instant` unless
 //! the connection was given another clock, around every read. While a read
 //! waits, nothing ticks: to have pings and an idle timeout, give the stream a
-//! read timeout and call [`read`](WebSocket::read) again after each one. A Ping can go
-//! out later than its interval by as much as the read timeout, or by the write timeout, more than
-//! once even, while the peer takes nothing. So let the idle timeout be
-//! longer than all of these and the time for an answer together, or it ends the connection before
-//! a Ping could keep it. Give the stream a write timeout too, since a Ping has to
-//! be written.
+//! read timeout and call [`read`](WebSocket::read) again after each one.
+//! See [`Keepalive::with_idle_timeout`](crate::Keepalive::with_idle_timeout)
+//! for how much time to allow for the Ping and its answer.
 //!
 //! ## The end
 //!
@@ -868,6 +865,8 @@ impl<S: Read + Write> WebSocket<S> {
     /// ws.finish()?;
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
+    // Read + Write has no transport close operation. Keep the stream
+    // available for retrying TLS shutdown or selecting a TCP half-close.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.pump(&mut Attempts::blocking(), Driver::finish)
     }

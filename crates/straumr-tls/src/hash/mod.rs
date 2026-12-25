@@ -100,12 +100,49 @@ macro_rules! sha2_identities {
 
 sha2_identities!(Sha256, Sha384, Sha512);
 
+// Only digest implementations whose state wipes itself on drop may
+// supply the keyed compression paths.
+mod sealed {
+    pub trait FastPaths<O> {
+        /// Crate-internal fast path for iterated HMAC (the PBKDF2 inner loop);
+        /// not part of the stable API. Given the HMAC `inner`/`outer` hashers
+        /// right after their pad blocks, runs `rounds` times
+        /// `u = HMAC(K, u); acc ^= u` on bare compressions and returns `true`, or
+        /// returns `false` without touching anything when the digest has no such
+        /// path (the default) or the states are not in the expected shape.
+        #[inline]
+        fn hmac_iterate(inner: &Self, outer: &Self, u: &mut O, acc: &mut O, rounds: u32) -> bool {
+            let _ = (inner, outer, u, acc, rounds);
+            false
+        }
+
+        /// Crate-internal fast path for a short HMAC; not part of the stable
+        /// API. Given the HMAC `inner`/`outer` hashers (the inner one right after
+        /// its pad block or with a short message buffered behind it, the outer
+        /// one right after its pad block), returns the tag over the buffered
+        /// message followed by `parts`, computed as exactly two bare
+        /// compressions of one pre-padded block template - when the whole
+        /// message fits a single padded block (`BLOCK_LEN - 9` bytes for the
+        /// 64-byte-block hashes, `BLOCK_LEN - 17` for SHA-512). Returns `None`
+        /// without touching anything when the digest has no such path (the
+        /// default), the states are not in that shape, or the message is too
+        /// long; the caller then takes the streaming route.
+        #[inline]
+        fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<O> {
+            let _ = (inner, outer, parts);
+            None
+        }
+    }
+}
+
 /// A cryptographic hash function with an incremental (streaming) interface.
 ///
 /// Feed data with repeated [`update`](Digest::update) calls, then consume the
 /// hasher with [`finalize`](Digest::finalize) to obtain the digest. The result
 /// is identical regardless of how the input is chunked across `update` calls.
-pub trait Digest: Clone {
+///
+/// Sealed to hashers that wipe their state on drop.
+pub trait Digest: Clone + sealed::FastPaths<<Self as Digest>::Output> {
     /// The fixed-size output type, e.g. `[u8; 32]` for SHA-256.
     type Output: AsRef<[u8]> + AsMut<[u8]> + Copy;
 
@@ -137,43 +174,6 @@ pub trait Digest: Clone {
     /// Consumes the hasher and returns the final digest.
     fn finalize(self) -> Self::Output;
 
-    /// Crate-internal fast path for iterated HMAC (the PBKDF2 inner loop);
-    /// not part of the stable API. Given the HMAC `inner`/`outer` hashers
-    /// right after their pad blocks, runs `rounds` times
-    /// `u = HMAC(K, u); acc ^= u` on bare compressions and returns `true`, or
-    /// returns `false` without touching anything when the digest has no such
-    /// path (the default) or the states are not in the expected shape.
-    #[doc(hidden)]
-    #[inline]
-    fn hmac_iterate(
-        inner: &Self,
-        outer: &Self,
-        u: &mut Self::Output,
-        acc: &mut Self::Output,
-        rounds: u32,
-    ) -> bool {
-        let _ = (inner, outer, u, acc, rounds);
-        false
-    }
-
-    /// Crate-internal fast path for a short HMAC; not part of the stable
-    /// API. Given the HMAC `inner`/`outer` hashers (the inner one right after
-    /// its pad block or with a short message buffered behind it, the outer
-    /// one right after its pad block), returns the tag over the buffered
-    /// message followed by `parts`, computed as exactly two bare
-    /// compressions of one pre-padded block template - when the whole
-    /// message fits a single padded block (`BLOCK_LEN - 9` bytes for the
-    /// 64-byte-block hashes, `BLOCK_LEN - 17` for SHA-512). Returns `None`
-    /// without touching anything when the digest has no such path (the
-    /// default), the states are not in that shape, or the message is too
-    /// long; the caller then takes the streaming route.
-    #[doc(hidden)]
-    #[inline]
-    fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<Self::Output> {
-        let _ = (inner, outer, parts);
-        None
-    }
-
     /// Hashes `data` in a single call.
     #[inline]
     fn digest(data: &[u8]) -> Self::Output {
@@ -181,14 +181,6 @@ pub trait Digest: Clone {
         hasher.update(data);
         hasher.finalize()
     }
-
-    /// Best-effort wipe of the hasher's internal state.
-    ///
-    /// Defaults to a no-op; concrete hashers override it to zero their state
-    /// words and buffers. Keyed constructions such as [`Hmac`] call this on
-    /// drop so the key-derived state does not linger in memory.
-    #[inline]
-    fn zeroize(&mut self) {}
 }
 
 /// An extendable-output function (XOF): like a hash, but it produces an output
@@ -234,4 +226,27 @@ pub trait ExtendableOutput: Clone {
 pub trait XofReader {
     /// Fills `out` with the next output bytes.
     fn read(&mut self, out: &mut [u8]);
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_hashes_and_keyed_states_have_drop_glue() {
+        fn check<D: Digest>() {
+            assert!(core::mem::needs_drop::<D>());
+            assert!(core::mem::needs_drop::<Hmac<D>>());
+        }
+
+        check::<Sha1>();
+        check::<Sha256>();
+        check::<Sha384>();
+        check::<Sha512>();
+        check::<Sha3_256>();
+        check::<Sha3_512>();
+        assert!(core::mem::needs_drop::<Shake128>());
+        assert!(core::mem::needs_drop::<Shake256>());
+        assert!(core::mem::needs_drop::<keccak::KeccakReader>());
+    }
 }

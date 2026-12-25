@@ -10,11 +10,10 @@ use crate::{
     frame::{
         Fragments, FrameHeader, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Opcode, apply_mask, header_len,
     },
+    tuning::OUT_COMPACT,
 };
 use core::{fmt, num::NonZeroUsize};
 
-/// Output already written beyond this is compacted away eagerly.
-const OUT_COMPACT: usize = 64 * 1024;
 /// The largest control frame: 2 header bytes, a 4-byte mask for a client, 125
 /// bytes of payload.
 pub(super) const CONTROL_MAX: usize =

@@ -120,11 +120,11 @@ fn supervise(
     let out = crate::aside::read_output(end, reading, move || {
         read_within(stdout, HELPER_OUTPUT, &until)
     })
-    .map_err(|why| unanswered(why, Failure::ReadOutput))?
+    .map_err(|why| unanswered(why, Failure::ReadOutput(None)))?
     .map_err(|why| match why {
         Unread::Expired => Failure::Deadline,
         Unread::TooLong => Failure::OutputLimit,
-        Unread::Failed(_error) => Failure::ReadOutput,
+        Unread::Failed(error) => Failure::ReadOutput(Some(error)),
     })?;
     loop {
         match child.0.try_wait() {
@@ -132,7 +132,7 @@ fn supervise(
             // It can close its output and stay.
             Ok(None) if !end.expired() => thread::sleep(HELPER_POLL.min(end.left())),
             Ok(None) => return Err(Failure::Deadline),
-            Err(_) => return Err(Failure::Wait),
+            Err(error) => return Err(Failure::Wait(error)),
         }
     }
 }

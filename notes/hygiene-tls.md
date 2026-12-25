@@ -356,33 +356,6 @@ third IP parser in the crate with one production caller, and its comment argues 
 `ReferenceName::parse` does not take and issuance needs. Move: one function in `ident.rs`, "a name to certify", with the wildcard as
 its only difference, used by both; remove `parse_ipv4`. Enforce: a type for it in place of `&[&str]`.
 
-## TLS-018 - The RSA limits of a private key cannot be set where keys are read
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`Pkcs8ReadOptions` takes a password and `Pbes2Limits`. `AnyPrivateKey::load` passes `RsaPolicy::DEFAULT` to the RSA reader. The
-public side has `from_spki_der_with_rsa_policy`, `from_spki_pem_with_rsa_policy`, `subject_public_key_with_rsa_policy`, and
-`BoxedRsaPrivateKey` has `from_pkcs8_der_with_policy`. So a caller who must read a legacy key, or who wants to refuse one below 2048, has to
-know the type in advance, which is what `AnyPrivateKey` is there to avoid. In reverse, `from_pkcs8_der_encrypted` of RSA and
-EC keys and `pbes2::decrypt_pem` have no limits parameter; their rustdoc sends the reader to `AnyPrivateKey`. Move:
-`Pkcs8ReadOptions::rsa_policy`. Enforce: no.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*Policy variants of the parsers are incomplete.*
-
-The doc of `RsaPolicy` says it is passed to the `*_with_policy` form of each
-parser. Missing forms:
-
-- `BoxedRsaPublicKey::from_pkcs1_pem`
-- `BoxedRsaPrivateKey::from_pkcs8_der_encrypted`
-- `AnyPrivateKey::from_pkcs8_der` and `from_pkcs8_pem`, which fix
-  `RsaPolicy::DEFAULT` for private keys, while `AnyPublicKey` takes a policy and
-  `Pkcs8ReadOptions` already carries limits for the envelope
-
-So an encrypted legacy key can be read by no public path, and the generic loader
-cannot be told a stricter floor. One parser that always takes a policy, with
-`Default`, would replace the pairs. Enforceable by the signature.
-
 ## TLS-021 - How strict a version field or an empty list is depends on the object
 
 *From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -519,25 +492,6 @@ infallible slices, or parse one extension. What needs a certificate of any kind 
 gets a type of its own with little on it. The same for the CSR: today `subject()` works on one whose signature nobody has checked, and only
 rustdoc says so. A `VerifiedRequest` from `verify_self_signed` would let `issue_from_csr` ask for the proof. Enforce: by the type.
 This is a big rewrite and I think it is the right one, after or together with TLS-002.
-
-## TLS-028 - `Debug` hides an identifier and prints a mail address
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`UnsupportedExtension` hides its arcs from `Debug` because "peer-supplied identifiers are excluded from diagnostic formatting", and
-`Display` of `CrlError` and `OcspCheckError` leave them out too ("unsupported CRL extension"). Rule 6 of the error model makes an exception for
-numbers, and an object identifier is nothing else. It is also the one thing the operator needs: the extension cannot be looked up
-without it.
-
-At the same time `Name`, `NameAttribute`, `NameValue`, `DistinguishedName`, `GeneralName`, `SubjectAltNames` and `CertFields` print
-their text in `Debug`: common names, mail addresses and URIs from the peer, client certificates included. No error holds
-one as far as I saw, so this reaches a log only if somebody prints the value. `Certificate`, `CertificationRequest` and `OcspResponse` print the whole DER as a list
-of numbers. The section on `Debug` in the error model has "no header values, targets with their queries or bodies, only names
-or lengths of them" for HTTP, and says nothing of certificates. Move: decide it there; I would print arcs, and for names
-only their attribute types. Enforce: a test like the one that reads every chain for quoted text in `tests/errors.rs`.
-
-`OcspCheckError::Unsuccessful` puts `{status:?}` into its `Display`, so an operator reads a Rust identifier. The other
-enums have sentences.
 
 ## TLS-032 - The age of the trust data is recorded nowhere, and nothing asks for a refresh
 
@@ -706,23 +660,6 @@ detail of encoding, switches off the check that this module exists for.
 
 Enforce: return `Checked | Unverifiable(reason)` in place of `bool`, and report the second.
 
-## TLS-048 - Two branches in the CRL check say what cannot happen
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`check_revocation` maps an unreadable `nextUpdate` or `thisUpdate` to "undetermined" with `?`,
-which leaves the loop at once. All other faults of a list `continue` to the next. If the
-branch could be reached, one bad list would hide another that revokes.
-
-It cannot: `CertificateRevocationList::from_der` reads both times on its way to the
-extensions. So the branches are dead, and read as if the policy were different here. The same
-goes for the errors of `signature_algorithm` and `crl_number` in part.
-
-Repair: keep both times, the algorithm and the number in the parsed value. The accessors then
-do not fail, and the list is not parsed again for each certificate of each handshake.
-
-Enforce: by those signatures.
-
 ## TLS-050 - Production never has a policy requirement, and tests run another verifier
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -760,22 +697,6 @@ by hand, would show it.
 Enforce: a macOS-only test that asks `SecCopyErrorMessageString` for each code and compares the
 symbolic text. Name the three literals; the year 9999 belongs in `x509/time.rs`, which has the
 same number in a test.
-
-## TLS-056 - The record header is `5` by hand nearly everywhere
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`RECORD_HEADER_LEN` is private to `conn/record13.rs`, and that file writes `5` itself three times in
-`next_message` (`in_off + 5`, `[0; 5]`, `frag_start - 5`). Also: `read_record_with_max`
-(`codec/record.rs`), `record12.rs::next_message`, `record_prot.rs::overhead`, `encrypt_into` in both
-AEAD files, `&[u8; 5]` in every decrypt signature, and the `(5 + 1 + 16)` in the last assertion of
-`limits.rs`.
-
-The header is also *written* in three places: `write_record`, and `encrypt_into` in each AEAD file.
-The TLS 1.3 one spells the version as `0x03, 0x03`.
-
-Move: a `RecordHeader` in the codec with `LEN`, `encode` and `parse`, passed instead of `[u8; 5]`.
-A type makes most of the literals disappear by itself.
 
 ## TLS-057 - The handshake header and its 24-bit length are decoded in four places
 
@@ -866,20 +787,6 @@ Move: a `ReceiveLimits` value held by `RecordBuffers` and the selectors, `Defaul
 handed in through `EngineCommon`. Which fields become public settings is a separate decision. The
 compile-time relations become a `validate` at `build`, plus the assertions on the default.
 
-## TLS-066 - One client hello, two verdicts, by configuration
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-A server for both versions refuses a ClientHello of which it holds more than 64 KiB
-(`MAX_HS_PEEK`, `connection/select.rs`). The same server pinned to one version takes up to 128 KiB
-(`MAX_HANDSHAKE_REASSEMBLY`). The bound is looked at only while the hello is incomplete, so a larger
-one still passes if it completes within one `FEED_CHUNK` of crossing the line: the verdict also
-depends on how the bytes were cut. The assertion in `limits.rs` allows `<=`. Nothing says why it is
-not `==`.
-
-Move: apply the bound to the message length the peeker has read (`needed`), at once and for all
-configurations, with one constant for "a hello". That refuses early instead of after 64 KiB.
-
 ## TLS-068 - Local limits are reported as faults of the message, each in another way
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -953,23 +860,6 @@ Move: `InappropriateState` or a new `Internal` for the first three, and a varian
 caller. Then drop the comment.
 
 Enforceable: after finding TLS-069, `HandshakeFailure` need not exist as a bare variant.
-
-## TLS-074 - The unit tests of TLS 1.2 record protection run a copy of it
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`crypto/aead12.rs` has test-only `encrypt`, `seal`, `decrypt` and `open`. `encrypt` and `open` are not
-wrappers: each repeats the size check, the nonce, the AAD, the tag split and the sequence step of
-`encrypt_into` and `open_in_place`. Nearly all the unit tests, known answers, tampering, short
-fragments, limits, go through the copies. One test near the end uses the production pair. Take the
-check out of `open_in_place` and these tests stay green. What is left is the loopback and OpenSSL
-runs, which send few malformed records. `crypto/aead.rs` does it right: its test `encrypt` and
-`decrypt` call the production functions.
-
-Move: the same shape as `aead.rs`, five lines each. `record_iv_len`, a test-only copy of
-`explicit_len`, goes too.
-
-Enforceable: not by a lint. The mutation is worth doing once by hand after the change.
 
 ## TLS-075 - The state of a handshake is spread over options that the state enum implies
 
@@ -1162,25 +1052,6 @@ Move: `Debug` for both with the settings by name (present or absent, no contents
 when `build` makes a configuration with a key log would be worth its line.
 Enforced by: writing that `Debug` with an exhaustive destructuring of `Common`, `ClientSettings` and
 `ServerSettings`, as `EngineCommon::of` already does "so that no setting is forgotten".
-
-## TLS-089 - Protocol names in messages come from `Debug`
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`Error::AlertReceived` and `OfferRefused` print `{a:?}` for the alert and `{version:?}` for versions. An operator reads
-`UnknownCa`, `Unknown(115)`, `TLSv1_3`. The specification and every other tool say `unknown_ca`, 48. `NamedGroup::name`
-and `SupportedCipherSuite::name` exist. `AlertDescription` and `ProtocolVersion` have no name, although the
-doc comment of every alert has the IANA name and the number. The output of a message also changes if someone
-renames a variant.
-
-`OfferRefused` lists versions and groups by name and then only counts suites and schemes, the
-two that differ most between policies.
-
-Move: `name()` and `Display` on both, printing `unknown_ca (48)`. Make the alert table once: the numbers are now in
-`as_u8`, in `from_u8` and in the doc comments, and `for_abort` has `0 | 90` as a fourth place, where
-its own type has `CloseNotify` and `UserCanceled`. The codec's `u16_id!` macro is the precedent. The same goes for
-`ProtocolVersion` and `ContentType` in `tls/version.rs`. Enforced by: one table in a macro makes a second spelling of a number
-unnecessary. A textlint for `{\w*:\?}` within `Display` impls of `tls/error.rs` can hold the messages.
 
 ## TLS-090 - The `io::ErrorKind` of a TLS failure is chosen at each call site
 

@@ -101,36 +101,6 @@ can say `Config::new().get_max_header_block()` and not 64 KiB.
 Enforce: the same textlint as in `straumr-tls`, for `^(pub.*)?const (MAX|MIN)_`
 and for numeric literals in `Config::new`.
 
-## HTTP-011 - The HTTP/2 `Config` can be written but not read, and its defaults are copied
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-*`Config` can be written but not read.*
-
-It has seventeen setters and one getter, `get_max_concurrent_streams`, which is also
-the only name in the crate with a `get_` prefix. `Limits` has a getter for each.
-So a driver cannot ask what the default is, or what its caller has set:
-`straumr-http` copied the defaults (BUG-021), and `straumr-server` overwrites
-`auto_release`, `connect_protocol` and `max_output` without being able to notice
-that the caller had set them. It says so in the docs of `Http2::limits` instead.
-
-Move: getters under the setters' names with `with_` on the setters, the shape of
-`Limits`. For the three the server owns, a type without them would make the
-documentation unnecessary.
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-*The HTTP/2 header bounds of the core are copied.*
-
-`FIELD_BLOCK = 64 * 1024` and `SPARE_CONTINUATIONS = 32` in `session/http2.rs` are the defaults
-`max_header_block: 64 * 1024` and `max_continuations: 32` of `straumr-http-core/src/h2/conn/mod.rs`. The
-comment gives a reason for the first of its own; for the second it says "what the engine allows by itself",
-which is a statement about the other crate. `docs/security.md` says that the client "allows a few more
-frames", which holds only while the two agree.
-
-Repair: getters on `conn::Config`, as `get_max_concurrent_streams` already is, and derive from
-`Config::new()`.
-
-Enforce: by reading instead of copying.
-
 ## HTTP-012 - The adaptive window can be on and do nothing
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -238,17 +208,6 @@ Repair: `Settings` holds both `h1::Limits` and `h2::conn::Config`, derived once.
 `NonZeroU32`, which removes a check, an `expect` and a paragraph of rustdoc.
 
 Enforce: by the types.
-
-## HTTP-021 - A 1xx with `Content-Length` is accepted over HTTP/1.1 and resets the stream over HTTP/2
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-RFC 9110 section 8.6 forbids a server to send it. `body_framing` returns "no body"
-for any kind that is not `Body` before it looks at the length, and the docs of
-`ClientLeniency` name only the 204 as tolerated. On HTTP/2 the client resets
-(BUG-024). A 204 with a length is accepted by both. So a server that puts
-`content-length: 0` on its 103 works with one version. Either is defensible. That
-they differ was apparently not decided: no HTTP/1.1 test has the case.
 
 ## HTTP-022 - Two functions make a head from parts, by different rules
 
@@ -372,22 +331,6 @@ branch in the buffer, two test hooks inside production functions
 (`wipe_growth::inspect` in `spare` and `drop`), and gives a promise that no user of
 the family can call in.
 Enforce: one owner for "zero this" and a textlint on `black_box` in this crate.
-
-## HTTP-029 - `Debug` of an authority shows it
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`redact.rs` says that `Debug` "shows no request target". `RequestParts` follows it
-and hides the authority, with the comment "the authority and the path are the
-target". `Authority`, `OwnedAuthority`, `HostPort`, `Host` and `Origin` derive
-`Debug` and print the text. For `CONNECT` it is the whole target. It holds no user
-information, since the parser refuses that. `straumr-ws`'s `WsUrl` shows its host as
-well. So the rule and four types disagree, and either can be right.
-
-Move: say in `redact.rs` that a host may be shown, and let `RequestParts` show it, or
-write the impls. The rule is a comment today.
-Enforce: `tests/redaction.rs` could format every public type with a marker in it. A
-type missing there is what goes unnoticed.
 
 ## HTTP-039 - `straumr-ws` has its own `OwnedAuthority`
 
@@ -553,21 +496,6 @@ settled (`Hop::failure`) and where a connection ends. Then every kind has one le
 Enforce: an exhaustive `match` over `ErrorKind` in that method, and a textlint in the shape of
 `diagnostic-facade-owner` that keeps `report!(..Http..)` in the owning file.
 
-## HTTP-057 - The reason `PoolDropped` stands for several different events
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-The idle limit, `IdlePool::max_per_host`, uses it, so nothing shows that the limit is too low for the load. In `session.rs` it is also the reason of a pump that ends
-with `Ok(())` while the connection is still open, and it is given for each eviction made to find room for
-another origin or host. The last has an event only in the case of a whole origin (`HttpOriginsEvicted`, whose
-`count` is always 1). A client whose `connections` or `max_connections_per_host` is too low evicts on every
-request, and the log says that the pool was dropped.
-
-Repair: `IdleLimit`, `EvictedForHost`, `EvictedForClient`, `PoolDropped`. Drop the constant `count`.
-
-Enforce: `drain(reason)` already asks for one; `Drop for Entry` is where the reason is lost, so an
-`Entry::retire(self, reason)` that the pool has to call.
-
 ## HTTP-058 - The lock order is prose in two files, for some of the locks
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -601,46 +529,6 @@ Repair: `until` should panic with what it waited for. Move the deadline tests to
 
 Enforce: a textlint on `thread::sleep` in the tests of this crate, with a marker for the exceptions, as
 `no-kernel-timeouts` has.
-
-## HTTP-063 - One `cfg` is written more than twenty times in the HTTP client's `lib.rs`
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`all(feature = "high-level-client", any(feature = "blocking", feature = "tokio"))` stands before nearly every
-item, and `any(feature = "blocking", feature = "tokio")` before the rest. One item with the wrong one compiles
-in the sweeps and is missing for somebody. The two dimensions are "is there a driver" and "is there a client".
-
-Without a driver the crate builds and is empty but for the re-export of `straumr_tls`. A caller who turns the
-defaults off and forgets a driver learns that from "cannot find `Client`".
-
-Repair: two private modules, `driver` and `client`, each with one `cfg`, re-exported by two lines. Each item
-states nothing. A `compile_error!` for `high-level-client` without a driver, which no valid setup has.
-
-Enforce: by the structure; a textlint can count the predicate.
-
-## HTTP-064 - A failed load of the configured roots is kept for the life of an HTTP `TlsPolicy`
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-*A failed load of the roots is kept for the life of the policy.*
-
-`TlsPolicy::configured_roots` in `crates/straumr-http/src/tls.rs` caches the result, "or its
-error", for the policy and all its clones. An error that passes, such as too many open files at
-the first connection, makes every later connection of that client fail until the process
-restarts. It is documented and still an odd choice for a long-running client.
-
-The default policy also loads at the first connection and not at startup, so a typo in
-`SSL_CERT_FILE` shows only then. `TlsPolicy::configured()` exists for that and is optional.
-
-Repair: cache only success, or try again after an error that is not `NotFound` or
-`InvalidData`.
-
-Enforce: by a test with a loader that fails once.
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-- **42. A failed load of the configured roots is kept for the life of an HTTP `TlsPolicy`** (`configured_roots` in `straumr-http/src/tls.rs`). It
-  is documented. A bundle that is being replaced at the first request makes that client useless until it is
-  rebuilt, where straumr-proxy keeps a failed read of its settings for 30 s. Outside this scope. [5]
 
 ## HTTP-068 - Nothing answers what the tunables of the server are
 
@@ -944,15 +832,6 @@ drain, cut. `reject` is the same function twice, with the two counters in
   a real rewrite, and the one that would pay most in this scope: findings HTTP-072, HTTP-073, HTTP-077, BUG-041
   and HTTP-085 each have to be fixed twice without it. Enforced by structure.
 
-## HTTP-088 - `Router` has two policies behind a `bool`
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`insert` replaces a duplicate in silence and
-takes `*rest` for a literal. `insert_app` panics on the one and captures the other. A
-caller who moves from `Router` to `App` meets both. `Router` is public and used by nobody
-but `App` and tests. There is no compatibility to keep, so give it the rules of `App`.
-
 ## HTTP-096 - The scale tests print and hardly check
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -1178,28 +1057,6 @@ discard up to `linger_bytes`, `UnexpectedEof` is fine, any other error is a fail
 cases already sit in different places: an evicted connection is handled at the top of
 one, and after the fact by `close()` in the other.
 
-## HTTP-111 - Two implementations of the wake-up socket
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`Bell` in `park.rs` and `AcceptWake` in `blocking/listener.rs`: a datagram pair on Unix, a
-TCP pair on Windows, non-blocking, `send_wakeup`, and a drain loop of 64 reads into a
-64-byte buffer. `wake_pair` and `send_wakeup` are shared, the rest is not.
-
-Direction: `Bell` in `blocking/endpoint.rs`, used by both.
-
-## HTTP-112 - Opening a TLS connection on Tokio is written twice
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-The closure in `Server::encrypted` (`runtime.rs`) and the `Tls` arm of `Accepted::open`
-(`runtime/listener.rs`): `accept_any`, `Failed::wire`, `handshake.within`,
-`end_before_answer`, `Ready { tls: Some(info) }`. The next thing that has to be done to a
-fresh stream will be done to one of them. `end_before_answer` is the kind of call whose
-absence nobody notices.
-
-Enforcement: by making `Ready` constructible for TLS only from one function.
-
 ## HTTP-113 - The process-wide workers cannot be configured
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -1314,16 +1171,6 @@ I found no test that names `ServerEvicted`, `ServerRequestTimeout`,
 The observers in
 `tests/runtime.rs` and `tests/conformance.rs` are there for panics and failures.
 
-## HTTP-122 - The same list of eight systems three times in `park.rs`
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-The `cfg` of the kqueue module, the negated one of `fallback`, and the one of the alias.
-The comment says that a gap or an overlap fails to compile, which is true, and only on
-the target concerned, and none of the BSDs is compiled here. So this copy has a reason
-and a weak guard. `cfg_select!`, or a `build.rs` that sets one `cfg` (which
-`build-scripts-set-no-rustc-env` does not forbid), makes it one list.
-
 ## HTTP-123 - The entity tag of a file on disk is its device, inode and time
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -1342,16 +1189,6 @@ three, as an unpacked archive can, is the same tag for other bytes.
 
 Direction: hash the fields (that settles the second point), and say in `open`'s rustdoc
 what `open_release` is for.
-
-## HTTP-124 - The two `bind`s for Unix sockets share their code and copy their contract
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`runtime::Local` and `blocking::Server::bind_unix` have the same nine lines of rustdoc
-about the parent directory, the lock file and the error kinds, with the lock's name and
-the wait of one second in them (`.NAME.straumr-lock` and `PATIENCE` in `local.rs`). A doc
-link to one place would do. The lock file itself is written beside the socket, in a
-directory that must be the server's own, so it is where it should be.
 
 ## HTTP-125 - Smaller findings in the web layer
 
@@ -1375,56 +1212,6 @@ directory that must be the server's own, so it is where it should be.
 - `Preferences`, `EntityTag` and the range parser are each the only implementation of
   their rule in the workspace as far as I saw, and `cors::preflight` and `multipart` use
   the core's `is_token` and `list_members`. `forwarded.rs` is the exception.
-
-## HTTP-126 - The rule for the idle timeout exists in four versions
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-How far the idle timeout has to exceed the ping interval on the blocking driver:
-
-| Where | Rule |
-|---|---|
-| `Keepalive::with_idle_timeout` | round trip, "add" the read timeout |
-| `src/blocking.rs`, Timeouts | read timeout, write timeout "more than once even", and the answer |
-| `README.md` | read timeout, the write timeout, a round trip |
-| `docs/timeouts-and-errors.md` | read timeout, "write timeout(s)", a round trip |
-
-The first is the one at the setter, and it leaves out the write timeout. Whoever follows it can lose a healthy
-connection whose peer was slow to take a message. Nothing compares the two settings either: an idle timeout below
-the ping interval is accepted, so the Ping never goes out and every quiet peer is dropped. See HTTP-129 for the
-version in which the rule need not be explained.
-
-## HTTP-128 - The WebSocket crate's tunables have no list
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-Public and in one place: `Limits` (eight), `Keepalive` (four), `Dialer` (timeout, TCP keepalive, address, clock,
-entropy). Public, but on the stream: the read and write timeouts. Not tunable, each where it was first needed:
-
-| Value | Where | What it decides |
-|---|---|---|
-| 16 KiB | `head::MAX_HEAD` | size of a request head, and of all response heads together |
-| 32 KiB | `head::MAX_PARTS` | the same for a head handed over in parts |
-| 64 | `ServerHandshake::MAX_PROTOCOLS` | offered subprotocols |
-| 1024 | `ending::SEARCH_READ` | cost of a read in the late search |
-| 64 | literal in `opening::permit` | calls to the stream per poll while opening |
-| 64 | `tokio::BUDGET` | calls to the stream per poll afterwards |
-| 64 | `dial::blocking::POLLS` | repeated polls of a stream that yields |
-| 4096 | literal in `opening::receive` | read buffer of the opening |
-| 4096 | `tokio::STACK_READ` | read buffer of an idle connection |
-| 4096 | `recv::INPUT_MIN`, `recv::MOVE_MIN` | first input allocation, copy or move |
-| 64 KiB | `send::OUT_COMPACT` | when written output is discarded |
-| 8 | `memory::AHEAD_FACTOR` | how far reassembly runs ahead |
-| 1024 | `keys::OS_BATCH` | masking keys per refill |
-
-The three 64s are one policy, how much one turn may do, in three spellings, one of them bare. The two read buffers are one idea too.
-`docs/timeouts-and-errors.md` lists every timeout of the crate. No page lists `Limits`, and no page or README
-mentions `send_ahead`, `retain`, `input_buffer`, `close_search` or `send_frame`.
-
-Move: a private `tuning.rs` (or the private half of `limits.rs`) with all of them, and a table of `Limits` beside
-that of the timeouts. Enforced by: a text rule like `tls-limits-owner`, which this repository has for the TLS
-engines: `^(pub(\(crate\))? )?const [A-Z_]+: (usize|u32|u64) =` outside the owner. Bare literals such as the
-one in `permit` escape it, so the rule holds the named ones only.
 
 ## HTTP-129 - A keepalive on the blocking driver does nothing until three other things are set
 
@@ -1469,21 +1256,6 @@ On the server side, `ServerHandshake::from_http` holds the retained text to `MAX
 server in front was configured to take. Move: a `max_head` in `Limits`, read by both sides, and passed to
 `UpgradeHeadScan`. Enforced by: nothing mechanical for the relation between the two crates. A family test could
 send one head of 20 KiB through both clients.
-
-## HTTP-140 - Copies in the tests, the fuzzer and the Autobahn scripts of `straumr-ws`
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-
-- Frame builders: `common::raw`, `frame_into` in `tests/memory.rs`, and `_header` in `autobahn/run.py`. The last
-  has to be independent of the crate under test, and so does the first. The second can use the first.
-- `devtools/fuzz-ws/run_all.py` is `devtools/fuzz/run_all.py` with another name in three places. The `brokkr.toml`,
-  the `.gitignore` and `.cargo/config.toml` are the same but for a name and a directory. One script that takes the
-  package from its directory would do. The cargo files have to be two, since cargo and brokkr read them by
-  directory. Then `scripts/check_workspace.py`, which already compares the two `clippy.toml`, can compare these.
-- `differential` in the fuzzer sets tungstenite's frame limit to `16 << 20`, which is `Limits::DEFAULT_MAX_FRAME`
-  typed. If the default moves, the target reports a difference that is none.
-- The revision of the Autobahn suite is in `autobahn/all.py`, which checks it, and in `docs/test-environment.md`. The
-  document should point at the script.
 
 ## HTTP-141 - Significant WebSocket events that are silent
 
@@ -1593,29 +1365,16 @@ Enforced by: the scan in `tests/wipe.rs` with a marker in a header.
 `devtools/bench`, run with `brokkr bench` under the lock, and keep a history. Move it there beside `http-idle`, and drop
 the target of the crate.
 
-## HTTP-153 - Smaller findings in `straumr-ws`
+## HTTP-153 - An upgraded WebSocket route finds out at run time whose state it has
 
-*From `ws`; paths relative to `crates/straumr-ws/`.*
+*From `ws`; paths relative to `crates/`.*
 
-- `opening::accept` clones the whole `AcceptPolicy` for each connection, that is every allowed origin, host and
-  protocol, only to give it to an `Acceptor`. `Acceptor` could borrow it, or the policy could share its lists.
-- `ServerHandshake` holds 64 ranges of two `u16`, 256 bytes, for offers of one or two names.
-- `Decision::write_response_with` writes the head, then splices the extra fields in before the last two bytes. With HTTP-137 done it is
-  one loop.
-- `Upgrade::recover` takes a `Box<dyn Any + Send>` from the HTTP server and finds out at run time whether it is a
-  connection. If a route mixes up its states, the error says "expected WebSocket server connection" and
-  nothing of what came. A typed `Reply::upgrade` in straumr-server would make the mistake impossible.
-- `WsUrl::connector_url` parses `http://example.invalid/` to have something to change. An `OriginHost` made
-  from scheme, host and port would need neither the placeholder nor the four failures that are mapped to
-  `InvalidUrl` after the URL was found valid. `ws://a../` is such a case: `WsUrl::parse` takes it and only the dialer
-  refuses.
-- `FrameHeader::with_rsv` is there "for an extension that defines them". The crate has none and refuses such frames. It is public
-  and may be used.
-- The fuzzer covers framing, handshakes, URLs and both drivers. It does not reach `connector_url`, nor
-  `dial::blocking::Stream`, whose exchange of reads and writes is the most intricate code here, and it runs the blocking
-  driver only over a stream without `Waits`.
-- `blocking::WebSocket::shutdown` does not exist, so the closing advice differs by stream: `finish`, then
-  `into_inner().shutdown()` for a dialled one, and something else for a `TcpStream`.
+- `Upgrade::recover` in `straumr-ws/src/upgrade.rs` takes a `Box<dyn Any + Send>` from the HTTP server and downcasts it.
+  If a route mixes up its states, the error says "expected WebSocket server connection" and nothing of what came. A
+  constructor of `Reply` in straumr-server that ties the response, the state and the callback together before the type
+  is erased would make the mistake impossible.
+- `WsUrl::connector_url` goes through a URL to get an `OriginHost`, and can fail after the WebSocket URL was found
+  valid. A constructor of `OriginHost` in straumr-http from scheme, host and port would not.
 
 ## HTTP-154 - Two moves that would settle most of the WebSocket findings
 

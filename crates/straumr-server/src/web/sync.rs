@@ -704,7 +704,7 @@ impl App {
         };
         let handler = Arc::new(handler);
         let entry = super::app::RouteEntry { limit, handler };
-        if let Err(error) = self.routes.insert_app(method, path, entry) {
+        if let Err(error) = self.routes.try_insert(method, path, entry) {
             panic!("{error}");
         }
     }

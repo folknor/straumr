@@ -177,8 +177,10 @@ impl std::fmt::Debug for ClientEvent<'_> {
 /// Only successful CONNECT ignores framing fields. Otherwise a response
 /// with both `Content-Length` and `Transfer-Encoding` is refused, even on
 /// HEAD and 304. A 204 may arrive with a single valid `Content-Length`
-/// and still ends at the blank line. `Transfer-Encoding` is refused on
-/// 1xx and, except as the answer to CONNECT, on 204.
+/// and still ends at the blank line, and so may a 1xx, a 101 included (RFC
+/// 9112 section 6.3). Over HTTP/2 a length on a 1xx is malformed.
+/// `Transfer-Encoding` is refused on 1xx and, except as the answer to
+/// CONNECT, on 204.
 ///
 /// # Examples
 ///

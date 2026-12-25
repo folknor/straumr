@@ -13,6 +13,7 @@
 use super::Uint;
 use super::mul::mac;
 use super::uint::{Limb, adc, sbb};
+use crate::ct::barrier::const_mask_from_bit;
 
 /// Computes `n^-1 mod 2^64` for odd `n` via Newton's iteration (each step
 /// doubles the number of correct low bits; six steps cover 64 bits). Shared
@@ -39,7 +40,7 @@ pub(crate) const fn inv_mod_2_64(n: u64) -> u64 {
 #[inline]
 const fn select<const LIMBS: usize>(a: &Uint<LIMBS>, b: &Uint<LIMBS>, bit: Limb) -> Uint<LIMBS> {
     // All-ones when bit is 1, all-zeros when 0.
-    let mask = core::hint::black_box(bit.wrapping_neg());
+    let mask = const_mask_from_bit(bit);
     let a = a.as_limbs();
     let b = b.as_limbs();
     let mut limbs = [0 as Limb; LIMBS];
@@ -73,7 +74,7 @@ pub(crate) const fn mont_final_sub(n: &[Limb], t: &[Limb], ts: Limb, out: &mut [
     }
     let (_, borrow) = sbb(ts, 0, bo);
     // All-ones when (t, ts) >= n (no borrow): keep the difference.
-    let mask = core::hint::black_box((borrow ^ 1).wrapping_neg());
+    let mask = const_mask_from_bit(borrow ^ 1);
     let mut j = 0;
     while j < l {
         out[j] = t[j] ^ (mask & (out[j] ^ t[j]));

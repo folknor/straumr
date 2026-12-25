@@ -99,12 +99,9 @@ impl<D: Digest> Hmac<D> {
         if let Some(tag) = D::hmac_short(&self.inner, &self.outer, &[]) {
             return tag;
         }
-        // Extract the hashers rather than moving them out of `self`, which the
-        // `Drop` impl forbids; the leftover fresh hashers are wiped on drop.
-        let inner =
-            crate::Zeroizing::digest(core::mem::replace(&mut self.inner, D::new()).finalize());
+        let inner = crate::Zeroizing::digest(self.inner.finalize());
         self.outer.update(inner.bytes.as_ref());
-        core::mem::replace(&mut self.outer, D::new()).finalize()
+        self.outer.finalize()
     }
 
     /// Consumes the MAC and checks it against `expected` in constant time.
@@ -129,7 +126,7 @@ impl<D: Digest> Hmac<D> {
     /// The tag over the concatenation of `parts` under this keyed state,
     /// leaving `self` untouched (the keyed-once, MAC-many shape of HKDF
     /// and HMAC-DRBG). Takes the digest's raw-compression short-message
-    /// path ([`Digest::hmac_short`]) when the message fits one padded block,
+    /// path (`hmac_short`) when the message fits one padded block,
     /// which also skips cloning and wiping a second pair of hashers; else
     /// clones the keyed state and streams.
     pub(crate) fn mac_parts(&self, parts: &[&[u8]]) -> D::Output {
@@ -145,7 +142,7 @@ impl<D: Digest> Hmac<D> {
 
     /// Iterated HMAC, the PBKDF2 inner loop: `rounds` times sets
     /// `u = HMAC(K, u)` and XORs the new `u` into `acc`. Uses the digest's
-    /// raw-compression fast path ([`Digest::hmac_iterate`]) when it has one,
+    /// raw-compression fast path (`hmac_iterate`) when it has one,
     /// else clones the keyed state per round.
     pub(crate) fn iterate_xor(&self, u: &mut D::Output, acc: &mut D::Output, rounds: u32) {
         if D::hmac_iterate(&self.inner, &self.outer, u, acc, rounds) {
@@ -160,7 +157,7 @@ impl<D: Digest> Hmac<D> {
     }
 }
 
-/// The shared raw-compression loop behind the [`Digest::hmac_iterate`] fast
+/// The shared raw-compression loop behind the `hmac_iterate` fast
 /// paths of the Merkle-Damgård hashes.
 ///
 /// `inner_h` / `outer_h` are the chaining values after absorbing exactly the
@@ -214,7 +211,7 @@ fn short_len(
     (total <= max).then_some(total)
 }
 
-/// The shared raw-compression path behind the [`Digest::hmac_short`] fast
+/// The shared raw-compression path behind the `hmac_short` fast
 /// paths of the Merkle-Damgård hashes.
 ///
 /// `inner_h` / `outer_h` are the chaining values after absorbing exactly the
@@ -266,14 +263,6 @@ where
     out(&h, &mut tag);
 
     Some(tag)
-}
-
-impl<D: Digest> Drop for Hmac<D> {
-    fn drop(&mut self) {
-        // Wipe the key-derived inner/outer hash state.
-        self.inner.zeroize();
-        self.outer.zeroize();
-    }
 }
 
 /// HMAC-SHA-256.

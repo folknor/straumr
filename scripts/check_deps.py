@@ -6,7 +6,7 @@ What it checks, for every package in the repository lockfiles:
 - sources: a crates.io package or a path member, nothing else ([sources]);
 - bans: no package deny.toml's [bans] deny names;
 - no C: no `-sys` crate and no `links` key except the pure-Rust ones in
-  PURE_RUST_SYS below, which are raw syscall or OS-API bindings with no C
+  [bans] pure-rust-sys, which are raw syscall or OS-API bindings with no C
   build;
 - licences: each package's SPDX expression is satisfied by [licenses] allow,
   plus the per-crate [licenses] exceptions.
@@ -28,10 +28,25 @@ import tomllib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workspace import DEPENDENCY_TABLES, ROOT, report, workspace
 
-# `-sys` crates and `links` keys that bind an OS interface directly, in Rust,
-# with no C compiler and no C library: Linux syscalls, the Windows API
-# import libraries.
-PURE_RUST_SYS = {"linux-raw-sys", "windows-sys"}
+
+def validate_policy(policy):
+    def keys(table, expected, section):
+        if set(table) != set(expected):
+            sys.exit(f"deny.toml: {section} expected keys {expected}, got {sorted(table)}")
+
+    keys(policy, ["licenses", "bans", "sources"], "root")
+    keys(policy["sources"], ["allow-registry"], "sources")
+    keys(policy["licenses"], ["allow", "exceptions"], "licenses")
+    for entry in policy["licenses"]["exceptions"]:
+        keys(entry, ["crate", "allow"], "licence exception")
+    bans = policy["bans"]
+    keys(bans, ["deny", "pure-rust-sys", "wildcards", "multiple-versions"], "bans")
+    for entry in bans["deny"]:
+        keys(entry, ["crate", "reason"], "ban")
+    for key in ("wildcards", "multiple-versions"):
+        choices = ("allow", "deny", "warn") if key == "multiple-versions" else ("allow", "deny")
+        if bans[key] not in choices:
+            sys.exit(f"deny.toml: invalid {key} policy")
 
 
 def tokenize(expr):
@@ -98,6 +113,10 @@ def self_test():
         ("MIT/Apache-2.0", True),
         ("Apache-2.0 WITH LLVM-exception OR GPL-3.0", True),
         ("GPL-3.0 WITH LLVM-exception", False),
+        ("MIT OR Unlicense", True),
+        ("0BSD OR MIT", True),
+        ("Unlicense", False),
+        ("0BSD", False),
     ]
     for expr, want in cases:
         got = satisfied(expr, allow)
@@ -143,11 +162,14 @@ def main():
     self_test()
     with open(os.path.join(ROOT, "deny.toml"), "rb") as f:
         deny = tomllib.load(f)
+    validate_policy(deny)
+    pure_sys = set(deny["bans"]["pure-rust-sys"])
     sources = {"registry+" + url for url in deny["sources"]["allow-registry"]}
     locks = {path: tomllib.loads(path.read_text(encoding="utf-8"))["package"]
              for path in project_files("Cargo.lock")}
-    packages = {(pkg["name"], pkg["version"], pkg.get("source"))
-                for lock in locks.values() for pkg in lock}
+    # Keep a manifest to fetch from for each package, including standalone locks.
+    packages = {(pkg["name"], pkg["version"], pkg.get("source")): path.with_name("Cargo.toml")
+                for path, lock in locks.items() for pkg in lock}
 
     allow = set(deny["licenses"]["allow"])
     exceptions = {e["crate"]: set(e["allow"]) for e in deny["licenses"].get("exceptions", [])}
@@ -168,14 +190,15 @@ def main():
                 elif duplicate_policy == "warn":
                     print(f"warning: {message}", file=sys.stderr)
 
+    redundant = allow.copy()
     for name, version, source in sorted(packages, key=lambda entry: (entry[0], entry[1], entry[2] or "")):
         label = f"{name} {version}"
         if source is not None and source not in sources:
             errors.append(f"{label}: source {source} is outside allow-registry")
         if name in banned:
             errors.append(f"{label}: banned by deny.toml ({banned[name]})")
-        if name.endswith("-sys") and name not in PURE_RUST_SYS:
-            errors.append(f"{label}: a -sys crate; straumr links no C (scripts/check_deps.py PURE_RUST_SYS)")
+        if name.endswith("-sys") and name not in pure_sys:
+            errors.append(f"{label}: a -sys crate; straumr links no C (deny.toml bans.pure-rust-sys)")
 
         if source is None:
             manifest = members.get(name)
@@ -185,11 +208,14 @@ def main():
         else:
             manifest = manifest_of(name, version)
             if manifest is None:
-                errors.append(f"{label}: manifest missing from the Cargo registry source cache")
+                path = packages[name, version, source].relative_to(ROOT)
+                errors.append(f"{label}: manifest missing from the Cargo registry source cache. "
+                              "Ask the maintainer to populate the cache for all targets with "
+                              f"cargo fetch --locked --manifest-path {path}.")
                 continue
 
         links = manifest.get("links")
-        if links is not None and name not in PURE_RUST_SYS:
+        if links is not None and name not in pure_sys:
             errors.append(f"{label}: links = {links!r}, a native library")
 
         licence = manifest.get("license")
@@ -199,14 +225,24 @@ def main():
         ok_set = allow | exceptions.get(name, set())
         try:
             ok = satisfied(licence, ok_set)
+            if ok:
+                for item in redundant.copy():
+                    if not satisfied(licence, (allow - {item}) | exceptions.get(name, set())):
+                        redundant.remove(item)
         except (ValueError, IndexError):
             errors.append(f"{label}: cannot parse licence {licence!r}")
             continue
         if not ok:
             errors.append(f"{label}: licence {licence!r} is not allowed by deny.toml")
 
+    locked = {package[0] for package in packages}
+    for name in sorted(pure_sys - locked):
+        errors.append(f"deny.toml: pure-rust-sys entry {name} is absent from all lockfiles")
+    if not errors:
+        for item in sorted(redundant):
+            errors.append(f"deny.toml: removing {item} from licenses.allow changes no verdict")
     for name in exceptions:
-        if not any(package[0] == name for package in packages):
+        if name not in locked:
             errors.append(f"deny.toml: licence exception for {name}, which is not in Cargo.lock")
 
     return report(errors, "deps ok")

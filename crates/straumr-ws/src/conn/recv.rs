@@ -9,13 +9,9 @@ use super::{
 use crate::{
     CloseCode, CloseFrame, Message, MessageKind, Received, WsError,
     frame::{ControlPayload, FrameHeader, MAX_HEADER_LEN, Opcode, apply_mask},
+    tuning::{INPUT_MIN, MOVE_MIN},
 };
 
-/// Smallest input allocation.
-const INPUT_MIN: usize = 4096;
-/// Data messages at least this long are moved out of the reader by
-/// `poll_message`; shorter ones are copied, and their buffer reused.
-const MOVE_MIN: usize = 4096;
 /// A data frame whose payload is being read.
 #[derive(Clone, Copy, Debug)]
 struct Streaming {

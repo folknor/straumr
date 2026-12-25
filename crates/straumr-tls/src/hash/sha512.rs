@@ -685,6 +685,23 @@ macro_rules! sha512_variant {
             state: MdBuffer<128, Sha512Compression>,
         }
 
+        impl super::sealed::FastPaths<[u8; $out]> for $name {
+            #[inline]
+            fn hmac_iterate(
+                inner: &Self,
+                outer: &Self,
+                u: &mut [u8; $out],
+                acc: &mut [u8; $out],
+                rounds: u32,
+            ) -> bool {
+                inner.state.hmac_iterate(&outer.state, u, acc, rounds)
+            }
+            #[inline]
+            fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<[u8; $out]> {
+                inner.state.hmac_short(&outer.state, parts)
+            }
+        }
+
         impl Digest for $name {
             type Output = [u8; $out];
             type Block = [u8; 128];
@@ -714,28 +731,8 @@ macro_rules! sha512_variant {
             }
 
             #[inline]
-            fn hmac_iterate(
-                inner: &Self,
-                outer: &Self,
-                u: &mut [u8; $out],
-                acc: &mut [u8; $out],
-                rounds: u32,
-            ) -> bool {
-                inner.state.hmac_iterate(&outer.state, u, acc, rounds)
-            }
-            #[inline]
-            fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<[u8; $out]> {
-                inner.state.hmac_short(&outer.state, parts)
-            }
-
-            #[inline]
             fn finalize(self) -> [u8; $out] {
                 self.state.finalize()
-            }
-
-            #[inline]
-            fn zeroize(&mut self) {
-                self.state.zeroize();
             }
         }
 

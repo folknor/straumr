@@ -54,7 +54,12 @@ impl BoxedRsaPublicKey {
 
     /// Decodes a PKCS#1 PEM public key.
     pub fn from_pkcs1_pem(pem: &str) -> Result<Self, super::Error> {
-        Self::from_pkcs1_der(&pem_decode(pem, PUBLIC_LABEL)?)
+        Self::from_pkcs1_pem_with_policy(pem, &RsaPolicy::DEFAULT)
+    }
+
+    /// [`from_pkcs1_pem`](Self::from_pkcs1_pem) under `policy`.
+    pub fn from_pkcs1_pem_with_policy(pem: &str, policy: &RsaPolicy) -> Result<Self, super::Error> {
+        Self::from_pkcs1_der_with_policy(&pem_decode(pem, PUBLIC_LABEL)?, policy)
     }
 }
 
@@ -404,9 +409,18 @@ impl BoxedRsaPrivateKey {
     /// [`Pbes2Limits::DEFAULT`](crate::der::pkcs8::pbes2::Pbes2Limits::DEFAULT);
     /// for other limits use [`AnyPrivateKey`](crate::x509::AnyPrivateKey).
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, super::Error> {
+        Self::from_pkcs8_der_encrypted_with_policy(der, password, &RsaPolicy::DEFAULT)
+    }
+
+    /// [`from_pkcs8_der_encrypted`](Self::from_pkcs8_der_encrypted) under `policy`.
+    pub fn from_pkcs8_der_encrypted_with_policy(
+        der: &[u8],
+        password: &[u8],
+        policy: &RsaPolicy,
+    ) -> Result<Self, super::Error> {
         use crate::der::pkcs8::pbes2::{Pbes2Limits, decrypt_private_key};
         let inner = decrypt_private_key(der, password, &Pbes2Limits::DEFAULT)
             .map_err(super::Error::Decryption)?;
-        Self::from_pkcs8_der(&inner)
+        Self::from_pkcs8_der_with_policy(&inner, policy)
     }
 }

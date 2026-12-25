@@ -98,19 +98,6 @@ can share it, as `data.build` is shared.
 
 Enforceable: yes, as said.
 
-## TOOL-009 - One list of limits in the bench configuration, another in the instrument
-
-*From `tooling`; paths relative to the repository.*
-
-`max = 4096` connections, `max = 64` headers, `max = 64` depth, and 64 to 1048576 for `feed` in the TOML;
-`MAX_CONNECTIONS`, `MAX_HEADERS`, `MAX_DEPTH` and a literal range in Rust. Likewise every list of
-choices (suites, algorithms, shares, reply kinds, operations) is in the TOML and in a Rust table, and the
-suites a third time in `SUITE_NAMES` of `tls-bulk.lua`. Equal today.
-
-Disagreement is refused by whichever is narrower, so it costs a run and not a wrong result. The third copy of the suites
-is useful: it checks what the instrument claims. Keeping them in step: a `straumr-bench describe` that prints its
-choices, compared with the TOML by a script check, or accept it. Not worth more than that.
-
 ## TOOL-014 - Nothing lists the checks that run only by hand
 
 *From `tooling`; paths relative to the repository.*
@@ -290,25 +277,6 @@ Repair: `straumr_test_support::skipped(reason)` for all, and drop the extra line
 
 Enforce: a textlint on `SKIPPED` outside the support crate; `tls-kernel-report-owner` is the model.
 
-## TOOL-019 - Warnings about duplicate versions go where nobody sees them
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed from `brokkr man conventions script_check`.** `deny.toml` sets
-`multiple-versions = "warn"`, and `check_deps.py` prints `warning: ...` for each. A script check that
-passes prints nothing of its own unless its entry has a `note` prefix, and `deps` has none. The
-lockfile has four duplicates now (`hashbrown`, `syn`, `windows-link`, `windows-sys`), and a fifth would
-appear without a word. `docs/lints.md` lists the duplicate policy among what the gate enforces.
-
-Fix: `note = "warning:"` on the entry (brokkr shows five lines at most), or name the accepted
-duplicates in `deny.toml` (`skip`, which is there and empty) and make the rest an error. The second is
-enforcement; the first is only visibility.
-
-The same limit of five lines applies to the `release` script: its notes are the order, the notice of a
-dirty tree and the sizes, and then all warnings that Cargo gave. Output on stdout is shown first, so two or three
-warnings remain and the rest become "and N more". For a check that is run once per release,
-print the warnings to a file beside the archives and note the path.
-
 ## TOOL-021 - Vectors and fixtures follow different rules of provenance
 
 *From `tooling`; paths relative to the repository.*
@@ -369,15 +337,6 @@ The PSS certificates have their `openssl` commands in a comment, `testdata/mldsa
 in `testdata/` with the command for each would let somebody make them again. I found every file for this scope in use. Enforce: a script check that each file in
 `testdata/` is named in that list and in some source.
 
-## TOOL-022 - A gate message that points at the wrong cause
-
-*From `tooling`; paths relative to the repository.*
-
-`check_deps.py` fails with "manifest missing from the Cargo registry source cache" for any locked package
-that has not been unpacked. That happens on a fresh machine and after a change of a dependency only other
-targets use. The message does not say what to do (`cargo fetch`, which itself is blocked for agents
-here). One more sentence.
-
 ## TOOL-023 - Two copies of the fuzz runner, its cargo configuration and its brokkr configuration
 
 *From `tooling`; paths relative to the repository.*
@@ -394,23 +353,6 @@ Fix: one fuzz package. The reason given for two is where the code came from ("st
 stay, one `run_all.py` beside `engine/` that takes the package. Note that the `.cargo/config.toml` has to be where
 cargo is started, so that copy is forced as long as there are two directories; a script can compare them.
 Enforceable: by there being one.
-
-## TOOL-024 - The fuzz targets are never run by the gate, not even on their own seeds
-
-*From `tooling`; paths relative to the repository.*
-
-The gate lints and builds them, and `devtools/` has no `#[test]`. Each target comes with a seed that is
-meant to reach the interesting path, and nothing shows that it still does or that the target
-does not fail on it. The corpora and the failing inputs are ignored by git and described as
-"local generated data", so an input that once found a bug protects nothing after its fix, unless someone
-writes a test by hand.
-
-Fix: the engine gets `pub fn smoke(targets)`, which runs every seed and every file of a committed
-`regressions/TARGET/` once; each package calls it from one `#[test]`. It costs milliseconds, and needs no
-coverage. Enforceable: this is the enforcement.
-
-Parsers of remote bytes that have no target: the SFTP `proto::Decoder` (it has property tests), multipart, forms and
-cookies in `straumr-server`, and all TLS handshake messages except the ClientHello and the hybrid shares.
 
 ## TOOL-025 - The list of socket options is written by hand, and a name that goes away is ignored
 
@@ -429,16 +371,6 @@ reason is not written anywhere.
 Fix: `check_deps.py` already reads the registry cache. A check that takes every `pub fn set_*` of
 those files, and demands each to be banned or in a list of exceptions with a reason, holds both
 directions. The one reason that 60 entries repeat could then be generated. Enforceable: yes.
-
-## TOOL-027 - The feature check runs for one crate of nine
-
-*From `tooling`; paths relative to the repository.*
-
-`scripts/check_tls_features.py` refuses names of features that the crate does not have, in the prose and cfgs of
-`straumr-tls` alone, for the reason that that crate was cut from a larger one. The probe ran the same
-patterns over all other crates, the root README, the changelog, `docs/`, `reference/` and `devtools/`: no wrong name anywhere (the three
-hits were placeholders and `straumr-ws/tokio`, whose slash the pattern does not know). So it can cover everything
-at no cost. Enforceable: this is it.
 
 ## TOOL-028 - The release script sets the environment of its own process, and the fuzz engine trusts one thread
 
@@ -474,28 +406,6 @@ script printed into it, and let the procedure end with removing `target/publish-
 Every input that reaches something new is kept, for ever. An input whose coverage a later one includes is not
 dropped, not even one that reaches nothing new when it is read back. With BUG-063 that slowly eats the ten
 seconds. A `minimise TARGET` command in the engine that keeps the smallest set for the same coverage.
-
-## TOOL-031 - `deny.toml`: allowed licences nobody needs, and tables nobody reads
-
-*From `tooling`; paths relative to the repository.*
-
-**Confirmed.** The comment says the list has "every licence the locked closure uses", and that LGPL and BSL are left out
-because they "appear only inside OR expressions that resolve to MIT or Apache-2.0". The same is true of
-three that are in it: `Apache-2.0 WITH LLVM-exception`, `Unlicense` and `0BSD`. All locked packages pass without the
-three. So the list allows more than is used, against its own rule, and a crate under the Unlicense alone would get in without
-anyone deciding it.
-
-`check_deps.py` fails on a stale *exception* and not on a stale *allowance*. A few lines more: an allowed
-licence whose removal changes no verdict is an error. Enforceable: yes.
-
-`[graph]`, `[output]`, `[licenses.private]`, `confidence-threshold`, `highlight`, `workspace-default-features`, `external-default-features`,
-`unknown-registry`, `unknown-git`, `skip-tree`, `[sources.allow-org]` are read by cargo-deny alone, and no workflow, script or document
-runs it. `docs/lints.md` says so for some. Either a workflow runs `cargo deny check` or the file keeps what the script
-reads. As it is, a reader takes `unknown-git = "deny"` for the rule, while the rule is in the script. The script should
-refuse a key it does not know.
-
-`PURE_RUST_SYS`, the one part of the policy that names crates, is in the script, and is repeated in
-`docs/lints.md`. It belongs in the policy file, or at least should fail when a name in it is not locked. Both are, today.
 
 ## TOOL-033 - Benchmarks live in the test suite, superseded by `brokkr bench`
 
@@ -565,16 +475,6 @@ rules. Missing are `no-constant-cfg-predicates`, `tls-kernel-report-owner`, `ct-
 
 One place for the reason: the comment and the `message` in `brokkr.toml`. The document should say that and describe only what is
 common (how to write an exception, what is left out on purpose). Enforceable if both are kept: the script compares the names.
-
-## TOOL-039 - The names of CI's required tests are checked only by CI
-
-*From `tooling`; paths relative to the repository.*
-
-`scripts/ci_required_tests.py` has 27 different names by binary and path. All were found in the sources
-(two come from a macro or a nested module). A rename fails nothing here; it is noticed on the workflow run
-before a release, after a push, on three systems. A local check can look for the last part of each name as
-`fn NAME` or a macro argument in the right crate. Enforceable: yes, textual, with the platform tests included, which
-the local gate cannot run.
 
 ## TOOL-040 - The scripts themselves are not tested
 

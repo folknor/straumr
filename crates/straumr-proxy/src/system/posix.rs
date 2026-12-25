@@ -363,13 +363,19 @@ impl DesktopEnvironment {
         config_dirs.extend(
             absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|h| h.join(".config"))),
         );
+        let desktop = get("XDG_CURRENT_DESKTOP")
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let variables = if desktop.is_empty() || names_kde(&desktop) {
+            kde_variables(vars)
+        } else {
+            KdeEnvironment::new()
+        };
         Self {
-            desktop: get("XDG_CURRENT_DESKTOP")
-                .and_then(|value| value.to_str())
-                .unwrap_or_default()
-                .to_owned(),
+            desktop,
             config_dirs,
-            variables: kde_variables(vars),
+            variables,
         }
     }
 }
@@ -466,6 +472,12 @@ pub(crate) fn read(
     choose(&env.desktop, &gnome, &kioslaverc, &network)
 }
 
+fn names_kde(desktop: &str) -> bool {
+    desktop
+        .split(':')
+        .any(|name| name.eq_ignore_ascii_case("KDE"))
+}
+
 type Reader<'a> = &'a dyn Fn() -> Result<Option<SystemSettings>>;
 /// The settings of the running desktop. Those of another desktop are often
 /// left over and never consulted. KDE has its own, and every other desktop,
@@ -481,8 +493,7 @@ fn choose(
     kde: Reader<'_>,
     network: Reader<'_>,
 ) -> Result<Option<SystemSettings>> {
-    let names = |name: &str| desktop.split(':').any(|d| d.eq_ignore_ascii_case(name));
-    let readers: &[Reader<'_>] = if names("KDE") {
+    let readers: &[Reader<'_>] = if names_kde(desktop) {
         &[kde, network]
     } else if desktop.is_empty() {
         &[gnome, kde, network]
@@ -672,6 +683,18 @@ mod tests {
         let s = settings("ONLY");
         assert!(direct(&s, "http://inside.example/"));
         assert!(!direct(&s, "http://outside.example/"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn only_possible_kde_readers_keep_named_variables() {
+        for (desktop, kept) in [("GNOME", false), ("", true), ("other:kDe", true)] {
+            let env = DesktopEnvironment::from_vars(vec![
+                ("XDG_CURRENT_DESKTOP".into(), desktop.into()),
+                ("Office".into(), "first".into()),
+            ]);
+            assert_eq!(env.variables.contains_key("Office"), kept);
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

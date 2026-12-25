@@ -471,9 +471,9 @@ pub(super) fn check_revocation(
             report!(Event::TlsCrlSkipped(CrlRejection::MissingOrInvalidNumber));
             continue;
         }
-        let next_update = crl.next_update().map_err(|_| undetermined())?;
+        let next_update = crl.next_update();
         if let Some(n) = rules.time.instant() {
-            let this_update = crl.this_update().map_err(|_| undetermined())?;
+            let this_update = crl.this_update();
             if !this_update.current_through(next_update.as_ref(), n) {
                 report!(Event::TlsCrlSkipped(CrlRejection::OutsideValidity));
                 continue;

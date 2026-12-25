@@ -151,7 +151,7 @@ impl CrlStore {
     /// Whether every CRL has a `nextUpdate`, without which it vouches for
     /// nothing.
     pub(crate) fn is_dated(&self) -> bool {
-        let dated = |stored: &StoredCrl| matches!(stored.crl.next_update(), Ok(Some(_)));
+        let dated = |stored: &StoredCrl| stored.crl.next_update().is_some();
         self.crls.iter().all(dated)
     }
 

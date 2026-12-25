@@ -2,7 +2,7 @@
 
 use crate::{Method, MethodSet, RequestHead, Response};
 
-/// A route table with literal segments and `:name` captures.
+/// A route table with literal segments, `:name` captures and terminal `*rest` captures.
 /// Literal segments take precedence over captures from left to right.
 #[derive(Debug)]
 pub struct Router<T> {
@@ -61,10 +61,10 @@ impl std::fmt::Display for RouteError {
 impl std::error::Error for RouteError {}
 
 impl<T> Router<T> {
-    /// Add a route. A duplicate method and path shape replaces the prior route.
+    /// Add a route. Capture names do not distinguish route shapes.
     ///
     /// # Panics
-    /// Panics on an invalid path or an empty or repeated capture name.
+    /// Panics on an invalid pattern, a repeated capture name or a duplicate method and shape.
     #[track_caller]
     pub fn insert(&mut self, method: Method, pattern: &str, value: T) {
         if let Err(error) = self.try_insert(method, pattern, value) {
@@ -78,27 +78,6 @@ impl<T> Router<T> {
         method: Method,
         pattern: &str,
         value: T,
-    ) -> Result<(), RouteError> {
-        self.add(method, pattern, value, false)
-    }
-
-    // Only App supports terminal rest captures and rejects duplicate routes.
-    #[cfg(feature = "web")]
-    pub(crate) fn insert_app(
-        &mut self,
-        method: Method,
-        pattern: &str,
-        value: T,
-    ) -> Result<(), RouteError> {
-        self.add(method, pattern, value, true)
-    }
-
-    fn add(
-        &mut self,
-        method: Method,
-        pattern: &str,
-        value: T,
-        app: bool,
     ) -> Result<(), RouteError> {
         let error = |reason| RouteError {
             method: method.clone(),
@@ -119,7 +98,7 @@ impl<T> Router<T> {
             let name = if let Some(name) = part.strip_prefix(':') {
                 capture = Segment::Param;
                 name
-            } else if app && let Some(name) = part.strip_prefix('*') {
+            } else if let Some(name) = part.strip_prefix('*') {
                 if name.is_empty() || parts.peek().is_some() {
                     return Err(error("invalid rest capture"));
                 }
@@ -139,23 +118,18 @@ impl<T> Router<T> {
         }
         // Duplicate detection ignores capture names. Group only identical
         // patterns so each method still gets its own parameter names.
-        for route in &mut self.routes {
+        for route in &self.routes {
             if route.pattern.len() == pattern.len()
                 && route
                     .pattern
                     .iter()
                     .zip(&pattern)
                     .all(|(a, b)| a.same_shape(b))
-                && let Some(i) = route.handlers.iter().position(|(m, _)| *m == method)
+                && route.handlers.iter().any(|(m, _)| *m == method)
             {
-                if app {
-                    return Err(error("duplicate route"));
-                }
-                route.handlers.swap_remove(i);
-                break;
+                return Err(error("duplicate route"));
             }
         }
-        self.routes.retain(|route| !route.handlers.is_empty());
         if let Some(route) = self.routes.iter_mut().find(|r| r.pattern == pattern) {
             route.handlers.push((method, value));
         } else {
@@ -253,8 +227,7 @@ mod tests {
             "GET \"/:id/:id\": duplicate capture name"
         );
         assert!(routes.routes.is_empty());
-        #[cfg(feature = "web")]
-        assert!(routes.insert_app(Method::GET, "/:id/*id", ()).is_err());
+        assert!(routes.try_insert(Method::GET, "/:id/*id", ()).is_err());
     }
 
     #[test]

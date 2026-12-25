@@ -9,8 +9,8 @@
 //! and supply only their handshake-message handlers.
 
 use super::super::codec::{
-    AlertAction, InboundAlertPolicy, KeyUpdate, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments,
-    read_record, write_record,
+    AlertAction, InboundAlertPolicy, KeyUpdate, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
+    RECORD_HEADER_LEN, RecordHeader, fragments, read_record, write_record,
 };
 use super::super::crypto::{
     AEAD_TAG_LEN, KEY_UPDATE_SOFT_LIMIT, RecordCrypter, Secret, SuiteParams, Transcript,
@@ -23,9 +23,6 @@ use super::records::RecordBuffers;
 #[cfg(test)]
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
 use crate::tls::limits::{MAX_CONSECUTIVE_KEY_UPDATES, MAX_SENT_KEY_UPDATES};
-
-/// The five bytes in front of every record.
-const RECORD_HEADER_LEN: usize = 5;
 
 /// A decoded inbound message handed to the state machine.
 pub(crate) enum Incoming {
@@ -996,6 +993,7 @@ impl ConnectionCore {
             }
 
             let Some(ParsedRecord {
+                header,
                 content_type,
                 version: _,
                 fragment,
@@ -1015,7 +1013,7 @@ impl ConnectionCore {
             {
                 return Err(Error::RecordOverflow);
             }
-            let frag_start = self.io.in_off + 5;
+            let frag_start = self.io.in_off + RECORD_HEADER_LEN;
             let frag_end = frag_start + fragment.len();
             self.io.in_off += len;
 
@@ -1041,8 +1039,6 @@ impl ConnectionCore {
             // place. `inbuf` is moved out for the call so the record can be
             // borrowed mutably alongside `self`; nothing below reads it.
             let mut inbuf = core::mem::take(&mut self.io.inbuf);
-            let mut header = [0; 5];
-            header.copy_from_slice(&inbuf[frag_start - 5..frag_start]);
             let r = self.process_record(content_type, &header, &mut inbuf[frag_start..frag_end]);
             self.io.inbuf = inbuf;
             if self.io.in_off == self.io.inbuf.len() {
@@ -1083,7 +1079,7 @@ impl ConnectionCore {
     fn process_record(
         &mut self,
         content_type: ContentType,
-        header: &[u8; 5],
+        header: &RecordHeader,
         fragment: &mut [u8],
     ) -> Result<Option<Incoming>, Error> {
         let keyed = self.read.crypter().is_some();
@@ -1834,7 +1830,8 @@ mod tests {
             let seq = if reply { 0 } else { KEY_UPDATE_SOFT_LIMIT - 1 };
             core.set_write_seq_for_test(seq);
             // Two records of 63 and 1 bytes, plus one five-byte KeyUpdate.
-            let pending = MAX_PENDING_OUTPUT - (64 + 5 + 3 * 22);
+            let overhead = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
+            let pending = MAX_PENDING_OUTPUT - (64 + KeyUpdate::ENCODED_LEN + 3 * overhead);
             core.io.outbuf.resize(pending, 0);
             assert_eq!(
                 core.send_application_data(&[0; 65]),

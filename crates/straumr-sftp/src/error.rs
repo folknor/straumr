@@ -778,7 +778,7 @@ pub enum Error {
     /// [`Error::Connect`], with its text. A guessed ID can still deceive, so tell the
     /// user, but trust no other key because of it.
     ///
-    /// OpenSSH before 8.7 does not write its ID, and then both are
+    /// When OpenSSH omits its process ID, both failures are
     /// [`Error::Connect`]. [`SshConfig::program`](crate::SshConfig::program) names other
     /// cases.
     HostKey(Failure),

@@ -63,11 +63,8 @@ impl ServerSelector {
 
     /// Whether the client offers TLS 1.3, or `None` as long as its hello is incomplete.
     ///
-    /// The bound on what is kept comes after the attempt: one `feed`
-    /// carrying a complete ClientHello followed by a lot of early data
-    /// is legitimate and decides on the spot (the peeker copies no more
-    /// than the ClientHello itself), so it must only apply to
-    /// bytes still held for a later replay.
+    /// The peeker bounds the declared message and the records through its
+    /// last fragment. A read may also carry early data for the selected engine.
     fn decide(&mut self) -> Result<Option<bool>, Error> {
         match self.peeker.decode(&self.buffered)? {
             Some(ch) => super::super::peek::client_hello_offers_tls13(&ch).map(Some),

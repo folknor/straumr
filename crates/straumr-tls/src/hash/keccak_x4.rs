@@ -408,22 +408,15 @@ impl<K: Permute<L>, const L: usize> KeccakXn<K, L> {
             }
         }
     }
-
-    /// Best-effort wipe of the sponge states (for secret-seeded streams such as
-    /// the CBD noise PRF).
-    pub(crate) fn zeroize(&mut self) {
-        // Only the `25 * L` prefix is ever written; the rest of the
-        // widest-kernel-sized array stays at its initial zero.
-        crate::zeroize::Zeroize::zeroize(&mut self.state[..25 * L]);
-    }
 }
 
 /// Sponges seeded with secret material (ML-KEM's CBD noise) must not leave
-/// that material in freed stack/heap; ML-KEM calls [`KeccakXn::zeroize`]
-/// explicitly, this makes it automatic everywhere.
+/// that material in freed stack/heap.
 impl<K: Permute<L>, const L: usize> Drop for KeccakXn<K, L> {
     fn drop(&mut self) {
-        self.zeroize();
+        // Only the `25 * L` prefix is ever written; the rest of the
+        // widest-kernel-sized array stays at its initial zero.
+        crate::zeroize::Zeroize::zeroize(&mut self.state[..25 * L]);
     }
 }
 

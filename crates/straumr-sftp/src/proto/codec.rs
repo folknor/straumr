@@ -8,18 +8,11 @@
 use super::kinds::{self as kind, *};
 use super::{Extension, ExtensionRecord, Extensions, Status, StatusCode};
 use crate::error::{Error, Result, Violation, protocol};
+use crate::limits::SPARE_DATA;
+pub use crate::limits::{MAX_HANDLE, MAX_PACKET};
 use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
 use crate::{ForeignText, Limit, Op, PathPair, RemotePath, SymlinkTarget};
 use std::fmt;
-
-/// The largest message accepted, excluding its four-byte length prefix.
-pub const MAX_PACKET: usize = 256 * 1024;
-
-/// The longest handle the protocol allows.
-pub const MAX_HANDLE: usize = 256;
-
-// Recycle a few large DATA buffers to avoid an allocation per read reply.
-const SPARE_DATA: usize = 4;
 
 /// The bytes of a message's length prefix.
 pub(crate) const PREFIX: usize = std::mem::size_of::<u32>();

@@ -51,18 +51,6 @@ the ureq agent that straumr-tls builds could default to `.proxy(None)` and take 
 proxy explicitly, or the README there carries the table. What would keep it true is a
 family test that feeds both with one environment.
 
-## EDGE-005 - Whether there is a PAC engine is written three times (kept in step)
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Engine::AVAILABLE` (a `cfg!`), the `#[cfg]` arms of `Engine::evaluate`, and the
-text of `Error::MissingEngine` ("the pac feature is off"). A wrong `AVAILABLE`
-would pool connections across paths that a script tells apart. The tests
-`an_engine_is_missing_only_where_there_is_none` and the `proxy-without-pac` check in
-`brokkr.toml` hold the first two together, on Linux and in CI. That is an answered
-duplicate. One leftover: the message says "the settings name a PAC script", which is
-wrong for `Resolver::pac_url` and `pac_script`, where the application did.
-
 ## EDGE-006 - The proxy crate's tunables have no single answer
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -272,22 +260,17 @@ by a later route.
 `reference/error-model.md` rule 7 ("a cause survives until the caller has it") is what
 this breaks. Move: an `Arc`ed cause, as `Error::SystemRead` has.
 
-## EDGE-019 - The same failure kept by one reader and dropped by the next
+## EDGE-019 - Some failures of a proxy reader still lose their cause
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
 
-A thread that could not be started: `SettingsProgramFailure::WorkerStart(io::Error)`,
-`SettingsFileFailure::WorkerStart(io::Error)`, but `MacOsSettingsFailure::WorkerStart`,
-`NativePacFailure::CfNetworkThread`, `ScriptFailure::WorkerStart` without, and
-`WpadFailure` calls it `Lease` or `Domain`. `Wait` and `ReadOutput` in
-`system/process.rs` have an `io::Error` in hand and drop it. `Session::new` in
-`system/winhttp.rs` returns `None` for three calls that each left an error code, so the
-later `WinHttpStart` has none.
+A settings program keeps the errors of its output and of the wait, and macOS that of a worker which could not start. Still
+without: `NativePacFailure::CfNetworkThread`, `ScriptFailure::WorkerStart`, and `WpadFailure`, which calls such a failure
+`Lease` or `Domain` in places.
 
-There are five enums with "deadline, stopped, no thread, capacity, unreadable" and five
-sets of sentences for them. `Unanswered` and `Unread` in `aside.rs` are the common
-core. If they were public (`ReadFailure`), each source would add its own part and the
-mapping closures would go. Enforce: the type.
+There are several enums with "deadline, stopped, no thread, capacity, unreadable" and a set of sentences for each.
+`Unanswered` and `Unread` in `aside.rs` are the common core. If they were public (`ReadFailure`), each source would add its
+own part, and the closures that map them would go. Enforce: the type.
 
 ## EDGE-022 - Proxy secrets are wiped on one platform and by one reader
 
@@ -312,18 +295,6 @@ Either the policy is "the stored credentials are wiped, transient copies are not
 then the pains in `strings()` are for nothing, or it holds for all. Enforce: a
 `SecretText` type as the only input of `Proxy::parse_endpoint` and the only output of
 the platform readers.
-
-## EDGE-023 - The snapshot for KDE keeps the whole environment
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-`DesktopEnvironment::variables` copies **every** variable of the process into the
-default resolver of every Unix program, for as long as that lives: API keys, tokens,
-all of it, wiped at the end. It is needed only if KDE is consulted and `kioslaverc` is
-in mode 4, and then for five names. On a machine where `XDG_CURRENT_DESKTOP` names
-another desktop, `choose` never asks KDE, and that is known at construction. Move: keep
-none in that case. Better still, look the names up at the read in the environment that
-the application handed in, or keep only variables that parse as a proxy or list.
 
 ## EDGE-026 - The date functions of a script read the system's clock and time zone, past the ban on both
 
@@ -523,17 +494,6 @@ start, there is one rule, and a typo is the same error by both ways.
 Enforce: `SshCommand.program` as a newtype `ResolvedProgram(PathBuf)` that only
 `resolve_program` makes.
 
-## EDGE-044 - The version of OpenSSH is stated in seven texts
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-8.5 and 8.7 are in `README.md` of the crate and of the repository, `docs/test-environment.md`,
-the rustdoc of `SshConfig`, `SshConfigFile::User` and `Error::HostKey`, and the header of
-`login.rs`. Nothing in the code knows either number (EDGE-056).
-
-Move: two constants, used by the check that EDGE-056 proposes, and one text that explains them.
-Enforce: a textlint for `OpenSSH (before )?8\.\d` outside the owner and the READMEs.
-
 ## EDGE-045 - A test process and its test agree by strings
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -554,37 +514,6 @@ tests of `driver/blocking.rs`, and as `printf` escapes in two shell scripts of
 Move: a small module of the family tests with the roles as an enum, the names and the
 numbers, used by both sides. `openssh.rs` uses `common::process`.
 Enforce: the enum makes an unknown role impossible.
-
-## EDGE-046 - `limits.rs` holds two of about twenty limits, and the test that guards it guards nothing
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-The file with that name has `IO_BUFFER` and `STDERR_BUFFER`. The rest:
-
-| Where | What |
-|---|---|
-| `driver/blocking.rs` | `RECEIVE_BUFFER`, `SEND_BUFFER` |
-| `process.rs` | `STDERR_TAIL`, `REAP_BACKOFF_INITIAL`, `REAP_BACKOFF_MAX`, below the code that uses them |
-| `driver/tokio/child.rs` | 1 ms and 1 s, inline |
-| `client.rs` | `OVERHEAD`, `MAX_LISTING` |
-| `change.rs` | `MOST_KEPT` |
-| `session.rs` | `MAX_OUTSTANDING`, `CLOSE_RESERVE`, `OUTPUT_COMPACT_AT` |
-| `proto/codec.rs` | `MAX_PACKET`, `MAX_HANDLE`, `SPARE_DATA`, `QUOTED_TEXT` |
-| `login.rs` | `LINE_MAX` |
-| `ssh.rs` | 1023, 253, 30, 128, 100 |
-| `types.rs` | the defaults and `MAX_TIMEOUT`, at the end of the file |
-
-`resource_limit_constants_live_in_limits` in `tests/metadata.rs` claims what its name says.
-It takes the names in `limits.rs` and checks that no other file defines the same name. So it
-would fail only if somebody wrote a second `IO_BUFFER`. All of the above pass.
-
-Relations between them live in comments: "A default window fits" in `SEND_BUFFER` depends
-on two defaults in `types.rs`. The window is capped at half of `MAX_OUTSTANDING`.
-
-Move: `limits.rs` for what bounds memory and time, with `const` assertions for the
-relations. The numbers that copy `ssh` stay with the function they mirror.
-Enforce: a textlint like `tls-limits-owner` on `const (MAX|MIN|MOST)_` and `_(BUFFER|TAIL)`,
-in place of the test, which should go.
 
 ## EDGE-049 - `ssh` options that cannot have an effect are taken in silence
 
@@ -650,35 +579,6 @@ once. With `SshConfigFile::User` one connect passes on whatever the process has 
 Move: `SshConfig::environment(vars)`, with the process's own as the default, read once when
 the command is made.
 Enforce: `std::env::{var_os, vars_os, current_dir}` in `disallowed_methods` for the crate.
-
-## EDGE-054 - Time that is not on the session's clock
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`SessionOptions::clock` covers the limits, and its rustdoc names two exceptions. There is a
-third: on Windows the reader of standard error under Tokio sleeps on the time of the runtime
-(`Polled`), and `ended` does so on every system. With a paused runtime and a clock of
-one's own that is still right, since the signal wakes on Unix, but it is not what the
-text says.
-
-Enforce: `tokio::time::sleep` in `disallowed_methods`, with an `expect` at the two sites that
-says so.
-
-## EDGE-055 - SFTP tests wait for real time although there is a clock
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`HandClock` is used in `clock.rs`, `tokio.rs` and parts of `changes.rs`. `hostile.rs` waits:
-300 ms of idle timeout, 200 ms of connect timeout, 60 ms after every byte in
-`a_trickle_of_bytes_is_not_progress`, and a server thread that sleeps five seconds. Each has
-an upper bound of one or two seconds of real time, which a busy machine can miss.
-`changes.rs` and `interop.rs` have the like. Where a real process is involved that cannot be
-helped. In `hostile.rs` there is none.
-
-Move: the scripted server's tests on `HandClock`, which also shows that nothing but the
-clock ends them.
-Enforce: a textlint on `elapsed() <` in `tests/hostile.rs`, with a marker for the ones that
-have a process.
 
 ## EDGE-056 - An `ssh` that is too old is found out by its symptoms
 
@@ -841,15 +741,3 @@ Three of these are worth doing as one change each:
 3. **A `clippy.toml` for the crate**, as straumr-proxy has one, with `std::env`,
    `File::open`, `thread::sleep`, `tokio::time::sleep` and `Instant::now`. The `workspace`
    script already compares the family's list with that of a crate that has its own.
-
-## EDGE-072 - A proxy script that always runs into its limits is loaded again on every lookup
-
-*Read from the code; paths relative to `crates/straumr-proxy/src/`.*
-
-`PacFailureCause::is_about_source` in `pac/script.rs` says that `ScriptFailure::Limit` tells nothing of the script, so
-the failure is not remembered. That is right for a limit that a busy machine or a short deadline ran into, and a test
-holds it. A script that loops for ever while it loads reaches the same limit each time. It then costs every
-lookup the whole load, up to the loop limit or the deadline, where it was remembered for `failure_ttl` before.
-
-Move: remember it if the work was cut off by a count (loops, recursion) and not by the time, or after the second time
-in a row. Enforce: a test that counts the loads of a script that never ends.

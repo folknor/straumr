@@ -135,13 +135,24 @@ pub(crate) fn verify_pkcs1v15<D: Pkcs1Digest, K: RawPublic + PublicModulus>(
     }
 }
 
+pub(crate) fn pkcs1_fits(t_len: usize, k: usize) -> bool {
+    k >= t_len + 11
+}
+
+pub(crate) fn pss_fits(h_len: usize, salt_len: usize, em_len: usize) -> bool {
+    h_len
+        .checked_add(salt_len)
+        .and_then(|len| len.checked_add(2))
+        .is_some_and(|minimum| minimum <= em_len)
+}
+
 /// EMSA-PKCS1-v1_5: `0x00 || 0x01 || PS(0xff...) || 0x00 || DigestInfo`.
 fn encode_pkcs1v15<D: Pkcs1Digest>(msg: &[u8], em: &mut [u8]) -> Result<(), Error> {
     let k = em.len();
     let digest = D::digest(msg);
     let prefix = D::DIGEST_INFO_PREFIX;
     let t_len = prefix.len() + digest.as_ref().len();
-    if t_len + 11 > k {
+    if !pkcs1_fits(t_len, k) {
         return Err(Error::MessageTooLong);
     }
     let ps_len = k - t_len - 3;
@@ -381,15 +392,7 @@ fn emsa_pss_encode<S: PssHasher, R: RngCore>(
     let h_len = S::H_LEN;
     let s_len = salt_len;
     let em_len = em_bits.div_ceil(8);
-    // Checked arithmetic: `salt_len` is caller-supplied and a huge value
-    // (`usize::MAX - 1`, say) made `h_len + s_len + 2` wrap, passing the
-    // bound check and then panicking on the `em[db_len - s_len..]` slice.
-    // RFC 8017 §9.1.1 step 3 says "emLen < hLen + sLen + 2 ⇒ encoding error".
-    let min_len = h_len
-        .checked_add(s_len)
-        .and_then(|v| v.checked_add(2))
-        .ok_or(Error::MessageTooLong)?;
-    if em_len < min_len {
+    if !pss_fits(h_len, s_len, em_len) {
         return Err(Error::MessageTooLong);
     }
     if em.len() != em_len {

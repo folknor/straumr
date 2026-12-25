@@ -224,11 +224,10 @@ def check(target):
         errors.append("workspace manifest or lockfile changed during the release check")
     if run("git", "--no-optional-locks", "status", "--porcelain"):
         print("release: dirty tree, repeat on the clean release commit before publishing")
-    for warning in sorted(warnings):
-        print(f"release: {warning}", file=sys.stderr)
+
     if errors:
         sys.exit("\n".join(errors))
-    return archives
+    return archives, warnings
 
 
 def main():
@@ -237,13 +236,17 @@ def main():
         target = Path(scratch)
         os.environ.update(CARGO_TARGET_DIR=scratch, CARGO_BUILD_BUILD_DIR=scratch,
                           CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0", TMPDIR=scratch)
-        archives = check(target)
+        archives, warnings = check(target)
         # Retain only verified archives. Never clean or reuse a previous run.
         output = TARGET / f"package-{target.name}"
         output.mkdir()
         sizes = {path: path.stat().st_size for path in archives}
         for path in sizes:
             path.rename(output / path.name)
+        if warnings:
+            log = output / "warnings.txt"
+            log.write_text("".join(f"{line}\n" for line in sorted(warnings)), encoding="utf-8")
+            print(f"release: {len(warnings)} distinct warnings in {log.relative_to(ROOT)}")
         largest = max(sizes, key=sizes.get)
         print(f"release: {len(archives)} packages in {output.relative_to(ROOT)}, "
               f"{sum(sizes.values())} bytes, largest {largest.stem} ({sizes[largest]} of {MAX_UPLOAD})")

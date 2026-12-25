@@ -254,11 +254,14 @@ impl Config {
     }
 
     /// `SETTINGS_MAX_HEADER_LIST_SIZE` (default 16 KiB), in RFC 9113's
-    /// terms (each field's name and value plus 32). A request over it is
+    /// terms (each field's name and value plus 32). Capped at 16 MiB so
+    /// the HTTP parser can accept the advertised size. Each connection
+    /// can buffer this much decoded field data plus indexing overhead.
+    /// A request over the effective limit is
     /// answered `431` (and counts as a reset), and the connection goes on.
     #[must_use]
     pub const fn max_header_list_size(mut self, n: u32) -> Self {
-        self.max_header_list_size = n;
+        self.max_header_list_size = clamp(n, 0, crate::limits::HARD_CAP_U32);
         self
     }
 
@@ -403,6 +406,102 @@ impl Config {
         self.per_stream(self.max_unread_answers, 10)
     }
 
+    /// Effective value of [`stream_window`](Self::stream_window).
+    #[must_use]
+    pub const fn get_stream_window(&self) -> u32 {
+        self.stream_window
+    }
+
+    /// Effective value of [`connection_window`](Self::connection_window).
+    #[must_use]
+    pub const fn get_connection_window(&self) -> u32 {
+        self.connection_window
+    }
+
+    /// Effective value of [`max_frame_size`](Self::max_frame_size).
+    #[must_use]
+    pub const fn get_max_frame_size(&self) -> u32 {
+        self.max_frame_size
+    }
+
+    /// Effective value of [`header_table_size`](Self::header_table_size).
+    #[must_use]
+    pub const fn get_header_table_size(&self) -> u32 {
+        self.header_table_size
+    }
+
+    /// Effective value of [`max_header_list_size`](Self::max_header_list_size).
+    #[must_use]
+    pub const fn get_max_header_list_size(&self) -> u32 {
+        self.max_header_list_size
+    }
+
+    /// Effective value of [`max_interim`](Self::max_interim).
+    #[must_use]
+    pub const fn get_max_interim(&self) -> u16 {
+        self.max_interim
+    }
+
+    /// Effective value of [`max_header_block`](Self::max_header_block).
+    #[must_use]
+    pub const fn get_max_header_block(&self) -> u32 {
+        self.max_header_block
+    }
+
+    /// Effective value of [`max_continuations`](Self::max_continuations).
+    #[must_use]
+    pub const fn get_max_continuations(&self) -> u32 {
+        self.max_continuations
+    }
+
+    /// Effective value of [`encoder_table_size`](Self::encoder_table_size).
+    #[must_use]
+    pub const fn get_encoder_table_size(&self) -> u32 {
+        self.encoder_table_size
+    }
+
+    /// Effective value of [`max_unread_answers`](Self::max_unread_answers).
+    #[must_use]
+    pub const fn get_max_unread_answers(&self) -> u32 {
+        self.unread_limit()
+    }
+
+    /// Effective value of [`max_output`](Self::max_output).
+    #[must_use]
+    pub const fn get_max_output(&self) -> u32 {
+        self.max_output
+    }
+
+    /// Effective value of [`auto_release`](Self::auto_release).
+    #[must_use]
+    pub const fn get_auto_release(&self) -> bool {
+        self.auto_release
+    }
+
+    /// Effective value of [`connect_protocol`](Self::connect_protocol).
+    #[must_use]
+    pub const fn get_connect_protocol(&self) -> bool {
+        self.connect_protocol
+    }
+
+    /// Effective value of [`adaptive_window`](Self::adaptive_window).
+    #[must_use]
+    pub const fn get_adaptive_window(&self) -> bool {
+        self.adaptive_window
+    }
+
+    /// Effective [`reset_budget`](Self::reset_budget) as (burst, rate).
+    #[must_use]
+    pub const fn get_reset_budget(&self) -> (u32, u32) {
+        (self.reset_burst(), self.reset_rate)
+    }
+
+    /// Effective [`control_budget`](Self::control_budget) as (burst, rate).
+    #[must_use]
+    pub const fn get_control_budget(&self) -> (u32, u32) {
+        (self.control_burst(), self.control_rate)
+    }
+
     /// Output budget for [`send_data`](ServerConn::send_data), including
     /// DATA frame headers (default 256 KiB, minimum 10 bytes for a frame
     /// carrying one byte). Field sections, control frames and empty end
@@ -462,7 +561,12 @@ fn documented_config_defaults() {
     assert_eq!(config.connection_window, 1024 * 1024);
     assert_eq!(config.max_frame_size, 16_384);
     assert_eq!(config.header_table_size, 4096);
-    assert_eq!(config.max_header_list_size, 16 * 1024);
+    assert_eq!(config.get_max_header_list_size(), 16 * 1024);
+    let capped = config.max_header_list_size(u32::MAX);
+    assert_eq!(
+        capped.get_max_header_list_size() as usize,
+        crate::limits::HARD_CAP
+    );
     assert_eq!(config.max_interim, crate::Limits::new().max_interim());
     assert_eq!(config.max_header_block, 64 * 1024);
     assert_eq!(config.max_continuations, 32);

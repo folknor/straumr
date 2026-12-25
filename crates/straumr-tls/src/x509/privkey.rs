@@ -63,12 +63,20 @@ impl core::fmt::Debug for AnyPrivateKey {
 pub struct Pkcs8ReadOptions<'a> {
     password: Option<&'a [u8]>,
     limits: Pbes2Limits,
+    rsa_policy: crate::rsa::RsaPolicy,
 }
 
 impl<'a> Pkcs8ReadOptions<'a> {
     /// Default options: no password (plaintext keys only).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the RSA key limits for plaintext and encrypted keys. Other key
+    /// types ignore this setting. Defaults to [`crate::rsa::RsaPolicy::DEFAULT`].
+    pub fn rsa_policy(mut self, policy: crate::rsa::RsaPolicy) -> Self {
+        self.rsa_policy = policy;
+        self
     }
 
     /// Sets the password used to decrypt an encrypted PKCS#8 key. Ignored for a
@@ -154,7 +162,7 @@ impl AnyPrivateKey {
         if alg == oid::RSA_ENCRYPTION {
             Ok(AnyPrivateKey::Rsa(BoxedRsaPrivateKey::from_pkcs8_info(
                 &info,
-                &crate::rsa::RsaPolicy::DEFAULT,
+                &opts.rsa_policy,
             )?))
         } else if alg == oid::EC_PUBLIC_KEY {
             Ok(AnyPrivateKey::Ecdsa(
@@ -305,6 +313,34 @@ mod tests {
     fn dispatch_rsa() {
         let key = crate::test_util::rsa_test_key_a();
         let der = key.to_pkcs8_der();
+        let strict = crate::rsa::RsaPolicy {
+            min_bits: 4096,
+            ..Default::default()
+        };
+        let opts = Pkcs8ReadOptions::new().rsa_policy(strict);
+        assert!(AnyPrivateKey::from_pkcs8_der(&der, opts.clone()).is_err());
+        let params = crate::der::pkcs8::pbes2::Pbes2Params {
+            kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
+            cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
+            salt_len: 16,
+        };
+        let pem = key
+            .to_pkcs8_pem_encrypted(b"pw", &params, &mut rng(b"rsa-policy"))
+            .unwrap();
+        assert!(AnyPrivateKey::from_pkcs8_pem(&pem, opts.password(b"pw")).is_err());
+        let encrypted = key
+            .to_pkcs8_der_encrypted(b"pw", &params, &mut rng(b"rsa-policy-der"))
+            .unwrap();
+        let read = |policy| {
+            BoxedRsaPrivateKey::from_pkcs8_der_encrypted_with_policy(&encrypted, b"pw", policy)
+        };
+        assert!(read(&strict).is_err() && read(&crate::rsa::RsaPolicy::DEFAULT).is_ok());
+        let public = key.public_key().to_pkcs1_pem();
+        let read =
+            |policy| crate::rsa::BoxedRsaPublicKey::from_pkcs1_pem_with_policy(&public, policy);
+        assert!(read(&strict).is_err() && read(&crate::rsa::RsaPolicy::DEFAULT).is_ok());
+        let defaults = Pkcs8ReadOptions::new().password(b"pw");
+        assert!(AnyPrivateKey::from_pkcs8_pem(&pem, defaults).is_ok());
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new()).unwrap(),
             AnyPrivateKey::Rsa(_)

@@ -368,9 +368,58 @@ impl Source {
     }
 }
 
+/// A local datagram queue wakes the poller without depending on a loopback
+/// interface on Unix. Winsock uses a private TCP socket pair.
+#[cfg(unix)]
+pub(crate) struct Bell(
+    pub(crate) std::os::unix::net::UnixDatagram,
+    std::os::unix::net::UnixDatagram,
+);
+#[cfg(windows)]
+pub(crate) struct Bell(pub(crate) std::net::TcpStream, std::net::TcpStream);
+impl Bell {
+    #[cfg(unix)]
+    pub(crate) fn new() -> io::Result<Self> {
+        let (read, write) = std::os::unix::net::UnixDatagram::pair()?;
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
+        Ok(Self(read, write))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn new() -> io::Result<Self> {
+        let (read, write) = wake_pair()?;
+        Ok(Self(read, write))
+    }
+
+    pub(crate) fn ring(&self) {
+        #[cfg(unix)]
+        send_wakeup(|| self.1.send(&[0]));
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            send_wakeup(|| (&self.1).write(&[0]));
+        }
+    }
+
+    // Bound the batch so churn cannot delay accepting or servicing connections.
+    pub(crate) fn drain(&self) {
+        let mut buf = [0; 64];
+        for _ in 0..64 {
+            #[cfg(not(windows))]
+            let event = self.0.recv(&mut buf);
+            #[cfg(windows)]
+            let event = std::io::Read::read(&mut &self.0, &mut buf);
+            if !matches!(event, Ok(n) if n > 0) {
+                break;
+            }
+        }
+    }
+}
+
 /// A full wake socket is already readable. An interrupted send may
 /// have queued nothing, leaving a poll with no deadline asleep.
-pub(crate) fn send_wakeup(mut send: impl FnMut() -> io::Result<usize>) {
+fn send_wakeup(mut send: impl FnMut() -> io::Result<usize>) {
     while matches!(send(), Err(error) if error.kind() == io::ErrorKind::Interrupted) {}
 }
 
@@ -387,7 +436,7 @@ fn web_driver_interrupted_wakeup_is_retried_until_sent_or_full() {
 /// A pair of pollable wake sockets for Winsock. Only the private writer can
 /// enqueue bytes, and the stream retains them until the poller drains them.
 #[cfg(windows)]
-pub(crate) fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

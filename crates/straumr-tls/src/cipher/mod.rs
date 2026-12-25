@@ -208,7 +208,6 @@ impl From<TagMismatch> for AeadError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CounterOverflow;
 
-#[cfg(test)]
 #[test]
 #[ignore = "release CPU measurement"]
 fn cpu_seals() {

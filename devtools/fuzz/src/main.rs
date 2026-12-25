@@ -542,7 +542,15 @@ const TARGETS: &[Target] = &[
     ),
 ];
 
+fn targets() -> Vec<Target> {
+    [TARGETS, http1::TARGETS, pq::TARGETS, gzip::TARGETS].concat()
+}
+
 fn main() -> std::io::Result<()> {
-    let targets = [TARGETS, http1::TARGETS, pq::TARGETS, gzip::TARGETS].concat();
-    straumr_fuzz_engine::main(&targets, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+    straumr_fuzz_engine::main(&targets(), std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+#[test]
+fn seeds_and_regressions() -> std::io::Result<()> {
+    straumr_fuzz_engine::smoke(&targets(), std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
 }

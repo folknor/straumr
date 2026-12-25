@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 
 use crate::tls::codec::{
     ClientHello, ExtensionType, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, could_start_tls,
-    extension as ext, hs_type, read_record_with_max,
+    extension as ext, handshake_len, hs_type, read_record_with_max,
 };
 use crate::tls::conn::ReceiveBudget;
 use crate::tls::{Alert, ContentType, Error};
@@ -48,8 +48,8 @@ pub struct ClientHelloInfo {
 ///   wants no answer. A `user_canceled` at warning level is passed over, and nothing else:
 ///   the versions differ about the level of that one and about `no_renegotiation`, and
 ///   nobody knows yet which is spoken. A server for one version alone can be more lenient.
-/// - `Err(Error::Decode)` if the declared hello or the records through its
-///   last fragment exceed 64 KiB. Later records do not count.
+/// - `Err(Error::Decode)` if the declared ClientHello including its handshake
+///   header exceeds 64 KiB. Record headers and later messages do not count.
 /// - `Err(Error::PeerFlood)` - it sent too many of those.
 /// - `Err(_)` - the bytes are not a well-formed TLS client handshake (e.g. the
 ///   first record isn't a handshake record, or the first handshake message
@@ -92,8 +92,8 @@ pub(crate) fn client_hello_offers_tls13(ch: &ClientHello) -> Result<bool, Error>
 /// A version-dispatching server front end has to look at the ClientHello
 /// before it can pick an engine, and it sees the wire bytes in whatever
 /// segments the transport delivers. Re-parsing the whole buffer from offset 0
-/// on every segment is quadratic in the record count: with the front end's
-/// 64 KiB ceiling, a ClientHello chopped into ~10,900 six-byte records and
+/// on every segment is quadratic in the record count: for example,
+/// a ClientHello chopped into ~10,900 six-byte records and
 /// delivered a byte at a time would cost ~3.5 × 10⁸ record-header parses.
 /// This keeps a cursor instead - [`feed`](Self::feed) resumes where the
 /// previous call stopped, so every record is parsed once and every handshake
@@ -120,7 +120,7 @@ pub struct ClientHelloPeeker {
 
 impl ClientHelloPeeker {
     /// Inspect a growing buffer with the same outcomes as [peek_client_hello].
-    /// The 64 KiB limit includes record headers through the hello.
+    /// The 64 KiB limit counts only the handshake message.
     /// Append to the same prefix after each incomplete result. Discard this
     /// peeker after a complete hello or an error.
     pub fn feed(&mut self, buf: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {
@@ -140,10 +140,10 @@ impl ClientHelloPeeker {
     /// zero-length handshake fragment - RFC 8446 §5.1 - or a first message
     /// that isn't a ClientHello), or if they are an alert that ends the connection.
     pub(crate) fn decode(&mut self, buf: &[u8]) -> Result<Option<ClientHello>, Error> {
-        use crate::tls::limits::MAX_HS_PEEK;
+        use crate::tls::limits::MAX_CLIENT_HELLO_WIRE;
 
         loop {
-            if self.scanned > MAX_HS_PEEK {
+            if self.scanned > MAX_CLIENT_HELLO_WIRE {
                 return Err(Error::Decode);
             }
             if let Some(n) = self.needed
@@ -157,7 +157,7 @@ impl ClientHelloPeeker {
             // encrypted yet, so no record has room for a tag.
             let rest = buf.get(self.scanned..).ok_or(Error::InappropriateState)?;
             let Some(rec) = read_record_with_max(rest, MAX_PLAINTEXT_FRAGMENT)? else {
-                if buf.len() > MAX_HS_PEEK {
+                if buf.len() > MAX_CLIENT_HELLO_WIRE {
                     return Err(Error::Decode);
                 }
                 return Ok(None);
@@ -192,20 +192,15 @@ impl ClientHelloPeeker {
             };
             self.handshake.extend_from_slice(&rec.fragment[..take]);
             self.scanned += rec.len;
-            if self.needed.is_none() && self.handshake.len() >= 4 {
+            if self.needed.is_none()
+                && let Some(needed) = handshake_len(&self.handshake)?
+            {
                 if self.handshake[0] != hs_type::CLIENT_HELLO {
                     return Err(Error::UnexpectedMessage);
                 }
-                let body_len = ((self.handshake[1] as usize) << 16)
-                    | ((self.handshake[2] as usize) << 8)
-                    | (self.handshake[3] as usize);
-                let needed = 4 + body_len;
                 // The record that completed the header may carry bytes of
                 // whatever follows the ClientHello; keep only the message.
                 self.handshake.truncate(needed);
-                if needed > MAX_HS_PEEK {
-                    return Err(Error::Decode);
-                }
                 self.needed = Some(needed);
             }
         }
@@ -242,6 +237,23 @@ mod tests {
             ],
         }
         .encode()
+    }
+
+    #[test]
+    fn record_headers_do_not_consume_the_hello_budget() {
+        let mut hello = ClientHello::decode(&sample_client_hello()[4..]).unwrap();
+        let padding = crate::tls::limits::MAX_CLIENT_HELLO - hello.encode().len() - 4;
+        hello
+            .extensions
+            .push((ExtensionType::PADDING, alloc::vec![0; padding]));
+        let msg = hello.encode();
+        assert_eq!(msg.len(), crate::tls::limits::MAX_CLIENT_HELLO);
+        for chunk in [1, 16384] {
+            assert!(peek_client_hello(&records(&msg, chunk)).unwrap().is_some());
+        }
+        let mut header = msg[..4].to_vec();
+        header[3] += 1;
+        assert_eq!(peek_client_hello(&records(&header, 1)), Err(Error::Decode));
     }
 
     #[test]

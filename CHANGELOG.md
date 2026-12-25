@@ -277,9 +277,11 @@ breaking: raise the requirements on all straumr crates together.
   CRL counts once, also if it is stapled. `Certificate::subject_key_identifier` reads the
   extension, `BoxedRsaPrivateKey::num_primes` tells a key of more than two primes, whose
   `primes` are not all of them, and `x509::oid` has the identifiers of CRLs and encrypted keys.
-- **straumr-tls**: `peek_client_hello` and `ClientHelloPeeker` give up with `Error::Decode`
-  after 64 KiB of an unfinished hello, as a server for both versions does. They asked for
-  more without end. What follows a complete hello in the same read does not count.
+- **straumr-tls**: A ClientHello may take 64 KiB with its handshake header, for every server
+  and for `peek_client_hello` and `ClientHelloPeeker`. One that declares more is refused with
+  `Error::Decode` as soon as its header is there. A server for one version took more, and
+  the peekers asked for more without end. Neither record headers nor what follows a complete
+  hello count.
 - **straumr-http**: **Breaking change**: `OriginHost::from_url` gives `None` for a scheme other
   than `http` and `https`, and `OriginHost::scheme` says which of them it is.
 - **straumr-server**: An accept error that ends a server, on threads or on Tokio, comes as a
@@ -350,6 +352,39 @@ breaking: raise the requirements on all straumr crates together.
   `ProxyRouteFailure::OriginTls`, since neither fails a route.
 - **straumr-time**: `Watch` has `now` and `pause`, which a transport with a clock of its own
   overrides together. `left` follows from `now`.
+- **straumr-tls**: **Breaking changes**: `hash::Digest` can no longer be implemented outside
+  the crate and has no `zeroize`: every hasher wipes its state when it is dropped, one that
+  was never finished included. `CertificateRevocationList::this_update` returns a `Time` and
+  `next_update` an `Option<Time>`, since a list whose dates cannot be read is never made.
+- **straumr-tls**: `Debug` of certificates, requests for one, CRLs and OCSP responses shows
+  the length of the DER, and that of names shows no values. `AlertDescription` and
+  `ProtocolVersion` have `name` and `Display`, as in `unknown_ca (48)`, which the messages of
+  errors use. That of `OfferRefused` lists the cipher suites and signature schemes by name.
+- **straumr-tls**: Added `Pkcs8ReadOptions::rsa_policy`, and
+  `BoxedRsaPublicKey::from_pkcs1_pem_with_policy` and
+  `BoxedRsaPrivateKey::from_pkcs8_der_encrypted_with_policy`, for RSA keys outside the
+  default limits.
+- **straumr-http-core**: `h2::conn::Config` has a getter for every setting, such as
+  `get_max_header_block`, which gives the value in effect. `max_header_list_size` is capped
+  at 16 MiB, the most that the parser behind it takes. `Debug` of `Authority`,
+  `OwnedAuthority`, `HostPort`, `Host` and `Origin` shows no host.
+- **straumr-http**: A `TlsPolicy` whose configured roots could not be loaded tries again with
+  the next connection. It kept the first error for good. **Breaking change**: the feature
+  `high-level-client` without `blocking` or `tokio` does not compile and says why. It gave a
+  crate without a client.
+- **straumr-diagnostics**: **Breaking changes**: `Event::HttpOriginEvicted` replaces
+  `HttpOriginsEvicted`, whose count was always one. `HttpRetirement` tells `IdleLimit`,
+  `EvictedForHost`, `EvictedForClient` and `PumpEnded` from `PoolDropped`.
+- **straumr-server**: **Breaking changes**: `Router` follows the rules of `App`. A second route
+  of the same method and shape is an error, where it replaced the first, and `*rest` at the
+  end of a pattern captures the remaining path, where an asterisk stood for itself.
+- **straumr-ws**: **Breaking change**: `WsUrl::parse` refuses a host that is a single dot or
+  ends in two, with or without the `dial` feature. No connector could reach one.
+- **straumr-proxy**: **Breaking changes**: a script that exceeds a limit of the engine while it
+  is loaded, as one with an endless loop does, is `ScriptFailure::ExecutionLimit`, and is
+  remembered like other faults of a script. `SettingsProgramFailure::ReadOutput` and `Wait`
+  and `MacOsSettingsFailure::WorkerStart` hold the system's error, which is their source.
+  `MacOsSettingsFailure` is no longer `Clone`, `Copy` or comparable.
 
 ## 0.0.1 - 2026-12-23
 

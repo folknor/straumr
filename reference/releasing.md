@@ -59,7 +59,8 @@ out of the packages. A normal or build dependency cannot use this exception.
    without compiling those targets.
 
    The check prints the directory of verified archives under
-   `target/release-check/package-*`. It allows local edits for a rehearsal.
+   `target/release-check/package-*`. Read `warnings.txt` beside the archives when the
+   check reports Cargo warnings. It allows local edits for a rehearsal.
    A dirty-tree notice means to repeat the check after step 2. A pass says
    nothing about name availability or registry acceptance.
 4. Push, start the three workflows on that commit, and wait until all have passed:

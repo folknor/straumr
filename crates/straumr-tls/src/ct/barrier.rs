@@ -9,13 +9,21 @@
 //! costs a memory round-trip (on the safegcd divstep chain that nearly
 //! doubles the inversion time). Every mask built from a secret bit goes
 //! through [`mask_from_bit`] or [`opaque`], except in the `const fn`s of
-//! `bignum::montgomery`, which cannot call them and use `black_box` on every
-//! target. A `brokkr.toml` text rule keeps the `asm!` barrier from being
-//! re-spelled outside this module.
+//! `bignum::montgomery`, which use `const_mask_from_bit` on every
+//! target. A `brokkr.toml` text rule keeps the `asm!` barrier and the
+//! `black_box` mask from being re-spelled outside this module.
 //!
 //! The `unsafe` opt-in is scoped to this module, per the crate's
 //! `unsafe_code = "deny"` policy.
 #![allow(unsafe_code)]
+
+/// Montgomery arithmetic also constructs curve constants at compile time.
+/// Inline assembly cannot run during const evaluation, so this path uses
+/// the best-effort barrier even when invoked at runtime.
+#[inline]
+pub(crate) const fn const_mask_from_bit(bit: u64) -> u64 {
+    core::hint::black_box(bit.wrapping_neg())
+}
 
 /// Returns `x` as a value the optimizer knows nothing about.
 #[inline(always)]

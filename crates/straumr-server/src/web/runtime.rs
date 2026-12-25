@@ -345,6 +345,26 @@ struct Handshake {
     http2: bool,
 }
 impl Handshake {
+    #[cfg(feature = "tls")]
+    async fn open_tls(
+        self,
+        socket: TcpStream,
+        acceptor: crate::tls::Acceptor,
+    ) -> Result<Ready<crate::tls::AsyncStream>, Failed> {
+        let http2 = self.http2;
+        let opening = async {
+            let opened = acceptor.accept_any(socket, http2).await;
+            opened.map_err(Failed::wire)
+        };
+        let (mut stream, info) = self.within(opening).await?;
+        // A client that has left is to be heard of at once.
+        stream.end_before_answer();
+        Ok(Ready {
+            stream,
+            tls: Some(info),
+        })
+    }
+
     /// The opening says whose failure its own is. An error of its that looks
     /// like the end of this budget may be that of another.
     async fn within<T>(
@@ -1141,23 +1161,7 @@ impl Server {
         self.run(
             listeners.into(),
             shutdown,
-            move |s, handshake: Handshake| {
-                let acceptor = acceptor.clone();
-                async move {
-                    let http2 = handshake.http2;
-                    let opening = async {
-                        let opened = acceptor.accept_any(s, http2).await;
-                        opened.map_err(Failed::wire)
-                    };
-                    let (mut stream, info) = handshake.within(opening).await?;
-                    // A client that has left is to be heard of at once.
-                    stream.end_before_answer();
-                    Ok(Ready {
-                        stream,
-                        tls: Some(info),
-                    })
-                }
-            },
+            move |s, handshake: Handshake| handshake.open_tls(s, acceptor.clone()),
             upgrade,
         )
         .await
@@ -1472,15 +1476,8 @@ pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
 }
 
 /// A Unix socket removed at shutdown.
-/// Use an operator-controlled path. Its parent must be owned by the server
-/// user or root and writable only by its owner. It need not be readable.
-/// Servers that start and stop at the same moment take turns with a lock
-/// file beside the socket, `.NAME.straumr-lock`, which is there only
-/// meanwhile. One that gets no lock within a second goes on without.
-/// Binding replaces a stale socket file left by a crash. A live listener
-/// gives `AddrInUse`, any other file `AlreadyExists`, and a socket this
-/// user may not connect to `PermissionDenied`. Shutdown leaves a
-/// replacement alone.
+/// See [`blocking::Server::bind_unix`](super::blocking::Server::bind_unix) for directory
+/// permissions, locking, stale socket replacement and binding errors.
 #[cfg(unix)]
 pub struct Local {
     listener: tokio::net::UnixListener,

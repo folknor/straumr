@@ -48,8 +48,8 @@ pub struct ServerHandshake {
     target: Range<usize>,
     host: Authority<Range<usize>>,
     origin: Option<Range<usize>>,
-    protocols: [Range<u16>; Self::MAX_PROTOCOLS],
-    protocol_count: usize,
+    /// The offered names, each with a comma after it, which no token holds.
+    protocols: Range<usize>,
 }
 
 /// Shows how long the target is and how many subprotocols were offered. Either
@@ -60,7 +60,7 @@ impl fmt::Debug for ServerHandshake {
             .field("target_bytes", &self.target().len())
             .field("host_bytes", &self.host().len())
             .field("origin_bytes", &self.origin().map(str::len))
-            .field("protocols", &self.protocol_count)
+            .field("protocols", &self.protocols().count())
             .finish_non_exhaustive()
     }
 }
@@ -85,7 +85,7 @@ impl ServerHandshake {
     /// ```
     /// assert_eq!(straumr_ws::ServerHandshake::MAX_PROTOCOLS, 64);
     /// ```
-    pub const MAX_PROTOCOLS: usize = 64;
+    pub const MAX_PROTOCOLS: usize = crate::tuning::MAX_PROTOCOLS;
 
     /// Validates a client's opening request (RFC 6455 section 4.2.1) from
     /// its method, request target, and header fields, as an HTTP layer
@@ -267,13 +267,11 @@ impl ServerHandshake {
             + host.len()
             + origin.len()
             + protocols.iter().map(|p| p.len()).sum::<usize>();
-        // Keep offsets compact even when an external HTTP layer supplied the fields.
-        const { assert!(head::MAX_HEAD <= u16::MAX as usize) };
         if len > Self::MAX_HEAD {
             return Err(RequestRefusal::HeadTooLarge);
         }
-        // budget: max_head: one allocation for all the retained text.
-        let mut buf = String::with_capacity(len);
+        // budget: max_head: one allocation for all the retained text and a comma per protocol.
+        let mut buf = String::with_capacity(len + protocol_count);
         let mut push = |bytes: &[u8]| -> Result<Range<usize>, RequestRefusal> {
             let start = buf.len();
             let text = core::str::from_utf8(bytes).map_err(|_| RequestRefusal::MalformedHead)?;
@@ -283,11 +281,10 @@ impl ServerHandshake {
         let target = push(target.as_bytes())?;
         let host = Authority::new(push(host)?, parsed);
         let origin = (origins == 1).then(|| push(origin)).transpose()?;
-        let mut ranges = [const { 0..0 }; Self::MAX_PROTOCOLS];
-        for (range, token) in ranges.iter_mut().zip(protocols) {
-            let span = push(token)?;
-            let offset = |n| u16::try_from(n).map_err(|_| RequestRefusal::HeadTooLarge);
-            *range = offset(span.start)?..offset(span.end)?;
+        let mut offered = push(b"")?;
+        for token in protocols {
+            offered.end = push(token)?.end;
+            offered.end = push(b",")?.end;
         }
         Ok(Self {
             accept: accept_key(key),
@@ -295,8 +292,7 @@ impl ServerHandshake {
             target,
             host,
             origin,
-            protocols: ranges,
-            protocol_count,
+            protocols: offered,
         })
     }
 
@@ -392,9 +388,7 @@ impl ServerHandshake {
     ///
     /// See [`ServerHandshake`].
     pub fn protocols(&self) -> impl Iterator<Item = &str> {
-        self.protocols[..self.protocol_count]
-            .iter()
-            .map(|span| &self.buf[usize::from(span.start)..usize::from(span.end)])
+        self.buf[self.protocols.clone()].split_terminator(',')
     }
 
     /// The first protocol of the server's `preference` list that the client

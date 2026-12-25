@@ -136,7 +136,7 @@ pub enum Error {
         discovery: PacDiscovery,
         cause: PacFailureCause,
     },
-    /// The settings name a PAC script and this build cannot run one.
+    /// This build cannot evaluate the requested PAC script.
     MissingEngine,
 }
 impl Error {
@@ -465,10 +465,11 @@ reasons! {
         LoadTimeout => "the script takes too long to load",
         WorkerCapacity => "script worker capacity exhausted",
         WorkerStart => "the thread for the script could not be started",
-        /// The script went over a limit of the engine or its functions while it
+        /// The script went over a host function limit while it
         /// was loaded, or this host could not do what a function was asked for,
         /// such as looking up a name in time. Whether it works is not known.
         Limit => "a limit was reached while the script was loaded",
+        ExecutionLimit => "the script exceeded an engine execution limit while loading",
         Engine => "the script engine failed",
         DoesNotLoad => "the script does not load",
         Threw => "the script failed",
@@ -618,8 +619,9 @@ pub enum SettingsProgramFailure {
     /// Too many other programs are not over yet, or their output is not. This
     /// one was not started.
     ReaderCapacity,
-    ReadOutput,
-    Wait,
+    /// None if the output thread disappeared before reporting a result.
+    ReadOutput(Option<io::Error>),
+    Wait(io::Error),
     Deadline,
     OutputLimit,
     InvalidUtf8,
@@ -638,8 +640,11 @@ impl fmt::Debug for SettingsProgramFailure {
             Self::Stopped => "Stopped",
             Self::MissingOutput => "MissingOutput",
             Self::ReaderCapacity => "ReaderCapacity",
-            Self::ReadOutput => "ReadOutput",
-            Self::Wait => "Wait",
+            Self::ReadOutput(Some(e)) => {
+                return f.debug_tuple("ReadOutput").field(&SafeDebug(e)).finish();
+            }
+            Self::ReadOutput(None) => "ReadOutput(None)",
+            Self::Wait(e) => return f.debug_tuple("Wait").field(&SafeDebug(e)).finish(),
             Self::Deadline => "Deadline",
             Self::OutputLimit => "OutputLimit",
             Self::InvalidUtf8 => "InvalidUtf8",
@@ -655,8 +660,8 @@ impl fmt::Display for SettingsProgramFailure {
             Self::Stopped => "running it was broken off",
             Self::ReaderCapacity => "too many other programs or their output are not over",
             Self::MissingOutput => "missing standard output pipe",
-            Self::ReadOutput => "could not read output",
-            Self::Wait => "could not wait for exit",
+            Self::ReadOutput(_) => "could not read output",
+            Self::Wait(_) => "could not wait for exit",
             Self::Deadline => "did not finish within the deadline",
             Self::OutputLimit => "output limit exceeded",
             Self::InvalidUtf8 => "output is not UTF-8",
@@ -667,7 +672,6 @@ impl fmt::Display for SettingsProgramFailure {
 }
 
 /// Why System Configuration of macOS gave no proxy settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MacOsSettingsFailure {
     /// They could not be asked for, with the status of `SCError`.
@@ -677,11 +681,25 @@ pub enum MacOsSettingsFailure {
     /// The time for the lookup was over.
     Deadline,
     /// There was no thread to read them on.
-    WorkerStart,
+    WorkerStart(io::Error),
     /// The thread that read them is gone.
     Stopped,
     /// Too many other reads have not come back yet. This one was not begun.
     ReaderCapacity,
+}
+impl fmt::Debug for MacOsSettingsFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Store(code) => return f.debug_tuple("Store").field(code).finish(),
+            Self::WorkerStart(e) => {
+                return f.debug_tuple("WorkerStart").field(&SafeDebug(e)).finish();
+            }
+            Self::Unreadable => "Unreadable",
+            Self::Deadline => "Deadline",
+            Self::Stopped => "Stopped",
+            Self::ReaderCapacity => "ReaderCapacity",
+        })
+    }
 }
 impl fmt::Display for MacOsSettingsFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -691,7 +709,7 @@ impl fmt::Display for MacOsSettingsFailure {
             }
             Self::Unreadable => "cannot be read",
             Self::Deadline => "were not read within the deadline",
-            Self::WorkerStart => "there was no thread to read them",
+            Self::WorkerStart(_) => "there was no thread to read them",
             Self::Stopped => "reading them was broken off",
             Self::ReaderCapacity => "too many other reads have not come back",
         })
@@ -896,7 +914,7 @@ impl fmt::Display for Error {
             }),
             Self::Script(what) => write!(f, "proxy auto-configuration failed: {what}"),
             Self::MissingEngine => {
-                f.write_str("the settings name a PAC script and the pac feature is off")
+                f.write_str("this build cannot run PAC scripts because the pac feature is off")
             }
         }
     }
@@ -913,9 +931,13 @@ impl std::error::Error for Error {
             Self::PacLookup { cause, .. } => Some(cause),
             Self::SettingsProgram {
                 cause:
-                    SettingsProgramFailure::Spawn(error) | SettingsProgramFailure::WorkerStart(error),
+                    SettingsProgramFailure::Spawn(error)
+                    | SettingsProgramFailure::WorkerStart(error)
+                    | SettingsProgramFailure::ReadOutput(Some(error))
+                    | SettingsProgramFailure::Wait(error),
                 ..
             }
+            | Self::MacOsSettings(MacOsSettingsFailure::WorkerStart(error))
             | Self::KdeSettings(
                 SettingsFileFailure::Read(error) | SettingsFileFailure::WorkerStart(error),
             ) => Some(error),

@@ -150,6 +150,23 @@ pub struct Sha1 {
     state: MdBuffer<64, Sha1Compression>,
 }
 
+impl super::sealed::FastPaths<[u8; 20]> for Sha1 {
+    #[inline]
+    fn hmac_iterate(
+        inner: &Self,
+        outer: &Self,
+        u: &mut [u8; 20],
+        acc: &mut [u8; 20],
+        rounds: u32,
+    ) -> bool {
+        inner.state.hmac_iterate(&outer.state, u, acc, rounds)
+    }
+    #[inline]
+    fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<[u8; 20]> {
+        inner.state.hmac_short(&outer.state, parts)
+    }
+}
+
 impl Digest for Sha1 {
     type Output = [u8; 20];
     type Block = [u8; 64];
@@ -175,27 +192,8 @@ impl Digest for Sha1 {
         self.state.update(data);
     }
     #[inline]
-    fn hmac_iterate(
-        inner: &Self,
-        outer: &Self,
-        u: &mut [u8; 20],
-        acc: &mut [u8; 20],
-        rounds: u32,
-    ) -> bool {
-        inner.state.hmac_iterate(&outer.state, u, acc, rounds)
-    }
-    #[inline]
-    fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<[u8; 20]> {
-        inner.state.hmac_short(&outer.state, parts)
-    }
-
-    #[inline]
     fn finalize(self) -> [u8; 20] {
         self.state.finalize()
-    }
-    #[inline]
-    fn zeroize(&mut self) {
-        self.state.zeroize();
     }
 }
 

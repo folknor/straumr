@@ -145,7 +145,7 @@ client has settings for some of them in `ClientLimits`, and uses the same
 defaults for the others.
 
 - **Header size:** a decoded header list may take 16 KiB on the server
-  (`max_header_list_size`) and 64 KiB on the client
+  (`max_header_list_size`, at most 16 MiB) and 64 KiB on the client
   (`ClientLimits::h2_response_header_list_size`), counting 32 bytes for each
   field beside its name and value. A request whose headers are over that is
   answered with `431`, and one whose response headers are over it fails on the
@@ -243,7 +243,8 @@ finds no free worker gets a `503`.
   shares, HTTP/1.1, HPACK, HTTP/2, proxy replies/URLs/bypass, and the gzip
   encoder of replies, whose output `zlib-rs` has to decode) and
   `devtools/fuzz-ws` (WebSocket framing, handshakes, drivers, and differential
-  fuzzing against `tungstenite`). They are run manually on demand.
+  fuzzing against `tungstenite`). They are run manually on demand. The tests
+  replay the seed of each target and the inputs saved under `regressions/`.
 - **CPU dispatch and constant-time checks:** `straumr-tls` tests each primitive
   across all CPU capability levels the host can emulate, checks that release
   builds stay within the baseline x86-64 target, and includes an ignored

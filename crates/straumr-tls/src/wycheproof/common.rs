@@ -305,10 +305,6 @@ where
         "{}: every case was skipped; the harness exercised nothing",
         file.name
     );
-    println!(
-        "{}: {} valid, {} invalid, {} acceptable",
-        file.name, tally.valid, tally.invalid, tally.acceptable
-    );
     tally
 }
 

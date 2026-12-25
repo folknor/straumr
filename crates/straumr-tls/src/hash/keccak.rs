@@ -148,6 +148,13 @@ pub(super) struct Keccak {
     squeeze_offset: usize,
 }
 
+impl Drop for Keccak {
+    fn drop(&mut self) {
+        crate::Zeroize::zeroize(&mut self.state[..]);
+        crate::Zeroize::zeroize(&mut self.buf[..]);
+    }
+}
+
 impl Keccak {
     pub(super) fn new(rate: usize) -> Self {
         Keccak {
@@ -211,14 +218,6 @@ impl Keccak {
         self.squeeze_offset = 0;
     }
 
-    /// Best-effort wipe of the sponge state and absorb buffer.
-    pub(super) fn zeroize(&mut self) {
-        crate::zeroize::Zeroize::zeroize(&mut self.state[..]);
-        crate::zeroize::Zeroize::zeroize(&mut self.buf[..]);
-        self.buf_len = 0;
-        self.squeeze_offset = 0;
-    }
-
     /// Squeezes `out.len()` bytes, continuing the stream across calls.
     pub(super) fn squeeze(&mut self, out: &mut [u8]) {
         let mut p = self.squeeze_offset;
@@ -278,12 +277,6 @@ impl KeccakReader {
 impl XofReader for KeccakReader {
     fn read(&mut self, out: &mut [u8]) {
         self.keccak.squeeze(out);
-    }
-}
-
-impl Drop for KeccakReader {
-    fn drop(&mut self) {
-        self.keccak.zeroize();
     }
 }
 

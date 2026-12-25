@@ -360,6 +360,7 @@ fn url(data: &[u8]) {
     };
     let again = format!("{scheme}://{}{}", u.authority(), u.target());
     assert_eq!(WsUrl::parse(&again), Ok(u.clone()), "{again}");
+    drivers::route(&again);
     let mut request = Vec::new();
     ClientHandshake::with_nonce([0; 16])
         .write_request(u.authority(), u.target(), &mut request)
@@ -407,8 +408,8 @@ fn differential(data: &[u8]) {
     let (mut ours, _) = run(&mut conn, &[data], true);
     ours.retain(|s| !matches!(s, Seen::Close(_) | Seen::Error(_)));
     let config = WebSocketConfig::default()
-        .max_frame_size(Some(16 << 20))
-        .max_message_size(Some(64 << 20));
+        .max_frame_size(Some(usize::try_from(limits.max_frame()).unwrap()))
+        .max_message_size(Some(usize::try_from(limits.max_message()).unwrap()));
     let mut ws = WebSocket::from_raw_socket(Memory(data), Role::Server, Some(config));
     let mut theirs = Vec::new();
     loop {
@@ -532,4 +533,9 @@ const TARGETS: &[Target] = &[
 
 fn main() -> io::Result<()> {
     straumr_fuzz_engine::main(TARGETS, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+#[test]
+fn seeds_and_regressions() -> io::Result<()> {
+    straumr_fuzz_engine::smoke(TARGETS, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
 }

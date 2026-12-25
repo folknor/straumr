@@ -121,7 +121,7 @@ pub enum SshConfigFile {
     /// The user's and the system's. These can redirect the connection, change
     /// the name a host key is looked up by, and run commands, so they are
     /// trusted like this program. `ssh` inherits the environment.
-    /// Requires OpenSSH 8.7 for the options that keep stdin and the process attached.
+    /// See [`SshConfig`] for the required OpenSSH version.
     User,
     /// This one, under the same terms as [`SshConfigFile::User`].
     File(PathBuf),
@@ -133,7 +133,10 @@ pub enum SshConfigFile {
 /// was not given here makes the connection fail.
 ///
 /// Needs OpenSSH 8.5 or later, and 8.7 with an [`SshConfigFile`] other than
-/// [`SshConfigFile::Isolated`].
+/// [`SshConfigFile::Isolated`]. Older clients reject `PermitRemoteOpen`
+/// before they can prompt on a terminal. Reading configuration files
+/// also requires `StdinNull`. Login failure classification needs the process ID
+/// in diagnostic messages, available since 8.7 even in isolated mode.
 #[derive(Clone)]
 pub struct SshConfig {
     host: String,
@@ -429,7 +432,7 @@ impl SshConfig {
         set("LogLevel", "ERROR");
         set("RequestTTY", "no");
         set("ClearAllForwardings", "yes");
-        // This OpenSSH 8.5 option is inert with all forwards cleared. Older
+        // This minimum-version option is inert with all forwards cleared. Older
         // clients fail in their option parser before they can prompt on a tty.
         set("PermitRemoteOpen", "none");
         set("ForwardAgent", "no");
@@ -1159,6 +1162,6 @@ mod tests {
             .into_command();
         assert!(command.get_args().any(|arg| arg == "ConnectTimeout=2"));
         assert!(SessionTimeout::new(Duration::ZERO).is_err());
-        assert!(SessionTimeout::new(crate::types::MAX_TIMEOUT + timeout).is_err());
+        assert!(SessionTimeout::new(crate::limits::MAX_TIMEOUT + timeout).is_err());
     }
 }

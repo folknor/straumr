@@ -32,9 +32,17 @@ pub(crate) use parse::{
 pub(super) const MAX_CERT_EXTENSIONS: usize = super::limits::VERIFY_LIMITS.certificate_extensions;
 
 /// A parsed/owned X.509 certificate, stored as its DER encoding.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Certificate {
     der: Vec<u8>,
+}
+
+impl core::fmt::Debug for Certificate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Certificate")
+            .field("der_len", &self.der.len())
+            .finish()
+    }
 }
 
 /// CA authorization declared by a certificate's basicConstraints.

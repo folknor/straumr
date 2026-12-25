@@ -1,7 +1,7 @@
 //! Connection-owned allocations. Mutable access stops at the slice so
 //! no caller can accidentally reallocate a buffer with live bytes.
 
-use crate::WsError;
+use crate::{WsError, tuning::AHEAD_FACTOR};
 use core::{
     hint::black_box,
     ops::{Deref, DerefMut},
@@ -178,11 +178,6 @@ pub(super) struct Claim {
     pub(super) last: bool,
     pub(super) floor: usize,
 }
-
-/// How far ahead of the bytes that arrived a claim may reserve: eight
-/// times them (or the input buffer, when more). A 1 MiB frame then regrows
-/// once, from 64 KiB, instead of doubling up from the first read.
-const AHEAD_FACTOR: usize = 8;
 
 /// A new, empty reassembly allocation for a buffer of `capacity` holding
 /// `len` bytes that needs `need` more. It doubles, and toward what the

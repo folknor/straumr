@@ -59,6 +59,19 @@ pub(crate) const HRR_RANDOM: Random = [
 /// A raw extension: its type and opaque body.
 pub(crate) type RawExtension = (ExtensionType, Vec<u8>);
 
+/// Total handshake length as soon as the four-byte header is available.
+/// The selector and both record layers must agree before buffering the body.
+pub(crate) fn handshake_len(bytes: &[u8]) -> Result<Option<usize>, Error> {
+    let [kind, a, b, c, ..] = bytes else {
+        return Ok(None);
+    };
+    let len = 4 + ((usize::from(*a) << 16) | (usize::from(*b) << 8) | usize::from(*c));
+    if *kind == hs_type::CLIENT_HELLO && len > crate::tls::limits::MAX_CLIENT_HELLO {
+        return Err(Error::Decode);
+    }
+    Ok(Some(len))
+}
+
 /// Reads one handshake message header, returning `(msg_type, body)`.
 pub(crate) fn read_handshake<'a>(cursor: &mut ReadCursor<'a>) -> Result<(u8, &'a [u8]), Error> {
     let msg_type = cursor.u8()?;

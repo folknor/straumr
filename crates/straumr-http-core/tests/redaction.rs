@@ -403,3 +403,27 @@ fn structure_names_and_lengths_are_shown() {
         "Ping { ack: true, payload: <8 bytes> }"
     );
 }
+
+#[test]
+fn authority_and_its_parts_hide_the_host() {
+    use straumr_http_core::grammar::{Authority, Origin, OwnedAuthority};
+
+    hidden("authority", |mark| {
+        let authority = Authority::parse(mark).unwrap();
+        let owned = OwnedAuthority::parse(mark.to_owned()).unwrap();
+        let endpoint = authority.endpoint();
+        let origin = Origin {
+            scheme: b"https",
+            host: endpoint.host,
+            port: endpoint.port,
+        };
+        [
+            both(&authority),
+            both(&owned),
+            both(&endpoint),
+            both(&endpoint.host),
+            both(&origin),
+        ]
+        .concat()
+    });
+}

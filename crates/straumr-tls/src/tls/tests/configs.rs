@@ -793,8 +793,18 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
         assert_eq!(refusal.offer(), config.offer());
         assert_eq!(refusal.after_retry(), None);
         let said = format!("{error}");
+        assert!(said.contains("handshake_failure (40)"), "{said}");
+        for version in &config.offer().versions {
+            assert!(said.contains(&format!("{version}")), "{said}");
+        }
         for group in &config.offer().groups {
             assert!(said.contains(group.name()), "{said}");
+        }
+        for suite in &config.offer().cipher_suites {
+            assert!(said.contains(suite.name()), "{said}");
+        }
+        for scheme in &config.offer().signature_schemes {
+            assert!(said.contains(&format!("{scheme}")), "{said}");
         }
     }
     // A TLS 1.3 server and a client without that version differ in the version.

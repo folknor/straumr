@@ -138,29 +138,6 @@ points others to the same detour. RSA and ECDSA are deterministic here (with the
 `sign_with(rng)`. Enforce: the signature. Otherwise this scope is clean: the clock is always passed in, and nothing reads the
 environment, the working directory or a file.
 
-## CRY-009 - `Digest::zeroize` does nothing by default, and hashers have no `Drop`
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`Digest` is public, and its `zeroize` is a method with an empty body. `Hmac`,
-`HmacKey` and `HmacDrbg` are generic over it and declare `ZeroizeOnDrop`. For a
-digest from another crate that did not override the method, `Hmac<D>` still claims
-to wipe and does not. A forgotten override is silent.
-
-The crate's own hashers do not wipe when dropped before `finalize`. `Sha3_*`,
-`Shake128`, `Shake256` and everything on `MdBuffer` have no `Drop`, only
-`KeccakReader` and `KeccakXn` do. `finalize_xof(self)` moves a sponge that has
-absorbed a secret into the reader and leaves the old copy, and ML-DSA and ML-KEM
-absorb secret seeds that way (`mldsa/sample.rs`, `mldsa/mod.rs` `shake`,
-`mlkem/kem.rs`).
-
-Move: make `zeroize` a required method, or give the state types (`MdBuffer`,
-`Keccak`) a `Drop` and remove the method from the trait. The second makes
-`Drop for Hmac` and the call in `finalize` unnecessary too. Then `xof.zeroize()` in
-`mlkem/indcpa.rs`, already redundant beside `Drop for KeccakXn`, also goes.
-
-Enforceable: by the type in both variants.
-
 ## CRY-015 - No operator can find out which kernel runs
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -229,19 +206,6 @@ this touches three callers.
 
 Enforceable: by there being no second form.
 
-## CRY-024 - Fast paths of this crate are methods of a public trait
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-
-`Digest` is public and has `hmac_iterate`, `hmac_short` and `zeroize`, two of them
-`#[doc(hidden)]` and "not part of the stable API". An implementation outside the
-crate can override them, and then decides what `Hmac` returns. `DefaultIsZeroes`
-has `zeroize_slice_impl` and `Zeroize` has `zeroize_slice` on the same terms. Move: a
-sealed supertrait inside the crate, or seal `Digest`, which nobody else has a reason
-to implement (a guess about users, not known).
-
-Enforceable: by the type.
-
 ## CRY-025 - The wide x86 kernels for ECB and CBC serve one private key file
 
 *From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
@@ -301,30 +265,6 @@ established. Under the licence of OpenSSL that would need a notice.
 Move: compare the two files with both projects, at the revision of purecrypto that `NOTICE` names, and credit or rule out
 each.
 
-## CRY-032 - The barrier rule does not see `black_box` used as a barrier
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-*The barrier rule does not see `black_box` masks.*
-
-`ct-barrier-owner` in `brokkr.toml` matches only the assembly template.
-`bignum/montgomery.rs` builds masks with `black_box` in `select` and
-`mont_final_sub`, on every target, because they are `const fn`. `ct/barrier.rs`
-admits that. At run time on RSA primes those masks have the weaker, best-effort
-form, on x86-64 too. `core::intrinsics::const_eval_select` is not stable, but the
-functions could be split into a `const` one for the curve constants and a run-time
-one with the barrier.
-
-Enforceable: extend the rule to `black_box\(.*wrapping_neg`.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-The masks differ for a stated reason: `bignum/montgomery.rs` uses `black_box`
-because the assembly barrier cannot run in a `const fn`. So `ct::barrier` is not
-quite the one barrier that the lint `ct-barrier-owner` describes. The rule looks
-only for the assembly string and does not see `black_box` used as a barrier in
-`bignum/montgomery.rs` and `bignum/ifma.rs`. Extend it, with those two named as
-exceptions.
-
 ## CRY-033 - What a signature algorithm is, is spread over about ten matches
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -365,22 +305,6 @@ Enforceable: yes, by type. With the fields in the row, a missing fact does not
 compile. As a first step, remove the `_` arms on `AlgorithmId`;
 `clippy::wildcard_enum_match_arm` on this module would hold that.
 
-## CRY-034 - `rsa_fits` restates the size rules of the encoder
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`rsa_fits` has `+ 11` for PKCS#1, `hash + 2` for PSS, and 32, 48 and 64 for the
-digests and both SHAKEs. `rsa/emsa.rs` has the same rules in `encode_pkcs1v15`
-(`t_len + 11`) and `emsa_pss_encode` (`h_len + s_len + 2`), with the lengths in
-`PssHasher::H_LEN` and `PssShake::OUTPUT_LEN`. If they part, a key is offered for
-a signature it cannot make, or refused for one it can.
-
-`rsa_contract_signature_capacity` checks the policy against literal minimums, not
-against the encoder. Put `fits(mod_bits)` on `PssSpec` and beside
-`encode_pkcs1v15`, use it in the encoder, and have `rsa_fits` call it. Enforceable
-by having only one function, or by a test that signs at the minimum size and one
-bit below.
-
 ## CRY-035 - Matching a `HashId` to its digest type is written out per operation
 
 *From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
@@ -393,21 +317,6 @@ does it on the scheme. `ec/curves.rs` already solves the same problem for curves
 with `with_curve!`. A `with_digest!` beside `HashId` would leave one. A text rule
 on `HashId::Sha256 =>` outside its owner could hold it, with exceptions for the
 matches that yield data.
-
-## CRY-038 - The largest RSA modulus has four answers
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-- `RsaPolicy::max_bits` is 16384, for parsing and for `Ps256Signer`.
-- `SignaturePolicy::MAX_RSA_BITS` is 8192, for peers and key generation.
-- The IFMA kernels stop at 6654 bits (`MAX_V` in `bignum/ifma.rs`).
-- Paired CRT halves stop at RSA-6144 (`MAX_PAIR_V`).
-
-The first two are explained where they stand. The last two mean that a permitted
-RSA-8192 key falls back to the portable ladder on a CPU that has IFMA:
-`IfmaModulus::new` returns `None` and nothing says so. The sources state it, and
-`CPU.md` does not. A `const` assertion relating `MAX_V` to `MAX_RSA_BITS`, or a
-sentence in `CPU.md`, would make the choice visible.
 
 ## CRY-046 - Nothing says what the tunables of the public-key code are
 
@@ -468,15 +377,6 @@ Add `Event::TlsRsaCrtFault` at `Level::Warn` or `Error`, and consider whether a 
 that has done this once should go on using the CRT. Enforceable by a test:
 `corrupted_crt_half_falls_back_to_correct_signature` already builds the case and
 could require the event.
-
-## CRY-051 - Two test prints go past the owner of their channel
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`wycheproof/common.rs` prints its tally with `println!`, and `mldsa/tests.rs`
-prints the OpenSSL version with `eprintln!`, beside `cpu::report_kernel`, the owner
-for kernel lines. This is test output and only matters if the logs are read by a
-tool.
 
 ## CRY-053 - The unchecked constructors panic on an even modulus
 
@@ -693,18 +593,6 @@ safe. This boundary is the reason for the second range check (CRY-044), and for 
 `[u8; 66]`-backed or `Uint<9>` scalar with a private constructor would carry the
 validation in the type. A larger change; I note it because three findings come from
 it.
-
-## CRY-076 - The OpenSSL version is checked in two ways
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`docs/test-environment.md` requires 3.6. `mldsa/tests.rs::openssl` parses
-`openssl version` itself and requires 3.5. `mlkem/tests.rs` checks nothing and would
-fail inside `pkeyutl`. The minimum belongs into
-`straumr_test_support::require_peer("openssl")`, once.
-
-No production code in scope reads files, the environment, the clock or the core
-count. The CPU goes through `crate::cpu` tokens throughout.
 
 ## CRY-079 - The big tables are checked; how to make them differs
 

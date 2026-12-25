@@ -1,7 +1,7 @@
 //! Registration and request admission share the shutdown lock. No application
 //! code executes under it, including on failed spawn and worker unwind.
 
-use super::endpoint::{Endpoint, Security, Source};
+use super::endpoint::{Bell, Endpoint, Security, Source};
 use super::*;
 use crate::{
     ListenerError, ListenerEvent, Peer,
@@ -108,11 +108,6 @@ impl Entry {
     }
 }
 
-#[cfg(unix)]
-type AcceptWake = std::os::unix::net::UnixDatagram;
-#[cfg(windows)]
-type AcceptWake = TcpStream;
-
 #[derive(Default)]
 struct Shared {
     state: Mutex<Registry>,
@@ -120,7 +115,7 @@ struct Shared {
     changed: Condvar,
     rejected: AtomicU64,
     dropped: Arc<AtomicU64>,
-    accept_wake: Mutex<Option<AcceptWake>>,
+    accept_wake: Mutex<Option<Arc<Bell>>>,
     /// Told of every stop, outside the registry lock.
     #[cfg(feature = "web")]
     on_stop: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -167,14 +162,7 @@ impl ShutdownHandle {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
         {
-            // A full queue already has a readable wakeup.
-            #[cfg(unix)]
-            super::endpoint::send_wakeup(|| socket.send(&[0]));
-            #[cfg(windows)]
-            {
-                let mut writer = socket;
-                super::endpoint::send_wakeup(|| io::Write::write(&mut writer, &[0]));
-            }
+            socket.ring();
         }
     }
 
@@ -929,17 +917,12 @@ impl Listen {
         let mut id = 0u64;
         let mut retries = vec![crate::admission::AcceptBackoff::default(); self.sources.len()];
         let (wake, mut fds) = {
-            #[cfg(unix)]
-            let (wake, notify) = AcceptWake::pair()?;
-            #[cfg(windows)]
-            let (wake, notify) = crate::blocking::endpoint::wake_pair()?;
-            wake.set_nonblocking(true)?;
-            notify.set_nonblocking(true)?;
+            let wake = Arc::new(Bell::new()?);
             *stop
                 .0
                 .accept_wake
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(notify);
+                .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&wake));
             (wake, Vec::with_capacity(self.sources.len() + 1))
         };
         while !stop.lock().stopped() {
@@ -1021,7 +1004,7 @@ impl Listen {
                     .map(|(bound, _)| bound);
                 fds.clear();
                 use rustix::event::{PollFd, PollFlags, poll};
-                fds.push(PollFd::new(&wake, PollFlags::IN));
+                fds.push(PollFd::new(&wake.0, PollFlags::IN));
                 fds.extend(ready_sources.map(Source::poll_fd));
                 let limit = timeout.map(super::endpoint::timespec);
                 match poll(&mut fds, limit.as_ref()) {
@@ -1039,17 +1022,7 @@ impl Listen {
                         continue;
                     }
                 }
-                let mut events = [0; 64];
-                // Consume a bounded batch so churn cannot delay accepting.
-                for _ in 0..64 {
-                    #[cfg(unix)]
-                    let event = wake.recv(&mut events);
-                    #[cfg(windows)]
-                    let event = io::Read::read(&mut &wake, &mut events);
-                    if !matches!(event, Ok(n) if n > 0) {
-                        break;
-                    }
-                }
+                wake.drain();
             }
         }
         Ok(())

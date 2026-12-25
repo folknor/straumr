@@ -12,7 +12,6 @@ pub(crate) struct ParsedCert<'a> {
 }
 
 /// The key moves to the handshake independently of the authenticated fields.
-#[derive(Debug)]
 pub(crate) struct CertFields<'a> {
     pub der: &'a [u8],
     pub tbs: &'a [u8],
@@ -32,6 +31,12 @@ pub(crate) struct CertFields<'a> {
     pub san: SubjectAltNames<'a>,
     pub critical: Vec<Vec<u64>>,
     pub ocsp_nocheck: bool,
+}
+
+impl core::fmt::Debug for CertFields<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CertFields").finish_non_exhaustive()
+    }
 }
 
 /// What a certificate says whatever algorithms it uses. [`Frame::read`] is the one
@@ -157,7 +162,7 @@ pub(crate) struct Policies {
     pub limits: PolicyLimits,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct SubjectAltNames<'a> {
     pub count: usize,
     pub forms: GeneralNameForms,
@@ -166,6 +171,12 @@ pub(crate) struct SubjectAltNames<'a> {
     pub emails: Vec<&'a str>,
     pub uris: Vec<&'a str>,
     pub directory: Vec<&'a [u8]>,
+}
+
+impl core::fmt::Debug for SubjectAltNames<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SubjectAltNames").finish_non_exhaustive()
+    }
 }
 
 impl<'a> SubjectAltNames<'a> {

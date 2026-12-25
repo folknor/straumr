@@ -5,7 +5,8 @@
 #![no_std]
 #![deny(unsafe_code)]
 extern crate alloc;
-#[cfg_attr(test, macro_use)]
+// Keep the built-in test attribute unambiguous for source scanners.
+#[cfg_attr(test, macro_use(vec, format, println))]
 extern crate std;
 // The benchmark instruments' way in (devtools/bench), compiled only when a
 // bench's rustflags pass the cfg: the CPU mask outside tests and the

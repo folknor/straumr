@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use crate::error::Op;
+use crate::limits::MOST_KEPT;
 use crate::model::{Attrs, Handle, Mode, OpenOptions};
 use crate::proto::{Status, StatusCode};
 use crate::session::{Answer, Ticket};
@@ -375,10 +376,6 @@ impl Entry {
         }
     }
 }
-
-/// How many ended changes, and how many atomic uploads, are kept for a caller
-/// that does not ask.
-const MOST_KEPT: usize = 1024;
 
 /// The changes of the running call and of dropped ones.
 #[derive(Debug, Default)]

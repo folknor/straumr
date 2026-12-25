@@ -318,7 +318,9 @@ impl FrameHeader {
     }
 
     /// Sets the RSV1-3 bits (the low three bits of `rsv`), for an extension
-    /// that defines them. A value above 7 is refused by
+    /// that defines them. The raw encoder can build extension test vectors.
+    /// The connection negotiates no extensions and rejects reserved bits.
+    /// A value above 7 is refused by
     /// [`encode`](Self::encode) with [`WsError::ReservedBits`].
     ///
     /// # Examples

@@ -1,6 +1,7 @@
 //! Shared record buffers, receive budgets and handshake framing.
 use crate::tls::{
     Error,
+    codec::handshake_len,
     limits::{
         MAX_EMPTY_RECORDS, MAX_HANDSHAKE_REASSEMBLY, MAX_PENDING_OUTPUT, MAX_PENDING_PLAINTEXT,
         MAX_QUIET_MESSAGES,
@@ -167,7 +168,20 @@ impl HandshakeReassembly {
         if self.0.len().saturating_add(bytes.len()) > MAX_HANDSHAKE_REASSEMBLY {
             return Err(Error::RecordOverflow);
         }
+        let start = self.0.len();
         self.0.extend_from_slice(bytes);
+        // A header may straddle records or follow another buffered message.
+        let mut rest = &self.0[..];
+        loop {
+            match handshake_len(rest) {
+                Ok(Some(len)) if len < rest.len() => rest = &rest[len..],
+                Ok(_) => break,
+                Err(error) => {
+                    self.0.truncate(start);
+                    return Err(error);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -175,10 +189,10 @@ impl HandshakeReassembly {
     /// buffered. A length-claim beyond the cap is still read here, but it
     /// never completes: [`push`](Self::push) refuses the bytes first.
     pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
-        let [_, a, b, c, ..] = self.0[..] else {
+        // push already validated every available header.
+        let Ok(Some(total)) = handshake_len(&self.0) else {
             return None;
         };
-        let total = 4 + ((usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c));
         if self.0.len() < total {
             return None;
         }

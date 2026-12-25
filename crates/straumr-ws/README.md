@@ -59,9 +59,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The dialer timeout covers only the opening handshake. After that, the blocking
 driver uses the stream's read and write timeouts, and `Keepalive` pings/idle
-checks run around each `read` call. So set both timeouts and loop on `read`, with
-an idle timeout longer than the ping interval plus the read timeout, the write
-timeout and a round trip. The Tokio driver runs its own timer.
+checks run around each `read` call. So set both timeouts and loop on `read`, following
+the [idle timeout rule](https://docs.rs/straumr-ws/latest/straumr_ws/struct.Keepalive.html#method.with_idle_timeout). The Tokio driver runs its own timer.
 
 ## A server
 

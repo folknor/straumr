@@ -1131,9 +1131,7 @@ fn split_server_flight(flight: &[u8], shts: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
                 prefix.extend_from_slice(&flight[off..off + rec.len]);
             }
             ContentType::ApplicationData => {
-                let mut header = [0u8; 5];
-                header.copy_from_slice(&flight[off..off + 5]);
-                let (ct, plain) = reader.decrypt(&header, rec.fragment).unwrap();
+                let (ct, plain) = reader.decrypt(&rec.header, rec.fragment).unwrap();
                 assert_eq!(ct, ContentType::Handshake);
                 messages.push(plain);
             }

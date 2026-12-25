@@ -11,6 +11,7 @@ pub use peer::{Peer, accept_until};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn find(tool: &str) -> Option<PathBuf> {
@@ -53,9 +54,62 @@ pub fn require_path(tool: &str) -> PathBuf {
     find(tool).unwrap_or_else(|| panic!("required host program {tool} is missing"))
 }
 
+/// The oldest OpenSSL that every test can use: docs/test-environment.md says why.
+const OPENSSL: (u32, u32) = (3, 6);
+
+/// The program, ready for arguments. An `openssl` that is too old, or another
+/// project's under that name, fails here, and not later with a message that
+/// reads like a fault of ours.
 #[track_caller]
 pub fn require_peer(tool: &str) -> Command {
-    Command::new(require_path(tool))
+    let path = require_path(tool);
+    if tool == "openssl" {
+        static REFUSED: OnceLock<Option<String>> = OnceLock::new();
+        if let Some(why) = REFUSED.get_or_init(|| refuse_openssl(&path)) {
+            panic!("{why}");
+        }
+    }
+    Command::new(path)
+}
+
+fn refuse_openssl(path: &Path) -> Option<String> {
+    let said = match Command::new(path).arg("version").output() {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        Err(error) => return Some(format!("{} does not run: {error}", path.display())),
+    };
+    let new_enough = openssl_version(&said).is_some_and(|version| version >= OPENSSL);
+    (!new_enough).then(|| {
+        let (major, minor) = OPENSSL;
+        let path = path.display();
+        format!("the tests need OpenSSL {major}.{minor} or later, and {path} is {said:?}")
+    })
+}
+
+/// Major and minor of what `openssl version` prints, if it is OpenSSL.
+fn openssl_version(said: &str) -> Option<(u32, u32)> {
+    let mut numbers = said
+        .strip_prefix("OpenSSL ")?
+        .split_whitespace()
+        .next()?
+        .split('.');
+    Some((numbers.next()?.parse().ok()?, numbers.next()?.parse().ok()?))
+}
+
+#[test]
+fn an_openssl_is_judged_by_its_version_line() {
+    for (said, version) in [
+        (
+            "OpenSSL 3.6.0 1 Oct 2025 (Library: OpenSSL 3.6.0 1 Oct 2025)",
+            Some((3, 6)),
+        ),
+        ("OpenSSL 3.10.1 1 Jan 2030", Some((3, 10))),
+        ("OpenSSL 1.1.1w  11 Sep 2023", Some((1, 1))),
+        ("LibreSSL 4.1.0", None),
+        ("", None),
+    ] {
+        assert_eq!(openssl_version(said), version, "{said}");
+    }
+    assert!((3, 5) < OPENSSL && (3, 10) > OPENSSL && (4, 0) > OPENSSL);
 }
 
 pub fn has_peer(tool: &str) -> bool {

@@ -192,6 +192,7 @@ message = "a build script's rustc-env recompiles the whole package graph when it
 name = "deps"
 command = "python3 -IB scripts/check_deps.py"
 expect = "deps ok"
+note = "warning:"
 match = "last-line"
 stage = "pre-test"
 
@@ -251,11 +252,11 @@ message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
 # fallback cannot diverge between backends again.
 [[textlint]]
 name = "ct-barrier-owner"
-pattern = '"/\* \{0\} \*/"'
+pattern = '"/\* \{0\} \*/"|\bblack_box\(.*\bwrapping_neg\b'
 require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/ct/barrier.rs"]
-message = "use crate::ct::barrier::{opaque, mask_from_bit}"
+message = "use crate::ct::barrier::{opaque, mask_from_bit}, or const_mask_from_bit in a const fn"
 
 # The TLS engines' bounds on what a peer may send live in one file, beside the
 # assertions that keep the overlapping ones consistent.
@@ -580,9 +581,16 @@ match = "last-line"
 stage = "pre-test"
 
 [[script_check]]
-name = "tls-features"
-command = "python3 -IB scripts/check_tls_features.py"
-expect = "tls features ok"
+name = "features"
+command = "python3 -IB scripts/check_features.py"
+expect = "features ok"
+match = "last-line"
+stage = "pre-test"
+
+[[script_check]]
+name = "ci-required-tests"
+command = "python3 -IB scripts/ci_required_tests.py --check-sources"
+expect = "ci test names ok"
 match = "last-line"
 stage = "pre-test"
 
@@ -590,6 +598,13 @@ stage = "pre-test"
 name = "tls-evidence"
 command = "python3 -IB scripts/check_tls_evidence.py"
 expect = "tls evidence ok"
+match = "last-line"
+stage = "pre-test"
+
+[[script_check]]
+name = "autobahn-harness"
+command = "python3 -IB crates/straumr-ws/autobahn/test_all.py"
+expect = "autobahn harness ok"
 match = "last-line"
 stage = "pre-test"
 
@@ -735,6 +750,31 @@ pattern = '\bRandomState\b'
 require_live_paths = true
 paths = ["crates/straumr-sftp/src/**/*.rs"]
 message = "use the session's fallible entropy source for temporary upload names"
+
+# What a session may hold or wait for is in one file, beside the assertions that keep the
+# numbers consistent. The size of the largest CLOSE follows from the wire format.
+[[textlint]]
+name = "sftp-limits-owner"
+pattern = '^\s*(?:pub(?:\([a-z]+\))? )?const (?:(?:MAX|MIN|MOST)_\w+|\w+_(?:BUFFER|TAIL))\s*:'
+except = ['\bconst MAX_CLOSE_FRAME\b']
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/**/*.rs"]
+exclude = ["crates/straumr-sftp/src/limits.rs"]
+region = "code"
+test_code = "skip"
+message = "declare the limit in crates/straumr-sftp/src/limits.rs"
+
+# This goes by the form: a constant that is not public and is a bare number or time was
+# chosen by us. What the protocol fixes is public or derived, and so are the defaults.
+[[textlint]]
+name = "ws-tuning-owner"
+pattern = '^\s*(?:pub\([a-z]+\) )?const \w+: (?:u8|u16|u32|u64|usize|Duration) = (?:[0-9]|Duration::from_)'
+require_live_paths = true
+paths = ["crates/straumr-ws/src/**/*.rs"]
+exclude = ["crates/straumr-ws/src/tuning.rs"]
+region = "code"
+test_code = "skip"
+message = "declare the constant in crates/straumr-ws/src/tuning.rs"
 
 [program.autobahn-suite]
 command = ["python3", "crates/straumr-ws/autobahn/all.py"]

@@ -13,6 +13,7 @@ use crate::{
     error::{Error, WsError},
     keepalive::Millis,
     message::Message,
+    tuning::SEARCH_READ,
 };
 
 /// At the last representable instant all finite timers are due, even
@@ -28,10 +29,6 @@ pub(crate) fn elapsed(start: std::time::Instant, now: std::time::Instant) -> Dur
         now.saturating_duration_since(start)
     }
 }
-
-/// What one read counts for at least, whatever it brought, so that a stream
-/// that gives a byte at a time, or none, ends the search as well.
-const SEARCH_READ: usize = 1024;
 
 /// Input is still read, for a Close only, until there is none or the search
 /// has cost its allowance. A late caller can find an answer given in time,

@@ -77,6 +77,10 @@ mod polled {
                 }
                 let result = this.reader.read(buf.initialize_unfilled());
                 if matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "Windows pipe readiness follows runtime time independently of session limits."
+                    )]
                     let pause = ::tokio::time::sleep(this.backoff.next());
                     this.pause = Some(Box::pin(pause));
                     continue;

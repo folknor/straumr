@@ -19,144 +19,65 @@ pub(crate) struct Alert {
     pub(crate) description: AlertDescription,
 }
 
-/// TLS alert description codes (RFC 8446 §6).
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[non_exhaustive]
-pub enum AlertDescription {
-    /// `close_notify` (0).
-    CloseNotify,
-    /// `unexpected_message` (10).
-    UnexpectedMessage,
-    /// `bad_record_mac` (20).
-    BadRecordMac,
-    /// `record_overflow` (22) - RFC 8446 §6: ciphertext > `2^14 + 256` or
-    /// post-decrypt plaintext > `2^14` bytes.
-    RecordOverflow,
-    /// `handshake_failure` (40).
-    HandshakeFailure,
-    /// `bad_certificate` (42).
-    BadCertificate,
-    /// `unsupported_certificate` (43).
-    UnsupportedCertificate,
-    /// `certificate_revoked` (44).
-    CertificateRevoked,
-    /// `certificate_expired` (45).
-    CertificateExpired,
-    /// `certificate_unknown` (46).
-    CertificateUnknown,
-    /// `illegal_parameter` (47).
-    IllegalParameter,
-    /// `unknown_ca` (48).
-    UnknownCa,
-    /// `access_denied` (49) - a valid certificate failed access control.
-    AccessDenied,
-    /// `decode_error` (50).
-    DecodeError,
-    /// `decrypt_error` (51).
-    DecryptError,
-    /// `protocol_version` (70).
-    ProtocolVersion,
-    /// `internal_error` (80).
-    InternalError,
-    /// `inappropriate_fallback` (86) - RFC 7507 §3.
-    InappropriateFallback,
-    /// `missing_extension` (109).
-    MissingExtension,
-    /// `unsupported_extension` (110).
-    UnsupportedExtension,
-    /// `unrecognized_name` (112).
-    UnrecognizedName,
-    /// `bad_certificate_status_response` (113) - RFC 6066 §8 and RFC 8446 §6.2:
-    /// the server's OCSP response is invalid or not acceptable.
-    BadCertificateStatusResponse,
-    /// `no_application_protocol` (120).
-    NoApplicationProtocol,
-    /// `certificate_required` (116) - RFC 8446 §6: server demanded a client
-    /// certificate but the client offered none.
-    CertificateRequired,
-    /// `user_canceled` (90). Benign at warning level in TLS 1.2
-    /// (RFC 5246 §7.2.2) and at either level in TLS 1.3 (RFC 8446 §6.1).
-    UserCanceled,
-    /// `no_renegotiation` (100). Benign only at warning level in
-    /// TLS 1.2 (RFC 5246 §7.2.2).
-    NoRenegotiation,
-    /// An unrecognized alert code.
-    Unknown(u8),
+super::version::wire_ids! {
+    /// TLS alert description codes (RFC 8446 §6).
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+    #[non_exhaustive]
+    pub enum AlertDescription(u8, as_u8, from_u8) {
+        CloseNotify = 0 => "close_notify",
+        UnexpectedMessage = 10 => "unexpected_message",
+        BadRecordMac = 20 => "bad_record_mac",
+        /// RFC 8446 §6: ciphertext > `2^14 + 256` or
+        /// post-decrypt plaintext > `2^14` bytes.
+        RecordOverflow = 22 => "record_overflow",
+        HandshakeFailure = 40 => "handshake_failure",
+        BadCertificate = 42 => "bad_certificate",
+        UnsupportedCertificate = 43 => "unsupported_certificate",
+        CertificateRevoked = 44 => "certificate_revoked",
+        CertificateExpired = 45 => "certificate_expired",
+        CertificateUnknown = 46 => "certificate_unknown",
+        IllegalParameter = 47 => "illegal_parameter",
+        UnknownCa = 48 => "unknown_ca",
+        /// A valid certificate failed access control.
+        AccessDenied = 49 => "access_denied",
+        DecodeError = 50 => "decode_error",
+        DecryptError = 51 => "decrypt_error",
+        ProtocolVersion = 70 => "protocol_version",
+        InternalError = 80 => "internal_error",
+        /// RFC 7507 §3.
+        InappropriateFallback = 86 => "inappropriate_fallback",
+        MissingExtension = 109 => "missing_extension",
+        UnsupportedExtension = 110 => "unsupported_extension",
+        UnrecognizedName = 112 => "unrecognized_name",
+        /// RFC 6066 §8 and RFC 8446 §6.2:
+        /// the server's OCSP response is invalid or not acceptable.
+        BadCertificateStatusResponse = 113 => "bad_certificate_status_response",
+        NoApplicationProtocol = 120 => "no_application_protocol",
+        /// RFC 8446 §6: server demanded a client
+        /// certificate but the client offered none.
+        CertificateRequired = 116 => "certificate_required",
+        /// Benign at warning level in TLS 1.2
+        /// (RFC 5246 §7.2.2) and at either level in TLS 1.3 (RFC 8446 §6.1).
+        UserCanceled = 90 => "user_canceled",
+        /// Benign only at warning level in
+        /// TLS 1.2 (RFC 5246 §7.2.2).
+        NoRenegotiation = 100 => "no_renegotiation",
+    }
+}
+
+impl core::fmt::Display for AlertDescription {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} ({})", self.name(), self.as_u8())
+    }
 }
 
 impl AlertDescription {
     /// RFC 8446 section 6.1 gives closure codes their meaning even at
     /// fatal level. Check the wire value so Unknown cannot alias one.
     pub(crate) fn for_abort(self) -> Self {
-        match self.as_u8() {
-            0 | 90 => Self::InternalError,
+        match Self::from_u8(self.as_u8()) {
+            Self::CloseNotify | Self::UserCanceled => Self::InternalError,
             _ => self,
-        }
-    }
-
-    /// The 8-bit wire encoding.
-    pub fn as_u8(self) -> u8 {
-        match self {
-            AlertDescription::CloseNotify => 0,
-            AlertDescription::UnexpectedMessage => 10,
-            AlertDescription::BadRecordMac => 20,
-            AlertDescription::RecordOverflow => 22,
-            AlertDescription::HandshakeFailure => 40,
-            AlertDescription::BadCertificate => 42,
-            AlertDescription::UnsupportedCertificate => 43,
-            AlertDescription::CertificateRevoked => 44,
-            AlertDescription::CertificateExpired => 45,
-            AlertDescription::CertificateUnknown => 46,
-            AlertDescription::IllegalParameter => 47,
-            AlertDescription::UnknownCa => 48,
-            AlertDescription::AccessDenied => 49,
-            AlertDescription::DecodeError => 50,
-            AlertDescription::DecryptError => 51,
-            AlertDescription::ProtocolVersion => 70,
-            AlertDescription::InternalError => 80,
-            AlertDescription::InappropriateFallback => 86,
-            AlertDescription::MissingExtension => 109,
-            AlertDescription::UnsupportedExtension => 110,
-            AlertDescription::UnrecognizedName => 112,
-            AlertDescription::BadCertificateStatusResponse => 113,
-            AlertDescription::NoApplicationProtocol => 120,
-            AlertDescription::CertificateRequired => 116,
-            AlertDescription::UserCanceled => 90,
-            AlertDescription::NoRenegotiation => 100,
-            AlertDescription::Unknown(v) => v,
-        }
-    }
-
-    /// Decodes an 8-bit alert code.
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => AlertDescription::CloseNotify,
-            10 => AlertDescription::UnexpectedMessage,
-            20 => AlertDescription::BadRecordMac,
-            22 => AlertDescription::RecordOverflow,
-            40 => AlertDescription::HandshakeFailure,
-            42 => AlertDescription::BadCertificate,
-            43 => AlertDescription::UnsupportedCertificate,
-            44 => AlertDescription::CertificateRevoked,
-            45 => AlertDescription::CertificateExpired,
-            46 => AlertDescription::CertificateUnknown,
-            47 => AlertDescription::IllegalParameter,
-            48 => AlertDescription::UnknownCa,
-            49 => AlertDescription::AccessDenied,
-            50 => AlertDescription::DecodeError,
-            51 => AlertDescription::DecryptError,
-            70 => AlertDescription::ProtocolVersion,
-            80 => AlertDescription::InternalError,
-            86 => AlertDescription::InappropriateFallback,
-            109 => AlertDescription::MissingExtension,
-            110 => AlertDescription::UnsupportedExtension,
-            112 => AlertDescription::UnrecognizedName,
-            113 => AlertDescription::BadCertificateStatusResponse,
-            120 => AlertDescription::NoApplicationProtocol,
-            116 => AlertDescription::CertificateRequired,
-            90 => AlertDescription::UserCanceled,
-            100 => AlertDescription::NoRenegotiation,
-            other => AlertDescription::Unknown(other),
         }
     }
 }
@@ -233,7 +154,7 @@ impl core::fmt::Display for OfferRefused {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "the server refused the offer with the alert {:?}",
+            "the server refused the offer with the alert {}",
             self.alert
         )?;
         match self.after_retry {
@@ -244,14 +165,26 @@ impl core::fmt::Display for OfferRefused {
             }
         }
         for version in &self.offer.versions {
-            write!(f, "{version:?}, ")?;
+            write!(f, "{version}, ")?;
         }
         for group in &self.offer.groups {
             write!(f, "{}, ", group.name())?;
         }
-        let suites = self.offer.cipher_suites.len();
-        let schemes = self.offer.signature_schemes.len();
-        write!(f, "{suites} cipher suites, {schemes} signature schemes")
+        f.write_str("cipher suites [")?;
+        for (i, suite) in self.offer.cipher_suites.iter().enumerate() {
+            if i != 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(suite.name())?;
+        }
+        f.write_str("], signature schemes [")?;
+        for (i, scheme) in self.offer.signature_schemes.iter().enumerate() {
+            if i != 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{scheme}")?;
+        }
+        f.write_str("]")
     }
 }
 
@@ -429,7 +362,9 @@ impl core::fmt::Display for Error {
             Error::OutputQueued => f.write_str("TLS output is still queued"),
             Error::PeerFlood => f.write_str("TLS peer exceeded receive budget"),
             Error::PeerMisbehaved => f.write_str("invalid TLS peer parameters or record contents"),
-            Error::AlertReceived(a) => write!(f, "the TLS peer ended the connection with an alert: {a:?}"),
+            Error::AlertReceived(a) => {
+                write!(f, "the TLS peer ended the connection with an alert: {a}")
+            }
             Error::InappropriateState => f.write_str("operation not valid in this state"),
             Error::IllegalParameter => f.write_str("TLS illegal parameter"),
             Error::RecordOverflow => f.write_str("TLS record-size limit exceeded"),
@@ -718,5 +653,22 @@ mod tests {
             Error::Certificate(chosen).alert_tls12(),
             A::CertificateRequired
         );
+    }
+
+    #[test]
+    fn descriptions_preserve_wire_codes() {
+        use crate::tls::ProtocolVersion;
+        use alloc::format;
+
+        for code in 0..=u8::MAX {
+            assert_eq!(A::from_u8(code).as_u8(), code);
+        }
+        assert_eq!(format!("{}", A::UnknownCa), "unknown_ca (48)");
+        assert!(format!("{}", Error::AlertReceived(A::UnknownCa)).ends_with("unknown_ca (48)"));
+        assert_eq!(format!("{}", A::Unknown(115)), "unknown (115)");
+        for code in 0..=u16::MAX {
+            assert_eq!(ProtocolVersion::from_u16(code).as_u16(), code);
+        }
+        assert_eq!(format!("{}", ProtocolVersion::TLSv1_3), "TLS 1.3 (0x0304)");
     }
 }

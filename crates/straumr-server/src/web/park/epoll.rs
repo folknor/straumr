@@ -1,0 +1,62 @@
+use super::{Bell, Duration, Endpoint, Interest, io};
+use crate::blocking::endpoint::timespec;
+use rustix::{
+    buffer::spare_capacity,
+    event::epoll::{self, CreateFlags, EventData, EventFlags},
+    fd::OwnedFd,
+};
+
+/// The key of the bell, which wakes the poller's thread.
+const BELL: u64 = u64::MAX;
+
+pub(super) struct Sys {
+    epoll: OwnedFd,
+    bell: Bell,
+}
+impl Sys {
+    pub fn new() -> io::Result<Self> {
+        let epoll = epoll::create(CreateFlags::CLOEXEC)?;
+        let bell = Bell::new()?;
+        epoll::add(&epoll, &bell.0, EventData::new_u64(BELL), EventFlags::IN)?;
+        Ok(Self { epoll, bell })
+    }
+    /// Watch until the next event, which removes the watch but for
+    /// [`delete`](Self::delete).
+    pub fn add(&self, socket: &Endpoint, key: u64, interest: Interest) -> io::Result<()> {
+        let mut flags = EventFlags::ONESHOT;
+        if interest.input() {
+            flags |= EventFlags::IN | EventFlags::RDHUP;
+        }
+        if interest.room() {
+            flags |= EventFlags::OUT;
+        }
+        Ok(epoll::add(
+            &self.epoll,
+            socket.fd(),
+            EventData::new_u64(key),
+            flags,
+        )?)
+    }
+    pub fn delete(&self, socket: &Endpoint, _key: u64, _: Interest) {
+        let _delete_result = epoll::delete(&self.epoll, socket.fd());
+    }
+    pub fn ring(&self) {
+        self.bell.ring();
+    }
+    pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
+        let mut events = Vec::with_capacity(1024);
+        let timeout = timespec(timeout);
+        match epoll::wait(&self.epoll, spare_capacity(&mut events), Some(&timeout)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+        for event in &events {
+            let data = event.data;
+            match data.u64() {
+                BELL => self.bell.drain(),
+                key => keys.push(key),
+            }
+        }
+        Ok(())
+    }
+}

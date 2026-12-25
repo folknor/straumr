@@ -152,8 +152,8 @@ fn cache_settings_error(error: &Error, whole: bool) -> bool {
             Program::Deadline => whole,
             Program::Spawn(_)
             | Program::MissingOutput
-            | Program::ReadOutput
-            | Program::Wait
+            | Program::ReadOutput(_)
+            | Program::Wait(_)
             | Program::OutputLimit
             | Program::InvalidUtf8
             | Program::Exit(_) => true,
@@ -164,7 +164,7 @@ fn cache_settings_error(error: &Error, whole: bool) -> bool {
             File::Read(_) | File::TooLong | File::InvalidUtf8 => true,
         },
         Error::MacOsSettings(cause) => match cause {
-            Mac::ReaderCapacity | Mac::WorkerStart | Mac::Stopped => false,
+            Mac::ReaderCapacity | Mac::WorkerStart(_) | Mac::Stopped => false,
             Mac::Deadline => whole,
             Mac::Store(_) | Mac::Unreadable => true,
         },

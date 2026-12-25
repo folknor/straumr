@@ -158,6 +158,8 @@ macro_rules! digest {
         #[doc = $doc]
         #[derive(Clone)]
         pub struct $name(MdBuffer<64, $compression>);
+        impl super::sealed::FastPaths<[u8; 16]> for $name {}
+
         impl Digest for $name {
             type Output = [u8; 16];
             type Block = [u8; 64];
@@ -177,9 +179,6 @@ macro_rules! digest {
             }
             fn finalize(self) -> [u8; 16] {
                 self.0.finalize()
-            }
-            fn zeroize(&mut self) {
-                self.0.zeroize()
             }
         }
     };

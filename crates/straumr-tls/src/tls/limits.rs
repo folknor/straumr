@@ -24,7 +24,7 @@
 //! below the looser layer it backs up, and keep a real handshake well inside
 //! all of them.
 
-use crate::tls::codec::MAX_PLAINTEXT_FRAGMENT;
+use crate::tls::codec::{MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
 
 /// Received transport bytes a driver allows without any application data
 /// coming out of them. Tickets and key updates cost the peer little and give
@@ -88,16 +88,19 @@ pub(crate) const MAX_SENT_KEY_UPDATES: u64 = (1 << 48) - 1;
 /// handshake message could justify.
 pub(crate) const MAX_HANDSHAKE_REASSEMBLY: usize = 128 * 1024;
 
-/// Upper bound on bytes *retained* while waiting to decide a deferred
-/// connection's version (the server's first ClientHello, the client's first
-/// ServerHello). A ClientHello (even with PQ key shares / ECH / large CA lists)
-/// fits comfortably under this; a peer that dribbles bytes without ever
-/// completing its hello is cut off with `decode_error` rather than buffered
-/// unboundedly. The bound is checked after the pending bytes have been offered
-/// to the engine, never before: a single large read that decides the version
-/// on its own (a ServerHello followed by a big certificate chain, a ClientHello
-/// followed by early data) retains nothing and is never cut off.
+/// ClientHello including its four-byte handshake header, in every engine.
+pub(crate) const MAX_CLIENT_HELLO: usize = 64 * 1024;
+
+/// A deferred client bounds the bytes retained for an incomplete ServerHello.
+/// Offer the bytes to the engine first: a large read may already decide the
+/// version and include the rest of the server flight.
 pub(crate) const MAX_HS_PEEK: usize = 64 * 1024;
+
+// Even one handshake byte per record, plus the permitted warning alerts
+// and the remainder of the final plaintext record, fits in the replay buffer.
+pub(crate) const MAX_CLIENT_HELLO_WIRE: usize = MAX_CLIENT_HELLO * (1 + RECORD_HEADER_LEN)
+    + MAX_QUIET_MESSAGES as usize * (2 + RECORD_HEADER_LEN)
+    + MAX_PLAINTEXT_FRAGMENT;
 
 /// Upper bound on a HelloRetryRequest `cookie` we are willing to echo in the
 /// retry ClientHello (RFC 8446 §4.2.2). The wire vector allows up to 2^16-1
@@ -170,11 +173,14 @@ const _: () =
 // A run of key updates is cut off before the general message count.
 const _: () = assert!(MAX_CONSECUTIVE_KEY_UPDATES < MAX_QUIET_MESSAGES as u32);
 const _: () = assert!((MAX_EMPTY_RECORDS as u16) < MAX_QUIET_MESSAGES);
-// The version peek holds at most one ClientHello or ServerHello, which is a
-// single handshake message.
+// The handshake buffer accommodates a complete ClientHello and the
+// ServerHello a deferred client retains for version selection.
+const _: () = assert!(MAX_CLIENT_HELLO <= MAX_HANDSHAKE_REASSEMBLY);
 const _: () = assert!(MAX_HS_PEEK <= MAX_HANDSHAKE_REASSEMBLY);
 // An echoed cookie fits in one ClientHello.
 const _: () = assert!(MAX_HRR_COOKIE_LEN < u16::MAX as usize);
 // 16384 bytes of early data in records of 63: 261 of them, each with a header,
 // the inner content type and a tag.
-const _: () = assert!(REJECTED_EARLY_DATA_BUDGET > 16384 + 16384_usize.div_ceil(63) * (5 + 1 + 16));
+const _: () = assert!(
+    REJECTED_EARLY_DATA_BUDGET > 16384 + 16384_usize.div_ceil(63) * (RECORD_HEADER_LEN + 1 + 16)
+);

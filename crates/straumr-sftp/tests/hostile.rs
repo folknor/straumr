@@ -8,7 +8,7 @@ use straumr_sftp::{Change, Extension, Limit, PathFault, PipeOp, RemotePath, Time
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::*;
 use straumr_sftp::proto::kinds::{
@@ -28,7 +28,7 @@ fn pipe_read_error_keeps_its_subject() {
         }
     }
 
-    let result = straumr_sftp::Sftp::from_io(BrokenReader, io::sink(), None, impatient());
+    let result = straumr_sftp::Sftp::from_io(BrokenReader, io::sink(), None, quick());
     let Err(Error::Connect(failure)) = result else {
         panic!("the read failure should stop SFTP startup");
     };
@@ -50,7 +50,7 @@ fn a_reader_that_claims_more_than_the_buffer_holds_is_not_believed() {
         }
     }
 
-    let result = straumr_sftp::Sftp::from_io(Boastful, io::sink(), None, impatient());
+    let result = straumr_sftp::Sftp::from_io(Boastful, io::sink(), None, quick());
     let Err(Error::Connect(failure)) = result else {
         panic!("{result:?}");
     };
@@ -58,13 +58,6 @@ fn a_reader_that_claims_more_than_the_buffer_holds_is_not_believed() {
 }
 
 const POSIX_RENAME: &[(&str, &str)] = &[(Extension::POSIX_RENAME.name, "1")];
-
-fn impatient() -> SessionOptions {
-    SessionOptions {
-        idle_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(300)).unwrap(),
-        ..quick()
-    }
-}
 
 /// Serves `content` as any file, with `chunk` bytes per reply at most.
 fn file(content: Vec<u8>, chunk: usize) -> impl FnMut(&Seen) -> Option<Vec<u8>> + Send {
@@ -125,11 +118,10 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
 
 #[test]
 fn a_server_that_says_nothing_hits_the_connect_timeout() {
-    let options = SessionOptions {
-        connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(200)).unwrap(),
-        ..quick()
-    };
-    let started = Instant::now();
+    // By hand here and below: a bound on real time would fail on a busy machine.
+    let clock = HandClock::new();
+    clock.run_out(Duration::from_secs(5), || true);
+    let options = on(&clock);
     let error = scripted(options, |read, _| {
         read.read_to_end(&mut Vec::new()).map(drop)
     })
@@ -144,7 +136,6 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
         ),
         "{error}"
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
@@ -165,17 +156,17 @@ fn a_reply_to_an_unknown_request_ends_the_session() {
 
 #[test]
 fn a_trickle_of_bytes_is_not_progress() {
-    let mut sftp = scripted(impatient(), |read, write| {
+    let clock = HandClock::new();
+    let mut sftp = scripted(on(&clock), move |read, write| {
         write.write_all(&version(&[]))?;
         let request = read_request(read)?;
         for byte in attrs(request.id, 1, 1) {
             write.write_all(&[byte])?;
-            std::thread::sleep(Duration::from_millis(60));
+            clock.advance(Duration::from_secs(1));
         }
-        Ok(())
+        read.read_to_end(&mut Vec::new()).map(drop)
     })
     .unwrap();
-    let started = Instant::now();
     assert!(matches!(
         sftp.stat(common::remote("/a")),
         Err(Error::TimedOut {
@@ -183,21 +174,23 @@ fn a_trickle_of_bytes_is_not_progress() {
             ..
         })
     ));
-    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
 fn the_deadline_holds_against_a_busy_server() {
     // Every reply is prompt and carries one byte of an endless file.
-    let mut sftp = answering(quick(), &[], |r| {
+    let clock = HandClock::new();
+    let mut sftp = answering(on(&clock), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
-            READ => data(r.id, b"x"),
+            READ => {
+                clock.advance(Duration::from_millis(10));
+                data(r.id, b"x")
+            }
             _ => status(r.id, StatusCode::Ok.as_raw()),
         })
     });
-    let started = Instant::now();
     sftp.set_deadline(Duration::from_millis(300));
     let error = sftp
         .download(common::remote("/endless"), io::sink())
@@ -212,25 +205,28 @@ fn the_deadline_holds_against_a_busy_server() {
         ),
         "{error}"
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
 fn a_server_that_stops_reading_cannot_hold_an_upload() {
-    let mut sftp = scripted(impatient(), |read, write| {
+    let clock = HandClock::new();
+    let (release, stopped) = mpsc::channel::<()>();
+    let mut sftp = scripted(on(&clock), move |read, write| {
         write.write_all(&version(&[]))?;
         let open = read_request(read)?;
         write.write_all(&handle(open.id, b"h"))?;
-        std::thread::sleep(Duration::from_secs(5));
+        // Leave the upload in the pipe until the client has timed out.
+        read_request(read)?;
+        clock.run_out(Duration::from_secs(5), || true);
+        let _released = stopped.recv();
         Ok(())
     })
     .unwrap();
-    let started = Instant::now();
     let error = sftp
         .upload(common::remote("/a"), io::repeat(7))
         .unwrap_err();
+    drop(release);
     assert!(matches!(error, Error::TimedOut { .. }), "{error}");
-    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
@@ -1032,10 +1028,9 @@ fn the_interrupt_is_called_when_the_session_ends() {
     let (server_read, client_write) = io::pipe().unwrap();
     let (client_read, _server_write) = io::pipe().unwrap();
     let (sender, called) = mpsc::channel();
-    let options = SessionOptions {
-        connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(100)).unwrap(),
-        ..quick()
-    };
+    let clock = HandClock::new();
+    clock.run_out(Duration::from_secs(5), || true);
+    let options = on(&clock);
     let interrupt = Box::new(move || sender.send(()).unwrap());
     let result = straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);
     assert!(matches!(result, Err(Error::TimedOut { .. })));
@@ -1232,6 +1227,7 @@ fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.0 += 1;
             assert!(self.0 < 20, "still reading long after the end");
+            // Give the real pipe reader time to observe EOF on another thread.
             std::thread::sleep(Duration::from_millis(50));
             Ok(buf.len())
         }

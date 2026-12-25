@@ -436,3 +436,21 @@ fn no_continue_expectation_for_an_empty_request() {
         assert!(conn.is_reusable());
     }
 }
+
+/// A 1xx ends at its blank line whatever its length says (RFC 9112 section
+/// 6.3), so the length neither fails the exchange nor takes a byte that follows.
+#[test]
+fn a_length_on_an_interim_response_has_no_effect() {
+    let request = Request::get("/").header("host", "a");
+    for length in [0, 7] {
+        let input = format!(
+            "HTTP/1.1 103 Early Hints\r\nContent-Length: {length}\r\n\r\n\
+             HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        );
+        for opts in [INFORMATIONAL, Opts::default()] {
+            let events = drive_client_opts(&request, &[input.as_bytes()], Limits::new(), opts);
+            assert!(events.contains(&Ev::Body(b"ok".to_vec())), "{events:?}");
+            assert!(events.contains(&Ev::End), "{events:?}");
+        }
+    }
+}

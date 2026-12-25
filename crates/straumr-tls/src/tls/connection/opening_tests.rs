@@ -152,11 +152,11 @@ fn what_is_no_hello_gets_one_alert() {
     // Its header is enough.
     let expected = (Error::RecordOverflow, vec![[2, 22]]);
     assert_eq!(ends(BOTH, &oversized), expected);
-    // One that never ends.
-    let mut endless = vec![1, 0xff, 0xff, 0xff];
-    endless.resize(16384, 0);
-    let endless = handshake(&endless).repeat(MAX_HS_PEEK / 16384 + 1);
-    assert_eq!(ends(BOTH, &endless), (Error::Decode, vec![[2, 50]]));
+    // A 65533-byte body exceeds the cap by one with its handshake header.
+    let wire = [handshake(&[1, 0]), handshake(&[0xff, 0xfd])].concat();
+    for versions in [BOTH, &[TLSv1_3], &[TLSv1_2]] {
+        assert_eq!(ends(versions, &wire), (Error::Decode, vec![[2, 50]]));
+    }
 }
 
 /// The engine that was chosen answers for what follows the hello, once.

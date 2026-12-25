@@ -166,9 +166,17 @@ pub struct OcspSingleResponse {
 }
 
 /// A signed, DER-encoded RFC 6960 `OCSPResponse`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OcspResponse {
     der: Vec<u8>,
+}
+
+impl core::fmt::Debug for OcspResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OcspResponse")
+            .field("der_len", &self.der.len())
+            .finish()
+    }
 }
 
 /// The key that authenticated a response. An embedded certificate by
@@ -275,9 +283,14 @@ impl core::fmt::Display for OcspCheckError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::X509(_) => f.write_str("a structure of the OCSP response cannot be read"),
-            Self::Unsuccessful(status) => {
-                write!(f, "the OCSP responder gave no status ({status:?})")
-            }
+            Self::Unsuccessful(status) => f.write_str(match status {
+                OcspResponseStatus::Successful => "the OCSP responder gave no status",
+                OcspResponseStatus::MalformedRequest => "the OCSP request was malformed",
+                OcspResponseStatus::InternalError => "the OCSP responder had an internal error",
+                OcspResponseStatus::TryLater => "the OCSP responder asked to try again later",
+                OcspResponseStatus::SigRequired => "the OCSP responder requires a signed request",
+                OcspResponseStatus::Unauthorized => "the OCSP request was unauthorized",
+            }),
             Self::SignaturePolicy => f.write_str("OCSP signature outside policy"),
             Self::SignatureLimit => f.write_str("OCSP signature verification limit exceeded"),
             Self::InvalidSignature => f.write_str("invalid OCSP response signature"),

@@ -19,6 +19,7 @@ use super::schedule::{HashAlg, Secret, traffic_key_iv};
 use super::suite::AeadAlg;
 use crate::cipher::{AeadError, AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
 use crate::ct::barrier::{mask_from_bit, opaque};
+use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::{ContentType, Error};
 use alloc::vec::Vec;
 
@@ -226,18 +227,14 @@ impl RecordCrypter {
             return Err(Error::RecordOverflow);
         }
         let fragment_len = content.len() + 1 + AEAD_TAG_LEN; // inner + type byte + tag
-        let mut header = [0u8; 5];
-        header[0] = ContentType::ApplicationData.as_u8();
-        header[1..3].copy_from_slice(&crate::tls::ProtocolVersion::TLSv1_2.as_u16().to_be_bytes());
-        header[3..5].copy_from_slice(
-            &u16::try_from(fragment_len)
-                .map_err(|_| Error::RecordOverflow)?
-                .to_be_bytes(),
+        let header = encode_header(
+            ContentType::ApplicationData,
+            crate::tls::ProtocolVersion::TLSv1_2,
+            u16::try_from(fragment_len).map_err(|_| Error::RecordOverflow)?,
         );
-
         let nonce = self.next_nonce()?;
 
-        out.reserve(5 + fragment_len);
+        out.reserve(RECORD_HEADER_LEN + fragment_len);
         out.extend_from_slice(&header);
         let inner_start = out.len();
         out.extend_from_slice(content);
@@ -255,7 +252,7 @@ impl RecordCrypter {
     #[cfg(test)]
     pub(crate) fn decrypt(
         &mut self,
-        header: &[u8; 5],
+        header: &RecordHeader,
         fragment: &[u8],
     ) -> Result<(ContentType, Vec<u8>), Error> {
         let mut buf = fragment.to_vec();
@@ -270,7 +267,7 @@ impl RecordCrypter {
     /// bytes are left as they were.
     pub(crate) fn decrypt_in_place(
         &mut self,
-        header: &[u8; 5],
+        header: &RecordHeader,
         fragment: &mut [u8],
     ) -> Result<(ContentType, usize), Error> {
         if fragment.len() < AEAD_TAG_LEN {
@@ -625,9 +622,8 @@ mod tests {
         ));
 
         let mut c = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &server_hs_secret());
-        let mut header = [0u8; 5];
-        header.copy_from_slice(&record[..5]);
-        let (ct, content) = c.decrypt(&header, &record[5..]).unwrap();
+        let header: RecordHeader = record[..RECORD_HEADER_LEN].try_into().unwrap();
+        let (ct, content) = c.decrypt(&header, &record[RECORD_HEADER_LEN..]).unwrap();
         assert_eq!(ct, ContentType::Handshake);
         assert_eq!(content, payload);
     }
@@ -641,10 +637,9 @@ mod tests {
         *bad.last_mut().unwrap() ^= 0x01;
 
         let mut c = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, &server_hs_secret());
-        let mut header = [0u8; 5];
-        header.copy_from_slice(&bad[..5]);
+        let header: RecordHeader = bad[..RECORD_HEADER_LEN].try_into().unwrap();
         assert!(matches!(
-            c.decrypt(&header, &bad[5..]),
+            c.decrypt(&header, &bad[RECORD_HEADER_LEN..]),
             Err(Error::BadRecordMac)
         ));
     }

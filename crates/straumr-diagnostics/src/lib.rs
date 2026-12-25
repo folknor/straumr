@@ -33,9 +33,7 @@ pub enum Event {
         file: &'static str,
         line: u32,
     },
-    HttpOriginsEvicted {
-        count: usize,
-    },
+    HttpOriginEvicted,
     HttpPingTimeout,
     HttpTlsFailed {
         certificate: bool,
@@ -209,6 +207,11 @@ pub enum HttpRetirement {
     /// Every HTTP/2 stream identifier has been used.
     StreamsExhausted,
     IdleTimeout,
+    IdleLimit,
+    EvictedForHost,
+    EvictedForClient,
+    /// The pump finished successfully while still accepting reservations.
+    PumpEnded,
     PoolDropped,
     PeerClosed,
     Failure,
@@ -296,7 +299,7 @@ impl Event {
             | Self::HttpDialFailureReused
             | Self::HttpGoAway
             | Self::HttpHeadRejected
-            | Self::HttpOriginsEvicted { .. }
+            | Self::HttpOriginEvicted
             | Self::HttpPingTimeout
             | Self::HttpTlsFailed { .. }
             | Self::HttpRedirect { .. }

@@ -152,6 +152,10 @@ async fn ended(process: &Mutex<std::process::Child>) -> io::Result<ExitStatus> {
         if let Some(exit) = look(process)? {
             return Ok(exit);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Child exit polling follows runtime time even with a custom session clock."
+        )]
         let mut pause = pin!(::tokio::time::sleep(backoff.next()));
         poll_fn(|cx| {
             #[cfg(unix)]

@@ -6,6 +6,7 @@
 # directions, which the peer can do at any moment. docs/lints.md says what to do instead.
 # `allow-invalid` is for what a platform or a feature lacks.
 disallowed-methods = [
+    { path = "tokio::time::sleep", reason = "use the session clock for timeouts", allow-invalid = true },
     { path = "std::fs::File::open", reason = "use local::open_regular so a FIFO cannot block a transfer" },
     { path = "std::fs::OpenOptions::open", reason = "only local::open_regular checks the path and opened handle" },
     { path = "std::net::TcpStream::set_read_timeout", reason = "macOS refuses it once both directions are shut, which the peer can do: see docs/lints.md", allow-invalid = true },

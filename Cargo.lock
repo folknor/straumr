@@ -1698,7 +1698,9 @@ dependencies = [
 name = "straumr-ws-fuzz"
 version = "0.0.0"
 dependencies = [
+ "futures-lite",
  "straumr-fuzz-engine",
+ "straumr-http",
  "straumr-ws",
  "tokio",
  "tungstenite",

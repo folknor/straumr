@@ -25,6 +25,13 @@ pub(super) struct MdBuffer<const B: usize, S: Compress<B>> {
     msg_len: u128,
 }
 
+impl<const B: usize, S: Compress<B>> Drop for MdBuffer<B, S> {
+    fn drop(&mut self) {
+        self.state.zeroize();
+        self.block.zeroize();
+    }
+}
+
 impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
     const LENGTH_START: usize = B - S::LENGTH_BYTES;
 
@@ -81,15 +88,7 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         S::block(&mut self.state, &self.block);
         let mut out = [0; N];
         S::output(&self.state, &mut out);
-        self.zeroize();
         out
-    }
-
-    pub(super) fn zeroize(&mut self) {
-        self.state.zeroize();
-        self.block.zeroize();
-        self.block_len = 0;
-        self.msg_len = 0;
     }
 
     /// The state has absorbed exactly the HMAC pad block and a buffered tail.

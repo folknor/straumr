@@ -7,7 +7,9 @@
 /// [`max_head_bytes`](Limits::max_head_bytes) budget may go to twice this,
 /// the most the start line and header section can add up to, but it only
 /// ever lowers that sum and never sizes a buffer.
-pub(crate) const HARD_CAP: usize = 16 * 1024 * 1024;
+pub(crate) const HARD_CAP: usize = HARD_CAP_U32 as usize;
+/// [`HARD_CAP`] in the width of an HTTP/2 setting.
+pub(crate) const HARD_CAP_U32: u32 = 16 * 1024 * 1024;
 
 pub(crate) const MAX_FIELDS: usize = 65_536;
 

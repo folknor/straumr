@@ -1,5 +1,9 @@
 //! What is known about a change whose answer is late, lost or never read.
 #![cfg(feature = "tokio")]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test peers and callers can stall independently of the session clock"
+)]
 
 mod common;
 

@@ -613,10 +613,6 @@ pub(crate) mod blocking {
     };
     use straumr_time::{Deadline, Waits, Watch};
 
-    /// How often a poll is made again that wakes itself, as TLS does after its share
-    /// of a turn, while nothing may wait. Input behind more of these is not found.
-    const POLLS: usize = 64;
-
     /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
     /// to use, with the subprotocol the server selected.
     ///
@@ -908,7 +904,9 @@ pub(crate) mod blocking {
     ) -> Option<io::Result<T>> {
         let waker = Waker::from(Arc::clone(wakes));
         let mut cx = Context::from_waker(&waker);
-        for _ in 0..POLLS {
+        // TLS can wake itself after its share of a turn. Bound the
+        // immediate retries even if more input remains behind those wakes.
+        for _ in 0..crate::tuning::TURN {
             let before = wakes.count();
             let polled = poll(&mut cx);
             if let Poll::Ready(done) = poll_stream(polled, &cx) {

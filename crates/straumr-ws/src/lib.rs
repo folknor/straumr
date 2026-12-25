@@ -117,6 +117,7 @@ mod prepared;
 mod server;
 #[cfg(feature = "tokio")]
 pub mod tokio;
+mod tuning;
 mod upgrade;
 mod url;
 

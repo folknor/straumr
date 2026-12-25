@@ -20,9 +20,17 @@ use crate::der::{
 const PEM_LABEL: &str = "CERTIFICATE REQUEST";
 
 /// A PKCS#10 certification request, stored as its DER encoding.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CertificationRequest {
     der: Vec<u8>,
+}
+
+impl core::fmt::Debug for CertificationRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CertificationRequest")
+            .field("der_len", &self.der.len())
+            .finish()
+    }
 }
 
 /// The three top-level fields of a `CertificationRequest`.

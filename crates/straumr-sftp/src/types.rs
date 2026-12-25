@@ -8,6 +8,7 @@ use straumr_time::Clock;
 use crate::RemotePath;
 use crate::change::{Creation, CreationCell};
 use crate::error::{Error, Result, Setting, SettingFault};
+use crate::limits::{DEFAULT_CHUNK, DEFAULT_MAX_ENTRIES, DEFAULT_WINDOW, MAX_TIMEOUT};
 use crate::model::{Attrs, Handle, Mode, OpenOptions, RemoteName};
 
 /// A session timeout, positive and at most one day. One that ends past what the
@@ -54,7 +55,7 @@ macro_rules! transfer_setting {
 transfer_setting!(ChunkSize, u32, 255 * 1024);
 // What a packet has room for.
 const _: () =
-    assert!(ChunkSize::MAX as u64 == crate::proto::MAX_PACKET as u64 - crate::client::OVERHEAD);
+    assert!(ChunkSize::MAX as u64 == crate::proto::MAX_PACKET as u64 - crate::limits::OVERHEAD);
 transfer_setting!(TransferWindow, usize, crate::session::MAX_OUTSTANDING / 2);
 
 /// Ceilings of one transfer, as [`transfer_limits`](crate::Sftp::transfer_limits) gives
@@ -99,9 +100,11 @@ pub struct SessionOptions {
     /// A blocking session needs a clock whose sleeps end while its thread waits.
     /// That of a Tokio runtime does so only if another thread runs the runtime.
     ///
-    /// Two things keep to real time. `ssh` applies its own timeout to the
-    /// network connection, set from `connect_timeout`. And a reader or writer
-    /// that blocks the thread is not interrupted.
+    /// `ssh` uses real time for its network timeout derived from `connect_timeout`.
+    /// A blocking reader or writer cannot be interrupted by this clock.
+    /// Tokio uses runtime timers to poll for child exit on every platform
+    /// and to retry stderr reads on Windows. Pausing runtime time can delay
+    /// those polls even while the session clock advances.
     pub clock: Option<Arc<dyn Clock>>,
     /// Time allowed from the call until the session can be used. It covers
     /// the network connection, the key exchange and the login. Starting the
@@ -531,18 +534,12 @@ impl Drop for RemoteFile {
     }
 }
 
-pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
-
 pub(crate) fn validate_timeout(timeout: Duration) -> Result<()> {
     if timeout.is_zero() || timeout > MAX_TIMEOUT {
         return Err(Error::config(Setting::Timeout, SettingFault::OutOfRange));
     }
     Ok(())
 }
-
-const DEFAULT_CHUNK: u32 = 32 * 1024;
-const DEFAULT_WINDOW: usize = 64;
-const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
 
 #[cfg(test)]
 mod tests {
