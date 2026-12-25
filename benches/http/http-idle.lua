@@ -43,7 +43,7 @@ local REQUIRED = {
     "timers_fired", "timer_polls", "shutdown_ms", "knob_total_timeout_ms",
 }
 
-function bench(params)
+function bench(params, keys)
     local seconds = tonumber(params.seconds)
     local r = binary_with(result.options(nil, { deadline = seconds + 300 }), "http-idle", {
         protocol = params.protocol,
@@ -51,7 +51,7 @@ function bench(params)
         seconds = params.seconds,
         deadline = params.deadline,
     }):ok()
-    local child = result.parse(r, REQUIRED)
+    local child = result.parse(r, REQUIRED, keys)
     local expected = tonumber(params.connections)
     if params.deadline == "yes" then
         expected = expected + 1

@@ -31,14 +31,14 @@ local REQUIRED = {
     "connections_dialed", "window_dials", "us_per_request",
 }
 
-function bench(params)
+function bench(params, keys)
     local r = binary_with(result.options(nil), "http-send", {
         protocol = params.protocol,
         headers = params.headers,
         body = params.body,
         requests = params.requests,
     }):ok()
-    local child = result.parse(r, REQUIRED)
+    local child = result.parse(r, REQUIRED, keys)
     if child.requests ~= tonumber(params.requests) then
         fail("the child made " .. tostring(child.requests) .. " requests, not " .. params.requests)
     end
@@ -53,4 +53,5 @@ function bench(params)
             .. " dials in the window, " .. tostring(child.connections_dialed) .. " in all")
     end
     record.child = child
+    result.per_op(child, child.requests)
 end

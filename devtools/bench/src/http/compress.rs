@@ -1,25 +1,56 @@
-//! `http-compress --body FILE --coding gzip|zstd --requests N`: a fixed number
-//! of requests for one JSON body, compressed by the web layer. There is no
-//! connection: the application is called in process and the reply written to a
-//! sink on this thread, so the window is the encoder and what hands it the bytes.
+//! `http-compress --body FILE --coding gzip|zstd --requests N [--bytes N]
+//! [--type json|png] [--reply buffered|stream|writer]`: a fixed number
+//! of requests for one JSON body, compressed by the web layer or found not to be
+//! worth it. There is no connection: the application is called in process and the
+//! reply written to a sink on this thread, so the window is the encoder and what
+//! hands it the bytes.
 //!
-//! Setup checks that the reply has the coding asked for, and reports its size.
-//! Every later one has to be as long, and a reused encoder gives the same bytes.
+//! `--bytes` takes so much of the file. `--type png` calls the same bytes
+//! `image/png`, which no reply is compressed for. `--reply` is where they come from:
+//! a buffered body, a stream of 4 KiB pieces, or a closure that writes as much at a
+//! time and flushes nothing. The last two do not say how long the body is, so JSON is
+//! compressed however short it is.
+//!
+//! Setup keeps the first reply. Every later one has to have the coding and the bytes
+//! of that: a reused encoder gives the same ones. One that is not compressed has to
+//! be the body.
 
-use crate::common::{Args, Markers, Outcome, Phases, Report, read_fixture};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::io::{self, Write};
-use straumr_server::web::{App, Compression, Request};
+use straumr_server::web::{App, Compression, Reply, Request};
 use straumr_server::{BodyLimit, FinalStatus, Method, Response};
 
-/// Counts what it is given.
-struct Sink(u64);
-impl Write for Sink {
+/// What a streamed body comes in.
+const PIECE: usize = 4 * 1024;
+
+/// Compares what it is given, which has to begin with what is left here.
+struct Same<'a>(&'a [u8]);
+impl Write for Same<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.0 += data.len() as u64;
+        self.0 = self
+            .0
+            .strip_prefix(data)
+            .ok_or_else(|| io::Error::other("not the bytes of the first reply"))?;
         Ok(data.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// What the reply says its coding is. It has to be a 200 that varies by what the
+/// client accepts.
+fn coding_of(reply: &Reply) -> Result<&str, Failure> {
+    let response = reply.response();
+    if response.status() != 200 {
+        return Err(format!("a reply with status {:?}", response.status()));
+    }
+    if response.header_value("vary") != Some(b"Accept-Encoding") {
+        return Err("a reply does not vary by accept-encoding".to_owned());
+    }
+    match response.header_value("content-encoding") {
+        None => Ok("identity"),
+        Some(coding) => std::str::from_utf8(coding).map_err(|e| e.to_string()),
     }
 }
 
@@ -30,55 +61,109 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if requests == 0 {
         return Err("--requests must be positive".to_owned());
     }
+    let length = args.optional("bytes");
+    let mut optional = |name: &str, choices: &[&str]| -> Result<String, Failure> {
+        let first = choices.first().copied().unwrap_or_default();
+        let value = args.optional(name).unwrap_or_else(|| first.to_owned());
+        if choices.contains(&value.as_str()) {
+            Ok(value)
+        } else {
+            Err(format!("--{name} {value:?}: expected one of {choices:?}"))
+        }
+    };
+    let kind = optional("type", &["json", "png"])?;
+    let source = optional("reply", &["buffered", "stream", "writer"])?;
 
     let mut phases = Phases::start(markers);
+    let mut data = read_fixture(&path)?;
+    if let Some(text) = length {
+        let length = text.parse().map_err(|e| format!("--bytes {text:?}: {e}"))?;
+        if !(1..=data.len()).contains(&length) {
+            return Err(format!("--bytes {length}: the file has {}", data.len()));
+        }
+        data.truncate(length);
+    }
     // Replies borrow it, so that no copy of it is in the window.
-    let body: &'static [u8] = Vec::leak(read_fixture(&path)?);
-    let accepted = coding.clone();
+    let body: &'static [u8] = Vec::leak(data);
+    let media_type = if kind == "png" {
+        "image/png"
+    } else {
+        "application/json"
+    };
+    let options = Compression::default();
+    let known = source == "buffered";
+    let expected = if kind == "png" || (known && (body.len() as u64) < options.min_length) {
+        "identity"
+    } else {
+        &coding
+    };
     let mut app = App::default();
-    app.compress(Compression::default());
+    app.compress(options);
+    let from = source.clone();
     app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-        Response::new(FinalStatus::OK)
-            .header("content-type", "application/json")
-            .body(body)
+        let head = Response::new(FinalStatus::OK).header("content-type", media_type);
+        match from.as_str() {
+            "stream" => {
+                let pieces = body.chunks(PIECE).map(io::Result::Ok);
+                Reply::chunks(head, None, futures_lite::stream::iter(pieces))
+            }
+            "writer" => Reply::writer(head, None, |out| {
+                body.chunks(PIECE)
+                    .try_for_each(|piece| out.write_all(piece))
+            }),
+            _ => head.body(body).into(),
+        }
     });
-    let ask = || {
-        Request::build(Method::GET, "/")
+    let ask = || -> Result<Reply, Failure> {
+        let request = Request::build(Method::GET, "/")
             .header("host", "localhost")
-            .header("accept-encoding", &accepted)
+            .header("accept-encoding", &coding)
             .body("")
-            .map(|request| app.call_blocking(request))
-            .map_err(|e| format!("building a request: {e}"))
+            .map_err(|e| format!("building a request: {e}"))?;
+        let reply = app.call_blocking(request);
+        let got = coding_of(&reply)?;
+        if got != expected {
+            return Err(format!("a reply is {got}, not {expected}"));
+        }
+        Ok(reply)
     };
     let mut first = Vec::new();
     let reply = ask()?;
-    if reply.response().header_value("content-encoding") != Some(coding.as_bytes()) {
-        return Err(format!("the reply is not {coding}"));
-    }
+    let observed = coding_of(&reply)?.to_owned();
     reply
         .write_to(&mut first)
         .map_err(|e| format!("a reply: {e}"))?;
+    if expected == "identity" && first != body {
+        return Err("a reply that is not compressed is not the body".to_owned());
+    }
 
     phases.open_window();
     for _ in 0..requests {
-        let mut sink = Sink(0);
+        let mut sink = Same(&first);
         ask()?
             .write_to(&mut sink)
             .map_err(|e| format!("a reply: {e}"))?;
-        if sink.0 != first.len() as u64 {
-            return Err(format!("a reply of {} bytes, not {}", sink.0, first.len()));
+        if !sink.0.is_empty() {
+            return Err(format!("a reply is {} bytes short", sink.0.len()));
         }
     }
     let window = phases.close_window();
     phases.finish(report);
-    report.put("coding", coding);
+    report.put("coding", &coding);
+    report.put("observed_coding", observed);
+    report.put("type", kind);
+    report.put("reply", source);
     report.put("requests", requests);
     report.put("body_bytes", body.len());
-    report.put("compressed_bytes", first.len());
+    report.put("reply_bytes", first.len());
     let megabytes = body.len() as f64 * requests as f64 / 1e6;
     report.put(
         "mb_per_s",
         format!("{:.1}", megabytes / window.as_secs_f64()),
+    );
+    report.put(
+        "us_per_request",
+        format!("{:.3}", window.as_secs_f64() * 1e6 / requests as f64),
     );
     Ok(())
 }

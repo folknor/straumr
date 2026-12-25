@@ -1,1 +1,100 @@
 # -- server: the web servers under load and at rest
+#
+# The four benches here load web::blocking::Server and web::runtime::Server
+# (devtools/bench/src/server/load). The measured child is the server alone, and the
+# load generator is a process of its own on other CPUs, so what the sidecar reads
+# and the peak of the memory are the server's. They need Linux. How to read each is
+# in its script's header.
+
+[bench_params.server_load]
+driver = { choices = ["blocking", "tokio", "tokio-multi"], default = "blocking", help = "blocking: web::blocking::Server; tokio: web::runtime::Server on a current-thread runtime; tokio-multi: the same on a runtime with a thread for each CPU of --cores" }
+cores = { integer = "u32", min = 1, max = 1024, default = "4", help = "whole CPU cores for the server, out of the first half of this host's; the load generator always has the second half" }
+protocol = { choices = ["h1", "h2"], default = "h1", help = "h1: HTTP/1.1; h2: HTTP/2, by ALPN with --tls yes and with prior knowledge without" }
+tls = { choices = ["no", "yes"], default = "no", help = "yes: TLS 1.3, with the identity of --identity" }
+
+[bench.server-reply]
+script_file = "../benches/server/server-reply.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "server_load", "tls_identity"]
+rustflags = [{ from_param = "build" }]
+description = "Replies of a web server to many standing connections, by handler, kind of reply and layers"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.handler = { choices = ["ready", "wait", "sync"], default = "ready", help = "ready: async, answers at once; wait: async, woken by another thread after --wait-us; sync: a sync_route with --places" }
+params.wait-us = { integer = "u32", min = 1, max = 10000000, default = "1000", help = "microseconds that --handler wait waits" }
+params.places = { integer = "u32", min = 1, max = 128, default = "64", help = "how many handlers of --handler sync run at once; the others queue" }
+params.reply = { choices = ["buffered", "stream", "reader", "writer"], default = "buffered", help = "buffered: content in memory; stream: an async source without a length; reader, writer: synchronous, with and without a length" }
+params.size = { integer = "u32", min = 1, max = 67108864, default = "64", help = "bytes of content in each reply" }
+params.layers = { integer = "u32", min = 0, max = 256, default = "0", help = "layers that only pass the request on" }
+params.layer-kind = { choices = ["async", "sync"], default = "async", help = "async: App::layer; sync: App::sync_layer" }
+params.connections = { integer = "u32", min = 1, max = 4096, default = "64", help = "connections, open for the whole run" }
+params.depth = { integer = "u32", min = 1, max = 100, default = "1", help = "requests under way on each: HTTP/2 streams, or HTTP/1.1 requests sent ahead" }
+params.requests = { integer = "u64", min = 1, help = "requests in the window, a multiple of --connections; unset, the script's default for the size, the driver and the wait" }
+
+[bench.server-upload]
+script_file = "../benches/server/server-upload.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "server_load", "tls_identity"]
+rustflags = [{ from_param = "build" }]
+description = "Uploads to a web server over many standing connections, by who reads them, framing and size"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.route = { choices = ["read", "read-sync", "collected", "multipart"], default = "read", help = "read: an async handler; read-sync: a sync_route; collected: a collected_route; multipart: an async handler that reads a form" }
+params.framing = { choices = ["sized", "unsized"], default = "sized", help = "sized: with a content-length; unsized: chunked on HTTP/1.1, no length on HTTP/2" }
+params.size = { integer = "u32", min = 1, max = 67108864, default = "65536", help = "bytes of content in each upload" }
+params.places = { integer = "u32", min = 1, max = 128, default = "64", help = "how many handlers of --route read-sync or collected run at once; the others queue, and none is refused" }
+params.hold-us = { integer = "u32", min = 0, max = 10000000, default = "0", help = "microseconds that those two keep their place after the body, asleep" }
+params.connections = { integer = "u32", min = 1, max = 4096, default = "64", help = "connections, open for the whole run" }
+params.depth = { integer = "u32", min = 1, max = 100, default = "1", help = "uploads under way on each; 1 on HTTP/1.1" }
+params.requests = { integer = "u64", min = 1, help = "uploads in the window, a multiple of --connections; unset, the script's default for the size, the driver and the hold" }
+
+[bench.server-connect]
+script_file = "../benches/server/server-connect.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "server_load", "tls_identity"]
+rustflags = [{ from_param = "build" }]
+description = "Connections with one request each: accept, admission, the end, a wait for a place or an eviction"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.mode = { choices = ["churn", "queue", "evict"], default = "churn", help = "churn: places for all, the connection ends with its reply; queue: fewer places than clients, all busy; evict: every place is taken by an idle connection, of which one has to go each time" }
+params.closer = { choices = ["client", "server"], default = "client", help = "who ends a connection in churn and queue; server is for HTTP/1.1" }
+params.clients = { integer = "u32", min = 1, max = 1024, default = "32", help = "connections that are made at once" }
+params.places = { integer = "u32", min = 1, max = 4096, default = "256", help = "max_connections: at least twice --clients, and less than --clients for queue" }
+params.wait-us = { integer = "u32", min = 1, max = 10000000, default = "1000", help = "microseconds that a handler keeps its place in queue" }
+params.connections = { integer = "u64", min = 1, max = 8000000, help = "connections in the window; unset, the script's default for the mode, the driver and TLS" }
+
+[bench.server-bodies]
+script_file = "../benches/server/server-bodies.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "server_load", "tls_identity"]
+rustflags = [{ from_param = "build" }]
+# A fixed observation, not a ranked wall: one iteration, and its record is
+# the result.
+iterations = 1
+description = "Memory a web server holds for uploads that come at once with few places to go to, and who is refused"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.protocol = { choices = ["h1", "h2"], default = "h2", help = "h1: HTTP/1.1; h2: HTTP/2, by ALPN with --tls yes and with prior knowledge without" }
+params.route = { choices = ["collected", "sync"], default = "collected", help = "collected: a collected_route, which receives the body first; sync: a sync_route, which has its place first" }
+params.connections = { integer = "u32", min = 1, max = 4096, default = "4", help = "connections" }
+params.depth = { integer = "u32", min = 1, max = 100, default = "100", help = "uploads at once on each; 1 on HTTP/1.1" }
+params.size = { integer = "u32", min = 2, max = 67108864, default = "262144", help = "bytes of each upload" }
+params.places = { integer = "u32", min = 1, max = 128, default = "4", help = "how many handlers run at once" }
+params.queue = { integer = "u32", min = 0, max = 1048576, default = "8", help = "how many callers may wait for a place; those beyond that are answered 503" }
+params.settle-ms = { integer = "u32", min = 1, max = 20000, default = "3000", help = "the observation, from the start of the uploads" }

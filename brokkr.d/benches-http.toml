@@ -3,8 +3,10 @@
 # http-send and http-idle drive straumr_http::BlockingClient against a loopback peer the
 # instrument starts as a process of its own, so every count they report is
 # the client's. http-reply runs the web server and a plain client in the
-# instrument, and http-compress an application without a connection. What each measures and how to read it is in its script's
-# header comment.
+# instrument, and http-compress an application without a connection. server-idle
+# is the other way round from http-idle: the server is in the instrument, and the
+# clients are the other process. What each measures and how to read it is in its
+# script's header comment.
 
 [bench.http-send]
 script_file = "../benches/http/http-send.lua"
@@ -50,15 +52,19 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Replies of one kind from the blocking or the Tokio web server over one loopback HTTP/1.1 connection"
-version = 1
-date = 2026-12-22
+version = 2
+date = 2026-12-25
 changelog = [
+  { version = 2, date = 2026-12-25, note = "Sizes, headers, request fields, shared and asynchronous bodies; content depends on its place and is compared there" },
   { version = 1, date = 2026-12-22, note = "First version" },
 ]
 params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "blocking: web::blocking::Server; tokio: web::runtime::Server on a current-thread runtime" }
-params.reply = { choices = ["buffered", "reader", "writer", "pieces", "chunked-pieces", "flushes"], default = "buffered", help = "buffered, reader (sized), writer (chunked): two bytes; pieces, chunked-pieces: 64 KiB from a reader that gives 64 bytes a read; flushes: 64 KiB from a writer that flushes every 64 bytes" }
+params.reply = { choices = ["buffered", "reader", "writer", "async", "shared", "pieces", "chunked-pieces", "async-pieces", "async-chunked-pieces", "flushes"], default = "buffered", help = "buffered, reader (sized), writer (chunked), async (sized): two bytes; shared: 64 KiB the application holds for all replies, copied for each; pieces, chunked-pieces: 64 KiB from a reader that gives 64 bytes a read; async-pieces, async-chunked-pieces: the same from a stream; flushes: 64 KiB from a writer that flushes every 64 bytes" }
 params.depth = { integer = "u32", min = 1, max = 64, default = "1", help = "requests sent at a time" }
 params.requests = { integer = "u64", min = 1, default = "20000", help = "requests in the window; enough for the 64 KiB kinds, take 500000 or so for the others" }
+params.bytes = { integer = "u32", min = 1, max = 16777216, help = "the size of the body, if not the kind's own" }
+params.headers = { integer = "u32", min = 0, max = 64, help = "fields of the application's on every reply, none if not given" }
+params.fields = { integer = "u32", min = 0, max = 64, help = "more fields on every request, none if not given" }
 
 [data.fixtures.json.roads]
 file = "devtools/bench/fixtures/json/roads.json"
@@ -69,15 +75,40 @@ target = "straumr-bench"
 profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
-description = "Compress one large JSON reply after another in the web layer, without a connection"
-version = 1
-date = 2026-12-24
+description = "Compress one JSON reply after another in the web layer, or find it not worth it, without a connection"
+version = 2
+date = 2026-12-25
 changelog = [
+  { version = 2, date = 2026-12-25, note = "Sizes, a type that is not compressed, streamed bodies; the coding and the bytes of every reply are checked" },
   { version = 1, date = 2026-12-24, note = "First version" },
 ]
 params.coding = { choices = ["gzip", "zstd"], default = "gzip", help = "what the client accepts" }
 params.body = { from = "data.fixtures.json", default = "roads", help = "the body: a MiB of made-up map data" }
-params.requests = { integer = "u64", min = 1, default = "5000", help = "requests in the window (2 to 3 ms each in calibration)" }
+params.requests = { integer = "u64", min = 1, default = "5000", help = "requests in the window (2 to 3 ms each for the whole body in calibration; take a million or more for a small one)" }
+params.bytes = { integer = "u32", min = 1, help = "take so many bytes of the body, all of it if not given" }
+params.type = { choices = ["json", "png"], help = "json, also if not given: application/json; png: the same bytes as image/png, which is never compressed" }
+params.reply = { choices = ["buffered", "stream", "writer"], help = "buffered, also if not given; stream: an asynchronous stream of 4 KiB pieces; writer: a closure that writes 4 KiB at a time. The last two have no length and are always compressed" }
+
+[bench.server-idle]
+script_file = "../benches/http/server-idle.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+# A fixed observation, not a ranked wall: one iteration, and its record is
+# the result.
+iterations = 1
+description = "Memory, threads, CPU time and context switches of a web server whose connections all rest or wait"
+version = 1
+date = 2026-12-25
+changelog = [
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.server = { choices = ["blocking", "tokio", "callback"], default = "blocking", help = "blocking: web::blocking::Server; tokio: web::runtime::Server on a current-thread runtime; callback: blocking::Server" }
+params.state = { choices = ["idle", "async", "sync", "watched", "session", "stalled"], default = "idle", help = "idle: between requests; async, sync: in a handler that waits; watched: sync on the callback server with cancel_on_disconnect; session: parked in Reply::session; stalled: sending to a Unix socket nobody reads" }
+params.protocol = { choices = ["h1", "h2"], default = "h1", help = "h1: HTTP/1.1; h2: HTTP/2 with prior knowledge over cleartext, for idle, async and sync on the web servers" }
+params.connections = { integer = "u32", min = 1, max = 10000, default = "1000", help = "loopback connections, held by another process. At most 4096 where each has a thread, 1000 for watched and stalled" }
+params.seconds = { integer = "u32", min = 1, max = 600, default = "30", help = "the observation, in seconds" }
 
 [bench.ws-idle]
 script_file = "../benches/http/ws-idle.lua"

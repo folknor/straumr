@@ -1,0 +1,151 @@
+//! `server-connect`: `--connections` connections with one request each, made by
+//! `--clients` at once.
+//!
+//! * `--mode churn`: there are at least twice as many `--places` as clients, and the
+//!   connection is over with its reply. `--closer client` says goodbye,
+//!   `--closer server` has the request ask for that.
+//! * `queue`: there are fewer places than clients, and a handler keeps its place
+//!   for `--wait-us` without a thread, so that the others wait for one.
+//! * `evict`: every place is taken by an idle connection before the window opens.
+//!   Nobody closes any, so each new connection needs one of those to go. The
+//!   server may have more of them go than it needs: a place that was made for one
+//!   peer and comes too late for that is not counted on for the next.
+
+use super::app::{Helper, Tally};
+use super::serving::{self, Plan};
+use super::{Common, MAX_CONNECTIONS, Shape, within};
+use crate::common::{Args, Markers, Outcome, Report};
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+use straumr_diagnostics::Event;
+use straumr_server::web::App;
+use straumr_server::{BodyLimit, FinalStatus, Method, Response};
+
+/// Connections that were told to go, as the server's diagnostics have it.
+static EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// As many as have a source address of their own, with some to spare.
+const MOST: u64 = 8_000_000;
+
+const CONTENT: &[u8] = &[super::wire::FILL; 64];
+
+pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    let common = Common::enter(args)?;
+    let mode = args.choice("mode", &["churn", "queue", "evict"])?;
+    let closer = args.choice("closer", &["client", "server"])?;
+    let clients = within(args, "clients", 1, 1024)?;
+    let places = within(args, "places", 1, MAX_CONNECTIONS)?;
+    let connections = within(args, "connections", 1, MOST)?;
+    let wait_us = within(args, "wait-us", 1, 10_000_000)?;
+    let evicts = mode == "evict";
+    if connections < clients {
+        return Err(format!(
+            "--connections {connections}: at least one for each client"
+        ));
+    }
+    if mode == "queue" && places >= clients {
+        return Err(format!("--places {places}: nobody queues among {clients}"));
+    }
+    if mode != "queue" && places < 2 * clients {
+        return Err(format!("--places {places}: twice --clients or more"));
+    }
+    if closer == "server" && (common.h2 || evicts) {
+        return Err("--closer server: for HTTP/1.1, and not where nobody closes".to_owned());
+    }
+
+    straumr_diagnostics::set_observer(|event| {
+        if let Event::ServerEvicted { count } = event {
+            EVICTED.fetch_add(count as u64, Relaxed);
+        }
+    })
+    .map_err(|_| "there is an observer already".to_owned())?;
+    let tally = Arc::new(Tally::default());
+    let helper = Helper::start(Duration::from_micros(wait_us))?;
+    let mut app = App::default();
+    let waits = (mode == "queue").then(|| helper.clone());
+    let seen = Arc::clone(&tally);
+    app.route(Method::GET, "/", BodyLimit(0), move |_| {
+        seen.handled.add();
+        let (seen, wait) = (Arc::clone(&seen), waits.as_ref().map(Helper::wait));
+        async move {
+            if let Some(wait) = wait {
+                let _inside = seen.placed.enter();
+                wait.await;
+            }
+            Response::new(FinalStatus::OK).body(CONTENT)
+        }
+    });
+
+    let shape = Shape {
+        close: closer == "server",
+        ..Shape::get(CONTENT.len())
+    };
+    let ends = if evicts { "evicted" } else { &closer };
+    let standing = if evicts { places } else { 0 };
+    let warmup = (connections / 20).clamp(1, 1000);
+    let (before, after) = (Cell::new((0, 0)), Cell::new((0, 0)));
+    let counts = || (tally.handled.get(), EVICTED.load(Relaxed));
+    let ran = serving::run(
+        Plan {
+            common: &common,
+            app,
+            admission: serving::admission(places, clients)?,
+            shape,
+            work: "connect",
+            args: vec![
+                ("clients", clients.to_string()),
+                ("connections", connections.to_string()),
+                ("standing", standing.to_string()),
+                ("warmup", warmup.to_string()),
+                ("ends", ends.to_owned()),
+            ],
+            opens: Box::new(|| {
+                before.set(counts());
+                helper.forget();
+            }),
+            held: None,
+            closes: Box::new(|| after.set(counts())),
+            probes: true,
+            failures: false,
+        },
+        report,
+        markers,
+    )?;
+    let handled = after.get().0 - before.get().0;
+    let evicted = after.get().1 - before.get().1;
+    if handled != connections || ran.count("answered")? != handled {
+        return Err(format!("{handled} calls of the handler"));
+    }
+    if mode == "queue" && helper.late().len() != handled {
+        return Err(format!("{} waits for {handled} calls", helper.late().len()));
+    }
+    let survivors = ran.count("survivors")?;
+    if evicts {
+        // Over all of the run, since a place can be made in one phase and taken in
+        // the next. Nothing else has closed any.
+        let (made, closed) = (EVICTED.load(Relaxed), ran.count("closed")?);
+        if made != closed || survivors > places || closed < warmup + connections {
+            return Err(format!(
+                "{made} evictions, {closed} connections closed and {survivors} left"
+            ));
+        }
+        report.put("spare_evictions", closed - warmup - connections);
+    }
+    if tally.placed.most() > places {
+        return Err(format!("{} in {places} places", tally.placed.most()));
+    }
+    report.put("mode", &mode);
+    report.put("closer", closer);
+    report.put("clients", clients);
+    report.put("places", places);
+    report.put("connections", connections);
+    report.put("evictions", evicted);
+    if mode == "queue" {
+        report.put("wait_us", wait_us);
+        report.put("most_placed", tally.placed.most());
+        serving::put_late(report, &helper);
+    }
+    Ok(())
+}
